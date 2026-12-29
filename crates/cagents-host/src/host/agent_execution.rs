@@ -1287,6 +1287,9 @@ fn accept_with_acknowledgment(
             Origin::User | Origin::Child { .. } if by_person => Who::Person,
             _ => Who::Owner,
         };
+        if who == Who::Person {
+            host.services().written().note(host, session.id());
+        }
         super::unfinished::wrote(host, session.id(), who, stops);
     }
     announce(host, &registry);
@@ -7534,6 +7537,9 @@ fn operate_console(
                 Operator::Person => Who::Person,
                 Operator::Typist(_) | Operator::Caller(_) => Who::Owner,
             };
+            if who == Who::Person {
+                host.services().written().note(host, terminal.id);
+            }
             super::unfinished::wrote(host, terminal.id, who, stops);
             torture_fault::hit_if(
                 accepted.created,
@@ -7645,6 +7651,9 @@ fn operate_console(
                     choosing.undone(host);
                 }
                 return Err(error.into());
+            }
+            if operator == Operator::Person && super::automations::prompts::tells(&command) {
+                host.services().written().note(host, terminal.id);
             }
             // Asking for another plan begins a turn, as a message does.
             let told = if matches!(command, Command::RevisePlan { .. }) {

@@ -84,9 +84,9 @@ pub(super) fn enabling_note(definition: &Definition) -> Option<String> {
         .as_ref()
         .is_some_and(|it| builtin::description(&it.key).is_some());
     let note = if when.answers_prompts() && described {
-        "Its agent reads each waiting prompt and the chat's recent messages, and runs read-only. You can turn it off for any chat from its prompt.".into()
+        return None;
     } else if when.answers_prompts() {
-        "Its agent reads each waiting prompt and the chat's recent messages, then approves, denies or answers it as you would, or leaves it for you. It runs read-only. You can answer any prompt first, and turn it off for any chat from its prompt.".into()
+        "Its agent reads each waiting prompt, then approves, denies or answers it, or leaves it for you. You can answer any prompt first.".into()
     } else if when.stewards() {
         format!(
             "{event}, it takes them in order, up to {} at once besides runs that wait for you, those already waiting first. Each run works on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it.",
@@ -130,9 +130,11 @@ pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
 /// What becomes of the work after a run that waits for an answer: what the
 /// steward queue holds goes to other runs, a merge waits, and a scheduled run
 /// is skipped.
-pub(super) fn while_asking(stewards: bool, merges: bool) -> &'static str {
+pub(super) fn while_asking(stewards: bool, merges: bool, answers: bool) -> &'static str {
     if stewards {
         "while other items go on"
+    } else if answers {
+        "and later requests wait until then"
     } else if merges {
         "and later merges wait until then"
     } else {

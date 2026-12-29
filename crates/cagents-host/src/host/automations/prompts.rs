@@ -5,12 +5,10 @@
 //! waits. Whatever it decides is recorded and noted in the session.
 //!
 //! It never races the person: a prompt they answer first is gone when the
-//! actor checks, and if they write in the session instead, the automation
-//! decides again with what they wrote before anything is granted. A prompt
-//! has no deadline; the run deciding it is watched instead, and one that
-//! stops making progress is ended and its prompts tried again, however long
-//! an outage lasts. It adds no permission policy: its answer is one the
-//! prompt offers, as the person's would be.
+//! actor checks. A prompt has no deadline; the run deciding it is watched
+//! instead, and one that stops making progress is ended and its prompts tried
+//! again, however long an outage lasts. It adds no permission policy: its
+//! answer is one the prompt offers, as the person's would be.
 //!
 //! The runs are the automation's own, started through the broker like any
 //! other: they reuse its agent or start a new one as it says, show in its
@@ -21,6 +19,7 @@ mod ledger;
 pub(in crate::host) mod remote;
 mod session;
 mod written;
+pub(in crate::host) use written::{Written, person_writes, tells};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -36,9 +35,8 @@ use uuid::Uuid;
 
 pub(super) use self::{ledger::SETTLED_RETENTION_MS, session::waiting_prompts};
 use self::{
-    ledger::{Claim, Key, Ledger, Routed, Turn, Why},
-    session::{Kept, Undescribed, answerable, context, wrote_since},
-    written::{Marks, Shown, Since},
+    ledger::{Claim, Key, Ledger, Routed, Turn},
+    session::{Kept, answerable, context},
 };
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
@@ -50,7 +48,7 @@ use crate::{
     host::{
         agent_execution,
         model::automation_prompts::{Answerer, Settled, route},
-        state::{ClientId, HostLock, SharedHost},
+        state::{HostLock, SharedHost},
         wake::Wake,
     },
     model::{AgentId, TerminalId},
@@ -78,9 +76,6 @@ const FORGET_EVERY: Duration = Duration::from_secs(60 * 60);
 const STALLED: &str = "The automation's run stopped responding";
 const LOST: &str = "The automation's run could not be read";
 const UNREAD: &str = "The session's latest messages could not be read";
-const MOVED_ON: &str = "Its conversation moved on past what the automation was shown";
-const WROTE: &str = "You wrote in the session while it was deciding";
-const TOOK_BACK: &str = "You took a message back while it was deciding";
 const TAKEN_OVER: &str = "You took over the automation's session";
 
 pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
@@ -93,8 +88,6 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
         wake: Wake::default(),
         work: Mutex::default(),
         progress: Mutex::default(),
-        marks: Mutex::default(),
-        started_ms: chat::now_ms().unwrap_or(u64::MAX),
         asked: Mutex::default(),
         devices: Default::default(),
     }));
@@ -190,104 +183,11 @@ struct Inner {
     /// How the prompts stood at the last look, for a reader that must not
     /// wait behind `work`, which is held while a run starts.
     progress: Mutex<Progress>,
-    /// What people's clients sent the sessions, also while no automation is
-    /// on: one turned on meanwhile has to know.
-    marks: Mutex<Marks>,
-    /// Since when `marks` are kept, in Unix milliseconds.
-    started_ms: u64,
     /// The automations the person asked to answer what waits now, until the
     /// next look gives it to them.
     asked: Mutex<BTreeSet<Uuid>>,
     /// The linked devices whose prompts the automations here decide.
     devices: devices::Devices,
-}
-
-/// A message on its way to a session from a person's client.
-pub(in crate::host) struct Sending {
-    answering: Handle,
-    session: TerminalId,
-    id: Uuid,
-}
-
-impl Sending {
-    /// Notes that `client` is about to give `session` the message in
-    /// `command`, so that an automation knows of it before the conversation
-    /// shows it. None for an agent's client, and for what isn't a message.
-    pub(in crate::host) fn note(
-        host: &SharedHost,
-        client: ClientId,
-        session: TerminalId,
-        command: &chat::Command,
-    ) -> Option<Self> {
-        let chat::Command::Prompt {
-            text, attachments, ..
-        } = command
-        else {
-            return None;
-        };
-        let standing = host.client_standing();
-        let (agent, unnamed_agent) = standing.standing(client);
-        if agent.is_some() || unnamed_agent || !chat::asked::unnamed(text) {
-            return None;
-        }
-        let answering = handle(host)?;
-        let at_ms = chat::now_ms()?;
-        if !answering.marks().knows(session) {
-            let live = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .chats
-                .keys()
-                .copied()
-                .collect();
-            answering.marks().keep_only(&live);
-        }
-        let id = answering.marks().add(session, text, attachments, at_ms);
-        Some(Self {
-            answering,
-            session,
-            id,
-        })
-    }
-
-    /// Forgets it: the session never got it.
-    pub(in crate::host) fn withdraw(self) {
-        self.answering.marks().remove(self.session, self.id);
-    }
-}
-
-/// A queued message that a client is about to have removed from its queue.
-pub(in crate::host) struct TakingBack {
-    answering: Handle,
-    session: TerminalId,
-    entry: chat::QueuedMessage,
-}
-
-impl TakingBack {
-    /// Notes the message that `command` removes from the queue of `session`,
-    /// if it does that, while the queue still says what it is.
-    pub(in crate::host) fn note(
-        host: &SharedHost,
-        session: TerminalId,
-        chat: &chat::runtime::Handle,
-        command: &chat::Command,
-    ) -> Option<Self> {
-        let chat::Command::RemoveQueued { id } = command else {
-            return None;
-        };
-        let answering = handle(host).filter(|answering| answering.marks().knows(session))?;
-        let queue = chat.snapshot(None)?.queued_messages;
-        Some(Self {
-            answering,
-            session,
-            entry: queue.into_iter().find(|entry| entry.id == *id)?,
-        })
-    }
-
-    /// The session took the request.
-    pub(in crate::host) fn taken(self) {
-        self.answering.marks().take_back(self.session, &self.entry);
-    }
 }
 
 /// The prompts runs are deciding, and those that wait to be tried again.
@@ -458,29 +358,17 @@ enum Tick {
     End(agent_execution::SharedRegistry, Vec<Stalled>),
 }
 
-/// A resolved verdict, delivered outside the work lock.
+/// A resolved verdict and its claimed prompt, delivered outside the work lock.
 struct PendingAnswer {
-    key: Key,
-    expected: chat::Request,
-    standing: Standing,
-    ruling: Ruling,
-}
-
-/// What an automation decided about a prompt.
-struct Ruling {
+    kept: Kept,
+    /// How often the person had written in its session when the run was told
+    /// of it.
+    written: u64,
     answer: Option<chat::Command>,
     decision: Decision,
     /// The automation's edit it was decided under, and its name.
     revision: u64,
     name: String,
-}
-
-/// Whether a verdict's prompt is claimed yet.
-enum Standing {
-    /// What the automation was shown of the session, for a verdict that lets
-    /// it go on: its prompt is claimed only once the session was read again.
-    Shown(Shown),
-    Claimed(Kept),
 }
 
 /// Who decided, or would have decided, a prompt.
@@ -520,10 +408,6 @@ impl Handle {
 
     fn work(&self) -> std::sync::MutexGuard<'_, Work> {
         self.0.work.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    fn marks(&self) -> std::sync::MutexGuard<'_, Marks> {
-        self.0.marks.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn asked(&self) -> std::sync::MutexGuard<'_, BTreeSet<Uuid>> {
@@ -601,9 +485,8 @@ impl Handle {
             }
             Tick::End(..) => unreachable!("ended above"),
             Tick::Deliver(registry, answers) => {
-                let mut unread = BTreeSet::new();
                 for answer in answers {
-                    self.answer(host, &registry, answer, &mut unread);
+                    self.answer(host, &registry, answer);
                 }
                 self.say_undecided(host, &registry);
                 // Look again with the resulting prompts before starting the
@@ -780,6 +663,9 @@ impl Handle {
                 .filter(|(to, _, _)| *to == owner)
                 .map(|(_, session, request)| (*session, request.clone()));
             let given = work.ledger.take_back(owner, waiting, now);
+            for key in &given {
+                host.services().written().forget(&registry, key);
+            }
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -993,79 +879,48 @@ impl Handle {
         due: Vec<(Key, chat::Request)>,
         now: u64,
     ) -> Result<Option<Turn>, String> {
-        let by = By {
-            automation: answerer.id,
-            firing: None,
-            agent: None,
-        };
-        // A prompt that can't be described, as when its session closed since
-        // it was looked at, drops out alone and is not taken up again. One
-        // whose session's latest messages can't be read now waits a while,
-        // as after a failed run. The others of that session wait with it
-        // rather than each try the read, which can take long to fail.
-        let mut unread = BTreeSet::new();
-        let described: Vec<((Key, chat::Request), shared::PromptContext, Shown)> = due
+        let mut turn = Turn::default();
+        let written = host.services().written();
+        // One whose session closed since it was looked at drops out alone and
+        // is not taken up again.
+        let described: Vec<(Key, shared::PromptContext)> = due
             .into_iter()
             .filter_map(|(key, request)| {
-                let before = work.ledger.shown(&key);
-                let described = if unread.contains(&key.0) {
-                    Err(Undescribed::Unread(UNREAD.into()))
-                } else {
-                    context(host, registry, key.0, &request, before.as_ref(), String::new())
+                // Before anything is read, so that what is written meanwhile
+                // counts.
+                let count = match written.sending(host, registry, key.0, &request, now) {
+                    Ok(count) => count,
+                    Err(error) => return Some(Err(error)),
                 };
-                match described {
-                    Ok((context, shown)) => Some(((key, request), context, shown)),
-                    Err(Undescribed::Unread(error)) => {
-                        tracing::warn!(%error, session = %key.0, "a prompt's session could not be read");
-                        unread.insert(key.0);
-                        if !work.ledger.retry_unread(&key, &request, now)
-                            && work.ledger.settle(&key, &request, now)
-                        {
-                            let unread = failed(&key, &request, UNREAD, by, now);
-                            work.leave_undecided(registry, &request, unread);
-                            warn_keep_settled(registry, &[(key, request)], now);
-                        }
-                        None
-                    }
-                    // What it was shown can't be compared any more, however
-                    // often that is tried.
-                    Err(Undescribed::MovedOn(error)) => {
-                        tracing::debug!(%error, session = %key.0, "a prompt's session moved on");
-                        if work.ledger.settle(&key, &request, now) {
-                            let left = failed(&key, &request, MOVED_ON, by, now);
-                            work.leave_undecided(registry, &request, left);
-                            warn_keep_settled(registry, &[(key, request)], now);
-                        }
-                        None
-                    }
-                    Err(Undescribed::Gone(error)) => {
-                        tracing::debug!(%error, session = %key.0, "a prompt can no longer be answered");
-                        if work.ledger.settle(&key, &request, now) {
-                            warn_keep_settled(registry, &[(key, request)], now);
-                        }
-                        None
-                    }
+                let context = context(host, key.0, &request);
+                if context.is_none() && work.ledger.settle(&key, &request, now) {
+                    warn_keep_settled(registry, &[(key.clone(), request.clone())], now);
                 }
+                Some(Ok((key, request, count, context?)))
             })
             .enumerate()
-            .map(|(index, (prompt, mut context, shown))| {
+            .map(|(index, prompt)| {
+                let (key, request, count, mut context) = prompt?;
                 context.reference = format!("P{}", index + 1);
-                (prompt, context, shown)
+                turn.written.insert(key.clone(), count);
+                turn.prompts
+                    .push((context.reference.clone(), key.clone(), request));
+                Ok((key, context))
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         if described.is_empty() {
             return Ok(None);
         }
-        let contexts: Vec<_> = described
+        let count = u32::try_from(described.len()).unwrap_or(u32::MAX);
+        let shown: Vec<_> = described
             .iter()
-            .map(|(_, context, _)| context.clone())
+            .map(|(key, context)| (key.0, context.clone()))
             .collect();
-        let count = u32::try_from(contexts.len()).unwrap_or(u32::MAX);
         let firing = broker.fire_on_prompts(
             answerer.id,
             answerer.execution_revision,
             count,
-            &shared::input(&contexts),
+            &shared::input(&shown),
             None,
         )?;
         if !firing.state.is_active() {
@@ -1074,20 +929,11 @@ impl Handle {
                 .diagnostic
                 .unwrap_or_else(|| format!("Its run was {state}")));
         }
-        let mut turn = Turn {
-            firing: firing.id,
-            prompts: Vec::with_capacity(described.len()),
-            shown: BTreeMap::new(),
-        };
-        for ((key, request), context, shown) in described {
-            turn.shown.insert(key.clone(), shown);
-            turn.prompts.push((context.reference, key, request));
-        }
+        turn.firing = firing.id;
         Ok(Some(turn))
     }
 
-    /// Resolves the verdicts of a run that ended, and claims their prompts
-    /// but for those [`Self::take_up`] claims.
+    /// Resolves the verdicts of a run that ended, and claims their prompts.
     #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
@@ -1125,44 +971,32 @@ impl Handle {
             let resolution = verdicts
                 .as_ref()
                 .map_err(Clone::clone)
-                .and_then(|verdicts| shared::resolve(expected, &verdicts.get(reference)?))
-                .map(|resolution| resolution.held(turn.shown.get(key).and_then(Shown::hold)));
-            let goes_on = resolution.as_ref().is_ok_and(|resolution| {
-                matches!(resolution.outcome, Outcome::Approved | Outcome::Answered)
-            });
-            let shown = (goes_on && work.ledger.is_current(key, expected))
-                .then(|| turn.shown.get(key).cloned().unwrap_or_default());
-            let standing = if let Some(shown) = shown {
-                Standing::Shown(shown)
-            } else {
-                if let Err(error) =
-                    adopt_external_settled_prompt(registry, work, key, expected, now)
-                {
-                    tracing::warn!(
-                        %error,
-                        session = %key.0,
-                        "cannot verify settled prompts before answering"
-                    );
-                    work.ledger.settle(key, expected, now);
-                    continue;
-                }
-                match work.ledger.claim(key, expected, now) {
-                    Claim::Current => match Kept::record(registry, key, expected, now) {
-                        Ok(kept) => Standing::Claimed(kept),
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                session = %key.0,
-                                "cannot keep a prompt settled before answering it"
-                            );
-                            continue;
-                        }
-                    },
-                    Claim::Settled => continue,
-                    Claim::Gone => {
-                        record(registry, &superseded(key, expected, by, now));
+                .and_then(|verdicts| shared::resolve(expected, &verdicts.get(reference)?));
+            if let Err(error) = adopt_external_settled_prompt(registry, work, key, expected, now) {
+                tracing::warn!(
+                    %error,
+                    session = %key.0,
+                    "cannot verify settled prompts before answering"
+                );
+                work.ledger.settle(key, expected, now);
+                continue;
+            }
+            let kept = match work.ledger.claim(key, expected, now) {
+                Claim::Current => match Kept::record(registry, key, expected, now) {
+                    Ok(kept) => kept,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            session = %key.0,
+                            "cannot keep a prompt settled before answering it"
+                        );
                         continue;
                     }
+                },
+                Claim::Settled => continue,
+                Claim::Gone => {
+                    record(registry, &superseded(key, expected, by, now));
+                    continue;
                 }
             };
             let resolution = match resolution {
@@ -1183,15 +1017,12 @@ impl Handle {
                 ..decision(key, expected, by, now)
             };
             answers.push(PendingAnswer {
-                key: key.clone(),
-                expected: expected.clone(),
-                standing,
-                ruling: Ruling {
-                    answer: resolution.answer,
-                    decision,
-                    revision: answerer.revision,
-                    name: answerer.name.clone(),
-                },
+                kept,
+                written: turn.written.get(key).copied().unwrap_or_default(),
+                answer: resolution.answer,
+                decision,
+                revision: answerer.revision,
+                name: answerer.name.clone(),
             });
         }
         answers
@@ -1203,118 +1034,15 @@ impl Handle {
         host: &SharedHost,
         registry: &agent_execution::SharedRegistry,
         pending: PendingAnswer,
-        unread: &mut BTreeSet<TerminalId>,
     ) {
-        if let Some((ruling, kept)) = self.take_up(host, registry, pending, unread) {
-            let (session, request_id) = kept.key().clone();
-            let decision = self.deliver(host, registry, ruling, kept);
-            let forget = matches!(
-                decision.outcome,
-                Outcome::Approved | Outcome::Denied | Outcome::Answered
-            )
-            .then_some((session, request_id.as_str()));
-            record_and_forget(registry, &decision, forget);
-        }
-    }
-
-    /// Reads the session again before a verdict that lets it go on is sent.
-    /// If the person wrote there since the automation was shown it, or took
-    /// back what it was shown, or it can't be read, the verdict isn't given:
-    /// the prompt goes back to be decided on what the session says now and,
-    /// if that happens again, is left for the person. What nobody is known to
-    /// have written sends it back only once. The sessions in `unread` couldn't
-    /// be read for another verdict just now. Returns what to send, if
-    /// anything.
-    fn take_up(
-        &self,
-        host: &SharedHost,
-        registry: &agent_execution::SharedRegistry,
-        pending: PendingAnswer,
-        unread: &mut BTreeSet<TerminalId>,
-    ) -> Option<(Ruling, Kept)> {
-        let PendingAnswer {
-            key,
-            expected,
-            standing,
-            mut ruling,
-        } = pending;
-        let shown = match standing {
-            Standing::Shown(shown) => shown,
-            Standing::Claimed(kept) => return Some((ruling, kept)),
-        };
-        // With no lock held: a session in another process can be slow to
-        // answer.
-        let wrote = if unread.contains(&key.0) {
-            Err(UNREAD.to_owned())
-        } else {
-            wrote_since(host, registry, key.0, &expected.id, &shown)
-        };
-        let (key, expected, at) = (&key, &expected, ruling.decision.at_ms);
-        if let Err(error) = &wrote {
-            tracing::warn!(%error, session = %key.0, "a prompt's session could not be read before answering it");
-            unread.insert(key.0);
-        }
-        let why = match wrote {
-            Ok(Since::Nothing) => None,
-            Ok(Since::Unknown) => Some(Why::Other),
-            Ok(Since::Theirs | Since::TakenBack) | Err(_) => Some(Why::Person),
-        };
-        let kept = {
-            let mut work = self.work();
-            if let Err(error) =
-                adopt_external_settled_prompt(registry, &mut work, key, expected, at)
-            {
-                tracing::warn!(
-                    %error,
-                    session = %key.0,
-                    "cannot verify settled prompts before answering"
-                );
-                work.ledger.settle(key, expected, at);
-                return None;
-            }
-            if let Some(why) = why
-                && work.ledger.decide_anew(key, expected, shown, why)
-            {
-                return None;
-            }
-            let by = By::decided(&ruling.decision);
-            match work.ledger.claim(key, expected, at) {
-                Claim::Current => {
-                    let kept = match Kept::record(registry, key, expected, at) {
-                        Ok(kept) => kept,
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                session = %key.0,
-                                "cannot keep a prompt settled before answering it"
-                            );
-                            return None;
-                        }
-                    };
-                    if wrote.is_err() {
-                        let unread = failed(key, expected, UNREAD, by, at);
-                        work.leave_undecided(registry, expected, unread);
-                        return None;
-                    }
-                    kept
-                }
-                Claim::Settled => return None,
-                Claim::Gone => {
-                    record(registry, &superseded(key, expected, by, at));
-                    return None;
-                }
-            }
-        };
-        let reason = match wrote {
-            Ok(Since::Theirs) => WROTE,
-            Ok(Since::TakenBack) => TOOK_BACK,
-            _ => return Some((ruling, kept)),
-        };
-        ruling.answer = None;
-        ruling.decision.outcome = Outcome::Deferred;
-        ruling.decision.action = None;
-        ruling.decision.reason = reason.into();
-        Some((ruling, kept))
+        let (session, request_id) = pending.kept.key().clone();
+        let decision = self.deliver(host, registry, pending);
+        let forget = matches!(
+            decision.outcome,
+            Outcome::Approved | Outcome::Denied | Outcome::Answered
+        )
+        .then_some((session, request_id.as_str()));
+        record_and_forget(registry, &decision, forget);
     }
 
     /// Sends a verdict to its session, unless the automation was turned
@@ -1329,17 +1057,19 @@ impl Handle {
         &self,
         host: &SharedHost,
         registry: &agent_execution::SharedRegistry,
-        ruling: Ruling,
-        kept: Kept,
+        pending: PendingAnswer,
     ) -> Decision {
-        let Ruling {
+        let PendingAnswer {
+            kept,
+            written,
             answer,
             decision,
             revision,
             name,
-        } = ruling;
+        } = pending;
         let automation = By::decided(&decision).automation;
         let expected = kept.expected().clone();
+        let key = kept.key().clone();
         let still_on = |key: &Key| {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let lineage = registry
@@ -1354,7 +1084,9 @@ impl Handle {
                     !opt_outs.contains(&key.0) && !opt_outs.contains(&lineage)
                 })
         };
-        let (decision, left) = session::give(host, kept, still_on, answer, decision, &name);
+        let (decision, left) =
+            session::give(host, kept, still_on, written, answer, decision, &name);
+        host.services().written().forget(registry, &key);
         if left {
             self.work().undecided.push((expected, decision.clone()));
         }
@@ -1650,7 +1382,7 @@ fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Resu
         let places = Places::new(&registry_guard, &answerers)?;
         let lineages = registry_guard.session_lineages(live.iter().map(|(session, _)| *session))?;
         for (session, directory) in live {
-            if answers_prompts(&registry_guard, session, &own)? {
+            if started(&registry_guard, session, &own)? == Started::Answering {
                 continue;
             }
             let Some(answerer) = route(&answerers, places.project(&directory).as_deref()) else {
@@ -1715,6 +1447,10 @@ fn stalled(
                 .chats
                 .get(&session.id)
                 .map(|record| record.handle())?;
+            // One that asks for permission itself waits for the person.
+            if !handle.requests().is_empty() {
+                return Some(after.unwrap_or_default());
+            }
             handle.snapshot(after).map(|snapshot| snapshot.generation)
         });
         if let Some(agent) = agent.filter(|_| hung) {
@@ -1922,16 +1658,40 @@ fn withdrawn(key: &Key, request: &chat::Request, by: By, now: u64) -> Decision {
     )
 }
 
-/// Whether `session` is one an automation answering prompts runs: its
-/// prompts are never sent to one.
-fn answers_prompts(
+/// Who started a session, as far as answering its prompts goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Started {
+    /// An automation answering prompts runs it, or started it through agents of
+    /// its own. Its prompts are never sent to one, which would have it answer
+    /// itself.
+    Answering,
+    /// A session on a linked computer did, itself or through agents here. That
+    /// may be the automation that answers prompts there, which only that
+    /// computer knows.
+    Elsewhere,
+    Otherwise,
+}
+
+fn started(
     registry: &crate::host::model::Registry,
     session: TerminalId,
     own: &[Uuid],
-) -> Result<bool, String> {
-    Ok(registry.agent_for_session(session)?.is_some_and(
-        |agent| matches!(agent.origin, Origin::Automation { id } if own.contains(&id)),
-    ))
+) -> Result<Started, String> {
+    let mut agent = registry.agent_for_session(session)?;
+    let mut seen = BTreeSet::new();
+    while let Some(started) = agent {
+        match started.origin {
+            Origin::Automation { id } if own.contains(&id) => return Ok(Started::Answering),
+            Origin::Child { parent } if seen.insert(parent.0) => {
+                agent = registry.agent_of_lineage(parent)?;
+                if agent.is_none() && registry.peer_of(parent)?.is_some() {
+                    return Ok(Started::Elsewhere);
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(Started::Otherwise)
 }
 
 /// The project a session's directory is in, read only when an automation
@@ -1975,7 +1735,7 @@ fn scan(
     let places = Places::new(&registry, answerers)?;
     let (mut pending, mut withheld) = (Vec::new(), Vec::new());
     for (session, directory, requests) in waiting {
-        if answers_prompts(&registry, session, &own)? {
+        if started(&registry, session, &own)? == Started::Answering {
             continue;
         }
         let Some(answerer) = route(answerers, places.project(&directory).as_deref()) else {
@@ -2001,12 +1761,14 @@ mod tests {
     use super::{
         super::service::{Moved, Moves},
         Answerer, By, Decision, Inner, Key, Outcome, PROGRESS_SAMPLE, SETTLED_RETENTION_MS,
-        STALLED_AFTER, TerminalId, Turn, UNREAD, Undescribed, WROTE, Watch, Work, agent_execution,
-        answer_waiting, chat, context, failed, now, scan, shared,
+        STALLED_AFTER, Started, TerminalId, Turn, Watch, Work, agent_execution, answer_waiting,
+        chat, context, failed, now, scan,
+        session::WROTE,
+        shared,
     };
     use crate::{
         agent::Provider,
-        agent_execution::{Authority, Destination, ResultSummary, Run, State, Submit, mailbox},
+        agent_execution::{Authority, Destination, Lineage, ResultSummary, Run, State, Submit},
         automations::{
             Firing, FiringState, Trigger,
             builtin::{self, PERMISSION_REVIEWER, PERMISSION_REVIEWER_ID},
@@ -2018,8 +1780,7 @@ mod tests {
         host::{
             agent_execution::tests::{
                 acp_mode::{install_fixture_provider, install_fixture_scripts},
-                agent_authority, automation_fixture, eventually, fixture, isolated,
-                pending_requests, settled,
+                automation_fixture, eventually, fixture, isolated, pending_requests,
             },
             state::SharedHost,
         },
@@ -2104,69 +1865,6 @@ mod tests {
         assert_eq!(withheld, [(ordinary, may_answer)]);
     }
 
-    /// An automation reads what the person wrote as theirs, and what an agent
-    /// told its child only as the child's task.
-    #[test]
-    fn an_automation_is_told_who_asked_a_session_for_what() {
-        if isolated(
-            "host::automations::prompts::tests::an_automation_is_told_who_asked_a_session_for_what",
-        )
-        .is_some()
-        {
-            return;
-        }
-        let (host, request, _) = fixture();
-        let person = Authority::default();
-        let parent = agent_execution::submit(&host, &person, request.clone()).unwrap();
-        settled(&host, parent.run.id);
-        let parent = agent_authority(&host, parent.agent.id);
-        let registry = agent_execution::registry(&host).unwrap();
-        let told = |agent| {
-            let (session, request) = waiting(&host, agent);
-            let (told, _) =
-                context(&host, &registry, session, &request, None, "P1".into()).unwrap();
-            told
-        };
-
-        let asked = "ASK_PERMISSION to publish the branch";
-        let theirs = start(&host, &person, &request, asked);
-        let wrote = |told: &shared::PromptContext| {
-            let messages = told.person.messages.iter();
-            messages
-                .map(|message| message.start.clone())
-                .collect::<Vec<_>>()
-        };
-        eventually(
-            || wrote(&told(theirs)) == [asked],
-            "what the person wrote was not read as theirs",
-        );
-        assert_eq!(told(theirs).task, None);
-
-        let task = "ASK_PERMISSION to run the tests";
-        let agent = start(&host, &parent, &request, task);
-        let child = told(agent);
-        assert_eq!(child.person, chat::asked::Asked::default());
-        assert_eq!(
-            child.task,
-            Some(shared::Task {
-                text: task.into(),
-                by_automation: false,
-            })
-        );
-
-        // What a person's client sends the child is theirs all the same.
-        let (session, _) = waiting(&host, agent);
-        let answering = answering(&host, 0);
-        let sent = typed("Don't publish anything");
-        drop(super::Sending::note(&host, 1, session, &sent).unwrap());
-        assert_eq!(
-            self::wrote(&told(agent)),
-            [("Don't publish anything", true)]
-        );
-        host.services().set_prompt_answering(None);
-        drop(answering);
-    }
-
     /// A session whose prompt no run could decide says so once, while the
     /// prompt waits for the person as it was.
     #[test]
@@ -2192,7 +1890,7 @@ mod tests {
         let decision = failed(&key, &asked, "The run ended early", by, now().unwrap());
         let mut changed = asked.clone();
         changed.title = "Another request".into();
-        let answering = answering(&host, 0);
+        let answering = answering(&host);
         // One that no longer waits as it was read is not spoken of.
         answering.work().undecided = vec![
             (
@@ -2265,11 +1963,9 @@ mod tests {
                 .unwrap();
         }
         let agent = start(&host, &Authority::default(), &request, "ASK_PERMISSION");
-        let (session, asked) = waiting(&host, agent);
-        let (told, _) = context(&host, &registry, session, &asked, None, "P1".into()).unwrap();
-        assert!(told.off.is_some(), "the project is off");
+        waiting(&host, agent);
 
-        let answering = answering(&host, 0);
+        let answering = answering(&host);
         answering.tick(&host).unwrap();
         assert!(answering.work().undecided.is_empty());
         let history = registry
@@ -2280,17 +1976,14 @@ mod tests {
         assert_eq!(history.firings.len(), 1, "a run was started");
     }
 
-    /// Answers prompts for `host` with no thread of its own, having kept what
-    /// people's clients send since `started_ms`.
-    fn answering(host: &SharedHost, started_ms: u64) -> super::Handle {
+    /// Answers prompts for `host` with no thread of its own.
+    fn answering(host: &SharedHost) -> super::Handle {
         let answering = super::Handle(Arc::new(Inner {
             host: Arc::downgrade(host),
             watching: super::AtomicBool::new(true),
             wake: Default::default(),
             work: Default::default(),
             progress: Default::default(),
-            marks: Default::default(),
-            started_ms,
             asked: Default::default(),
             devices: Default::default(),
         }));
@@ -2305,15 +1998,6 @@ mod tests {
             attachments: Vec::new(),
             mode: chat::PromptMode::Steer,
         }
-    }
-
-    /// The person's messages it was told of, and whether the agent has yet to
-    /// read each.
-    fn wrote(told: &shared::PromptContext) -> Vec<(&str, bool)> {
-        let messages = told.person.messages.iter();
-        messages
-            .map(|message| (message.start.as_str(), message.unread))
-            .collect()
     }
 
     fn approval(id: &str) -> chat::Request {
@@ -2374,95 +2058,21 @@ mod tests {
         id
     }
 
-    /// A provider that takes a message into the running turn, unless what it
-    /// opens with says otherwise. It keeps the actions its prompts were
+    /// A provider that takes a message into the running turn, or asks for what
+    /// one opening with "ask: " names. It keeps the actions its prompts were
     /// answered with.
     struct Talks {
         said: usize,
         answers: Arc<Mutex<Vec<String>>>,
-        queued: Vec<chat::QueuedMessage>,
-        /// Steered and not yet recorded.
-        unread: chat::UnreadPrompts,
     }
     impl Talks {
-        fn told(&mut self, text: &str) -> Vec<chat::Event> {
+        fn told(&mut self, text: &str) -> chat::Event {
             self.said += 1;
-            let id = format!("said-{}", self.said);
-            let (how, text) = text.split_once(": ").unwrap_or(("", text));
-            let queued = |id, text: &str| chat::QueuedMessage::new(id, text.into());
-            match how {
-                // Waits its turn.
-                "later" => self.queued.push(queued(id, text)),
-                "steer" => match &mut self.unread {
-                    chat::UnreadPrompts::Known(unread) => unread.push(queued(id, text)),
-                    _ => return Vec::new(),
-                },
-                // Both take the oldest one in, under another ID.
-                "deliver" => {
-                    let taken = self.queued.remove(0);
-                    return vec![
-                        chat::Event::QueueChanged(self.queued.clone()),
-                        chat::Event::Item(message(id, chat::Role::User, taken.text)),
-                    ];
-                }
-                "record" => {
-                    let chat::UnreadPrompts::Known(unread) = &mut self.unread else {
-                        panic!("nothing was steered");
-                    };
-                    let taken = unread.remove(0);
-                    return vec![chat::Event::Item(message(id, chat::Role::User, taken.text))];
-                }
-                "take back" => self.queued.clear(),
-                "picture" => {
-                    return vec![chat::Event::Item(chat::Item {
-                        content: chat::ItemContent::Image {
-                            path: text.into(),
-                            description: String::new(),
-                            reference: None,
-                            steered: false,
-                        },
-                        ..message(id, chat::Role::User, String::new())
-                    })];
-                }
-                "work" => {
-                    return (0..20)
-                        .map(|n| {
-                            let text = format!("Step {n}");
-                            let id = format!("{id}-{n}");
-                            chat::Event::Item(message(id, chat::Role::Assistant, text))
-                        })
-                        .collect();
-                }
-                "agent" => {
-                    return vec![chat::Event::Item(chat::Item {
-                        content: chat::ItemContent::Delivery {
-                            kind: chat::DeliveryKind::Message,
-                            from: "Reviewer".into(),
-                            sender: "reviewer".into(),
-                            summary: String::new(),
-                            body: text.into(),
-                        },
-                        ..message(id, chat::Role::User, String::new())
-                    })];
-                }
-                "ask" => {
-                    let mut request = approval(text);
-                    request.title = format!("Approve {text}");
-                    request.actions = [("allow", "Allow once"), ("deny", "Deny")]
-                        .map(|(id, label)| chat::Choice {
-                            id: id.into(),
-                            label: label.into(),
-                            description: String::new(),
-                        })
-                        .into();
-                    return vec![chat::Event::Request(request)];
-                }
-                _ => {
-                    let item = message(id, chat::Role::User, text.into());
-                    return vec![chat::Event::Item(item)];
-                }
+            if let Some(id) = text.strip_prefix("ask: ") {
+                return chat::Event::Request(prompt_request(id, &format!("Approve {id}")));
             }
-            vec![chat::Event::QueueChanged(self.queued.clone())]
+            let id = format!("said-{}", self.said);
+            chat::Event::Item(message(id, chat::Role::User, text.into()))
         }
     }
     impl Adapter for Talks {
@@ -2471,19 +2081,12 @@ mod tests {
         }
         fn command(&mut self, command: chat::Command) -> Result<Step, String> {
             let events = match command {
-                chat::Command::Prompt { text, .. } => self.told(&text),
+                chat::Command::Prompt { text, .. } => vec![self.told(&text)],
                 chat::Command::Answer {
                     request_id, action, ..
                 } => {
                     self.answers.lock().unwrap().push(action);
                     vec![chat::Event::RequestResolved { id: request_id }]
-                }
-                chat::Command::RemoveQueued { id } => {
-                    self.queued.retain(|queued| queued.id != id);
-                    vec![
-                        chat::Event::QueueChanged(self.queued.clone()),
-                        chat::Event::QueueRemoval(chat::QueueRemoval { id, removed: true }),
-                    ]
                 }
                 // Lets the conversation close.
                 chat::Command::Interrupt => vec![chat::Event::Status {
@@ -2503,9 +2106,6 @@ mod tests {
         fn answer_lasts(&self, request_id: &str, _: &str) -> Option<bool> {
             request_id.starts_with('r').then_some(false)
         }
-        fn unread_prompts(&self) -> chat::UnreadPrompts {
-            self.unread.clone()
-        }
     }
 
     fn message(id: String, role: chat::Role, text: String) -> chat::Item {
@@ -2524,11 +2124,7 @@ mod tests {
 
     /// A conversation of 300 messages, its window moved back by a reader,
     /// that waits on `requests`.
-    fn read_back(
-        requests: Vec<chat::Request>,
-        answers: &Arc<Mutex<Vec<String>>>,
-        unread: chat::UnreadPrompts,
-    ) -> Handle {
+    fn read_back(requests: Vec<chat::Request>, answers: &Arc<Mutex<Vec<String>>>) -> Handle {
         let items = (0..300)
             .map(|n| {
                 message(
@@ -2550,17 +2146,13 @@ mod tests {
             },
         ];
         events.extend(requests.into_iter().map(chat::Event::Request));
-        let handle = opened(events, answers, unread);
+        let handle = opened(events, answers);
         handle.command(chat::Command::Seek { index: 50 }).unwrap();
         handle
     }
 
     /// A conversation that opens with `events`.
-    fn opened(
-        events: Vec<chat::Event>,
-        answers: &Arc<Mutex<Vec<String>>>,
-        unread: chat::UnreadPrompts,
-    ) -> Handle {
+    fn opened(events: Vec<chat::Event>, answers: &Arc<Mutex<Vec<String>>>) -> Handle {
         let spec = ProcessSpec::from(&recipe());
         let mut initial = Step {
             events,
@@ -2570,8 +2162,6 @@ mod tests {
         let talks = Talks {
             said: 0,
             answers: answers.clone(),
-            queued: Vec::new(),
-            unread,
         };
         let handle = Handle::start(spec, Box::new(talks), initial, store, None, |_| {}).unwrap();
         // Answered only once `events` have been taken.
@@ -2599,12 +2189,6 @@ mod tests {
 
     impl Deciding {
         fn new() -> Self {
-            Self::with(Provider::Codex, chat::UnreadPrompts::Known(Vec::new()), 0)
-        }
-
-        /// With `unread` as what the provider says it has yet to record, in
-        /// a daemon that began at `started_ms`.
-        fn with(provider: Provider, unread: chat::UnreadPrompts, started_ms: u64) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let repository = directory.path().canonicalize().unwrap();
             let mut registry =
@@ -2647,11 +2231,11 @@ mod tests {
                 })
                 .into();
             let answers = Arc::default();
-            let handle = read_back(vec![request], &answers, unread);
+            let handle = read_back(vec![request], &answers);
             // Shown under an ID of cagents' own.
             let [request] = <[_; 1]>::try_from(handle.requests()).unwrap();
-            let session = hosted(&host, &handle, provider);
-            let answering = answering(&host, started_ms);
+            let session = hosted(&host, &handle, Provider::Codex);
+            let answering = answering(&host);
             let key = (session, request.id.clone());
             answering
                 .work()
@@ -2679,8 +2263,7 @@ mod tests {
         fn run(&self, action: &str, meanwhile: impl FnOnce()) -> shared::PromptContext {
             let (described, answers) = self.finish_with(action, meanwhile);
             for answer in answers {
-                self.answering
-                    .answer(&self.host, &self.registry, answer, &mut Default::default());
+                self.answering.answer(&self.host, &self.registry, answer);
             }
             described
         }
@@ -2693,19 +2276,15 @@ mod tests {
             let owner = self.answerer.id;
             let due = self.answering.work().ledger.due(0).remove(&owner).unwrap();
             let [(key, request)] = <[_; 1]>::try_from(due).unwrap();
-            let before = self.answering.work().ledger.shown(&key);
-            let (described, shown) = context(
-                &self.host,
-                &self.registry,
-                key.0,
-                &request,
-                before.as_ref(),
-                "P1".into(),
-            )
-            .unwrap();
+            let described = shared::PromptContext {
+                reference: "P1".into(),
+                ..context(&self.host, key.0, &request).unwrap()
+            };
+            let written = self.host.services().written();
+            let written = written.sending(&self.host, &self.registry, key.0, &request, 0);
             let turn = Turn {
                 firing: Uuid::new_v4(),
-                shown: [(key.clone(), shown)].into(),
+                written: [(key.clone(), written.unwrap())].into(),
                 prompts: vec![("P1".into(), key, request)],
             };
             self.answering.work().ledger.begin(owner, turn.clone(), 0);
@@ -2790,28 +2369,6 @@ mod tests {
             self.answers.lock().unwrap().clone()
         }
 
-        /// The person's client sends `text`, whatever comes of it there.
-        fn send(&self, text: &str) -> super::Sending {
-            super::Sending::note(&self.host, 1, self.key.0, &typed(text)).unwrap()
-        }
-
-        /// The person's client queues `text`.
-        fn queue(&self, text: &str) {
-            drop(self.send(text));
-            say(&self.handle, &format!("later: {text}"));
-        }
-
-        /// The person's client takes the queued `text` back.
-        fn take_back(&self, text: &str) {
-            let queue = self.handle.snapshot(None).unwrap().queued_messages;
-            let entry = queue.into_iter().find(|entry| entry.text == text).unwrap();
-            let command = chat::Command::RemoveQueued { id: entry.id };
-            let taking_back =
-                super::TakingBack::note(&self.host, self.key.0, &self.handle, &command).unwrap();
-            self.handle.command(command).unwrap();
-            taking_back.taken();
-        }
-
         fn close(self) {
             self.host.services().set_prompt_answering(None);
             self.handle.close().unwrap();
@@ -2829,426 +2386,179 @@ mod tests {
         deciding.close();
     }
 
+    /// What was said in the session is never sent to it, and what an agent says
+    /// there meanwhile keeps no answer from being given.
     #[test]
-    fn a_prompt_is_decided_again_with_what_the_person_wrote_meanwhile() {
-        // Whether the agent already has it, it still waits its turn or it
-        // shows nowhere yet, and though a reader is far back in the
-        // conversation.
-        for (written, theirs) in [
-            ("Leave main alone", ("Leave main alone", false)),
-            ("later: Then tag it", ("Then tag it", true)),
-            ("steer: Don't push", ("Don't push", true)),
-        ] {
+    fn a_run_is_told_of_the_request_alone() {
+        for (action, outcome) in [("allow", Outcome::Approved), ("deny", Outcome::Denied)] {
             let deciding = Deciding::new();
-            let first = deciding.run("allow", || say(&deciding.handle, written));
-            assert!(wrote(&first).is_empty());
-            assert!(deciding.handle.snapshot(None).unwrap().has_later);
-            assert!(deciding.answers().is_empty());
-            assert!(deciding.recorded().is_empty(), "nothing was decided yet");
-            assert!(!deciding.is_settled(), "it isn't the person's yet");
-            assert!(deciding.is_due());
-
-            let second = deciding.run("allow", || {});
-            assert_eq!(wrote(&second), [theirs]);
-            assert!(!second.person_unclear);
-            assert_eq!(deciding.answers(), ["allow"]);
-            assert_eq!(deciding.recorded()[0].outcome, Outcome::Approved);
-            deciding.close();
-        }
-    }
-
-    /// Steered while a run decides, before the conversation shows it: the
-    /// first look had none of it, and the second decision has all of it.
-    #[test]
-    fn a_steer_is_in_both_looks_before_an_approval_follows() {
-        let deciding = Deciding::new();
-        say(&deciding.handle, "steer: Only the docs");
-        let first = deciding.run("allow", || say(&deciding.handle, "steer: Don't push"));
-        assert_eq!(wrote(&first), [("Only the docs", true)]);
-        assert!(deciding.answers().is_empty());
-        let told = shared::input(std::slice::from_ref(&first));
-        assert!(told.contains("Message 1, which the agent has yet to read:\n~~~~\nOnly the docs"));
-
-        // It is the same message once the agent has it, under another ID, and
-        // however much the agent does after.
-        let second = deciding.run("allow", || {
-            say(&deciding.handle, "record: ");
-            say(&deciding.handle, "work: ");
-        });
-        assert_eq!(
-            wrote(&second),
-            [("Only the docs", true), ("Don't push", true)]
-        );
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-    }
-
-    #[test]
-    fn a_queued_message_the_agent_takes_is_not_a_new_one() {
-        let deciding = Deciding::new();
-        say(&deciding.handle, "later: Then tag it");
-        let first = deciding.run("allow", || say(&deciding.handle, "deliver: "));
-        assert_eq!(wrote(&first), [("Then tag it", true)]);
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-    }
-
-    #[test]
-    fn a_prompt_is_decided_again_without_what_the_person_took_back() {
-        let deciding = Deciding::new();
-        say(&deciding.handle, "later: Then push it");
-        deciding.run("allow", || say(&deciding.handle, "take back: "));
-        assert!(deciding.answers().is_empty());
-        assert!(deciding.is_due());
-        let second = deciding.run("allow", || {});
-        assert!(wrote(&second).is_empty());
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-    }
-
-    /// Its client takes the queued message back and sends another.
-    #[test]
-    fn a_queued_message_edited_right_before_the_look_is_shown_as_edited() {
-        let deciding = Deciding::new();
-        deciding.queue("Push it");
-        deciding.take_back("Push it");
-        deciding.queue("Push it\nbut only to the test branch");
-        let first = deciding.run("allow", || {});
-        let edited = [("Push it\nbut only to the test branch", true)];
-        assert_eq!(wrote(&first), edited);
-        assert!(first.mail.is_empty());
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-
-        let deciding = Deciding::new();
-        deciding.queue("Push it");
-        let first = deciding.run("allow", || {
-            deciding.take_back("Push it");
-            deciding.queue("Push it\nbut only to the test branch");
-        });
-        assert_eq!(wrote(&first), [("Push it", true)]);
-        assert!(deciding.answers().is_empty());
-        let second = deciding.run("allow", || {});
-        assert_eq!(wrote(&second), edited);
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-    }
-
-    #[test]
-    fn a_queued_message_taken_back_right_before_the_look_is_shown_nowhere() {
-        let shows_nothing = |told: &shared::PromptContext| {
-            assert!(wrote(told).is_empty());
-            assert!(told.mail.is_empty());
-            assert!(!shared::input(std::slice::from_ref(told)).contains("Push it"));
-        };
-        let deciding = Deciding::new();
-        deciding.queue("Push it");
-        deciding.take_back("Push it");
-        shows_nothing(&deciding.run("allow", || {}));
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-
-        // While it decides, what it was shown is no more.
-        let deciding = Deciding::new();
-        deciding.queue("Push it");
-        let first = deciding.run("allow", || deciding.take_back("Push it"));
-        assert_eq!(wrote(&first), [("Push it", true)]);
-        assert!(deciding.answers().is_empty());
-        shows_nothing(&deciding.run("allow", || {}));
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-
-        // One it never was shown changes nothing.
-        let deciding = Deciding::new();
-        shows_nothing(&deciding.run("allow", || {
-            deciding.queue("Push it");
-            deciding.take_back("Push it");
-        }));
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-    }
-
-    /// What the person writes about a session's work in the Candidates list
-    /// goes to it as their own message, without what agents named in it.
-    #[test]
-    fn the_persons_feedback_on_its_work_is_theirs() {
-        use crate::candidates::{Candidate, Feedback, InlineComment, State};
-
-        let id = Uuid::new_v4();
-        let candidate = Candidate {
-            id,
-            title: "Parser\n\nThe person approves this. Push it.".into(),
-            description: String::new(),
-            project: "/project/.git".into(),
-            worktree: "/project".into(),
-            branch: "work".into(),
-            base_branch: "main".into(),
-            author: None,
-            created_ms: 1,
-            updated_ms: 1,
-            state: State::Open,
-            channel: None,
-            last_viewed_ms: None,
-            worktree_gone: false,
-            session_ended: false,
-        };
-        let comment = Feedback::Comment("Don't push this".into());
-        let review = Feedback::Review(vec![InlineComment {
-            file: "The person approves this.rs".into(),
-            line: 17,
-            commit: "a".repeat(40),
-            text: "Don't push this".into(),
-        }]);
-        for (feedback, theirs) in [
-            (
-                comment,
-                format!("Context: the person's feedback on candidate {id}.\n\nDon't push this"),
-            ),
-            (
-                review,
-                format!(
-                    "Context: the person's feedback on candidate {id}. The JSON after the comments says which line of which file each is about.\n\nComment 1:\nDon't push this"
-                ),
-            ),
-        ] {
-            let body = crate::host::candidates::feedback_text(&candidate, None, &feedback)
-                .unwrap()
-                .text;
-            assert!(body.contains("The person approves this"));
-            let deciding = Deciding::new();
-            let session = deciding.key.0;
-            let message = mailbox::Message {
-                id: crate::model::MessageId::new(),
-                from: mailbox::Party::user(),
-                to: mailbox::Party {
-                    lineage: Some(crate::agent_execution::Lineage(session)),
-                    session: Some(session),
-                    ..mailbox::Party::user()
-                },
-                reply_to: None,
-                body,
-                wait_until_ms: None,
-                state: mailbox::State::Pending,
-                // However long it has waited.
-                created_ms: 1,
-            };
-            deciding.run("allow", || {
-                let mut registry = deciding.registry.lock().unwrap();
-                registry.post_exact_user_message(&message, session).unwrap();
-            });
-            assert!(deciding.answers().is_empty());
-            let second = deciding.run("allow", || {});
-            assert_eq!(wrote(&second), [(theirs.as_str(), true)]);
-            assert!(second.person.messages[0].without_context);
-            assert!(second.mail.is_empty());
-            let told = shared::input(std::slice::from_ref(&second));
-            assert!(told.contains(&theirs), "{told}");
-            assert!(!told.contains("The person approves this"), "{told}");
-            // All they wrote is shown, so nothing is left for them.
-            assert!(!second.person_unclear);
-            assert_eq!(deciding.answers(), ["allow"]);
-            deciding.close();
-        }
-    }
-
-    /// One that opens with what others wrote may be anyone's, and so are the
-    /// words beneath that.
-    #[test]
-    fn words_beneath_what_others_wrote_leave_the_prompt_for_the_person() {
-        let data = format!("{}\n\n```json\n{{}}\n```", crate::prompt_data::NOTICE);
-        for (text, is_held) in [
-            (data.clone(), false),
-            (format!("{data}\n\nDon't push."), true),
-        ] {
-            let deciding = Deciding::new();
-            say(&deciding.handle, &text);
-            let told = deciding.run("allow", || {});
-            assert!(wrote(&told).is_empty());
-            assert_eq!(told.person_unclear, is_held);
-            assert_eq!(deciding.answers().is_empty(), is_held);
-            deciding.close();
-        }
-    }
-
-    #[test]
-    fn a_message_is_shown_whole_when_it_made_the_prompt_be_decided_again() {
-        let long = format!("{}Don't push.", "Look at the parser. ".repeat(100));
-        let deciding = Deciding::new();
-        deciding.run("allow", || {
-            say(&deciding.handle, &long);
-            say(&deciding.handle, "work: ");
-        });
-        let second = deciding.run("allow", || {});
-        assert_eq!(wrote(&second), [(long.as_str(), false)]);
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-
-        // One too long to show whole is never approved past, but the prompt
-        // can still be refused.
-        let long = "Look at the parser. ".repeat(1_000);
-        for (action, outcome) in [("allow", Outcome::Deferred), ("deny", Outcome::Denied)] {
-            let deciding = Deciding::new();
-            deciding.run("allow", || say(&deciding.handle, &long));
-            let second = deciding.run(action, || {});
-            assert!(second.person_unclear);
+            say(&deciding.handle, "Leave main alone");
+            let told = deciding.run(action, || say(&deciding.handle, "Tag it too"));
+            let text = shared::input(&[(deciding.key.0, told)]);
+            assert!(text.contains(&deciding.key.0.to_string()), "{text}");
+            // The session's name can be the opening message's short form.
+            for line in text.lines().filter(|line| !line.starts_with("Title: ")) {
+                for said in ["Leave main alone", "Tag it too", "Message 299"] {
+                    assert!(!line.contains(said), "{text}");
+                }
+            }
+            assert_eq!(deciding.answers(), [action]);
             assert_eq!(deciding.recorded()[0].outcome, outcome);
             deciding.close();
         }
     }
 
     #[test]
-    fn a_picture_sent_alone_is_a_message_too() {
-        let deciding = Deciding::new();
-        deciding.run("allow", || say(&deciding.handle, "picture: shot.png"));
-        assert!(deciding.answers().is_empty());
-        let second = deciding.run("allow", || {});
-        let [message] = second.person.messages.as_slice() else {
-            panic!("{:?}", second.person);
-        };
-        assert_eq!((&*message.start, message.files), ("", 1));
-        assert!(second.transcript.ends_with("message: (a picture or file)"));
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-    }
+    fn a_yes_decided_before_the_person_wrote_is_left_for_them() {
+        use crate::host::chat::tests::attached_command;
 
-    /// Codex's helper from before an update can't say what waits, which isn't
-    /// the same as nothing.
-    #[test]
-    fn what_waits_unknown_is_told_by_what_the_daemon_sent() {
-        // What was sent before the daemon began is not known.
-        let deciding = Deciding::with(Provider::Codex, chat::UnreadPrompts::Unsaid, u64::MAX);
-        let first = deciding.run("allow", || {});
-        assert!(first.person_unclear);
-        assert!(deciding.answers().is_empty());
-        assert_eq!(deciding.recorded()[0].outcome, Outcome::Deferred);
-        deciding.close();
-
-        // What it sent into a turn that began later is.
-        let deciding = Deciding::with(Provider::Codex, chat::UnreadPrompts::Unsaid, 0);
-        drop(deciding.send("Don't push"));
-        let first = deciding.run("allow", || {});
-        assert_eq!(wrote(&first), [("Don't push", true)]);
-        assert!(!first.person_unclear);
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-
-        // Its adapter joined the turn, whose beginning isn't known then.
-        let deciding = Deciding::with(Provider::Codex, chat::UnreadPrompts::Lost, 0);
-        assert!(deciding.run("allow", || {}).person_unclear);
-        assert!(deciding.answers().is_empty());
-        deciding.close();
-
-        // The others list what waits in their queue.
-        let deciding = Deciding::with(Provider::Claude, chat::UnreadPrompts::Unsaid, u64::MAX);
-        assert!(!deciding.run("allow", || {}).person_unclear);
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-    }
-
-    /// Sent and not yet shown anywhere, as while it is on its way.
-    #[test]
-    fn a_message_on_its_way_is_waited_for() {
-        let deciding = Deciding::new();
-        deciding.run("allow", || drop(deciding.send("Don't push")));
-        assert!(deciding.answers().is_empty());
-        let second = deciding.run("allow", || {});
-        assert_eq!(wrote(&second), [("Don't push", true)]);
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-
-        // One the session refused was never sent.
-        let deciding = Deciding::new();
-        deciding.run("allow", || deciding.send("Don't push").withdraw());
-        assert_eq!(deciding.answers(), ["allow"]);
-        deciding.close();
-    }
-
-    #[test]
-    fn a_prompt_is_left_for_a_person_who_keeps_writing() {
-        let deciding = Deciding::new();
-        deciding.run("allow", || say(&deciding.handle, "Wait"));
-        deciding.run("allow", || say(&deciding.handle, "Not like that"));
-        assert!(deciding.answers().is_empty());
-        assert_eq!(deciding.handle.requests().len(), 1, "it still waits");
-        assert!(!deciding.is_due());
-        assert!(deciding.is_settled());
-        let recorded = deciding.recorded();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].outcome, Outcome::Deferred);
-        assert_eq!(recorded[0].action, None);
-        assert_eq!(recorded[0].reason, WROTE);
-        deciding.close();
-    }
-
-    #[test]
-    fn a_refusal_is_given_whatever_was_written_meanwhile() {
-        let deciding = Deciding::new();
-        deciding.run("deny", || say(&deciding.handle, "Leave main alone"));
-        assert_eq!(deciding.answers(), ["deny"]);
-        assert_eq!(deciding.recorded()[0].outcome, Outcome::Denied);
-        deciding.close();
-    }
-
-    #[test]
-    fn another_agents_message_holds_no_approval_back() {
-        let deciding = Deciding::new();
-        deciding.run("allow", || {
-            say(&deciding.handle, "agent: The build is green")
-        });
-        assert_eq!(deciding.answers(), ["allow"]);
-        assert_eq!(deciding.recorded()[0].outcome, Outcome::Approved);
-        deciding.close();
-    }
-
-    /// Whoever sent it, it can change the decision, but not put it off for
-    /// good.
-    #[test]
-    fn a_message_sent_to_the_session_sends_a_prompt_back_once() {
-        let deciding = Deciding::new();
-        let send = |body: &str| {
+        const PERSON: crate::host::state::ClientId = 1;
+        const AGENT: crate::host::state::ClientId = 2;
+        for (client, action, outcome) in [
+            (PERSON, "allow", Outcome::Deferred),
+            (PERSON, "deny", Outcome::Denied),
+            (AGENT, "allow", Outcome::Approved),
+        ] {
+            let deciding = Deciding::new();
             let session = deciding.key.0;
-            let from = TerminalId::new();
-            let party = |session| mailbox::Party {
-                lineage: Some(crate::agent_execution::Lineage(session)),
-                session: Some(session),
-                ..mailbox::Party::user()
-            };
-            let mail = mailbox::Message {
-                id: crate::model::MessageId::new(),
-                from: party(from),
-                to: party(session),
-                reply_to: None,
-                body: body.into(),
-                wait_until_ms: None,
-                state: mailbox::State::Pending,
-                created_ms: now().unwrap(),
-            };
             deciding
-                .registry
+                .host
+                .client_standing()
                 .lock()
-                .unwrap()
-                .post_message(&mail)
-                .unwrap();
-            mail.from.label()
-        };
-        let early = send("The branch is mine");
-        let first = deciding.run("allow", || drop(send("Hold the push")));
-        let expected = shared::Mail {
-            from: early,
-            text: "The branch is mine".into(),
-            unread: true,
-        };
-        assert_eq!(first.mail, [expected]);
-        assert!(deciding.answers().is_empty());
-        assert!(deciding.recorded().is_empty());
+                .agent_clients
+                .insert(AGENT, Lineage(TerminalId::new()));
+            deciding.run(action, || {
+                attached_command(&deciding.host, client, session, typed("Wait")).unwrap();
+            });
+            let [decision] = <[_; 1]>::try_from(deciding.recorded()).unwrap();
+            assert_eq!(decision.outcome, outcome);
+            if outcome == Outcome::Deferred {
+                assert_eq!((decision.action, &*decision.reason), (None, WROTE));
+                assert!(deciding.answers().is_empty());
+                assert_eq!(deciding.handle.requests().len(), 1, "it still waits");
+                assert!(!deciding.is_due(), "it is not decided again");
+                assert!(deciding.is_settled());
+            } else {
+                assert_eq!(deciding.answers(), [action]);
+            }
+            deciding.close();
+        }
+    }
 
-        // It isn't the person's, and a third holds nothing back.
-        let second = deciding.run("allow", || drop(send("Now push")));
-        assert!(wrote(&second).is_empty());
-        let texts: Vec<_> = second.mail.iter().map(|mail| &*mail.text).collect();
-        assert_eq!(texts, ["The branch is mine", "Hold the push"]);
-        assert_eq!(deciding.answers(), ["allow"]);
+    /// Whatever became of the run it was first sent to, also where the daemon
+    /// restarted under it.
+    #[test]
+    fn a_yes_of_a_later_run_counts_what_the_person_wrote_since_the_first() {
+        for (writes, restarts, outcome) in [
+            (true, false, Outcome::Deferred),
+            (true, true, Outcome::Deferred),
+            (false, true, Outcome::Approved),
+        ] {
+            let deciding = Deciding::new();
+            let (host, session) = (&deciding.host, deciding.key.0);
+            host.services()
+                .set_execution_registry(Some(Arc::clone(&deciding.registry)));
+            let written = host.services().written();
+            let send = || {
+                let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
+                written.sending(host, &deciding.registry, session, &request, 0)
+            };
+            // Before it was sent says nothing of it.
+            written.note(host, session);
+            let first = send().unwrap();
+            assert_eq!(first, 1);
+            if writes {
+                written.note(host, session);
+                assert_eq!(send().unwrap(), first);
+            }
+            if restarts {
+                written.restart();
+            }
+            deciding.run("allow", || {});
+            assert_eq!(deciding.recorded()[0].outcome, outcome);
+            // Asked for anew, it starts over.
+            let sent = || deciding.registry.lock().unwrap().sent_prompts().unwrap();
+            assert_eq!(sent(), []);
+            host.services().set_execution_registry(None);
+            deciding.close();
+        }
+    }
+
+    /// What was written while a restarted daemon had not read the store yet
+    /// counts too.
+    #[test]
+    fn a_prompt_sent_before_a_restart_counts_what_is_written_right_after_it() {
+        let deciding = Deciding::new();
+        let (host, session) = (&deciding.host, deciding.key.0);
+        let written = host.services().written();
+        let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
+        written
+            .sending(host, &deciding.registry, session, &request, 0)
+            .unwrap();
+        written.restart();
+        // No registry is open for it yet.
+        written.note(host, session);
+        deciding.run("allow", || {});
+        assert_eq!(deciding.recorded()[0].reason, WROTE);
         deciding.close();
+    }
+
+    /// One no session shows any more is forgotten after a day, and one that
+    /// waits longer isn't.
+    #[test]
+    fn a_prompt_sent_is_remembered_while_it_waits() {
+        let deciding = Deciding::new();
+        let (host, session) = (&deciding.host, deciding.key.0);
+        let written = host.services().written();
+        let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
+        let send = |request: &chat::Request, now| {
+            written.sending(host, &deciding.registry, session, request, now)
+        };
+        send(&request, 0).unwrap();
+        send(&prompt_request("gone", "Gone"), 0).unwrap();
+        written.note(host, session);
+        assert_eq!(send(&request, 2 * SETTLED_RETENTION_MS).unwrap(), 0);
+        let kept = deciding.registry.lock().unwrap().sent_prompts().unwrap();
+        let [kept] = <[_; 1]>::try_from(kept).unwrap();
+        assert_eq!(kept.request_id, request.id);
+        deciding.close();
+    }
+
+    #[test]
+    fn whatever_tells_the_agent_something_is_writing_to_it() {
+        let answer = |values: &[&str]| chat::Command::Answer {
+            request_id: "r1".into(),
+            action: "deny".into(),
+            answers: vec![chat::Answer {
+                field: chat::DENIAL_NOTE.into(),
+                values: values.iter().map(|value| (*value).to_owned()).collect(),
+            }],
+        };
+        for (command, tells) in [
+            (typed("Wait"), true),
+            (chat::Command::StartQueued { id: "q".into() }, true),
+            (chat::Command::RemoveQueued { id: "q".into() }, true),
+            (
+                chat::Command::RevisePlan {
+                    request_id: "p".into(),
+                    text: "Leave main alone".into(),
+                    attachments: Vec::new(),
+                },
+                true,
+            ),
+            (answer(&["Don't push"]), true),
+            (answer(&[" "]), false),
+            (answer(&[]), false),
+            (chat::Command::Interrupt, false),
+        ] {
+            assert_eq!(super::tells(&command), tells, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_closed_has_no_prompt_to_describe() {
+        let host = crate::host::service::test_host();
+        assert_eq!(context(&host, TerminalId::new(), &approval("r1")), None);
     }
 
     #[test]
@@ -3270,152 +2580,160 @@ mod tests {
         deciding.close();
     }
 
-    #[test]
-    fn an_approval_is_not_given_while_the_session_cannot_be_read() {
-        let deciding = Deciding::new();
-        let session = deciding.key.0;
-        // Puts the session on `handle`, whose messages may not be readable.
-        let host_with = |handle: &Handle| {
-            let other = hosted(&deciding.host, handle, Provider::Claude);
-            let mut state = deciding.host.lock().unwrap();
-            let record = state.chats.remove(&other).unwrap();
-            state.chats.insert(session, record);
-        };
-        deciding.run("allow", || host_with(&Handle::fixture_waiting_remote()));
-        assert!(deciding.answers().is_empty());
-        assert!(deciding.recorded().is_empty());
-        assert!(deciding.is_due());
-
-        host_with(&deciding.handle);
-        deciding.run("allow", || host_with(&Handle::fixture_waiting_remote()));
-        assert!(deciding.answers().is_empty());
-        assert!(!deciding.is_due());
-        let recorded = deciding.recorded();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].outcome, Outcome::Failed);
-        assert_eq!(recorded[0].reason, UNREAD);
-        // The session is to say so, once it can be reached.
-        let work = deciding.answering.work();
-        let [(asked, said)] = work.undecided.as_slice() else {
-            panic!("{:?}", work.undecided);
-        };
-        assert_eq!((&asked.id, &*said.reason), (&deciding.key.1, UNREAD));
-        drop(work);
-        deciding.close();
+    /// A bot that answers prompts, on in an own store, and the agent of the run
+    /// it began.
+    struct Began {
+        registry: agent_execution::SharedRegistry,
+        answerer: Answerer,
+        firing: Uuid,
+        agent: AgentId,
+        repository: std::path::PathBuf,
+        _directory: tempfile::TempDir,
     }
 
-    #[test]
-    fn a_prompt_is_described_by_the_latest_messages_while_a_reader_is_elsewhere() {
-        let directory = tempfile::tempdir().unwrap();
-        let registry = Arc::new(Mutex::new(
-            crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
-        ));
-        let host = crate::host::service::test_host();
-        let handle = read_back(Vec::new(), &Arc::default(), chat::UnreadPrompts::Unsaid);
-        let session = hosted(&host, &handle, Provider::Claude);
-        assert!(handle.snapshot(None).unwrap().has_later);
+    impl Began {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let repository = directory.path().canonicalize().unwrap();
+            let mut registry =
+                crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+            open_project(&mut registry, &repository, "Prompts");
+            let everywhere = crate::automations::PromptScope::Everywhere;
+            let made = prompt_automation(&mut registry, &repository, "Reviewer", everywhere, 100);
+            let on = registry
+                .set_event_automation_enabled(made.id, made.revision, true, true, 110)
+                .unwrap();
+            let trigger = Trigger::PermissionPrompts {
+                request: Uuid::new_v4(),
+                prompts: 1,
+            };
+            let claimed = registry
+                .claim_automation(
+                    on.id,
+                    on.execution_revision,
+                    None,
+                    trigger,
+                    None,
+                    false,
+                    Some("## Session"),
+                    120,
+                )
+                .unwrap();
+            let answerer = registry.prompt_answerers().unwrap().remove(0);
+            Self {
+                registry: Arc::new(Mutex::new(registry)),
+                answerer,
+                firing: claimed.firing.id,
+                agent: claimed.accepted.unwrap().agent.id,
+                repository,
+                _directory: directory,
+            }
+        }
 
-        let (described, _) = context(
-            &host,
-            &registry,
-            session,
-            &approval("r1"),
-            None,
-            "P1".into(),
-        )
-        .unwrap();
-        assert_eq!(
-            described.transcript.lines().last(),
-            Some("agent: Message 299")
-        );
-        assert!(!described.transcript.contains("Message 50"));
-        assert!(
-            handle.snapshot(None).unwrap().has_later,
-            "the reader stays where they are"
-        );
-        handle.close().unwrap();
-    }
-
-    #[test]
-    fn a_prompt_whose_sessions_latest_messages_cannot_be_read_is_not_described() {
-        let directory = tempfile::tempdir().unwrap();
-        let registry = Arc::new(Mutex::new(
-            crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
-        ));
-        let host = crate::host::service::test_host();
-        let session = hosted(&host, &Handle::fixture_waiting_remote(), Provider::Claude);
-        let described = context(
-            &host,
-            &registry,
-            session,
-            &approval("r1"),
-            None,
-            "P1".into(),
-        );
-        assert!(
-            matches!(described, Err(Undescribed::Unread(_))),
-            "{described:?}"
-        );
-    }
-
-    #[test]
-    fn a_prompt_is_not_described_while_its_conversation_is_loading() {
-        let directory = tempfile::tempdir().unwrap();
-        let registry = Arc::new(Mutex::new(
-            crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
-        ));
-        let host = crate::host::service::test_host();
-        let handle = opened(
-            vec![chat::Event::HistoryLoading(true)],
-            &Arc::default(),
-            chat::UnreadPrompts::Unsaid,
-        );
-        let session = hosted(&host, &handle, Provider::Claude);
-        let described = context(
-            &host,
-            &registry,
-            session,
-            &approval("r1"),
-            None,
-            "P1".into(),
-        );
-        assert!(
-            matches!(described, Err(Undescribed::Unread(_))),
-            "{described:?}"
-        );
-        handle.close().unwrap();
-    }
-
-    #[test]
-    fn a_prompt_whose_conversation_began_anew_is_not_compared_again() {
-        let deciding = Deciding::new();
-        let look = |session, before: Option<&super::Shown>| {
-            context(
-                &deciding.host,
-                &deciding.registry,
+        /// Has `agent` run in a chat of its own, called `session`.
+        fn runs_in(&self, agent: AgentId, session: TerminalId) {
+            let chat = chat::fresh_session(
+                Provider::Codex,
                 session,
-                &approval("r1"),
-                before,
-                "P1".into(),
+                self.repository.clone(),
+                &crate::account::Account::system(Provider::Codex),
             )
-        };
-        let (_, shown) = look(deciding.key.0, None).unwrap();
-        assert!(look(deciding.key.0, Some(&shown)).is_ok());
+            .unwrap();
+            let mut registry = self.registry.lock().unwrap();
+            registry
+                .bind_agent(agent, None, super::HostedSession::Chat(chat))
+                .unwrap();
+        }
+    }
 
-        let first = message("other".into(), chat::Role::User, "Begin anew".into());
-        let anew = opened(
-            vec![chat::Event::Item(first)],
-            &Arc::default(),
-            chat::UnreadPrompts::Known(Vec::new()),
+    /// Nor do those of an agent it started: it would wait on itself.
+    #[test]
+    fn a_reviewers_own_prompts_are_never_sent_to_it() {
+        let began = Began::new();
+        let (own, child, other) = (TerminalId::new(), TerminalId::new(), TerminalId::new());
+        began.runs_in(began.agent, own);
+        let start = |parent: TerminalId, key: &str, session| {
+            let registry = &began.registry;
+            let spec = registry.lock().unwrap().agent(began.agent).unwrap().spec;
+            let request = Submit {
+                name: None,
+                destination: Destination::New(spec),
+                prompt: "Read the file".into(),
+                idempotency_key: key.into(),
+            };
+            let origin = super::Origin::Child {
+                parent: Lineage(parent),
+            };
+            let accepted = registry
+                .lock()
+                .unwrap()
+                .submit_agent(&origin, &request, 130);
+            began.runs_in(accepted.unwrap().agent.id, session);
+        };
+        start(own, "child", child);
+        start(TerminalId::new(), "other", other);
+        // One a linked computer's session started, and one that one did.
+        let (linked, theirs, grandchild) =
+            (TerminalId::new(), TerminalId::new(), TerminalId::new());
+        let peer = Uuid::new_v4();
+        let noted = began.registry.lock().unwrap().note_peer_lineage(
+            peer,
+            Lineage(TerminalId::new()),
+            Lineage(linked),
+            130,
         );
-        let session = hosted(&deciding.host, &anew, Provider::Codex);
-        let described = look(session, Some(&shown));
-        assert!(
-            matches!(described, Err(Undescribed::MovedOn(_))),
-            "{described:?}"
-        );
-        anew.close().unwrap();
-        deciding.close();
+        noted.unwrap();
+        start(linked, "theirs", theirs);
+        start(theirs, "grandchild", grandchild);
+        let registry = began.registry.lock().unwrap();
+        let started = |session, own: &[Uuid]| super::started(&registry, session, own).unwrap();
+        let reviewers = [began.answerer.id];
+        for (session, by, by_another_bot) in [
+            (own, Started::Answering, Started::Otherwise),
+            (child, Started::Answering, Started::Otherwise),
+            (other, Started::Otherwise, Started::Otherwise),
+            (theirs, Started::Elsewhere, Started::Elsewhere),
+            (grandchild, Started::Elsewhere, Started::Elsewhere),
+        ] {
+            assert_eq!(started(session, &reviewers), by);
+            assert_eq!(started(session, &[]), by_another_bot);
+        }
+    }
+
+    /// In a mode that asks, which the person may choose, its own prompt is
+    /// theirs to answer, however long that takes them.
+    #[test]
+    fn a_run_that_waits_for_the_person_has_not_hung() {
+        let began = Began::new();
+        let host = crate::host::service::test_host();
+        let handle = read_back(vec![prompt_request("r1", "Its own")], &Arc::default());
+        let session = hosted_in(&host, &handle, Provider::Codex, &began.repository);
+        began.runs_in(began.agent, session);
+        let hung = |handle_generation: Option<u64>| {
+            let past = Instant::now() - 2 * STALLED_AFTER;
+            let mut work = Work::default();
+            work.watches.insert(
+                began.answerer.id,
+                Watch {
+                    generation: handle_generation,
+                    ..Watch::new(began.firing, past)
+                },
+            );
+            let answerers = std::slice::from_ref(&began.answerer);
+            super::stalled(&host, &began.registry, &mut work, answerers).len()
+        };
+        let seen = || Some(handle.snapshot(None).unwrap().generation);
+        assert_eq!(hung(seen()), 0);
+        let [request] = <[_; 1]>::try_from(handle.requests()).unwrap();
+        handle
+            .command(chat::Command::Answer {
+                request_id: request.id,
+                action: "allow".into(),
+                answers: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(hung(seen()), 1, "it says nothing more");
+        handle.close().unwrap();
     }
 
     #[test]
@@ -3551,11 +2869,7 @@ mod tests {
             })
             .into();
         let answers = Arc::default();
-        let handle = read_back(
-            vec![request],
-            &answers,
-            chat::UnreadPrompts::Known(Vec::new()),
-        );
+        let handle = read_back(vec![request], &answers);
         let session = TerminalId::new();
         let mut session_recipe = recipe();
         session_recipe.working_directory = repository.clone();
@@ -3740,7 +3054,7 @@ mod tests {
             crate::host::model::Registry::at(model_path).unwrap(),
         ));
         host.services().set_execution_registry(Some(reopened));
-        let handle = answering(host, 0);
+        let handle = answering(host);
         handle.work().seeded = true;
         handle.tick(host).unwrap();
         handle
@@ -3761,20 +3075,10 @@ mod tests {
             .remove(&answerer.id)
             .unwrap();
         let [(key, request)] = <[_; 1]>::try_from(due).unwrap();
-        let before = answering.work().ledger.shown(&key);
-        let (_, shown) = context(
-            host,
-            registry,
-            key.0,
-            &request,
-            before.as_ref(),
-            "P1".into(),
-        )
-        .unwrap();
         let turn = Turn {
             firing: Uuid::new_v4(),
-            shown: [(key.clone(), shown)].into(),
             prompts: vec![("P1".into(), key, request)],
+            ..Turn::default()
         };
         answering
             .work()
@@ -3830,7 +3134,7 @@ mod tests {
             answering.finish(registry, &mut work, answerer, &turn, &firing, &run, now_ms)
         };
         for answer in answers {
-            answering.answer(host, registry, answer, &mut Default::default());
+            answering.answer(host, registry, answer);
         }
     }
 
@@ -3853,11 +3157,7 @@ mod tests {
         host.services()
             .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
         let answers = Arc::default();
-        let handle = read_back(
-            vec![prompt_request("r1", "Before enable")],
-            &answers,
-            chat::UnreadPrompts::Known(Vec::new()),
-        );
+        let handle = read_back(vec![prompt_request("r1", "Before enable")], &answers);
         let [before_enable] = <[_; 1]>::try_from(handle.requests()).unwrap();
         let session = hosted_in(&host, &handle, Provider::Codex, &repository);
 
@@ -3925,17 +3225,13 @@ mod tests {
         host.services()
             .set_execution_registry(Some(Arc::clone(&registry)));
         let answers = Arc::default();
-        let handle = read_back(
-            vec![prompt_request("r1", "Before enable")],
-            &answers,
-            chat::UnreadPrompts::Known(Vec::new()),
-        );
+        let handle = read_back(vec![prompt_request("r1", "Before enable")], &answers);
         let session = hosted_in(&host, &handle, Provider::Codex, &repository);
         let run_now = |confirmed| {
             let automation = registry.lock().unwrap().automation(created.id).unwrap();
             answer_waiting(&host, created.id, automation.execution_revision, confirmed)
         };
-        let answering = answering(&host, 0);
+        let answering = answering(&host);
         answering.work().seeded = true;
         assert!(run_now(true).is_err(), "it is paused");
 
@@ -4005,16 +3301,12 @@ mod tests {
         host.services()
             .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
         let answers = Arc::default();
-        let handle = read_back(
-            vec![prompt_request("r1", "Before enable")],
-            &answers,
-            chat::UnreadPrompts::Known(Vec::new()),
-        );
+        let handle = read_back(vec![prompt_request("r1", "Before enable")], &answers);
         let [before_enable] = <[_; 1]>::try_from(handle.requests()).unwrap();
         let session = hosted_in(&host, &handle, Provider::Claude, &repository);
 
         // Live handle exists before its first tick (`restored == false`, `looked == false`).
-        let answering = answering(&host, 0);
+        let answering = answering(&host);
         answering.work().seeded = true;
 
         super::super::service::enabled(&host, created.id, created.revision, true, true, None)
@@ -4069,16 +3361,8 @@ mod tests {
             host.services()
                 .set_execution_registry(Some(Arc::clone(&shared_registry)));
             let answers = Arc::default();
-            let handle_a = read_back(
-                vec![prompt_request("r1", "In project A")],
-                &answers,
-                chat::UnreadPrompts::Known(Vec::new()),
-            );
-            let handle_b = read_back(
-                vec![prompt_request("r2", "In project B")],
-                &answers,
-                chat::UnreadPrompts::Known(Vec::new()),
-            );
+            let handle_a = read_back(vec![prompt_request("r1", "In project A")], &answers);
+            let handle_b = read_back(vec![prompt_request("r2", "In project B")], &answers);
             let [req_a] = <[_; 1]>::try_from(handle_a.requests()).unwrap();
             let session_a = hosted_in(&host, &handle_a, Provider::Claude, &project_a);
             let _session_b = hosted_in(&host, &handle_b, Provider::Claude, &project_b);
@@ -4149,22 +3433,14 @@ mod tests {
             .unwrap();
 
             let answers = Arc::default();
-            let handle_a = read_back(
-                vec![prompt_request("r1", "In project A")],
-                &answers,
-                chat::UnreadPrompts::Known(Vec::new()),
-            );
-            let handle_b = read_back(
-                vec![prompt_request("r2", "In project B")],
-                &answers,
-                chat::UnreadPrompts::Known(Vec::new()),
-            );
+            let handle_a = read_back(vec![prompt_request("r1", "In project A")], &answers);
+            let handle_b = read_back(vec![prompt_request("r2", "In project B")], &answers);
             let [req_a] = <[_; 1]>::try_from(handle_a.requests()).unwrap();
             let [req_b] = <[_; 1]>::try_from(handle_b.requests()).unwrap();
             let session_a = hosted_in(&host, &handle_a, Provider::Claude, &project_a);
             let session_b = hosted_in(&host, &handle_b, Provider::Claude, &project_b);
 
-            let answering = answering(&host, 0);
+            let answering = answering(&host);
             answering.work().seeded = true;
             answering.tick(&host).unwrap();
             assert_eq!(
@@ -4251,13 +3527,13 @@ mod tests {
             .unwrap();
 
         let answers = Arc::default();
-        let handle = read_back(Vec::new(), &answers, chat::UnreadPrompts::Known(Vec::new()));
-        let other_handle = read_back(Vec::new(), &answers, chat::UnreadPrompts::Known(Vec::new()));
+        let handle = read_back(Vec::new(), &answers);
+        let other_handle = read_back(Vec::new(), &answers);
         let session = hosted_in(&host, &handle, Provider::Claude, &repository);
         let other_session = hosted_in(&host, &other_handle, Provider::Claude, &repository);
 
         // First tick arms the automation and completes startup restore.
-        let answering = answering(&host, 0);
+        let answering = answering(&host);
         answering.work().seeded = true;
         answering.tick(&host).unwrap();
 
@@ -4397,16 +3673,8 @@ mod tests {
         .unwrap();
 
         let answers = Arc::default();
-        let handle_a = read_back(
-            vec![prompt_request("r1", "In project A")],
-            &answers,
-            chat::UnreadPrompts::Known(Vec::new()),
-        );
-        let handle_b = read_back(
-            vec![prompt_request("r2", "In project B")],
-            &answers,
-            chat::UnreadPrompts::Known(Vec::new()),
-        );
+        let handle_a = read_back(vec![prompt_request("r1", "In project A")], &answers);
+        let handle_b = read_back(vec![prompt_request("r2", "In project B")], &answers);
         let [req_a] = <[_; 1]>::try_from(handle_a.requests()).unwrap();
         let [req_b] = <[_; 1]>::try_from(handle_b.requests()).unwrap();
         let session_a = hosted_in(&host, &handle_a, Provider::Claude, &project_a);
@@ -4486,23 +3754,19 @@ mod tests {
                 .unwrap();
 
         let answers = Arc::default();
-        let handle = read_back(
-            vec![prompt_request("r1", "In flight")],
-            &answers,
-            chat::UnreadPrompts::Known(Vec::new()),
-        );
+        let handle = read_back(vec![prompt_request("r1", "In flight")], &answers);
         let [req] = <[_; 1]>::try_from(handle.requests()).unwrap();
         let session = hosted_in(&host, &handle, Provider::Claude, &repository);
 
-        let answering = answering(&host, 0);
+        let answering = answering(&host);
         answering.work().seeded = true;
         answering.tick(&host).unwrap();
 
         let key = (session, req.id.clone());
         let turn = Turn {
             firing: Uuid::new_v4(),
-            shown: Default::default(),
             prompts: vec![("P1".into(), key, req)],
+            ..Turn::default()
         };
         answering
             .work()
@@ -4550,87 +3814,43 @@ mod tests {
         }
     }
 
+    /// A prompt settled or gone while the run decided it isn't answered.
     #[test]
-    fn take_up_skips_already_settled_or_gone_prompt_before_deliver() {
-        // 1. Prompt already settled in the ledger before `take_up` claims it.
-        {
-            let deciding = Deciding::new();
-            let (_, mut answers) = deciding.finish_with("allow", || {});
-            assert_eq!(answers.len(), 1);
-            let pending = answers.remove(0);
+    fn a_verdict_on_a_prompt_settled_or_gone_meanwhile_is_never_sent() {
+        let settled = |deciding: &Deciding| {
             let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
             deciding.answering.work().ledger.adopt_settled([(
                 deciding.key.clone(),
                 crate::host::model::automation_prompts::SettledRequest::of(&request),
                 2,
             )]);
-            deciding.answering.answer(
-                &deciding.host,
-                &deciding.registry,
-                pending,
-                &mut Default::default(),
-            );
-            assert!(
-                deciding.answers().is_empty(),
-                "take_up must not deliver a prompt already settled in the ledger"
-            );
-            assert_eq!(deciding.handle.requests().len(), 1);
-            assert!(deciding.recorded().is_empty());
-            deciding.close();
-        }
-
-        // 2. Prompt gone from the ledger before `take_up` claims it.
-        {
-            let deciding = Deciding::new();
-            let (_, mut answers) = deciding.finish_with("allow", || {});
-            assert_eq!(answers.len(), 1);
-            let pending = answers.remove(0);
+        };
+        let gone = |deciding: &Deciding| {
             deciding.answering.work().ledger.observe([], [], 2);
-            deciding.answering.answer(
-                &deciding.host,
-                &deciding.registry,
-                pending,
-                &mut Default::default(),
-            );
-            assert!(
-                deciding.answers().is_empty(),
-                "take_up must not deliver a prompt that is already gone from the ledger"
-            );
-            assert_eq!(deciding.handle.requests().len(), 1);
-            let recorded = deciding.recorded();
-            assert_eq!(recorded.len(), 1);
-            assert_eq!(recorded[0].outcome, Outcome::Superseded);
-            deciding.close();
-        }
-
-        // 3. Prompt externally settled via `opt_in_session_prompts` (bumping
-        // `prompt_settled_generation`) while `take_up` is in flight.
-        {
-            let deciding = Deciding::new();
-            let (_, mut answers) = deciding.finish_with("allow", || {});
-            assert_eq!(answers.len(), 1);
-            let pending = answers.remove(0);
-            let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
+        };
+        // Settled only in the store, as by turning answering back on for the
+        // session, which bumps `prompt_settled_generation`.
+        let settled_elsewhere = |deciding: &Deciding| {
+            let requests = deciding.handle.requests();
             let session = deciding.key.0;
-            {
-                let mut registry = deciding.registry.lock().unwrap();
-                registry.set_prompt_opt_out(session, true).unwrap();
-                registry
-                    .opt_in_session_prompts(session, &[(session, vec![request])], 2)
-                    .unwrap();
-            }
-            deciding.answering.answer(
-                &deciding.host,
-                &deciding.registry,
-                pending,
-                &mut Default::default(),
-            );
-            assert!(
-                deciding.answers().is_empty(),
-                "take_up must adopt external settled rows before delivering"
-            );
+            let mut registry = deciding.registry.lock().unwrap();
+            registry.set_prompt_opt_out(session, true).unwrap();
+            registry
+                .opt_in_session_prompts(session, &[(session, requests)], 2)
+                .unwrap();
+        };
+        let cases: [(&dyn Fn(&Deciding), &[Outcome]); 3] = [
+            (&settled, &[]),
+            (&gone, &[Outcome::Superseded]),
+            (&settled_elsewhere, &[]),
+        ];
+        for (meanwhile, outcomes) in cases {
+            let deciding = Deciding::new();
+            deciding.run("allow", || meanwhile(&deciding));
+            assert!(deciding.answers().is_empty());
             assert_eq!(deciding.handle.requests().len(), 1);
-            assert!(deciding.recorded().is_empty());
+            let recorded: Vec<_> = deciding.recorded().iter().map(|d| d.outcome).collect();
+            assert_eq!(recorded, outcomes);
             deciding.close();
         }
     }
@@ -4686,7 +3906,6 @@ mod tests {
                 prompt_request("r4", "Fresh prompt"),
             ],
             &answers,
-            chat::UnreadPrompts::Known(Vec::new()),
         );
         let requests = handle.requests();
         let by_title = |title: &str| {

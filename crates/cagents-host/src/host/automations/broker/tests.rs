@@ -162,9 +162,7 @@ fn an_unsent_prompt_answering_firing_is_skipped_while_launching_and_failed_once_
         scope: crate::automations::PromptScope::Everywhere,
     };
     definition.agent.provider = crate::agent::Provider::Codex;
-    definition.agent.permission_mode =
-        crate::automations::prompts::read_only_mode(crate::agent::Provider::Codex)
-            .map(str::to_owned);
+    definition.agent.permission_mode = Some("never/read-only".into());
     definition.precheck = None;
     let automation = {
         let mut registry = handle.0.registry.lock().unwrap();
@@ -5099,7 +5097,7 @@ fn only_a_trigger_command_that_is_clearly_broken_says_so() {
 
 #[test]
 fn what_a_trigger_brings_goes_into_the_prompt_as_data() {
-    use crate::prompt_data::{HOSTILE, NOTICE, split};
+    use crate::prompt_data::{HOSTILE, TRIGGER_NOTICE, split};
 
     let told = |input: &str, source: &str| {
         format_external_trigger(Some(&crate::automations::ExternalTrigger {
@@ -5112,7 +5110,7 @@ fn what_a_trigger_brings_goes_into_the_prompt_as_data() {
     for hostile in HOSTILE {
         let prompt = told(hostile, "Command · poll");
         let (words, values) = split(&prompt);
-        assert_eq!(words, format!("{TRIGGERED}\n\n{NOTICE}\n\n[data]"));
+        assert_eq!(words, format!("{TRIGGERED}\n\n{TRIGGER_NOTICE}\n\n[data]"));
         assert_eq!(values[0]["text"], hostile.trim());
         assert_eq!(values[0]["source"], "Command · poll");
     }

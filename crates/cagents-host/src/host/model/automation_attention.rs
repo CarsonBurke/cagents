@@ -851,9 +851,7 @@ mod tests {
             scope: PromptScope::Everywhere,
         };
         definition.agent.provider = crate::agent::Provider::Codex;
-        definition.agent.permission_mode =
-            crate::automations::prompts::read_only_mode(crate::agent::Provider::Codex)
-                .map(str::to_owned);
+        definition.agent.permission_mode = Some("never/read-only".into());
         let identity = crate::automations::DirectoryIdentity {
             device: 1,
             inode: 1,

@@ -285,6 +285,23 @@ fn a_console_gives_the_person_every_answer_and_an_agent_its_own() {
     let lasting = typed_answer(&asked, "proceed_always");
     in_console(&host, agent, Operator::Person, lasting).unwrap();
     assert_eq!(settled(&host, run).state, State::Succeeded);
+
+    // Only a message of the person's own counts as them writing there.
+    let session = session_of(&host, agent);
+    let written = || host.services().written().so_far(session);
+    for (operator, key, more) in [(limited, "typed", 0), (Operator::Person, "written", 1)] {
+        let before = written();
+        let sent = crate::agent_execution::ConsoleCommand::Submit {
+            prompt: "Go on".into(),
+            idempotency_key: key.into(),
+        };
+        let sent = in_console(&host, agent, operator, sent).unwrap();
+        let crate::agent_execution::Reply::Accepted(sent) = sent else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(written(), before + more);
+        assert_eq!(settled(&host, sent.run.id).state, State::Succeeded);
+    }
     assert!(close(&host, &person, agent).unwrap().closed);
 }
 

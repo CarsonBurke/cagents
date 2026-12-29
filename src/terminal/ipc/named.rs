@@ -2815,14 +2815,14 @@ mod tests {
     #[test]
     fn device_prompts_frames_match_the_recording() {
         use crate::automations::prompts::{
-            Mail, Outcome, PromptContext, Task, Verdict, VerdictKind,
+            Outcome, PromptContext, Verdict, VerdictKind,
             remote::{Answer, Answered, Decider, Look, Named, Reply, Request, Waiting, Waits},
         };
 
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
         // a field added later must be one an older peer can go without.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wire-formats/capabilities/device.prompts.v2.json");
+            .join("tests/fixtures/wire-formats/capabilities/device.prompts.v3.json");
         let id = uuid::Uuid::from_u128;
         let by = id(3);
         let request = crate::chat::Request {
@@ -2849,20 +2849,7 @@ mod tests {
             provider: crate::agent::Provider::Claude,
             directory: "/work/parser".into(),
             permission_mode: Some("default".into()),
-            off: None,
             title: Some("Fix the parser".into()),
-            person: crate::chat::asked::Asked::default(),
-            person_unclear: true,
-            task: Some(Task {
-                text: "Fix the parser".into(),
-                by_automation: false,
-            }),
-            mail: vec![Mail {
-                from: "reviewer".into(),
-                text: "Run the tests".into(),
-                unread: true,
-            }],
-            transcript: "ran: git status".into(),
         };
         let requests = vec![
             Request::SetAllowed {

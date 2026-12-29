@@ -1192,13 +1192,6 @@ impl Draft {
                 *index == self.provider
                     || Some(*index) == saved
                     || !turned_off.contains(&AUTOMATION_PROVIDERS[*index])
-                        // One that answers prompts runs read-only, which only
-                        // some providers can.
-                        && (!self.answers_prompts()
-                            || crate::automations::prompts::read_only_mode(
-                                AUTOMATION_PROVIDERS[*index],
-                            )
-                            .is_some())
             })
             .collect()
     }
@@ -1317,7 +1310,7 @@ impl Draft {
         };
         let mut places = Vec::new();
         match self.kept_checkout.filter(|_| self.watches()) {
-            // Its agent only reads, so where it does is no choice to make
+            // Its agent has no work there, so where it runs is no choice to make
             // while it can start there.
             Some(kept) if self.answers_prompts() && self.gone_checkout != Some(kept) => {
                 places.push((own.to_owned(), Place::KeptCheckout));
@@ -1999,14 +1992,7 @@ impl Draft {
                 target,
                 surface: self.surface,
                 model: self.launch.model(),
-                // One that answers prompts runs in the provider's read-only
-                // mode, which the editor shows rather than offers.
-                permission_mode: if self.answers_prompts() {
-                    crate::automations::prompts::read_only_mode(provider(self.provider))
-                        .map(Into::into)
-                } else {
-                    optional(&self.permission)
-                },
+                permission_mode: optional(&self.permission),
                 reasoning_effort: self.launch.effort.clone(),
             },
             when,
@@ -5335,20 +5321,6 @@ impl State {
             Action::Trigger(index) if index < TRIGGERS.len() => {
                 if let Some(draft) = &mut self.draft {
                     draft.choose_trigger(index);
-                    // An answering automation runs on a provider that can
-                    // read only; the first that can replaces one that can't.
-                    if draft.answers_prompts()
-                        && crate::automations::prompts::read_only_mode(provider(draft.provider))
-                            .is_none()
-                        && let Some(index) = AUTOMATION_PROVIDERS.iter().position(|provider| {
-                            crate::automations::prompts::read_only_mode(*provider).is_some()
-                        })
-                    {
-                        draft.provider = index;
-                        draft.choose_account(DraftAccount::Auto);
-                        draft.launch = ModelSelection::default();
-                        draft.permission.clear();
-                    }
                 }
             }
             Action::Place(place) => {

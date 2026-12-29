@@ -10,9 +10,9 @@ use uuid::Uuid;
 
 use super::Registry;
 use crate::{
-    agent_execution::{Agent, Origin},
+    agent_execution::Origin,
     automations::{Automation, PromptScope, When, builtin, prompts::Decision},
-    chat::{self, asked::Asked},
+    chat,
     model::TerminalId,
 };
 
@@ -186,6 +186,19 @@ pub(crate) struct Settled {
     pub(crate) request_id: String,
     pub(crate) request: SettledRequest,
     pub(crate) at_ms: u64,
+}
+
+/// A prompt an automation was sent and hasn't decided.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SentPrompt {
+    pub(crate) session: TerminalId,
+    pub(crate) request_id: String,
+    /// `None` where it can't be read.
+    pub(crate) request: Option<SettledRequest>,
+    /// When it was first sent.
+    pub(crate) at_ms: u64,
+    /// Whether the person wrote in the session since.
+    pub(crate) written: bool,
 }
 
 /// What tells a settled prompt from another its provider gives the same ID.
@@ -649,6 +662,87 @@ impl Registry {
         )
     }
 
+    /// Keeps `prompt`, in place of what had its ID before.
+    pub(crate) fn keep_sent_prompt(&self, prompt: &SentPrompt) -> Result<(), String> {
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO automation_prompts_sent
+                     (session, request_id, at_ms, written, record)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    prompt.session.to_string(),
+                    prompt.request_id,
+                    prompt.at_ms as i64,
+                    prompt.written,
+                    encode(&prompt.request)?
+                ],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Every prompt kept with [`Self::keep_sent_prompt`].
+    pub(crate) fn sent_prompts(&self) -> Result<Vec<SentPrompt>, String> {
+        let rows: Vec<(String, String, i64, bool, String)> = self
+            .db
+            .prepare_cached(
+                "SELECT session, request_id, at_ms, written, record FROM automation_prompts_sent",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| error.to_string())?;
+        rows.into_iter()
+            .map(|(session, request_id, at_ms, written, record)| {
+                Ok(SentPrompt {
+                    session: session
+                        .parse()
+                        .map_err(|_| "The session of a prompt sent is malformed".to_owned())?,
+                    request_id,
+                    request: serde_json::from_str(&record).unwrap_or_default(),
+                    at_ms: u64::try_from(at_ms).unwrap_or_default(),
+                    written,
+                })
+            })
+            .collect()
+    }
+
+    /// Keeps that the person wrote in `session` after the prompts sent there.
+    pub(crate) fn wrote_after_prompts(&self, session: TerminalId) -> Result<(), String> {
+        self.db
+            .execute(
+                "UPDATE automation_prompts_sent SET written = 1 WHERE session = ?1 AND written = 0",
+                [session.to_string()],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Forgets that prompt `request_id` of `session` was sent.
+    pub(crate) fn forget_sent_prompt(
+        &self,
+        session: TerminalId,
+        request_id: &str,
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                "DELETE FROM automation_prompts_sent WHERE session = ?1 AND request_id = ?2",
+                params![session.to_string(), request_id],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     /// The settled entry for `(session, request_id)` within `retention_ms` of
     /// `now_ms`, if any. Errors if a matching row cannot be read.
     pub(crate) fn settled_prompt(
@@ -962,232 +1056,6 @@ impl Registry {
             })
             .transpose()
     }
-
-    /// When the messages in `session` start being the person's own, in Unix
-    /// milliseconds: 0 where all of them are, and `None` where none is known
-    /// to be. `conversation` is its provider's ID for the conversation.
-    ///
-    /// An agent that a session or an automation started is told what to do by
-    /// it, in the same place the person writes, and a window that goes on
-    /// with that conversation still shows it. The person's are only those
-    /// after its last run, once it is closed or they took it over: neither
-    /// starts further runs, and what other sessions send later says so.
-    pub(crate) fn person_writes_after(
-        &self,
-        session: TerminalId,
-        conversation: Option<&str>,
-    ) -> Result<Option<u64>, String> {
-        let lineage = self
-            .session_lineage(session)?
-            .map_or(session, |lineage| lineage.0);
-        let mut statement = self
-            .db
-            .prepare_cached(
-                "SELECT a.record,
-                     EXISTS(SELECT 1 FROM agent_policies p WHERE p.agent=a.id AND p.interactive=1),
-                     (SELECT COUNT(*)=COUNT(json_extract(r.record,'$.finished_ms'))
-                      FROM agent_runs r WHERE r.agent=a.id),
-                     (SELECT MAX(json_extract(r.record,'$.finished_ms'))
-                      FROM agent_runs r WHERE r.agent=a.id)
-                 FROM agents a
-                 WHERE a.session_id IN (?1, ?2)
-                     OR a.session_id IN (SELECT session_id FROM session_lineages WHERE lineage=?2)
-                     OR (?3 <> '' AND instr(a.record, ?3) > 0)",
-            )
-            .map_err(|error| error.to_string())?;
-        let agents = statement
-            .query_map(
-                params![
-                    session.to_string(),
-                    lineage.to_string(),
-                    conversation.unwrap_or_default()
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, bool>(1)?,
-                        row.get::<_, bool>(2)?,
-                        row.get::<_, Option<u64>>(3)?,
-                    ))
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        let mut since = 0;
-        for agent in agents {
-            let (record, taken_over, runs_over, last_run) =
-                agent.map_err(|error| error.to_string())?;
-            let agent: Agent = super::execution::decode(&record)?;
-            if matches!(agent.origin, Origin::User | Origin::Browser) {
-                continue;
-            }
-            if !runs_over || !(agent.closed || taken_over) {
-                return Ok(None);
-            }
-            since = since.max(last_run.unwrap_or(agent.created_ms)).max(1);
-        }
-        Ok(Some(since))
-    }
-
-    /// Leaves out of `asked`, read from a conversation nothing here ties to an
-    /// agent, what another session or an automation is known to have told an
-    /// agent, or may have. A fork repeats what the conversation it came from
-    /// was told, and isn't recorded as one; when it opens with that, none of it
-    /// is known to be the person's. Also returns whether words of the person's
-    /// may be among what is left out.
-    pub(crate) fn without_agents_prompts(&self, mut asked: Asked) -> Result<(Asked, bool), String> {
-        if asked.opening {
-            // Nobody else writes unnamed in a conversation the person opened.
-            let whose = match asked.messages.first() {
-                Some(first) => self.whose(first)?,
-                None => Whose::Persons,
-            };
-            if whose == Whose::Persons {
-                return Ok((asked, false));
-            }
-            let unclear = whose == Whose::Unclear
-                || asked
-                    .messages
-                    .iter()
-                    .any(|message| message.may_lack_words());
-            return Ok((Asked::default(), unclear));
-        }
-        let mut unclear = false;
-        let mut messages = Vec::with_capacity(asked.messages.len());
-        for message in asked.messages {
-            match self.whose(&message)? {
-                Whose::Persons => messages.push(message),
-                Whose::Agents => {}
-                Whose::Unclear => unclear = true,
-            }
-        }
-        asked.messages = messages;
-        Ok((asked, unclear))
-    }
-
-    /// Who wrote `message`, which names no sender, by what sessions and
-    /// automations gave agents.
-    pub(crate) fn whose(&self, message: &chat::asked::Message) -> Result<Whose, String> {
-        let passed_over = if message.may_lack_words() {
-            Whose::Unclear
-        } else {
-            Whose::Agents
-        };
-        // As it was sent, and what is left of it: an agent may have been sent
-        // either.
-        let mut starts = Vec::new();
-        for start in [&message.sent, &message.remains] {
-            let start = start.as_ref().unwrap_or(&message.start);
-            let start = start.replace("\r\n", "\n").trim().to_owned();
-            if !start.is_empty() && !starts.contains(&start) {
-                starts.push(start);
-            }
-        }
-        // One with nothing before what others wrote can't be told from theirs.
-        if starts.is_empty() {
-            return Ok(passed_over);
-        }
-        let mut statement = self
-            .db
-            .prepare_cached(
-                "SELECT json_extract(r.request,'$.prompt')
-                 FROM agent_runs r JOIN agents a ON a.id=r.agent
-                 WHERE json_type(a.origin)='object'
-                     AND instr(json_extract(r.request,'$.prompt'), ?1) > 0",
-            )
-            .map_err(|error| error.to_string())?;
-        // Of a message that isn't given as it was sent, only the opening is
-        // known, which the prompt may go on from.
-        let only_opens = message.left_out > 0 || message.without_context || message.sent.is_some();
-        let mut whose = Whose::Persons;
-        for start in &starts {
-            // Pictures sent with it are named after its words.
-            let line = chat::captions::without_labels(start.lines().next().unwrap_or_default());
-            // Claude shows the record of a command as what one types to run it,
-            // so only this much of the line is sure to stand in the prompt.
-            let (sought, rewritten) = match line.as_bytes().first() {
-                Some(b'!') => (line[1..].trim_start(), true),
-                Some(b'/') => (line.split_whitespace().next().unwrap_or(line), true),
-                _ => (line, false),
-            };
-            let mut prompts = statement
-                .query([sought])
-                .map_err(|error| error.to_string())?;
-            while let Some(row) = prompts.next().map_err(|error| error.to_string())? {
-                let prompt: String = row.get(0).map_err(|error| error.to_string())?;
-                let prompt = prompt.replace("\r\n", "\n");
-                let shown = rewritten
-                    .then(|| chat::protocol::claude::shown_prompt(&prompt))
-                    .flatten();
-                for prompt in [Some(prompt), shown].into_iter().flatten() {
-                    let prompt = prompt.trim();
-                    let holds = || {
-                        start
-                            .strip_prefix(prompt)
-                            .is_some_and(chat::captions::names_files)
-                    };
-                    if prompt.contains(line)
-                        && ((only_opens && prompt.starts_with(start.as_str())) || holds())
-                    {
-                        if ends_alike(message, prompt) {
-                            return Ok(passed_over);
-                        }
-                        // The person may have added to it, or its provider
-                        // changed it.
-                        whose = Whose::Unclear;
-                    }
-                }
-            }
-        }
-        Ok(whose)
-    }
-
-    /// What `agent` was first asked to do: the task a session it runs was
-    /// started with.
-    pub(crate) fn first_agent_prompt(
-        &self,
-        agent: crate::model::AgentId,
-    ) -> Result<Option<String>, String> {
-        self.db
-            .query_row(
-                "SELECT json_extract(request, '$.prompt') FROM agent_runs
-                 WHERE agent = ?1 ORDER BY rowid LIMIT 1",
-                [agent.to_string()],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .map(Option::flatten)
-            .map_err(|error| error.to_string())
-    }
-}
-
-/// Who wrote a message that names no sender.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Whose {
-    Persons,
-    /// Another session or an automation, which gave it to an agent.
-    Agents,
-    /// It may be either's, or hold words of both.
-    Unclear,
-}
-
-/// Whether `message` ends as `prompt` does, but for the names of files after
-/// it, as far as its end is known.
-fn ends_alike(message: &chat::asked::Message, prompt: &str) -> bool {
-    let end = message.end.trim_end();
-    if end.is_empty() {
-        return true;
-    }
-    // With quotations taken out as they are of the message.
-    let whole = chat::asked::Message::within(usize::MAX, prompt).start;
-    let begins = message.start.trim_start().len() + message.left_out;
-    let names = whole
-        .trim()
-        .get(begins..)
-        .and_then(|rest| end.strip_prefix(rest));
-    // Some of the lines that name files count as quotations.
-    names.is_some_and(|names| {
-        chat::captions::names_files(&names.replace(chat::asked::QUOTATION, ""))
-    })
 }
 
 fn record_decision(db: &rusqlite::Connection, decision: &Decision) -> Result<(), String> {

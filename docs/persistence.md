@@ -827,6 +827,11 @@ stores, so an old copy can never feed a later upgrade or seed.
     know the table takes the owner's prompts as before and adds no row. It
     doesn't clear one when the person chooses the agent's mode either, so after
     the next update they choose it again.
+  - `automation_prompts_sent` keeps the permission prompts an automation was
+    sent and hasn't decided, and in `written` whether the person wrote in the
+    session since. No row means that a prompt wasn't sent, or by a daemon that
+    doesn't know the table. A row stays until the prompt is decided, or was gone
+    for a day.
   - `schema/published.txt` records every definition. A test refuses one that
     changed or went, since the release before needs it.
 - Raise the number only for a step that changes, drops or rewrites what earlier

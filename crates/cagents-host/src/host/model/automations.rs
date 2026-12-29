@@ -2814,11 +2814,50 @@ impl Registry {
         &mut self,
         id: Uuid,
         expected_revision: u64,
-        mut definition: Definition,
+        definition: Definition,
         now_ms: u64,
         target_identity: impl Into<TargetIdentity>,
     ) -> Result<Automation, String> {
-        let target_identity = target_identity.into();
+        self.save_edit(
+            id,
+            expected_revision,
+            definition,
+            now_ms,
+            target_identity.into(),
+            false,
+        )
+    }
+
+    /// Brings a built-in the person never edited to `definition`, its newer
+    /// default. It pauses as it does for their own edit, but for what
+    /// [`builtin::stays_on`](crate::automations::builtin::stays_on) names.
+    pub(crate) fn upgrade_builtin(
+        &mut self,
+        id: Uuid,
+        expected_revision: u64,
+        definition: Definition,
+        now_ms: u64,
+        target_identity: impl Into<TargetIdentity>,
+    ) -> Result<Automation, String> {
+        self.save_edit(
+            id,
+            expected_revision,
+            definition,
+            now_ms,
+            target_identity.into(),
+            true,
+        )
+    }
+
+    fn save_edit(
+        &mut self,
+        id: Uuid,
+        expected_revision: u64,
+        mut definition: Definition,
+        now_ms: u64,
+        target_identity: TargetIdentity,
+        upgrades: bool,
+    ) -> Result<Automation, String> {
         definition.validate()?;
         let tx = self
             .db
@@ -2886,12 +2925,15 @@ impl Registry {
                 }
             ) && automation.definition.agent.target.repository
                 != definition.agent.target.repository;
+        let stays_on = upgrades
+            && !target_changed
+            && crate::automations::builtin::stays_on(&automation.definition, &definition);
         automation.definition = definition;
         automation.updated_ms = now_ms;
         if material {
             automation.target_identity = target_identity.raw().clone();
             automation.execution_revision = automation.revision;
-            automation.enabled = false;
+            automation.enabled &= stays_on;
             automation.next = None;
             if new_agent {
                 // A changed provider/account/target/scope must not resume a
@@ -2929,6 +2971,68 @@ impl Registry {
         automation_audit::record(&tx, &automation, LifecycleCause::Edited, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
+    }
+
+    /// Adds the rules that every automation answering prompts used to get
+    /// unseen to the end of the instructions of those made before, once, for
+    /// the person to read and delete. Each goes on as it was, on or off.
+    ///
+    /// One whose default brings its own rules takes those instead. One that
+    /// follows a saved command has no instructions of its own to add to.
+    pub(crate) fn add_former_prompt_rules(&mut self, now_ms: u64) -> Result<(), String> {
+        use crate::automations::prompts::{FORMER_RULES, FORMER_RULES_KEY};
+        if self.builtin_added(FORMER_RULES_KEY)? {
+            return Ok(());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let records = tx
+            .prepare("SELECT record FROM automations WHERE deleted_ms IS NULL")
+            .map_err(|error| error.to_string())?
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        for record in records {
+            // One that can't be read runs nothing, and keeps none of the
+            // others from their rules.
+            let Ok(mut automation) = decode::<Automation>(&record) else {
+                continue;
+            };
+            let definition = &mut automation.definition;
+            if !definition.has_permission_prompt()
+                || definition.command.is_some()
+                || crate::automations::builtin::brings_rules(definition)
+                // Shared from an install that added them.
+                || definition.prompt.contains(FORMER_RULES)
+            {
+                continue;
+            }
+            let prompt = format!("{}\n\n{FORMER_RULES}", definition.prompt.trim_end());
+            if prompt.len() > crate::agent_execution::MAX_PROMPT_BYTES {
+                tracing::warn!(automation = %automation.id, "an automation's instructions are too long to add the rules for answering prompts to");
+                continue;
+            }
+            definition.prompt = prompt;
+            let target_identity =
+                read_target_identity(&tx, automation.id, automation.execution_revision)?;
+            automation.revision = automation
+                .revision
+                .checked_add(1)
+                .ok_or("Automation revision overflow")?;
+            automation.execution_revision = automation.revision;
+            automation.updated_ms = now_ms;
+            write_revision(&tx, &automation, &target_identity)?;
+            write_automation(&tx, &automation)?;
+            automation_audit::record(&tx, &automation, LifecycleCause::Edited, None)?;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO automation_builtins_added(key, added_ms) VALUES (?1, ?2)",
+            params![FORMER_RULES_KEY, now_ms as i64],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// The service computes the next occurrence from the validated schedule
@@ -4743,10 +4847,10 @@ fn accept_firing(
         .flatten();
     let sent_from_outside =
         input.is_some() && matches!(firing.trigger, crate::automations::Trigger::Manual { .. });
-    // One that answers prompts is told once per chat how to judge them.
+    // One that answers prompts is given its instructions once per chat.
     let standing = match (&firing.trigger, &input) {
         (crate::automations::Trigger::PermissionPrompts { .. }, Some(_)) => {
-            Some(crate::automations::prompts::standing(&instructions))
+            Some(standing::text(&instructions))
         }
         _ => None,
     };
@@ -4764,11 +4868,8 @@ fn accept_firing(
         _ if work.is_some() => work
             .as_ref()
             .map_or_else(String::new, |work| work.prompt(&instructions)),
-        Some(input) if stands => format!("{}\n\n{input}", crate::automations::prompts::REMINDER),
-        Some(input) => format!(
-            "{}\n\n{input}",
-            standing.as_deref().unwrap_or(&instructions).trim_end()
-        ),
+        Some(input) if stands => input,
+        Some(input) => format!("{}\n\n{input}", instructions.trim_end()),
         None => instructions.to_string(),
     };
     let request = Submit {
@@ -4812,7 +4913,7 @@ fn accept_firing(
             now_ms,
             slots,
         )?;
-        if let Some(text) = standing.as_deref().filter(|_| stands && creates_agent) {
+        if let Some(text) = standing.filter(|_| stands && creates_agent) {
             standing::keep(tx, accepted.agent.id, text)?;
         }
         Ok((accepted, rehomed))

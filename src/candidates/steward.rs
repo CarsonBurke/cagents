@@ -270,7 +270,7 @@ impl Work {
             }
         }
         filled.push_str(rest);
-        let mut prompt = Prompt::new(filled);
+        let mut prompt = Prompt::for_trigger(filled);
         if named.contains(&true) {
             prompt.explain_names();
             prompt.data(

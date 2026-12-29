@@ -1,5 +1,5 @@
 //! How a linked computer's automations answer prompts waiting on this device,
-//! through the `device.prompts.v2` capability.
+//! through the `device.prompts.v3` capability.
 //!
 //! The computer's daemon asks over a connection it proved with a
 //! [`Relay::Authenticate`](crate::device_trust::Relay::Authenticate), as it
@@ -8,7 +8,7 @@
 //! what the run is told about it ([`Request::Look`]). It sends each decision
 //! back as a [`Request::Answer`]. The device holds that to what it holds one
 //! of its own automations' to: the prompt itself, whether it still waits, and
-//! what the person wrote since the look.
+//! that the person wrote nothing since the look.
 //!
 //! A device gives prompts only to an automation its own record names, which a
 //! link alone doesn't. A person's [`Request::SetAllowed`] writes that record.
@@ -111,9 +111,9 @@ pub enum Reply {
     /// The prompt's session can't be read now, so it is to be looked at later.
     Unread,
     Answered(Answered),
-    /// Nothing became of the answer: something was written in the session since
-    /// the look, or the device no longer knows that look. The prompt still
-    /// waits, to be looked at and decided again.
+    /// Nothing became of the answer, and the prompt is to be looked at and
+    /// decided again: the device doesn't know the look, as after it restarted,
+    /// so it can't tell what was written in the session since.
     DecideAgain,
     Left,
 }

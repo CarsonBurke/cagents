@@ -23,8 +23,8 @@ use std::{
 use uuid::Uuid;
 
 use super::{
-    ACTIVE_RECHECK, By, Claim, Handle, Key, LOST, Ledger, Shown, Turn, UNREAD, Why,
-    agent_execution, cancel, chat, failed, record, superseded, unanswered, withdrawn,
+    ACTIVE_RECHECK, By, Claim, Handle, Key, LOST, Ledger, Turn, UNREAD, agent_execution, cancel,
+    chat, failed, record, superseded, unanswered, withdrawn,
 };
 use crate::{
     agent_execution::State as RunState,
@@ -912,14 +912,11 @@ impl Desk {
                 };
                 self.record(registry, decision);
             }
-            // Each of the two once: a device that keeps saying so would have
-            // runs start without end.
+            // A device says so when it can't tell whether something was written
+            // in the session since the look, as after it restarted. One that keeps
+            // saying so is tried only so often.
             Ok(Reply::DecideAgain) => {
-                let again = [Why::Person, Why::Other].into_iter().any(|why| {
-                    self.ledger
-                        .decide_anew(&key, &request, Shown::default(), why)
-                });
-                if !again {
+                if !self.ledger.retry_unread(&key, &request, now) {
                     self.leave(registry, &key, &request, MOVED, by, now);
                 }
             }
@@ -950,11 +947,7 @@ impl Desk {
         if !matches!(free, Ok(Some(()))) {
             return Ok(());
         }
-        let mut turn = Turn {
-            firing: Uuid::nil(),
-            prompts: Vec::new(),
-            shown: BTreeMap::new(),
-        };
+        let mut turn = Turn::default();
         let mut contexts = Vec::new();
         for (key, request) in due {
             let Some(prompt) = self.names.get(&key).cloned() else {
@@ -966,12 +959,14 @@ impl Desk {
                 Reply::Look(look) if look.context.request == request => {
                     let reference = format!("P{}", contexts.len() + 1);
                     self.looks.insert(key.clone(), look.id);
+                    let session = key.0;
                     turn.prompts.push((reference.clone(), key, request));
-                    contexts.push(PromptContext {
+                    let context = PromptContext {
                         reference,
                         device: Some(self.device.clone()),
                         ..look.context
-                    });
+                    };
+                    contexts.push((session, context));
                 }
                 // One that is gone is no longer offered at the next watch.
                 Reply::Look(_) | Reply::Gone | Reply::Unread => {

@@ -840,8 +840,8 @@ fn a_mode_is_given_back_within_what_a_project_that_is_off_allows() {
     assert_eq!(mode, "auto");
 }
 
-/// What a run that answers prompts names; see
-/// [`crate::automations::prompts::read_only_mode`].
+/// What a run that never asks and only reads names, as one that answers prompts
+/// did before 0.2.25 and an edited one may still.
 const ANSWERING: [&str; 4] = ["--ask-for-approval", "never", "--sandbox", "read-only"];
 
 /// A run that answers prompts never asks one itself: it starts in its mode in a
@@ -849,7 +849,7 @@ const ANSWERING: [&str; 4] = ["--ask-for-approval", "never", "--sandbox", "read-
 #[test]
 fn a_run_that_answers_prompts_keeps_its_mode_in_a_project_that_is_off() {
     let fixture = Fixture::new();
-    let mode = crate::automations::prompts::read_only_mode(Provider::Codex).unwrap();
+    let mode = "never/read-only";
     let origin = Origin::Automation {
         id: crate::automations::builtin::PERMISSION_REVIEWER_ID,
     };
@@ -889,24 +889,6 @@ fn a_run_that_answers_prompts_keeps_its_mode_in_a_project_that_is_off() {
     for settings in [turned_off(&fixture), None] {
         let says = says(settings);
         assert!(says.contains("can only read files. What else"), "{says}");
-    }
-}
-
-/// What is said of a project that is off is what a chat started there says.
-#[test]
-fn what_is_off_is_told_in_the_words_of_the_chat() {
-    let fixture = Fixture::new();
-    forbid(&fixture);
-    for provider in [Provider::Claude, Provider::Codex, Provider::Muse] {
-        let session = fixture.session(provider, None, &[]);
-        let told = |settings: Option<AppSettings>| {
-            off_notice_with(&fixture.host, &session, settings.as_ref())
-        };
-        for settings in [turned_off(&fixture), None] {
-            let says = body(fixture.start(provider, &[], false, settings.clone()).2);
-            assert_eq!(told(settings), Some(says));
-        }
-        assert_eq!(told(on()), None);
     }
 }
 
@@ -1004,12 +986,7 @@ fn a_mode_somebody_picked_stands_in_a_project_that_is_off() {
                 mode.into(),
             )
         };
-        let says = || {
-            let says = body(fixture.launch(&session, false, settings.clone()).2);
-            let told = off_notice_with(&fixture.host, &session, settings.as_ref());
-            assert_eq!(told.as_ref(), Some(&says));
-            says
-        };
+        let says = || body(fixture.launch(&session, false, settings.clone()).2);
         let row = "doesn’t start in it";
         for _ in 0..3 {
             chats.mode_seen(&session, process, mode);

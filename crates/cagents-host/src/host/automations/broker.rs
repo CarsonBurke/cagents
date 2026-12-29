@@ -3709,7 +3709,7 @@ fn format_external_trigger(
         .filter_map(|(name, value)| Some((name, clipped(value?, MAX_TRIGGER_WRITTEN).into())))
         .collect();
     let input = (!values.is_empty()).then(|| {
-        let mut prompt = Prompt::new(TRIGGERED);
+        let mut prompt = Prompt::for_trigger(TRIGGERED);
         prompt.data(values);
         prompt.finish()
     });

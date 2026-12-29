@@ -603,7 +603,7 @@ impl Draft {
         let chosen = places.iter().position(|offered| Some(*offered) == place);
         let effect = self.place_effect();
         let checkouts = self.project_targets();
-        // Which checkout is nothing to choose for an agent that only reads,
+        // Which checkout is nothing to choose for an agent with no work there,
         // unless the one it has is gone.
         let chooses_checkout = matches!(place, Some(Place::Project(_)))
             && checkouts.len() > 1
@@ -686,28 +686,28 @@ impl Draft {
         if let Some(select) = self.launch.effort_select(models, Action::Effort) {
             rows.push(field("Reasoning effort", "", select.quiet().into()));
         }
-        // One that answers prompts reads conversation anyone could have put
-        // words in, so it only ever reads.
-        if !self.answers_prompts() {
-            let choices = self.permission_choices();
-            rows.push(select_row(
-                "Permissions",
-                permission_effect(
-                    provider,
-                    optional(&self.permission).as_deref(),
-                    while_asking(self.stewards(), self.runs_on_merges()),
+        let choices = self.permission_choices();
+        rows.push(select_row(
+            "Permissions",
+            permission_effect(
+                provider,
+                optional(&self.permission).as_deref(),
+                while_asking(
+                    self.stewards(),
+                    self.runs_on_merges(),
+                    self.answers_prompts(),
                 ),
-                choices
-                    .iter()
-                    .map(|mode| match optional(mode) {
-                        Some(mode) => permission_label(provider, Some(&mode)).to_owned(),
-                        None => DEFAULT.to_owned(),
-                    })
-                    .collect(),
-                choices.iter().position(|mode| *mode == self.permission),
-                Action::Permission,
-            ));
-        }
+            ),
+            choices
+                .iter()
+                .map(|mode| match optional(mode) {
+                    Some(mode) => permission_label(provider, Some(&mode)).to_owned(),
+                    None => DEFAULT.to_owned(),
+                })
+                .collect(),
+            choices.iter().position(|mode| *mode == self.permission),
+            Action::Permission,
+        ));
         if !self.stewards() {
             let times = self.reuse_times();
             rows.push(select_row(
@@ -783,10 +783,6 @@ impl Draft {
         };
         let error = if self.account == DraftAccount::Gone {
             Some("The account it was saved with is no longer listed. Choose another.")
-        } else if self.answers_prompts()
-            && crate::automations::prompts::read_only_mode(provider(self.provider)).is_none()
-        {
-            Some("This agent can’t answer permission requests, because it has no read-only mode.")
         } else {
             None
         };

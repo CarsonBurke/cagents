@@ -173,18 +173,15 @@ pub(super) fn permissions_fact(definition: &Definition) -> Fact {
     Fact::new(
         "Permissions",
         crate::hidden_text::shown_line(permission_label(provider, mode)),
-        if definition.when.answers_prompts() {
-            "It can read files but change nothing.".to_owned()
-        } else {
-            permission_effect(
-                provider,
-                mode,
-                while_asking(
-                    definition.when.stewards(),
-                    matches!(definition.when, When::PullRequestMerged { .. }),
-                ),
-            )
-        },
+        permission_effect(
+            provider,
+            mode,
+            while_asking(
+                definition.when.stewards(),
+                matches!(definition.when, When::PullRequestMerged { .. }),
+                definition.when.answers_prompts(),
+            ),
+        ),
     )
 }
 

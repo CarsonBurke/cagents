@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::host::{
-    automations::prompts::{Sending, TakingBack},
+    automations::prompts::{person_writes, tells},
     torture_fault, unfinished,
 };
 
@@ -73,7 +73,6 @@ pub(in crate::host) fn find(
 /// for it: other requests, such as Stop, run meanwhile.
 pub(in crate::host) struct Unanswered {
     answer: chat::runtime::Unanswered,
-    sending: Option<Sending>,
     tried: bool,
     /// Where the message writes to the chat, to lift a Stop once accepted.
     wrote: Option<(SharedHost, ClientId, TerminalId, unfinished::Stops)>,
@@ -96,14 +95,7 @@ impl Unanswered {
                 );
                 Ok(ServerResponse::Accepted)
             }
-            Err(rejection) => {
-                if let (chat::runtime::Rejection::Refused(_), Some(sending)) =
-                    (&rejection, self.sending)
-                {
-                    sending.withdraw();
-                }
-                Err(command_failure(rejection, true, true))
-            }
+            Err(rejection) => Err(command_failure(rejection, true, true)),
         }
     }
 
@@ -322,8 +314,9 @@ pub(super) fn begin_chat_command(
         .transpose()
         .map_err(unavailable)?;
     let interrupts = matches!(command, chat::Command::Interrupt);
-    let mut sending = None;
-    let taking_back = TakingBack::note(host, chat_id, &handle, &command);
+    if !only_asks {
+        person_writes(host, client, chat_id, &command);
+    }
     let outcome = if interrupts {
         super::super::unfinished::stopping(host, Some(chat_id), &handle, || {
             handle.try_command(command)
@@ -359,9 +352,6 @@ pub(super) fn begin_chat_command(
         })?
         .map_or(chat_id, |lineage| lineage.0);
         let aside = awaits_prompt_receipt;
-        if !only_asks {
-            sending = Sending::note(host, client, chat_id, &command);
-        }
         match handle.deliver(&deliveries, lineage, command, key, aside, || {
             begin().map(|work| {
                 torture_fault::hit(torture_fault::CHAT_DELIVER_AFTER_RESERVE_BEFORE_ENQUEUE);
@@ -370,13 +360,8 @@ pub(super) fn begin_chat_command(
         }) {
             chat::runtime::Delivery::Unanswered(unanswered) if aside => {
                 let wrote = writes.then(|| (Arc::clone(host), client, chat_id, stops));
-                // One already sent under its key was noted then.
-                if let Some(again) = sending.take_if(|_| !tried.get()) {
-                    again.withdraw();
-                }
                 return Ok(Begun::Unanswered(Unanswered {
                     answer: unanswered,
-                    sending,
                     tried: tried.get(),
                     wrote,
                 }));
@@ -384,9 +369,6 @@ pub(super) fn begin_chat_command(
             delivery => delivery.settle(),
         }
     } else if gives_work || sends_now {
-        if !only_asks {
-            sending = Sending::note(host, client, chat_id, &command);
-        }
         begin().and_then(|work| {
             let result = handle.try_command(command);
             work.finish(!matches!(
@@ -401,15 +383,6 @@ pub(super) fn begin_chat_command(
     let refused = matches!(&outcome, Err(chat::runtime::Rejection::Refused(_)));
     if refused && let Some(choosing) = choosing {
         choosing.refused(host);
-    }
-    // One already sent under its key was noted then.
-    if (refused || (delivery.is_some() && !tried.get()))
-        && let Some(sending) = sending
-    {
-        sending.withdraw();
-    }
-    if !refused && let Some(taking_back) = taking_back {
-        taking_back.taken();
     }
     outcome.map_err(|error| {
         // A key is tried again only once every earlier sending under it was
@@ -530,6 +503,9 @@ pub(in crate::host) fn answer_pending(
         return Err(pending_refusal(chat::runtime::Rejection::Refused(
             chat::ANSWER_NOT_PLAIN.into(),
         )));
+    }
+    if tells(&answer) {
+        host.services().written().note(host, chat_id);
     }
     let pending = chat::PendingAnswer {
         expected,

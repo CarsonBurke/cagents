@@ -48,6 +48,16 @@ const ADDITIONS: &[&str] = &[
          agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
          mode TEXT
      ) STRICT",
+    // The prompts an automation was sent and hasn't decided, and whether the
+    // person wrote in the session since.
+    "CREATE TABLE IF NOT EXISTS automation_prompts_sent(
+         session TEXT NOT NULL,
+         request_id TEXT NOT NULL,
+         at_ms INTEGER NOT NULL,
+         written INTEGER NOT NULL,
+         record TEXT NOT NULL,
+         PRIMARY KEY(session, request_id)
+     ) STRICT, WITHOUT ROWID",
 ];
 
 fn statements() -> impl Iterator<Item = &'static str> {

@@ -6,7 +6,7 @@
 //!
 //! The Permission reviewer was its own feature before it was a built-in: what
 //! it kept in its own file is carried over once, when its built-in is added,
-//! so it stays on if it was on, and keeps its history, its reuse time and the
+//! so it stays on if it was on and as it came, and keeps its history, its reuse time and the
 //! sessions it was turned off for. The file stays where it is, so a downgrade
 //! finds the reviewer as it left it.
 
@@ -44,6 +44,15 @@ pub(super) fn seed(host: &SharedHost) -> bool {
 /// [`seed`], carrying over the Permission reviewer's file at `legacy`.
 fn seed_from(host: &SharedHost, legacy: Option<&Path>) -> bool {
     let mut done = true;
+    // Needs no open project: one that is on may answer at the first look.
+    let ruled = agent_execution::registry(host).and_then(|registry| {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.add_former_prompt_rules(service::now()?)
+    });
+    if let Err(error) = ruled {
+        done = false;
+        tracing::warn!(%error, "the rules for answering prompts could not be added to the automations that had them");
+    }
     for key in builtin::KEYS {
         match seed_one(host, key, legacy) {
             Ok(added) => done &= added,
@@ -140,7 +149,7 @@ fn upgrade(
     if automation.active_firing.is_some() || automation.blocked.is_some() {
         return Ok(());
     }
-    service::edit(host, id, automation.revision, definition).map(drop)
+    service::upgrade_builtin(host, id, automation.revision, definition).map(drop)
 }
 
 fn legacy_path() -> Option<PathBuf> {
@@ -198,7 +207,11 @@ fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<Kept, String> {
         .map_err(sql)?
         .and_then(|record| serde_json::from_str(&record).ok());
     let config = config.unwrap_or_default();
-    let enabled = config["enabled"].as_bool().unwrap_or(false);
+    // The built-in runs with full access. It takes over only a reviewer that
+    // was as it came; the reuse time says nothing of what one may do. Another
+    // provider was never offered.
+    let as_it_came = config["provider"] == "Codex";
+    let enabled = as_it_came && config["enabled"].as_bool().unwrap_or(false);
     // Its reuse time was 1 minute to 24 hours, in milliseconds.
     let reuse_minutes = config["ttl_ms"]
         .as_u64()
