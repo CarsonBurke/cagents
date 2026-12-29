@@ -4277,12 +4277,12 @@ impl ControlClient {
         self.request_named(request)
     }
 
-    /// The commands a new chat at `place` offers before it starts, or `None`
+    /// What a new chat at `place` offers before it starts, or `None`
     /// from a daemon that predates the question.
     pub fn draft_commands(
         &mut self,
         place: crate::chat::draft_commands::Place,
-    ) -> Result<Option<Vec<crate::chat::SlashCommand>>, ControlError> {
+    ) -> Result<Option<crate::chat::draft_commands::Offered>, ControlError> {
         self.request_named_until(
             crate::chat::draft_commands::Request(place),
             Instant::now() + DEVICE_OPERATION_DEADLINE,

@@ -7,18 +7,21 @@
 //! have been that folder's own. An account that has run none offers the short
 //! list of its provider's own commands below.
 //!
+//! A skill the provider listed that isn't on disk where cagents looks, such as
+//! a plugin's, is kept as a skill, for that folder alone.
+//!
 //! What is offered is only ever a guess at what the conversation will take.
 //! The provider's own list replaces it as the conversation starts, and that
 //! list decides how the first message is sent.
 
-use super::{Launch, SlashCommand};
+use super::{Launch, Skill, SlashCommand};
 use crate::agent::Provider;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const DIRECTORY: &str = "chat-commands";
 const VERSION: u32 = 1;
-/// The most commands kept or offered.
+/// The most commands kept or offered, and the most skills.
 const MAX_COMMANDS: usize = 512;
 /// The longest description kept, in characters.
 #[cfg(feature = "host")]
@@ -83,7 +86,30 @@ pub struct Request(pub Place);
 impl crate::terminal_ipc::named::Operation for Request {
     const CAPABILITY: crate::terminal_ipc::capabilities::Capability =
         crate::terminal_ipc::capabilities::Capability::DeviceDraftCommands;
-    type Reply = Vec<SlashCommand>;
+    type Reply = Offered;
+}
+
+/// What a new chat can begin with besides the skills found on disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offered {
+    pub commands: Vec<SlashCommand>,
+    /// Skills the provider listed that [`super::skills::discover`] doesn't
+    /// find.
+    pub skills: Vec<Skill>,
+}
+
+impl Offered {
+    /// Every skill a new chat can name, `found` on disk or kept here. What
+    /// is on disk now is described there.
+    pub fn skills_with(self, mut found: Vec<Skill>) -> Vec<Skill> {
+        let kept = self
+            .skills
+            .into_iter()
+            .filter(|kept| found.iter().all(|found| found.name != kept.name))
+            .collect::<Vec<_>>();
+        found.extend(kept);
+        found
+    }
 }
 
 /// What a provider listed the last time it ran.
@@ -95,7 +121,10 @@ struct Record {
     /// The CLI that listed them, as [`crate::account::probe`] tells one
     /// installed version from the next.
     program: Option<String>,
-    commands: Vec<SlashCommand>,
+    /// The account they were listed for, whose removal ends the record.
+    provider: Provider,
+    account: PathBuf,
+    offered: Offered,
 }
 
 /// The records of one installation.
@@ -128,9 +157,9 @@ impl Store {
             .filter(|record| record.version == VERSION)
     }
 
-    /// The commands a new chat at `place` offers, without those that a first
-    /// message can't use.
-    pub fn offered(&self, place: &Place) -> Vec<SlashCommand> {
+    /// What a new chat at `place` offers, without what a first message can't
+    /// use.
+    pub fn offered(&self, place: &Place) -> Offered {
         let here = self.read(&place.record(Some(&place.folder)));
         let elsewhere = self.read(&place.record(None));
         let last = match (here, elsewhere) {
@@ -143,11 +172,19 @@ impl Store {
             }
             (here, elsewhere) => here.or(elsewhere),
         };
-        last.map_or_else(|| own(place.provider), |record| record.commands)
-            .into_iter()
-            .filter(|command| !unusable_first(place.provider, &command.name))
-            .take(MAX_COMMANDS)
-            .collect()
+        let mut offered = last.map_or_else(
+            || Offered {
+                commands: own(place.provider),
+                skills: Vec::new(),
+            },
+            |record| record.offered,
+        );
+        offered
+            .commands
+            .retain(|command| !unusable_first(place.provider, &command.name));
+        offered.commands.truncate(MAX_COMMANDS);
+        offered.skills.truncate(MAX_COMMANDS);
+        offered
     }
 
     /// Keeps what the provider of a conversation launched as `launch` listed
@@ -159,7 +196,7 @@ impl Store {
         &self,
         launch: &Launch,
         commands: &[SlashCommand],
-        skills: &[super::Skill],
+        skills: &[Skill],
         listed_at: u64,
     ) -> std::io::Result<()> {
         let provider = launch.provider;
@@ -170,42 +207,59 @@ impl Store {
         let Some(place) = Place::of(launch) else {
             return Ok(());
         };
-        let mut listed: Vec<SlashCommand> = commands.iter().map(kept).collect();
         // Muse's CLI lists its skills without a conversation.
-        if provider != Provider::Muse {
-            let authored = super::skills::discover(launch);
-            listed.extend(
-                skills
-                    .iter()
-                    .filter(|skill| authored.iter().all(|found| found.name != skill.name))
-                    .filter_map(|skill| {
-                        Some(kept(&SlashCommand {
-                            name: skill.invocation.strip_prefix('/')?.to_owned(),
-                            description: skill.description.clone(),
-                        }))
-                    }),
-            );
-        }
-        listed.truncate(MAX_COMMANDS);
+        let (found, skills) = if provider == Provider::Muse {
+            (Vec::new(), &[][..])
+        } else {
+            (super::skills::discover(launch), skills)
+        };
+        let on_disk = |name: &str| found.iter().any(|found| found.name == name);
+        let here = Offered {
+            commands: commands.iter().take(MAX_COMMANDS).map(kept).collect(),
+            skills: skills
+                .iter()
+                .filter(|skill| !on_disk(&skill.name))
+                .take(MAX_COMMANDS)
+                .map(|skill| Skill {
+                    description: shortened(&skill.description),
+                    ..skill.clone()
+                })
+                .collect(),
+        };
         let known = own(provider);
-        let anywhere = listed
-            .iter()
-            .filter(|command| match provider {
-                // Its list doesn't tell a project's commands from its own.
-                Provider::Omp => known.iter().any(|own| own.name == command.name),
-                // A plugin or a server may be one project's.
-                _ => !command.name.contains(':') && !command.name.starts_with("mcp__"),
-            })
-            .cloned()
-            .collect();
+        let anywhere = Offered {
+            commands: here
+                .commands
+                .iter()
+                .filter(|command| match provider {
+                    // Its list doesn't tell a project's commands from its own.
+                    Provider::Omp => known.iter().any(|own| own.name == command.name),
+                    // A plugin or a server may be one project's, and a Claude
+                    // Code too old to mark its own lists a project's alike.
+                    _ => {
+                        !command.name.contains(':')
+                            && !command.name.starts_with("mcp__")
+                            && !on_disk(&command.name)
+                    }
+                })
+                .cloned()
+                .collect(),
+            // Any other may be this folder's.
+            skills: here
+                .skills
+                .iter()
+                .filter(|skill| on_every_account(provider, &skill.name))
+                .cloned()
+                .collect(),
+        };
         let program = crate::account::probe::installed_program(
             provider,
             launch.recipe.environment.get("PATH").map(String::as_str),
         );
         crate::secure_file::prepare_private_directory(&self.directory)?;
         let _lock = crate::instance::owned_lock(&self.directory.join("lock"), libc::LOCK_EX)?;
-        for (name, commands) in [
-            (place.record(Some(&place.folder)), listed),
+        for (name, offered) in [
+            (place.record(Some(&place.folder)), here),
             (place.record(None), anywhere),
         ] {
             // One dated ahead of the clock was kept before the clock was set
@@ -220,11 +274,37 @@ impl Store {
                 version: VERSION,
                 listed_at,
                 program: program.clone(),
-                commands,
+                provider,
+                account: place.account.clone(),
+                offered,
             })?;
             crate::secure_file::replace_private_file(&self.directory.join(name), &record)?;
         }
         self.forget_oldest()
+    }
+
+    /// Drops what was listed for `provider`'s account at `home`.
+    #[cfg(feature = "host")]
+    pub fn forget(&self, provider: Provider, home: &Path) -> std::io::Result<()> {
+        let records = match std::fs::read_dir(&self.directory) {
+            Ok(records) => records,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let _lock = crate::instance::owned_lock(&self.directory.join("lock"), libc::LOCK_EX)?;
+        for entry in records.flatten() {
+            let name = entry.file_name();
+            // Antigravity keeps its own in a folder of the account's.
+            if name.to_str().is_some_and(|name| {
+                name.ends_with(".json")
+                    && self.read(name).is_some_and(|record| {
+                        record.provider == provider && record.account.starts_with(home)
+                    })
+            }) {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "host")]
@@ -254,8 +334,21 @@ impl Store {
 fn kept(command: &SlashCommand) -> SlashCommand {
     SlashCommand {
         name: command.name.trim_start_matches('/').to_owned(),
-        description: command.description.chars().take(MAX_DESCRIPTION).collect(),
+        description: shortened(&command.description),
     }
+}
+
+#[cfg(feature = "host")]
+fn shortened(description: &str) -> String {
+    description.chars().take(MAX_DESCRIPTION).collect()
+}
+
+/// Whether the skill `name` comes with `provider`'s CLI, so that every account
+/// has it wherever it runs.
+pub fn on_every_account(provider: Provider, name: &str) -> bool {
+    // Antigravity lists these among a person's skills.
+    provider == Provider::Antigravity
+        && ["agy-customizations", "antigravity-guide", "swarm"].contains(&name)
 }
 
 /// Whether a first message has no use for `provider`'s command `name`: it works
@@ -470,8 +563,9 @@ mod tests {
         }
     }
 
-    fn names(commands: &[SlashCommand]) -> Vec<&str> {
-        commands
+    fn names(offered: &Offered) -> Vec<&str> {
+        offered
+            .commands
             .iter()
             .map(|command| command.name.as_str())
             .collect()
@@ -490,12 +584,16 @@ mod tests {
         ] {
             let place = Place::of(&launch(provider, root.path(), root.path())).unwrap();
             let offered = store.offered(&place);
-            assert_eq!(offered.is_empty(), listed.is_none(), "{provider:?}");
+            assert_eq!(
+                offered.commands.is_empty(),
+                listed.is_none(),
+                "{provider:?}"
+            );
             if let Some(listed) = listed {
                 assert!(names(&offered).contains(&listed), "{provider:?}");
             }
             assert!(
-                offered.iter().all(|command| {
+                offered.commands.iter().all(|command| {
                     !command.description.is_empty() && !unusable_first(provider, &command.name)
                 }),
                 "{provider:?}"
@@ -528,7 +626,6 @@ mod tests {
     #[cfg(feature = "host")]
     mod kept {
         use super::*;
-        use crate::chat::Skill;
         use std::os::unix::fs::PermissionsExt;
 
         const PROVIDERS: [Provider; 5] = [
@@ -663,15 +760,87 @@ mod tests {
             store
                 .keep(
                     &launch,
-                    &[command("context")],
-                    &[skill("simplify"), skill("release")],
+                    &[command("context"), command("release")],
+                    &[skill("docs:match"), skill("release")],
                     now(),
                 )
                 .unwrap();
-            assert_eq!(
-                names(&store.offered(&Place::of(&launch).unwrap())),
-                ["context", "simplify"]
-            );
+            let offered = store.offered(&Place::of(&launch).unwrap());
+            assert_eq!(offered.skills, [skill("docs:match")]);
+            // The draft finds the one on disk for itself.
+            let found = crate::chat::skills::discover(&launch);
+            let both = offered.skills_with(found);
+            let both: Vec<_> = both.iter().map(|skill| skill.name.as_str()).collect();
+            assert_eq!(both, ["release", "docs:match"]);
+
+            let elsewhere = Place {
+                folder: root.path().join("elsewhere"),
+                ..Place::of(&launch).unwrap()
+            };
+            assert_eq!(names(&store.offered(&elsewhere)), ["context"]);
+        }
+
+        #[test]
+        fn a_folder_s_skills_are_offered_only_there() {
+            let root = tempfile::tempdir().unwrap();
+            let store = Store::at(&root.path().join("cache"));
+            for (provider, everywhere) in [
+                (Provider::Claude, &[][..]),
+                (Provider::Antigravity, &["swarm"][..]),
+                (Provider::Omp, &[]),
+            ] {
+                let here = launch(provider, root.path(), &root.path().join("here"));
+                let there = launch(provider, root.path(), &root.path().join("there"));
+                // Loaded from where cagents doesn't look, and a plugin's.
+                let listed = [skill("deploy"), skill("docs:match"), skill("swarm")];
+                store
+                    .keep(&here, &[command("plan")], &listed, now())
+                    .unwrap();
+                let skills = |launch| store.offered(&Place::of(launch).unwrap()).skills;
+                assert_eq!(skills(&here), listed, "{provider:?}");
+                let there = skills(&there);
+                let there: Vec<_> = there.iter().map(|skill| skill.name.as_str()).collect();
+                assert_eq!(there, everywhere, "{provider:?}");
+            }
+        }
+
+        #[test]
+        fn a_removed_account_s_lists_are_forgotten() {
+            let root = tempfile::tempdir().unwrap();
+            let store = Store::at(&root.path().join("cache"));
+            let account = |provider, name: &str| {
+                let mut launch = launch(provider, root.path(), &root.path().join("project"));
+                let home = root.path().join(name);
+                match provider {
+                    Provider::Antigravity => {
+                        crate::agent::antigravity::bind_home(
+                            &mut launch.recipe.arguments,
+                            Some(&home),
+                        )
+                        .unwrap();
+                    }
+                    _ => {
+                        launch
+                            .recipe
+                            .environment
+                            .insert("CLAUDE_CONFIG_DIR".into(), home.display().to_string());
+                    }
+                }
+                store
+                    .keep(&launch, &[command("newest")], &[], now())
+                    .unwrap();
+                (Place::of(&launch).unwrap(), home)
+            };
+            store
+                .forget(Provider::Claude, &root.path().join("none"))
+                .unwrap();
+            for provider in [Provider::Claude, Provider::Antigravity] {
+                let (removed, home) = account(provider, "removed");
+                let (stays, _) = account(provider, "removed-not");
+                store.forget(provider, &home).unwrap();
+                assert!(!names(&store.offered(&removed)).contains(&"newest"));
+                assert_eq!(names(&store.offered(&stays)), ["newest"], "{provider:?}");
+            }
         }
 
         #[test]

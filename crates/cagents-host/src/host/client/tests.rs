@@ -7165,8 +7165,8 @@ fn a_device_says_what_a_new_chat_there_offers() {
         })
         .unwrap()
         .expect("the daemon knows the question");
-    assert!(offered.iter().any(|command| command.name == "teamwork"));
-    assert!(offered.iter().all(|command| command.name != "compact"));
+    let lists = |name: &str| offered.commands.iter().any(|command| command.name == name);
+    assert!(lists("teamwork") && !lists("compact"));
     drop(client);
     daemon.join().unwrap();
 }

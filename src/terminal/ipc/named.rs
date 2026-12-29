@@ -6767,10 +6767,17 @@ mod tests {
             account: "/home/a/.gemini/antigravity-cli".into(),
             folder: "/work".into(),
         });
-        let response: <Request as Operation>::Reply = vec![crate::chat::SlashCommand {
-            name: "teamwork".into(),
-            description: "Invoke a team".into(),
-        }];
+        let response = crate::chat::draft_commands::Offered {
+            commands: vec![crate::chat::SlashCommand {
+                name: "teamwork".into(),
+                description: "Invoke a team".into(),
+            }],
+            skills: vec![crate::chat::Skill {
+                name: "docs:match".into(),
+                description: "Match it".into(),
+                invocation: "/docs:match".into(),
+            }],
+        };
         for (name, envelope) in [
             (
                 "request",

@@ -7,6 +7,7 @@ use crate::{
     chat::{Launch, Skill, SlashCommand, draft_commands::Store},
     model::LaunchRecipe,
 };
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// One conversation's part in that record.
@@ -14,6 +15,10 @@ pub(super) struct ListedCommands {
     keeps: Option<(Store, Launch)>,
     /// What was kept last. A provider can list the same again every turn.
     last: Option<u64>,
+    /// What this conversation has listed as a command. Once a turn begins,
+    /// Claude Code lists some of its own as skills too, but the chat this is
+    /// kept for begins before that.
+    commands: HashSet<String>,
 }
 
 impl ListedCommands {
@@ -47,6 +52,7 @@ impl ListedCommands {
         Self {
             keeps: store.zip(launch),
             last: None,
+            commands: HashSet::new(),
         }
     }
 
@@ -65,7 +71,17 @@ impl ListedCommands {
             return;
         }
         let (store, launch) = (store.clone(), launch.clone());
-        let (commands, skills) = (commands.to_vec(), skills.to_vec());
+        self.commands
+            .extend(commands.iter().map(|command| command.name.clone()));
+        let (began, skills): (Vec<_>, Vec<_>) = skills.iter().cloned().partition(|skill| {
+            self.commands.contains(&skill.name)
+                && commands.iter().all(|command| command.name != skill.name)
+        });
+        let mut commands = commands.to_vec();
+        commands.extend(began.into_iter().map(|skill| SlashCommand {
+            name: skill.name,
+            description: skill.description,
+        }));
         let listed_at = crate::chat::now_ms().unwrap_or_default();
         let started = std::thread::Builder::new()
             .name("chat-commands".into())
@@ -132,11 +148,29 @@ mod tests {
         for name in ["teamwork", "newest"] {
             listed.observe(&[command(name)], &[]);
             let deadline = Instant::now() + Duration::from_secs(30);
-            while store.offered(&place) != [command(name)] {
+            while store.offered(&place).commands != [command(name)] {
                 assert!(Instant::now() < deadline, "/{name} was never kept");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+
+        // One it lists as a skill once a turn begins is a command to the
+        // next chat's first message.
+        let skill = |name: &str| Skill {
+            name: name.into(),
+            description: format!("Does {name}"),
+            invocation: format!("/{name}"),
+        };
+        listed.observe(&[command("later")], &[skill("newest"), skill("docs:match")]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while store.offered(&place).skills != [skill("docs:match")] {
+            assert!(Instant::now() < deadline, "the skill was never kept");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            store.offered(&place).commands,
+            [command("later"), command("newest")]
+        );
 
         let mut history = spec;
         history.transport = TransportSpec::History;

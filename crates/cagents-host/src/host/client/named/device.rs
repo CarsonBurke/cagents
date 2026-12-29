@@ -390,7 +390,8 @@ pub(super) fn draft_commands(
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::chat::draft_commands::{Request, Store};
     let Request(place) = payload::<Request>(frame)?;
-    // It says no more of this computer than where its folders are.
+    // Besides the lists, it says no more of this computer than where its
+    // folders are.
     admit_shared_request(
         host,
         client_id,
@@ -398,7 +399,10 @@ pub(super) fn draft_commands(
             operation: device_service::Operation::Home,
         },
     )?;
-    let offered = Store::installation().map_or_else(Vec::new, |store| store.offered(&place));
+    crate::host::account_lifecycle::ensure_place(host, &place.folder, &place.account)?;
+    let offered = Store::installation()
+        .map(|store| store.offered(&place))
+        .unwrap_or_default();
     reply::<Request>(frame, proof, offered, Vec::new())
 }
 

@@ -133,7 +133,36 @@ pub fn execute_reserved(
         .ok_or_else(|| LifecycleError::Failed("The device has no account data directory".into()))?;
     let store = Store::installation()
         .ok_or_else(|| LifecycleError::Failed("The device has no account registry".into()))?;
-    execute_at(operation, reservation, homes, store)
+    let lists = crate::chat::draft_commands::Store::installation();
+    execute_forgetting(operation, reservation, homes, store, lists)
+}
+
+/// Runs `operation` as [`execute_at`] does. An account it removes takes what
+/// its chats listed for the next, in `lists`, with it.
+pub fn execute_forgetting(
+    operation: Operation,
+    reservation: &impl Reservation,
+    homes: super::home::Homes,
+    store: super::registry::Store,
+    lists: Option<crate::chat::draft_commands::Store>,
+) -> Result<serde_json::Value, LifecycleError> {
+    let removed = match &operation {
+        Operation::Remove { id } | Operation::Archive { id, .. } => reservation
+            .patiently(|| store.try_load())?
+            .accounts(Some(&homes))
+            .into_iter()
+            .find(|account| account.id() == *id),
+        _ => None,
+    };
+    let reply = execute_at(operation, reservation, homes, store)?;
+    if let Some(account) = removed
+        && let Some(lists) = lists
+        && let Some(home) = account.home_directory(&|_| None)
+        && let Err(error) = lists.forget(account.provider, &home)
+    {
+        tracing::warn!(%error, "a removed account's chat commands could not be forgotten");
+    }
+    Ok(reply)
 }
 
 /// Only creation can be refused as busy: it alone waits for the control

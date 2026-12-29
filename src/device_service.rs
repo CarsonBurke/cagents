@@ -3672,12 +3672,12 @@ fn request_described<E: From<String>>(
     .map_err(describe)
 }
 
-/// The commands a new chat at `place`, on the device this process works on,
+/// What a new chat at `place`, on the device this process works on,
 /// offers before it starts, or `None` where the device is too old to say.
 #[cfg(feature = "ui")]
 pub fn draft_commands(
     place: crate::chat::draft_commands::Place,
-) -> Result<Option<Vec<crate::chat::SlashCommand>>, String> {
+) -> Result<Option<crate::chat::draft_commands::Offered>, String> {
     connect_described(
         crate::agent_execution::Authority::from_environment(),
         crate::control::daemon_autostart_disabled(),

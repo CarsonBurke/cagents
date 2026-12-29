@@ -3,9 +3,7 @@
     "Container": "cagents::chat::draft_commands::Request"
   },
   "server": {
-    "Seq": {
-      "Container": "cagents::chat::SlashCommand"
-    }
+    "Container": "cagents::chat::draft_commands::Offered"
   },
   "containers": {
     "cagents::agent::Provider": {
@@ -32,6 +30,22 @@
         ]
       ]
     },
+    "cagents::chat::Skill": {
+      "Struct": [
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ],
+        [
+          "invocation",
+          "Str"
+        ]
+      ]
+    },
     "cagents::chat::SlashCommand": {
       "Struct": [
         [
@@ -41,6 +55,26 @@
         [
           "description",
           "Str"
+        ]
+      ]
+    },
+    "cagents::chat::draft_commands::Offered": {
+      "Struct": [
+        [
+          "commands",
+          {
+            "Seq": {
+              "Container": "cagents::chat::SlashCommand"
+            }
+          }
+        ],
+        [
+          "skills",
+          {
+            "Seq": {
+              "Container": "cagents::chat::Skill"
+            }
+          }
         ]
       ]
     },
