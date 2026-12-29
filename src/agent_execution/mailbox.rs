@@ -510,6 +510,18 @@ const CAGENTS: &str = "cagents";
 /// bracket. Nobody reads an answer to one.
 const CAGENTS_FOOTER: &str =
     "[cagents sent this itself, not the person; nobody reads a reply to it";
+/// What the first line of a prompt calls a permission request it hands an
+/// automation, before the session that asks.
+const PERMISSION: &str = "permission request";
+/// The whole last line of a permission request, before the final bracket. The
+/// daemon reads the reply's first sentence; see
+/// [`Said::read`](crate::automations::prompts::Said::read).
+const PERMISSION_REPLY: &str = "[When you have decided, start your final message with \"Allowed.\", \"Denied.\" or \"Left for you.\", then say why in one short sentence. If your yes would depend on something, answer \"Left for you.\"";
+/// Retained helpers with this capability open the frame of a permission
+/// request ([`permission_frame`]). An earlier one is given the same text as an
+/// ordinary prompt, and shows it as one.
+#[cfg(feature = "host")]
+pub const PERMISSION_FRAMES_CAPABILITY: &str = "permission-frames-1";
 /// Retained helpers with this capability open the frame of a message cagents
 /// itself sent ([`Party::cagents`]). An earlier one would show it whole, as
 /// the person's own prompt, so its conversation is not sent one.
@@ -606,6 +618,37 @@ pub fn owner_frame(from: &Party, body: &str, frame: TaskFrame) -> String {
             format!("{OPENING}message from {from}{device}{STARTED_YOU}]\n{body}\n{OWNER_REPLY}")
         }
     }
+}
+
+/// The prompt that hands an automation the permission request `body` of the
+/// session `from`: a line that says what is asked, then all of it. A window
+/// heads the message with that line.
+pub fn permission_frame(from: &Party, body: &str) -> String {
+    let device = from.device.as_deref().map_or_else(String::new, sent_from);
+    format!(
+        "{OPENING}{PERMISSION} from {}{device}]\n{}\n{PERMISSION_REPLY}]",
+        from.label(),
+        body.trim_end()
+    )
+}
+
+/// `frame`, a [`permission_frame`], with the automation's `instructions` below
+/// the request, for a provider that takes none for a whole chat. `None` for
+/// any other text.
+#[cfg(feature = "host")]
+pub fn permission_frame_with(frame: &str, instructions: &str) -> Option<String> {
+    let request = opened_permission_frame(frame)?.strip_suffix(PERMISSION_REPLY)?;
+    let instructions = instructions.trim();
+    Some(format!("{request}\n{instructions}\n{PERMISSION_REPLY}]"))
+}
+
+/// `text` without its final bracket, if it is a [`permission_frame`].
+#[cfg(feature = "host")]
+fn opened_permission_frame(text: &str) -> Option<&str> {
+    let framed = text.strip_suffix(']')?;
+    (framed.strip_prefix(OPENING)?.starts_with(PERMISSION)
+        && framed.lines().next_back() == Some(PERMISSION_REPLY))
+    .then_some(framed)
 }
 
 /// How [`owner_frame`] words its first and last line.
@@ -730,7 +773,7 @@ fn looks_like_recorded(text: &str) -> bool {
         && text.lines().next_back().is_some_and(|line| {
             if matches!(
                 line.strip_suffix(']'),
-                Some(TASK_REPLY | OWNER_REPLY | CAGENTS_FOOTER)
+                Some(TASK_REPLY | OWNER_REPLY | CAGENTS_FOOTER | PERMISSION_REPLY)
             ) {
                 return true;
             }
@@ -777,12 +820,30 @@ pub fn open(text: &str, verify: impl FnOnce(&str, &str) -> bool) -> Option<Opene
 /// What a question says of itself where a window lists it.
 const ASKS: &str = "Asks for a reply";
 
+/// Whether a message is a [`permission_frame`], whose `summary` says what is
+/// asked. Only a frame of cagents names its sender by the first digits of a
+/// session's ID, and the other kinds that have a summary word it themselves.
+pub fn asks_permission(kind: crate::chat::DeliveryKind, sender: &str, summary: &str) -> bool {
+    let id = sender.split_once(" on ").map_or(sender, |(id, _)| id);
+    kind == crate::chat::DeliveryKind::Message
+        && id.len() == 8
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && !summary.is_empty()
+        && summary != ASKS
+        && !summary.starts_with(REPLIES)
+}
+
+/// What a reply says of itself there, before the message it answers.
+const REPLIES: &str = "Reply to ";
+
 /// A frame's words before its seal, read as the message they give.
 fn parse(framed: &str) -> Option<Opened> {
     let (heading, rest) = framed.strip_prefix(OPENING)?.split_once("]\n")?;
     // The latest of these is the frame's own last line; any other is the
     // sender's words.
-    let whole = [TASK_REPLY, OWNER_REPLY, CAGENTS_FOOTER]
+    let whole = [TASK_REPLY, OWNER_REPLY, CAGENTS_FOOTER, PERMISSION_REPLY]
         .into_iter()
         .filter_map(|line| rest.strip_suffix(line)?.strip_suffix('\n'));
     let body = [REPLY, EARLIER_REPLY]
@@ -834,10 +895,15 @@ fn parse(framed: &str) -> Option<Opened> {
         };
         (from, sender)
     };
-    let summary = match (kind, original) {
-        (_, Some(original)) => format!("Reply to {original}"),
-        ("question", _) => ASKS.to_owned(),
-        _ => String::new(),
+    let (summary, body) = match (kind, original) {
+        (_, Some(original)) => (format!("{REPLIES}{original}"), body),
+        ("question", _) => (ASKS.to_owned(), body),
+        // Its first line says what is asked.
+        (PERMISSION, _) => {
+            let (asked, body) = body.split_once('\n').unwrap_or((body, ""));
+            (asked.to_owned(), body.trim_start_matches('\n'))
+        }
+        _ => (String::new(), body),
     };
     Some(Opened {
         from,
@@ -1159,6 +1225,12 @@ impl Seal {
     /// gives it with `body`, sealed as [`Self::seal_run`] seals a message's.
     pub fn seal_owner_run(&self, from: &Party, body: &str, frame: TaskFrame) -> String {
         self.sealed(owner_frame(from, body, frame))
+    }
+
+    /// The prompt of a run that is given `text`, sealed as [`Self::seal_run`]
+    /// seals a message's, if it is a [`permission_frame`].
+    pub fn seal_permission_run(&self, text: &str) -> Option<String> {
+        opened_permission_frame(text).map(|framed| self.sealed(framed.to_owned()))
     }
 
     /// Queued message runs keep their legacy format on disk so an older
@@ -2157,6 +2229,84 @@ mod tests {
             seal.unseal_run(&stored.replace("Hold off", "Go ahead"))
                 .is_none()
         );
+    }
+
+    /// A permission request opens as a line that names the chat and what it
+    /// asks for, with the rest beneath; the daemon's words to the agent about
+    /// its reply are left out.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_permission_request_opens_as_what_is_asked_and_the_whole_of_it() {
+        use crate::chat::DeliveryKind;
+        let seal = Seal::new([7; 32]);
+        let mut from = message().from;
+        for device in [None, Some("laptop".to_owned())] {
+            from.device = device;
+            let body = "cargo test\n\n~~~~\ncargo test\n[quoted]\n~~~~\n\n- Folder: /work\n";
+            let text = permission_frame(&from, body);
+            let opened = seal
+                .recognizer()
+                .open(&seal.seal_permission_run(&text).unwrap())
+                .unwrap();
+            assert_eq!(opened.from, "Fix login bug");
+            assert_eq!(opened.summary, "cargo test");
+            assert_eq!(
+                opened.body,
+                "~~~~\ncargo test\n[quoted]\n~~~~\n\n- Folder: /work"
+            );
+            assert!(asks_permission(
+                DeliveryKind::Message,
+                &opened.sender,
+                &opened.summary
+            ));
+            assert!(
+                seal.recognizer().open(&text).is_none(),
+                "only cagents' own words are a request"
+            );
+
+            // A provider without instructions of its own for a chat is given
+            // them with each request, which still reads first.
+            let told = permission_frame_with(&text, "Allow the tests.\n").unwrap();
+            let opened = seal
+                .recognizer()
+                .open(&seal.seal_permission_run(&told).unwrap())
+                .unwrap();
+            assert_eq!(opened.summary, "cargo test");
+            assert!(
+                opened.body.ends_with("- Folder: /work\n\nAllow the tests."),
+                "{}",
+                opened.body
+            );
+        }
+        for other in ["", "Look at the tests", &frame(&message(), 0)] {
+            assert_eq!(permission_frame_with(other, "Allow the tests."), None);
+            assert_eq!(seal.seal_permission_run(other), None);
+        }
+    }
+
+    /// A window tells a request by what every released chat process already
+    /// sends of a message, so no other kind may read as one.
+    #[test]
+    fn only_a_permission_request_reads_as_one() {
+        use crate::chat::DeliveryKind::{Message, Notice, Report};
+        assert!(asks_permission(Message, "5f0c1a52", "cargo test"));
+        assert!(asks_permission(Message, "5f0c1a52 on laptop", "cargo test"));
+        for (kind, sender, summary) in [
+            (Message, "5f0c1a52", ""),
+            (Message, "5f0c1a52", ASKS),
+            (Message, "5f0c1a52", "Reply to \u{201c}Which one?\u{201d}"),
+            // Another agent's message as Claude delivers it, whose sender is
+            // its name.
+            (Message, "tester", "CI is down"),
+            (Message, "", "CI is down"),
+            (Report, "5f0c1a52", "Done"),
+            (Notice, "5f0c1a52", "Done"),
+        ] {
+            assert!(
+                !asks_permission(kind, sender, summary),
+                "{kind:?} {sender} {summary}"
+            );
+        }
     }
 
     #[cfg(feature = "host")]

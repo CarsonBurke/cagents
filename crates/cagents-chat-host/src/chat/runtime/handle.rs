@@ -716,6 +716,14 @@ impl Handle {
             Owner::Remote(remote) => remote.accepts_cagents_frames(),
         }
     }
+    /// Whether the conversation shows a permission request it is given as a
+    /// message ([`crate::agent_execution::mailbox::permission_frame`]).
+    pub fn accepts_permission_frames(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => true,
+            Owner::Remote(remote) => remote.accepts_permission_frames(),
+        }
+    }
     /// Gives a recorded mailbox prompt to `run`, as the agent takes it.
     pub fn deliver_mailbox(
         &self,
@@ -2446,6 +2454,14 @@ impl Handle {
         match &self.0 {
             Owner::Local(actor) => Ok(Box::new(actor.enqueue_reviewed(review)?)),
             Owner::Remote(actor) => Ok(Box::new(actor.reserve_reviewed(review)?)),
+        }
+    }
+    /// Adds `note`, which cagents wrote itself, to the conversation. It starts
+    /// no work, and the agent isn't told of it.
+    pub fn note(&self, note: crate::chat::Item) -> Result<(), Rejection> {
+        match &self.0 {
+            Owner::Local(local) => local.note(note),
+            Owner::Remote(remote) => remote.note(note),
         }
     }
     /// Answers the person's answer from outside the conversation only while

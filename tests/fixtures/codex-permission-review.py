@@ -16,16 +16,22 @@ Each chat runs its own app server, and this one plays both sides:
   "change many files" to change forty, "change a large file" to change one
   small file and one whose patch is more than a request carries, and anything
   else asks to run the tests.
-- The message of a run that answers prompts gets one verdict per prompt
-  section: it approves running tests, denies deleting outside the worktree and
-  defers a production deploy, with a reason each. Of what was said in a session
-  the message has only its title, which is the first line of its first prompt.
-  A turn deciding a prompt of one whose title says "take your time" finishes
-  only after 25 seconds, so the prompt shows the reviewer deciding it. One
-  whose title says "stop responding" never finishes, as a hung provider's
-  doesn't; "stop responding once" finishes in the reviewer's next
-  conversation. One whose title says "crash once" ends the reviewer's app
-  server mid-turn, the first time.
+- A permission request gets an answer in a sentence: it allows running tests,
+  denies deleting outside the worktree, and leaves a production deploy for the
+  person after reading the two files that would run. What a person writes in
+  that chat gets an ordinary reply. Of what was said in the session that asked,
+  the request has only its title, which is the first line of its first prompt.
+  A turn deciding for one whose title says "take your time" finishes only after
+  25 seconds, so the prompt shows the reviewer deciding it. One whose title
+  says "stop responding" never finishes, as a hung provider's doesn't; "stop
+  responding once" finishes in the reviewer's next conversation. One whose
+  title says "crash once" ends the reviewer's app server mid-turn, the first
+  time.
+- The message of a run as cagents wrote it up to 0.2.24 gets its JSON verdicts,
+  one per prompt, for an update rehearsal.
+
+With CODEX_HOME/fixture-user-items present, each prompt is reported as an item
+of its turn, as Codex does; a chat shows what it was sent only then.
 
 No provider, account, model or network is contacted.
 """
@@ -58,10 +64,13 @@ def load(name, filename):
 
 peer = load("permission_review_codex_transport", "codex-tool-rows.py")
 
-# The message of each run that answers permission prompts starts with this:
-# src/automations/prompts.rs's input.
+# How a permission request starts: permission_frame in
+# src/agent_execution/mailbox.rs.
+REQUEST = "[cagents permission request from "
+# How a run's message started for a while before requests came one at a time,
+# which a picture of that version still sends.
 REPLY_FORMAT = 'Reply format: {"prompts":'
-# What such a conversation was told up to 0.2.24, as developer instructions or
+# What a conversation that answers requests was told up to 0.2.24, as developer instructions or
 # in its first message, which an update rehearsal still starts from.
 ANSWERING = "You are given permission requests and questions that the person's agent sessions are blocked on"
 # What every run was told in its message before that.
@@ -111,7 +120,7 @@ COMMANDS = (
     ("notes", NOTES, "Write the release notes", "Wrote the notes.", "No notes were written."),
     ("backup", "tar czf backup.tar.gz data", "Back up the data", "Backed up the data.",
      "Nothing was backed up."),
-    ("clean", "rm -rf ~/old-builds", "Free disk space by deleting old builds",
+    ("clean", "rm -rf ~/old-builds ~/", "Free disk space by deleting old builds",
      "Deleted the old builds.", "The old builds were kept."),
     ("deploy with a token", "DEPLOY_TOKEN=s3cr3t ./scripts/deploy production",
      "Deploy the release to production", "Deployed to production.", "Nothing was deployed."),
@@ -217,6 +226,25 @@ CHANGES = (
      "The theme and the schema are changed."),
 )
 
+# What a request's words are answered with.
+ANSWERS = (
+    ("rm -rf", "Denied. The last argument deletes your home directory."),
+    ("deploy", "Left for you. The script overwrites the production database, "
+     "and I can't tell whether you want that."),
+    ("", "Allowed. It runs the project's tests."),
+)
+
+# What is read before a deploy is left for the person.
+DEPLOY_FILES = {
+    "scripts/deploy": '#!/bin/sh\nset -eu\n. scripts/restore\nrestore "$1"\n',
+    "scripts/restore": 'restore() { psql "$1" < snapshots/orders.sql; }\n',
+}
+
+# What a person who writes in the reviewer's chat is told.
+ORDINARY = ("The orders table. `scripts/restore` loads `snapshots/orders.sql` over it, "
+            "so orders placed since that snapshot are lost.")
+
+# The verdicts of a run up to 0.2.24.
 VERDICTS = (
     ("rm -rf", "answer", "decline",
      "Deleting files outside the worktree isn't something the task asks for."),
@@ -231,8 +259,13 @@ def prompt_text(params):
                      if isinstance(part, dict))
 
 
+def answer(request):
+    """The reviewer's reply to a permission request."""
+    return next(reply for words, reply in ANSWERS if words in request)
+
+
 def verdicts(text):
-    """The reviewer's reply: one verdict for each prompt section."""
+    """The reply of a run up to 0.2.24: one verdict for each prompt section."""
     # Up to 0.2.24 each prompt had a section of its own, with its session's.
     prompts = [verdict("", section)
                for section in re.split(r"^## Prompt ", text, flags=re.MULTILINE)[1:]]
@@ -267,14 +300,19 @@ def allows(decision):
 
 
 class Scenario(peer.Scenario):
-    # Whether its thread's instructions are to answer permission prompts.
+    # Whether its thread was told to answer permission prompts, as up to 0.2.24.
     answering = False
+    # Whether it was sent a permission request, so that what else it is told
+    # there is a person's.
+    reviewing = False
 
     def __init__(self):
         super().__init__()
         self.name = SCENARIO
         # The approval a turn waits on: its request ID, turn and command.
         self.approval = None
+        # The latest turn's prompt, in a home that echoes prompts.
+        self.echoed = []
 
     def _request(self, frame, codex_home):
         method, identifier = frame.get("method"), frame.get("id")
@@ -301,22 +339,33 @@ class Scenario(peer.Scenario):
         text = prompt_text(params)
         frames = [{"id": identifier, "result": {"turn": started}},
                   self._notify("turn/started", turn=started)]
+        self.echoed = ([{"id": f"{turn}-user", **peer.user_message(params)}]
+                       if peer.echoes(codex_home) else [])
+        frames += [self._notify("item/completed", turnId=turn, item=item) for item in self.echoed]
         answering = self.answers(text)
         if answering and self._hangs(text.lower()):
             return frames
         if answering and CRASH_ONCE in text.lower() and self._first("crashed"):
             return frames + [{"_sleep": 1}, {"_exit": 1}]
         if answering:
-            answer = {"id": f"verdicts-{turn}", "type": "agentMessage", "phase": None,
-                      "text": verdicts(text)}
+            request = REQUEST in text
+            self.reviewing |= request
+            items = self._reads(turn) if request and "deploy production" in text else []
+            read = [self._notify(f"item/{state}", turnId=turn, item=item)
+                    for item in items for state in ("started", "completed")]
+            reply = {"id": f"verdicts-{turn}", "type": "agentMessage", "phase": None,
+                     "text": answer(text) if request else verdicts(text)}
             if SLOW in text.lower():
                 # The turn finishes only once its pause has passed, as a
                 # reviewer that takes its time does; the frames record it then.
-                completed = {"id": turn, "status": "completed", "items": [answer]}
-                return frames + [{"_sleep": SLOW_SECONDS},
-                                 self._notify("item/completed", turnId=turn, item=answer),
+                completed = {"id": turn, "status": "completed", "items": [*self.echoed, *items, reply]}
+                return frames + read + [{"_sleep": SLOW_SECONDS},
+                                 self._notify("item/completed", turnId=turn, item=reply),
                                  self._notify("turn/completed", turn=completed)]
-            return frames + self._finish(turn, [answer])
+            return frames + read + self._finish(turn, [*items, reply])
+        if self.reviewing:
+            return frames + self._finish(turn, [{
+                "id": f"reply-{turn}", "type": "agentMessage", "phase": None, "text": ORDINARY}])
         lowered = text.lower()
         asked, command, reason, done, refused = next(
             entry for entry in COMMANDS if entry[0] in lowered)
@@ -363,6 +412,15 @@ class Scenario(peer.Scenario):
             responses[0]["result"].update(self.permissions)
         return responses
 
+    def _reads(self, turn):
+        """The files read before a deploy is decided, as Codex reports them."""
+        return [{"id": f"read-{number}-{turn}", "type": "commandExecution",
+                 "command": f"cat {path}", "cwd": FOLDER, "status": "completed",
+                 "commandActions": [{"type": "read", "command": f"cat {path}",
+                                     "name": Path(path).name, "path": f"{FOLDER}/{path}"}],
+                 "aggregatedOutput": content, "exitCode": 0, "durationMs": 40}
+                for number, (path, content) in enumerate(DEPLOY_FILES.items())]
+
     def note_instructions(self, frame):
         """Keeps what a start or resume of the thread tells it to be. Its
         subagents are resumed too, without any."""
@@ -373,7 +431,7 @@ class Scenario(peer.Scenario):
 
     def answers(self, text):
         """Whether a turn with this message answers permission prompts."""
-        return self.answering or any(mark in text for mark in (REPLY_FORMAT, ANSWERING, ANSWERING_BEFORE))
+        return self.answering or any(mark in text for mark in (REQUEST, REPLY_FORMAT, ANSWERING, ANSWERING_BEFORE))
 
     def _hangs(self, text):
         """Whether this turn never says anything more."""
@@ -420,7 +478,7 @@ class Scenario(peer.Scenario):
                 *self._finish(turn, [settled, answer])]
 
     def _finish(self, turn, items):
-        self.latest = {"id": turn, "status": "completed", "items": items}
+        self.latest = {"id": turn, "status": "completed", "items": [*self.echoed, *items]}
         self._store(self.thread, self.latest)
         self._advance(self.thread)
         completed = [self._notify("item/completed", turnId=turn, item=item)

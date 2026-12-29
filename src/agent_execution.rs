@@ -912,14 +912,67 @@ impl std::fmt::Display for ProviderExit {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct ResultSummary {
+    /// Everything the agent said to its owner, a blank line between messages.
     pub text: String,
     pub truncated: bool,
     pub usage: chat::Usage,
     pub diagnostic: Option<String>,
+    /// How many bytes at the end of `text` are its last message, where its
+    /// conversation says. See [`Self::last_message`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_bytes: Option<usize>,
+}
+
+/// The layout the numbered protocol recorded. Postcard is positional, so a
+/// field added since travels only as JSON, which is how a conversation reports
+/// a result and how the daemon stores it.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ResultSummary", rename = "ResultSummary")]
+struct BaselineResultSummary {
+    text: String,
+    truncated: bool,
+    usage: chat::Usage,
+    diagnostic: Option<String>,
+    #[serde(skip)]
+    last_bytes: Option<usize>,
+}
+
+impl Serialize for ResultSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            ResultSummary::serialize(self, serializer)
+        } else {
+            BaselineResultSummary::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ResultSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            ResultSummary::deserialize(deserializer)
+        } else {
+            BaselineResultSummary::deserialize(deserializer)
+        }
+    }
 }
 
 impl ResultSummary {
+    /// What the agent said last, without what it said on the way there.
+    /// `None` where that can't be told apart: the text was cut, or a
+    /// conversation from before that was recorded said more than a paragraph.
+    pub fn last_message(&self) -> Option<&str> {
+        if self.truncated {
+            return None;
+        }
+        match self.last_bytes {
+            Some(bytes) => self.text.get(self.text.len().checked_sub(bytes)?..),
+            None => (!self.text.trim().contains("\n\n")).then_some(&self.text),
+        }
+    }
+
     pub fn bound(&mut self) {
         self.truncated |= truncate(&mut self.text, MAX_RESULT_BYTES);
         if let Some(diagnostic) = &mut self.diagnostic {
@@ -1420,6 +1473,59 @@ pub enum ProviderEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an earlier version reads and writes of a result stays as it was:
+    /// the numbered protocol has no room for the new field, and a stored one
+    /// without it is read by its paragraphs.
+    #[test]
+    fn a_result_says_what_its_last_message_was_only_where_that_travels() {
+        let result = ResultSummary {
+            text: "I read the script.\n\nDenied. It deletes your files.".into(),
+            truncated: false,
+            usage: Default::default(),
+            diagnostic: None,
+            last_bytes: Some("Denied. It deletes your files.".len()),
+        };
+        assert_eq!(
+            result.last_message(),
+            Some("Denied. It deletes your files.")
+        );
+        let stored = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ResultSummary>(stored.clone()).unwrap(),
+            result
+        );
+        let mut earlier = stored;
+        earlier.as_object_mut().unwrap().remove("last_bytes");
+        let read: ResultSummary = serde_json::from_value(earlier).unwrap();
+        assert_eq!(read.last_message(), None, "it said more than one thing");
+        let positional = postcard::to_allocvec(&result).unwrap();
+        assert_eq!(
+            positional,
+            postcard::to_allocvec(&(&result.text, false, &result.usage, &result.diagnostic))
+                .unwrap()
+        );
+        let read: ResultSummary = postcard::from_bytes(&positional).unwrap();
+        assert_eq!(
+            (read.text.as_str(), read.last_bytes),
+            (result.text.as_str(), None)
+        );
+
+        let only = |text: &str, truncated, last_bytes| ResultSummary {
+            text: text.into(),
+            truncated,
+            last_bytes,
+            ..result.clone()
+        };
+        assert_eq!(
+            only("Allowed.", false, None).last_message(),
+            Some("Allowed.")
+        );
+        assert_eq!(only("Allowed.", true, Some(8)).last_message(), None);
+        // A count that fits nothing in the text says nothing.
+        assert_eq!(only("Allowed.", false, Some(9)).last_message(), None);
+        assert_eq!(only("\u{e9}", false, Some(1)).last_message(), None);
+    }
 
     #[test]
     fn one_key_from_any_session_shares_its_tail() {

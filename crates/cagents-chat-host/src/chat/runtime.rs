@@ -312,6 +312,8 @@ enum ActorCommand {
     UpdateSource(Box<SourceUpdate>),
     /// An answer given in the person's place; see [`crate::chat::ReviewedAnswer`].
     Reviewed(Box<crate::chat::ReviewedAnswer>),
+    /// Adds an item the daemon wrote itself, which starts no work.
+    Note(Box<super::Item>),
     /// The person's answer from outside the conversation; see
     /// [`crate::chat::PendingAnswer`].
     Pending(Box<crate::chat::PendingAnswer>),

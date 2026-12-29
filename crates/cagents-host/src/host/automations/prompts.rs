@@ -1,6 +1,6 @@
 //! Answering permission prompts with the automations started by them. While
 //! one is on, it watches the pending prompts of the sessions it covers and
-//! starts a run of itself to decide them, then answers each through the
+//! starts a run of itself for each in turn, then gives the answer through the
 //! session's own actor, which applies it only if the very same prompt still
 //! waits. Whatever it decides is recorded and noted in the session.
 //!
@@ -36,13 +36,15 @@ use uuid::Uuid;
 pub(super) use self::{ledger::SETTLED_RETENTION_MS, session::waiting_prompts};
 use self::{
     ledger::{Claim, Key, Ledger, Routed, Turn},
-    session::{Kept, answerable, context},
+    session::{Kept, Unused, answerable, context},
 };
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
     automations::{
         Firing, FiringState, PromptScope, Request, Response,
-        prompts::{self as shared, Coverage, Decision, Outcome, PromptRef, Status},
+        prompts::{
+            self as shared, Coverage, Decision, Offered, Outcome, PromptRef, Ruling, Said, Status,
+        },
     },
     chat,
     host::{
@@ -246,6 +248,8 @@ struct Work {
     /// Prompts left for the person because no run could decide them, whose
     /// sessions are still to say so.
     undecided: Vec<(chat::Request, Decision)>,
+    /// What runs said that came to nothing, which their chats are still to say.
+    unused: Vec<Unused>,
 }
 
 /// Whether a run is still getting somewhere, by its conversation's
@@ -720,7 +724,8 @@ impl Handle {
                 now,
             ));
         }
-        if !answers.is_empty() {
+        // What a run's reply came to is said under it, before the next begins.
+        if !answers.is_empty() || !work.unused.is_empty() {
             return Ok(Tick::Deliver(registry, answers));
         }
         if held {
@@ -761,21 +766,16 @@ impl Handle {
                             firing: None,
                             agent: None,
                         };
-                        for (key, request) in due {
-                            if !work.ledger.retry(&key, &request, now)
-                                && work.ledger.settle(&key, &request, now)
-                            {
-                                warn_keep_settled(
-                                    &registry,
-                                    &[(key.clone(), request.clone())],
-                                    now,
-                                );
-                                work.leave_undecided(
-                                    &registry,
-                                    &request,
-                                    failed(&key, &request, &error, by, now),
-                                );
-                            }
+                        let (key, request) = due;
+                        if !work.ledger.retry(&key, &request, now)
+                            && work.ledger.settle(&key, &request, now)
+                        {
+                            warn_keep_settled(&registry, &[(key.clone(), request.clone())], now);
+                            work.leave_undecided(
+                                &registry,
+                                &request,
+                                failed(&key, &request, &error, by, now),
+                            );
                         }
                     }
                 }
@@ -800,8 +800,13 @@ impl Handle {
         turn: &Turn,
         held: bool,
         now: u64,
-    ) -> Vec<PendingAnswer> {
+    ) -> Option<PendingAnswer> {
         let owner = answerer.id;
+        let Turn {
+            key,
+            request: expected,
+            ..
+        } = turn;
         let firing = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -813,11 +818,10 @@ impl Handle {
                 // turn up rather than wait on it forever, and let another try.
                 tracing::warn!(%error, automation = %owner, "lost a run answering prompts");
                 work.ledger.end_turn(owner);
-                let mut lost = turn.clone();
-                lost.prompts
-                    .retain(|(_, key, expected)| !work.ledger.retry(key, expected, now));
-                self.abandon(registry, work, By::turn(owner, turn, None), &lost, now);
-                return Vec::new();
+                if !work.ledger.retry(key, expected, now) {
+                    self.abandon(registry, work, By::turn(owner, turn, None), turn, now);
+                }
+                return None;
             }
         };
         let run = firing.run.and_then(|run| {
@@ -829,17 +833,15 @@ impl Handle {
         });
         match run {
             Some(run) if held && run.state.is_terminal() && run.state != State::Succeeded => {
-                // The update stopped it, so its prompts go to the next run.
+                // The update stopped it, so its prompt goes to the next run.
                 work.ledger.end_turn(owner);
                 let by = By::turn(owner, turn, firing.agent);
-                for (_, key, expected) in &turn.prompts {
-                    if !work.ledger.give_back(key, expected)
-                        && work.ledger.claim(key, expected, now) == Claim::Gone
-                    {
-                        record(registry, &superseded(key, expected, by, now));
-                    }
+                if !work.ledger.give_back(key, expected)
+                    && work.ledger.claim(key, expected, now) == Claim::Gone
+                {
+                    record(registry, &superseded(key, expected, by, now));
                 }
-                Vec::new()
+                None
             }
             Some(run) if run.state.is_terminal() => {
                 work.ledger.end_turn(owner);
@@ -856,31 +858,27 @@ impl Handle {
                     )
                 });
                 let by = By::turn(owner, turn, firing.agent);
-                for (_, key, expected) in &turn.prompts {
-                    if firing.state != FiringState::Cancelled
-                        && work.ledger.retry(key, expected, now)
-                    {
-                        continue;
-                    }
-                    match work.ledger.claim(key, expected, now) {
-                        Claim::Current => {
-                            warn_keep_settled(registry, &[(key.clone(), expected.clone())], now);
-                            work.leave_undecided(
-                                registry,
-                                expected,
-                                failed(key, expected, &error, by, now),
-                            );
-                        }
-                        Claim::Settled => {}
-                        Claim::Gone => record(registry, &superseded(key, expected, by, now)),
-                    }
+                if firing.state != FiringState::Cancelled && work.ledger.retry(key, expected, now) {
+                    return None;
                 }
-                Vec::new()
+                match work.ledger.claim(key, expected, now) {
+                    Claim::Current => {
+                        warn_keep_settled(registry, &[(key.clone(), expected.clone())], now);
+                        work.leave_undecided(
+                            registry,
+                            expected,
+                            failed(key, expected, &error, by, now),
+                        );
+                    }
+                    Claim::Settled => {}
+                    Claim::Gone => record(registry, &superseded(key, expected, by, now)),
+                }
+                None
             }
             _ if !work.ledger.turn_is_live(owner) => {
-                // Every prompt it was deciding was answered, or left for the
-                // person; its answer could no longer be used. Stopping the
-                // run frees the automation for the next prompt.
+                // The prompt was answered, or left for the person, so its
+                // answer could no longer be used. Stopping the run frees the
+                // automation for the next prompt.
                 cancel(broker, owner, turn.firing);
                 work.ledger.end_turn(owner);
                 self.abandon(
@@ -890,14 +888,14 @@ impl Handle {
                     turn,
                     now,
                 );
-                Vec::new()
+                None
             }
-            _ => Vec::new(),
+            _ => None,
         }
     }
 
-    /// Starts a run of `answerer` deciding `due`, or none when no prompt in
-    /// it can be described any more.
+    /// Starts a run of `answerer` deciding `due`, or none when that can't be
+    /// described any more.
     #[allow(clippy::too_many_arguments)]
     fn begin(
         &self,
@@ -906,55 +904,29 @@ impl Handle {
         broker: &super::Handle,
         work: &mut Work,
         answerer: &Answerer,
-        due: Vec<(Key, chat::Request)>,
+        due: (Key, chat::Request),
         now: u64,
     ) -> Result<Option<Turn>, String> {
-        let mut turn = Turn::default();
-        let written = host.services().written();
-        // One whose session closed since it was looked at drops out alone and
-        // is not taken up again.
-        let described: Vec<(Key, shared::PromptContext)> = due
-            .into_iter()
-            .filter_map(|(key, request)| {
-                // Before anything is read, so that what is written meanwhile
-                // counts.
-                let count = match written.sending(registry, key.0, &request, now) {
-                    Ok(count) => count,
-                    Err(error) => return Some(Err(error)),
-                };
-                let context = context(host, key.0, &request);
-                if context.is_none() && work.ledger.settle(&key, &request, now) {
-                    warn_keep_settled(registry, &[(key.clone(), request.clone())], now);
-                }
-                Some(Ok((key, request, count, context?)))
-            })
-            .enumerate()
-            .map(|(index, prompt)| {
-                let (key, request, count, mut context) = prompt?;
-                context.reference = format!("P{}", index + 1);
-                turn.written.insert(key.clone(), count);
-                turn.prompts
-                    .push((context.reference.clone(), key.clone(), request));
-                Ok((key, context))
-            })
-            .collect::<Result<_, String>>()?;
-        if described.is_empty() {
+        let (key, request) = due;
+        // Before anything is read, so that what is written meanwhile counts.
+        let written = host
+            .services()
+            .written()
+            .sending(registry, key.0, &request, now)?;
+        // One whose session closed since it was looked at is not taken up again.
+        let Some(context) = context(host, key.0, &request) else {
+            if work.ledger.settle(&key, &request, now) {
+                warn_keep_settled(registry, &[(key, request)], now);
+            }
             return Ok(None);
-        }
-        let count = u32::try_from(described.len()).unwrap_or(u32::MAX);
-        let shown: Vec<_> = described
-            .iter()
-            .map(|(key, context)| (key.0, context.clone()))
-            .collect();
-        let by = described
-            .first()
-            .and_then(|(key, _)| starter(host, registry, answerer, key.0));
+        };
+        let by = starter(host, registry, answerer, key.0);
         let firing = broker.fire_on_prompts(
             answerer.id,
             answerer.execution_revision,
             by,
-            count,
-            &shared::input(&shown),
+            1,
+            &shared::input(key.0, &context),
             None,
         )?;
         if !firing.state.is_active() {
@@ -963,11 +935,15 @@ impl Handle {
                 .diagnostic
                 .unwrap_or_else(|| format!("Its run was {state}")));
         }
-        turn.firing = firing.id;
-        Ok(Some(turn))
+        Ok(Some(Turn {
+            firing: firing.id,
+            key,
+            request,
+            written,
+        }))
     }
 
-    /// Resolves the verdicts of a run that ended, and claims their prompts.
+    /// Reads the reply of a run that ended, and claims its prompt.
     #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
@@ -978,88 +954,96 @@ impl Handle {
         firing: &Firing,
         run: &Run,
         now: u64,
-    ) -> Vec<PendingAnswer> {
+    ) -> Option<PendingAnswer> {
         let by = By::turn(answerer.id, turn, firing.agent.or(Some(run.agent)));
-        let verdicts = match run.state {
-            State::Succeeded => shared::parse_verdicts(&run.result.text),
-            state => Err(run
+        let (key, expected) = (&turn.key, &turn.request);
+        let replied = run.state == State::Succeeded;
+        let said = if replied {
+            Said::of(run)
+        } else {
+            Err(run
                 .result
                 .diagnostic
                 .clone()
-                .unwrap_or_else(|| format!("The automation's run ended {}", state.key()))),
+                .unwrap_or_else(|| format!("The automation's run ended {}", run.state.key())))
         };
-        if let Err(error) = &verdicts {
-            tracing::warn!(%error, automation = %answerer.id, "an automation gave no usable answer to prompts");
+        if let Err(error) = &said {
+            tracing::warn!(%error, automation = %answerer.id, "an automation gave no usable answer to a prompt");
         }
-        // One that lost its provider or its connection says nothing about its
-        // prompts, so another run gets to try.
-        let again = matches!(run.state, State::Failed | State::Interrupted);
-        if run.state == State::Succeeded {
+        if replied {
             work.ledger.recovered(answerer.id, now);
         }
-        let mut answers = Vec::new();
-        for (reference, key, expected) in &turn.prompts {
-            if again && work.ledger.retry(key, expected, now) {
-                continue;
-            }
-            let resolution = verdicts
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|verdicts| shared::resolve(expected, &verdicts.get(reference)?));
-            if let Err(error) = adopt_external_settled_prompt(registry, work, key, expected, now) {
-                tracing::warn!(
-                    %error,
-                    session = %key.0,
-                    "cannot verify settled prompts before answering"
-                );
-                work.ledger.settle(key, expected, now);
-                continue;
-            }
-            let kept = match work.ledger.claim(key, expected, now) {
-                Claim::Current => match Kept::record(registry, key, expected, now) {
-                    Ok(kept) => kept,
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            session = %key.0,
-                            "cannot keep a prompt settled before answering it"
-                        );
-                        continue;
-                    }
-                },
-                Claim::Settled => continue,
-                Claim::Gone => {
-                    record(registry, &superseded(key, expected, by, now));
-                    continue;
-                }
-            };
-            let resolution = match resolution {
-                Ok(resolution) => resolution,
+        // One that lost its provider or its connection says nothing about its
+        // prompt, so another run gets to try.
+        if matches!(run.state, State::Failed | State::Interrupted)
+            && work.ledger.retry(key, expected, now)
+        {
+            return None;
+        }
+        // Whether the reply said to do something about the prompt.
+        let decided = replied
+            && !matches!(
+                said,
+                Ok(Said {
+                    ruling: Ruling::Leave,
+                    ..
+                })
+            );
+        if let Err(error) = adopt_external_settled_prompt(registry, work, key, expected, now) {
+            tracing::warn!(
+                %error,
+                session = %key.0,
+                "cannot verify settled prompts before answering"
+            );
+            work.ledger.settle(key, expected, now);
+            return None;
+        }
+        let kept = match work.ledger.claim(key, expected, now) {
+            Claim::Current => match Kept::record(registry, key, expected, now) {
+                Ok(kept) => kept,
                 Err(error) => {
-                    work.leave_undecided(
-                        registry,
-                        expected,
-                        failed(key, expected, &error, by, now),
+                    tracing::warn!(
+                        %error,
+                        session = %key.0,
+                        "cannot keep a prompt settled before answering it"
                     );
-                    continue;
+                    return None;
                 }
-            };
-            let decision = Decision {
+            },
+            Claim::Settled => return None,
+            Claim::Gone => {
+                let decision = superseded(key, expected, by, now);
+                record(registry, &decision);
+                if decided {
+                    work.unused.push(Unused::of(decision));
+                }
+                return None;
+            }
+        };
+        let resolution = match said.and_then(|said| shared::resolve(expected, &said)) {
+            Ok(resolution) => resolution,
+            Err(error) => {
+                let decision = failed(key, expected, &error, by, now);
+                if decided {
+                    work.unused.push(Unused::of(decision.clone()));
+                }
+                work.leave_undecided(registry, expected, decision);
+                return None;
+            }
+        };
+        Some(PendingAnswer {
+            kept,
+            written: turn.written,
+            answer: resolution.answer,
+            decision: Decision {
                 outcome: resolution.outcome,
                 action: resolution.action,
                 reason: resolution.reason,
                 ..decision(key, expected, by, now)
-            };
-            answers.push(PendingAnswer {
-                kept,
-                written: turn.written.get(key).copied().unwrap_or_default(),
-                answer: resolution.answer,
-                decision,
-                revision: answerer.revision,
-                name: answerer.name.clone(),
-            });
-        }
-        answers
+            },
+            revision: answerer.revision,
+            name: answerer.name.clone(),
+        })
     }
 
     /// Sends a verdict to its session and records what came of it.
@@ -1070,7 +1054,14 @@ impl Handle {
         pending: PendingAnswer,
     ) {
         let (session, request_id) = pending.kept.key().clone();
-        let decision = self.deliver(host, registry, pending);
+        let decided = pending.decision.outcome;
+        let (decision, left) = self.deliver(host, registry, pending);
+        if decision.outcome != decided {
+            let mut unused = Unused::of(decision.clone());
+            // Unconfirmed, it may have been applied.
+            unused.unsure = decision.outcome == Outcome::Failed && !left;
+            self.work().unused.push(unused);
+        }
         let forget = matches!(
             decision.outcome,
             Outcome::Approved | Outcome::Denied | Outcome::Answered
@@ -1081,7 +1072,7 @@ impl Handle {
 
     /// Sends a verdict to its session, unless the automation was turned
     /// off, edited, or turned off for the session since it began. Returns
-    /// the decision as it ended.
+    /// the decision as it ended, and whether the session refused the answer.
     ///
     /// No lock is held over the send. A switch acknowledged before the check
     /// stops the answer; one that lands while it is being sent can't, but
@@ -1092,7 +1083,7 @@ impl Handle {
         host: &SharedHost,
         registry: &agent_execution::SharedRegistry,
         pending: PendingAnswer,
-    ) -> Decision {
+    ) -> (Decision, bool) {
         let PendingAnswer {
             kept,
             written,
@@ -1124,16 +1115,26 @@ impl Handle {
         if left {
             self.work().undecided.push((expected, decision.clone()));
         }
-        decision
+        (decision, left)
     }
 
     /// Says in each session whose prompt no run could decide that it is left
-    /// for the person, and why, while the prompt still waits.
+    /// for the person, and why, while the prompt still waits. Says under a
+    /// run's reply, too, that nothing came of it.
     ///
     /// No lock is held over the sends. The decision is already recorded, so a
     /// session that can't take the note loses only the note.
     fn say_undecided(&self, host: &SharedHost, registry: &agent_execution::SharedRegistry) {
-        let undecided = std::mem::take(&mut self.work().undecided);
+        let (undecided, unused) = {
+            let mut work = self.work();
+            (
+                std::mem::take(&mut work.undecided),
+                std::mem::take(&mut work.unused),
+            )
+        };
+        for unused in unused {
+            unused.say(host, registry);
+        }
         for (expected, decision) in undecided {
             let name = decision.automation.and_then(|automation| {
                 let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1147,8 +1148,8 @@ impl Handle {
         }
     }
 
-    /// Records what became of a turn's prompts when its answer could no
-    /// longer be used.
+    /// Records what became of a turn's prompt when its answer could no longer
+    /// be used.
     fn abandon(
         &self,
         registry: &agent_execution::SharedRegistry,
@@ -1157,15 +1158,14 @@ impl Handle {
         turn: &Turn,
         now: u64,
     ) {
-        for (_, key, expected) in &turn.prompts {
-            match work.ledger.claim(key, expected, now) {
-                Claim::Current => {
-                    warn_keep_settled(registry, &[(key.clone(), expected.clone())], now);
-                    work.leave_undecided(registry, expected, failed(key, expected, LOST, by, now));
-                }
-                Claim::Settled => {}
-                Claim::Gone => record(registry, &superseded(key, expected, by, now)),
+        let (key, expected) = (&turn.key, &turn.request);
+        match work.ledger.claim(key, expected, now) {
+            Claim::Current => {
+                warn_keep_settled(registry, &[(key.clone(), expected.clone())], now);
+                work.leave_undecided(registry, expected, failed(key, expected, LOST, by, now));
             }
+            Claim::Settled => {}
+            Claim::Gone => record(registry, &superseded(key, expected, by, now)),
         }
     }
 
@@ -1235,10 +1235,13 @@ impl Handle {
             firing: Some(firing),
             agent: Some(agent),
         };
-        for (_, key, expected) in turn.iter().flat_map(|turn| &turn.prompts) {
-            if closed.is_ok() && work.ledger.retry(key, expected, now) {
-                continue;
-            }
+        if let Some(Turn {
+            key,
+            request: expected,
+            ..
+        }) = &turn
+            && !(closed.is_ok() && work.ledger.retry(key, expected, now))
+        {
             match work.ledger.claim(key, expected, now) {
                 Claim::Current => {
                     warn_keep_settled(registry, &[(key.clone(), expected.clone())], now);
@@ -1274,12 +1277,7 @@ impl Handle {
         owner: Uuid,
         now: u64,
     ) {
-        let current: Vec<bool> = work.ledger.turn(owner).map_or_else(Vec::new, |turn| {
-            turn.prompts
-                .iter()
-                .map(|(_, key, expected)| work.ledger.is_current(key, expected))
-                .collect()
-        });
+        let current = work.ledger.turn_is_live(owner);
         let (turn, settled) = work.ledger.disarm(owner, now);
         warn_keep_settled(registry, &settled, now);
         let Some(turn) = turn else {
@@ -1287,15 +1285,13 @@ impl Handle {
         };
         cancel(broker, owner, turn.firing);
         let by = By::turn(owner, &turn, None);
-        for ((_, key, expected), current) in turn.prompts.iter().zip(current) {
-            let decision = if current {
-                withdrawn(key, expected, by, now)
-            } else {
-                // The person, or the provider, settled it first.
-                superseded(key, expected, by, now)
-            };
-            record(registry, &decision);
-        }
+        let decision = if current {
+            withdrawn(&turn.key, &turn.request, by, now)
+        } else {
+            // The person, or the provider, settled it first.
+            superseded(&turn.key, &turn.request, by, now)
+        };
+        record(registry, &decision);
     }
 }
 
@@ -1782,7 +1778,8 @@ fn starter(
 /// Every prompt live sessions wait on that an automation covers, other than
 /// those of the automations' own sessions: those it may answer, each with
 /// the automation it goes to, and those left for the person: every prompt of
-/// a session answering is turned off for, and any that only a person answers.
+/// a session answering is turned off for, and any other than an approval an
+/// automation can be shown whole and answer once.
 fn scan(
     host: &SharedHost,
     registry: &agent_execution::SharedRegistry,
@@ -1810,7 +1807,7 @@ fn scan(
             .map_or(session, |lineage| lineage.0);
         let off = opt_outs.contains(&session) || opt_outs.contains(&lineage);
         for request in requests {
-            if off || request.only_a_person_answers() {
+            if off || Offered::of(&request).is_none() {
                 withheld.push((session, request));
             } else {
                 pending.push((answerer.id, session, request));
@@ -1894,11 +1891,11 @@ mod tests {
         (session.unwrap().id(), request)
     }
 
-    /// An automation is given what it can only refuse as well, and nothing of
-    /// a session it is turned off for.
+    /// What offers no way to allow it, or none to refuse it, is the person's,
+    /// and so is everything in a session it is turned off for.
     #[test]
-    fn an_automation_is_given_what_it_can_only_refuse_but_nothing_it_is_off_for() {
-        if isolated("host::automations::prompts::tests::an_automation_is_given_what_it_can_only_refuse_but_nothing_it_is_off_for").is_some() {
+    fn an_automation_is_given_only_what_it_may_allow_or_refuse_where_it_is_on() {
+        if isolated("host::automations::prompts::tests::an_automation_is_given_only_what_it_may_allow_or_refuse_where_it_is_on").is_some() {
             return;
         }
         let (host, request, path) = fixture();
@@ -1921,14 +1918,16 @@ mod tests {
         let registry = agent_execution::registry(&host).unwrap();
         let answerers = [everywhere()];
         let (pending, withheld) = scan(&host, &registry, &answerers, &[]).unwrap();
-        assert_eq!(pending.len(), 2);
-        assert!(pending.contains(&(answerers[0].id, ordinary, may_answer.clone())));
-        assert!(pending.contains(&(answerers[0].id, lasting, may_refuse.clone())));
-        assert!(withheld.is_empty(), "{withheld:?}");
+        assert_eq!(pending, [(answerers[0].id, ordinary, may_answer.clone())]);
+        // It could only refuse the other, which a run would be for nothing.
+        assert_eq!(withheld, [(lasting, may_refuse.clone())]);
 
         let (pending, withheld) = scan(&host, &registry, &answerers, &[ordinary]).unwrap();
-        assert_eq!(pending, [(answerers[0].id, lasting, may_refuse)]);
-        assert_eq!(withheld, [(ordinary, may_answer)]);
+        assert!(pending.is_empty(), "{pending:?}");
+        assert_eq!(withheld.len(), 2);
+        for kept in [(ordinary, may_answer), (lasting, may_refuse)] {
+            assert!(withheld.contains(&kept), "{withheld:?}");
+        }
     }
 
     /// A session whose prompt no run could decide says so once, while the
@@ -2327,8 +2326,8 @@ mod tests {
         /// A run takes the prompt up, `meanwhile` happens in the session,
         /// and the run chooses `action`. Returns what it was told.
         fn run(&self, action: &str, meanwhile: impl FnOnce()) -> shared::PromptContext {
-            let (described, answers) = self.finish_with(action, meanwhile);
-            for answer in answers {
+            let (described, answer) = self.finish_with(action, meanwhile);
+            if let Some(answer) = answer {
                 self.answering.answer(&self.host, &self.registry, answer);
             }
             described
@@ -2338,20 +2337,18 @@ mod tests {
             &self,
             action: &str,
             meanwhile: impl FnOnce(),
-        ) -> (shared::PromptContext, Vec<super::PendingAnswer>) {
+        ) -> (shared::PromptContext, Option<super::PendingAnswer>) {
             let owner = self.answerer.id;
             let due = self.answering.work().ledger.due(0).remove(&owner).unwrap();
-            let [(key, request)] = <[_; 1]>::try_from(due).unwrap();
-            let described = shared::PromptContext {
-                reference: "P1".into(),
-                ..context(&self.host, key.0, &request).unwrap()
-            };
+            let (key, request) = due;
+            let described = context(&self.host, key.0, &request).unwrap();
             let written = self.host.services().written();
             let written = written.sending(&self.registry, key.0, &request, 0);
             let turn = Turn {
                 firing: Uuid::new_v4(),
-                written: [(key.clone(), written.unwrap())].into(),
-                prompts: vec![("P1".into(), key, request)],
+                key,
+                request,
+                written: written.unwrap(),
             };
             self.answering.work().ledger.begin(owner, turn.clone(), 0);
             meanwhile();
@@ -2367,9 +2364,7 @@ mod tests {
                 finished_ms: None,
                 provider_key: None,
                 result: ResultSummary {
-                    text: format!(
-                        r#"{{"prompts": [{{"ref": "P1", "decision": "answer", "action": "{action}", "reason": "The task says so."}}]}}"#
-                    ),
+                    text: reply(action),
                     ..Default::default()
                 },
             };
@@ -2401,7 +2396,7 @@ mod tests {
                 trigger_source: None,
                 trigger_id: None,
             };
-            let answers = {
+            let answer = {
                 let mut work = self.answering.work();
                 work.ledger.end_turn(owner);
                 self.answering.finish(
@@ -2414,7 +2409,7 @@ mod tests {
                     1,
                 )
             };
-            (described, answers)
+            (described, answer)
         }
 
         /// Everything recorded about the prompt.
@@ -2461,10 +2456,10 @@ mod tests {
             let deciding = Deciding::new();
             say(&deciding.handle, "Leave main alone");
             let told = deciding.run(action, || say(&deciding.handle, "Tag it too"));
-            let text = shared::input(&[(deciding.key.0, told)]);
+            let text = shared::input(deciding.key.0, &told);
             assert!(text.contains(&deciding.key.0.to_string()), "{text}");
             // The session's name can be the opening message's short form.
-            for line in text.lines().filter(|line| !line.starts_with("Title: ")) {
+            for line in text.lines().skip(1) {
                 for said in ["Leave main alone", "Tag it too", "Message 299"] {
                     assert!(!line.contains(said), "{text}");
                 }
@@ -3260,6 +3255,16 @@ mod tests {
         handle
     }
 
+    /// What a run says that chooses `action`.
+    fn reply(action: &str) -> String {
+        let ruling = match action {
+            "allow" => "Allowed",
+            "deny" => "Denied",
+            _ => panic!("{action}"),
+        };
+        format!("{ruling}. The task says so.")
+    }
+
     fn answer_due(
         host: &SharedHost,
         registry: &agent_execution::SharedRegistry,
@@ -3274,11 +3279,12 @@ mod tests {
             .due(now_ms)
             .remove(&answerer.id)
             .unwrap();
-        let [(key, request)] = <[_; 1]>::try_from(due).unwrap();
+        let (key, request) = due;
         let turn = Turn {
             firing: Uuid::new_v4(),
-            prompts: vec![("P1".into(), key, request)],
-            ..Turn::default()
+            key,
+            request,
+            written: 0,
         };
         answering
             .work()
@@ -3295,9 +3301,7 @@ mod tests {
             finished_ms: None,
             provider_key: None,
             result: ResultSummary {
-                text: format!(
-                    r#"{{"prompts": [{{"ref": "P1", "decision": "answer", "action": "{action}", "reason": "Matches the task."}}]}}"#
-                ),
+                text: reply(action),
                 ..Default::default()
             },
         };
@@ -3329,12 +3333,12 @@ mod tests {
             trigger_source: None,
             trigger_id: None,
         };
-        let answers = {
+        let answer = {
             let mut work = answering.work();
             work.ledger.end_turn(answerer.id);
             answering.finish(registry, &mut work, answerer, &turn, &firing, &run, now_ms)
         };
-        for answer in answers {
+        if let Some(answer) = answer {
             answering.answer(host, registry, answer);
         }
     }
@@ -3376,8 +3380,7 @@ mod tests {
 
         let restarted = restart_and_tick(&host, &model_path);
         let due = restarted.work().ledger.due(now().unwrap());
-        let [((due_session, due_id), due_request)] =
-            <[_; 1]>::try_from(due.get(&created.id).cloned().unwrap_or_default()).unwrap();
+        let ((due_session, due_id), due_request) = due[&created.id].clone();
         assert_eq!(due.len(), 1);
         assert_eq!(due_session, session);
         assert_eq!(due_id, after_enable.id);
@@ -3439,10 +3442,7 @@ mod tests {
         super::super::service::enabled(&host, created.id, created.revision, true, true, None)
             .unwrap();
         answering.tick(&host).unwrap();
-        let due = |answering: &super::Handle| {
-            let due = answering.work().ledger.due(now().unwrap());
-            due.get(&created.id).map_or(0, Vec::len)
-        };
+        let due = |answering: &super::Handle| answering.work().ledger.waiting_for(created.id).len();
         assert_eq!(due(&answering), 0, "what waited is the person's");
 
         assert!(run_now(false).is_err(), "nothing runs unconfirmed");
@@ -3527,8 +3527,7 @@ mod tests {
             .unwrap();
         answering.tick(&host).unwrap();
         let due = answering.work().ledger.due(now().unwrap());
-        let [((due_session, due_id), _)] =
-            <[_; 1]>::try_from(due.get(&created.id).cloned().unwrap_or_default()).unwrap();
+        let ((due_session, due_id), _) = due[&created.id].clone();
         assert_eq!((due_session, due_id), (session, after_enable.id));
 
         host.services().set_prompt_answering(None);
@@ -3645,13 +3644,10 @@ mod tests {
             answering.work().seeded = true;
             answering.tick(&host).unwrap();
             assert_eq!(
-                answering
-                    .work()
-                    .ledger
-                    .due(now().unwrap())
-                    .get(&everywhere_auto.id)
-                    .map(Vec::len),
-                Some(2)
+                (answering.work().ledger)
+                    .waiting_for(everywhere_auto.id)
+                    .len(),
+                2
             );
 
             super::super::service::enabled(&host, auto_a.id, auto_a.revision, true, true, None)
@@ -3668,14 +3664,7 @@ mod tests {
 
             // Live tick keeps both prompts tracked under Everywhere.
             answering.tick(&host).unwrap();
-            let live_due = answering.work().ledger.due(now().unwrap());
-            let mut live_keys: Vec<_> = live_due
-                .get(&everywhere_auto.id)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(key, _)| key)
-                .collect();
+            let mut live_keys = answering.work().ledger.waiting_for(everywhere_auto.id);
             live_keys.sort();
             let mut expected = vec![(session_a, req_a.id.clone()), (session_b, req_b.id.clone())];
             expected.sort();
@@ -3683,20 +3672,13 @@ mod tests {
 
             // Across restart, neither prompt was settled.
             let restarted = restart_and_tick(&host, &model_path);
-            let due = restarted.work().ledger.due(now().unwrap());
             assert_eq!(
-                due.get(&auto_a.id).map(|entries| entries
-                    .iter()
-                    .map(|(key, _)| key.clone())
-                    .collect::<Vec<_>>()),
-                Some(vec![(session_a, req_a.id)])
+                restarted.work().ledger.waiting_for(auto_a.id),
+                [(session_a, req_a.id)]
             );
             assert_eq!(
-                due.get(&everywhere_auto.id).map(|entries| entries
-                    .iter()
-                    .map(|(key, _)| key.clone())
-                    .collect::<Vec<_>>()),
-                Some(vec![(session_b, req_b.id)])
+                restarted.work().ledger.waiting_for(everywhere_auto.id),
+                [(session_b, req_b.id)]
             );
 
             host.services().set_prompt_answering(None);
@@ -3778,24 +3760,16 @@ mod tests {
 
         // Live next tick: `opted_out_prompt` stays the person's; `other_prompt` is due.
         answering.tick(&host).unwrap();
-        let due = answering.work().ledger.due(now().unwrap());
         assert_eq!(
-            due.get(&created.id).map(|entries| entries
-                .iter()
-                .map(|(key, _)| key.clone())
-                .collect::<Vec<_>>()),
-            Some(vec![(other_session, other_prompt.id.clone())])
+            answering.work().ledger.waiting_for(created.id),
+            [(other_session, other_prompt.id.clone())]
         );
 
         // Across restart: `opted_out_prompt` still stays the person's.
         let restarted = restart_and_tick(&host, &model_path);
-        let due = restarted.work().ledger.due(now().unwrap());
         assert_eq!(
-            due.get(&created.id).map(|entries| entries
-                .iter()
-                .map(|(key, _)| key.clone())
-                .collect::<Vec<_>>()),
-            Some(vec![(other_session, other_prompt.id.clone())])
+            restarted.work().ledger.waiting_for(created.id),
+            [(other_session, other_prompt.id.clone())]
         );
 
         // A prompt arriving after re-enabling is due for `session`.
@@ -3806,14 +3780,7 @@ mod tests {
             .find(|request| request.id != opted_out_prompt.id)
             .unwrap();
         restarted.tick(&host).unwrap();
-        let due = restarted.work().ledger.due(now().unwrap());
-        let mut due_keys: Vec<_> = due
-            .get(&created.id)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
+        let mut due_keys = restarted.work().ledger.waiting_for(created.id);
         due_keys.sort();
         let mut expected = vec![(session, after_opt_in.id), (other_session, other_prompt.id)];
         expected.sort();
@@ -3894,16 +3861,12 @@ mod tests {
         assert!(!disabled.enabled);
 
         let restarted = restart_and_tick(&host, &model_path);
-        let due = restarted.work().ledger.due(now().unwrap());
         assert_eq!(
-            due.get(&everywhere_on.id).map(|entries| entries
-                .iter()
-                .map(|(key, _)| key.clone())
-                .collect::<Vec<_>>()),
-            Some(vec![(session_b, req_b.id.clone())]),
+            restarted.work().ledger.waiting_for(everywhere_on.id),
+            [(session_b, req_b.id.clone())],
             "Everywhere must not steal a prompt that was waiting under a disabled Project automation"
         );
-        assert!(!due.contains_key(&project_a_on.id));
+        assert!((restarted.work().ledger.waiting_for(project_a_on.id)).is_empty());
 
         // A new prompt arriving in Project A after disable now falls back to Everywhere.
         say(&handle_a, "ask: r3");
@@ -3913,14 +3876,7 @@ mod tests {
             .find(|request| request.id != req_a.id)
             .unwrap();
         restarted.tick(&host).unwrap();
-        let due = restarted.work().ledger.due(now().unwrap());
-        let mut due_keys: Vec<_> = due
-            .get(&everywhere_on.id)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
+        let mut due_keys = restarted.work().ledger.waiting_for(everywhere_on.id);
         due_keys.sort();
         let mut expected = vec![(session_a, after_disable.id), (session_b, req_b.id)];
         expected.sort();
@@ -3966,8 +3922,9 @@ mod tests {
         let key = (session, req.id.clone());
         let turn = Turn {
             firing: Uuid::new_v4(),
-            prompts: vec![("P1".into(), key, req)],
-            ..Turn::default()
+            key,
+            request: req,
+            written: 0,
         };
         answering
             .work()
@@ -4182,14 +4139,10 @@ mod tests {
         }
 
         let restarted = restart_and_tick(&host, &model_path);
-        let due = restarted.work().ledger.due(now().unwrap());
-        let mut due_ids: Vec<String> = due
-            .get(&enabled.id)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|((_, request_id), _)| request_id)
-            .collect();
+        let mut due_ids: Vec<String> =
+            (restarted.work().ledger.waiting_for(enabled.id).into_iter())
+                .map(|(_, request_id)| request_id)
+                .collect();
         due_ids.sort();
         let mut expected = vec![superseded_req.id, fresh_req.id];
         expected.sort();

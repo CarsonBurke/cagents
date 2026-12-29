@@ -1489,26 +1489,10 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
         ..request.clone()
     };
     assert_eq!(acp.only_a_person_answers(&unknown), None);
-    // An automation's projection of these choices agrees with the actor.
-    use crate::automations::prompts::{Outcome, Verdict, VerdictKind, resolve};
-    for (action, outcome) in [("yes", Outcome::Approved), ("allow", Outcome::Denied)] {
-        let resolution = resolve(
-            &request,
-            &Verdict {
-                reference: "P1".into(),
-                decision: VerdictKind::Answer,
-                action: Some(action.into()),
-                answers: Vec::new(),
-                reason: "Test verdict".into(),
-            },
-        )
-        .unwrap();
-        assert_eq!(resolution.outcome, outcome);
-        assert_eq!(
-            outcome == Outcome::Denied,
-            acp.answer_declines(&request.id, action)
-        );
-    }
+    // The answers an automation may give agree with the actor.
+    let offered = crate::automations::prompts::Offered::of(&request).unwrap();
+    assert_eq!(offered.allow.id, "yes");
+    assert_eq!(offered.deny.id, "allow");
     // An action no option has cancels the request, which declines it.
     assert!(acp.answer_declines(&request.id, "cancel"));
     // One tap allows and refuses by the options' kinds: the refusal whose ID

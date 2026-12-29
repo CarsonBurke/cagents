@@ -670,6 +670,12 @@ pub(super) enum Headline {
         /// Full absolute path shown in a hover tooltip when known.
         full_path: Option<String>,
     },
+    /// A permission request: the chat that asks, then the command, file or
+    /// tool it asks about, which is what the row is read for.
+    Request {
+        from: String,
+        asked: String,
+    },
 }
 
 impl From<String> for Headline {
@@ -703,6 +709,18 @@ impl Headline {
                     .width(Length::Fill)
                     .into()
             }
+            Self::Request { from, asked } => widget::row::with_children(vec![
+                line(from).limit(super::coordination::LABEL_CHARS).into(),
+                crate::ui_controls::FadeText::transcript(asked)
+                    .font(iced::Font::MONOSPACE)
+                    .size(design::text_transcript() * design::INLINE_CODE_RELATIVE_SIZE)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .spacing(step::GAP_S)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into(),
         }
     }
 }
@@ -713,6 +731,7 @@ impl Headline {
         match self {
             Self::Text(text) | Self::Line { text, .. } => text.clone(),
             Self::Path { verb, path, .. } => format!("{verb} {path}"),
+            Self::Request { from, asked } => format!("{from}: {asked}"),
         }
     }
 
@@ -725,7 +744,7 @@ impl Headline {
             } => full_path
                 .as_deref()
                 .filter(|full| !full.is_empty() && full != path),
-            Self::Text(_) | Self::Line { .. } => None,
+            Self::Text(_) | Self::Line { .. } | Self::Request { .. } => None,
         }
     }
 
@@ -741,6 +760,11 @@ impl Headline {
             Self::Path { verb, path, .. } => {
                 widget::row::with_children(vec![line(verb).into(), line(path).into()])
                     .spacing(space::XS)
+                    .into()
+            }
+            Self::Request { from, asked } => {
+                widget::row::with_children(vec![line(from).into(), line(asked).into()])
+                    .spacing(step::GAP_S)
                     .into()
             }
         }

@@ -247,6 +247,9 @@ enum InputPayload {
     /// An answer given in the person's place. A helper that predates it
     /// refuses it as unsupported, which leaves the request for the person.
     Reviewed(Box<chat::ReviewedAnswer>),
+    /// A row the daemon adds to the conversation, which starts no work. A
+    /// helper that predates it refuses it as unsupported and goes without.
+    Note(Box<chat::Item>),
     /// The person's answer from outside the conversation. A helper that
     /// predates it refuses it as unsupported, which leaves the request
     /// for them to answer in the conversation.

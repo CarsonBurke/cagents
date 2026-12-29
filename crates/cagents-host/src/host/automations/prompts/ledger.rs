@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::{
-    automations::prompts::{self as shared, MAX_DETAILS_BYTES, MAX_PROMPTS_PER_TURN, PromptRef},
+    automations::prompts::{self as shared, PromptRef},
     chat::{self, runtime::names_one_prompt},
     host::model::automation_prompts::{RequestDigest, SettledRequest},
     model::TerminalId,
@@ -76,16 +76,16 @@ impl Tracked {
     }
 }
 
-/// One firing deciding some of its automation's prompts.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// One firing deciding one prompt of its automation's.
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Turn {
     pub(super) firing: Uuid,
-    /// Each prompt with how the reply names it, as it was when the turn
-    /// started.
-    pub(super) prompts: Vec<(String, Key, chat::Request)>,
-    /// How often the person had written in each one's session as it was first
-    /// seen. A linked device keeps that itself for its own.
-    pub(super) written: BTreeMap<Key, u64>,
+    pub(super) key: Key,
+    /// The prompt as it was when the turn started.
+    pub(super) request: chat::Request,
+    /// How often the person had written in its session as it was first seen.
+    /// A linked device keeps that itself for its own.
+    pub(super) written: u64,
 }
 
 /// Whether an automation may still answer a prompt it was asked about.
@@ -514,15 +514,13 @@ impl Ledger {
         prompts.map(|((session, _), tracked)| (*session, &tracked.request))
     }
 
-    /// The prompts each automation's next turn should decide, oldest first:
-    /// those not being decided already, for every automation without a turn.
-    ///
-    /// A prompt whose turn failed waits a while, then is decided alone:
-    /// whichever made the turn fail takes no other with it. It takes its place
-    /// among the new ones by when it became ready again, so the two take
-    /// turns and neither starves the other. The one tried longest ago goes
+    /// The prompt each automation without a turn should decide next, the oldest
     /// first.
-    pub(super) fn due(&self, now_ms: u64) -> BTreeMap<Uuid, Vec<(Key, chat::Request)>> {
+    ///
+    /// One whose turn failed waits a while. It takes its place among the new
+    /// ones by when it became ready again, so the two take turns and neither
+    /// starves the other. The one tried longest ago goes first.
+    pub(super) fn due(&self, now_ms: u64) -> BTreeMap<Uuid, (Key, chat::Request)> {
         let mut owners: BTreeMap<Uuid, Vec<(&Key, &Tracked)>> = BTreeMap::new();
         for (key, tracked) in &self.prompts {
             if !tracked.reviewing && !self.turns.contains_key(&tracked.owner) {
@@ -546,26 +544,9 @@ impl Ledger {
                     && waiting[..new]
                         .first()
                         .is_none_or(|(_, oldest)| ready < oldest.seen_ms);
-                let due = if retries {
-                    &waiting[new..=new]
-                } else {
-                    // The oldest always goes, however long it is.
-                    let mut details = 0;
-                    let fits = waiting[..new.min(MAX_PROMPTS_PER_TURN)]
-                        .iter()
-                        .take_while(|(_, tracked)| {
-                            let first = details == 0;
-                            details += tracked.request.description.len().max(1);
-                            first || details <= MAX_DETAILS_BYTES
-                        })
-                        .count();
-                    &waiting[..fits]
-                };
-                let due: Vec<_> = due
-                    .iter()
-                    .map(|(key, tracked)| ((*key).clone(), tracked.request.clone()))
-                    .collect();
-                (!due.is_empty()).then_some((owner, due))
+                let next = if retries { new } else { 0 };
+                let (key, tracked) = waiting.get(next).filter(|_| retries || new > 0)?;
+                Some((owner, ((*key).clone(), tracked.request.clone())))
             })
             .collect()
     }
@@ -582,26 +563,33 @@ impl Ledger {
             .collect()
     }
 
-    /// Records that `turn` now decides its prompts, for `owner`. One trying a
+    /// Every prompt that waits for `owner` to decide it, whoever's turn is on.
+    #[cfg(test)]
+    pub(super) fn waiting_for(&self, owner: Uuid) -> Vec<Key> {
+        (self.prompts.iter())
+            .filter(|(_, tracked)| tracked.owner == owner && !tracked.reviewing)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Records that `turn` now decides its prompt, for `owner`. One trying a
     /// prompt again puts the others to try behind the new ones waiting now.
     pub(super) fn begin(&mut self, owner: Uuid, turn: Turn, now_ms: u64) {
         debug_assert!(
             !self.turns.contains_key(&owner),
             "one turn at a time for each automation"
         );
-        for (_, key, _) in &turn.prompts {
-            if let Some(tracked) = self.prompts.get_mut(key) {
-                tracked.reviewing = true;
-                if tracked.failures > 0 {
-                    self.retries.insert(owner, now_ms);
-                }
+        if let Some(tracked) = self.prompts.get_mut(&turn.key) {
+            tracked.reviewing = true;
+            if tracked.failures > 0 {
+                self.retries.insert(owner, now_ms);
             }
         }
         self.turns.insert(owner, turn);
     }
 
-    /// Ends `owner`'s turn. The caller then claims or gives back each of its
-    /// prompts; none is decided twice.
+    /// Ends `owner`'s turn. The caller then claims or gives back its prompt,
+    /// which is never decided twice.
     pub(super) fn end_turn(&mut self, owner: Uuid) -> Option<Turn> {
         self.turns.remove(&owner)
     }
@@ -631,7 +619,7 @@ impl Ledger {
     }
 
     /// Gives a prompt whose turn hung, failed or could not be started back to
-    /// its automation, to decide alone after a while. False when it no longer
+    /// its automation, to decide after a while. False when it no longer
     /// waits, or reached [`MAX_OWN_FAILURES`].
     pub(super) fn retry(&mut self, key: &Key, request: &chat::Request, now_ms: u64) -> bool {
         let Some(tracked) = self
@@ -665,13 +653,9 @@ impl Ledger {
         }
     }
 
-    /// Whether any prompt `owner`'s turn decides can still be answered.
+    /// Whether the prompt `owner`'s turn decides can still be answered.
     pub(super) fn turn_is_live(&self, owner: Uuid) -> bool {
-        self.turns.get(&owner).is_some_and(|turn| {
-            turn.prompts
-                .iter()
-                .any(|(_, key, request)| self.is_current(key, request))
-        })
+        (self.turns.get(&owner)).is_some_and(|turn| self.is_current(&turn.key, &turn.request))
     }
 
     /// Whether `request` still waits, unchanged, on a turn.
@@ -722,7 +706,7 @@ impl Ledger {
 
     /// Stops `owner` deciding anything, as when it is turned off or edited:
     /// the prompts that went to it stay the person's, and its turn, if any,
-    /// is returned for its prompts to be recorded.
+    /// is returned for its prompt to be recorded.
     pub(super) fn disarm(
         &mut self,
         owner: Uuid,

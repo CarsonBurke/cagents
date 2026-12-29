@@ -48,6 +48,28 @@ fn an_earlier_helper_is_sent_its_owners_prompt_as_it_can_open_it() {
     }
 }
 
+/// One that outlived an update is given a permission request as an ordinary
+/// prompt, which it can show, rather than a frame it can't open.
+#[test]
+fn a_helper_shows_permission_requests_only_once_it_says_so() {
+    use crate::agent_execution::mailbox::{EVIDENCE_CAPABILITY, PERMISSION_FRAMES_CAPABILITY};
+    let mut actor = RemoteActor::fixture();
+    for (capability, accepts) in [
+        (EVIDENCE_CAPABILITY, false),
+        (PERMISSION_FRAMES_CAPABILITY, true),
+    ] {
+        Arc::get_mut(&mut actor.0)
+            .unwrap()
+            .identity
+            .record
+            .build
+            .get_or_insert_with(|| registry::BuildIdentity::current(Kind::Native))
+            .capabilities
+            .push(capability.into());
+        assert_eq!(actor.accepts_permission_frames(), accepts, "{capability}");
+    }
+}
+
 #[test]
 fn the_daemon_opens_frames_for_helpers_without_receipt_lookup() {
     use crate::agent_execution::mailbox::{

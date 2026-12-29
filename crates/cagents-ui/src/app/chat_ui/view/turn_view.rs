@@ -3058,6 +3058,7 @@ impl Runtime {
             first,
             &heading,
         );
+        let request = cagents::agent_execution::mailbox::asks_permission(*kind, sender, summary);
         // An agent's report is told by its glyph and outcome, so its row
         // names the agent as every row of the timeline does, in the row's
         // own words, without the "Agent" and quotes the provider's heading
@@ -3076,6 +3077,10 @@ impl Runtime {
                     _ => name.clone(),
                 },
                 kept: name,
+            },
+            None if request => disclosure::Headline::Request {
+                from: chat::delivery_sender(from, sender),
+                asked: summary.chars().take(DELIVERY_TITLE_CHARS).collect(),
             },
             // Open, the message itself is beneath its row.
             None => (stopped.is_none() && remainder.is_empty() && !expanded)
@@ -3102,7 +3107,9 @@ impl Runtime {
         let elapsed = report
             .then(|| self.subagent(sender))
             .flatten()
-            .and_then(|agent| agent_elapsed(agent, &self.shared_source_clock));
+            .and_then(|agent| agent_elapsed(agent, &self.shared_source_clock))
+            // A request says when it came, to be found by it.
+            .or_else(|| request.then(|| request_time(item)).flatten());
         // The row's name says what the row shows, the start of what was
         // said too.
         let previewed = match &headline {

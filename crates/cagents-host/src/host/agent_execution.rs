@@ -3510,8 +3510,13 @@ fn dispatch_with_claim(
     }
     let asks_again =
         carry_on.is_some() && lost_its_prompt(host, &registry, accepted.run.id, &session)?;
-    let owner_prompt = if carry_on.is_none() || asks_again {
-        owner_run_prompt(host, accepted, &request, &handle).map_err(before_or_interrupted)?
+    // Written by cagents or another session, and shown as that.
+    let framed_prompt = if carry_on.is_none() || asks_again {
+        match owner_run_prompt(host, accepted, &request, &handle) {
+            Ok(None) => permission_run_prompt(host, &registry, accepted, &request, &handle),
+            prompt => prompt,
+        }
+        .map_err(before_or_interrupted)?
     } else {
         None
     };
@@ -3615,7 +3620,7 @@ fn dispatch_with_claim(
             &late,
             once_name,
         )
-    } else if let Some(prompt) = owner_prompt {
+    } else if let Some(prompt) = framed_prompt {
         mailbox::deliver_run_once(host, session.id, run, &handle, prompt, again, once_name)
     } else {
         if asks_again {
@@ -4004,6 +4009,29 @@ fn owner_run_prompt(
         })
         .flatten();
     framed_or_bare(linked.is_some(), framed)
+}
+
+/// The prompt of a run that decides a permission request, shown as a message
+/// from the session that asks. `None` for any other, and in a conversation whose
+/// helper predates it, which is given the same words as an ordinary prompt.
+fn permission_run_prompt(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    accepted: &Accepted,
+    request: &Submit,
+    handle: &chat::runtime::Handle,
+) -> Result<Option<String>, String> {
+    let answers = matches!(accepted.agent.origin, Origin::Automation { .. })
+        && handle.accepts_permission_frames()
+        && registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .run_answers_prompt(accepted.run.id)?;
+    if !answers || host.services().delivered_frames().is_none() {
+        return Ok(None);
+    }
+    let seal = host.services().mailbox_seal();
+    Ok(seal.and_then(|seal| seal.seal_permission_run(&request.prompt)))
 }
 
 /// The peer lineage of the linked computer's session that asked for a run

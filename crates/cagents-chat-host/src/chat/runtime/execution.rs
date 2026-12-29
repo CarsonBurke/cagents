@@ -203,18 +203,21 @@ impl Tracker {
             .get_mut(&run)
             .ok_or("Unknown agent execution settlement")?;
         if capture.result.is_none() {
-            let text = capture
+            let said: Vec<&str> = capture
                 .order
                 .iter()
                 .filter_map(|id| capture.text.get(id))
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n\n");
+                .map(String::as_str)
+                .collect();
+            let last = said.last().filter(|last| !last.trim().is_empty());
+            let last_bytes = last.map(|last| last.len());
+            let text = said.join("\n\n");
             let mut result = ResultSummary {
                 text,
                 truncated: capture.truncated,
                 usage,
                 diagnostic: capture.diagnostic.take(),
+                last_bytes,
             };
             result.bound();
             capture.result = Some(result);
@@ -426,6 +429,34 @@ mod tests {
             panic!("expected one finished run")
         };
         assert_eq!(result.text, "The warning is harmless.");
+        assert_eq!(result.last_message(), Some("The warning is harmless."));
+    }
+
+    /// Whoever acts on a reply reads the last message, not one a provider
+    /// without notes said on the way there.
+    #[test]
+    fn a_result_tells_its_last_message_from_the_ones_before() {
+        let mut tracker = Tracker::default();
+        let run = RunId::new();
+        tracker.start(run, "provider-request".into()).unwrap();
+        for event in [
+            item("first", "Allowed. It looks fine.", false, Phase::Final),
+            item("last", "Denied.\n\nIt deletes files.", false, Phase::Final),
+        ] {
+            tracker.observe(run, &event);
+        }
+        let updates = tracker.ended(
+            false,
+            Some(ExitStatus::from_raw(0)),
+            None,
+            Usage::default(),
+            None,
+        );
+        let [(_, Update::Finished { result, .. })] = updates.as_slice() else {
+            panic!("expected one finished run")
+        };
+        assert!(result.text.contains("Allowed."));
+        assert_eq!(result.last_message(), Some("Denied.\n\nIt deletes files."));
     }
 
     #[test]

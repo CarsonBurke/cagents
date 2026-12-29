@@ -10238,6 +10238,14 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
     assert_eq!(notes(&noted), 1);
     assert!(noted.generation > snapshot.generation);
 
+    // A row of cagents' own is there at once too, and starts nothing.
+    let unused = crate::automations::prompts::unused_note(&decision("You answered first"), false);
+    handle.note(unused.clone()).unwrap();
+    let after = handle.snapshot(None).unwrap();
+    assert_eq!(after.requests, noted.requests);
+    assert!(after.items.iter().any(|item| item.id == unused.id));
+    assert!(after.generation > noted.generation);
+
     // The request as read answers it, and the note joins the transcript.
     handle
         .answer_reviewed(review(request.clone(), "the task edits config"))
@@ -11206,17 +11214,13 @@ fn what_codex_cant_allow_once_can_be_refused_by_anyone_who_answers() {
     }
 }
 
-/// What a reviewer decided of the decisions Codex lists itself is what the
-/// conversation takes it for, so a refusal settles the request as an approval
-/// does.
+/// What an automation's reply makes of the decisions Codex lists itself is what
+/// the conversation takes it for, so a refusal settles the request as an
+/// approval does.
 #[test]
 fn a_reviewer_answers_with_a_decision_codex_lists() {
-    use crate::automations::prompts::{Outcome, Verdict, VerdictKind, resolve};
-    for (action, outcome) in [
-        ("decision-0", Outcome::Approved),
-        ("decision-1", Outcome::Denied),
-        ("decision-2", Outcome::Denied),
-    ] {
+    use crate::automations::prompts::{Said, resolve};
+    for (reply, action) in [("Allowed.", "decision-0"), ("Denied.", "decision-1")] {
         let directory = tempfile::tempdir().unwrap();
         let (codex, request) = codex_asked(
             directory.path(),
@@ -11225,19 +11229,16 @@ fn a_reviewer_answers_with_a_decision_codex_lists() {
         );
         let (handle, _) = asking(codex, &request);
         let request = handle.requests()[0].clone();
-        let resolution = resolve(
-            &request,
-            &Verdict {
-                reference: "P1".into(),
-                decision: VerdictKind::Answer,
-                action: Some(action.into()),
+        let resolution = resolve(&request, &Said::read(reply).unwrap()).unwrap();
+        assert_eq!(
+            resolution.answer,
+            Some(Command::Answer {
+                request_id: request.id.clone(),
+                action: action.into(),
                 answers: Vec::new(),
-                reason: "Read it.".into(),
-            },
-        )
-        .unwrap();
-        assert_eq!(resolution.outcome, outcome, "{action}");
-        let declines = resolution.outcome == Outcome::Denied;
+            })
+        );
+        let declines = action == "decision-1";
         // One that says otherwise is still refused.
         assert!(matches!(
             handle.answer_reviewed(reviewed_answer(&request, Some(action), !declines)),

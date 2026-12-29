@@ -269,6 +269,12 @@ impl RemoteActor {
                 .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
         })
     }
+    pub(in crate::chat::runtime) fn note(&self, note: chat::Item) -> Result<(), Rejection> {
+        self.enqueue_payload(InputPayload::Note(Box::new(note)))
+            .map_err(Rejection::Refused)?
+            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+    }
     /// The actor in the helper checks that the request is still pending.
     pub fn answer_pending(&self, mut answer: chat::PendingAnswer) -> Result<(), Rejection> {
         if !answer.is_consistent() {
@@ -1298,6 +1304,16 @@ impl RemoteActor {
             && has_frame_capability(
                 &self.0.identity.record,
                 crate::agent_execution::mailbox::TASK_FRAMES_CAPABILITY,
+            )
+    }
+
+    /// As [`Self::accepts_mailbox_evidence`], for a helper that also opens
+    /// the frame of a permission request.
+    pub(in crate::chat::runtime) fn accepts_permission_frames(&self) -> bool {
+        self.accepts_mailbox_evidence()
+            && has_frame_capability(
+                &self.0.identity.record,
+                crate::agent_execution::mailbox::PERMISSION_FRAMES_CAPABILITY,
             )
     }
 

@@ -1245,6 +1245,10 @@ impl LocalHandle {
         })
     }
 
+    pub(super) fn note(&self, note: crate::chat::Item) -> Result<(), Rejection> {
+        self.submit_actor_command(ActorCommand::Note(Box::new(note)))
+    }
+
     /// Answers a request the person read outside the conversation only
     /// while it is still pending exactly as they read it, checked by the
     /// provider actor itself, in the same order as every other answer.

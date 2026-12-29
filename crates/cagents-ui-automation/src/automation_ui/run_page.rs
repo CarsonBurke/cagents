@@ -6,8 +6,8 @@ use super::rows::started_by;
 use super::*;
 use crate::automations::{FiringState, Trigger};
 
-/// What the run's agent said, as a person reads it: one that answers prompts
-/// replies in JSON for the daemon, of which only its reasons are theirs.
+/// What the run's agent said, as a person reads it: up to 0.2.24 one that
+/// answers prompts replied in JSON, of which only its reasons are theirs.
 pub(super) fn said(detail: &RunDetail) -> std::borrow::Cow<'_, str> {
     let text = detail.run.as_ref().map_or("", |run| &run.result.text);
     if matches!(

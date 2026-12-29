@@ -605,7 +605,8 @@ impl<'a> Asker<'a> {
             ));
         };
         let now = super::now().map_err(internal)?;
-        let (mut ruling, reply) = match shared::resolve(&expected, &answer.verdict) {
+        let said = answer.verdict.said(&expected);
+        let (mut ruling, reply) = match said.and_then(|said| shared::resolve(&expected, &said)) {
             Ok(resolution) => (
                 shared::Decision {
                     outcome: resolution.outcome,
@@ -799,7 +800,7 @@ fn offered(
                 let prompt = ((session, request.id.clone()), request);
                 // Where not all of what was settled can be read, nothing says
                 // that this wasn't.
-                let theirs = off || prompt.1.only_a_person_answers() || !complete;
+                let theirs = off || shared::Offered::of(&prompt.1).is_none() || !complete;
                 match settled_ms {
                     Some(at) if now.saturating_sub(at) >= SETTLED_RETENTION_MS / 2 => {
                         keep.push(prompt);
