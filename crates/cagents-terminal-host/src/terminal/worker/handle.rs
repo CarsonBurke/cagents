@@ -1692,7 +1692,7 @@ impl TerminalHandle {
             .exited_within(Duration::ZERO)
             .map_err(|error| format!("observe child exit: {error}"))
             .and_then(|exited| {
-                if !exited || child.awaits_left_by_close() {
+                if !exited || child.awaits_jobs() {
                     Ok(SessionStatus::Live)
                 } else {
                     close_processes::session_status(child.pid(), child.reaper(), deadline)
@@ -1729,6 +1729,9 @@ impl TerminalHandle {
                         drop(family);
                         return TerminalCloseResult::Active;
                     }
+                    // From here on every way out but a confirmed end leaves
+                    // the cleanup waiting for whatever hasn't died yet.
+                    child.record_awaited_jobs(family.pinned_jobs());
                     if let Err(detail) = family.kill(deadline) {
                         return unconfirmed_with_processes(&child, detail);
                     }
@@ -1738,7 +1741,6 @@ impl TerminalHandle {
                     };
                     match family.left_running(Instant::now()) {
                         Ok(processes) if !processes.is_empty() => {
-                            child.record_left_by_close(family.pinned_jobs());
                             return TerminalCloseResult::Unconfirmed {
                                 reason: close_processes::left_reason(&processes),
                                 processes,
