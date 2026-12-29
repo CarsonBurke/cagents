@@ -378,7 +378,7 @@ impl Capability {
             Self::AutomationDiscardFound => "automation.discard_found.v1",
             Self::DevicePrompts => "device.prompts.v2",
             Self::PromptDevices => "automation.prompt_devices.v1",
-            Self::DeviceDraftCommands => "device.draft_commands.v1",
+            Self::DeviceDraftCommands => "device.draft_commands.v2",
         }
     }
 

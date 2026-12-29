@@ -96,6 +96,9 @@ pub struct Offered {
     /// Skills the provider listed that [`super::skills::discover`] doesn't
     /// find.
     pub skills: Vec<Skill>,
+    /// Whether the provider listed these for this account in this very
+    /// folder. Otherwise it may have other skills there.
+    pub here: bool,
 }
 
 impl Offered {
@@ -175,7 +178,7 @@ impl Store {
         let mut offered = last.map_or_else(
             || Offered {
                 commands: own(place.provider),
-                skills: Vec::new(),
+                ..Offered::default()
             },
             |record| record.offered,
         );
@@ -225,6 +228,7 @@ impl Store {
                     ..skill.clone()
                 })
                 .collect(),
+            here: true,
         };
         let known = own(provider);
         let anywhere = Offered {
@@ -251,6 +255,7 @@ impl Store {
                 .filter(|skill| on_every_account(provider, &skill.name))
                 .cloned()
                 .collect(),
+            here: false,
         };
         let program = crate::account::probe::installed_program(
             provider,
@@ -798,6 +803,8 @@ mod tests {
                     .unwrap();
                 let skills = |launch| store.offered(&Place::of(launch).unwrap()).skills;
                 assert_eq!(skills(&here), listed, "{provider:?}");
+                let listed_in = |launch| store.offered(&Place::of(launch).unwrap()).here;
+                assert!(listed_in(&here) && !listed_in(&there), "{provider:?}");
                 let there = skills(&there);
                 let there: Vec<_> = there.iter().map(|skill| skill.name.as_str()).collect();
                 assert_eq!(there, everywhere, "{provider:?}");

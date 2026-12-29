@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 pub(super) struct SkilledDraft {
     pub(super) text: String,
     pub(super) skills: Vec<chat::Skill>,
+    /// The launch the draft shows, whose skills those are.
+    pub(super) shown: chat::Launch,
     pub(super) launches: BTreeMap<AccountId, chat::Launch>,
 }
 
@@ -18,19 +20,46 @@ impl SkilledDraft {
     /// own home is another skill; elsewhere one of the same name counts as
     /// the same, whatever it says. Reads the account's skills, so it blocks.
     pub(super) fn keeps_its_skills_on(mut self, account: &AccountId) -> bool {
-        self.launches
-            .remove(account)
-            .and_then(|launch| {
-                let provider = launch.provider;
-                let mut there = draft_skills(launch, true)?;
-                let everywhere = self.skills.iter().filter(|skill| {
-                    chat::draft_commands::on_every_account(provider, &skill.name)
-                        && there.iter().all(|there| there.name != skill.name)
-                });
-                there.extend(everywhere.cloned().collect::<Vec<_>>());
-                Some(there)
+        let Some(launch) = self.launches.remove(account) else {
+            return false;
+        };
+        let offered = discover_draft_commands(&launch, true).unwrap_or_default();
+        let Some(found) = discover_draft_skills(launch, true) else {
+            return false;
+        };
+        let shown = discover_draft_commands(&self.shown, false).unwrap_or_default();
+        self.keeps_its_skills_among(&shown, offered, found)
+    }
+
+    /// As [`Self::keeps_its_skills_on`] an account that is offered `offered`
+    /// and has `found` on disk, where the one shown is offered `shown`.
+    ///
+    /// Only the provider can tell whether an account has a skill that isn't
+    /// on disk, such as a plugin's. Until it has listed the account's in this
+    /// folder nobody knows, and the message goes there as words would.
+    pub(super) fn keeps_its_skills_among(
+        &self,
+        shown: &chat::draft_commands::Offered,
+        offered: chat::draft_commands::Offered,
+        found: Vec<chat::Skill>,
+    ) -> bool {
+        let listed = offered.here;
+        let mut there = offered.skills_with(found);
+        let presumed = self
+            .skills
+            .iter()
+            .filter(|skill| there.iter().all(|there| there.name != skill.name))
+            .filter(|skill| {
+                chat::draft_commands::on_every_account(self.shown.provider, &skill.name)
+                    || !listed
+                        && shown.skills.iter().any(|shown| {
+                            shown.name == skill.name && shown.invocation == skill.invocation
+                        })
             })
-            .is_some_and(|there| same_skills(&self.text, &self.skills, &there))
+            .cloned()
+            .collect::<Vec<_>>();
+        there.extend(presumed);
+        same_skills(&self.text, &self.skills, &there)
     }
 }
 
@@ -220,10 +249,11 @@ impl Runtime {
     }
 
     /// Whether this draft starts on the account it shows even while that one
-    /// is out: it opens with what cagents itself answers. The provider's own
-    /// commands are on every account, so one goes where words would, as it was
-    /// written. One that names a skill may go where the skill is the same; see
-    /// [`SkilledDraft`].
+    /// is out: it opens with what cagents itself answers. One that opens with
+    /// a command the provider listed goes where words would, as it was
+    /// written. The provider's own are on every account; an MCP server's
+    /// prompt may not be, and the account it goes to then says so. One that
+    /// names a skill may go where the skill is the same; see [`SkilledDraft`].
     fn starts_where_shown(&self) -> bool {
         let text = self.composer.text();
         resume_invocation(&text).is_some()
@@ -2130,6 +2160,7 @@ impl Cagents {
         Some(SkilledDraft {
             text,
             skills: skills.clone(),
+            shown: launch.clone(),
             launches: self
                 .listed_accounts(launch.provider)
                 .filter_map(|account| {
