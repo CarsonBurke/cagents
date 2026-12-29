@@ -10,7 +10,7 @@ use super::{
 use crate::{
     automations::{
         UnsentDevices,
-        prompts::devices::{Device, Devices, Request, Standing},
+        prompts::devices::{Device, Devices, Request, Standing, seen_from},
     },
     device_trust::RelayState,
     hidden_text::shown_line,
@@ -22,6 +22,9 @@ use crate::{
         },
     },
 };
+
+/// Leads what to do where the bot was saved and its devices weren't.
+const DEVICES_UNSAVED: &str = "Saved, but its devices weren’t.";
 
 /// A computer whose prompts the bot may answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,21 +46,15 @@ pub(super) struct FormDevices {
     /// What was chosen in the form before the window went, until the devices
     /// are read.
     left: Option<UnsentDevices>,
-    /// What [`Self::left`] comes to where the devices can't be read.
-    unread: Unread,
+    /// The person was told that [`Self::left`] couldn't be saved, and that
+    /// saving again goes on without it. Not once the devices are read.
+    told: bool,
+    /// The save under way goes on without what was chosen, whatever is read
+    /// meanwhile: that is what the person was told as they pressed.
+    goes_on: bool,
+    /// The bot was made in this form, so it had no devices.
+    new: bool,
     row: Option<DevicesRow>,
-}
-
-/// Devices chosen in a form that can't be saved, because none could be read.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Unread {
-    /// They are still to be.
-    #[default]
-    Kept,
-    /// The person was told, and that saving again goes on without them.
-    Told,
-    /// They saved again.
-    Dropped,
 }
 
 impl FormDevices {
@@ -83,6 +80,7 @@ impl FormDevices {
                 }
                 self.row = Some(row);
                 self.failure = None;
+                self.told = false;
             }
             // What was read before still shows.
             (Err(_), Some(_)) => {}
@@ -430,9 +428,21 @@ impl Draft {
         row.choice()
     }
 
+    /// Decides, as a save is pressed, whether it goes on without the devices
+    /// chosen in the form.
+    pub(super) fn settle_devices(&mut self) {
+        self.devices.goes_on = self.devices.told && self.has_unread_devices();
+    }
+
+    /// Whether devices were chosen in it that can't be saved, because none are
+    /// read yet.
+    fn has_unread_devices(&self) -> bool {
+        self.offers_devices() && self.devices.row.is_none() && self.devices.left.is_some()
+    }
+
     /// Whether it was saved without the devices chosen in it.
     pub(super) fn dropped_devices(&self) -> bool {
-        self.devices.unread == Unread::Dropped
+        self.devices.goes_on
     }
 
     /// Whether devices were chosen in the form that aren't saved.
@@ -476,6 +486,7 @@ impl Draft {
         self.models_asked = before.models_asked;
         self.devices = before.devices;
         self.devices.asked = false;
+        self.devices.new |= before.base.is_none();
     }
 }
 
@@ -498,16 +509,31 @@ impl State {
     }
 
     pub(super) fn devices_read(&mut self, form: Uuid, result: Result<Devices, String>) {
-        if let Some(draft) = self.draft.as_mut().filter(|draft| draft.new_id == form) {
-            draft.devices.read(result);
+        let Some(draft) = self.draft.as_mut().filter(|draft| draft.new_id == form) else {
+            return;
+        };
+        let told = draft.devices.told;
+        draft.devices.read(result);
+        if told && !draft.devices.told {
+            self.unsay_devices_unsaved();
         }
     }
 
     pub(super) fn read_devices_again(&mut self) {
         if let Some(draft) = &mut self.draft {
             draft.devices.failure = None;
-            draft.devices.unread = Unread::Kept;
             draft.devices.asked = false;
+            if std::mem::take(&mut draft.devices.told) {
+                self.unsay_devices_unsaved();
+            }
+        }
+    }
+
+    /// Takes back what saving again was said to do, which it no longer does.
+    fn unsay_devices_unsaved(&mut self) {
+        let said = self.error.as_deref();
+        if said.is_some_and(|error| error.starts_with(DEVICES_UNSAVED)) {
+            self.clear_error();
         }
     }
 
@@ -534,7 +560,11 @@ impl State {
             every,
             devices,
             by_hand,
-        } = self.draft.as_ref()?.devices_choice()?;
+        } = self
+            .draft
+            .as_ref()
+            .filter(|draft| !draft.dropped_devices())?
+            .devices_choice()?;
         let automation = self.show_saved()?;
         self.sequence = self.sequence.wrapping_add(1);
         self.pending = Some((self.sequence, Pending::ChooseDevices));
@@ -553,20 +583,15 @@ impl State {
     /// before the window went can't be saved because none are read yet. Whether
     /// it did. Where they can't be read, saving again goes on without them.
     pub(super) fn keeps_unread_devices(&mut self) -> bool {
-        let Some(draft) = self.draft.as_mut().filter(|draft| {
-            draft.offers_devices() && draft.devices.row.is_none() && draft.devices.left.is_some()
-        }) else {
+        let Some(draft) = self
+            .draft
+            .as_mut()
+            .filter(|draft| !draft.dropped_devices() && draft.has_unread_devices())
+        else {
             return false;
         };
-        let devices = &mut draft.devices;
-        let why = devices.failure.clone();
-        if why.is_some() {
-            if devices.unread == Unread::Told {
-                devices.unread = Unread::Dropped;
-                return false;
-            }
-            devices.unread = Unread::Told;
-        }
+        let why = draft.devices.failure.clone();
+        draft.devices.told = why.is_some();
         if self.show_saved().is_none() {
             return false;
         }
@@ -589,23 +614,28 @@ impl State {
     /// `goes_on` if saving again leaves the devices as they were.
     fn say_devices_unsaved(&mut self, why: Option<&str>, goes_on: bool) {
         let off = self.selected.as_ref().is_some_and(|saved| !saved.enabled);
-        let next = match (&self.draft, goes_on) {
-            // One that was on has only Save, which turns it on again.
-            (Some(draft), false) if off && draft.enabled => "Save again to turn it on.",
-            (Some(draft), true) if off && draft.enabled => {
-                "Save again to turn it on with the devices it had."
-            }
-            (Some(draft), false) if off && draft.enables => "Save and enable again to turn it on.",
-            (Some(draft), true) if off && draft.enables => {
-                "Save and enable again to turn it on with the devices it had."
-            }
-            (_, false) => "Save again.",
-            (_, true) => "Save again to keep the devices it had.",
+        let draft = self.draft.as_ref();
+        // One that was on has only Save, which turns it on again.
+        let (press, on) = match draft.filter(|_| off) {
+            Some(draft) if draft.enabled => ("Save again", " to turn it on"),
+            Some(draft) if draft.enables => ("Save and enable again", " to turn it on"),
+            _ => ("Save again", ""),
         };
-        let mut error = format!("Saved, but its devices weren’t. {next}");
+        let new = draft.is_some_and(|draft| draft.devices.new);
+        let here = host().map(shown_line);
+        let devices = match (goes_on, new) {
+            (false, _) => String::new(),
+            (true, true) => format!(" for {} only", here.as_deref().unwrap_or("this computer")),
+            (true, false) if on.is_empty() => " to keep the devices it had".into(),
+            (true, false) => " with the devices it had".into(),
+        };
+        let mut error = format!("{DEVICES_UNSAVED} {press}{on}{devices}.");
         if let Some(why) = why {
             error.push('\n');
-            error.push_str(crate::design::failure_cause(why));
+            error.push_str(&seen_from(
+                here.as_deref(),
+                crate::design::failure_cause(why),
+            ));
         }
         self.set_error(error, true);
     }

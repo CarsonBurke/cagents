@@ -667,7 +667,24 @@ struct StoredPeer {
     /// Those its computer let go itself, the latest last and one at most of each
     /// automation. It may ask for one again, unless a person stops it first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    prompt_choices_let_go: Vec<Decider>,
+    prompt_choices_let_go: Vec<LetGo>,
+}
+
+/// A choice of this device that its computer let go. Its automation answers
+/// nothing here, so what that is called isn't kept.
+#[derive(Serialize, Deserialize)]
+struct LetGo {
+    automation: uuid::Uuid,
+    choice: uuid::Uuid,
+}
+
+impl From<Decider> for LetGo {
+    fn from(decider: Decider) -> Self {
+        Self {
+            automation: decider.automation,
+            choice: decider.choice,
+        }
+    }
 }
 
 impl StoredPeer {
@@ -693,7 +710,7 @@ impl StoredPeer {
     fn let_answer(&mut self, deciders: Vec<Decider>) {
         let before = std::mem::replace(&mut self.prompt_deciders, deciders);
         let mut let_go = std::mem::take(&mut self.prompt_choices_let_go);
-        let_go.extend(before);
+        let_go.extend(before.into_iter().map(LetGo::from));
         let mut ended = Vec::new();
         let_go.retain(|old| {
             let mut now = self.prompt_deciders.iter();
@@ -713,8 +730,8 @@ impl StoredPeer {
     /// chosen again there before this, and only say so later.
     fn stop_answering(&mut self) {
         let mut stopped = std::mem::take(&mut self.prompt_choices_let_go);
-        stopped.append(&mut self.prompt_deciders);
-        self.end(stopped.into_iter().map(|decider| decider.choice).collect());
+        stopped.extend(self.prompt_deciders.drain(..).map(LetGo::from));
+        self.end(stopped.into_iter().map(|old| old.choice).collect());
     }
 
     fn end(&mut self, choices: Vec<uuid::Uuid>) {

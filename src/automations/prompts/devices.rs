@@ -4,6 +4,8 @@
 //! The choice is kept with this computer's links. The device keeps its own
 //! record of whom it gives prompts to, and what that says is what holds.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -11,7 +13,18 @@ use crate::device_trust::RelayState;
 
 /// Why a device can't be chosen that isn't linked, or no longer is.
 pub fn not_linked(device: &str) -> String {
-    format!("{device} is not linked to this computer.")
+    format!("{device}{NOT_LINKED_HERE}")
+}
+
+const NOT_LINKED_HERE: &str = " is not linked to this computer.";
+
+/// `refusal` as a window reads it that shows the computer called `host`, which
+/// made it and says "this computer" of itself.
+pub fn seen_from<'a>(host: Option<&str>, refusal: &'a str) -> Cow<'a, str> {
+    match host.zip(refusal.strip_suffix(NOT_LINKED_HERE)) {
+        Some((host, device)) => format!("{device} is not linked to {host}.").into(),
+        None => refusal.into(),
+    }
 }
 
 /// Why another bot has no devices to answer.

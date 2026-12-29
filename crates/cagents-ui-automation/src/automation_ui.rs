@@ -3308,7 +3308,8 @@ impl State {
         let shown_command = match looked.and_then(|()| draft.agreed_command.clone()) {
             Ok(shown) => shown,
             Err(why) => {
-                self.set_error(format!("{SAVED_STILL_PAUSED}\n{why}"), true);
+                let paused = saved_notice(SAVED_STILL_PAUSED, draft.dropped_devices());
+                self.set_error(format!("{paused}\n{why}"), true);
                 return None;
             }
         };
@@ -4744,11 +4745,14 @@ impl State {
                 Err(error) => {
                     let error = match pending {
                         Pending::ResumeFolder(_) => self.stays_paused(&error),
-                        Pending::EnableSaved { .. } => {
+                        Pending::EnableSaved {
+                            dropped_devices, ..
+                        } => {
                             // Its runs are still to be read.
                             self.changed = true;
                             let why = crate::design::failure_cause(&error);
-                            format!("{SAVED_STILL_PAUSED}\n{why}")
+                            let paused = saved_notice(SAVED_STILL_PAUSED, dropped_devices);
+                            format!("{paused}\n{why}")
                         }
                         _ => error,
                     };
@@ -5532,6 +5536,7 @@ impl State {
                     .take()
                     .and(draft.base)
                     .map(|(_, revision)| (revision, Ok(())));
+                draft.settle_devices();
                 return self.save();
             }
             Action::ReadCommand => {

@@ -340,6 +340,10 @@ fn a_stop_also_ends_what_a_computer_let_go_before() {
     change(&|peer| peer.let_answer(vec![one.clone(), other.clone()]));
     change(&|peer| peer.let_answer(vec![other.clone()]));
     assert!(!ended(&one), "it may take it up again");
+    change(&|peer| peer.let_answer(Vec::new()));
+    let kept = std::fs::read_to_string(&path).unwrap();
+    assert!(kept.contains(&one.choice.to_string()));
+    assert!(!kept.contains(&one.name), "nor what it is called: {kept}");
     change(&|peer| peer.let_answer(vec![one.clone(), other.clone()]));
     change(&|peer| peer.let_answer(vec![other.clone()]));
     change(&StoredPeer::stop_answering);
