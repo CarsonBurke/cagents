@@ -8,6 +8,8 @@ use crate::{
 };
 use std::io::Write as _;
 
+mod agents;
+
 fn repo(owner: &str) -> GitHubRepoKey {
     GitHubRepoKey::new("github.com", None, owner, "repo").unwrap()
 }
@@ -515,7 +517,7 @@ fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere(
 }
 
 #[test]
-fn a_pull_request_is_by_a_subagent_only_when_every_signal_was() {
+fn a_pull_request_is_a_subagents_unless_the_conversation_did_as_much() {
     let facts = facts("/w/app");
     let watched = watched(&[
         (
@@ -523,6 +525,7 @@ fn a_pull_request_is_by_a_subagent_only_when_every_signal_was() {
             Relation::Created,
             true,
         ),
+        (Reference::Number(5), Relation::Pushed, false),
         (
             Reference::PullRequest(key("me", 6)),
             Relation::Created,
@@ -533,7 +536,7 @@ fn a_pull_request_is_by_a_subagent_only_when_every_signal_was() {
         (branch(None, "old"), Relation::Pushed, true),
         (
             Reference::PullRequest(key("me", 2)),
-            Relation::Mentioned,
+            Relation::Pushed,
             false,
         ),
     ]);
@@ -553,7 +556,7 @@ fn a_pull_request_is_by_a_subagent_only_when_every_signal_was() {
         vec![
             (2, Relation::Pushed, false, false),
             (5, Relation::Created, false, true),
-            (6, Relation::Created, false, false),
+            (6, Relation::Created, false, true),
         ]
     );
 }

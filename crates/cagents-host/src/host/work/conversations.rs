@@ -1,5 +1,5 @@
-//! The pull requests each watched conversation worked on or mentioned, and
-//! the worktrees it edited.
+//! The pull requests each watched conversation, or an agent it started,
+//! worked on, those it mentioned, and the worktrees it edited.
 //!
 //! A window subscribes to each chat whose inspector it shows. This service
 //! then reads the provider's own transcript files incrementally, keeps what
@@ -51,6 +51,7 @@ use std::{
 mod bases;
 mod files;
 mod saved;
+mod team;
 
 #[cfg(test)]
 mod tests;
@@ -182,7 +183,7 @@ impl State {
                 }
             };
             if has_lookups {
-                for (reference, _) in watched.named() {
+                for (reference, _) in watched.named().chain(watched.team_work(facts)) {
                     keep(reference);
                 }
                 keep(&Reference::CurrentBranch { directory: None });
@@ -241,8 +242,9 @@ impl State {
     }
 
     /// What is worth asking GitHub now, in rank order across conversations, so
-    /// the budget goes to what they worked on before what they mentioned, and
-    /// when the next cached answer is due.
+    /// the budget goes to what they worked on, then what they mentioned and
+    /// then what only their agents did, and when the next cached answer is
+    /// due.
     fn due_lookups(
         &self,
         conversations: &[TerminalId],
@@ -250,7 +252,7 @@ impl State {
     ) -> (Vec<(Relation, Lookup)>, Option<Instant>) {
         let mut cached_deadline = None;
         let now = Instant::now();
-        let mut lookups: Vec<(Relation, Lookup)> = Vec::new();
+        let mut lookups: Vec<((bool, Relation), Lookup)> = Vec::new();
         for conversation in conversations {
             let (Some(watched), Some(Some(facts))) =
                 (self.watched.get(conversation), facts.get(conversation))
@@ -271,7 +273,11 @@ impl State {
             .into_values()
             .map(|(key, _)| key)
             .collect::<BTreeSet<_>>();
-            for (reference, aggregate) in ranked(watched).chain(watched.saved_edits()) {
+            let own = ranked(watched).chain(watched.saved_edits());
+            for (by_agent, (reference, aggregate)) in own
+                .map(|named| (false, named))
+                .chain(watched.team_work(facts).map(|named| (true, named)))
+            {
                 // A bare number that means another repository's pull
                 // request, or none, asks nothing and spends no lookup.
                 let resolved = resolve(reference, facts, &self.branches);
@@ -284,6 +290,16 @@ impl State {
                 let relation = match &resolved {
                     Resolved::Key(key) if built_on.contains(key) => {
                         aggregate.relation.min(Relation::Edited)
+                    }
+                    // Agents can have done hundreds, of which most have landed,
+                    // so one nothing is known of is asked about as if it were
+                    // only named, in far fewer requests. That says what its
+                    // checks come to; each is listed once it is read again.
+                    Resolved::Key(key)
+                        if by_agent
+                            && newest(facts.project.as_ref(), key, &self.observed).is_none() =>
+                    {
+                        Relation::Mentioned
                     }
                     _ => aggregate.relation,
                 };
@@ -346,15 +362,24 @@ impl State {
                     Resolved::Nothing => continue,
                 };
                 match lookups.iter_mut().find(|(_, known)| *known == lookup) {
-                    Some((known, _)) => *known = (*known).min(relation),
-                    None => lookups.push((relation, lookup)),
+                    // What it is asked for is the strongest of either, though
+                    // its turn comes with the conversation's own.
+                    Some(((known_by_agent, known), _)) => {
+                        *known_by_agent &= by_agent;
+                        *known = (*known).min(relation);
+                    }
+                    None => lookups.push(((by_agent, relation), lookup)),
                 }
             }
         }
         // A failure ends the pass, so what has failed goes after what has not:
         // one that always fails would otherwise keep the rest from being asked
         // about.
-        lookups.sort_by_key(|(relation, lookup)| (self.lookup_failures(lookup), *relation));
+        lookups.sort_by_key(|(rank, lookup)| (self.lookup_failures(lookup), *rank));
+        let lookups = lookups
+            .into_iter()
+            .map(|((_, relation), lookup)| (relation, lookup))
+            .collect();
         (lookups, cached_deadline)
     }
 
@@ -614,6 +639,8 @@ struct Watched {
     edited: BTreeMap<PathBuf, Edit>,
     /// The edits saved of it, once they have been read.
     saved: Option<saved::Edits>,
+    /// What was saved of the agents it started, once that has been.
+    team: Option<team::Team>,
     sequence: u64,
     coverage: TranscriptCoverage,
     caught_up: bool,
@@ -763,10 +790,26 @@ struct Edit {
 #[derive(Debug, Clone, Copy)]
 struct Aggregate {
     relation: Relation,
-    /// Every signal came from a subagent.
+    /// Only agents of its did that: its subagents, or ones it started.
     by_subagent: bool,
     seen: u64,
 }
+
+impl Aggregate {
+    /// Counts what `other` says of the same thing. Whose it is goes with the
+    /// strongest relation, and is the conversation's own if it did as much.
+    fn add(&mut self, other: Self) {
+        (self.relation, self.by_subagent) =
+            (self.relation, self.by_subagent).min((other.relation, other.by_subagent));
+        self.seen = self.seen.max(other.seen);
+    }
+}
+
+/// The most that [`Aggregate::seen`] is of what its agents did, which ranks
+/// below what was saved of its own,
+const TEAM_SEEN: u64 = team::TARGETS as u64;
+/// and the most it is of that, which ranks below anything read since.
+const SAVED_SEEN: u64 = TEAM_SEEN + REFERENCES as u64;
 
 struct Cursor {
     identity: (u64, u64),
@@ -801,8 +844,8 @@ impl Watched {
             references: BTreeMap::new(),
             edited: BTreeMap::new(),
             saved: None,
-            // What was saved is ranked before anything read since.
-            sequence: REFERENCES as u64,
+            team: None,
+            sequence: SAVED_SEEN,
             coverage: TranscriptCoverage::Pending,
             caught_up: false,
             revision: 0,
@@ -818,6 +861,14 @@ impl Watched {
     /// The branches it was saved to have edited.
     fn saved_edits(&self) -> impl Iterator<Item = (&Reference, &Aggregate)> {
         self.saved.iter().flat_map(saved::Edits::references)
+    }
+
+    /// What the agents it started were saved to have worked on.
+    fn team_work<'a>(
+        &'a self,
+        facts: &'a Facts,
+    ) -> impl Iterator<Item = (&'a Reference, &'a Aggregate)> {
+        self.team.iter().flat_map(|team| team.references(facts))
     }
 
     /// Everything its transcript and its saved edits point at.
@@ -985,13 +1036,10 @@ impl Watched {
             let Some(edit) = self.references.remove(&reference) else {
                 continue;
             };
-            let entry = self
-                .references
+            self.references
                 .entry(Reference::PullRequest(key))
-                .or_insert(edit);
-            entry.relation = entry.relation.min(edit.relation);
-            entry.by_subagent &= edit.by_subagent;
-            entry.seen = entry.seen.max(edit.seen);
+                .or_insert(edit)
+                .add(edit);
         }
     }
 
@@ -1020,18 +1068,15 @@ impl Watched {
 
     fn record(&mut self, found: transcript::Found) {
         self.sequence += 1;
-        let sequence = self.sequence;
-        let entry = self
-            .references
+        let signal = Aggregate {
+            relation: found.signal.relation,
+            by_subagent: found.by_subagent,
+            seen: self.sequence,
+        };
+        self.references
             .entry(found.signal.reference)
-            .or_insert(Aggregate {
-                relation: found.signal.relation,
-                by_subagent: found.by_subagent,
-                seen: sequence,
-            });
-        entry.relation = entry.relation.min(found.signal.relation);
-        entry.by_subagent &= found.by_subagent;
-        entry.seen = sequence;
+            .or_insert(signal)
+            .add(signal);
         if self.references.len() > REFERENCES {
             // The oldest mention goes, then the oldest of anything.
             let oldest = self
@@ -1498,6 +1543,14 @@ impl Handle {
         self.projection_changed();
     }
 
+    /// Something has another holder than before, so what the agents of a
+    /// watched conversation worked on is read again.
+    pub(super) fn holders_changed(&self) {
+        if self.0.conversations.watching.load(Ordering::Acquire) {
+            self.0.conversations.signal.notify();
+        }
+    }
+
     pub(super) fn projection_changed(&self) {
         self.0
             .conversations
@@ -1891,6 +1944,7 @@ impl Handle {
         for conversation in &conversations {
             let facts = facts.get(conversation).and_then(Option::as_deref);
             self.read_saved_edits(host, *conversation, facts);
+            self.read_team(host, *conversation, facts);
         }
         let unlocated = self
             .conversations()
@@ -1980,6 +2034,48 @@ impl Handle {
             && watched.located_id.as_deref() == Some(id.as_str())
         {
             watched.saved = Some(edits);
+        }
+    }
+
+    /// Reads what was saved of the agents `conversation` started. It is read
+    /// again only once something has another holder, which is so whenever one
+    /// of them does more than go on with what it had.
+    fn read_team(&self, host: &SharedHost, conversation: TerminalId, facts: Option<&Facts>) {
+        if !self.0.holders.saved {
+            return;
+        }
+        let revision = self.0.holders.revision();
+        let project = facts.and_then(|facts| facts.project.as_ref()?.git_directory.to_str());
+        let current = self
+            .conversations()
+            .watched
+            .get(&conversation)
+            .is_none_or(|watched| {
+                watched
+                    .team
+                    .as_ref()
+                    .is_some_and(|team| team.is_current(revision, project))
+            });
+        if current {
+            return;
+        }
+        let agents = agent_execution::registry(host).and_then(|registry| {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            registry.lineages_below(registry.chat_lineage(conversation)?, team::AGENTS)
+        });
+        let agents = match agents {
+            Ok(agents) => agents,
+            Err(error) => {
+                tracing::debug!(%error, "the agents a conversation started can't be read");
+                return;
+            }
+        };
+        let Some(made) = self.store(|store| store.made_by(&agents)) else {
+            return;
+        };
+        let team = team::Team::of(made, project, revision);
+        if let Some(watched) = self.conversations().watched.get_mut(&conversation) {
+            watched.team = Some(team);
         }
     }
 
@@ -2329,7 +2425,7 @@ impl Handle {
                 state
                     .forge_error
                     .clone()
-                    .unwrap_or_else(|| "GitHub did not answer".to_owned()),
+                    .unwrap_or_else(|| UNANSWERED.to_owned()),
             ),
             None => None,
         };
@@ -2570,6 +2666,9 @@ impl Handle {
         })
     }
 }
+
+/// Why nothing is known of a pull request, when GitHub gave no reason.
+const UNANSWERED: &str = "GitHub did not answer";
 
 /// Marks pull request `key` as asked about without an answer, so it waits
 /// as long as its failures say before it is asked again.
@@ -3134,19 +3233,10 @@ fn assemble(
         {
             continue;
         }
-        match rows.entry(key) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert((*aggregate, false));
-            }
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                let (row, current_branch) = entry.get_mut();
-                row.relation = row.relation.min(aggregate.relation);
-                // The current branch is the conversation's own, not a
-                // subagent's.
-                row.by_subagent &= aggregate.by_subagent && !*current_branch;
-                row.seen = row.seen.max(aggregate.seen);
-            }
-        }
+        rows.entry(key)
+            .or_insert((*aggregate, false))
+            .0
+            .add(*aggregate);
     }
     // What it edited in a worktree since removed or switched to another
     // branch stays with the pull request it was for.
@@ -3155,11 +3245,21 @@ fn assemble(
             matches!(resolve(reference, facts, branches), Resolved::Branch { .. })
         });
         for (key, edited) in saved.made_for(project, observed, branches) {
-            let (row, _) = rows.entry(key).or_insert((edited, false));
-            row.relation = row.relation.min(edited.relation);
-            row.by_subagent &= edited.by_subagent;
-            row.seen = row.seen.max(edited.seen);
+            rows.entry(key).or_insert((edited, false)).0.add(edited);
         }
+    }
+    // What its agents worked on is its work, though it only named it or never
+    // did.
+    let (made, waiting) = facts
+        .zip(watched.team.as_ref())
+        .map(|(facts, team)| team.pull_requests(facts, observed, branches))
+        .unwrap_or_default();
+    unresolved |= waiting;
+    for (key, made) in &made {
+        rows.entry(key.clone())
+            .or_insert((*made, false))
+            .0
+            .add(*made);
     }
     // A worktree whose branch was made from a pull request it named is that
     // pull request's work, whatever the branch is called.
@@ -3170,19 +3270,18 @@ fn assemble(
         )
     });
     for (key, edit) in built_on.values() {
-        let (row, _) = rows.entry(key.clone()).or_insert((
-            Aggregate {
-                relation: Relation::Edited,
-                by_subagent: edit.by_subagent,
-                seen: edit.seen,
-            },
-            false,
-        ));
-        row.relation = row.relation.min(Relation::Edited);
-        row.by_subagent &= edit.by_subagent;
-        row.seen = row.seen.max(edit.seen);
+        let edited = Aggregate {
+            relation: Relation::Edited,
+            by_subagent: edit.by_subagent,
+            seen: edit.seen,
+        };
+        rows.entry(key.clone())
+            .or_insert((edited, false))
+            .0
+            .add(edited);
     }
     let mut issues = Vec::new();
+    let mut unanswered = false;
     let mut pull_requests =
         rows.into_iter()
             .filter_map(|(key, (aggregate, current_branch))| {
@@ -3199,16 +3298,18 @@ fn assemble(
                 }
                 // A bare number, or an issue's address, is shown only once
                 // GitHub says it names a pull request; a pull request's address
-                // or a branch names one already.
-                let named_by_number = watched.references.iter().any(|(reference, _)| {
-                matches!(
-                    reference,
-                    Reference::Number(number) | Reference::Bare { number, .. }
-                        if *number == key.number
-                ) || matches!(reference, Reference::Issue(other) if *other == key)
-            }) && !watched.references.iter().any(|(reference, _)| {
-                matches!(reference, Reference::PullRequest(other) if *other == key)
-            });
+                // or a branch names one already, and so does an agent's work.
+                let named_by_number = !made.contains_key(&key)
+                    && watched.references.iter().any(|(reference, _)| {
+                        matches!(
+                            reference,
+                            Reference::Number(number) | Reference::Bare { number, .. }
+                                if *number == key.number
+                        ) || matches!(reference, Reference::Issue(other) if *other == key)
+                    })
+                    && !watched.references.iter().any(|(reference, _)| {
+                        matches!(reference, Reference::PullRequest(other) if *other == key)
+                    });
                 let (pull_request, detail, observed_at_unix_ms) = match known {
                     // The board's listing is as old as its last sync, which a
                     // later pass does not change; one looked up by its branch is
@@ -3272,6 +3373,12 @@ fn assemble(
                         return None;
                     }
                 }
+                // A window waits for GitHub to describe an agent's before it
+                // lists it, so no row says that this one went unanswered.
+                unanswered |= pull_request.is_none()
+                    && aggregate.by_subagent
+                    && aggregate.relation.worked_on()
+                    && observed.get(&key).is_some_and(|read| read.failures > 0);
                 // The key is kept in one case; show the spelling GitHub uses.
                 let spelled = GitHubRepoKey::from(&key.repository);
                 let canonical = match (&repository, &pull_request) {
@@ -3308,7 +3415,8 @@ fn assemble(
     });
     let forge_error = project
         .and_then(|project| project.forge_error.clone())
-        .or(forge_error);
+        .or(forge_error)
+        .or_else(|| unanswered.then(|| UNANSWERED.to_owned()));
     let mut worktrees = facts
         .zip(project)
         .map_or_else(Vec::new, |(facts, project)| {

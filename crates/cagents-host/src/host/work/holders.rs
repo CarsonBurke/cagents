@@ -33,7 +33,7 @@ use std::{
 };
 
 pub(super) use lookup::Sessions;
-pub(super) use touches::branch as on_branch;
+pub(super) use touches::{branch as on_branch, reference};
 
 mod lookup;
 mod reading;
@@ -476,6 +476,7 @@ impl Observer {
         holders.changed.store(false, Ordering::Release);
         holders.revision.fetch_add(1, Ordering::AcqRel);
         work.0.publisher.notify();
+        work.holders_changed();
         None
     }
 }

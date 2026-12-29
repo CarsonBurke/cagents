@@ -1142,7 +1142,8 @@ pub struct ConversationPullRequest {
     pub repository: crate::github_identity::GitHubRepoKey,
     pub number: u64,
     pub relation: Relation,
-    /// Every signal came from a subagent the conversation started.
+    /// Only agents of the conversation did that: its subagents, or ones it
+    /// started.
     pub by_subagent: bool,
     /// The head of the branch checked out where the conversation works.
     pub current_branch: bool,

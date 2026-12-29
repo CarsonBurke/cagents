@@ -33,6 +33,10 @@ pub(super) const TABLES: &str = "CREATE TABLE IF NOT EXISTS conversations (
          work INTEGER NOT NULL, at_unix_ms INTEGER NOT NULL, by_subagent INTEGER NOT NULL,
          PRIMARY KEY (work, at_unix_ms)) WITHOUT ROWID;";
 
+/// The values one statement binds of a longer list. SQLite takes at most
+/// 32,766.
+const BOUND: usize = 1_000;
+
 /// The names of these tables.
 pub(super) const NAMES: [&str; 5] = [
     "conversations",
@@ -138,6 +142,15 @@ fn parsed<T: std::str::FromStr>(row: &Row<'_>, index: usize) -> rusqlite::Result
     })
 }
 
+/// The relation in column `index`, or `None` for one this version does not
+/// know.
+fn relation(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<Relation>> {
+    let name = row.get_ref(index)?.as_str()?;
+    Ok(Relation::ALL
+        .into_iter()
+        .find(|known| known.as_str() == name))
+}
+
 /// The span in the three columns of `row` from `first`.
 fn span(row: &Row<'_>, first: usize) -> rusqlite::Result<Span> {
     Ok(Span {
@@ -151,11 +164,7 @@ fn span(row: &Row<'_>, first: usize) -> rusqlite::Result<Span> {
 /// not know.
 fn worked(row: &Row<'_>) -> rusqlite::Result<Option<Worked>> {
     let provider = row.get::<_, String>(4)?;
-    let relation = row.get::<_, String>(8)?;
-    let Some(relation) = Relation::ALL
-        .into_iter()
-        .find(|known| known.as_str() == relation)
-    else {
+    let Some(relation) = relation(row, 8)? else {
         return Ok(None);
     };
     Ok(Some(Worked {
@@ -172,6 +181,19 @@ fn worked(row: &Row<'_>) -> rusqlite::Result<Option<Worked>> {
         target: row.get(7)?,
         relation,
         span: span(row, 9)?,
+    }))
+}
+
+/// A row of [`Store::made_by`].
+fn made(row: &Row<'_>) -> rusqlite::Result<Option<Touch>> {
+    let Some(relation) = relation(row, 1)? else {
+        return Ok(None);
+    };
+    Ok(Some(Touch {
+        target: row.get(0)?,
+        relation,
+        at_unix_ms: millis(row.get(2)?),
+        by_subagent: row.get(3)?,
     }))
 }
 
@@ -520,8 +542,6 @@ impl Store {
         &mut self,
         targets: &[String],
     ) -> Result<Vec<Worked>, String> {
-        // SQLite binds at most 32,766 values in one statement.
-        const BOUND: usize = 1_000;
         let mut found = Vec::new();
         for targets in targets.chunks(BOUND) {
             let mut statement = self
@@ -619,6 +639,40 @@ impl Store {
         rows.filter_map(Result::transpose)
             .collect::<rusqlite::Result<_>>()
             .map_err(failed)
+    }
+
+    /// Each time a conversation of one of `lineages` created, pushed or edited
+    /// something.
+    pub(in crate::host::work) fn made_by(
+        &mut self,
+        lineages: &[Lineage],
+    ) -> Result<Vec<Touch>, String> {
+        let mut found = Vec::new();
+        for lineages in lineages.chunks(BOUND) {
+            let mut statement = self
+                .0
+                .prepare(&format!(
+                    "SELECT work.target, work.relation, times.at_unix_ms, times.by_subagent
+                     FROM conversations
+                     JOIN conversation_work AS work ON work.conversation = conversations.id
+                     JOIN conversation_work_times AS times ON times.work = work.id
+                     WHERE conversations.lineage IN ({}) AND work.relation IN ({})",
+                    placeholders(lineages.len()),
+                    holding()
+                ))
+                .map_err(failed)?;
+            let rows = statement
+                .query_map(
+                    params_from_iter(lineages.iter().map(ToString::to_string)),
+                    // A damaged row hides no other.
+                    |row| Ok(made(row).ok().flatten()),
+                )
+                .map_err(failed)?;
+            for row in rows {
+                found.extend(row.map_err(failed)?);
+            }
+        }
+        Ok(found)
     }
 
     /// Forgets the conversations last written before `before_unix_ms`.
@@ -820,6 +874,61 @@ mod tests {
                 "{damage}"
             );
         }
+    }
+
+    #[test]
+    fn what_lineages_made_is_each_time_they_did_and_nothing_they_only_looked_at() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("work.sqlite3")).unwrap();
+        let (ours, theirs) = (TerminalId::new(), TerminalId::new());
+        let resumed = Conversation {
+            lineage: Lineage(ours),
+            ..conversation("b", TerminalId::new(), 2)
+        };
+        let mut save = |conversation: &Conversation, work: &[Touch]| {
+            let (row, _) = store.keep_conversation(conversation, true).unwrap();
+            store.save_work(row, &BTreeMap::new(), work).unwrap();
+        };
+        save(
+            &conversation("a", ours, 1),
+            &[
+                touch(Relation::Created, 1),
+                touch(Relation::Pushed, 2),
+                touch(Relation::Pushed, 5),
+                touch(Relation::Reviewed, 6),
+                touch(Relation::CheckedOut, 7),
+            ],
+        );
+        save(&resumed, &[touch(Relation::Edited, 9)]);
+        save(&conversation("c", theirs, 3), &[touch(Relation::Pushed, 8)]);
+        let mut made = |lineages: &[TerminalId]| {
+            let lineages = lineages.iter().copied().map(Lineage).collect::<Vec<_>>();
+            let mut made = store.made_by(&lineages).unwrap();
+            made.sort_by_key(|touch| touch.at_unix_ms);
+            made
+        };
+        let ours_made = [
+            touch(Relation::Created, 1),
+            touch(Relation::Pushed, 2),
+            touch(Relation::Pushed, 5),
+            touch(Relation::Edited, 9),
+        ];
+        assert_eq!(made(&[ours]), ours_made);
+        assert_eq!(made(&[ours, theirs]).len(), 5);
+        assert_eq!(made(&[TerminalId::new()]), []);
+        assert_eq!(made(&[]), []);
+        store
+            .0
+            .execute(
+                "UPDATE conversation_work_times SET at_unix_ms = 'long ago' WHERE at_unix_ms = 5",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            store.made_by(&[Lineage(ours)]).unwrap().len(),
+            ours_made.len() - 1,
+            "a damaged time hides no other"
+        );
     }
 
     #[test]

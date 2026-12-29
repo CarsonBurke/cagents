@@ -7,10 +7,11 @@ use super::{
 };
 use crate::{
     agent::Provider,
+    agent_execution::{Destination, HostedSession, Lineage, Origin, Spec, Submit, Surface, Target},
     chat::runtime::Handle as Chat,
     github::GitHubRepoKey,
     host::{model::Registry, service::test_host},
-    model::{LaunchRecipe, ProjectKind},
+    model::{LaunchRecipe, ProjectKind, TerminalContinuity, TerminalSession},
     work::{
         ItemKey, Relation, Scope,
         holders::{Contributor, Standing},
@@ -226,6 +227,53 @@ impl Daemon {
         self.host.lock().unwrap().chats.remove(&session).unwrap();
     }
 
+    /// Records that the chat `parent` started `session` as an agent of its.
+    pub(in crate::host::work) fn started_by(&self, parent: TerminalId, session: TerminalId) {
+        let launch = LaunchRecipe::shell(self.root.join("app")).unwrap();
+        let request = Submit {
+            name: None,
+            destination: Destination::New(Spec {
+                provider: Provider::Claude,
+                account: None,
+                target: Target {
+                    repository: self.repository(),
+                    directory: self.root.join("app"),
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+            }),
+            prompt: "Fix the login".into(),
+            idempotency_key: session.to_string(),
+        };
+        let origin = Origin::Child {
+            parent: Lineage(parent),
+        };
+        let registry = self.host.services().execution_registry().unwrap();
+        let mut registry = registry.lock().unwrap();
+        let agent = registry
+            .submit_agent(&origin, &request, 1)
+            .unwrap()
+            .agent
+            .id;
+        let bound = HostedSession::Terminal(TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: session,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe: launch.clone(),
+                last_exit: None,
+            },
+            launch,
+            resume_hint: None,
+            transcript_path: None,
+        });
+        registry.bind_agent(agent, None, bound).unwrap();
+    }
+
     fn home(&self) -> PathBuf {
         self.root.join("home")
     }
@@ -267,6 +315,13 @@ impl Daemon {
     pub(in crate::host::work) fn turn(&mut self, session: TerminalId) {
         self.work.activity_changed(session);
         self.settle();
+    }
+
+    /// As [`Self::turn`], so long after the last that windows are told at once
+    /// of what has another holder.
+    pub(in crate::host::work) fn later_turn(&mut self, session: TerminalId) {
+        self.observer.told = None;
+        self.turn(session);
     }
 
     /// Reads all there is to read, without waiting until it is due.
@@ -1299,8 +1354,7 @@ fn windows_hear_of_a_new_holder_and_of_what_one_they_asked_about_does() {
     let mut daemon = Daemon::new();
     let heard = |daemon: &mut Daemon, session: TerminalId| {
         let before = daemon.work.0.holders.revision();
-        daemon.observer.told = None;
-        daemon.turn(session);
+        daemon.later_turn(session);
         daemon.work.0.holders.revision() - before
     };
     let session = daemon.open(Provider::Claude, FIRST);
@@ -1346,8 +1400,7 @@ fn another_holder_has_the_board_sent_again() {
     let first = sent(&daemon);
     assert_eq!(sent(&daemon), first);
     append(&daemon.claude(FIRST), &pushed(1));
-    daemon.observer.told = None;
-    daemon.turn(session);
+    daemon.later_turn(session);
     assert_eq!(sent(&daemon), first + 1);
     assert_eq!(sent(&daemon), first + 1);
 }

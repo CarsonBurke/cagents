@@ -1,6 +1,8 @@
 //! What a conversation started and what will bring it back: the agents its
 //! lineage spawned and the automations related to it. Both are keyed by
 //! lineage, so a relaunched conversation keeps what its predecessors began.
+use std::collections::{BTreeSet, VecDeque};
+
 use rusqlite::params;
 
 use super::{
@@ -80,6 +82,51 @@ impl Registry {
             })
             .collect();
         Ok((children, truncated))
+    }
+
+    /// The lineages of the agents `lineage` started, of the ones those started
+    /// and so on: the nearest first, of those the open ones, and then the
+    /// newest. At most `limit` of them, and none of an agent that never had a
+    /// session, as it did nothing.
+    pub(crate) fn lineages_below(
+        &self,
+        lineage: Lineage,
+        limit: usize,
+    ) -> Result<Vec<Lineage>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT coalesce(l.lineage, a.session_id) FROM agents a
+                 LEFT JOIN session_lineages l ON l.session_id = a.session_id
+                 WHERE a.origin = ?1 AND a.session_id IS NOT NULL
+                 ORDER BY a.closed, a.rowid DESC LIMIT ?2",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut below = Vec::new();
+        let mut seen = BTreeSet::from([lineage]);
+        let mut parents = VecDeque::from([lineage]);
+        while below.len() < limit
+            && let Some(parent) = parents.pop_front()
+        {
+            let origin = super::execution::encode(&Origin::Child { parent })?;
+            let started = statement
+                .query_map(params![origin, limit - below.len()], |row| {
+                    row.get::<_, String>(0)
+                })
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                .map_err(|error| error.to_string())?;
+            for id in started {
+                let Some(lineage) = readable("session_lineages", &id, id.parse().map(Lineage))
+                else {
+                    continue;
+                };
+                if seen.insert(lineage) {
+                    below.push(lineage);
+                    parents.push_back(lineage);
+                }
+            }
+        }
+        Ok(below)
     }
 
     /// The automations related to the conversation `chat` of `lineage`: those
