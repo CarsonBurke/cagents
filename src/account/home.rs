@@ -12,8 +12,10 @@
 //! A home the CLI starts from nothing knows none of the reader's global
 //! instructions, skills or agents, so a second account would behave unlike
 //! the first in every conversation. A fixed list of entries the reader
-//! authors is therefore linked from the system home into each new managed
-//! home ([`shared_entries`]); everything else - the login above all, but also
+//! authors is therefore linked from the system home into each managed home
+//! ([`shared_entries`]) when it is made, and whatever is missing again when
+//! the daemon starts and before each launch ([`share_missing`]), since the
+//! reader may write an entry after the account was made; everything else - the login above all, but also
 //! history, caches and per-account state - stays the account's own. Claude
 //! settings and user MCP definitions are seeded as independent copies, the
 //! settings without what would charge the account's work elsewhere
@@ -33,6 +35,12 @@
 //!   Its instruction file and
 //!   extension directories are linked, because the CLI only ever writes
 //!   inside those directories, which a link to a directory does not affect.
+//! - Antigravity 1.6.4, pointed at a home by `--gemini_dir`, reads nothing
+//!   of `~/.gemini` or `~/.agents`. It edits an instruction file through its
+//!   link, and asks first, naming the file it leads to. Skill folders that
+//!   cannot be linked are on a list it reads. Its hooks and plugins run
+//!   commands, its MCP servers can hold secrets, and `settings.json`,
+//!   `config.json` and `projects` hold permissions: none is shared.
 //!
 //! A link is only ever created where the system home has the entry and the
 //! managed home does not, and never replaces anything, so the reader can
@@ -59,6 +67,9 @@ use crate::agent::Provider;
 
 mod creation;
 pub use creation::NewHomeCreationReceipt;
+mod shared;
+use shared::link_shared;
+pub use shared::{share_missing, shared_entries};
 
 // Legacy destructive fixtures only. Product discovery preserves old parked
 // homes; their names grant no authority to finish a deletion.
@@ -110,17 +121,6 @@ pub enum CodexConfig {
 /// finished. Long enough that no sign-in in progress - in this window or
 /// another - is mistaken for one.
 pub const ORPHAN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// Entries of the system home a new managed home links to. See the module
-/// documentation for why each is, or is not, on the list. None of them holds
-/// a credential.
-pub fn shared_entries(provider: Provider) -> &'static [&'static str] {
-    match provider {
-        Provider::Claude => &["CLAUDE.md", "skills", "agents", "commands"],
-        Provider::Codex => &["AGENTS.md", "config.toml", "skills", "prompts", "rules"],
-        Provider::Omp | Provider::Antigravity | Provider::Muse => &[],
-    }
-}
 
 /// The directory every managed home of an installation lives under.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -744,35 +744,6 @@ pub fn remove_parked(parked: &Path) -> io::Result<()> {
     crate::secure_file::reject_symlink_components(parked)?;
     crate::secure_file::validate_owned_directory(parked)?;
     fs::remove_dir_all(parked)
-}
-
-/// Links each of `provider`'s shared entries that `system_home` has and
-/// `home` does not. Best effort: an entry that cannot be linked leaves the
-/// account without it, which is how every managed home started before, and
-/// is not worth refusing the account over.
-fn link_shared(provider: Provider, system_home: &Path, home: &Path, codex_config: CodexConfig) {
-    if system_home == home {
-        return;
-    }
-    for name in shared_entries(provider) {
-        // Copy is a policy choice, including when the source was absent or
-        // changed after seeding. Never fall back to a shared configuration.
-        if provider == Provider::Codex
-            && codex_config == CodexConfig::Copy
-            && *name == "config.toml"
-        {
-            continue;
-        }
-        let source = system_home.join(name);
-        if fs::symlink_metadata(&source).is_err() {
-            continue;
-        }
-        let destination = home.join(name);
-        if fs::symlink_metadata(&destination).is_ok() {
-            continue;
-        }
-        let _ = std::os::unix::fs::symlink(&source, &destination);
-    }
 }
 
 #[cfg(test)]

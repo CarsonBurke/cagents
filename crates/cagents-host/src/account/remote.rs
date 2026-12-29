@@ -251,6 +251,12 @@ fn create(
             Some(EnrollmentRefused::Busy) => LifecycleError::Busy,
             _ => LifecycleError::from(error),
         })?;
+    // Its system home isn't reserved above, since nothing of it is copied.
+    if provider == Provider::Antigravity
+        && let Some(system) = Account::system(provider).resolved_home()
+    {
+        super::home::share_missing(homes, provider, key, &system);
+    }
     let account = Account::managed(provider, key, home.clone());
     let recipe = login_recipe_with_path(&account, program, search.as_deref()).map_err(|error| {
         Failed(format!(

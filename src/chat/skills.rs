@@ -112,11 +112,22 @@ fn discover_at(launch: &Launch, home: &Path, root: &Path) -> Vec<Skill> {
         Provider::Antigravity => {
             let config_dir = antigravity_config_dir(&root);
             roots.push((config_dir.join("skills"), false));
+            if let Some(gemini_dir) = config_dir.parent() {
+                roots.push((gemini_dir.join("skills"), false));
+                roots.push((gemini_dir.join("antigravity-cli/skills"), false));
+            }
             let global_manifest = config_dir.join("skills.json");
             if global_manifest.is_file() {
                 antigravity_manifests.push((global_manifest, config_dir));
             }
-            roots.push((home.join(".agents/skills"), false));
+            // Antigravity 1.6.4 reads these only in its default home. An
+            // account of cagents names them in its manifest.
+            if matches!(
+                crate::agent::antigravity::selected_home(&launch.recipe.arguments),
+                Ok(None)
+            ) {
+                roots.push((home.join(".agents/skills"), false));
+            }
         }
         Provider::Muse => {
             roots.push((home.join(".agents/skills"), false));
@@ -1248,6 +1259,10 @@ mod tests {
             "personal",
             "Personal shared skill",
         );
+        for folder in ["skills", "antigravity-cli/skills"] {
+            let name = folder.replace('/', "-");
+            write_skill(&gemini_dir.join(folder).join(&name), &name, "Account skill");
+        }
         // Account config skill.
         write_skill(
             &gemini_dir.join("config/skills/account-skill"),
@@ -1308,9 +1323,10 @@ mod tests {
             names,
             [
                 "account-skill",
-                "personal",
+                "antigravity-cli-skills",
                 "picked",
                 "review",
+                "skills",
                 "solve-task",
                 "team-a"
             ]
@@ -1318,6 +1334,15 @@ mod tests {
         let solve = skills.iter().find(|s| s.name == "solve-task").unwrap();
         assert_eq!(solve.description, "Nested solve-task");
         assert_eq!(solve.invocation, "/solve-task");
+
+        // The manifest cagents gives an account names the personal folder.
+        fs::write(
+            gemini_dir.join("config/skills.json"),
+            r#"{"inherits":[{"path":"/absent.json"}],"entries":[{"path":"~/.agents/skills"}]}"#,
+        )
+        .unwrap();
+        let skills = discover(&antigravity_launch(&cwd, home, &gemini_dir));
+        assert!(skills.iter().any(|skill| skill.name == "personal"));
     }
 
     #[test]
