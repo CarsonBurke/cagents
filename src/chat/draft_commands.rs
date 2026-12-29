@@ -97,7 +97,8 @@ pub struct Offered {
     /// find.
     pub skills: Vec<Skill>,
     /// Whether the provider listed these for this account in this very
-    /// folder. Otherwise it may have other skills there.
+    /// folder. Otherwise it may have other skills there. A list that couldn't
+    /// be read on a linked device counts as none.
     pub here: bool,
 }
 
