@@ -1080,8 +1080,9 @@ repository, only those they opened are listed. All of these stay listed after
 Each row has its title, the lines it adds and removes, its files and its pull
 request number. The glyph in front is the pull request's state: open, draft, merged
 or closed. The others give its checks, its review, commits not yet pushed and changes
-not yet committed; hover one for the detail. When GitHub can't
-be reached, rows keep their last known state and say when it was read.
+not yet committed; hover one for the detail. A pull request worked on only by agents
+the chat started doesn't show the last two. When GitHub can't be reached, rows keep
+their last known state and say when it was read.
 
 Pressing a row opens its work in a pane. A pull request opens in the
 [review pane](#pull-request-review), also once it has merged or closed, and the
