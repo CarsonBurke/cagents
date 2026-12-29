@@ -241,6 +241,7 @@ pub(in crate::app) use project_trust::Answers as TrustAnswers;
 mod prompt;
 mod prose;
 mod pull_request_card;
+pub(in crate::app) use pull_request_card::relation_words;
 pub(super) use pull_request_links::Board as PullRequestBoard;
 mod reattach;
 mod refused;

@@ -1276,6 +1276,22 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
         row_parts(list, 0, work, &|_| true, &|_| None).described(false, true),
         "Show Change 3, merged, #3 on GitHub"
     );
+    // One an agent of the chat's did says so on hover and aloud.
+    merged.by_subagent = true;
+    let work = Work::PullRequest {
+        row: &merged,
+        worktree: None,
+    };
+    let parts = row_parts(list, 0, work, &|_| true, &|_| None);
+    assert_eq!(
+        parts.label_tip.as_deref(),
+        Some("An agent of this chat opened it")
+    );
+    assert_eq!(
+        parts.described(false, false),
+        "Show Change 3, merged, #3, An agent of this chat opened it"
+    );
+    merged.by_subagent = false;
     // Its glyph shows it finished, so the number stands alone; the
     // state is read out but not written beside the glyph.
     merged.relation = Relation::Pushed;

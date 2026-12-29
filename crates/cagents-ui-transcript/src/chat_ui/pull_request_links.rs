@@ -533,6 +533,7 @@ impl Facts {
                         },
                         fact.display(
                             link.relation,
+                            link.by_agent,
                             conversation_read_at(row),
                             conversation_evidence_at(row),
                             now,
@@ -589,6 +590,7 @@ struct ConversationLink<'a> {
     repository: &'a GitHubRepoKey,
     number: u64,
     relation: Relation,
+    by_agent: bool,
     fact: Option<ConversationFact<'a>>,
 }
 
@@ -611,6 +613,7 @@ impl<'a> ConversationLink<'a> {
             repository: &row.repository,
             number: row.number,
             relation: row.relation,
+            by_agent: row.by_subagent,
             fact: row
                 .pull_request
                 .as_ref()
@@ -640,6 +643,7 @@ impl ConversationFact<'_> {
     fn display(
         self,
         relation: Relation,
+        by_agent: bool,
         state_read_at: Option<u64>,
         evidence_read_at: Option<u64>,
         now: u64,
@@ -678,6 +682,7 @@ impl ConversationFact<'_> {
                     files: self.changed_files,
                 }),
                 relation: Some(relation).filter(|relation| relation.worked_on()),
+                by_agent,
                 read_at,
                 ..Default::default()
             },
@@ -695,7 +700,7 @@ pub fn same_conversation_link(
     let listed = ConversationLink::of(listed);
     held.repository == listed.repository
         && held.number == listed.number
-        && held.relation == listed.relation
+        && (held.relation, held.by_agent) == (listed.relation, listed.by_agent)
         && (listed.fact.is_none() || held.fact == listed.fact)
 }
 

@@ -311,24 +311,26 @@ impl Memory {
     }
 
     /// How `conversation` works on the pull request, when it wrote its changes
-    /// or has its branch checked out.
+    /// or has its branch checked out, and whether only an agent of its did.
     pub(in crate::app) fn works_on(
         &self,
         conversation: TerminalId,
         repository: &GitHubRepoKey,
         number: u64,
         now: u64,
-    ) -> Option<crate::work::Relation> {
+    ) -> Option<(crate::work::Relation, bool)> {
         use crate::work::Relation;
         let list = &self.list(conversation, now)?.list;
         let row = list
             .pull_requests
             .iter()
             .find(|row| row.number == number && row.repository.same_repository(repository))?;
-        if row.relation.holds() {
-            Some(row.relation)
+        if row.relation.holds() && !row.by_subagent {
+            Some((row.relation, false))
+        } else if row.current_branch {
+            Some((Relation::CheckedOut, false))
         } else {
-            row.current_branch.then_some(Relation::CheckedOut)
+            row.relation.holds().then_some((row.relation, true))
         }
     }
 
@@ -1198,16 +1200,23 @@ mod tests {
         let mut named = row(7, "https://github.com/owner/repo/pull/7");
         let mut pushed = row(8, "https://github.com/owner/repo/pull/8");
         pushed.relation = Relation::Pushed;
+        let mut agents = row(9, "https://github.com/owner/repo/pull/9");
+        agents.relation = Relation::Created;
+        agents.by_subagent = true;
         let repository = named.repository.clone();
-        assert!(memory.remember(conversation, &list(1, vec![named.clone(), pushed.clone()])));
+        let rows = vec![named.clone(), pushed.clone(), agents.clone()];
+        assert!(memory.remember(conversation, &list(1, rows)));
         let on = |memory: &Memory, number| memory.works_on(conversation, &repository, number, 2);
         assert_eq!(on(&memory, 7), None);
-        assert_eq!(on(&memory, 8), Some(Relation::Pushed));
-        assert_eq!(on(&memory, 9), None);
+        assert_eq!(on(&memory, 8), Some((Relation::Pushed, false)));
+        assert_eq!(on(&memory, 9), Some((Relation::Created, true)));
+        assert_eq!(on(&memory, 10), None);
 
         named.current_branch = true;
-        assert!(memory.remember(conversation, &list(2, vec![named, pushed])));
-        assert_eq!(on(&memory, 7), Some(Relation::CheckedOut));
+        agents.by_subagent = false;
+        assert!(memory.remember(conversation, &list(2, vec![named, pushed, agents])));
+        assert_eq!(on(&memory, 7), Some((Relation::CheckedOut, false)));
+        assert_eq!(on(&memory, 9), Some((Relation::Created, false)));
     }
 
     #[test]
@@ -1227,11 +1236,11 @@ mod tests {
             .expect("valid repository");
         assert_eq!(
             memory.works_on(conversation, &mixed, 7, 2),
-            Some(Relation::Pushed)
+            Some((Relation::Pushed, false))
         );
         assert_eq!(
             memory.works_on(conversation, &mixed, 8, 2),
-            Some(Relation::CheckedOut)
+            Some((Relation::CheckedOut, false))
         );
     }
 

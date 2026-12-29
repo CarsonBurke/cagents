@@ -1343,8 +1343,11 @@ struct RowParts<'a> {
     /// the pull request's state is, or the worktree's uncommitted changes in
     /// full.
     counts_tip: Option<String>,
-    /// What the label says on hover: the worktree's folder.
+    /// What the label says on hover: the worktree's folder, and who did the
+    /// work when the chat itself did not.
     label_tip: Option<String>,
+    /// Who did it, read out, when the chat itself did not.
+    by_agent: Option<String>,
     /// Glyphs that give way to opening the pull request on hover.
     marks: Vec<(Element<'a, Action>, String)>,
     /// The worktree's uncommitted changes, read out.
@@ -1381,6 +1384,7 @@ impl RowParts<'_> {
             .chain(self.uncommitted.clone())
             .chain(self.unlisted.map(str::to_owned))
             .chain(self.number_detail.iter().cloned())
+            .chain(self.by_agent.clone())
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -1442,16 +1446,20 @@ fn row_parts<'a>(
                 }
                 None => format!("{name}, state unknown"),
             };
-            // The branch and folder are said on hover of the name, and the
-            // pull request's size and staleness on hover of its counts; a row
-            // without counts says them all on its name. Each mark says its
-            // own, so no part of the row opens two tooltips. The branch need
-            // not be the pull request's: a rework of someone else's is on a
-            // branch of its own.
+            // The branch, the folder and that an agent did the work are said
+            // on hover of the name, and the pull request's size and staleness
+            // on hover of its counts; a row without counts says them all on
+            // its name. Each mark says its own, so no part of the row opens
+            // two tooltips. The branch need not be the pull request's: a
+            // rework of someone else's is on a branch of its own.
             let folder = worktree.map(|worktree| match &worktree.branch {
                 Some(branch) => format!("Branch {branch}\n{}", folder(&worktree.path)),
                 None => folder(&worktree.path),
             });
+            let by_agent = (row.by_subagent)
+                .then(|| chat_ui::relation_words(row.relation, true))
+                .flatten();
+            let about = folder.into_iter().chain(by_agent.clone());
             let lapsed = state.is_none() && last_state.is_some();
             let number_detail = pull_request_detail(list, row, lapsed);
             let files = files(row)
@@ -1467,9 +1475,9 @@ fn row_parts<'a>(
                 .collect::<Vec<_>>();
             let joined = |tip: Vec<String>| (!tip.is_empty()).then(|| tip.join("\n"));
             let (label_tip, counts_tip) = if subtitle_diff.is_some() || files.is_some() {
-                (folder, joined(tip_detail))
+                (joined(about.collect()), joined(tip_detail))
             } else {
-                (joined(folder.into_iter().chain(tip_detail).collect()), None)
+                (joined(about.chain(tip_detail).collect()), None)
             };
             RowParts {
                 // The row's spoken name already says the state, so the
@@ -1493,6 +1501,7 @@ fn row_parts<'a>(
                 number_detail,
                 counts_tip,
                 label_tip,
+                by_agent,
                 marks: pull_request_marks(row, worktree, evidence_confirmed),
                 uncommitted: worktree.and_then(uncommitted),
                 uncommitted_mark: true,
@@ -1525,6 +1534,7 @@ fn row_parts<'a>(
                 number_detail: Vec::new(),
                 counts_tip: uncommitted(worktree),
                 label_tip: Some(folder(&worktree.path)),
+                by_agent: None,
                 marks: Vec::new(),
                 uncommitted: uncommitted(worktree),
                 uncommitted_mark: false,
