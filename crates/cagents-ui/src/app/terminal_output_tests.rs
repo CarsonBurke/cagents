@@ -632,14 +632,22 @@ fn a_title_with_a_semantic_change_still_projects_and_saves_everything() {
     assert!(app.ended_terminal(card).is_some());
 }
 
-/// Timers that only repaint elapsed time or progress change nothing the
-/// workspace projection reads.
+/// Messages that only have the window drawn again, for elapsed time, progress
+/// or what a transcript's view found out, change nothing the workspace
+/// projection reads.
 #[test]
 fn repaint_ticks_skip_the_projection_tail() {
-    let (mut app, _card, _peer) = fixture();
+    use super::chat_ui::{Action, Target};
+    let (mut app, card, _peer) = fixture();
     let durable = Arc::clone(&app.durable);
+    let target = Target {
+        card,
+        generation: 0,
+    };
     for _ in 0..8 {
-        drop(app.update(Message::ChatUi(super::chat_ui::Action::Tick)));
+        drop(app.update(Message::ChatUi(Action::Tick)));
+        drop(app.update(Message::ChatUi(Action::EditsKnown(target))));
+        drop(app.update(Message::ChatUi(Action::TaskStopsKnown(target))));
     }
     assert_eq!((counts(), CHROME_SYNCS.get()), ((0, 0), 0));
     assert!(Arc::ptr_eq(&durable, &app.durable));
@@ -660,11 +668,31 @@ fn repaint_ticks_skip_the_projection_tail() {
 /// UI thread, a few times a second while agents worked.
 #[test]
 fn background_polls_skip_the_projection_tail() {
-    use super::{account_ui, automation_approval, refresh_ui};
+    use super::{account_ui, automation_approval, notification_ui, pull_request_ui, refresh_ui};
     let (mut app, _card, _peer) = fixture();
     reset();
     let durable = Arc::clone(&app.durable);
+    let worktree = ActiveWorktreeKey {
+        project_id: ProjectId::new(),
+        worktree_id: crate::model::WorktreeId::new(),
+        canonical_path: "/repo/main".into(),
+    };
     for _ in 0..4 {
+        drop(app.update(Message::PullRequestUi(pull_request_ui::Action::SaveMemory)));
+        drop(app.update(Message::Sidebar(SidebarAction::StashesRead {
+            key: worktree.clone(),
+            stashes: None,
+        })));
+        drop(app.update(Message::KeptDiscardsRead {
+            key: worktree.clone(),
+            result: Ok(Default::default()),
+        }));
+        drop(
+            app.update(Message::NotificationUi(notification_ui::Action::Attended(
+                None,
+            ))),
+        );
+        drop(app.update(Message::NotificationUi(notification_ui::Action::Used)));
         drop(app.update(Message::AutomationApproval(
             automation_approval::Action::Tick,
         )));

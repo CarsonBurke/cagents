@@ -1042,6 +1042,8 @@ impl Action {
             | Self::CompletionMove(target, ..)
             | Self::DropHover(target, ..)
             | Self::ClearCopied(target, ..)
+            // A read mark that couldn't be saved says so in its chat.
+            | Self::UpdatesAcknowledged(target, ..)
             | Self::ImageKeyboard(target, _)
             // A wheel turn over the viewer reports its zoom at input rate.
             | Self::ImageZoomed(images::ViewerHost::Pane(target), _) => {

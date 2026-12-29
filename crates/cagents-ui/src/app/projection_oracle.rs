@@ -485,6 +485,7 @@ impl Cagents {
                             | workspace_widget::GlobalShortcut::QuickChat
                     )
                     | Message::QuickChat(_)
+                    | Message::PullRequestUi(pull_request_ui::Action::Conversation(_))
                     | Message::ResumeConversation(
                         resume_ui::Action::Query(_)
                             | resume_ui::Action::Reach(_)

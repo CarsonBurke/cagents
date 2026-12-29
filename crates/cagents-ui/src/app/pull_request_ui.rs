@@ -359,16 +359,18 @@ impl State {
 
 impl Cagents {
     /// Takes what a reader saw of some pull requests, and shows any it saw
-    /// newer wherever the window shows them.
+    /// newer wherever the window shows them. Whether there were any.
     pub(super) fn observe_pull_requests(
         &mut self,
         take: impl FnOnce(&mut crate::pull_request_observations::Observations) -> bool,
-    ) {
-        if self.observe_pull_requests_beside_work(take) {
+    ) -> bool {
+        let newer = self.observe_pull_requests_beside_work(take);
+        if newer {
             self.work_ui
                 .show_pull_requests(&self.pull_request_observations);
             self.show_candidates_board();
         }
+        newer
     }
 
     /// [`Self::observe_pull_requests`] for everything but the Work pane, which
@@ -440,42 +442,68 @@ impl Cagents {
         }
     }
 
-    pub(super) fn handle_pull_request_ui(&mut self, action: Action) -> Task<Message> {
-        if let Action::Conversation(ConversationWatch::Listed { list, .. }) = &action {
-            self.observe_pull_requests(|seen| seen.take_conversation(list));
-        }
-        match action {
-            Action::Conversation(watch) => {
-                // An inspector mounted by scrolling alone is watched before
-                // a projection follows its conversation; follow it now, or
-                // its first list would be dropped and it would read forever.
-                self.sync_pull_request_inspector();
-                for state in self.pull_request_inspector.conversations.values_mut() {
-                    state.update(watch.clone(), &self.pull_request_observations);
-                }
-                self.pull_request_inspector
-                    .run
-                    .update(watch.clone(), &self.pull_request_observations);
-                self.recall_inspected_work();
-                // The conversation's chat labels its links from the same list
-                // rather than watching it a second time.
-                let mut remembered = Task::none();
-                if let ConversationWatch::Listed { conversation, .. } = watch {
-                    // Its chats label from the same list after a restart,
-                    // until an inspector lists it again. Remembered first,
-                    // so the chats label once, from both.
-                    if let Some(list) = self.pull_request_inspector.conversation_list(conversation)
-                        && self.pull_request_memory.remember(conversation, list)
-                    {
-                        remembered = self.pull_request_memory.save_soon();
-                    }
-                    self.label_chat_pull_request_links(conversation);
-                }
-                self.place_inspected_work();
-                // Its Work rows link to the candidates filed from their
-                // worktrees.
-                Task::batch([remembered, self.freshen_candidates()])
+    /// Takes what a conversation's watch says of its work, and answers
+    /// whether anything a projection reads changed with it: a newer read of
+    /// some pull request, or the worktree an inspector follows that work to.
+    pub(super) fn conversation_watched(
+        &mut self,
+        watch: ConversationWatch,
+    ) -> (Task<Message>, bool) {
+        let followed = self.followed_worktrees();
+        let newer = match &watch {
+            ConversationWatch::Listed { list, .. } => {
+                self.observe_pull_requests(|seen| seen.take_conversation(list))
             }
+            ConversationWatch::Lost { .. } => false,
+        };
+        // An inspector mounted by scrolling alone is watched before a
+        // projection follows its conversation; follow it now, or its first
+        // list would be dropped and it would read forever.
+        self.sync_pull_request_inspector();
+        for state in self.pull_request_inspector.conversations.values_mut() {
+            state.update(watch.clone(), &self.pull_request_observations);
+        }
+        self.pull_request_inspector
+            .run
+            .update(watch.clone(), &self.pull_request_observations);
+        self.recall_inspected_work();
+        // The conversation's chat labels its links from the same list rather
+        // than watching it a second time.
+        let mut remembered = Task::none();
+        if let ConversationWatch::Listed { conversation, .. } = watch {
+            // Its chats label from the same list after a restart, until an
+            // inspector lists it again. Remembered first, so the chats label
+            // once, from both.
+            if let Some(list) = self.pull_request_inspector.conversation_list(conversation)
+                && self.pull_request_memory.remember(conversation, list)
+            {
+                remembered = self.pull_request_memory.save_soon();
+            }
+            self.label_chat_pull_request_links(conversation);
+        }
+        self.place_inspected_work();
+        let changed = newer || followed != self.followed_worktrees();
+        // Its Work rows link to the candidates filed from their worktrees.
+        let candidates = self.freshen_candidates();
+        (Task::batch([remembered, candidates]), changed)
+    }
+
+    /// The worktree each inspector follows its conversation's work to, where
+    /// it shows another than its pane's own.
+    fn followed_worktrees(&self) -> HashMap<CardId, PathBuf> {
+        self.pull_request_inspector
+            .conversations
+            .keys()
+            .filter_map(|card| match self.conversation_work_summary(*card).scope {
+                WorkScope::Worktree { path, .. } => Some((*card, path)),
+                WorkScope::Focus | WorkScope::Removed(_) => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn handle_pull_request_ui(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::Conversation(watch) => self.conversation_watched(watch).0,
             Action::MemoryLoaded(Ok(loaded)) => {
                 let saving = self.pull_request_memory.loaded(loaded);
                 self.recall_inspected_work();
@@ -3237,6 +3265,73 @@ pub(super) mod tests {
         assert!(!app.pane_inspectors.is_visible(chat));
         assert_eq!(app.inspector_panel_pin(), None);
         assert_eq!(active(&app), unpinned);
+    }
+
+    /// The daemon lists a chat's work again whenever a pane comes to show it,
+    /// mostly with nothing new to say. That projects the workspace only when
+    /// a pull request was read since, or when the inspector follows the work
+    /// to another worktree.
+    #[test]
+    fn a_list_projects_the_workspace_only_when_that_reads_something_new() {
+        use super::super::terminal_output_tests::projections;
+        use crate::work::{PullRequest, PullRequestState, Read};
+        let (
+            mut app,
+            Panes {
+                conversation, chat, ..
+            },
+        ) = working_app(&[], Vec::new());
+        let projected = |app: &mut Cagents, watch| {
+            let before = projections();
+            drop(app.update(Message::PullRequestUi(Action::Conversation(watch))));
+            projections() - before
+        };
+        let mut revision = 1;
+        let mut list = |app: &mut Cagents, read_at, worktree| {
+            revision += 1;
+            let rows = [(4, Relation::Created)];
+            let worktrees = vec![edited(worktree, None)];
+            let listed = listed_with(conversation, revision, &rows, worktrees, false);
+            let Action::Conversation(mut watch) = listed else {
+                unreachable!("listed lists");
+            };
+            let conversation::Watch::Listed { list, .. } = &mut watch else {
+                unreachable!("listed lists");
+            };
+            let row = &mut Arc::get_mut(list).unwrap().pull_requests[0];
+            row.pull_request = Some(PullRequest {
+                number: 4,
+                title: "Fix the parser".into(),
+                url: row.url(),
+                state: PullRequestState::Open,
+                draft: false,
+                head_oid: String::new(),
+                contains_local_head: true,
+                checks: None,
+                review: None,
+                updated_at: String::new(),
+                read: Some(Read::new("me", read_at)),
+                size: None,
+                created_at: None,
+                mergeable: None,
+            });
+            projected(app, watch)
+        };
+        let shown = |app: &Cagents| match app.work_summary(chat).scope {
+            WorkScope::Worktree { label, .. } => label,
+            scope => panic!("{scope:?} is no worktree of the work"),
+        };
+        assert_eq!(list(&mut app, 1, "/repo/main"), 1, "the first list");
+        assert_eq!(shown(&app), "main");
+        assert_eq!(list(&mut app, 1, "/repo/main"), 0, "the same again");
+        assert_eq!(list(&mut app, 2, "/repo/main"), 1, "read since");
+        assert_eq!(list(&mut app, 2, "/repo/fix-sidebar"), 1, "work elsewhere");
+        assert_eq!(shown(&app), "fix-sidebar");
+        let lost = conversation::Watch::Lost {
+            conversation,
+            error: "the daemon is restarting".into(),
+        };
+        assert_eq!(projected(&mut app, lost), 0, "no list at all");
     }
 }
 
