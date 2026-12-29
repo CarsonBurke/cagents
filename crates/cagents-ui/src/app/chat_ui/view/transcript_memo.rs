@@ -825,11 +825,11 @@ impl Runtime {
         }
         let empty_state = self.nothing_said().then(|| {
             let page = self.empty_page();
-            // When the disconnected recovery notice below already explains how
-            // to continue, omit a second contradictory empty-page caption
+            // Where the line above the composer already explains how to
+            // continue, omit a second contradictory empty-page caption
             // ("once Codex connects" / "Send a message to begin").
             if self.disconnected
-                && !self.reconnects_quietly()
+                && !self.comes_back_on_send(self.offers_fresh_conversation())
                 && matches!(
                     page,
                     super::super::saved_view::EmptyPage::NeedsConnection

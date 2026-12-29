@@ -1507,7 +1507,7 @@ impl Cagents {
                     Ok(()) => (None, Task::none()),
                     Err(ReturnRefused::SourceLive) => (
                         Some(
-                            "This chat's CLI is still running. Reconnect the chat to return to it."
+                            "This chat's CLI is still running. Send a message to return to it."
                                 .to_owned(),
                         ),
                         Task::none(),
@@ -1570,6 +1570,25 @@ impl Cagents {
             Action::SignIn(target, account) => return self.sign_in_chat(target, account),
             Action::ResumeAfterSignIn(target) => {
                 return self.resume_after_sign_in(target);
+            }
+            Action::Retry(target) => {
+                let resends = self.chat_runtime(target).is_some_and(|runtime| {
+                    runtime.unsent_by_start == Some(runtime.revision)
+                        && runtime.composer_has_draft()
+                });
+                return self.handle_chat_ui(if resends {
+                    Action::Submit(target, PromptMode::Send)
+                } else {
+                    Action::Reconnect(target)
+                });
+            }
+            Action::Reconnect(target)
+                if self
+                    .chat_runtime(target)
+                    .and_then(|runtime| runtime.start_blocked)
+                    .is_some_and(blocked_recovery::Reopen::reopens_on_send) =>
+            {
+                return self.reopen_stopped(target.card);
             }
             Action::Reconnect(target) => {
                 if self.chat_start_pending(target.card)
@@ -2216,7 +2235,7 @@ impl Cagents {
                 let command = Command::UpdatePermissionSettings { update };
                 if self
                     .chat_runtime(target)
-                    .is_some_and(Runtime::can_send_after_idle_resume)
+                    .is_some_and(Runtime::goes_by_returning)
                 {
                     return self.wake_parked_chat(target, IdleResumeAction::Command(command));
                 }
@@ -2245,7 +2264,7 @@ impl Cagents {
                 let command = Command::DismissPermissionDenial { tool_use_id };
                 if self
                     .chat_runtime(target)
-                    .is_some_and(Runtime::can_send_after_idle_resume)
+                    .is_some_and(Runtime::goes_by_returning)
                 {
                     return self.wake_parked_chat(target, IdleResumeAction::Command(command));
                 }
@@ -2445,10 +2464,17 @@ impl Cagents {
                 {
                     runtime.close_footer_menus();
                 }
+                if matches!(command, Command::SetFastMode { .. })
+                    && self
+                        .chat_runtime(target)
+                        .is_some_and(Runtime::holds_choices)
+                {
+                    return self.hold_choice(target, command, held_choice::Terms::Plain);
+                }
                 if command.resumes_parked()
                     && self
                         .chat_runtime(target)
-                        .is_some_and(Runtime::can_send_after_idle_resume)
+                        .is_some_and(Runtime::goes_by_returning)
                 {
                     return self.wake_parked_chat(target, IdleResumeAction::Command(command));
                 }
@@ -3016,7 +3042,7 @@ impl Cagents {
                 }
                 let listing = if self
                     .chat_runtime(target)
-                    .is_some_and(Runtime::can_send_after_idle_resume)
+                    .is_some_and(Runtime::goes_by_returning)
                 {
                     self.wake_parked_chat(target, IdleResumeAction::Command(Command::ListBranches))
                 } else {
@@ -3235,6 +3261,10 @@ impl Cagents {
                 if self.chat_ui.held_until_saved.get(&target.card) == Some(&(target, id)) {
                     self.chat_ui.held_until_saved.remove(&target.card);
                 }
+                let result = match self.held_choice_finished(target, id, result) {
+                    Ok(task) => return task,
+                    Err(result) => result,
+                };
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
@@ -4829,14 +4859,7 @@ impl Cagents {
                     }
                     return Task::none();
                 }
-                let sent = if self
-                    .chat_runtime(target)
-                    .is_some_and(Runtime::can_send_after_idle_resume)
-                {
-                    self.wake_parked_chat(target, IdleResumeAction::Command(command))
-                } else {
-                    self.chat_send(target, command, false)
-                };
+                let sent = self.send_chat_choice(target, command);
                 return Task::batch([sent, refocus]);
             }
             Action::AllowEdits(target) => {
@@ -4850,11 +4873,11 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && !refused
                     && !runtime.is_draft()
-                    && runtime.can_send_after_idle_resume()
+                    && runtime.holds_choices()
                 {
                     runtime.permission_picker = false;
                     runtime.composer_actions = false;
-                    return self.wake_parked_chat(target, IdleResumeAction::AllowEdits);
+                    return self.hold_choice(target, command, held_choice::Terms::OnlyEdits);
                 }
                 return self.handle_chat_ui(Action::PermissionMode(
                     target,
@@ -4943,11 +4966,13 @@ impl Cagents {
                     // this one, so a discovery under way would be dropped.
                     return Task::batch([self.load_draft_details(target), remember]);
                 }
-                if runtime.can_send_after_idle_resume() {
-                    return self.wake_parked_chat(
-                        target,
-                        IdleResumeAction::PermissionMode { mode, remember },
-                    );
+                if runtime.holds_choices() {
+                    let terms = if remember {
+                        held_choice::Terms::Remember
+                    } else {
+                        held_choice::Terms::Plain
+                    };
+                    return self.hold_choice(target, Command::SetPermissionMode { mode }, terms);
                 }
                 // A running conversation's choice is remembered once it takes
                 // it, as a mode its account refuses is no place to start.

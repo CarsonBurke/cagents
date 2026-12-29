@@ -828,10 +828,7 @@ impl Cagents {
         if mode != PromptMode::Steer && runtime.sends_by_reconnecting() {
             return self.send_once_connected(target, mode);
         }
-        if runtime.can_send_after_idle_resume()
-            || runtime.sends_by_reconnecting()
-            || runtime.sends_by_resuming_saved()
-        {
+        if runtime.goes_by_returning() {
             let revision = runtime.revision;
             return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
         }

@@ -202,7 +202,6 @@ impl IdleResumeAction {
     fn undone(&self) -> Option<&'static str> {
         match self {
             Self::Submit { .. } | Self::RetrySideQuestion => Some(NOT_SENT),
-            Self::PermissionMode { .. } | Self::AllowEdits => Some("the permissions didn't change"),
             // The picker reads them by itself in a chat that runs, but only a
             // press starts one for them.
             Self::Command(Command::RefreshPermissions) => {
@@ -220,7 +219,7 @@ impl Runtime {
     pub(super) fn choice_refused(&self, choice: &commands::Choice, error: &str) -> String {
         let what = match choice {
             commands::Choice::PermissionMode(mode) => {
-                // Chosen while the chat rested, refused as a turn had begun.
+                // Refused as a turn had begun meanwhile.
                 if let Some(refusal) = self.permission_mode_refusal(mode) {
                     return refusal;
                 }
@@ -228,6 +227,12 @@ impl Runtime {
             }
             commands::Choice::Model { .. } => "the model",
         };
+        self.setting_refused(what, error)
+    }
+
+    /// What the composer says when the provider refused to change `what` with
+    /// `error`.
+    pub(super) fn setting_refused(&self, what: &str, error: &str) -> String {
         let plain = chat::failure::internal_failure(self.session.launch.provider, error);
         if plain.is_some() {
             // This note has no Details to keep the report under.
@@ -504,14 +509,16 @@ impl Cagents {
             });
             runtime.composer_notes.declined = submits;
         } else if submits
-            && runtime.disconnected
-            && runtime.connect == saved_view::Connect::Failed
-            && matches!(
-                runtime.rejoin,
-                reattach::Rejoin::Left | reattach::Rejoin::Lingering
-            )
+            && (runtime.resume_failed
+                || (runtime.disconnected
+                    && runtime.connect == saved_view::Connect::Failed
+                    && matches!(
+                        runtime.rejoin,
+                        reattach::Rejoin::Left | reattach::Rejoin::Lingering
+                    )))
         {
-            // The card that says it didn't connect says this too.
+            // The line that says it didn't start again says this too, and its
+            // Retry sends the message.
             runtime.mark_unconnected_send();
         } else if runtime.composer_note().is_none() {
             runtime.note_attempt(if submits {
@@ -522,6 +529,9 @@ impl Cagents {
             runtime.composer_notes.declined = submits;
         } else if submits {
             runtime.mark_unconnected_send();
+        }
+        if submits && !connecting {
+            runtime.unsent_by_start = Some(runtime.revision);
         }
     }
 }

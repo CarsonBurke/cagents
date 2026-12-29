@@ -543,7 +543,7 @@ impl Cagents {
         let Some(handle) = runtime.reader().cloned() else {
             return runtime.tell_copy(
                 key,
-                Some("Reconnect this chat before copying all of this text.".into()),
+                Some("All of this text can be copied once this chat is back. Send a message to bring it back.".into()),
             );
         };
         let request = Request {

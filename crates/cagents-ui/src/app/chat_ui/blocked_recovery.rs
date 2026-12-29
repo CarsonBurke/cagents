@@ -272,6 +272,11 @@ impl Reopen {
         self.reopen_intent().is_some()
     }
 
+    /// Whether a message reopens it, as nothing else stands in its way.
+    pub(super) fn reopens_on_send(self) -> bool {
+        matches!(self, Self::UpdateStopped | Self::DaemonLost)
+    }
+
     /// What the button that reopens it is called.
     pub(in crate::app) fn reopen_label(self) -> &'static str {
         match self {

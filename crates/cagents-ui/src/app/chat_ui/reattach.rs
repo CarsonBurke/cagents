@@ -1,24 +1,23 @@
 //! Conversations that lost their connection rejoin it without being asked.
 //!
 //! A daemon that restarts, or a connection that drops, leaves every open
-//! conversation of this window disconnected. Each pane has a Reconnect
-//! button, but a window can hold dozens of conversations, most of them out of
-//! sight, and none of them hears from its agent again until someone finds
-//! that button. So the window presses it for them: the conversations on
-//! screen first, a few at a time, each waiting longer after a failure, and
-//! only so many times. One that still cannot attach keeps its button and
-//! the daemon's reason, and the window says once how the round went.
+//! conversation of this window disconnected. Sending a message brings one
+//! back, but a window can hold dozens of conversations, most of them out of
+//! sight, and none of them hears from its agent again until someone writes
+//! there. So the window does it for them: the conversations on screen first,
+//! a few at a time, each waiting longer after a failure, and only so many
+//! times. The window says once how a round that wasn't quick went.
 //!
 //! An automatic attempt only ever puts a pane back on the conversation it
-//! was showing ([`chat::Intent::Restore`]), as its Reconnect would. A
+//! was showing ([`chat::Intent::Restore`]), as a message would. A
 //! provider that went down with its daemon is started again on that
 //! conversation, since nothing else can show it, and no message is sent to
-//! it again. What still waited to be sent is treated as after Reconnect: a
+//! it again. What still waited to be sent is treated as after a restart: a
 //! message the provider had queued returns to the composer, and one the
 //! pane held for a conversation not yet ready goes once it is. The pane of
 //! an agent the daemon manages is the exception: only the daemon starts that
 //! agent's provider, so its pane rejoins what the daemon still hosts or
-//! keeps its button. An attempt never restarts a provider the
+//! waits for a message. An attempt never restarts a provider the
 //! window saw stop, repeats a launch the reader asked for, gives a pane up
 //! for a draft, or answers a refusal that needs a decision; those stay with
 //! the pane's own controls. Like the window's own readers, it starts the
@@ -42,12 +41,13 @@
 //! answers again or the computer wakes. A conversation the daemon answers
 //! for, even to say it no longer hosts it, ends its attempts as before.
 //!
-//! None of this shows at first. A daemon that is replaced, as in an update,
-//! is back within a moment, so for as long as that may take a conversation it
-//! ran looks as it did, takes what the reader types, and sends what they send
-//! once it is back ([`Rejoin::Quiet`]).
+//! None of this shows at first. Until its delays are spent, a conversation
+//! looks as it did, takes what the reader types, and sends what they send
+//! once it is back ([`Rejoin::Quiet`]). Its pane speaks only when the window's
+//! banner says what is out of reach, or once the quick attempts have failed for
+//! a conversation that was in the middle of a turn. Any other goes on looking
+//! as it did: a message is all it needs.
 use super::*;
-use crate::daemon_health::UNMENTIONED;
 
 /// How long an attempt waits: the first after the connection is lost, each
 /// later one after the attempt before it failed. A daemon that was killed is
@@ -115,24 +115,22 @@ struct Lost {
     /// Its last attempt reached the device and found no daemon running there.
     /// Attaching again would find the same, so its pane offers to start it.
     stopped: bool,
-    /// The daemon answered again, or the computer woke, and the attempt that
-    /// set out since, or is about to, has not answered yet. Nothing the
-    /// reader presses could bring it back any sooner.
-    returning: bool,
     /// Its attempts ran out because the daemon did not answer rather than
     /// refusing the chat, so the daemon becoming responsive again is worth
     /// asking once more.
     gave_up_unresponsive: bool,
-    /// Until when nothing is said of it; see [`Rejoin::Quiet`].
-    quiet_until: Option<Instant>,
+    /// Its pane has said that the connection is lost.
+    told: bool,
     /// The automatic reconnect whose `Ready(Ok)` arrived while the pane was
     /// quiet and waits in `held_ready` for a file chooser or staging to finish.
     held_quiet: Option<Target>,
 }
 
 impl Lost {
-    fn quiet(&self, now: Instant) -> bool {
-        self.quiet_until.is_some_and(|until| now < until)
+    /// Whether its quick attempts are all spent, the last of them answered.
+    fn spent(&self) -> bool {
+        self.attempts >= DELAYS.len()
+            && !(self.attempts == DELAYS.len() && matches!(self.step, Step::Attaching(_)))
     }
 
     fn is_held_quiet(&self) -> bool {
@@ -148,18 +146,13 @@ pub(super) enum Rejoin {
     /// It isn't: the pane's own controls are the way back.
     #[default]
     Left,
-    /// It lost its connection a moment ago, and is as a rule back in another:
-    /// the pane shows what it last knew and says nothing of it.
+    /// On its way back: the pane shows what it last knew and says nothing of
+    /// it.
     Quiet,
-    /// On its way back, and the reader may make its next attempt now.
-    Following,
     /// On its way back, but its quick attempts are spent and it asks once a
-    /// minute, without a banner to say why: the last reason shows in its
-    /// transcript, and the reader may make its next attempt now.
+    /// minute, without a banner to say why. The reader may make its next
+    /// attempt now.
     Lingering,
-    /// The daemon answered again and the attempt that rejoins it is under way
-    /// or due at once, so the pane offers nothing to hurry it.
-    Rejoining,
     /// On its way back once the daemon or the device answers again, which the
     /// window's banner says is out of reach. The pane only says it waits.
     OutOfReach,
@@ -169,23 +162,9 @@ pub(super) enum Rejoin {
 }
 
 impl Rejoin {
-    /// Every way a disconnected conversation's pane can read.
-    pub(super) const ALL: [Self; 7] = [
-        Self::Left,
-        Self::Quiet,
-        Self::Following,
-        Self::Lingering,
-        Self::Rejoining,
-        Self::OutOfReach,
-        Self::DaemonStopped,
-    ];
-
     /// Whether the window is still bringing the conversation back.
     pub(super) fn follows(self) -> bool {
-        matches!(
-            self,
-            Self::Quiet | Self::Following | Self::Lingering | Self::Rejoining | Self::OutOfReach
-        )
+        matches!(self, Self::Quiet | Self::Lingering | Self::OutOfReach)
     }
 }
 
@@ -354,15 +333,6 @@ impl Cagents {
             tracing::debug!(%card, why, "a chat that lost its connection is left to its pane");
             return Task::none();
         }
-        // One that was never connected has nothing to show in the meantime.
-        // Another device's service can be out of reach for long, unless it
-        // said that it gives way to the next.
-        let quiet = !coming_up
-            && (matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
-                    if runtime.handle().is_some_and(|handle| handle.daemon_left()))
-                || self
-                    .card_endpoint(card)
-                    .is_ok_and(|endpoint| !endpoint.is_remote()));
         let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {
             attempts: 0,
             step: Step::Held(now),
@@ -371,9 +341,8 @@ impl Cagents {
             coming_up: false,
             away: false,
             stopped: false,
-            returning: false,
             gave_up_unresponsive: false,
-            quiet_until: None,
+            told: false,
             held_quiet: None,
         });
         match lost.step {
@@ -385,10 +354,9 @@ impl Cagents {
             // The attempt to come answers this loss.
             Step::Waiting(_) | Step::GaveUp { .. } => {}
             Step::Held(since) => {
-                lost.returning = false;
                 lost.gave_up_unresponsive = false;
                 lost.coming_up = coming_up;
-                lost.quiet_until = quiet.then(|| now + UNMENTIONED);
+                lost.told = false;
                 lost.held_quiet = None;
                 if now.saturating_duration_since(since) >= SETTLED_AFTER {
                     lost.attempts = 0;
@@ -432,9 +400,8 @@ impl Cagents {
                 // Answering one check in time doesn't say the daemon will
                 // answer the next: one that keeps falling behind and catching
                 // up would otherwise be asked as often as it stalls. What
-                // waited on it keeps its minute, and its pane says the chat
-                // is reconnecting rather than waiting for the daemon, with
-                // Reconnect now for the reader who would rather not wait.
+                // waited on it keeps its minute, and its pane offers Retry for
+                // the reader who would rather not wait.
                 // Local chats whose attempts ran out while the daemon did not
                 // answer are asked again now that it does.
                 let mut woke = false;
@@ -459,7 +426,6 @@ impl Cagents {
                         lost.attempts = 0;
                         lost.coming_up = false;
                         lost.step = Step::Waiting(soon);
-                        lost.returning = true;
                         woke = true;
                     }
                 }
@@ -472,7 +438,7 @@ impl Cagents {
             State::Responsive => Task::none(),
         };
         // Each pane waiting on the outage says so, or stops saying so.
-        let given_up = self.show_reattaching(now);
+        let given_up = self.show_reattaching();
         Task::batch([task, given_up])
     }
 
@@ -666,10 +632,10 @@ impl Cagents {
     #[cfg(test)]
     pub(in crate::app) fn chat_loss_shows_for_test(&mut self, card: CardId) {
         if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) {
-            lost.quiet_until = None;
+            lost.attempts = DELAYS.len() + 1;
             lost.held_quiet = None;
         }
-        drop(self.show_reattaching(Instant::now()));
+        drop(self.show_reattaching());
     }
 
     /// The daemon answers again after it could not be reached. Whatever a
@@ -724,9 +690,8 @@ impl Cagents {
                 coming_up: false,
                 away: false,
                 stopped: false,
-                returning: false,
                 gave_up_unresponsive: false,
-                quiet_until: None,
+                told: false,
                 held_quiet: None,
             });
             // Whatever it waited on answers again; its next attempt says
@@ -738,20 +703,17 @@ impl Cagents {
                 Step::Waiting(due) => {
                     lost.attempts = 0;
                     lost.step = Step::Waiting(due.min(soon));
-                    lost.returning = true;
                 }
                 Step::GaveUp { again: true } => {
                     lost.attempts = 0;
                     // Whatever was bringing it up is long done.
                     lost.coming_up = false;
                     lost.step = Step::Waiting(soon);
-                    lost.returning = true;
                 }
                 // An attempt that set out before the daemon was back
                 // counts for nothing against it.
                 Step::Attaching(_) => {
                     lost.attempts = 0;
-                    lost.returning = true;
                 }
                 // The daemon already said why not.
                 Step::GaveUp { again: false } | Step::Held(_) => {}
@@ -844,13 +806,13 @@ impl Cagents {
                 // conversation's new host, or the reader not waiting.
                 Step::Waiting(_) | Step::Attaching(_) => {
                     // Nobody was told that it went.
-                    if !lost.quiet(now) && lost.held_quiet != Some(target) {
+                    if lost.told {
                         reattach.reconnected.insert(card);
                     }
+                    lost.told = false;
                     lost.step = Step::Held(now);
                     lost.away = false;
                     lost.stopped = false;
-                    lost.returning = false;
                     lost.gave_up_unresponsive = false;
                     lost.held_quiet = None;
                     tracing::debug!(%card, automatic, "a chat reconnected");
@@ -882,8 +844,6 @@ impl Cagents {
             // asks again for both.
             lost.away = again && unreached && lost.attach_only;
             lost.stopped = refused == Some(chat::Recovery::DaemonStopped);
-            // Its answer says where it stands now, whatever brought it on.
-            lost.returning = false;
             lost.gave_up_unresponsive = false;
             let away = lost.away;
             tracing::debug!(%card, ?refused, attempts = lost.attempts, away, "an automatic reconnect failed");
@@ -938,7 +898,7 @@ impl Cagents {
                         .get_or_insert((registry, runtime.target));
                 }
             }
-            return self.show_reattaching(now);
+            return self.show_reattaching();
         }
         self.chat_ui.reattach.chats.retain(|card, lost| {
             lost.waiting_for_workspace
@@ -1045,7 +1005,7 @@ impl Cagents {
                 Step::Held(since) => now.saturating_duration_since(since) < SETTLED_AFTER,
             }
         });
-        tasks.push(self.show_reattaching(now));
+        tasks.push(self.show_reattaching());
         self.report_reattach();
         tasks.push(self.arm_reattach(now));
         Task::batch(tasks)
@@ -1136,12 +1096,9 @@ impl Cagents {
     /// Tells each pane whether its conversation is on its way back.
     ///
     /// A pane waits on the outage only while the window's banner names it.
-    /// One whose own attempt found nothing to reach before the banner did
-    /// says it is reconnecting until the banner appears, rather than naming
-    /// an outage nothing else on screen confirms. One that lost its
-    /// connection only a moment ago says nothing, unless the banner does, and
-    /// what was on its way to it is given up only then.
-    fn show_reattaching(&mut self, now: Instant) -> Task<Message> {
+    /// Otherwise it says nothing until its quick attempts are spent, and what
+    /// was on its way to the conversation is given up only then.
+    fn show_reattaching(&mut self) -> Task<Message> {
         let away = self.daemon_out_of_reach();
         let reattach = &self.chat_ui.reattach;
         let mut told = Vec::new();
@@ -1151,14 +1108,11 @@ impl Cagents {
                 let pending = reattach.pending(*card);
                 let rejoin = match reattach.chats.get(card) {
                     Some(_) if pending && away => Rejoin::OutOfReach,
-                    Some(lost) if pending && (lost.quiet(now) || lost.is_held_quiet()) => {
-                        Rejoin::Quiet
+                    // Nothing else on screen says what it waits on.
+                    Some(lost) if pending && lost.spent() && !lost.is_held_quiet() => {
+                        Rejoin::Lingering
                     }
-                    Some(lost) if pending && lost.returning => Rejoin::Rejoining,
-                    // Its quick attempts are spent while nothing on screen
-                    // says what it waits on: its reason is the only word.
-                    Some(lost) if pending && lost.attempts >= DELAYS.len() => Rejoin::Lingering,
-                    Some(_) if pending => Rejoin::Following,
+                    Some(_) if pending => Rejoin::Quiet,
                     Some(lost) if runtime.disconnected && lost.stopped => Rejoin::DaemonStopped,
                     _ => Rejoin::Left,
                 };
@@ -1167,7 +1121,7 @@ impl Cagents {
                 if !runtime.disconnected || runtime.reconnects_quietly() {
                     continue;
                 }
-                if quiet {
+                if quiet || reattach.chats.get(card).is_some_and(|lost| !lost.told) {
                     told.push(*card);
                 }
                 // A first message waits out an attempt that is under way.
@@ -1177,9 +1131,8 @@ impl Cagents {
             }
         }
         for card in told {
-            // What was said once isn't taken back until the chat is.
             if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) {
-                lost.quiet_until = None;
+                lost.told = true;
                 lost.held_quiet = None;
             }
             self.chat_loss_shows(card);
@@ -1198,20 +1151,12 @@ impl Cagents {
         let Some(due) = reattach
             .chats
             .values()
-            .flat_map(|lost| {
-                let next = match lost.step {
-                    Step::Waiting(due) if due > now => Some(due),
-                    // One already due stands behind an attempt or another
-                    // start, whose answer looks again. Should none come, this
-                    // does.
-                    Step::Waiting(_) => Some(now + STANDBY),
-                    _ => None,
-                };
-                // Its pane speaks once its quiet time is over.
-                let speaks = lost.quiet_until.filter(|until| {
-                    now < *until && matches!(lost.step, Step::Waiting(_) | Step::Attaching(_))
-                });
-                next.into_iter().chain(speaks)
+            .filter_map(|lost| match lost.step {
+                Step::Waiting(due) if due > now => Some(due),
+                // One already due stands behind an attempt or another start,
+                // whose answer looks again. Should none come, this does.
+                Step::Waiting(_) => Some(now + STANDBY),
+                _ => None,
             })
             .min()
         else {
@@ -1384,9 +1329,18 @@ pub(super) mod tests {
         answer_start(app, target, Ok(handle));
     }
 
+    /// `card`'s quick attempts have all failed.
+    fn spend_quick_attempts(app: &mut Cagents, card: CardId) {
+        let lost = app.chat_ui.reattach.chats.get_mut(&card);
+        lost.expect("a chat that lost its connection").attempts = DELAYS.len() + 1;
+    }
+
     /// The time is over for which a chat reconnects in silence.
     pub(in crate::app::chat_ui) fn end_the_silence(app: &mut Cagents) {
-        drop(app.pump_reattach(Instant::now() + UNMENTIONED));
+        for lost in app.chat_ui.reattach.chats.values_mut() {
+            lost.attempts = DELAYS.len() + 1;
+        }
+        drop(app.show_reattaching());
     }
 
     /// The attempt that is out for `card` finds nobody.
@@ -1801,7 +1755,7 @@ pub(super) mod tests {
     }
 
     /// A quiet reconnect whose `Ready(Ok)` is already held for a file chooser
-    /// or attachment staging stays quiet past `UNMENTIONED`, keeps the box
+    /// or attachment staging stays quiet past the quick attempts, keeps the box
     /// writable, lets a deferred Send go, and raises no "Reconnected" notice
     /// once the held start connects.
     #[test]
@@ -1820,7 +1774,7 @@ pub(super) mod tests {
             )
         };
 
-        // File chooser open past `UNMENTIONED` while `Ready(Ok)` is held.
+        // File chooser open past them while `Ready(Ok)` is held.
         let mut app = test_app();
         let lost = Instant::now();
         let card = working_chat_quietly_lost(&mut app, lost);
@@ -1841,12 +1795,7 @@ pub(super) mod tests {
         drop(app.update(Message::ChatUi(Action::Ready(attaching, ready))));
         assert!(app.holds_start(card));
 
-        app.chat_ui
-            .reattach
-            .chats
-            .get_mut(&card)
-            .unwrap()
-            .quiet_until = Some(lost);
+        spend_quick_attempts(&mut app, card);
         drop(app.pump_reattach(Instant::now()));
         assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Quiet);
         assert!(app.chat_rejoins_quietly(card));
@@ -1879,7 +1828,7 @@ pub(super) mod tests {
             "held quiet reconnect must not raise a Reconnected notice"
         );
 
-        // Dropped file with deferred Send past `UNMENTIONED` while `Ready(Ok)`
+        // Dropped file with deferred Send past them while `Ready(Ok)`
         // is held still sends with the attachment and raises no notice.
         let mut app = test_app();
         let lost = Instant::now();
@@ -1901,12 +1850,7 @@ pub(super) mod tests {
                 .has_pending_send()
         );
 
-        app.chat_ui
-            .reattach
-            .chats
-            .get_mut(&card)
-            .unwrap()
-            .quiet_until = Some(lost);
+        spend_quick_attempts(&mut app, card);
         drop(app.pump_reattach(Instant::now()));
         assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Quiet);
         assert!(!app.chat_composer_read_only(card));
@@ -2051,15 +1995,11 @@ pub(super) mod tests {
         }
     }
 
-    /// A permission mode or provider command chosen while a chat quietly
-    /// reconnects keeps the window from changing program until it goes.
+    /// A provider command given while a chat quietly reconnects keeps the window from changing program until it goes.
     #[test]
-    fn a_permission_mode_or_command_waiting_on_quiet_reconnect_holds_the_window() {
+    fn a_command_waiting_on_quiet_reconnect_holds_the_window() {
         for pending in [
-            IdleResumeAction::PermissionMode {
-                mode: "plan".into(),
-                remember: false,
-            },
+            IdleResumeAction::Command(Command::ListBranches),
             IdleResumeAction::Command(Command::Compact),
         ] {
             let mut app = test_app();
@@ -2082,7 +2022,7 @@ pub(super) mod tests {
             assert!(app.window_update_blocker().is_some());
 
             // Changing the composer revision does not cancel a waiting
-            // permission mode or provider command (unlike a waiting message).
+            // provider command (unlike a waiting message).
             assert!(app.chat_composer_read_only(card));
             chat_runtime_mut(&mut app, card).revision += 1;
             assert!(chat_runtime(&app, card).send_under_way());
@@ -2118,19 +2058,14 @@ pub(super) mod tests {
                 make_attempt(&mut app, card);
             }
             // Before the next attempt is due.
-            app.chat_ui
-                .reattach
-                .chats
-                .get_mut(&card)
-                .unwrap()
-                .quiet_until = Some(lost);
-            drop(app.show_reattaching(lost));
+            spend_quick_attempts(&mut app, card);
+            drop(app.show_reattaching());
             assert_eq!(chat_runtime(&app, card).idle_resume.is_some(), attempting);
             if attempting {
                 refuse(&mut app, card, chat::Recovery::Unreached);
             }
             let runtime = chat_runtime(&app, card);
-            assert_eq!(runtime.rejoin, Rejoin::Following);
+            assert_ne!(runtime.rejoin, Rejoin::Quiet);
             assert!(runtime.idle_resume.is_none());
             assert_eq!(runtime.composer.text().trim(), "Go on");
             let said = visible_text(&app, card);
@@ -2154,9 +2089,14 @@ pub(super) mod tests {
         refuse(&mut app, card, chat::Recovery::Unreached);
         assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Quiet);
         assert_eq!(activity(&app, card), Some(ActivityState::Working));
-        drop(app.pump_reattach(lost + UNMENTIONED));
+        assert_eq!(
+            visible_text(&app, card).join("\n").matches("Lost").count(),
+            0
+        );
+        spend_quick_attempts(&mut app, card);
+        drop(app.show_reattaching());
         let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.rejoin, Rejoin::Following);
+        assert_eq!(runtime.rejoin, Rejoin::Lingering);
         assert_eq!(runtime.conversation_status_base(true).1, "Reconnecting");
         assert_eq!(activity(&app, card), None);
 
@@ -2166,24 +2106,13 @@ pub(super) mod tests {
         assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::OutOfReach);
         assert_eq!(activity(&app, card), None);
 
-        // Nothing says that another device's daemon is being replaced.
+        // On another device just the same.
         let mut app = test_app();
         let card = live_chat(&mut app, Some("thread"));
         let device = crate::app::device_keys::away();
         crate::app::device_keys::place_card_on(&mut app, card, device);
         lose_quietly(&mut app, card, Instant::now());
-        assert!(!chat_runtime(&app, card).reconnects_quietly());
-    }
-
-    /// The window looks again as the silence about a chat ends, also while an
-    /// attempt of its is out that nothing answers.
-    #[test]
-    fn the_end_of_the_silence_is_looked_for() {
-        let mut app = test_app();
-        let lost = Instant::now();
-        let card = working_chat_quietly_lost(&mut app, lost);
-        make_attempt(&mut app, card);
-        assert_eq!(app.chat_ui.reattach.wake, Some(lost + UNMENTIONED));
+        assert!(chat_runtime(&app, card).reconnects_quietly());
     }
 
     /// Between attempts and during one, nobody can say what the agent does, so
@@ -2424,10 +2353,10 @@ pub(super) mod tests {
         assert!(!app.chat_ui.reattach.tracks(card));
     }
 
-    /// Each failure waits longer, and the attempts end: the pane then keeps
-    /// its Reconnect button and the daemon's reason.
+    /// Each failure waits longer, and the attempts end: a message then brings
+    /// the chat back.
     #[test]
-    fn a_chat_that_cannot_reconnect_backs_off_then_keeps_its_manual_control() {
+    fn a_chat_that_cannot_reconnect_backs_off_then_waits_for_a_message() {
         let mut app = test_app();
         let card = live_chat(&mut app, Some("thread"));
         let lost = Instant::now();
@@ -2457,11 +2386,10 @@ pub(super) mod tests {
             runtime.error.as_deref(),
             Some("fixture: the daemon refused")
         );
-        assert_eq!(runtime.conversation_status_base(false).1, "Disconnected");
-        assert_eq!(
-            runtime.stopped(false, false).primary,
-            Some(("Reconnect", stopped::Press::Reconnect, true))
-        );
+        // A message is all it needs, so the pane says nothing of it.
+        assert_ne!(runtime.conversation_status_base(false).1, "Disconnected");
+        assert!(runtime.comes_back_on_send(false));
+        assert_eq!(runtime.send_refusal(false), None);
         assert_eq!(
             notices(&app),
             [(
@@ -2610,7 +2538,7 @@ pub(super) mod tests {
             let stopped = runtime.stopped(false, false);
             assert_eq!(stopped.primary, None, "no pane asks for a click");
             assert!(
-                stopped.guidance.starts_with("This chat reconnects once"),
+                stopped.guidance.starts_with("This chat is back once"),
                 "{}",
                 stopped.guidance
             );
@@ -2854,20 +2782,18 @@ pub(super) mod tests {
         }
         drop(app.update(Message::DaemonHealth(Health::Responsive)));
         assert_eq!(app.chat_ui.reattach.due(card), Some(later));
-        // The pane no longer waits on the daemon, which answers: it says the
-        // chat is reconnecting and offers not to wait.
+        // The pane no longer waits on the daemon, which answers. At rest, the
+        // chat needs only a message; in the middle of a turn it says so.
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.rejoin, Rejoin::Lingering);
+        assert!(runtime.comes_back_on_send(false));
+        let runtime = chat_runtime_mut(&mut app, card);
+        Arc::make_mut(&mut runtime.snapshot).busy = true;
+        assert!(!runtime.comes_back_on_send(false));
         assert_eq!(
             runtime.stopped(false, false).primary,
-            Some(("Reconnect now", stopped::Press::Reconnect, true))
+            Some(("Retry", stopped::Press::Retry, true))
         );
-        assert!(runtime.says_reconnecting());
-        // Once an attempt the reader asked for failed, its card stands there
-        // and says only that, so the next attempt has to say it is under way.
-        let runtime = chat_runtime_mut(&mut app, card);
-        runtime.connect = crate::app::chat_ui::saved_view::Connect::Failed;
-        assert!(!runtime.says_reconnecting());
     }
 
     /// The device came back without its daemon, as after a restart or an
@@ -2887,10 +2813,10 @@ pub(super) mod tests {
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.rejoin, Rejoin::DaemonStopped);
         let card_state = runtime.stopped(false, false);
-        assert!(card_state.guidance.contains("cagents isn't running there"));
+        assert!(card_state.guidance.contains("cagents isn't running on"));
         assert_eq!(
             card_state.primary,
-            Some(("Reconnect", stopped::Press::Reconnect, true))
+            Some(("Start cagents", stopped::Press::Reconnect, true))
         );
         // Should something else start it, the daemon answering again asks.
         drop(app.update(Message::DaemonHealth(Health::Unreachable {
@@ -2976,10 +2902,7 @@ pub(super) mod tests {
             app.chat_ui.reattach.follows_any(),
             "the wake is watched for"
         );
-        assert_eq!(
-            chat_runtime(&app, card).stopped(false, false).primary,
-            Some(("Reconnect", stopped::Press::Reconnect, true))
-        );
+        assert!(chat_runtime(&app, card).comes_back_on_send(false));
 
         let woke = Instant::now();
         drop(app.update(Message::ComputerWoke(Duration::from_secs(8 * 3600))));
@@ -3308,273 +3231,25 @@ pub(super) mod tests {
         assert!(attempt(&app, card).is_some());
     }
 
-    /// The pane says its conversation is coming back, and still lets the
-    /// reader ask at once.
+    /// A message sent to a chat that the window is still bringing back makes
+    /// its next attempt now, and is counted like any other way back.
     #[test]
-    fn a_reconnecting_pane_says_so_and_keeps_its_button() {
+    fn a_message_brings_a_reconnecting_chat_back_at_once() {
         let mut app = test_app();
         let card = live_chat(&mut app, Some("thread"));
         lose(&mut app, card, Instant::now());
-        let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.conversation_status_base(false).1, "Reconnecting");
-        let stopped = runtime.stopped(false, false);
-        assert!(
-            stopped.guidance.contains("Reconnecting"),
-            "{}",
-            stopped.guidance
-        );
-        assert_eq!(
-            stopped.primary,
-            Some(("Reconnect now", stopped::Press::Reconnect, true))
-        );
-        make_attempt(&mut app, card);
-        assert_eq!(
-            chat_runtime(&app, card).conversation_status_base(true).1,
-            "Reconnecting"
-        );
-
-        // The reader not waiting is counted like any other way back.
-        let mut app = test_app();
-        let card = live_chat(&mut app, Some("thread"));
-        lose(&mut app, card, Instant::now());
-        let target = chat_runtime(&app, card).target;
-        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        write(&mut app, card, "Go on");
+        submit(&mut app, card);
         reconnect(&mut app, card);
-        assert!(!chat_runtime(&app, card).disconnected);
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.disconnected);
+        assert_eq!(runtime.commands.outgoing().count(), 1);
         drop(app.pump_reattach(Instant::now() + Duration::from_secs(3600)));
         assert!(attempt(&app, card).is_none(), "nothing is left to retry");
         assert_eq!(
             notices(&app),
             [(NoticeSeverity::Success, "Reconnected 1 chat.".to_owned())]
         );
-    }
-
-    /// As the window follows a lost conversation from one attempt to the
-    /// next, its pane's notice changes words. Among the states that read
-    /// alike it keeps one height, so the transcript doesn't move; it changes
-    /// only as what the reader can do changes.
-    #[test]
-    fn the_outage_notice_keeps_its_height_among_states_that_read_alike() {
-        use cosmic::iced::Size;
-        use cosmic::iced::advanced::{layout, widget::Tree};
-        let mut app = test_app();
-        let card = live_chat(&mut app, Some("thread"));
-        lose(&mut app, card, Instant::now());
-        let target = chat_runtime(&app, card).target;
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let height = |mut element: Element<'_, Message>, width: f32| {
-            let mut tree = Tree::new(&element);
-            element
-                .as_widget_mut()
-                .layout(
-                    &mut tree,
-                    &renderer,
-                    &layout::Limits::new(Size::ZERO, Size::new(width, 2000.0)),
-                )
-                .size()
-                .height
-        };
-        let set = |app: &mut Cagents, rejoin| {
-            app.chat_runtime_mut(target)
-                .expect("chat runtime")
-                .set_rejoin(rejoin);
-        };
-        // How each state's notice is laid out at `width`: kept, and alone.
-        let measure = |app: &mut Cagents, rejoin, width, waiting_for_workspace| {
-            set(app, rejoin);
-            let runtime = chat_runtime(app, card);
-            let stopped = runtime.stopped(false, false);
-            let alone = if waiting_for_workspace {
-                stopped.waiting_for_workspace()
-            } else {
-                stopped
-            };
-            (
-                height(
-                    runtime.stopped_controls(false, false, false, waiting_for_workspace),
-                    width,
-                ),
-                height(runtime.quiet_notice(alone, None), width),
-            )
-        };
-        let groups: [&[Rejoin]; 2] = [
-            &[Rejoin::Left, Rejoin::Following, Rejoin::Lingering],
-            &[Rejoin::Rejoining, Rejoin::OutOfReach],
-        ];
-        for group in groups {
-            // A width at which their words wrap differently said alone, so
-            // the room kept is what holds them level.
-            let mut differed = false;
-            for width in (200..=700).step_by(10).map(|width| width as f32) {
-                let sizes: Vec<_> = group
-                    .iter()
-                    .map(|rejoin| measure(&mut app, *rejoin, width, false))
-                    .collect();
-                assert!(
-                    sizes.iter().all(|(kept, _)| *kept == sizes[0].0),
-                    "{group:?} at {width}: {sizes:?}"
-                );
-                differed |= sizes.iter().any(|(_, alone)| *alone != sizes[0].1);
-            }
-            assert!(differed, "{group:?} never wrap differently");
-        }
-        // Also while the shared workspace is away, which takes the buttons
-        // of some states but not others.
-        for group in groups {
-            let kept: Vec<_> = group
-                .iter()
-                .map(|rejoin| measure(&mut app, *rejoin, 420.0, true).0)
-                .collect();
-            assert!(
-                kept.iter().all(|height| *height == kept[0]),
-                "{group:?}: {kept:?}"
-            );
-        }
-        // A device back without cagents changes what Reconnect does, so the
-        // others keep no room for its longer words: kept together, a lost
-        // chat would be as tall as one whose device came back without it.
-        let (stopped, _) = measure(&mut app, Rejoin::DaemonStopped, 420.0, false);
-        let (following, _) = measure(&mut app, Rejoin::Following, 420.0, false);
-        assert!(following < stopped, "{following} < {stopped}");
-        // A state without a button keeps no room for one.
-        let (waiting, _) = measure(&mut app, Rejoin::OutOfReach, 420.0, false);
-        assert!(waiting < following, "{waiting} < {following}");
-
-        // A card that isn't following an outage keeps no room for one, though
-        // it offers to connect as a lost one does.
-        let runtime = app.chat_runtime_mut(target).expect("chat runtime");
-        runtime.set_rejoin(Rejoin::Left);
-        runtime.disconnected = false;
-        runtime.connection = Connection::Connecting;
-        let runtime = chat_runtime(&app, card);
-        let stopped = runtime.stopped(false, false);
-        assert_eq!(
-            stopped.primary,
-            Some(("Reconnect", stopped::Press::Reconnect, true))
-        );
-        assert_eq!(
-            height(runtime.stopped_controls(false, false, false, false), 420.0),
-            height(runtime.stopped_notice(stopped, None), 420.0)
-        );
-    }
-
-    /// In a narrow pane, a quiet notice with Reconnect and Details stacks its
-    /// buttons below the guidance instead of squeezing the guidance down to
-    /// zero width; on a wider pane, they stay on one compact row.
-    #[test]
-    fn narrow_quiet_notice_stacks_buttons_instead_of_crushing_guidance() {
-        use cosmic::iced::Size;
-        use cosmic::iced::advanced::{layout, widget::Tree};
-
-        let mut app = test_app();
-        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("thread"));
-        let target = chat_runtime(&app, card).target;
-        let runtime = app.chat_runtime_mut(target).expect("chat runtime");
-        runtime.connection = Connection::Connecting;
-        runtime.disconnected = true;
-        runtime.set_rejoin(Rejoin::Left);
-
-        let runtime = chat_runtime(&app, card);
-        let stopped = runtime.stopped(false, false);
-        assert_eq!(
-            stopped.guidance,
-            "Claude Code isn't connected. Send a message to continue."
-        );
-        assert_eq!(
-            stopped.primary,
-            Some(("Reconnect", stopped::Press::Reconnect, true))
-        );
-
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let lay_out = |width: f32, details: Option<Element<'static, Message>>| {
-            let mut element = runtime.quiet_notice(stopped.clone(), details);
-            let mut tree = Tree::new(&element);
-            element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(width, 2000.0)),
-            )
-        };
-
-        // 260px pane minus 2 * space::M horizontal padding = 236px content width.
-        let narrow = lay_out(236.0, Some(failure::diagnostics_room()));
-        let narrow_children: Vec<_> = narrow.children().iter().map(layout::Node::bounds).collect();
-        let [caption, reconnect, details] = narrow_children[..] else {
-            panic!("expected caption, reconnect, details: {narrow_children:?}");
-        };
-        assert!(
-            caption.width >= 180.0 && caption.height > 0.0,
-            "guidance must stay legible at 236px: {caption:?}"
-        );
-        assert!(
-            reconnect.y >= caption.y + caption.height,
-            "reconnect stacks beneath guidance: {narrow_children:?}"
-        );
-        assert!(
-            details.y >= caption.y + caption.height,
-            "details stacks beneath guidance: {narrow_children:?}"
-        );
-        assert_eq!(reconnect.x, 0.0);
-        assert!(
-            reconnect.x + reconnect.width <= 236.0 + 0.5,
-            "reconnect stays within pane: {narrow_children:?}"
-        );
-        assert!(
-            details.x >= 0.0 && details.x + details.width <= 236.0 + 0.5,
-            "details stays within pane: {narrow_children:?}"
-        );
-        assert!(
-            details.y >= reconnect.y + reconnect.height
-                || details.x >= reconnect.x + reconnect.width,
-            "buttons must not overlap: {narrow_children:?}"
-        );
-
-        // Wide pane: stays on one compact horizontal row.
-        let wide = lay_out(500.0, Some(failure::diagnostics_room()));
-        let wide_children: Vec<_> = wide.children().iter().map(layout::Node::bounds).collect();
-        let [caption, reconnect, details] = wide_children[..] else {
-            panic!("expected caption, reconnect, details: {wide_children:?}");
-        };
-        assert!(
-            caption.width >= 160.0 && caption.height > 0.0,
-            "{wide_children:?}"
-        );
-        assert!(
-            reconnect.x >= caption.x + caption.width,
-            "reconnect sits beside guidance: {wide_children:?}"
-        );
-        assert!(
-            details.x >= reconnect.x + reconnect.width,
-            "details sits beside reconnect: {wide_children:?}"
-        );
-        assert!(
-            details.x + details.width <= 500.0 + 0.5,
-            "{wide_children:?}"
-        );
-        assert!(
-            (caption.center_y() - reconnect.center_y()).abs() < 0.5
-                && (reconnect.center_y() - details.center_y()).abs() < 0.5,
-            "wide notice stays vertically centered on one row: {wide_children:?}"
-        );
-        assert!(
-            wide.size().height < narrow.size().height,
-            "wide single-row notice ({}) is shorter than narrow stacked ({})",
-            wide.size().height,
-            narrow.size().height
-        );
-
-        // Adding Details never shrinks the notice, so reserving room for it
-        // keeps every state at the same height across narrow and wide panes.
-        for width in (200..=700).step_by(10).map(|width| width as f32) {
-            let without = lay_out(width, None).size().height;
-            let with = lay_out(width, Some(failure::diagnostics_room()))
-                .size()
-                .height;
-            assert!(
-                without <= with,
-                "at {width}: without details ({without}) > with details ({with})"
-            );
-        }
     }
 
     /// The wake that reports a lost connection is what starts all this.
@@ -3994,10 +3669,10 @@ pub(super) mod tests {
         );
     }
 
-    /// Reconnect now on an agent's pane makes the attempt the window was
+    /// Reconnecting an agent's pane makes the attempt the window was
     /// waiting to make, not the reader's own kind, which starts a provider.
     #[test]
-    fn reconnect_now_on_a_managed_agents_pane_only_brings_its_attempt_forward() {
+    fn reconnecting_a_managed_agents_pane_only_brings_its_attempt_forward() {
         let mut app = test_app();
         let card = live_chat(&mut app, Some("thread"));
         let source = chat_runtime(&app, card).session.clone();
@@ -4005,10 +3680,6 @@ pub(super) mod tests {
             .agents
             .push(crate::app::channel_ui::close_tests::agent(&source));
         lose(&mut app, card, Instant::now());
-        assert_eq!(
-            chat_runtime(&app, card).stopped(false, false).primary,
-            Some(("Reconnect now", stopped::Press::Reconnect, true))
-        );
         let target = chat_runtime(&app, card).target;
         drop(app.update(Message::ChatUi(Action::Reconnect(target))));
         assert_eq!(
@@ -4234,21 +3905,9 @@ pub(super) mod tests {
         drop(app.update(Message::DaemonHealth(Health::Responsive)));
         let returning = |app: &Cagents, card| {
             let runtime = chat_runtime(app, card);
-            assert_eq!(runtime.rejoin, Rejoin::Rejoining);
-            let stopped = runtime.stopped(false, false);
-            assert_eq!(stopped.primary, None, "nothing to press");
-            assert!(
-                stopped.guidance.starts_with("Reconnecting to this chat."),
-                "{}",
-                stopped.guidance
-            );
-            assert!(
-                runtime
-                    .send_refusal(false)
-                    .is_some_and(|(reason, note)| reason == SendRefusal::Reconnecting
-                        && note.starts_with("This chat is reconnecting")),
-                "a message waits for the chat rather than its provider"
-            );
+            assert_eq!(runtime.rejoin, Rejoin::Quiet);
+            assert!(runtime.comes_back_on_send(false), "nothing to press");
+            assert_eq!(runtime.send_refusal(false), None);
         };
         for card in [back, still_lost] {
             returning(&app, card);
@@ -4258,35 +3917,17 @@ pub(super) mod tests {
         for card in [back, still_lost] {
             assert!(attempt(&app, card).is_some());
             returning(&app, card);
-            assert_says_once(&app, card, "Reconnecting to this chat.");
         }
 
         reconnect(&mut app, back);
         assert!(!chat_runtime(&app, back).disconnected);
         refuse(&mut app, still_lost, chat::Recovery::Retry);
-        let runtime = chat_runtime(&app, still_lost);
-        assert_eq!(runtime.rejoin, Rejoin::Following);
-        assert_eq!(
-            runtime.stopped(false, false).primary,
-            Some(("Reconnect now", stopped::Press::Reconnect, true))
-        );
-        let target = runtime.target;
-        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
-        assert!(attempt(&app, still_lost).is_some());
-        assert_says_once(&app, still_lost, "Reconnecting;");
-    }
-
-    /// The pane says `line` of its attempt, and not that it is connecting too.
-    fn assert_says_once(app: &Cagents, card: CardId, line: &str) {
-        let said = visible_text(app, card).join("\n");
-        assert_eq!(said.matches(line).count(), 1, "{said}");
-        assert!(!said.contains("Connecting to this chat"), "{said}");
+        returning(&app, still_lost);
     }
 
     /// A chat's own attempt can find the device unreachable before the
-    /// window's banner says so (#7245). Its pane says it is reconnecting
-    /// until the banner appears, and only then that it waits for the device,
-    /// so it never names an outage nothing else on screen confirms.
+    /// window's banner says so (#7245). Its pane says it waits for the device
+    /// only once the banner appears, so it never names an outage nothing else on screen confirms.
     #[test]
     fn a_pane_waits_on_the_device_only_once_the_banner_says_it_is_away() {
         let mut app = test_app();
@@ -4311,16 +3952,13 @@ pub(super) mod tests {
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.rejoin, Rejoin::Lingering);
         let stopped = runtime.stopped(false, false);
-        assert!(
-            stopped
-                .guidance
-                .starts_with("Lost the connection to this chat. Reconnecting"),
-            "{}",
-            stopped.guidance
+        assert_eq!(
+            stopped.guidance,
+            "Lost the connection to this chat. Claude Code may still be working."
         );
         assert_eq!(
             stopped.primary,
-            Some(("Reconnect now", stopped::Press::Reconnect, true))
+            Some(("Retry", stopped::Press::Retry, true))
         );
         assert_eq!(runtime.reported_errors().next(), None);
         assert_eq!(
@@ -4367,7 +4005,7 @@ pub(super) mod tests {
         lose(&mut app, card, Instant::now());
         let runtime = chat_runtime(&app, card);
         assert!(runtime.error.is_some());
-        assert_eq!(runtime.rejoin, Rejoin::Following);
+        assert_eq!(runtime.rejoin, Rejoin::Lingering);
         assert_eq!(runtime.reported_errors().next(), None);
         assert!(runtime.failure_ui.incidents.is_empty());
         assert_ne!(runtime.conversation_status_base(false).1, "Error");
@@ -4978,7 +4616,7 @@ pub(super) mod tests {
     }
 
     /// A Stop pressed while `Rejoin::Quiet` stays with that turn when the chat
-    /// goes visibly away (`OutOfReach` / `Following` / `Left`) and is sent ONCE
+    /// goes visibly away (`OutOfReach` / `Lingering` / `Left`) and is sent ONCE
     /// when the person (or automatic reattach) reconnects onto that exact turn.
     #[test]
     fn quiet_stop_survives_away_and_person_reconnects_sending_stop_once() {
@@ -5047,7 +4685,7 @@ pub(super) mod tests {
             assert!(chat_runtime(&app, card).commands.is_idle());
         }
 
-        // Case 2: quiet window expires into `Following` while an attempt is in
+        // Case 2: quick attempts are spent while an attempt is in
         // flight -> Stop stays armed and fires once when that attempt connects
         // onto the same busy turn.
         {
@@ -5061,7 +4699,9 @@ pub(super) mod tests {
             drop(app.update(Message::ChatUi(Action::Interrupt(target))));
             assert!(chat_runtime(&app, card).stop_waits_for_return());
 
-            drop(app.pump_reattach(lost + UNMENTIONED));
+            make_attempt(&mut app, card);
+            spend_quick_attempts(&mut app, card);
+            drop(app.show_reattaching());
             let runtime = chat_runtime(&app, card);
             assert_ne!(runtime.rejoin, Rejoin::Quiet);
             assert!(attempt(&app, card).is_some());
@@ -5420,26 +5060,13 @@ pub(super) mod tests {
         let mut app = test_app();
         let card = busy_chat_quietly_lost(&mut app, Instant::now());
         app.chat_loss_shows_for_test(card);
-        assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Following);
+        assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Lingering);
         assert_eq!(
             stop_button_a11y(&app, card),
             Some((
                 "Stop the turn".into(),
                 true,
-                Some("Reconnecting to this chat. Stop is available once it's back.".into()),
-            ))
-        );
-
-        let target = chat_runtime(&app, card).target;
-        app.chat_runtime_mut(target)
-            .unwrap()
-            .set_rejoin(Rejoin::Left);
-        assert_eq!(
-            stop_button_a11y(&app, card),
-            Some((
-                "Stop the turn".into(),
-                true,
-                Some("This chat isn't connected. Reconnect to stop this turn.".into()),
+                Some("Stop is available once this chat is reached again.".into()),
             ))
         );
 

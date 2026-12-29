@@ -2652,13 +2652,6 @@ impl Runtime {
     }
 }
 
-/// The room a [`Runtime::diagnostics_toggle`] takes, where one may come.
-pub(super) fn diagnostics_room() -> Element<'static, Message> {
-    crate::ui_controls::button::quiet("Details")
-        .keep_room_for(["Details", "Hide details"])
-        .into()
-}
-
 /// A line of a [`Runtime::failure_card`]'s body.
 pub(super) fn card_text(text: String) -> Element<'static, Message> {
     design::caption(text).width(Length::Fill).into()

@@ -1,0 +1,304 @@
+//! A model, fast mode or permission mode chosen while a chat's agent isn't
+//! here to take it.
+//!
+//! Choosing one starts nothing. The composer shows it at once, and it is set
+//! before anything written here goes, once a message (or anything else) has
+//! brought the chat back. Where the agent refuses it, the message stays
+//! unsent, as it was written to be answered with that choice.
+use super::*;
+
+/// What was chosen, in the order it is set.
+#[derive(Debug, Default)]
+pub(super) struct HeldChoices {
+    choices: Vec<HeldChoice>,
+    /// The command that sets one of them now.
+    going: Option<(u64, Command)>,
+}
+
+#[derive(Debug)]
+struct HeldChoice {
+    command: Command,
+    terms: Terms,
+}
+
+/// What a permission mode was chosen with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Terms {
+    #[default]
+    Plain,
+    /// New chats start in it too, once the agent takes it.
+    Remember,
+    /// Chosen as "Allow edits", so only where that changes nothing else about
+    /// the permissions the chat comes back with.
+    OnlyEdits,
+}
+
+impl HeldChoices {
+    pub(super) fn is_empty(&self) -> bool {
+        self.choices.is_empty()
+    }
+
+    /// The setting being changed now.
+    #[cfg(test)]
+    pub(super) fn being_set(&self) -> Option<&Command> {
+        self.going.as_ref().map(|(_, command)| command)
+    }
+
+    fn model(&self) -> Option<(&str, Option<&str>)> {
+        self.choices.iter().find_map(|held| match &held.command {
+            Command::SetModel { model, reasoning } => Some((model.as_str(), reasoning.as_deref())),
+            _ => None,
+        })
+    }
+
+    fn permission_mode(&self) -> Option<&str> {
+        self.choices.iter().find_map(|held| match &held.command {
+            Command::SetPermissionMode { mode } => Some(mode.as_str()),
+            _ => None,
+        })
+    }
+
+    fn fast_mode(&self) -> Option<bool> {
+        self.choices.iter().find_map(|held| match &held.command {
+            Command::SetFastMode { enabled } => Some(*enabled),
+            _ => None,
+        })
+    }
+
+    /// Holds `command`, in place of another choice of the same setting.
+    fn hold(&mut self, command: Command, terms: Terms) {
+        let setting = std::mem::discriminant(&command);
+        self.choices
+            .retain(|held| std::mem::discriminant(&held.command) != setting);
+        self.choices.push(HeldChoice { command, terms });
+    }
+
+    fn drop_choice(&mut self, command: &Command) {
+        self.choices.retain(|held| held.command != *command);
+    }
+}
+
+impl Runtime {
+    /// The model and effort held here for the chat's return.
+    pub(super) fn held_model(&self) -> Option<(&str, Option<&str>)> {
+        self.held_choices.model()
+    }
+
+    /// The permission mode held here for the chat's return.
+    pub(super) fn held_permission_mode(&self) -> Option<&str> {
+        self.held_choices.permission_mode()
+    }
+
+    /// Whether fast mode is on, as the reader last set it.
+    pub(super) fn fast_mode_on(&self) -> bool {
+        self.held_choices.fast_mode().unwrap_or_else(|| {
+            self.snapshot
+                .fast_mode
+                .as_ref()
+                .is_some_and(chat::FastMode::enabled)
+        })
+    }
+
+    /// Whether a setting chosen now waits for the chat to come back.
+    pub(super) fn holds_choices(&self) -> bool {
+        !self.is_draft()
+            && !self.closed_elsewhere
+            && self.queued.is_none()
+            && (!self.held_choices.choices.is_empty()
+                || ((self.disconnected || self.provider_stopped()) && self.returns_on_send()))
+    }
+
+    /// Whether the chat already has what `command` sets.
+    fn has_choice(&self, command: &Command) -> bool {
+        let snapshot = &self.snapshot;
+        match command {
+            Command::SetModel { model, reasoning } => {
+                snapshot.selected_model.as_ref() == Some(model) && &snapshot.reasoning == reasoning
+            }
+            Command::SetPermissionMode { mode } => {
+                snapshot.permission_mode_ahead() == Some(mode.as_str())
+            }
+            Command::SetFastMode { enabled } => snapshot
+                .fast_mode
+                .as_ref()
+                .is_some_and(|mode| mode.enabled() == *enabled),
+            _ => false,
+        }
+    }
+}
+
+impl Cagents {
+    /// Keeps the setting `command` chooses until the chat is back, or sets it
+    /// now where it is.
+    pub(super) fn hold_choice(
+        &mut self,
+        target: Target,
+        command: Command,
+        terms: Terms,
+    ) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        if runtime.has_choice(&command) && runtime.held_choices.going.is_none() {
+            // Chosen back to what the chat has.
+            let setting = std::mem::discriminant(&command);
+            runtime
+                .held_choices
+                .choices
+                .retain(|held| std::mem::discriminant(&held.command) != setting);
+        } else {
+            runtime.held_choices.hold(command, terms);
+        }
+        self.apply_held_choice(target).unwrap_or_else(Task::none)
+    }
+
+    /// Sets the next of `target`'s held choices, which go before anything
+    /// written here does. `None` where there is none to wait for.
+    pub(super) fn apply_held_choice(&mut self, target: Target) -> Option<Task<Message>> {
+        loop {
+            let runtime = self.chat_runtime_mut(target)?;
+            if runtime.disconnected || runtime.provider_stopped() {
+                return None;
+            }
+            if let Some((id, _)) = &runtime.held_choices.going
+                && runtime.commands.iter().any(|pending| pending.id == *id)
+            {
+                return Some(Task::none());
+            }
+            runtime.held_choices.going = None;
+            let held = runtime.held_choices.choices.first()?;
+            if !runtime.snapshot.ready {
+                // The agent's first report that it is ready comes back here.
+                return Some(Task::none());
+            }
+            let (command, terms) = (held.command.clone(), held.terms);
+            if runtime.has_choice(&command) {
+                runtime.held_choices.drop_choice(&command);
+                continue;
+            }
+            if terms == Terms::OnlyEdits {
+                let held = std::mem::take(&mut runtime.held_choices.choices);
+                let offered = runtime.offers_edits();
+                runtime.held_choices.choices = held;
+                if !offered {
+                    runtime.held_choices.drop_choice(&command);
+                    self.held_choice_refused(
+                        target,
+                        "Allow edits no longer fits this chat's permissions.".into(),
+                    );
+                    return Some(self.run_waiting_action(target));
+                }
+            }
+            if let Command::SetPermissionMode { mode } = &command {
+                runtime.mode_to_remember = (terms == Terms::Remember).then(|| mode.clone());
+            }
+            let sent = self.enqueue_chat_command(
+                target,
+                command.clone(),
+                Carrying::Nothing,
+                None,
+                LatestReader::Follow,
+            );
+            let runtime = self.chat_runtime_mut(target)?;
+            let Some(sent) = sent else {
+                runtime.mode_to_remember = None;
+                runtime.held_choices.drop_choice(&command);
+                let what = setting_name(&command);
+                self.held_choice_refused(target, format!("Couldn't change {what}."));
+                return Some(self.run_waiting_action(target));
+            };
+            runtime.held_choices.going = Some((runtime.next_command, command));
+            return Some(sent);
+        }
+    }
+
+    /// Carries on once the agent has answered the command `id`, where that set
+    /// a held choice. `Err` gives the answer back where it didn't.
+    pub(super) fn held_choice_finished(
+        &mut self,
+        target: Target,
+        id: u64,
+        result: Result<(), String>,
+    ) -> Result<Task<Message>, Result<(), String>> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Err(result);
+        };
+        let Some((_, command)) = runtime
+            .held_choices
+            .going
+            .take_if(|(going, _)| *going == id)
+        else {
+            return Err(result);
+        };
+        let Err(error) = result else {
+            runtime.held_choices.drop_choice(&command);
+            // Those waiting go after the last of them.
+            if runtime.held_choices.choices.is_empty() {
+                runtime.followups_connected();
+            }
+            let settled = self.handle_chat_ui_inner(Action::CommandFinished(target, id, Ok(())));
+            return Ok(Task::batch([settled, self.run_waiting_action(target)]));
+        };
+        let _ = runtime.commands.finish(id);
+        runtime.mode_to_remember = None;
+        if runtime.connected() {
+            runtime.held_choices.drop_choice(&command);
+            let refused = runtime.setting_refused(setting_name(&command), &error);
+            self.held_choice_refused(target, refused);
+        }
+        // Otherwise it goes when the chat is back again.
+        Ok(Task::batch([
+            self.run_waiting_action(target),
+            self.next_chat_command(target),
+        ]))
+    }
+
+    /// Leaves what was written for the chat unsent, as `why` says of a choice
+    /// it was to be answered with.
+    fn held_choice_refused(&mut self, target: Target, why: String) {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return;
+        };
+        let mut unsent = runtime.return_unconnected_followups();
+        if runtime.going_followups().next().is_some() {
+            runtime.followups_stopped = true;
+            unsent = true;
+        }
+        if matches!(
+            runtime.idle_resume,
+            Some((_, IdleResumeAction::Submit { .. }))
+        ) {
+            runtime.idle_resume = None;
+            unsent = true;
+        }
+        runtime.note_attempt(if unsent {
+            format!("{why} Your message wasn't sent.")
+        } else {
+            why
+        });
+        runtime.composer_notes.declined = unsent;
+        let _ = runtime.present();
+    }
+
+    /// Runs what waited for the chat to come back, now that its settings are
+    /// what the reader chose.
+    fn run_waiting_action(&mut self, target: Target) -> Task<Message> {
+        self.chat_runtime_mut(target)
+            .filter(|runtime| {
+                runtime.connected() && runtime.snapshot.ready && !runtime.provider_stopped()
+            })
+            .and_then(|runtime| runtime.take_idle_resume(target))
+            .map_or_else(Task::none, |pending| {
+                self.dispatch_idle_resume(target, pending)
+            })
+    }
+}
+
+/// What `command` changes, as a note about it says.
+fn setting_name(command: &Command) -> &'static str {
+    match command {
+        Command::SetPermissionMode { .. } => "the permissions",
+        Command::SetFastMode { .. } => "fast mode",
+        _ => "the model",
+    }
+}

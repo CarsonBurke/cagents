@@ -224,7 +224,7 @@ impl Runtime {
         ) && self.handle().is_some_and(|handle| handle.branches_before())
             && self.selected_subagent.is_none()
             && self.snapshot.read_only_reason.is_none()
-            && (!self.snapshot.exited || self.can_send_after_idle_resume())
+            && (!self.snapshot.exited || self.goes_by_returning())
     }
 
     /// The whole of the reader's message that `row` shows, with the ID of its
@@ -367,7 +367,7 @@ impl Cagents {
             return Task::none();
         };
         runtime.close_footer_menus();
-        if runtime.can_send_after_idle_resume() {
+        if runtime.goes_by_returning() {
             return self.wake_parked_chat(target, IdleResumeAction::Edit(edited));
         }
         let Some(handle) = runtime

@@ -205,6 +205,9 @@ pub enum Action {
     MuseTitles(Vec<opening_name::Retitle>),
     UpdatesAcknowledged(Target, Result<(), String>, bool),
     Reconnect(Target),
+    /// Bring the chat back once more, with the message that the attempt that
+    /// failed was made for.
+    Retry(Target),
     DraftStartCheckpointed(
         Target,
         uuid::Uuid,
@@ -1153,6 +1156,7 @@ impl Action {
             Self::MuseTitles(..) => "MuseTitles",
             Self::UpdatesAcknowledged(..) => "UpdatesAcknowledged",
             Self::Reconnect(..) => "Reconnect",
+            Self::Retry(..) => "Retry",
             Self::DraftStartCheckpointed(..) => "DraftStartCheckpointed",
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
             Self::LocalDraftStartPermissionChecked(..) => "LocalDraftStartPermissionChecked",
@@ -1515,6 +1519,7 @@ impl Action {
             | Self::RetryRefusedView(..)
             | Self::Switch(..)
             | Self::Reconnect(..)
+            | Self::Retry(..)
             | Self::AnswerProjectTrust(..)
             | Self::UseProjectPayer(..)
             | Self::ResumeSaved(..)
@@ -1889,6 +1894,7 @@ impl Action {
     pub(in crate::app) fn starts_session(&self) -> Option<CardId> {
         match self {
             Self::Reconnect(target)
+            | Self::Retry(target)
             | Self::ResumeSaved(target)
             | Self::ResumeAfterSignIn(target)
             | Self::RetryRefusedView(target)
@@ -1964,6 +1970,7 @@ impl Action {
             | Self::ChooseDevice(target, _)
             | Self::ConnectDevice(target)
             | Self::Reconnect(target)
+            | Self::Retry(target)
             | Self::ResumeSaved(target)
             | Self::SignIn(target, _)
             | Self::ResumeAfterSignIn(target)

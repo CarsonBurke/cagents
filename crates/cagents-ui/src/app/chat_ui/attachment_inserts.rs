@@ -2466,8 +2466,7 @@ impl Cagents {
                 if latest.exited && !runtime.snapshot.exited {
                     runtime.refresh();
                 }
-                let resumes =
-                    runtime.can_send_after_idle_resume() || runtime.sends_by_resuming_saved();
+                let resumes = runtime.goes_by_returning();
                 if !runtime.composer_submit_available()
                     || (!runtime.is_draft()
                         && !resumes

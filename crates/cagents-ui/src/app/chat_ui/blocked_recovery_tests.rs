@@ -3079,6 +3079,38 @@ fn a_conversation_the_update_stopped_offers_reopen_and_reopens_on_request() {
     }
 }
 
+/// One the update stopped, or its service lost, looks like any other chat: a
+/// message reopens it and goes, and Reopen isn't asked for first.
+#[test]
+fn a_stopped_conversation_is_reopened_by_the_message_sent_to_it() {
+    use blocked_recovery::{REOPEN_LABEL, Reopen, STOPPED_HEADLINE};
+    for reopen in [Reopen::UpdateStopped, Reopen::DaemonLost] {
+        let (mut app, card) = blocked_app_with(true, true, true, reopen);
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target).unwrap().disconnected = true;
+        let labels = pane_labels(&mut app, card);
+        for absent in [REOPEN_LABEL, STOPPED_HEADLINE, "Retry", "Close"] {
+            assert!(
+                labels.iter().all(|label| label != absent),
+                "{reopen:?}: {labels:?}"
+            );
+        }
+        assert_eq!(chat_runtime(&app, card).send_refusal(false), None);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let attempt = app.chat_ui.attempt(card).expect("the message reopens it");
+        assert_eq!(
+            attempt.session.launch.session_id.as_deref(),
+            Some(KNOWN_THREAD)
+        );
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.start_blocked, None, "{reopen:?}");
+        assert!(
+            runtime.idle_resume.is_some() || !runtime.followups.is_empty(),
+            "{reopen:?}: the message waits for it"
+        );
+    }
+}
+
 /// A refused conversation keeps its message box for the unsent draft, and
 /// its Send says why it sends nothing instead of naming a chord (#2905).
 /// Pressing it says so at the composer and keeps the draft (#5237).
@@ -3103,18 +3135,12 @@ fn blocked_send_says_why_it_cannot_send() {
             true,
             blocked_recovery::UNSENDABLE,
         ),
-        // An update's refusals offer no new conversation in its place.
+        // An update's refusal offers no new conversation in its place.
         (
             blocked_recovery::Reopen::UpdateRecovery,
             true,
             true,
             blocked_recovery::UNSENDABLE_UNTIL_RESTART,
-        ),
-        (
-            blocked_recovery::Reopen::UpdateStopped,
-            true,
-            true,
-            blocked_recovery::UNSENDABLE_UNTIL_REOPENED,
         ),
     ] {
         let (mut app, card) = blocked_app_with(named, valid_recipe, true, reopen);

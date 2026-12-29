@@ -382,8 +382,9 @@ impl Runtime {
         } = memo.snapshot_facts(snapshot, self.session.launch.provider);
         let working = snapshot.busy || children.working + children.waiting > 0;
         let choosing_attachments = self.choosing_attachments();
-        let silently_parked = self.silently_parked();
-        let disconnected = self.disconnected && !self.reconnects_quietly();
+        // Nothing is said of an agent that a message brings back.
+        let returns = self.comes_back_on_send(self.offers_fresh_conversation());
+        let disconnected = self.disconnected && !returns;
         let state = State {
             provider: self.session.launch.provider,
             closed: self
@@ -397,10 +398,8 @@ impl Runtime {
                 == Some(super::blocked_recovery::Reopen::UpdateRecovery)
                 && self.update_wait == super::update_recovery::UpdateWait::Restoring,
             disconnected,
-            exited: snapshot.exited && !silently_parked,
-            owns_listener: snapshot.exited
-                && !silently_parked
-                && self.session.owns_codex_listener(),
+            exited: snapshot.exited && !returns,
+            owns_listener: snapshot.exited && !returns && self.session.owns_codex_listener(),
             wait,
             limited: self.usage_limit.is_some() || self.goes_on_after_limit(),
             busy: snapshot.busy,
@@ -414,7 +413,7 @@ impl Runtime {
                     .map_or_else(|| view::TurnOutcome::of(snapshot), |stamp| stamp.outcome)
             }),
             draft: self.is_draft(),
-            ready: snapshot.ready || silently_parked,
+            ready: snapshot.ready || returns,
             children,
             background: background.clone(),
         };

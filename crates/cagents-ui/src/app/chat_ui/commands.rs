@@ -2654,7 +2654,7 @@ impl Runtime {
     /// The model and effort the reader last chose for this conversation,
     /// whether or not the provider has confirmed them yet.
     pub(super) fn chosen_model(&self) -> ChosenModel<'_> {
-        match self.commands.chosen_model() {
+        match self.held_model().or_else(|| self.commands.chosen_model()) {
             Some((id, reasoning)) => ChosenModel {
                 id: Some(id),
                 reasoning,
@@ -2704,8 +2704,8 @@ impl Runtime {
 
     /// The permission mode the reader last chose, as [`Self::chosen_model`].
     pub(super) fn chosen_permission_mode(&self) -> Option<&str> {
-        self.commands
-            .chosen_permission_mode()
+        self.held_permission_mode()
+            .or_else(|| self.commands.chosen_permission_mode())
             .or(self.snapshot.permission_mode_ahead())
     }
 
@@ -6692,10 +6692,6 @@ mod tests {
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.commands.accepted().count(), 1);
         assert_eq!(runtime.composer.text().trim_end(), "Second prompt");
-        assert_eq!(
-            chat_runtime(&app, card).stopped(false, false).primary,
-            Some(("Reconnect now", stopped::Press::Reconnect, true))
-        );
         assert!(app.chat_ui.reattach.waits(card));
 
         // Case 2: prompt 1 is still in flight and prompt 2 waits behind it
@@ -6723,10 +6719,6 @@ mod tests {
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.commands.accepted().count(), 1);
         assert_eq!(runtime.composer.text().trim_end(), "Second prompt");
-        assert_eq!(
-            chat_runtime(&app, card).stopped(false, false).primary,
-            Some(("Reconnect now", stopped::Press::Reconnect, true))
-        );
     }
 
     /// On a same-boot daemon restart, a non-retained provider died with the

@@ -1,0 +1,129 @@
+#!/bin/bash
+# A chat whose agent is gone, and what sending in it does.
+#
+# Run it in a native-evidence session's steps, from a checkout on the build
+# host, as reboot-scene.sh is (see docs/fixtures.md). It starts one
+# offline agent in a channel of the fixture project, kills every process of the
+# fixture's daemon, opens the window again and shows the chat; then it sends a
+# message there. The agent is ended once more, and its next start fails. Shots:
+#
+#   ended          the chat, its agent gone, with nothing pressed
+#   ended-replied  after a message sent there
+#   ended-failed   after a message whose start failed
+#   ended-retried  after pressing Retry, where that is offered
+#
+# What the window showed goes to logs/ended-SIDE.txt in the task.
+set -euo pipefail
+here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+. "$here/lib/fixture-home.sh"
+export CAGENTS_EVIDENCE_TOOL=${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}
+evidence() { "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" "$@"; }
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
+fx=$CAGENTS_EVIDENCE_TASK/fixture
+require_fixture_home CLAUDE_CONFIG_DIR "$fx/home/.claude"
+frames=$fx/home/.claude/fixture-frames.jsonl
+project=$fx/home/project
+said=$CAGENTS_EVIDENCE_TASK/logs/ended-${SIDE:-side}.txt
+: >"$said"
+
+shot() {
+    evidence drive hover 1,1 >/dev/null
+    sleep 1
+    printf '== %s\n' "$1" >>"$said"
+    evidence drive --observer a11y observe >>"$said" 2>/dev/null || :
+    evidence shot "$1"
+}
+
+# press PATTERN: presses the last control whose accessible name matches, which
+# is in the rightmost pane. Fails where there is none.
+press() {
+    local at
+    at=$(evidence drive --observer a11y observe 2>/dev/null | python3 -I -c 'import re,sys
+at = ""
+for line in sys.stdin:
+    m = re.search(r"\[a\d+\]\s+(\d+),\s+(\d+)\s+(\d+)x(\d+)\s+(.*)$", line)
+    if m and re.match(sys.argv[1], m[5]):
+        x, y, w, h = map(int, m.groups()[:4])
+        at = f"{x + w // 2},{y + h // 2}"
+print(at)' "$1")
+    [ -n "$at" ] || { printf 'nothing to press for %s\n' "$1" >>"$said"; return 1; }
+    evidence drive click "$at" --settle 2 >/dev/null
+}
+
+send() {
+    press Message
+    evidence drive type "$1" >/dev/null
+    sleep 1
+    evidence drive key Return >/dev/null
+    sleep 8
+}
+
+# reply TEXT: what the agent says to every message from here on.
+reply() {
+    jq -cn --arg said "$1" '{type:"assistant",uuid:"ended-say-@TURN@",message:{id:"ended-say-@TURN@",role:"assistant",content:[{type:"text",text:$said}]}},
+        {type:"result",uuid:"ended-end-@TURN@",subtype:"success",is_error:false},{_end:true}' >"$frames"
+}
+
+# end_agent PATTERN: kills the fixture's processes that descend from its
+# daemon and whose program matches, or the daemon and all of them for `all`.
+end_agent() {
+    local pids
+    read -ra pids <<<"$(python3 -I - "$CAGENTS_EVIDENCE_TASK/rt" "$1" <<'PY'
+import os, sys
+runtime = f"XDG_RUNTIME_DIR={sys.argv[1]}".encode()
+parents, daemons = {}, set()
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        stat = open(f"/proc/{pid}/stat").read()
+        environ = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+        exe = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+    except OSError:
+        continue
+    parents[int(pid)] = int(stat.rpartition(")")[2].split()[1])
+    if exe == "cagentsd" and runtime in environ:
+        daemons.add(int(pid))
+found = set(daemons)
+while more := {pid for pid, parent in parents.items() if parent in found} - found:
+    found |= more
+print(*sorted(found if sys.argv[2] == "all" else found - daemons))
+PY
+)"
+    [ "${#pids[@]}" -gt 0 ] || { echo 'nothing to end in this session' >&2; exit 1; }
+    kill -KILL "${pids[@]}"
+}
+
+reply 'The documentation is tidy. Two pages had old links, and both are fixed.'
+evidence cli project open "$project" >/dev/null
+channel=$(evidence cli --json channel spawn --repository "$project" --title 'Tidy the docs' |
+    jq -r 'first(.. | objects | (.channel_id // .id) | strings)')
+evidence cli agent spawn --provider claude --model haiku --surface chat \
+    --repository "$project" --channel "$channel" --name docs \
+    --prompt 'Tidy the documentation' >/dev/null
+sleep 6
+press 'Open channel Tidy the docs'
+
+# The window first: native-evidence takes one that is killed for a failure.
+evidence nested niri msg action close-window >/dev/null
+sleep 2
+end_agent all
+sleep 1
+nohup "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" relaunch \
+    </dev/null >"$CAGENTS_EVIDENCE_TASK/logs/ended-relaunch-${SIDE:-side}.log" 2>&1 &
+evidence drive wait 'Tidy the docs' --timeout 90 >/dev/null
+sleep 8
+press 'Open channel Tidy the docs' || :
+sleep 4
+shot ended
+
+reply 'I checked the links again. All of them work.'
+send 'Check the links once more'
+shot ended-replied
+
+end_agent agents
+sleep 4
+touch "$fx/home/.claude/fixture-fail-resume"
+send 'And the images'
+shot ended-failed
+press Retry || press 'Try again' || :
+sleep 8
+shot ended-retried

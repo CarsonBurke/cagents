@@ -648,6 +648,7 @@ fn a_first_message_goes_again_before_its_draft_is_back() {
             chat.says_nothing();
         } else {
             // An attempt that is out decides whether there is a chat.
+            make_attempt(&mut chat.app, chat.card);
             end_the_silence(&mut chat.app);
             assert!(chat.runtime().queued.is_some());
             nobody_is_there(&mut chat.app, chat.card);
@@ -658,10 +659,10 @@ fn a_first_message_goes_again_before_its_draft_is_back() {
     }
 }
 
-/// Another device's service is waited for once it said that it gives way to
-/// the next.
+/// Another device's service is waited for, whether or not it said that it
+/// gives way to the next.
 #[test]
-fn a_remote_chat_reconnects_quietly_once_its_service_left() {
+fn a_remote_chat_reconnects_quietly() {
     for leaves in [true, false] {
         let mut chat = Chat::open();
         crate::app::device_keys::place_card_on(
@@ -676,7 +677,7 @@ fn a_remote_chat_reconnects_quietly_once_its_service_left() {
             handle.disconnect_for_test();
         }
         chat.connection_ends();
-        assert_eq!(chat.runtime().reconnects_quietly(), leaves);
+        assert!(chat.runtime().reconnects_quietly(), "{leaves}");
     }
 }
 

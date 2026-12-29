@@ -2467,6 +2467,8 @@ impl Runtime {
             composer_search_focused: false,
             mode_before_plan: None,
             mode_to_remember: None,
+            held_choices: held_choice::HeldChoices::default(),
+            unsent_by_start: None,
             branch_picker: false,
             sending_now: None,
             schedule_stops: Vec::new(),
@@ -3191,14 +3193,13 @@ impl Runtime {
     /// transparently on the next user action without showing stopped/resume
     /// recovery controls.
     pub(in crate::app) fn silently_parked(&self) -> bool {
-        self.snapshot.provider_parked && self.resumes_on_send()
+        self.snapshot.provider_parked && !self.resume_failed && self.resumes_on_send()
     }
 
     /// Whether nothing but its provider being started again stands between
     /// this conversation and a message.
-    fn resumes_on_send(&self) -> bool {
+    pub(super) fn resumes_on_send(&self) -> bool {
         self.resumes_in_place()
-            && !self.resume_failed
             && !self.disconnected
             && !self.closed_elsewhere
             && self.start_blocked.is_none()
@@ -3211,18 +3212,14 @@ impl Runtime {
             && self.snapshot.read_only_reason.is_none()
     }
 
-    /// Whether sending starts the provider again and then delivers the
-    /// message: once it was parked, or ended without anything going wrong, as
-    /// a finished automation run's does. After a failure, or with messages
-    /// still waiting from before, starting it again is the reader's to choose.
+    /// Whether sending starts the provider again, whatever ended it, and then
+    /// delivers the message, after those that wait here already. One whose
+    /// way to the provider is still open holds that up until it is known what
+    /// became of it, so that nothing goes twice.
     pub(in crate::app) fn can_send_after_idle_resume(&self) -> bool {
         self.silently_parked()
             || (self.resumes_on_send()
-                && self.snapshot.error.is_none()
-                && !self.snapshot.busy
-                && self.snapshot.requests.is_empty()
                 && self.queued.is_none()
-                && self.followups.is_empty()
                 && self.commands.unsent().next().is_none())
     }
 
@@ -3274,8 +3271,7 @@ impl Runtime {
     pub(in crate::app) fn composer_available(&self, transitioning: bool) -> bool {
         !transitioning
             && !self.closed_elsewhere
-            && !self.disconnected
-            && (!self.provider_stopped() || self.can_send_after_idle_resume())
+            && (!(self.disconnected || self.provider_stopped()) || self.goes_by_returning())
             && self.queued.is_none()
     }
 
@@ -3321,7 +3317,7 @@ impl Runtime {
     /// that is done; see [`Self::can_fork`].
     pub(super) fn is_settled(&self, transitioning: bool, waiting_for_workspace: bool) -> bool {
         let snapshot = &self.snapshot;
-        let parked = self.can_send_after_idle_resume();
+        let parked = self.goes_by_returning();
         !waiting_for_workspace
             && self.composer_available(transitioning)
             && (snapshot.ready || parked)
@@ -3340,7 +3336,7 @@ impl Runtime {
         waiting_for_workspace: bool,
     ) -> Vec<(ComposerRow, bool)> {
         let snapshot = &self.snapshot;
-        let parked = self.can_send_after_idle_resume();
+        let parked = self.goes_by_returning();
         let quietly_parked = self.reconnects_quietly()
             && snapshot.provider_parked
             && snapshot.read_only_reason.is_none()
@@ -3512,7 +3508,9 @@ impl Runtime {
         };
         // Naming something changes only the draft, which stays editable
         // while a turn runs and while a message waits to go.
-        let names = !transitioning && !self.closed_elsewhere && !self.disconnected;
+        let names = !transitioning
+            && !self.closed_elsewhere
+            && (!self.disconnected || self.goes_by_returning());
         self.composer_action_rows(transitioning, waiting_for_workspace)
             .into_iter()
             .filter(|(row, _)| found(*row))
@@ -3916,7 +3914,7 @@ impl Runtime {
     }
 
     pub(in crate::app) fn composer_submit_available(&self) -> bool {
-        self.start_blocked.is_none()
+        (self.start_blocked.is_none() || (!self.is_draft() && !self.start_refused()))
             && self.queued.is_none()
             && (self.is_draft()
                 || self.sends_by_reconnecting()

@@ -213,6 +213,7 @@ use field_value::FieldValue;
 use kept_draft::ConfirmedLoss;
 pub(super) use kept_draft::KeptWork;
 use revised::Revised;
+mod held_choice;
 mod held_first_send;
 mod history_resume;
 mod literal_content;
@@ -4734,11 +4735,6 @@ pub(super) enum IdleResumeAction {
     Submit { revision: u64, mode: PromptMode },
     /// Retry the unanswered `/btw` side question on the open card.
     RetrySideQuestion,
-    /// Apply a permission mode chosen from the mode picker or `+` menu Plan toggle.
-    PermissionMode { mode: String, remember: bool },
-    /// Let a read-only Codex chat edit files, if its mode is still one that
-    /// this changes nothing else about.
-    AllowEdits,
     /// Send a provider command once the resumed provider is live and ready.
     Command(Command),
     /// Ask for the chat that takes an edited message.
@@ -4975,6 +4971,10 @@ pub(super) struct Runtime {
     /// The mode chosen in the mode menu while the conversation takes it,
     /// which new conversations of its provider start in once it does.
     mode_to_remember: Option<String>,
+    held_choices: held_choice::HeldChoices,
+    /// The composer revision whose message a start that failed was made for,
+    /// so that Retry sends it again.
+    unsent_by_start: Option<u64>,
     branch_picker: bool,
     /// How a Send now whose messages read as being sent stands, and since
     /// when it has.

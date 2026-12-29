@@ -301,12 +301,7 @@ impl Runtime {
             Some(chat::SideQuestion::unavailable(provider))
         } else if self.snapshot.read_only_reason.is_some() {
             Some("This chat is read-only, so it can't answer a side question.".into())
-        } else if self.reconnects_quietly() {
-            // The pane shows no steps, as the chat is back in a moment.
-            Some("This chat is reconnecting by itself. Ask again in a moment.".into())
-        } else if (self.provider_stopped() && !self.can_send_after_idle_resume())
-            || self.disconnected
-        {
+        } else if (self.provider_stopped() || self.disconnected) && !self.goes_by_returning() {
             let why = if self.provider_stopped() {
                 format!("{label} isn't running, so it can't answer a side question.")
             } else {
@@ -317,9 +312,9 @@ impl Runtime {
                 Some(step) => format!("{why} {step}"),
                 None => format!("{why} The steps above say how to go on."),
             })
-        } else if !self.snapshot.ready && !self.can_send_after_idle_resume() {
+        } else if !self.snapshot.ready && !self.goes_by_returning() {
             Some(format!("{label} is still starting. Ask again in a moment."))
-        } else if !self.snapshot.capabilities.side_questions {
+        } else if !self.snapshot.capabilities.side_questions && self.handle().is_some() {
             Some(chat::SideQuestion::unavailable(provider))
         } else if self
             .side_question
@@ -369,7 +364,7 @@ impl Cagents {
             runtime.note_attempt(refusal);
             return Task::none();
         }
-        if runtime.can_send_after_idle_resume() {
+        if runtime.goes_by_returning() {
             let revision = runtime.revision;
             return self.wake_parked_chat(
                 target,
@@ -427,7 +422,7 @@ impl Cagents {
             runtime.note_attempt(refusal);
             return Task::none();
         }
-        if runtime.can_send_after_idle_resume() {
+        if runtime.goes_by_returning() {
             return self.wake_parked_chat(target, IdleResumeAction::RetrySideQuestion);
         }
         let Some(handle) = runtime.handle().cloned() else {

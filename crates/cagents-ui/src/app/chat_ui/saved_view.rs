@@ -242,13 +242,13 @@ impl Runtime {
             && self.is_visible()
             && !self.closed_elsewhere
             && !self.is_draft()
-            && !matches!(
-                self.rejoin,
-                reattach::Rejoin::Quiet
-                    | reattach::Rejoin::Rejoining
-                    | reattach::Rejoin::OutOfReach
-                    | reattach::Rejoin::DaemonStopped
-            )
+            && match self.rejoin {
+                reattach::Rejoin::Left | reattach::Rejoin::Lingering => true,
+                // One that was connected is back with its own page in a
+                // moment.
+                reattach::Rejoin::Quiet => self.handle().is_none(),
+                reattach::Rejoin::OutOfReach | reattach::Rejoin::DaemonStopped => false,
+            }
             && self.session.launch.opens_saved_history()
     }
 
@@ -1346,7 +1346,7 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("Nothing was sent."), "{said}");
-        assert!(said.contains("Reconnect"), "{said}");
+        assert_eq!(said.matches("Retry").count(), 1, "{said}");
         assert!(!said.contains("isn't connected"), "{said}");
         assert!(!said.contains(REASON), "{said}");
     }
@@ -1908,7 +1908,7 @@ mod tests {
     }
 
     /// Nobody pressed anything, so a reopened chat whose agent doesn't come
-    /// says no more than that it isn't connected.
+    /// looks like any other: sending is what brings it back.
     #[test]
     fn a_reopened_chat_that_does_not_connect_stays_quiet_about_it() {
         let (mut app, card, attempt) = reopened(Provider::Claude);
@@ -1919,14 +1919,10 @@ mod tests {
         answer(&mut app, view, Ok(handle));
         preparation::drain_fixture(chat_runtime_mut(&mut app, card));
         let said = shown(&app, card);
-        let line = "Claude Code isn't connected. Send a message to continue.";
-        assert_eq!(said.matches(line).count(), 1, "{said}");
-        assert!(!said.contains("didn't connect"), "{said}");
-        // Sending isn't the only way on.
-        assert!(matches!(
-            chat_runtime(&app, card).stopped(false, false).primary,
-            Some(("Reconnect", stopped::Press::Reconnect, true))
-        ));
+        for absent in ["connect", "Retry", "reached", "stopped"] {
+            assert!(!said.contains(absent), "{absent}: {said}");
+        }
+        assert_eq!(chat_runtime(&app, card).send_refusal(false), None);
         assert_eq!(
             chat_runtime(&app, card).composer.text().trim_end(),
             "Kept words"
@@ -2294,7 +2290,7 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("Nothing was sent."), "{said}");
-        assert!(said.contains("Reconnect"), "{said}");
+        assert_eq!(said.matches("Retry").count(), 1, "{said}");
         assert!(!said.contains("Connecting to"), "{said}");
     }
 

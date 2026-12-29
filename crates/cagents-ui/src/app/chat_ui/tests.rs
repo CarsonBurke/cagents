@@ -24324,7 +24324,7 @@ fn a_missing_folder_is_named_with_the_way_to_continue() {
         );
         assert_eq!(
             runtime.way_back("send", false).as_deref(),
-            Some("Restore the folder this chat ran in, press Resume chat above, then send.")
+            Some("Restore the folder this chat ran in, press Retry above, then send.")
         );
         assert!(!app.chat_takes_resume(card));
     }
@@ -24407,7 +24407,7 @@ fn a_chat_stopped_before_it_was_recorded_offers_a_new_one() {
 #[test]
 fn resume_says_when_its_folder_is_still_missing() {
     const STILL_MISSING: &str =
-        "That folder still isn't there. Restore it, then press Resume chat again.";
+        "That folder still isn't there. Restore it, then press Retry again.";
     let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let source = reading_saved_history(&mut app, card);
     let missing = read_only_because(
@@ -26435,10 +26435,10 @@ fn silently_parked_chat_hides_stopped_controls_at_rest_and_while_waking() {
 }
 
 /// A provider that ended with nothing wrong, as a finished automation run's
-/// does, is started again by the message sent to it. One that failed, or that
-/// still holds a message from before, is the reader's to start.
+/// does, is started again by the message sent to it. So is one that failed, or
+/// that still holds a message from before, which goes first.
 #[test]
-fn sending_to_a_chat_that_ended_well_resumes_it_and_delivers() {
+fn sending_to_a_chat_that_ended_resumes_it_and_delivers() {
     let stopped = |error: Option<&str>| {
         let (mut app, card, target) = parked_claude_chat();
         let handle = chat_runtime(&app, card).handle().unwrap().clone();
@@ -26453,15 +26453,14 @@ fn sending_to_a_chat_that_ended_well_resumes_it_and_delivers() {
     };
 
     let (mut app, card, target) = stopped(None);
-    let offer = chat_runtime(&app, card).stopped(false, false);
-    assert_eq!(
-        offer.guidance,
-        "Claude Code stopped. Send a message to continue."
-    );
-    assert_eq!(
-        offer.primary,
-        Some(("Resume chat", stopped::Press::Reconnect, true))
-    );
+    for text in visible_text(&app, card) {
+        assert!(
+            !["stopped", "Resume", "Retry", "Exited"]
+                .iter()
+                .any(|word| text.contains(word)),
+            "{text}"
+        );
+    }
     assert!(chat_runtime(&app, card).composer_submit_available());
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
     let _live = finish_parked_resume(&mut app, card, true);
@@ -26471,11 +26470,16 @@ fn sending_to_a_chat_that_ended_well_resumes_it_and_delivers() {
     assert!(!runtime.commands.is_idle(), "the message went");
 
     let (mut app, card, target) = stopped(Some("Claude Code exited: exit status: 3"));
+    let said = visible_text(&app, card);
+    assert!(said.iter().all(|text| text != "Retry"), "{said:?}");
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-    assert!(app.chat_ui.attempt(card).is_none());
+    let _live = finish_parked_resume(&mut app, card, true);
     let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.composer.text(), "Look at the second one again");
-    assert!(runtime.composer_note().unwrap().contains("Resume chat"));
+    assert!(runtime.composer.text().trim().is_empty());
+    assert_eq!(
+        sent(&app, card).as_deref(),
+        Some("Look at the second one again")
+    );
 
     let (mut app, card, target) = stopped(None);
     let anchor = chat_runtime(&app, card).held_prompt_anchor();
@@ -26484,11 +26488,19 @@ fn sending_to_a_chat_that_ended_well_resumes_it_and_delivers() {
         .followups
         .push(Followup::new(1, "Earlier".into(), Vec::new(), anchor));
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-    assert!(app.chat_ui.attempt(card).is_none());
+    let _live = finish_parked_resume(&mut app, card, true);
+    let target = chat_runtime(&app, card).target;
+    drop(app.dispatch_queued(target));
+    assert_eq!(sent(&app, card).as_deref(), Some("Earlier"));
+    assert_eq!(
+        held(&app, card).as_deref(),
+        Some("Look at the second one again")
+    );
+    assert!(!chat_runtime(&app, card).followups_wait_for_reader());
 }
 
 #[test]
-fn failed_resume_of_parked_chat_surfaces_try_again_recovery() {
+fn failed_resume_of_parked_chat_offers_retry() {
     let (mut app, card, target) = parked_claude_chat();
     write(&mut app, card, "Keep this draft on failure");
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
@@ -26505,15 +26517,68 @@ fn failed_resume_of_parked_chat_surfaces_try_again_recovery() {
     assert_eq!(runtime.composer.text(), "Keep this draft on failure");
     let labels = visible_text(&app, card);
     assert!(
-        labels.iter().any(|text| text == "Try again"),
-        "failed resume must surface Try again: {labels:?}"
+        labels.iter().any(|text| text == "Retry"),
+        "failed resume must offer Retry: {labels:?}"
     );
     assert!(
         labels
             .iter()
-            .any(|text| text.contains("did not start again")),
+            .any(|text| text.contains("didn't start again")),
         "failed resume must explain what happened: {labels:?}"
     );
+    // Retry sends the message it was for.
+    drop(app.handle_chat_ui(Action::Retry(attempt_target)));
+    let _live = finish_parked_resume(&mut app, card, true);
+    assert_eq!(
+        sent(&app, card).as_deref(),
+        Some("Keep this draft on failure")
+    );
+}
+
+/// Retry sends again only the message that didn't go. What was written since,
+/// or never sent, stays in the box.
+#[test]
+fn retry_sends_nothing_that_was_only_written() {
+    for edited in [false, true] {
+        let (mut app, card, target) = parked_claude_chat();
+        write(&mut app, card, "Keep this");
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let attempt = app.chat_ui.attempt(card).unwrap().target;
+        let failure = chat::StartFailure::retry("Provider failed to restart.");
+        answer_start(&mut app, attempt, Err(failure));
+        let target = chat_runtime(&app, card).target;
+        if edited {
+            write(&mut app, card, "Something else");
+        }
+        drop(app.handle_chat_ui(Action::Retry(target)));
+        let _live = finish_parked_resume(&mut app, card, true);
+        assert_eq!(sent(&app, card).is_none(), edited);
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            if edited { "Something else" } else { "" }
+        );
+    }
+}
+
+/// A message that may have gone already waits for the reader, and keeps no
+/// other from going.
+#[test]
+fn a_message_that_may_have_gone_stays_as_its_chat_wakes() {
+    let (mut app, card, target) = parked_claude_chat();
+    let anchor = chat_runtime(&app, card).held_prompt_anchor();
+    let mut doubtful = Followup::new(1, "Earlier".into(), Vec::new(), anchor);
+    doubtful.restored = Some(update_held::Restored::Doubtful);
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .followups
+        .push(doubtful);
+    write(&mut app, card, "Go on");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let _live = finish_parked_resume(&mut app, card, true);
+    let target = chat_runtime(&app, card).target;
+    drop(app.dispatch_queued(target));
+    assert_eq!(sent(&app, card).as_deref(), Some("Go on"));
+    assert_eq!(held(&app, card).as_deref(), Some("Earlier"));
 }
 
 /// A message that woke its chat goes once the provider is ready, though
@@ -26586,8 +26651,8 @@ fn a_message_whose_chat_did_not_wake_says_that_it_was_not_sent() {
 }
 
 #[test]
-fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls() {
-    // 1. Non-parked stopped chat still shows Resume conversation.
+fn an_ended_chat_speaks_only_where_the_reader_must_act() {
+    // 1. A chat whose agent ended looks like any other.
     let (mut app, card, target) = parked_claude_chat();
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
     let mut non_parked = (*handle.snapshot()).clone();
@@ -26596,11 +26661,10 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
     handle.publish_snapshot_for_test(non_parked);
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
     assert!(!chat_runtime(&app, card).silently_parked());
-    assert_eq!(chat_runtime(&app, card).closing_caption(), None);
+    let said = visible_text(&app, card);
     assert!(
-        visible_text(&app, card)
-            .iter()
-            .any(|text| text == "Resume chat")
+        said.iter().all(|text| text != "Retry" && text != "Exited"),
+        "{said:?}"
     );
 
     // 2. Auth error on a parked chat surfaces auth recovery, not silent parking.
@@ -26620,7 +26684,7 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
     assert!(chat_runtime(&app, card).auth_error().is_some());
     assert!(!chat_runtime(&app, card).silently_parked());
 
-    // 3. Disconnected parked chat surfaces reconnect recovery.
+    // 3. A chat at rest that lost its connection says nothing of it.
     let (mut app, card, target) = parked_claude_chat();
     drop(app.handle_chat_ui(Action::Wake(
         target,
@@ -26632,11 +26696,11 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
     assert!(
         labels
             .iter()
-            .any(|text| text.contains("Lost the connection")),
-        "disconnected chat must show reconnect guidance: {labels:?}"
+            .all(|text| !text.contains("onnect") && text != "Retry" && !text.contains("reached")),
+        "{labels:?}"
     );
 
-    // 4. Connected saved history reader keeps its explicit Resume conversation button.
+    // 4. Neither does one read from its saved history.
     let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let original = chat_runtime(&app, card);
     let mut source = original.session.clone();
@@ -26655,11 +26719,12 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
     runtime.connection = Connection::Live(handle);
     runtime.refresh();
     assert!(!chat_runtime(&app, card).silently_parked());
-    assert_eq!(chat_runtime(&app, card).closing_caption(), None);
+    assert_eq!(chat_runtime(&app, card).send_refusal(false), None);
+    let said = visible_text(&app, card);
     assert!(
-        visible_text(&app, card)
-            .iter()
-            .any(|text| text == "Resume chat")
+        said.iter()
+            .all(|text| text != "Retry" && !text.contains("stopped")),
+        "{said:?}"
     );
 }
 
@@ -26740,48 +26805,113 @@ fn a_parked_chat_wakes_to_send_with_an_attachment() {
     assert!(!runtime.commands.is_idle());
 }
 
-/// The chosen mode is applied once the chat is awake.
+/// Sends "Go on" to a parked chat, which wakes it.
+fn wake_by_sending(app: &mut Cagents, card: CardId, target: Target) -> Arc<ClientHandle> {
+    let runtime = chat_runtime(app, card);
+    assert_eq!(runtime.composer_note(), None);
+    assert!(runtime.commands.is_idle() && runtime.idle_resume.is_none());
+    assert!(
+        app.chat_ui.attempt(card).is_none(),
+        "choosing wakes nothing"
+    );
+    write(app, card, "Go on");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    finish_parked_resume(app, card, true)
+}
+
+/// The setting `card`'s chat is changing before anything else goes.
+fn being_set(app: &Cagents, card: CardId) -> Command {
+    let runtime = chat_runtime(app, card);
+    assert_eq!(sent(app, card), None, "the message waits for it");
+    let setting = runtime.held_choices.being_set();
+    setting.expect("a setting is being changed").clone()
+}
+
+/// The mode chosen in a chat at rest shows at once, and is set before the
+/// message that wakes the chat goes.
 #[test]
-fn a_parked_chat_wakes_to_change_its_permission_mode() {
+fn a_parked_chat_wakes_in_the_permission_mode_chosen_for_it() {
     let (mut app, card, target) = parked_claude_chat();
     app.chat_runtime_mut(target).unwrap().permission_picker = true;
     drop(app.handle_chat_ui(Action::PermissionMode(target, "plan".into(), true)));
-    assert_eq!(chat_runtime(&app, card).composer_note(), None);
-    let _live = finish_parked_resume(&mut app, card, true);
+    assert_eq!(
+        chat_runtime(&app, card).chosen_permission_mode(),
+        Some("plan")
+    );
+    let _live = wake_by_sending(&mut app, card, target);
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.mode_to_remember.as_deref(), Some("plan"));
-    assert!(!runtime.commands.is_idle());
+    assert_eq!(
+        being_set(&app, card),
+        Command::SetPermissionMode {
+            mode: "plan".into()
+        }
+    );
+    settle(&mut app, card, Ok(()));
+    assert_eq!(sent(&app, card).as_deref(), Some("Go on"));
 }
 
-/// The chosen model is applied once the chat is awake.
+/// A choice the agent refuses leaves the message unsent, and says why there.
 #[test]
-fn a_parked_chat_wakes_to_change_its_model() {
+fn a_refused_choice_keeps_the_message_it_was_made_for() {
     let (mut app, card, target) = parked_claude_chat();
     drop(app.handle_chat_ui(Action::Model(target, "claude-opus".into())));
-    assert_eq!(chat_runtime(&app, card).composer_note(), None);
-    let _live = finish_parked_resume(&mut app, card, true);
-    assert!(!chat_runtime(&app, card).commands.is_idle());
+    let _live = wake_by_sending(&mut app, card, target);
+    settle(&mut app, card, Err("That model isn't available.".into()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle() && runtime.idle_resume.is_none());
+    assert_eq!(runtime.composer.text().trim(), "Go on");
+    let note = runtime.composer_note().unwrap();
+    assert!(note.ends_with("Your message wasn't sent."), "{note}");
+    // Sent again, it goes on the model the chat has.
+    let target = runtime.target;
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert_eq!(sent(&app, card).as_deref(), Some("Go on"));
+}
+
+/// So is the chosen model.
+#[test]
+fn a_parked_chat_wakes_on_the_model_chosen_for_it() {
+    let (mut app, card, target) = parked_claude_chat();
+    drop(app.handle_chat_ui(Action::Model(target, "claude-opus".into())));
+    let _live = wake_by_sending(&mut app, card, target);
+    assert!(matches!(
+        being_set(&app, card),
+        Command::SetModel { model, .. } if model == "claude-opus"
+    ));
 }
 
 /// So is the chosen effort.
 #[test]
-fn a_parked_chat_wakes_to_change_its_reasoning() {
+fn a_parked_chat_wakes_at_the_effort_chosen_for_it() {
     let (mut app, card, target) = parked_claude_chat();
     drop(app.handle_chat_ui(Action::Reasoning(
         target,
         "claude-sonnet".into(),
         Some("high".into()),
     )));
-    assert_eq!(chat_runtime(&app, card).composer_note(), None);
-    let _live = finish_parked_resume(&mut app, card, true);
-    assert!(!chat_runtime(&app, card).commands.is_idle());
+    let _live = wake_by_sending(&mut app, card, target);
+    assert!(matches!(
+        being_set(&app, card),
+        Command::SetModel { reasoning: Some(effort), .. } if effort == "high"
+    ));
 }
 
-/// Fast mode, Compact, Fork, RefreshPermissions and a slash command each run.
+/// And fast mode.
+#[test]
+fn a_parked_chat_wakes_in_the_fast_mode_chosen_for_it() {
+    let (mut app, card, target) = parked_claude_chat();
+    let fast = Command::SetFastMode { enabled: true };
+    drop(app.handle_chat_ui(Action::Command(target, fast.clone())));
+    assert!(chat_runtime(&app, card).fast_mode_on());
+    let _live = wake_by_sending(&mut app, card, target);
+    assert_eq!(being_set(&app, card), fast);
+}
+
+/// Compact, Fork, RefreshPermissions and a slash command each run.
 #[test]
 fn a_parked_chat_wakes_to_run_a_command() {
     for command in [
-        Command::SetFastMode { enabled: true },
         Command::Compact,
         Command::RefreshPermissions,
         Command::Branch {
@@ -26830,10 +26960,7 @@ fn a_waking_chat_keeps_the_action_that_woke_it() {
         Some((_, IdleResumeAction::Command(Command::Compact)))
     ));
     // A second command or /btw while Phase::Starting(Resume) is in flight must not overwrite it.
-    drop(app.handle_chat_ui(Action::Command(
-        target,
-        Command::SetFastMode { enabled: true },
-    )));
+    drop(app.handle_chat_ui(Action::Command(target, Command::RefreshPermissions)));
     assert_eq!(chat_runtime(&app, card).idle_resume, first_pending);
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     assert_eq!(chat_runtime(&app, card).idle_resume, first_pending);
@@ -27256,7 +27383,7 @@ fn late_muse_handoff_refusal_keeps_the_draft_until_explicit_resume() {
     assert_eq!(runtime.readiness(false, false), stopped::Readiness::Cannot);
     assert_eq!(
         runtime.stopped(false, false).primary,
-        Some(("Resume chat", stopped::Press::Reconnect, true))
+        Some(("Retry", stopped::Press::Retry, true))
     );
     assert!(app.chat_ui.attempt(card).is_none());
     drop(app.handle_chat_ui(Action::Reconnect(target)));
@@ -27390,7 +27517,7 @@ fn resuming_a_stopped_chat_keeps_its_transcript_and_draft_and_starts_once() {
     let offer = runtime.stopped(false, false);
     assert_eq!(
         offer.primary,
-        Some(("Resume chat", stopped::Press::Reconnect, true)),
+        Some(("Retry", stopped::Press::Retry, true)),
         "{offer:?}"
     );
     assert_eq!(offer.secondary, None);
@@ -27406,10 +27533,7 @@ fn resuming_a_stopped_chat_keeps_its_transcript_and_draft_and_starts_once() {
     assert_eq!(chat_runtime_attempt(&app, card), resume);
     let runtime = chat_runtime(&app, card);
     let offer = runtime.stopped(true, true);
-    assert_eq!(
-        offer.primary,
-        Some(("Resuming…", stopped::Press::Reconnect, false))
-    );
+    assert_eq!(offer.primary, Some(("Retry", stopped::Press::Retry, false)));
     assert_eq!(runtime.snapshot.items, transcript);
     assert_eq!(runtime.composer.text(), "keep this draft");
 
@@ -27543,18 +27667,18 @@ fn a_failed_resume_offers_to_try_again_and_resumes_when_pressed() {
     let offer = runtime.stopped(false, false);
     assert_eq!(
         offer.guidance,
-        "Claude Code did not start again. The chat and your draft are kept."
+        "Claude Code didn't start again. The chat and your draft are kept."
     );
     assert_eq!(
         offer.primary,
-        Some(("Try again", stopped::Press::Reconnect, true)),
+        Some(("Retry", stopped::Press::Retry, true)),
         "{offer:?}"
     );
     assert_eq!(offer.secondary, None);
 
     let target = runtime.target;
     drop(app.handle_chat_ui(Action::Reconnect(target)));
-    let attempt = app.chat_ui.attempt(card).expect("Try again resumes");
+    let attempt = app.chat_ui.attempt(card).expect("Retry resumes");
     assert_eq!(attempt.intent, chat::Intent::Resume);
     assert_eq!(attempt.session, source);
 }
@@ -27610,7 +27734,7 @@ fn an_agent_that_stopped_by_itself_resumes_in_its_pane() {
             runtime
                 .stopped(false, false)
                 .primary
-                .is_none_or(|(words, ..)| words != "Resume chat"),
+                .is_none_or(|(_, press, _)| press != stopped::Press::Retry),
             "{label}"
         );
 
@@ -27621,14 +27745,10 @@ fn an_agent_that_stopped_by_itself_resumes_in_its_pane() {
             offer.guidance,
             format!("{label} stopped. The chat and your draft are kept.")
         );
-        assert_eq!(
-            offer.primary,
-            Some(("Resume chat", stopped::Press::Reconnect, true))
-        );
+        assert_eq!(offer.primary, Some(("Retry", stopped::Press::Retry, true)));
         assert_eq!(offer.secondary, None, "{label}");
-        // Sending doesn't start it: that is what the button is for.
-        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-        assert!(app.chat_ui.attempt(card).is_none(), "{label}");
+        // The pane shows no such button, as sending starts it too.
+        assert!(chat_runtime(&app, card).comes_back_on_send(false));
 
         resume_after_stop(&mut app, card);
         let runtime = chat_runtime(&app, card);
@@ -27721,7 +27841,7 @@ fn an_agent_that_stopped_by_itself_is_not_started_for_waiting_work() {
 /// An agent that stops again before it finished a turn says so, and one that
 /// did not start says that, each with a way to go on.
 #[test]
-fn an_agent_that_stops_again_says_so_until_it_finishes_a_turn() {
+fn an_agent_that_does_not_start_again_says_so_until_it_does() {
     let guidance = |app: &Cagents, card| chat_runtime(app, card).stopped(false, false).guidance;
     let (mut app, card, target, handle) = history_app_for(Provider::Codex);
     stop_resumably(&mut app, target, &handle);
@@ -27736,19 +27856,13 @@ fn an_agent_that_stops_again_says_so_until_it_finishes_a_turn() {
     let offer = chat_runtime(&app, card).stopped(false, false);
     assert_eq!(
         offer.guidance,
-        "Codex did not start again. The chat is kept."
+        "Codex didn't start again. The chat is kept."
     );
-    assert_eq!(
-        offer.primary,
-        Some(("Try again", stopped::Press::Reconnect, true))
-    );
+    assert_eq!(offer.primary, Some(("Retry", stopped::Press::Retry, true)));
 
     let (target, handle) = resume_after_stop(&mut app, card);
     stop_resumably(&mut app, target, &handle);
-    assert_eq!(
-        guidance(&app, card),
-        "Codex stopped again. The chat is kept."
-    );
+    assert_eq!(guidance(&app, card), "Codex stopped. The chat is kept.");
 
     let (target, handle) = resume_after_stop(&mut app, card);
     publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
@@ -28701,10 +28815,7 @@ fn stopped_and_disconnected_cards_label_an_action_that_works() {
     // A lost connection reconnects.
     runtime.disconnected = true;
     let offer = runtime.stopped(false, false);
-    assert_eq!(
-        offer.primary,
-        Some(("Reconnect", stopped::Press::Reconnect, true))
-    );
+    assert_eq!(offer.primary, Some(("Retry", stopped::Press::Retry, true)));
     // A resume that never loaded its conversation retries or starts anew.
     runtime.disconnected = false;
     Arc::make_mut(&mut runtime.snapshot).session_id = None;
@@ -28715,7 +28826,7 @@ fn stopped_and_disconnected_cards_label_an_action_that_works() {
     );
     assert_eq!(
         offer.primary,
-        Some(("Try again", stopped::Press::Reconnect, true))
+        Some(("Retry", stopped::Press::Reconnect, true))
     );
     assert_eq!(
         offer.secondary,
@@ -46001,7 +46112,6 @@ fn missing_cli_start_failure_on_existing_chat_does_not_enter_reconnect_loop() {
     assert!(runtime.disconnected);
     assert_eq!(runtime.missing_cli_provider(), Some(Provider::Claude));
     assert!(!runtime.connection_offer_stands());
-    assert!(!runtime.says_reconnecting());
     assert!(!runtime.sends_by_reconnecting());
     assert_eq!(runtime.readiness(false, false), stopped::Readiness::Cannot);
     assert_eq!(
@@ -48970,8 +49080,8 @@ fn a_restored_queue_wakes_its_resting_agent() {
     }
 }
 
-/// Where the agent ended otherwise, its queue says that it waits for it to
-/// run again, which the pane offers.
+/// Where the agent ended otherwise, its queue goes with the reader's next
+/// message.
 #[test]
 fn a_restored_queue_says_it_waits_for_an_ended_agent() {
     let (mut app, card, target) = parked_claude_chat();
@@ -48996,12 +49106,7 @@ fn a_restored_queue_says_it_waits_for_an_ended_agent() {
     assert_eq!(runtime.followups.len(), 1);
     assert_eq!(
         runtime.queue_title(1),
-        "Queued · 1 · waiting for the agent to run again"
-    );
-    assert!(
-        visible_text(&app, card)
-            .iter()
-            .any(|text| text == "Resume chat")
+        "Queued · 1 · goes with your next message"
     );
 }
 

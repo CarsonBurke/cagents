@@ -1079,7 +1079,7 @@ impl<'a> Failure<'a> {
             ),
             (FailureKind::OutOfMemory, _) => (
                 format!("{program} stopped because the computer ran out of memory"),
-                "Free up some memory, then resume the conversation.",
+                "Free up some memory, then send a message to go on.",
             ),
             (FailureKind::CommandOutOfMemory, _) => (
                 // Its step reads "failed", as the agent reported it: this
@@ -1091,8 +1091,8 @@ impl<'a> Failure<'a> {
             ),
             (FailureKind::Exited, _) => (
                 exit_summary(program, &signal, &last_words),
-                // The stopped chat's controls offer what fits, Resume or Try
-                // again, and the notice's details hold what it reported.
+                // A message starts it again, or the chat's controls offer what
+                // fits, and the notice's details hold what it reported.
                 if last_words.iter().any(|line| refuses_an_argument(line)) {
                     "It may be too old for cagents, or was given an option it doesn't know. Update it or remove the option, then try again."
                 } else {
@@ -3176,7 +3176,11 @@ mod tests {
             "{}",
             failure.summary
         );
-        assert!(failure.action.contains("resume"), "{}", failure.action);
+        assert!(
+            failure.action.contains("send a message"),
+            "{}",
+            failure.action
+        );
         assert_eq!(
             failure.summary,
             "Claude Code stopped because the computer ran out of memory"

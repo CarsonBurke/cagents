@@ -1916,7 +1916,9 @@ impl Cagents {
         press: stopped::Press,
     ) -> Task<Message> {
         match press {
-            stopped::Press::Reconnect => self.handle_chat_ui(Action::Reconnect(target)),
+            stopped::Press::Reconnect | stopped::Press::Retry => {
+                self.handle_chat_ui(Action::Reconnect(target))
+            }
             stopped::Press::ResumeSaved => self.handle_chat_ui(Action::ResumeSaved(target)),
             stopped::Press::Reopen => self.reopen_stopped(target.card),
             stopped::Press::StartFresh | stopped::Press::SendAgain | stopped::Press::Close => {
@@ -2058,6 +2060,13 @@ impl Cagents {
         if !runtime.commands.is_idle() || runtime.disconnected || runtime.resume_failed {
             return Task::none();
         }
+        // What the person chose is set before what they wrote goes.
+        if let Some(choosing) = self.apply_held_choice(target) {
+            return choosing;
+        }
+        let Some(runtime) = self.chat_card_runtime_mut(target) else {
+            return Task::none();
+        };
         let latest = handle.snapshot();
         if latest.ready
             && !latest.busy
@@ -3195,6 +3204,42 @@ impl Cagents {
         reconnect
     }
 
+    /// Takes the message that waited for a start with `intent`, which brought
+    /// back `target`'s chat without its agent, where starting the agent is
+    /// what sending does there. The start that follows is never one of these,
+    /// so it is asked for once.
+    pub(super) fn message_starting_agent(
+        &mut self,
+        target: Target,
+        intent: chat::Intent,
+    ) -> Option<IdleResumeAction> {
+        let runtime = self.chat_card_runtime_mut(target)?;
+        let starts = match intent {
+            chat::Intent::Restore | chat::Intent::RestoreExisting | chat::Intent::OpenHistory => {
+                runtime.sends_by_resuming_saved()
+                    || (runtime.resumes_in_place() && runtime.can_send_after_idle_resume())
+            }
+            chat::Intent::RetryStart => {
+                runtime.resumes_in_place() && runtime.can_send_after_idle_resume()
+            }
+            chat::Intent::Start | chat::Intent::Resume => false,
+        };
+        if !starts {
+            return None;
+        }
+        if let Some(pending) = runtime.take_idle_resume(target) {
+            return Some(pending);
+        }
+        // Listed in the queue, it goes from the box, where nothing else has
+        // been written since.
+        (!runtime.composer_has_draft() && runtime.return_unconnected_followups()).then(|| {
+            IdleResumeAction::Submit {
+                revision: runtime.revision,
+                mode: PromptMode::Send,
+            }
+        })
+    }
+
     /// Sends what is written in `target`'s chat, which isn't connected, by
     /// connecting it. A chat that opens to its page meanwhile lists the
     /// message in its queue, and leaves the box free for the next one.
@@ -3277,6 +3322,27 @@ impl Cagents {
         target: Target,
         pending: IdleResumeAction,
     ) -> Task<Message> {
+        // What was chosen meanwhile is set first, and this goes after it.
+        let pending = {
+            let Some(runtime) = self.chat_runtime_mut(target) else {
+                return Task::none();
+            };
+            if runtime.held_choices.is_empty() {
+                pending
+            } else {
+                runtime.idle_resume = Some((Some(target), pending));
+                if let Some(choosing) = self.apply_held_choice(target) {
+                    return choosing;
+                }
+                let Some(pending) = self
+                    .chat_runtime_mut(target)
+                    .and_then(|runtime| runtime.take_idle_resume(target))
+                else {
+                    return Task::none();
+                };
+                pending
+            }
+        };
         match pending {
             IdleResumeAction::Submit { revision, mode } => {
                 match self
@@ -3306,23 +3372,6 @@ impl Cagents {
                 }
             }
             IdleResumeAction::RetrySideQuestion => self.retry_side_question(target),
-            IdleResumeAction::PermissionMode { mode, remember } => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.mode_to_remember = remember.then(|| mode.clone());
-                }
-                self.chat_send(target, Command::SetPermissionMode { mode }, false)
-            }
-            IdleResumeAction::AllowEdits => {
-                // The chat may be back in another mode than it was left in.
-                if !self.edits_still_offered(target) {
-                    return Task::none();
-                }
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.mode_to_remember = None;
-                }
-                let mode = EDITING_MODE.to_owned();
-                self.chat_send(target, Command::SetPermissionMode { mode }, false)
-            }
             IdleResumeAction::Edit(edited) => self.ask_edited(target, edited),
             IdleResumeAction::Command(command) => {
                 self.handle_chat_ui(Action::Command(target, command))
@@ -3365,9 +3414,9 @@ impl Cagents {
         }
         if self
             .chat_runtime(target)
-            .is_some_and(Runtime::can_send_after_idle_resume)
+            .is_some_and(Runtime::holds_choices)
         {
-            return self.wake_parked_chat(target, IdleResumeAction::Command(command));
+            return self.hold_choice(target, command, held_choice::Terms::Plain);
         }
         self.chat_send(target, command, false)
     }
@@ -3391,9 +3440,10 @@ impl Cagents {
                 "Your first message is still being sent. Change {what} after it."
             ));
         }
-        if runtime.disconnected
-            || runtime.handle().is_none()
-            || (permissions && runtime.provider_stopped() && !runtime.can_send_after_idle_resume())
+        if !runtime.holds_choices()
+            && (runtime.disconnected
+                || runtime.handle().is_none()
+                || (permissions && runtime.provider_stopped()))
         {
             let fresh = self.chat_offers_fresh_conversation(target.card);
             return Some(match runtime.way_back("choose again", fresh) {

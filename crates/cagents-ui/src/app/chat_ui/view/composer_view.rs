@@ -253,11 +253,7 @@ impl Runtime {
         } else if self.provider_stopped() {
             format!("{} isn't running.", self.session.launch.provider.label()).into()
         } else if self.disconnected && !self.reconnects_quietly() {
-            if self.rejoin.follows() {
-                "Reconnecting to this chat. Stop is available once it's back.".into()
-            } else {
-                "This chat isn't connected. Reconnect to stop this turn.".into()
-            }
+            "Stop is available once this chat is reached again.".into()
         } else {
             "This chat isn't ready to stop right now.".into()
         }
@@ -1699,12 +1695,7 @@ impl Runtime {
     ) -> Element<'a, Message> {
         let target = self.target;
         let open = self.model_picker.is_some();
-        let label = if self
-            .snapshot
-            .fast_mode
-            .as_ref()
-            .is_some_and(|mode| mode.enabled())
-        {
+        let label = if self.fast_mode_on() {
             Cow::Owned(format!("{label} · Fast"))
         } else {
             label
@@ -1866,16 +1857,16 @@ impl Runtime {
             ));
         }
         if own && let Some(mode) = &self.snapshot.fast_mode {
-            let parked = self.can_send_after_idle_resume();
-            let available = !self.disconnected
-                && (!self.provider_stopped() || parked)
+            let held = self.holds_choices();
+            let available = (!self.disconnected || held)
+                && (!self.provider_stopped() || held)
                 && self.queued.is_none()
-                && (self.snapshot.ready || parked)
+                && (self.snapshot.ready || held)
                 && self.snapshot.capabilities.fast_mode
                 && self.snapshot.read_only_reason.is_none()
                 && mode.changeable();
             let target = self.target;
-            let enabled = mode.enabled();
+            let enabled = self.fast_mode_on();
             let label = match mode.state {
                 crate::chat::FastModeState::Cooldown => "Fast mode · cooling down",
                 _ => "Fast mode",
