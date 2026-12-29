@@ -17,15 +17,24 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.Suggestion
 
 /** Why a message that is a command waits while photos or files are with it. */
-internal const val COMMAND_TAKES_NO_FILES = "Send photos and files with a message, not a command."
+internal const val COMMAND_TAKES_NO_FILES = "Commands can't take photos or files. Remove them to send."
 
 /**
  * The commands and skills [offered] over the message box while one is typed,
@@ -41,7 +50,11 @@ internal fun SuggestionList(offered: List<Suggestion>, modifier: Modifier = Modi
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = RoundedCornerShape(16.dp),
-        modifier = modifier.fillMaxWidth(),
+        // Nothing else tells a screen reader, whose person is in the box below, that the list has come or changed.
+        modifier = modifier.fillMaxWidth().semantics {
+            contentDescription = countOf(offered)
+            liveRegion = LiveRegionMode.Polite
+        },
     ) {
         LazyColumn(Modifier.heightIn(max = 240.dp), list, contentPadding = PaddingValues(vertical = 4.dp)) {
             items(offered) { suggestion ->
@@ -84,3 +97,57 @@ internal fun SuggestionList(offered: List<Suggestion>, modifier: Modifier = Modi
         }
     }
 }
+
+/** What a screen reader says as the list comes and as typing narrows it. */
+internal fun countOf(offered: List<Suggestion>): String {
+    val skills = offered.count { it.skill }
+    fun some(count: Int, one: String) = if (count == 1) "1 $one" else "$count ${one}s"
+    return when (skills) {
+        0 -> some(offered.size, "command")
+        offered.size -> some(skills, "skill")
+        else -> "${some(offered.size - skills, "command")} and ${some(skills, "skill")}"
+    }
+}
+
+/**
+ * Keeps to a list in a sheet what scrolling or a fling has left at its end,
+ * which would otherwise drag the sheet, and close it.
+ */
+internal object KeepsScrolling : NestedScrollConnection {
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource) = available
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity) = available
+}
+
+/**
+ * [above], a [list] while there is one, and the [box] under both, which stays
+ * whole over the keyboard. Where they don't all fit, the list has the room
+ * that [above] doesn't need, and at least half of what the box leaves; both
+ * scroll in what they get. [aboveHeight] is how high all of [above] is.
+ */
+@Composable
+internal fun OverMessageBox(
+    aboveHeight: () -> Int,
+    modifier: Modifier = Modifier,
+    above: @Composable () -> Unit,
+    list: @Composable () -> Unit,
+    box: @Composable () -> Unit,
+) {
+    Layout(listOf(above, list, box), modifier) { (abovePart, listPart, boxPart), constraints ->
+        val loose = constraints.copy(minHeight = 0)
+        val under = boxPart.map { it.measure(loose) }
+        val room = (constraints.maxHeight - under.sumOf { it.height }).coerceAtLeast(0)
+        val middle = listPart.map { it.measure(loose.copy(maxHeight = listRoom(room, aboveHeight()))) }
+        val top = abovePart.map { it.measure(loose.copy(maxHeight = room - middle.sumOf { list -> list.height })) }
+        val all = top + middle + under
+        layout(constraints.maxWidth, all.sumOf { it.height }.coerceIn(constraints.minHeight, constraints.maxHeight)) {
+            var y = 0
+            all.forEach {
+                it.placeRelative(0, y)
+                y += it.height
+            }
+        }
+    }
+}
+
+/** How much of [room] a list may have under what is [above] high in full. */
+internal fun listRoom(room: Int, above: Int): Int = maxOf(room - above, room / 2)

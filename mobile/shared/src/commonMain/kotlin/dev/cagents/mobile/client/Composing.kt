@@ -92,6 +92,13 @@ fun suggestions(draft: String, catalog: Catalog, controls: Controls?, commands: 
     return offered.mapNotNull { suggestion -> suggestion.rank(typed)?.let { it to suggestion } }.sortedBy { it.first }.map { it.second }
 }
 
+/** Whether [draft] opens with it, on its own or with words after it. */
+fun Suggestion.opens(draft: String): Boolean {
+    val word = insert.trimEnd()
+    // The computer reads a command in any case, and a skill only as it is spelled.
+    return draft.startsWith(word, ignoreCase = !skill) && draft.getOrNull(word.length)?.isWhitespace() != false
+}
+
 private fun command(name: String, description: String) = Suggestion(name, description, "/$name", "/$name ", skill = false)
 
 /** How well [typed] names it, 0 being best, or null where it doesn't. */

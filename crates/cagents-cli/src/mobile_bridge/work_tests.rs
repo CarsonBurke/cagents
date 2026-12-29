@@ -1905,8 +1905,10 @@ fn a_channel_repeated_after_its_worktree_went_is_still_made_but_not_elsewhere() 
 /// never keeps the phone from what the computer already knows, or waits for
 /// that.
 #[test]
-fn reading_current_models_and_known_ones_do_not_wait_for_each_other() {
-    use super::super::{Bridge, MAX_FRESH_READS, MAX_OPTIONS_READS, Outbox, Outgoing};
+fn reads_of_current_models_known_ones_and_commands_do_not_wait_for_each_other() {
+    use super::super::{
+        Bridge, MAX_COMMANDS_READS, MAX_FRESH_READS, MAX_OPTIONS_READS, Outbox, Outgoing,
+    };
     let computer = Computer::new();
     let (bridge_end, daemon_end) = UnixStream::pair().unwrap();
     let main = computer.daemon(daemon_end);
@@ -1914,14 +1916,17 @@ fn reading_current_models_and_known_ones_do_not_wait_for_each_other() {
     let (outbox, lines) = Outbox::new();
     let root = tempfile::tempdir().unwrap();
     let mut bridge = Bridge::new(root.path().join("daemon"), ALL, control, outbox, None);
-    let refused_as_busy = |bridge: &mut Bridge, fresh: bool| {
-        let line = json!({
-            "type": "request",
-            "id": 9,
-            "op": "work.options",
-            "params": {"project": computer.project_id(), "fresh": fresh},
-        })
-        .to_string();
+    let known = ("work.options", json!({"project": computer.project_id()}));
+    let fresh = (
+        "work.options",
+        json!({"project": computer.project_id(), "fresh": true}),
+    );
+    let commands = (
+        "work.commands",
+        json!({"project": computer.project_id(), "provider": "claude"}),
+    );
+    let refused_as_busy = |bridge: &mut Bridge, (op, params): &(&str, serde_json::Value)| {
+        let line = json!({"type": "request", "id": 9, "op": op, "params": params}).to_string();
         assert_eq!(bridge.handle(line.as_bytes()), None);
         // Nothing listens at the socket, so one that isn't busy fails too.
         let Outgoing::Line(line) = lines
@@ -1936,13 +1941,21 @@ fn reading_current_models_and_known_ones_do_not_wait_for_each_other() {
         };
         error.message.contains("The computer is still ")
     };
-    let slow = vec![bridge.fresh_slots.clone(); MAX_FRESH_READS];
-    assert!(refused_as_busy(&mut bridge, true));
-    assert!(!refused_as_busy(&mut bridge, false));
-    drop(slow);
-    let _quick = vec![bridge.options_slots.clone(); MAX_OPTIONS_READS];
-    assert!(refused_as_busy(&mut bridge, false));
-    assert!(!refused_as_busy(&mut bridge, true));
+    for (slots, limit, busy) in [
+        (bridge.fresh_slots.clone(), MAX_FRESH_READS, &fresh),
+        (bridge.options_slots.clone(), MAX_OPTIONS_READS, &known),
+        (bridge.commands_slots.clone(), MAX_COMMANDS_READS, &commands),
+    ] {
+        // The clone being iterated over is one of them.
+        let _held = vec![slots.clone(); limit - 1];
+        for asked in [&fresh, &known, &commands] {
+            assert_eq!(
+                refused_as_busy(&mut bridge, asked),
+                std::ptr::eq(asked, busy),
+                "{asked:?} beside {busy:?}"
+            );
+        }
+    }
     drop(bridge);
     assert!(main.join().unwrap().is_empty());
 }

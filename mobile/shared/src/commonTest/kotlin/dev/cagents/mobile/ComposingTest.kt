@@ -3,6 +3,7 @@ package dev.cagents.mobile
 import dev.cagents.mobile.client.busyModes
 import dev.cagents.mobile.client.queueTitle
 import dev.cagents.mobile.client.reasoningFor
+import dev.cagents.mobile.client.opens
 import dev.cagents.mobile.client.runsCommand
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendLabel
@@ -85,6 +86,21 @@ class ComposingTest {
         val offered = suggestions("/", catalog, controls = null, commands = true)
         assertEquals(listOf("\$notes", "\$lint", "\$lint"), offered.map { it.label })
         assertEquals(listOf("\$notes ", "[\$lint](/a/lint) ", "[\$lint](/b/lint) "), offered.map { it.insert })
+    }
+
+    @Test
+    fun aMessageOpensWithWhatItWasGiven() {
+        val offered = suggestions("/", catalog, everything, commands = true)
+        fun opening(draft: String) = offered.filter { it.opens(draft) }.map { it.label }
+        for (draft in listOf("/review", "/review ", "/Review the parser", "/review\nshort")) {
+            assertEquals(listOf("/review"), opening(draft), draft)
+        }
+        assertEquals(listOf("\$release"), opening("\$release now"))
+        for (draft in listOf("", "/", "/rev", "/reviews", "Run /review", "\$Release", "\$release-notes")) {
+            assertEquals(emptyList(), opening(draft), draft)
+        }
+        val linked = suggestions("/", Catalog(skills = listOf("a", "b").map { Skill("lint", invocation = "[\$lint](/$it/lint)") }), null, commands = true)
+        assertEquals(listOf(linked[1]), linked.filter { it.opens("[\$lint](/b/lint) the parser") })
     }
 
     @Test

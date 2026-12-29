@@ -278,6 +278,11 @@ impl Request {
         matches!(self, Self::Options { fresh: true, .. })
     }
 
+    /// Whether it reads the commands a new chat can begin with.
+    pub fn reads_commands(&self) -> bool {
+        matches!(self, Self::Commands { .. })
+    }
+
     /// Carries the request out over `control`, as the person, and says what
     /// the phone is told: the fields of its `ok`, or why not.
     pub fn run(

@@ -221,7 +221,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // A photo or file just chosen goes along.
                 snapshotFlow { left.attached.reading }.first { !it }
                 val written = left.written.isNotEmpty() || !left.attached.isEmpty
-                if (written && run.take(left.prompt, left.attached)) left.handedOver()
+                if (written && run.take(left.prompt, left.attached)) {
+                    run.named = left.named
+                    left.handedOver()
+                }
             }
             from?.closeNewWork(target.sheet)
         }

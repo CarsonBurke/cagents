@@ -993,7 +993,8 @@ catalog changes. Keep the last one a watch sent:
 - A skill is named inside a message. The computer rewrites each `/name` that
   names a skill to the skill's `invocation`, the way the provider loads it,
   so a phone can offer every skill as `/name`. Insert `invocation` itself
-  where it differs.
+  where it differs, except a Codex link, `[$name](path)`: `$name` is enough
+  there, unless another skill has the same name.
 
 The computer checks each composing op, and each message, against the
 conversation as it stands, and says why it refuses in words for the person:

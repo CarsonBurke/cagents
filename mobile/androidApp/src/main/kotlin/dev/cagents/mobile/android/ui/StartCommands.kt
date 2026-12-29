@@ -13,7 +13,10 @@ import kotlinx.coroutines.launch
 /** The commands and skills [asked] for; [catalog] is null until the computer has said. */
 internal data class CommandsState(val asked: Call.ReadWorkCommands? = null, val catalog: Catalog? = null) {
     /** What a chat started as [request] can begin with, never what another could. */
-    fun of(request: Call.ReadWorkCommands?): Catalog = catalog?.takeIf { request != null && asked == request } ?: NONE
+    fun of(request: Call.ReadWorkCommands?): Catalog = catalog?.takeIf { knows(request) } ?: NONE
+
+    /** Whether the computer has said what a chat started as [request] can begin with. */
+    fun knows(request: Call.ReadWorkCommands?): Boolean = catalog != null && request != null && asked == request
 
     private companion object {
         val NONE = Catalog()
