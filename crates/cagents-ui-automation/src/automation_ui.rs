@@ -5596,14 +5596,12 @@ impl State {
             let content = [
                 self.edit_limit()
                     .map(|limit| crate::design::caption(limit).into()),
-                draft
-                    .pauses_unread(&self.models, &self.commands)
-                    .then(|| {
-                        crate::design::caption(
-                            "Saving pauses it, because what its command says couldn’t be shown.",
-                        )
-                        .into()
-                    }),
+                draft.pauses_unread(&self.models, &self.commands).then(|| {
+                    crate::design::caption(
+                        "Saving pauses it, because what its command says couldn’t be shown.",
+                    )
+                    .into()
+                }),
                 Some(draft.view(
                     &self.models,
                     &self.commands,
