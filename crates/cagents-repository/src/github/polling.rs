@@ -176,6 +176,8 @@ fn publish(host: &str, limit: &RateLimit) {
 #[derive(Default)]
 struct Budget {
     failures: u32,
+    /// When the last of `failures` was counted.
+    counted: Option<Instant>,
     due: u64,
     rate_limited: bool,
     // Resource-local pauses include ambiguous rate errors, not only confirmed
@@ -183,7 +185,18 @@ struct Budget {
     primary: HashMap<String, u64>,
 }
 static BUDGETS: LazyLock<Mutex<HashMap<String, Budget>>> = LazyLock::new(Default::default);
+/// Reads that fail within this of one another were asked for together, as an
+/// opening review's are, and say no more than one of them would.
+const TOGETHER: Duration = Duration::from_secs(5);
+
 impl Budget {
+    fn count_failure(&mut self) {
+        if self.counted.is_none_or(|last| last.elapsed() > TOGETHER) {
+            self.failures = self.failures.saturating_add(1);
+            self.counted = Some(Instant::now());
+        }
+    }
+
     /// Waits out a rate limit: its resource's reset, or a secondary pause
     /// covering every resource.
     fn pause(&mut self, limit: RateLimit) {
@@ -306,7 +319,7 @@ pub fn failed(host: &str, error: &GitHubError) {
     // A missing or signed-out gh never reached the host, and the person may
     // set it up at any moment: look again soon however often it was missing.
     if !unconnected && !GitHubAvailability::from_error(error.clone()).needs_setup() {
-        budget.failures = budget.failures.saturating_add(1);
+        budget.count_failure();
     }
     if let Some(limit) = rate_limit {
         budget.pause(limit);
@@ -321,7 +334,7 @@ pub fn failed(host: &str, error: &GitHubError) {
 pub fn failed_scoped(host: &str) {
     let mut budgets = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
     let budget = budgets.entry(budget_key(host)).or_default();
-    budget.failures = budget.failures.saturating_add(1);
+    budget.count_failure();
     record_transient_failure(budget, host, false);
 }
 
@@ -407,6 +420,12 @@ mod tests {
     use super::*;
     use std::thread;
 
+    /// Has the next failure count, as one of a read that waited the last out.
+    fn wait_out(host: &str) {
+        let mut budgets = BUDGETS.lock().unwrap();
+        budgets.get_mut(&budget_key(host)).unwrap().counted = None;
+    }
+
     #[test]
     fn a_gh_to_set_up_is_looked_for_again_soon_however_often_it_was_missing() {
         let failure = |kind| {
@@ -417,6 +436,7 @@ mod tests {
             with_scope("gh-to-set-up", || {
                 for _ in 0..8 {
                     failed(host, &error);
+                    wait_out(host);
                 }
                 let waits = ready_at(host).unwrap().saturating_sub(now());
                 BUDGETS.lock().unwrap().remove(&budget_key(host));
@@ -437,6 +457,18 @@ mod tests {
         // A host that doesn't answer is still asked less and less often.
         let silent = GitHubError::Process(failure(ProcessFailureKind::TimedOut));
         assert!(waits("silent.invalid", silent) > 1000);
+    }
+
+    #[test]
+    fn reads_that_fail_together_back_off_as_one() {
+        with_scope("failed-together", || {
+            let host = "failed-together.invalid";
+            for _ in 0..3 {
+                failed(host, &GitHubError::Inspection("HTTP 502".into()));
+            }
+            assert_eq!(BUDGETS.lock().unwrap()[&budget_key(host)].failures, 1);
+            BUDGETS.lock().unwrap().remove(&budget_key(host));
+        });
     }
 
     /// The agents' `cagents gh` and this process keep one host budget: a
@@ -1081,6 +1113,7 @@ Retry-After: 120
         assert!(!ready(host, false));
         assert!(ready(host, true));
         let first = BUDGETS.lock().unwrap().get(host).unwrap().due;
+        wait_out(host);
         failed(host, &GitHubError::Inspection("offline".into()));
         assert!(BUDGETS.lock().unwrap().get(host).unwrap().due > first);
         failed(
@@ -1126,6 +1159,7 @@ Retry-After: 120
         }
         for _ in 0..40 {
             failed(host, &failure("gh: Bad Gateway (HTTP 502)\n"));
+            wait_out(host);
         }
         assert!(wait() > 1000);
         failed(host, &failure("error connecting to api.github.com\n"));

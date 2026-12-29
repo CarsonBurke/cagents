@@ -50,6 +50,8 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
     use crate::repository::{CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput};
     use std::{collections::VecDeque, sync::Mutex};
 
+    /// Answers each command once, with the first answer left for it: a review
+    /// that opens asks GitHub and Git at the same time.
     struct Sequence(Mutex<VecDeque<(&'static str, &'static str, String)>>);
     impl ProcessExecutor for Sequence {
         fn execute(
@@ -57,12 +59,16 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
             command: &CommandSpec,
             _: &CancellationToken,
         ) -> Result<ProcessOutput, ProcessFailure> {
-            let (program, argument, stdout) = self.0.lock().unwrap().pop_front().unwrap();
-            assert_eq!(command.program, Path::new(program));
-            assert!(
-                command.arguments.iter().any(|arg| arg == argument),
-                "{command:?}"
-            );
+            let (_, argument, stdout) = {
+                let mut answers = self.0.lock().unwrap();
+                let answer = answers.iter().position(|(program, argument, _)| {
+                    command.program == Path::new(program)
+                        && command.arguments.iter().any(|arg| arg == argument)
+                });
+                answers
+                    .remove(answer.unwrap_or_else(|| panic!("{command:?}")))
+                    .unwrap()
+            };
             if argument.starts_with('+') {
                 for expected in ["origin", "+refs/pull/1/head:refs/cagents/pull/1/head"] {
                     assert!(
@@ -71,9 +77,11 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
                     );
                 }
             }
+            // The commits aren't here yet.
+            let success = argument != "rev-list";
             Ok(ProcessOutput {
-                success: true,
-                exit_code: Some(0),
+                success,
+                exit_code: Some(if success { 0 } else { 128 }),
                 signal: None,
                 stdout: stdout.into_bytes(),
                 stderr: vec![],
@@ -114,6 +122,7 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
         ("ssh", "git", ssh_config.clone()),
         ("gh", "repo", repo_view),
         ("gh", "view", pr.to_string()),
+        ("git", "rev-list", String::new()),
         (
             "git",
             "--git-common-dir",
@@ -196,6 +205,51 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
     assert!(executor.0.lock().unwrap().is_empty());
 }
 
+/// The discussion is asked for beside the review, and waits for it if it
+/// arrives first. The next refresh reads it again, as GitHub may have answered
+/// it before a comment that the review's answer already counts.
+#[test]
+fn a_discussion_that_arrives_before_its_review_shows_once_the_review_does() {
+    let (mut state, _) = state();
+    drop(state.update(Action::Open(target(1))));
+    let arrived = |state: &State| {
+        Action::Discussion(discussion_ui::Action::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Ok(Arc::default()),
+        })
+    };
+    let action = arrived(&state);
+    drop(state.update(action));
+    assert!(!state.discussion.has_conversation());
+    finish_load(&mut state, loaded(Vec::new(), Vec::new()));
+    assert!(state.discussion.has_conversation());
+    assert!(state.force_conversation);
+
+    let action = arrived(&state);
+    drop(state.update(action));
+    assert!(!state.force_conversation);
+
+    // The review can be first as well.
+    let (mut state, _) = test_support::state();
+    drop(state.update(Action::Open(target(1))));
+    finish_load(&mut state, loaded(Vec::new(), Vec::new()));
+    assert!(!state.discussion.has_conversation());
+    let action = arrived(&state);
+    drop(state.update(action));
+    assert!(state.discussion.has_conversation());
+
+    // Nothing changed since before it was asked for, so it stands.
+    let (mut state, _) = test_support::state();
+    drop(state.update(Action::Open(target(1))));
+    let mut unchanged = loaded(Vec::new(), Vec::new());
+    unchanged.discussion_stamp = Some(target(1).pull_request.updated_at.clone());
+    finish_load(&mut state, unchanged);
+    let action = arrived(&state);
+    drop(state.update(action));
+    assert!(!state.force_conversation);
+}
+
 #[test]
 fn unchanged_refresh_never_calls_git_or_rewrites_unchanged_cache() {
     struct NoGit;
@@ -274,12 +328,17 @@ async fn closing_a_pending_review_load_does_not_pause_host_polling() {
     let mut completions = 0;
     while let Some(action) = stream.next().await {
         if let iced::runtime::Action::Output(action) = action {
-            assert!(matches!(&action, Action::Loaded { result: Err(_), .. }));
+            // The review, and the discussion asked for beside it.
+            assert!(matches!(
+                &action,
+                Action::Loaded { result: Err(_), .. }
+                    | Action::Discussion(discussion_ui::Action::Loaded { result: Err(_), .. })
+            ));
             drop(state.update_inner(action));
             completions += 1;
         }
     }
-    assert_eq!(completions, 1);
+    assert_eq!(completions, 2);
     assert_eq!(state.load, LoadState::Idle);
     assert!(state.target.is_none());
     assert!(crate::github::polling::ready(host, false));
@@ -1620,14 +1679,20 @@ fn a_devices_rate_limit_replaces_the_selected_review_load_error_on_retry() {
             let asked = asked.clone();
             let limit = limit.clone();
             move |request| {
-                asked.fetch_add(1, Ordering::SeqCst);
                 let RepositoryRequest::Review { operation, .. } = request else {
                     panic!("expected a review request");
                 };
+                if matches!(
+                    operation,
+                    ReviewOperation::Refresh(_) | ReviewOperation::Context(_)
+                ) {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                }
                 let failure = match operation {
                     ReviewOperation::Refresh(_) => ReviewFailure::Failed(load_error.into()),
                     ReviewOperation::Context(_) => ReviewFailure::RateLimited(limit.clone()),
-                    other => panic!("unexpected review operation {other:?}"),
+                    // What a review that opens asks for beside it.
+                    _ => ReviewFailure::Failed("not this one".into()),
                 };
                 Ok(RepositoryReply::Review(Err(failure)))
             }

@@ -2321,6 +2321,9 @@ impl State {
                         }
                         self.look_for_pictures_again();
                         let comparing = self.start_comparisons();
+                        if let Some(shown) = self.show_discussion_ahead() {
+                            return ActionTask::batch([comparing, shown]);
+                        }
                         if unchanged_conversation {
                             return comparing;
                         }
@@ -3318,6 +3321,7 @@ impl State {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.pages.hidden_reread = true;
         self.discussion.loading = false;
+        self.discussion.ahead = None;
         self.viewed_after_load.clear();
         self.pages.loading = false;
         self.pages.revalidating = None;
@@ -3327,7 +3331,13 @@ impl State {
         let api = Arc::clone(&self.api);
         let git = self.git.clone();
         let previous = self.loaded_snapshot.clone();
-        ActionTask::perform(
+        // Nothing the discussion's request needs is in the review's answer.
+        let discussion = if self.context.is_none() {
+            self.load_discussion_ahead()
+        } else {
+            ActionTask::none()
+        };
+        let review = ActionTask::perform(
             async move {
                 let result = tokio::task::spawn_blocking(move || {
                     let result = load_review(
@@ -3348,7 +3358,8 @@ impl State {
                 }
             },
             |action| action,
-        )
+        );
+        ActionTask::batch([review, discussion])
     }
 
     /// Installs a load without undoing mutations which were pending or settled
@@ -5881,9 +5892,6 @@ pub fn prune_fetched_refs(
     })
 }
 
-/// The whole load, on the blocking pool: GitHub's view of the pull request,
-/// then the fetch that brings its objects here, then the file list from the
-/// fetched range. A head that moves between the two is re-read once.
 fn metadata_matches_context(pull_request: &PullRequest, context: &ReviewContext) -> bool {
     pull_request.head_ref_oid == context.head_oid
         && pull_request
@@ -5917,6 +5925,52 @@ fn read_failure(error: impl std::fmt::Display) -> String {
     }
 }
 
+/// The remote of the checkout that `target`'s repository is read from.
+fn review_remote(
+    git: &dyn crate::repository::PullRequestGit,
+    target: &ReviewTarget,
+    cancellation: &CancellationToken,
+) -> Result<String, String> {
+    git.matching_remote(&target.worktree, &target.repository, cancellation)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "No Git remote in this worktree points at {}/{}.",
+                target.repository.owner, target.repository.name
+            )
+        })
+}
+
+/// The commits `target` was listed with, which are the ones it has now unless
+/// something was pushed since. GitHub says which while they are fetched.
+fn listed_range(
+    git: &dyn crate::repository::PullRequestGit,
+    target: &ReviewTarget,
+    remote: &str,
+    cancellation: &CancellationToken,
+) -> Option<(PullRequestFetch, Result<PullRequestRange, RepositoryError>)> {
+    let listed = &target.pull_request;
+    let fetch = PullRequestFetch {
+        remote: remote.to_owned(),
+        number: listed.number,
+        base_branch: ValidatedBranchName::parse(listed.base_ref_name.as_str()).ok()?,
+        base: Some(Oid::parse(listed.base_ref_oid.as_deref()?).ok()?),
+        head: Oid::parse(&listed.head_ref_oid).ok()?,
+    };
+    let range = git.fetch_pull_request_range(&target.worktree, &fetch, cancellation);
+    Some((fetch, range))
+}
+
+/// What a scoped thread returned, or its panic here.
+fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// The whole load, on the blocking pool: GitHub's view of the pull request,
+/// the fetch that brings its objects here, then the file list from the
+/// fetched range. A head that moves meanwhile is re-read once.
 fn load_review(
     api: &dyn GitHubReviewApi,
     git: &dyn crate::repository::PullRequestGit,
@@ -5929,9 +5983,35 @@ fn load_review(
     let reader_before = api.reader();
     // The context query fences the expensive Git lane. Unchanged revisions
     // need only fresh viewed/conversation data, never another fetch or diff.
-    let initial = api
-        .review_refresh(&key, cancellation)
-        .map_err(read_failure)?;
+    // A review that opens needs all of it, so nothing waits for that query
+    // which can be asked beside it.
+    let (initial, mut header, remote, mut early) = if previous.is_some() {
+        (api.review_refresh(&key, cancellation), None, None, None)
+    } else {
+        // What GitHub says of a pull request it won't show is said at once, or
+        // on a device, when it has done what it was already sent.
+        let (beside, _tie) = cancellation.child();
+        let beside = &beside;
+        std::thread::scope(|scope| {
+            let header = scope.spawn(|| api.pull_request(&key, beside));
+            let git = scope.spawn(|| {
+                let remote = review_remote(git, target, beside);
+                let range = remote
+                    .as_ref()
+                    .ok()
+                    .and_then(|remote| listed_range(git, target, remote, beside));
+                (remote, range)
+            });
+            let initial = api.review_refresh(&key, cancellation);
+            if initial.is_err() {
+                beside.cancel();
+            }
+            let header = joined(header);
+            let (remote, range) = joined(git);
+            (initial, Some(header), Some(remote), range)
+        })
+    };
+    let initial = initial.map_err(read_failure)?;
     let initial_context = &initial.context;
     if let Some(previous) = previous
         && same_diff_authority(&previous.context, initial_context)
@@ -5973,15 +6053,7 @@ fn load_review(
         });
     }
     let mut initial = Some(initial);
-    let remote = git
-        .matching_remote(&target.worktree, &target.repository, cancellation)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| {
-            format!(
-                "No Git remote in this worktree points at {}/{}.",
-                target.repository.owner, target.repository.name
-            )
-        })?;
+    let remote = remote.unwrap_or_else(|| review_remote(git, target, cancellation))?;
     let mut attempts = 0;
     let (pull_request, context, page, range, discussion_stamp, merging) = loop {
         let snapshot = match initial.take() {
@@ -5994,7 +6066,10 @@ fn load_review(
         let files = snapshot.files;
         let merging = snapshot.merging;
         let discussion_stamp = snapshot.metadata.map(|metadata| metadata.updated_at);
-        let pull_request = api.pull_request(&key, cancellation).map_err(read_failure)?;
+        let pull_request = header
+            .take()
+            .unwrap_or_else(|| api.pull_request(&key, cancellation))
+            .map_err(read_failure)?;
         if !metadata_matches_context(&pull_request, &context) {
             if attempts == 0 {
                 attempts += 1;
@@ -6022,7 +6097,17 @@ fn load_review(
             base: Some(commit(&context.base_oid)?),
             head: commit(&context.head_oid)?,
         };
-        match git.fetch_pull_request_range(&target.worktree, &fetch, cancellation) {
+        let range = early
+            .take()
+            .filter(|(listed, range)| {
+                *listed == fetch
+                    && !matches!(range, Err(RepositoryError::PullRequestHeadMoved { .. }))
+            })
+            .map_or_else(
+                || git.fetch_pull_request_range(&target.worktree, &fetch, cancellation),
+                |(_, range)| range,
+            );
+        match range {
             Ok(range) => {
                 break (
                     pull_request,

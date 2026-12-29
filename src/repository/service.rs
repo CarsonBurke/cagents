@@ -2201,7 +2201,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             cancellation,
         )?;
         let common_dir = parse_path_line(&output.stdout, "common_dir")?;
-        let _guard = PULL_REQUEST_FETCH_LOCKS.lock(&common_dir);
         let base_source = fetch.base_source();
         // `fetch_lacks` reads Git's refusals.
         let mut command = self
@@ -2227,6 +2226,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if let Some(limit) = limit {
             command = command.timeout(limit);
         }
+        let _guard = PULL_REQUEST_FETCH_LOCKS
+            .lock_unless_cancelled(&common_dir, cancellation)
+            .ok_or_else(|| {
+                crate::process::process_failure(
+                    &command,
+                    ProcessFailureKind::Cancelled,
+                    "operation was cancelled before launch",
+                    false,
+                )
+            })?;
         self.run_checked(&command, cancellation)
             .map_err(|failure| {
                 if fetch_lacks(&failure, &base_source) {
@@ -2270,6 +2279,70 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             base_mirror: base_ref,
             head,
             base_tip,
+            merge_base,
+        })
+    }
+
+    /// The range `fetch` names, if this repository has all of it already, as
+    /// it does for work done in one of its worktrees. Asks no remote, so it is
+    /// for ends the forge named a moment ago. `None` leaves it to
+    /// [`Self::fetch_pull_request_range`], also when it can't be told.
+    #[doc(hidden)]
+    pub fn pull_request_range_here(
+        &self,
+        worktree: &Path,
+        fetch: &PullRequestFetch,
+        cancellation: &CancellationToken,
+    ) -> Option<PullRequestRange> {
+        // A branch's tip here may be behind the remote's.
+        let base_tip = fetch.base.as_ref()?;
+        self.checked_remote(worktree, &fetch.remote, cancellation)
+            .ok()?;
+        let (head_ref, base_ref) = pull_request_refs(fetch.number).ok()?;
+        let read = |arguments: &[&str]| {
+            self.run_checked(
+                &self
+                    .git_read(worktree, arguments)
+                    .env("GIT_NO_LAZY_FETCH", "1"),
+                cancellation,
+            )
+            .ok()
+        };
+        // As Git's own fetch decides that it needs no objects: both commits
+        // and everything they lead to are here.
+        read(&[
+            "rev-list",
+            "--quiet",
+            "--objects",
+            fetch.head.as_str(),
+            base_tip.as_str(),
+            "--not",
+            "--all",
+        ])?;
+        let merge_base = read(&["merge-base", base_tip.as_str(), fetch.head.as_str()])?;
+        let merge_base =
+            Oid::parse_object(parse_utf8_line(&merge_base.stdout, "merge_base").ok()?).ok()?;
+        let common_dir = read(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        let common_dir = parse_path_line(&common_dir.stdout, "common_dir").ok()?;
+        let _guard = PULL_REQUEST_FETCH_LOCKS.lock_unless_cancelled(&common_dir, cancellation)?;
+        // The refs keep the commits here for as long as they are reviewed.
+        self.run_checked(
+            &self
+                .git_mutation(worktree, ["update-ref", "--no-deref", "--stdin"])
+                .stdin(format!(
+                    "update {head_ref} {}\nupdate {base_ref} {base_tip}\n",
+                    fetch.head
+                )),
+            cancellation,
+        )
+        .ok()?;
+        Some(PullRequestRange {
+            number: fetch.number,
+            base_branch: fetch.base_branch.clone(),
+            head_mirror: head_ref,
+            base_mirror: base_ref,
+            head: fetch.head.clone(),
+            base_tip: base_tip.clone(),
             merge_base,
         })
     }
