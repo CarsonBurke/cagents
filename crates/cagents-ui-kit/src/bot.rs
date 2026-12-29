@@ -2,7 +2,7 @@
 //! what it says at its end, what it offers to do, and what finds it.
 
 use crate::{
-    automations::{FiringState, LifecycleCause, PromptScope, Summary, When},
+    automations::{AWAITING_SIGN_IN, FiringState, LifecycleCause, PromptScope, Summary, When},
     moment::Calendar,
     ui_controls::Icon,
 };
@@ -68,6 +68,15 @@ pub fn held_reason(
     }
 }
 
+/// The one cause of a pause that keeps a bot from being run, told from why it
+/// says it is paused.
+pub fn interrupted(paused_because: Option<&str>) -> Option<LifecycleCause> {
+    let cause = LifecycleCause::PrecheckInterrupted;
+    paused_because
+        .filter(|why| Some(*why) == cause.why_paused(None))
+        .map(|_| cause)
+}
+
 /// What a listed bot offers, as far as the list knows it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Offers {
@@ -91,10 +100,7 @@ enum Runs {
 
 impl Offers {
     pub fn of(row: &Summary) -> Self {
-        use LifecycleCause::PrecheckInterrupted;
         let blocked = row.blocked.is_some();
-        let interrupted = row.paused_because.is_some()
-            && row.paused_because.as_deref() == PrecheckInterrupted.why_paused(None);
         // A daemon that doesn't say leaves it to what is known of its first
         // trigger.
         let by_hand = row.runs_by_hand.unwrap_or(row.next.is_some());
@@ -113,7 +119,7 @@ impl Offers {
             held: held_reason(
                 blocked,
                 row.active_firing.is_some(),
-                interrupted.then_some(PrecheckInterrupted),
+                interrupted(row.paused_because.as_deref()),
             ),
         }
     }
@@ -157,6 +163,9 @@ pub enum End {
     WaitsForInput,
     /// Its last run failed.
     Failed,
+    /// It goes on by itself once there is usage, a free slot, its model or a
+    /// connection.
+    WaitsItsTurn,
     Paused,
 }
 
@@ -170,10 +179,21 @@ impl End {
             _ if !row.enabled && unseen_pause => Some(Self::UnseenPause),
             Some(FiringState::Waiting) => Some(Self::WaitsForInput),
             _ if !row.enabled => Some(Self::Paused),
+            _ if row.waiting.is_some() && waits_for_person(row).is_none() => {
+                Some(Self::WaitsItsTurn)
+            }
             Some(FiringState::Failed) => Some(Self::Failed),
             _ => None,
         }
     }
+}
+
+/// What `row` waits for that only the person can give. The rest it waits for
+/// comes by itself.
+pub fn waits_for_person(row: &Summary) -> Option<&str> {
+    row.waiting
+        .as_deref()
+        .filter(|waiting| *waiting == AWAITING_SIGN_IN)
 }
 
 /// How a bot's newest run reads, if it has run: one that waits says what for.

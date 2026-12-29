@@ -307,37 +307,24 @@ impl State {
         if self.history.iter().any(|run| run.agent.is_some()) {
             controls.push(button("Open chat", Action::OpenChat(selected.id), !busy));
         }
-        if selected.definition.when.answers_prompts() {
-            let refused = blocked.or((!selected.enabled).then_some("Enable it first"));
-            controls.push(
-                self.pressed_once(explained(
-                    crate::ui_controls::button::secondary(BotAction::Run.label())
-                        .id(run_button_id())
-                        .on_press_maybe(
-                            (!busy && refused.is_none()).then_some(Action::RunNow(shown)),
-                        ),
-                    refused,
-                )),
-            );
-        } else if selected.definition.can_run_manually() {
-            // What started any other event's run is what the run is about, so
-            // nothing starts one by hand.
-            controls.push(
-                self.pressed_once(explained(
-                    crate::ui_controls::button::secondary(BotAction::Run.label())
-                        .id(run_button_id())
-                        .instead(
-                            "Retry run",
-                            self.manual_requests
-                                .get(&selected.id)
-                                .is_some_and(|(revision, _)| {
-                                    *revision == selected.execution_revision
-                                }),
-                        )
-                        .on_press_maybe((!busy && held.is_none()).then_some(Action::RunNow(shown))),
-                    held,
-                )),
-            );
+        let paused_by = self.system_pause().map(|pause| pause.cause);
+        if let Some(runs) = run_by_hand(selected, paused_by) {
+            let refused = runs.err();
+            let run = crate::ui_controls::button::secondary(BotAction::Run.label())
+                .id(run_button_id())
+                .on_press_maybe((!busy && refused.is_none()).then_some(Action::RunNow(shown)));
+            // Asking again for the prompts that wait is no retry.
+            let run = if selected.definition.when.answers_prompts() {
+                run
+            } else {
+                run.instead(
+                    "Retry run",
+                    self.manual_requests
+                        .get(&selected.id)
+                        .is_some_and(|(revision, _)| *revision == selected.execution_revision),
+                )
+            };
+            controls.push(self.pressed_once(explained(run, refused)));
         }
         controls.push(button(BotAction::Edit.label(), Action::Edit, !busy));
         // Either keeps the room of both, so the one after it stays put.

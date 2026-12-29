@@ -105,6 +105,8 @@ fn bot_end(bot: &SidebarBot, modal_open: bool) -> Option<Element<'static, Sideba
         Some(End::Paused) => return Some(paused(bot, modal_open)),
         Some(End::WaitsForInput) => return Some(says("Waiting", design::warning_text)),
         Some(End::Failed) => return Some(says("Failed", design::destructive_text)),
+        // Its tip says for what. Nothing is asked of the person.
+        Some(End::WaitsItsTurn) => return Some(says("Waiting", design::muted_text)),
         None => {}
     }
     if bot.warning.is_some() {
@@ -677,6 +679,7 @@ pub fn bot_search_focus_id() -> Id {
 /// Filter input for Bot Mode (expanded sidebar only).
 pub(super) fn bot_mode_search<'a>(
     bots: &'a [SidebarBot],
+    list: &BotList,
     state: &'a SidebarState,
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
@@ -700,6 +703,7 @@ pub(super) fn bot_mode_search<'a>(
                 builtin::KEYS
                     .iter()
                     .copied()
+                    .filter(|_| list.complete() && list.takes_builtins)
                     .filter(|key| !existing_builtins.contains(*key))
                     .find(|key| query.finds(builtin::name(key), []))
                     .map(SidebarAction::AddBuiltinBot)
@@ -707,13 +711,18 @@ pub(super) fn bot_mode_search<'a>(
         if let Some(action) = first_action {
             input = input.on_submit(move |_| action.clone());
         }
-        if !state.nav.bot_query.is_empty() {
-            input = input.trailing_icon(crate::ui_controls::field::clear(
-                SidebarAction::BotSearchChanged(String::new()),
-            ));
-        }
     }
-    input.id(bot_search_focus_id()).into()
+    let empty = state.nav.bot_query.is_empty();
+    crate::ui_controls::field::clearable_with_keys(
+        input.id(bot_search_focus_id()),
+        &state.nav.bot_query,
+        gated(SidebarAction::BotSearchChanged(String::new()), modal_open),
+        // Escape empties it, then puts it away.
+        move |event| {
+            (empty && !modal_open && crate::interaction::is_plain_escape(event))
+                .then_some(SidebarAction::Bots(BotsAction::ToggleSearch))
+        },
+    )
 }
 
 /// What tells the rows of Bot Mode apart.
@@ -802,6 +811,33 @@ fn list_failure(why: &str, modal_open: bool) -> Element<'static, SidebarAction> 
     .into()
 }
 
+/// What of the list couldn't be read, in a line beside the bots that were,
+/// with a way to read it again.
+fn stale_list(
+    says: &'static str,
+    why: &str,
+    retry: BotsAction,
+    id: &'static str,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    let says = crate::interaction::tooltip(
+        design::caption(says).class(theme::Text::Custom(design::muted_text)),
+        why.to_owned(),
+    );
+    widget::row::with_children(vec![
+        widget::container(says).width(Length::Fill).into(),
+        crate::ui_controls::button::secondary("Retry")
+            .compact()
+            .id(stable_id(id))
+            .on_press_maybe(gated(SidebarAction::Bots(retry), modal_open))
+            .into(),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .padding([space::XXS, space::XS])
+    .into()
+}
+
 /// A bot that an agent asked for.
 fn request_row(
     request: &BotRequest,
@@ -873,17 +909,22 @@ pub(super) fn bot_mode_list(
                 .iter()
                 .map(|bot| bot_row(bot, "", true, modal_open)),
         );
-        if matches!(list.read, BotListRead::Failed(_)) {
+        if list.failure.is_some() {
             cells.push(icon_action(
                 Icon::Refresh,
                 "Couldn't load bots. Retry",
                 gated(SidebarAction::Bots(BotsAction::Retry), modal_open),
                 stable_id("bots.retry"),
             ));
-        } else if list.more {
+        }
+        if list.more {
             cells.push(icon_action(
                 Icon::More,
-                "Load more bots",
+                if list.more_failure.is_some() {
+                    "Couldn't load more bots. Retry"
+                } else {
+                    "Load more bots"
+                },
                 gated(SidebarAction::Bots(BotsAction::More), modal_open),
                 stable_id("bots.load"),
             ));
@@ -925,12 +966,10 @@ pub(super) fn bot_mode_list(
         .iter()
         .filter_map(|bot| bot.builtin_key.as_deref())
         .collect();
-    // Which are missing is known once every bot is loaded.
-    let complete = !list.more && list.read == BotListRead::Loaded;
     let templates: Vec<&'static str> = builtin::KEYS
         .iter()
         .copied()
-        .filter(|key| complete && !existing_builtins.contains(*key))
+        .filter(|key| list.complete() && !existing_builtins.contains(*key))
         .filter(|key| query.finds(builtin::name(key), []))
         .collect();
 
@@ -939,6 +978,11 @@ pub(super) fn bot_mode_list(
     let mut rows: Vec<(Row, Element<'static, SidebarAction>)> =
         Vec::with_capacity(pinned.len() + more.len() + templates.len() + requests.len() + 9);
 
+    let note = |text: &'static str| -> Element<'static, SidebarAction> {
+        widget::container(design::caption(text).class(theme::Text::Custom(design::muted_text)))
+            .padding(space::M)
+            .into()
+    };
     let group_heading = |title: &'static str| -> Element<'static, SidebarAction> {
         widget::container(design::caption(title).class(theme::Text::Custom(design::muted_text)))
             .padding(Padding {
@@ -950,8 +994,19 @@ pub(super) fn bot_mode_list(
             .into()
     };
 
-    if let BotListRead::Failed(why) = &list.read {
-        rows.push((Row::Failure, list_failure(why, modal_open)));
+    if let Some(why) = &list.failure {
+        let says = if list.loaded {
+            stale_list(
+                "Couldn't refresh bots",
+                why,
+                BotsAction::Retry,
+                "bots.retry",
+                modal_open,
+            )
+        } else {
+            list_failure(why, modal_open)
+        };
+        rows.push((Row::Failure, says));
     }
     if !requests.is_empty() {
         rows.push((
@@ -965,7 +1020,8 @@ pub(super) fn bot_mode_list(
             ));
         }
     }
-    if !pinned.is_empty() {
+    let listed_pins = !pinned.is_empty();
+    if listed_pins {
         rows.push((Row::Heading("Pinned"), group_heading("Pinned")));
         for bot in pinned {
             rows.push((
@@ -975,7 +1031,10 @@ pub(super) fn bot_mode_list(
         }
     }
     if !more.is_empty() {
-        rows.push((Row::Heading("More bots"), group_heading("More bots")));
+        // They are only more than what is grouped above them.
+        if !requests.is_empty() || listed_pins {
+            rows.push((Row::Heading("More bots"), group_heading("More bots")));
+        }
         for bot in more {
             rows.push((
                 Row::Bot(bot.id),
@@ -983,7 +1042,19 @@ pub(super) fn bot_mode_list(
             ));
         }
     }
-    if list.more {
+    let searches_rest = !query.is_empty() && list.reads_rest;
+    if let Some(why) = list.more_failure.as_ref().filter(|_| list.more) {
+        rows.push((
+            Row::More,
+            stale_list(
+                "Couldn't load more bots",
+                why,
+                BotsAction::More,
+                "bots.load",
+                modal_open,
+            ),
+        ));
+    } else if list.more && !searches_rest {
         let grid = RowGrid::child(false);
         let content = grid.content(
             Icon::More.handle().icon().size(CHILD_ROW_ICON_SIZE),
@@ -1040,25 +1111,24 @@ pub(super) fn bot_mode_list(
             ));
         }
     }
-    if matching.is_empty()
+    if searches_rest {
+        rows.push((Row::None, note("Searching the rest of your bots…")));
+    } else if matching.is_empty()
         && templates.is_empty()
         && requests.is_empty()
-        && !matches!(list.read, BotListRead::Failed(_))
+        && (list.loaded || list.failure.is_none())
     {
         rows.push((
             Row::None,
-            widget::container(
-                design::caption(if !query.is_empty() {
-                    "No matching bots."
-                } else if list.read == BotListRead::Loading {
-                    "Loading bots…"
-                } else {
-                    "No bots yet. Press + to add one."
-                })
-                .class(theme::Text::Custom(design::muted_text)),
-            )
-            .padding(space::M)
-            .into(),
+            note(if !list.loaded {
+                "Loading bots…"
+            } else if query.is_empty() {
+                "No bots yet. Press + to add one."
+            } else if list.more {
+                "No matching bots among those loaded."
+            } else {
+                "No matching bots."
+            }),
         ));
     }
     if query.is_empty() {

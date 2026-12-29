@@ -184,18 +184,11 @@ pub enum Action {
 /// Turns on bot `id` if the person has agreed to just that before, and gives
 /// it as it then is; nothing where its page has to be read first.
 fn enable_agreed(
-    context: transport::Context,
+    mut send: impl FnMut(Request) -> Result<Response, String>,
     id: Uuid,
     saw: u64,
 ) -> Result<Option<Automation>, String> {
-    let automation = send_show_request(context.clone(), id)?;
-    let send = |request: Request| {
-        let activity = super::request_failure::Activity::automation(&request);
-        let scoped = context.is_scoped();
-        let failed = |error| super::request_failure::message(error, activity, scoped);
-        let mut client = context.clone().connect(activity)?;
-        client.request_with_visibility(request).map_err(failed)
-    };
+    let automation = shown_bot(id, send(Request::Show { id })?)?;
     // A record that can't be read says nothing, so the page is.
     let events = match send(Request::Audit {
         id,
@@ -224,12 +217,11 @@ fn enable_agreed(
 }
 
 fn send_show_request(context: transport::Context, id: Uuid) -> Result<Automation, String> {
-    let request = Request::Show { id };
-    let activity = super::request_failure::Activity::automation(&request);
-    let scoped = context.is_scoped();
-    let failed = |error| super::request_failure::message(error, activity, scoped);
-    let mut client = context.connect(activity)?;
-    match client.request_with_visibility(request).map_err(failed)? {
+    shown_bot(id, context.request(Request::Show { id })?)
+}
+
+fn shown_bot(id: Uuid, shown: Response) -> Result<Automation, String> {
+    match shown {
         Response::Automation(automation) => Ok(*automation),
         other => {
             tracing::warn!(bot_id = %id, response = ?other, "unexpected daemon response while loading bot");
@@ -525,9 +517,11 @@ impl Cagents {
         self.bot_inspector.errors.remove(&id);
         let context = transport::Context::capture();
         iced::Task::future(async move {
-            let result = tokio::task::spawn_blocking(move || enable_agreed(context, id, saw))
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()));
+            let result = tokio::task::spawn_blocking(move || {
+                enable_agreed(|request| context.clone().request(request), id, saw)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
             Message::BotInspector(match result {
                 Ok(None) => Action::ReviewBeforeEnabling { id },
                 result => Action::MutationFinished {
@@ -878,6 +872,7 @@ impl Cagents {
                     Ok(Some(updated)) => {
                         self.bot_inspector.cache.insert(id, updated.clone());
                         self.bot_inspector.errors.remove(&id);
+                        self.automation_ui.changed_to(updated);
                         if changed_triggers
                             && self
                                 .bot_inspector
@@ -893,18 +888,19 @@ impl Cagents {
                                 "Triggers updated. Bot paused until you confirm the updated triggers.",
                             ));
                         }
+                        // The rest is read behind whatever the pane is on, so
+                        // a form or question open there stays as it is.
                         self.automations_changed(true);
-                        return self.update_automation_ui(crate::automation_ui::Action::Refresh);
+                        self.sync_sidebar_bots();
                     }
                     Ok(None) => {
                         self.bot_inspector.errors.remove(&id);
                         self.automations_changed(true);
-                        return self.update_automation_ui(crate::automation_ui::Action::Refresh);
                     }
                     Err(error) => {
                         self.bot_inspector.errors.insert(id, error.clone());
-                        // Asked from the sidebar, nothing in view may say so.
-                        if self.focused_bot_id() != Some(id) {
+                        // Its inspector says so beneath the buttons.
+                        if !self.inspects_bot(id) {
                             self.status = Some(
                                 TransientNotice::warning(
                                     Raised::Asked,
@@ -918,6 +914,15 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    /// Whether the bot's own section is open in view, beside what is focused.
+    fn inspects_bot(&self, id: Uuid) -> bool {
+        self.context_sections
+            .is_open(context_sections::Section::Bot)
+            && self.workspace.focused().is_some_and(|card| {
+                self.card_bot_id(card) == Some(id) && self.pane_inspector_layout(card).is_some()
+            })
     }
 
     /// Builds the `Section::Bot` inspector pane for `card` when `card` belongs
@@ -953,12 +958,7 @@ impl Cagents {
             .or_else(|| summary.map(|s| s.trigger_count.max(1)))
             .unwrap_or(1);
 
-        let can_run_now = cached.is_some_and(|a| {
-            a.blocked.is_none()
-                && a.paused_because.is_none()
-                && (!a.definition.when.answers_prompts() || a.enabled)
-                && a.definition.can_run_manually()
-        });
+        let runs = cached.and_then(|bot| crate::automation_ui::run_by_hand(bot, None));
 
         // What is done with the bot is in the body, as on its page.
         let (pin, pins) = if pinned {
@@ -992,15 +992,7 @@ impl Cagents {
         };
 
         let body = open.then(|| {
-            self.bot_inspector_body(
-                bot_id,
-                cached,
-                summary,
-                busy,
-                modal_open,
-                enabled,
-                can_run_now,
-            )
+            self.bot_inspector_body(bot_id, cached, summary, busy, modal_open, enabled, runs)
         });
 
         Some(context_sections::Pane {
@@ -1036,7 +1028,7 @@ impl Cagents {
         busy: bool,
         modal_open: bool,
         enabled: bool,
-        can_run_now: bool,
+        runs: Option<Result<(), &'static str>>,
     ) -> Element<'a, Message> {
         let mut column = widget::column::with_capacity(9)
             .spacing(space::S)
@@ -1047,12 +1039,13 @@ impl Cagents {
             |action, held: bool| (!modal_open && !held).then_some(Message::BotInspector(action));
         // As its page has them.
         let mut actions: Vec<Element<'_, Message>> = Vec::with_capacity(3);
-        if can_run_now {
-            actions.push(
-                crate::ui_controls::button::secondary(BotAction::Run.label())
-                    .on_press_maybe(press(Action::RunNow { id: bot_id }, busy))
-                    .into(),
-            );
+        if let Some(runs) = runs {
+            let run = crate::ui_controls::button::secondary(BotAction::Run.label())
+                .on_press_maybe(press(Action::RunNow { id: bot_id }, busy || runs.is_err()));
+            actions.push(match runs {
+                Ok(()) => run.into(),
+                Err(reason) => run.disabled_reason(reason).into(),
+            });
         }
         actions.push(
             crate::ui_controls::button::secondary(BotAction::Edit.label())
@@ -1797,6 +1790,132 @@ mod tests {
         assert!(app.bot_inspector.mutating.is_empty());
         assert!(app.automation_ui.showing_for_test());
         assert!(!app.automation_ui.starting_for_test(), "nothing is sent");
+    }
+
+    /// It is turned on only as the person last agreed to it, and by what the
+    /// daemon has now rather than what the window drew.
+    #[test]
+    fn a_bot_is_enabled_away_from_its_page_only_as_it_was_agreed_to() {
+        use crate::automations::{LifecycleActor, LifecycleCause, LifecycleEvent, LifecyclePage};
+        let mut bot = crate::automation_ui::test_support::automation();
+        bot.enabled = false;
+        let event = |cause, enabled| LifecycleEvent {
+            sequence: 1,
+            automation: bot.id,
+            revision: bot.revision,
+            occurred_ms: 1,
+            cause,
+            actor: LifecycleActor::UserManagement,
+            enabled,
+            blocked: false,
+            firing: None,
+        };
+        let agreed = event(LifecycleCause::Enabled, true);
+        let edited = event(LifecycleCause::Edited, false);
+        let ask = |saw: u64, record: Option<LifecycleEvent>, turned: Result<(), &str>| {
+            let mut asked = Vec::new();
+            let result = enable_agreed(
+                |request| {
+                    let answer = match &request {
+                        Request::Show { .. } => Ok(Response::Automation(Box::new(bot.clone()))),
+                        Request::Audit { .. } => record
+                            .clone()
+                            .map(|event| {
+                                Response::Audit(LifecyclePage {
+                                    events: vec![event],
+                                    next: None,
+                                    earlier_events_unavailable: false,
+                                })
+                            })
+                            .ok_or_else(|| "The record can't be read".to_owned()),
+                        Request::SetEnabled { .. } => turned.map_err(str::to_owned).map(|()| {
+                            let mut on = bot.clone();
+                            on.enabled = true;
+                            Response::Automation(Box::new(on))
+                        }),
+                        other => panic!("{other:?}"),
+                    };
+                    asked.push(request);
+                    answer
+                },
+                bot.id,
+                saw,
+            );
+            (asked, result)
+        };
+
+        let (asked, on) = ask(bot.revision, Some(agreed.clone()), Ok(()));
+        assert!(on.unwrap().is_some_and(|bot| bot.enabled));
+        assert!(
+            matches!(
+                asked.as_slice(),
+                [
+                    Request::Show { .. },
+                    Request::Audit { .. },
+                    Request::SetEnabled {
+                        revision,
+                        enabled: true,
+                        confirmed: true,
+                        shown_command: None,
+                        ..
+                    },
+                ] if *revision == bot.revision
+            ),
+            "{asked:?}"
+        );
+        // Its page is read first where nothing says it was agreed to.
+        for (saw, record) in [
+            (bot.revision, None),
+            (bot.revision, Some(edited)),
+            (bot.revision.wrapping_sub(1), Some(agreed.clone())),
+        ] {
+            let (asked, on) = ask(saw, record, Ok(()));
+            assert_eq!(on, Ok(None));
+            assert!(
+                matches!(
+                    asked.as_slice(),
+                    [Request::Show { .. }, Request::Audit { .. }]
+                ),
+                "{asked:?}"
+            );
+        }
+        let (_, refused) = ask(bot.revision, Some(agreed), Err("It changed"));
+        assert_eq!(refused, Err("It changed".to_owned()));
+    }
+
+    /// Pausing a bot from its row goes on beside a form open for another.
+    #[test]
+    fn a_change_from_a_row_leaves_an_open_form_alone() {
+        use crate::automation_ui::{Action as Pane, Field};
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        drop(app.update_automation_ui(Pane::New));
+        drop(app.update_automation_ui(Pane::Field(Field::Name, "Triage".into())));
+        let mut paused = crate::automation_ui::test_support::automation();
+        paused.enabled = false;
+        drop(app.handle_bot_inspector(Action::MutationFinished {
+            id: paused.id,
+            was_enabled: true,
+            changed_triggers: false,
+            result: Arc::new(Ok(Some(paused))),
+        }));
+        assert_eq!(app.automation_ui.in_flight_for_test(), None);
+        assert!(app.automation_ui.draft_dirty());
+    }
+
+    /// Only the bot's own inspector says it otherwise.
+    #[test]
+    fn a_change_that_failed_is_said_unless_its_inspector_does() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let bot = crate::automation_ui::test_support::automation();
+        drop(app.open_automation(bot.id));
+        drop(app.handle_bot_inspector(Action::MutationFinished {
+            id: bot.id,
+            was_enabled: true,
+            changed_triggers: false,
+            result: Arc::new(Err("It changed".into())),
+        }));
+        let said = app.status.as_ref().expect("nothing in view says so");
+        assert_eq!(said.message, "The bot couldn’t be changed.");
     }
 
     /// That another bot's draft is in the way is said until it isn't.

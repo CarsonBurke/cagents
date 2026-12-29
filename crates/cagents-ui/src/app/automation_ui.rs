@@ -22,11 +22,12 @@ fn bot_warning(row: &crate::automations::Summary) -> Option<crate::sidebar::BotW
         .paused_because
         .as_ref()
         .or(row.blocked.as_ref())
-        .or(row.waiting.as_ref());
+        .map(String::as_str)
+        .or_else(|| cagents_ui_kit::bot::waits_for_person(row));
     let failed = held_up.is_none();
     // One the person paused reads as paused, however its last run went.
     let reason = held_up
-        .cloned()
+        .map(str::to_owned)
         .or_else(|| last_failure(row).filter(|_| row.enabled))?;
     Some(crate::sidebar::BotWarning { reason, failed })
 }
@@ -438,19 +439,14 @@ impl Cagents {
 
     /// What the sidebar's list of bots says beside its rows.
     fn bot_list(&self) -> crate::sidebar::BotList {
-        use crate::sidebar::{BotListRead, BotRequest};
+        use crate::sidebar::BotRequest;
+        let cause = |error: &str| crate::design::failure_cause(error).to_owned();
         crate::sidebar::BotList {
-            read: if self.automation_ui.list_loaded() {
-                BotListRead::Loaded
-            } else {
-                match self.automation_ui.list_failure() {
-                    Some(error) => {
-                        BotListRead::Failed(crate::design::failure_cause(error).to_owned())
-                    }
-                    None => BotListRead::Loading,
-                }
-            },
+            loaded: self.automation_ui.list_known(),
+            failure: self.automation_ui.list_failure().map(cause),
             more: self.automation_ui.lists_more(),
+            more_failure: self.automation_ui.more_failure().map(cause),
+            reads_rest: self.automation_ui.reads_every_page(),
             requests: self
                 .automation_ui
                 .proposals()
@@ -467,6 +463,19 @@ impl Cagents {
             command_requests: self.commands.pane.pending_proposals(),
             takes_builtins: self.automation_ui.has_targets(),
             page: self.focused_bots_page(),
+        }
+    }
+
+    /// Reads the bots not loaded yet while the sidebar is searched, which
+    /// would otherwise find only those that are.
+    pub(super) fn load_searched_bots(&mut self) -> Task<Message> {
+        if self
+            .automation_ui
+            .want_every_bot(self.sidebar_state.searches_bots())
+        {
+            self.update_automation_ui(Action::More)
+        } else {
+            Task::none()
         }
     }
 
@@ -929,7 +938,7 @@ impl Cagents {
             return self.show_commands();
         }
         if let Action::OpenChat(id) = action {
-            return self.find_bot_chat(id);
+            return self.find_bot_chat(id, true);
         }
         if let Action::OpenPromptSession(session) = action {
             return self.open_session_link(session.to_string());

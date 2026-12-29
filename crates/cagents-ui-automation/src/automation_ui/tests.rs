@@ -5211,6 +5211,102 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_pagination() {
     assert!(state.selected.is_none() && state.draft.is_none() && state.run.is_none());
 }
 
+/// A search needs the bots not loaded yet, however many pages they are on.
+#[test]
+fn a_search_reads_every_page_and_says_when_one_cannot_be() {
+    let rows = list_refresh_rows(PAGE * 2 + 1);
+    let mut state = State::default();
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
+        panic!()
+    };
+    receive_list(&mut state, sequence, rows[..PAGE].to_vec());
+    assert!(!state.want_every_bot(false));
+    assert!(state.want_every_bot(true) && state.reads_every_page());
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
+        panic!()
+    };
+    // The next letter typed starts no second read of the page.
+    assert!(state.want_every_bot(true));
+    assert!(state.update(Action::More).is_none());
+    let Some(Effect::Request { sequence, request }) = state.update(Action::Received {
+        sequence,
+        result: Arc::new(Ok(Response::Listed(rows[PAGE..PAGE * 2].to_vec()))),
+    }) else {
+        panic!("the last page is read by itself");
+    };
+    assert_eq!(
+        request,
+        Request::List {
+            after: Some(rows[PAGE * 2 - 1].id),
+            limit: PAGE
+        }
+    );
+    // It isn't asked for over and over while it fails.
+    state.update(Action::Received {
+        sequence,
+        result: Arc::new(Err("The daemon is busy".into())),
+    });
+    assert_eq!(state.more_failure(), Some("The daemon is busy"));
+    assert!(state.error.is_none() && state.list_loaded() && !state.reads_every_page());
+    assert_eq!(state.rows.len(), PAGE * 2);
+
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
+        panic!()
+    };
+    receive_list(&mut state, sequence, rows[PAGE * 2..].to_vec());
+    assert_eq!(state.rows.len(), rows.len());
+    assert!(state.more_failure().is_none() && !state.lists_more());
+    assert!(!state.want_every_bot(true));
+}
+
+#[test]
+fn a_page_asked_for_is_read_after_what_was_asked_since() {
+    let rows = list_refresh_rows(PAGE + 1);
+    let mut state = State::default();
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
+        panic!()
+    };
+    receive_list(&mut state, sequence, rows[..PAGE].to_vec());
+    assert!(state.update(Action::More).is_some());
+    assert!(matches!(
+        state.update(Action::Select(rows[0].id)),
+        Some(Effect::Request {
+            request: Request::Show { .. },
+            ..
+        })
+    ));
+    assert!(state.more_owed);
+    state.pending = None;
+    state.changed = false;
+    assert!(state.read_owed());
+    assert!(matches!(
+        state.update(Action::Tick),
+        Some(Effect::Request {
+            request: Request::List { after: Some(after), .. },
+            ..
+        }) if after == rows[PAGE - 1].id
+    ));
+}
+
+#[test]
+fn what_is_typed_in_the_form_goes_with_a_read_of_the_list() {
+    let rows = list_refresh_rows(PAGE + 1);
+    let mut state = State::default();
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
+        panic!()
+    };
+    receive_list(&mut state, sequence, rows[..PAGE].to_vec());
+    state.update(Action::New);
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
+        panic!()
+    };
+    state.update(Action::Field(Field::Name, "Triage".into()));
+    assert_eq!(state.draft.as_ref().unwrap().name, "Triage");
+    receive_list(&mut state, sequence, rows[PAGE..].to_vec());
+    assert_eq!(state.rows.len(), rows.len());
+    assert_eq!(state.draft.as_ref().unwrap().name, "Triage");
+}
+
 /// Beside an open automation, the rest of a long list is read page by
 /// page without reading the automation again, and a change told
 /// meanwhile is read from the top once the pages are done.
@@ -10292,7 +10388,7 @@ fn a_list_that_cannot_be_read_is_said_by_the_sidebar_alone() {
             panic!("the list is read again");
         };
         receive_list(&mut state, sequence, vec![owner.summary(None)]);
-        assert!(state.list_loaded());
+        assert!(state.list_loaded() && state.list_known());
         assert_eq!(state.list_failure(), None);
     }
 }

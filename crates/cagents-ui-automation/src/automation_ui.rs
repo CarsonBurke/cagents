@@ -43,11 +43,11 @@ mod run_result;
 mod run_work;
 mod shown;
 mod unsent;
-pub use bot_action::{AGREEMENT_EVENTS, Seen, enables_unread};
+pub use bot_action::{AGREEMENT_EVENTS, Seen, enables_unread, run_by_hand};
 use bot_action::{Agreement, Asked, OnPage};
 pub use bot_page::{Fact, facts_card};
 pub use cagents_ui_kit::bot::BotAction;
-use cagents_ui_kit::bot::held_reason;
+use cagents_ui_kit::bot::{held_reason, interrupted};
 use draft_view::*;
 use formatting::*;
 pub use formatting::{
@@ -332,6 +332,23 @@ pub enum Action {
 impl Action {
     pub fn answers_draft_dialog(&self) -> bool {
         matches!(self, Self::KeepDraft(_) | Self::DiscardDraft(_))
+    }
+    /// Whether it changes only what is written in the form.
+    fn edits_form(&self) -> bool {
+        matches!(
+            self,
+            Self::Field(..)
+                | Self::Model(..)
+                | Self::Effort(..)
+                | Self::Command(..)
+                | Self::CommandInput(..)
+                | Self::Precheck(..)
+                | Self::Keep(_)
+                | Self::Agent(..)
+                | Self::Place(_)
+                | Self::AtOnce(_)
+                | Self::Trigger(_)
+        )
     }
     pub fn background(&self) -> bool {
         matches!(
@@ -628,6 +645,7 @@ impl Pending {
         matches!(
             self,
             Self::RefreshList
+                | Self::List { append: true }
                 | Self::RefreshLoadedList(_)
                 | Self::PauseCause { .. }
                 | Self::Agreed { .. }
@@ -2022,6 +2040,14 @@ pub struct State {
     /// Whether the daemon has a steward queue to start automations.
     steward_queue: bool,
     list_status: ListStatus,
+    /// Whether the list was read before, however its last read went.
+    list_known: bool,
+    /// Why the next page couldn't be read. It is read again when asked for.
+    more_failure: Option<String>,
+    /// The next page was asked for, and what was asked since went first.
+    more_owed: bool,
+    /// Every bot is wanted, as a search does, rather than the pages read.
+    every_page: bool,
     // The newest firing learned from an authoritative first history page.
     // Older pages and detail reads may update it, but cannot replace it.
     last_firings: BTreeMap<Uuid, (u64, Uuid)>,
@@ -2439,7 +2465,7 @@ impl State {
     /// controls wait to be read, or a run history the user came back to, is
     /// owed that once no run covers it, however the run was left.
     pub fn read_owed(&self) -> bool {
-        (self.page_owed() || self.list_changed || self.list_pages_owed)
+        (self.page_owed() || self.list_changed || self.list_pages_owed || self.next_page_owed())
             && self.pending.is_none()
             && self.draft.is_none()
             && self.discard_draft.is_none()
@@ -2460,11 +2486,59 @@ impl State {
     pub fn list_loaded(&self) -> bool {
         matches!(self.list_status, ListStatus::Loaded)
     }
-    /// Why the list couldn't be read, while nothing of it shows.
+    /// Whether the list was read before, so that what is loaded of it stands
+    /// even where it couldn't be read again.
+    pub fn list_known(&self) -> bool {
+        self.list_known
+    }
+    /// Why the list couldn't be read the last time.
     pub fn list_failure(&self) -> Option<&str> {
         match &self.list_status {
-            ListStatus::Failed(error) if self.rows.is_empty() => Some(error),
+            ListStatus::Failed(error) => Some(error),
             _ => None,
+        }
+    }
+    /// Why more of the list couldn't be read.
+    pub fn more_failure(&self) -> Option<&str> {
+        self.more_failure.as_deref()
+    }
+    /// Has every page of the list read, as a search of it needs, or no more
+    /// than is asked for. Whether there is one to ask for now.
+    pub fn want_every_bot(&mut self, wanted: bool) -> bool {
+        self.every_page = wanted;
+        if wanted {
+            self.more_failure = None;
+        }
+        wanted && self.next_page_owed()
+    }
+    fn next_page_owed(&self) -> bool {
+        self.more && self.more_failure.is_none() && (self.every_page || self.more_owed)
+    }
+    fn read_next_page(&mut self) -> Option<Effect> {
+        self.more_owed = false;
+        self.more_failure = None;
+        self.request(
+            Pending::List { append: true },
+            Request::List {
+                after: self.after,
+                limit: PAGE,
+            },
+        )
+    }
+    /// Whether the rest of the list is on its way, for a search to go on in.
+    pub fn reads_every_page(&self) -> bool {
+        self.every_page && self.next_page_owed()
+    }
+    /// Has the row of `automation` say how it is now, as another part of the
+    /// window just changed it. A read of the list still settles it.
+    pub fn changed_to(&mut self, automation: &Automation) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == automation.id)
+            && row.revision <= automation.revision
+        {
+            *row = Summary {
+                waiting: row.waiting.take().filter(|_| automation.enabled),
+                ..automation.summary(row.last_state)
+            };
         }
     }
     /// Whether the daemon has more than are loaded.
@@ -2528,13 +2602,12 @@ impl State {
     /// and would come back as if it weren't. What is written in one and not
     /// saved is kept with the window ([`Self::unsent`]).
     pub fn save_blocker(&self) -> Option<&'static str> {
-        (self.draft.is_some() && self.saving()).then_some("Wait for the automation save to finish.")
+        (self.draft.is_some() && self.saving()).then_some("Wait for the bot to be saved.")
     }
     pub fn draft_close_blocker(&self) -> Option<&'static str> {
         self.save_blocker().or_else(|| {
-            self.draft_dirty().then_some(
-                "The automation has unsaved changes. Save your changes or discard the draft.",
-            )
+            self.draft_dirty()
+                .then_some("The bot has unsaved changes. Save your changes or discard the draft.")
         })
     }
     fn saving(&self) -> bool {
@@ -2574,7 +2647,7 @@ impl State {
         Some(crate::question::confirmation_surface(
             crate::question::Question::DiscardAutomationDraft,
             widget::column::with_children(vec![
-                crate::design::title("Discard automation changes?").into(),
+                crate::design::title("Discard your changes to this bot?").into(),
                 crate::design::body("Your unsaved changes will be lost.").into(),
             ])
             .spacing(space::M),
@@ -2626,6 +2699,7 @@ impl State {
         if let Some((_, pending)) = self.pending {
             self.changed = true;
             self.list_changed |= pending.reads_list();
+            self.more_owed |= matches!(pending, Pending::List { append: true });
         }
     }
 
@@ -3234,6 +3308,7 @@ impl State {
         self.last_firings
             .retain(|id, _| self.rows.iter().any(|row| row.id == *id));
         self.list_status = ListStatus::Loaded;
+        self.list_known = true;
         self.loaded_list_refresh = (!complete).then_some(LoadedListRefresh {
             after: last,
             through: refresh.through,
@@ -4128,23 +4203,24 @@ impl State {
             if self
                 .pending
                 .is_some_and(|(_, pending)| !pending.background_read())
-                || (matches!(action, Action::More) && !self.more)
+                || (matches!(action, Action::More)
+                    && (!self.more
+                        || matches!(self.pending, Some((_, Pending::List { append: true })))))
             {
                 return None;
             }
             self.set_aside_read();
             self.pending = None;
-            if matches!(action, Action::More) {
-                return self.request(
-                    Pending::List { append: true },
-                    Request::List {
-                        after: self.after,
-                        limit: PAGE,
-                    },
-                );
-            }
-            self.list_changed = false;
-            return self.read_list();
+            // What the pane says went wrong isn't about the list.
+            let error = self.error.clone();
+            let read = if matches!(action, Action::More) {
+                self.read_next_page()
+            } else {
+                self.list_changed = false;
+                self.read_list()
+            };
+            self.error = error;
+            return read;
         }
         if let Action::KeepDraft(generation) | Action::DiscardDraft(generation) = &action {
             if self
@@ -4361,6 +4437,10 @@ impl State {
                         self.list_failed(error);
                         return None;
                     }
+                    if matches!(pending, Pending::List { append: true }) {
+                        self.more_failure = Some(error);
+                        return None;
+                    }
                     // That there is nothing to do is no failure, though it
                     // comes as one, beneath what couldn't be done.
                     let nothing = crate::automations::prompts::NOTHING_WAITS;
@@ -4397,6 +4477,8 @@ impl State {
                 }
                 Ok(Response::Listed(rows)) => {
                     self.list_status = ListStatus::Loaded;
+                    self.list_known = true;
+                    self.more_failure = None;
                     self.more = rows.len() == PAGE;
                     self.after = rows.last().map(|row| row.id);
                     let open_row = self.selected.as_ref().and_then(|selected| {
@@ -4441,6 +4523,15 @@ impl State {
                         }) {
                             self.rows.push(row);
                         }
+                    }
+                    if self.every_page
+                        && matches!(pending, Pending::List { append: true })
+                        && self.next_page_owed()
+                    {
+                        let error = self.error.clone();
+                        let read = self.read_next_page();
+                        self.error = error;
+                        return read;
                     }
                     // Refreshing with an automation open also reads it and its
                     // newest runs; its poll keeps a stable page instead.
@@ -4806,7 +4897,10 @@ impl State {
             }
             return None;
         }
-        if let Some((_, pending)) = self.pending {
+        // What is written in the form goes with none of the list's reads.
+        if let Some((_, pending)) = self.pending
+            && !(pending.reads_list() && action.edits_form())
+        {
             // Opening a run's chat changes nothing, so it gives way as well.
             let chooses_another = match &action {
                 Action::Select(id) => {
@@ -4855,6 +4949,12 @@ impl State {
             self.pass_failed = false;
             if std::mem::take(&mut self.list_pages_owed) && self.loaded_list_refresh.is_some() {
                 return self.read_list();
+            }
+            if self.next_page_owed() && self.list_known {
+                let error = self.error.clone();
+                let read = self.read_next_page();
+                self.error = error;
+                return read;
             }
             // What covers the list is read first, then the list, in turns.
             let covered = self.covers_list();

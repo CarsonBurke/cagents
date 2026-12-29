@@ -337,9 +337,16 @@ pub struct SidebarBot {
 /// What the list of bots says beside its rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BotList {
-    pub read: BotListRead,
+    /// Whether it was read, however its last read went.
+    pub loaded: bool,
+    /// Why it couldn't be read the last time.
+    pub failure: Option<String>,
     /// Whether the daemon has more than are loaded.
     pub more: bool,
+    /// Why more of them couldn't be loaded.
+    pub more_failure: Option<String>,
+    /// Whether the rest are being loaded, for a search to go on in.
+    pub reads_rest: bool,
     /// Bots that agents asked for, waiting for the person.
     pub requests: Vec<BotRequest>,
     /// Saved commands that agents asked for, waiting for the person.
@@ -350,13 +357,11 @@ pub struct BotList {
     pub page: Option<BotsPage>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum BotListRead {
-    #[default]
-    Loading,
-    Loaded,
-    /// Why the list couldn't be read.
-    Failed(String),
+impl BotList {
+    /// Whether every bot is loaded, so that one not listed isn't there.
+    fn complete(&self) -> bool {
+        self.loaded && !self.more
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

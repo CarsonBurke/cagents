@@ -20,17 +20,11 @@ impl OnPage for BotAction {
     /// What the page of `automation` does for this, unless its control there
     /// can't be pressed.
     fn on_page(self, automation: &Automation) -> Option<Action> {
-        let definition = &automation.definition;
         let blocked = automation.blocked.is_some();
         let active = automation.active_firing.is_some();
         match self {
-            Self::Run => (!blocked
-                && if definition.when.answers_prompts() {
-                    automation.enabled
-                } else {
-                    definition.can_run_manually() && !active
-                })
-            .then(|| Action::RunNow(Seen::of(automation))),
+            Self::Run => matches!(run_by_hand(automation, None), Some(Ok(())))
+                .then(|| Action::RunNow(Seen::of(automation))),
             Self::Enable => {
                 (!blocked && !automation.enabled).then(|| Action::Enable(Seen::of(automation)))
             }
@@ -83,6 +77,29 @@ impl Asked {
             self.action.agreement(automation)
         }
     }
+}
+
+/// Whether `automation` runs when asked to: `None` where only what starts it
+/// says what a run is about, else whether it can now, or why not.
+pub fn run_by_hand(
+    automation: &Automation,
+    paused_by: Option<crate::automations::LifecycleCause>,
+) -> Option<Result<(), &'static str>> {
+    let blocked = automation.blocked.is_some();
+    let held = held_reason(
+        blocked,
+        automation.active_firing.is_some(),
+        paused_by.or_else(|| interrupted(automation.paused_because.as_deref())),
+    );
+    let refused = if automation.definition.when.answers_prompts() {
+        held.filter(|_| blocked)
+            .or((!automation.enabled).then_some("Enable it first"))
+    } else if automation.definition.can_run_manually() {
+        held
+    } else {
+        return None;
+    };
+    Some(refused.map_or(Ok(()), Err))
 }
 
 /// How many of the newest lifecycle events say whether something was agreed to.

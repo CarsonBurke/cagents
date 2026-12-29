@@ -333,12 +333,17 @@ pub(super) fn view_inner<'a>(
         );
         if !compact && state.nav.bot_search_open {
             content = content.push(
-                widget::container(bots::bot_mode_search(&model.bots, state, modal_open))
-                    .class(theme::Container::Primary)
-                    .padding(design::with_vertical_rail(Padding::from([
-                        space::S,
-                        ROW_GUTTER,
-                    ]))),
+                widget::container(bots::bot_mode_search(
+                    &model.bots,
+                    &model.bot_list,
+                    state,
+                    modal_open,
+                ))
+                .class(theme::Container::Primary)
+                .padding(design::with_vertical_rail(Padding::from([
+                    space::S,
+                    ROW_GUTTER,
+                ]))),
             );
         }
         content = content.push(bots::bot_mode_list(
