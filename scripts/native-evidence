@@ -2562,7 +2562,10 @@ refuse_drive_programs() {
     while [ "$#" -gt 0 ]; do
         case $1 in
             --session | --window | --observer) shift; [ "$#" -eq 0 ] || shift ;;
-            -*) shift ;;
+            --session=* | --window=* | --observer=* | --json | --no-heal | --help | -h) shift ;;
+            # The harness also takes shortened options, some of which have a
+            # value that would pass for the command here.
+            -*) die "drive does not know the option $1; before the command it takes --session, --window, --observer, --json and --no-heal, in full" 2 ;;
             exec | start) die "drive does not run programs, which would get this account's home; use: nested CMD..." 2 ;;
             *) return 0 ;;
         esac
