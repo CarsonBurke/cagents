@@ -102,6 +102,13 @@ impl ControlClient {
             {
                 return Err(service_too_old(&format!("use {what}")));
             }
+            if !self.supports(Capability::BotTriggers)
+                && let Request::Create { definition, .. } | Request::Edit { definition, .. } =
+                    &operation
+                && definition.combines_triggers()
+            {
+                return Err(service_too_old("combine these triggers on one bot"));
+            }
             let request = self.for_device_with(
                 ClientRequest::Automation {
                     authority,
@@ -737,6 +744,7 @@ mod tests {
                 project_agnostic: false,
                 trigger_label: None,
                 trigger_count: 0,
+                other_triggers: Vec::new(),
                 runs_by_hand: None,
                 channel: None,
                 reuse_agent: None,

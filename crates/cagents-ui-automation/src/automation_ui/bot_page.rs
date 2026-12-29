@@ -1,6 +1,6 @@
-//! A bot's page: what it does, as the rows of Settings its form edits, then
-//! its instructions and its runs. The bot inspector draws the same facts from
-//! [`State::facts`] with [`facts_card`].
+//! A bot's page: what starts it and what it does, as the rows of Settings its
+//! form edits, then its instructions and its runs. The bot inspector draws the
+//! same from [`State::triggers`] and [`State::facts`].
 
 use super::*;
 use crate::settings_widgets::{Setting, card, field, list_card, titled};
@@ -12,8 +12,6 @@ pub struct Fact {
     name: &'static str,
     value: String,
     detail: String,
-    /// Which of its triggers it is about, in their order.
-    trigger: Option<usize>,
     shape: Shape,
     /// The agent whose icon the value stands beside.
     provider: Option<Provider>,
@@ -41,7 +39,6 @@ impl Fact {
             name,
             value: value.into(),
             detail: detail.into(),
-            trigger: None,
             shape: Shape::Line,
             provider: None,
         }
@@ -62,43 +59,24 @@ impl Fact {
         self.provider = Some(provider);
         self
     }
-
-    /// Which of the bot's triggers it is about, if one.
-    pub fn trigger(&self) -> Option<usize> {
-        self.trigger
-    }
 }
 
-/// `facts` on a card, as Settings has its rows, each ending in what `controls`
-/// gives for it.
-pub fn facts_card<'a, Message: Clone + 'static>(
-    facts: Vec<Fact>,
-    mut controls: impl FnMut(&Fact) -> Vec<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    let rows = facts
-        .into_iter()
-        .map(|fact| {
-            let controls = controls(&fact);
-            fact_row(fact, controls)
-        })
-        .collect();
+/// `facts` on a card, as Settings has its rows.
+pub fn facts_card<'a, Message: Clone + 'static>(facts: Vec<Fact>) -> Element<'a, Message> {
+    let rows = facts.into_iter().map(fact_row).collect();
     crate::settings_widgets::group("", "", rows)
         .view("", "")
         .unwrap_or_else(|| widget::Space::new().into())
 }
 
-/// `fact` as a row of a card, ending in `controls`.
-pub(super) fn fact_row<'a, Message: Clone + 'static>(
-    fact: Fact,
-    controls: Vec<Element<'a, Message>>,
-) -> Setting<'a, Message> {
+/// `fact` as a row of a card.
+fn fact_row<'a, Message: Clone + 'static>(fact: Fact) -> Setting<'a, Message> {
     row_of(
         fact.name,
         fact.value.into(),
         fact.detail.into(),
         fact.shape,
         fact.provider,
-        controls,
     )
 }
 
@@ -110,7 +88,6 @@ pub(super) fn kept_fact_row<Message: Clone + 'static>(fact: &Fact) -> Setting<'_
         fact.detail.as_str().into(),
         fact.shape,
         fact.provider,
-        Vec::new(),
     )
 }
 
@@ -120,7 +97,6 @@ fn row_of<'a, Message: Clone + 'static>(
     detail: Cow<'a, str>,
     shape: Shape,
     provider: Option<Provider>,
-    controls: Vec<Element<'a, Message>>,
 ) -> Setting<'a, Message> {
     // A command can go on without a place to break, and nothing of it may run
     // past the edge.
@@ -136,14 +112,6 @@ fn row_of<'a, Message: Clone + 'static>(
     let value = match provider {
         Some(provider) => beside_provider(provider, value),
         None => value,
-    };
-    let value = if controls.is_empty() {
-        value
-    } else {
-        widget::row::with_children(std::iter::once(value).chain(controls))
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .into()
     };
     let row = field(name, detail, value);
     if shape == Shape::Line {
@@ -166,109 +134,43 @@ pub(super) fn first_runs_fact(definition: &Definition) -> Option<Fact> {
     )
 }
 
-/// What the agent of `definition` may do, and what becomes of a run that asks.
+/// What the agent of `definition` may do.
 pub(super) fn permissions_fact(definition: &Definition) -> Fact {
-    let provider = definition.agent.provider;
-    let mode = definition.agent.permission_mode.as_deref();
-    Fact::new(
-        "Permissions",
-        crate::hidden_text::shown_line(permission_label(provider, mode)),
-        permission_effect(
-            provider,
-            mode,
-            while_asking(
-                definition.when.stewards(),
-                matches!(definition.when, When::PullRequestMerged { .. }),
-                definition.when.answers_prompts(),
-            ),
-        ),
-    )
+    let agent = &definition.agent;
+    let label = permission_label(agent.provider, agent.permission_mode.as_deref());
+    Fact::new("Permissions", crate::hidden_text::shown_line(label), "")
 }
 
-/// What starts runs, for where a person agrees to it: with all of a command,
-/// and what another program's trigger is called.
-pub(super) fn trigger_fact(
-    name: &'static str,
-    when: &When,
-    zone: Option<&jiff::tz::TimeZone>,
-    calendar: &Calendar,
-) -> Fact {
-    match when {
-        When::Schedule(schedule) => {
-            Fact::new(name, schedule_description(schedule, zone, calendar), "")
-        }
-        When::ShellCommand {
-            command,
-            interval_seconds,
-            timeout_seconds,
-        } => Fact::new(
-            name,
-            command_in_full(command),
-            tried(*interval_seconds, *timeout_seconds),
-        )
-        .command(),
-        When::StewardQueue { at_once, .. } => Fact::new(
-            name,
-            when_description(when, calendar),
-            format!("Up to {at_once} at once"),
-        ),
-        _ => Fact::new(
-            name,
-            labeled_external(when).unwrap_or_else(|| {
-                crate::hidden_text::shown_line(&when_description(when, calendar)).into_owned()
-            }),
-            "",
-        ),
-    }
+/// The zone the times of `when` are in, if it is a schedule.
+fn zone(when: &When) -> Option<jiff::tz::TimeZone> {
+    jiff::tz::db().get(&when.schedule()?.timezone).ok()
 }
 
 impl State {
-    /// What there is to know of `automation`, but its instructions and runs.
-    pub fn facts(&self, automation: &Automation, calendar: &Calendar) -> Vec<Fact> {
+    /// What starts `automation`, with when it does next.
+    pub fn triggers(&self, automation: &Automation, calendar: &Calendar) -> Vec<TriggerRow> {
         let definition = &automation.definition;
-        let zone = |when: &When| {
-            let timezone = &when.schedule()?.timezone;
-            jiff::tz::db().get(timezone).ok()
-        };
-        let mut facts = Vec::with_capacity(8);
-        // Each has a place of its own, so that no line of a command can pass
-        // for another trigger.
-        for (index, when) in definition.all_triggers().enumerate() {
-            let name = if index == 0 { "Trigger" } else { "Also" };
-            let zone = zone(when);
-            let mut fact = trigger_fact(name, when, zone.as_ref(), calendar);
-            fact.trigger = Some(index);
-            let next = automation.next.as_ref().filter(|_| index == 0);
-            // What turning it on would do, said until it is on.
-            let paused = !automation.enabled;
-            let notes = [
-                (paused && index == 0)
-                    .then(|| enabling_note(definition))
-                    .flatten(),
-                // Said at the first of its kind.
-                (paused
-                    && definition.all_triggers().take(index).all(|earlier| {
-                        std::mem::discriminant(earlier) != std::mem::discriminant(when)
-                    }))
-                .then(|| enabling_effect(when))
-                .flatten()
-                .map(str::to_owned),
-                next.map(|next| format!("Next: {}", next_moment(calendar, next, zone.as_ref()))),
-                automation
-                    .trigger_notes
-                    .iter()
-                    .find(|note| note.index == index)
-                    .map(|note| note.said.clone()),
-            ];
-            for note in notes.into_iter().flatten() {
-                if !fact.detail.is_empty() {
-                    fact.detail.push('\n');
-                }
-                fact.detail.push_str(&note);
-            }
-            facts.push(fact);
+        let mut rows = trigger_rows(definition, calendar);
+        let next = automation.next.as_ref().zip(next_trigger(automation));
+        if let Some((next, index)) = next {
+            let zone = definition.all_triggers().nth(index).and_then(zone);
+            let next = next_moment(calendar, next, zone.as_ref());
+            rows[index].note(&format!("Next: {next}"));
         }
-        facts.push(self.place_fact(definition));
+        for note in &automation.trigger_notes {
+            if let Some(row) = rows.get_mut(note.index) {
+                row.note(&note.said);
+            }
+        }
+        rows
+    }
+
+    /// What there is to know of `automation`, but its triggers, its
+    /// instructions and its runs.
+    pub fn facts(&self, automation: &Automation) -> Vec<Fact> {
+        let definition = &automation.definition;
+        let mut facts = Vec::with_capacity(8);
+        facts.extend(self.place_fact(definition));
         facts.extend(self.agent_facts(definition));
         if definition.session_mode == SessionMode::Reuse {
             facts.push(Fact::new(
@@ -305,44 +207,24 @@ impl State {
         facts
     }
 
-    /// Whose events start its runs and where those work.
-    fn place_fact(&self, definition: &Definition) -> Fact {
+    /// Where its runs work. Whose events start them is said of each trigger.
+    fn place_fact(&self, definition: &Definition) -> Option<Fact> {
         let target = &definition.agent.target;
         let checkout = self.main_checkout(&target.repository);
         let directory = crate::ui_controls::display_path(&target.directory);
-        let place = if checkout == target.directory || definition.bot.project_agnostic {
-            directory
-        } else {
-            format!("{directory}, a worktree of {}", folder_name(checkout)).into()
-        };
-        let everywhere = definition.when.scope() == Some(PromptScope::Everywhere);
-        let value = if everywhere {
-            "Every project".to_owned()
-        } else if definition.bot.project_agnostic {
-            "No project".to_owned()
-        } else if checkout == target.directory && !definition.when.stewards() {
+        let placed = !target.directory.as_os_str().is_empty();
+        if definition.answers_everywhere() {
+            return placed.then(|| Fact::new("Runs in", directory, ""));
+        }
+        Some(if definition.bot.project_agnostic {
+            let runs_in = placed.then(|| format!("Runs in {directory}"));
+            Fact::new("Project", "No project", runs_in.unwrap_or_default())
+        } else if checkout == target.directory {
             // The path alone names it.
-            return Fact::new("Project", place, "");
+            Fact::new("Project", directory, "")
         } else {
-            folder_name(checkout)
-        };
-        let detail = if definition.when.stewards() {
-            format!(
-                "Runs in each item's worktree. One without a worktree runs in {place}{}",
-                if everywhere {
-                    ", or in its own project's folder"
-                } else {
-                    ""
-                }
-            )
-        } else if target.directory.as_os_str().is_empty() {
-            String::new()
-        } else if everywhere || definition.bot.project_agnostic {
-            format!("Runs in {place}")
-        } else {
-            place.into_owned()
-        };
-        Fact::new("Project", value, detail)
+            Fact::new("Project", folder_name(checkout), directory)
+        })
     }
 
     fn agent_facts(&self, definition: &Definition) -> Vec<Fact> {
@@ -397,7 +279,7 @@ impl State {
                 .id(run_button_id())
                 .on_press_maybe((!busy && refused.is_none()).then_some(Action::RunNow(shown)));
             // Asking again for the prompts that wait is no retry.
-            let run = if selected.definition.when.answers_prompts() {
+            let run = if selected.definition.answers_when_run() {
                 run
             } else {
                 run.instead(
@@ -453,9 +335,11 @@ impl State {
         busy: bool,
     ) -> Vec<Element<'a, Action>> {
         let waits = (busy && !self.fills_page()) || self.selected_unconfirmed();
-        let mut page = Vec::with_capacity(6);
+        let mut page = Vec::with_capacity(7);
         page.extend(self.standing(selected, waits));
-        page.push(facts_card(self.facts(selected, calendar), |_| Vec::new()));
+        let triggers = self.triggers(selected, calendar);
+        page.push(triggers_card("Triggers", triggers, |_| Vec::new()));
+        page.push(facts_card(self.facts(selected)));
         page.push(self.instructions(selected));
         if let Some(decisions) = self
             .decisions
@@ -469,14 +353,20 @@ impl State {
         page
     }
 
-    /// What isn't among its settings: what it is for, and why it is held up.
+    /// What isn't among its settings: what it is for, what turning it on would
+    /// let it do, and why it is held up.
     fn standing<'a>(&'a self, selected: &'a Automation, busy: bool) -> Option<Element<'a, Action>> {
-        let mut said: Vec<Element<'_, Action>> = Vec::with_capacity(4);
+        let mut said: Vec<Element<'_, Action>> = Vec::with_capacity(5);
         let builtin = selected.definition.builtin.as_ref();
         said.extend(
-            builtin
-                .and_then(|it| builtin::description(&it.key))
+            triggers::purpose(&selected.definition)
                 .map(|purpose| crate::design::body(purpose).into()),
+        );
+        said.extend(
+            (!selected.enabled)
+                .then(|| consent(&selected.definition))
+                .flatten()
+                .map(|allows| crate::design::body(allows).into()),
         );
         if builtin.is_some_and(|it| {
             !builtin::unedited(&selected.definition)
@@ -571,8 +461,10 @@ impl State {
         busy: bool,
     ) -> Option<Element<'a, Action>> {
         let rows = self.run_rows(calendar);
+        let only_decides = selected.definition.only_answers_prompts();
         if self.lists_decisions()
             && rows.is_empty()
+            && (only_decides || !self.history.is_empty())
             && !matches!(self.history_status, HistoryStatus::Failed(_))
         {
             return None;
@@ -591,13 +483,12 @@ impl State {
             ])),
             HistoryStatus::Failed(_) => content.push(crate::design::caption(STALE_RUNS)),
             HistoryStatus::Loaded if self.history.is_empty() => content.push(card(vec![
-                widget::column::with_children([
-                    crate::design::heading("No runs yet").into(),
-                    crate::design::description(first_run(&selected.definition.when)).into(),
-                ])
-                .spacing(crate::design::rhythm::LABEL_TO_DESCRIPTION)
-                .width(Length::Fill)
-                .into(),
+                field(
+                    "No runs yet",
+                    first_run(&selected.definition),
+                    widget::Space::new().into(),
+                )
+                .shown(),
             ])),
             HistoryStatus::Loading | HistoryStatus::Unrequested if self.history.is_empty() => {
                 content.push(crate::design::caption("Loading runs…"))
@@ -613,7 +504,7 @@ impl State {
                 .then(|| button("Older runs", Action::MoreHistory, !busy)),
         );
         Some(titled(
-            if self.lists_decisions() {
+            if only_decides {
                 "Unfinished runs"
             } else {
                 "Runs"
@@ -724,26 +615,35 @@ impl State {
 /// Said over runs that couldn't be read again.
 const STALE_RUNS: &str = "These runs may be out of date. Trying again.";
 
-/// How a bot gets its first run, for one that `when` starts.
-fn first_run(when: &When) -> &'static str {
-    match when {
-        // Its decisions say so instead.
-        When::PermissionPrompt { .. } => "",
-        When::PullRequestMerged { .. } => {
-            "While it's enabled, it runs when a worktree's pull request merges."
-        }
-        When::StewardQueue { .. } => {
-            "While it's enabled, it takes the work you mark with Steward, in Candidates or a worktree's menu."
-        }
-        When::External { .. } => {
-            "While it's enabled, it runs when triggered with cagents bot trigger, or when you choose Run now."
-        }
-        When::ShellCommand { .. } => {
-            "While it's enabled, it runs whenever its trigger command exits 0, or when you choose Run now."
-        }
-        When::Schedule(_) => {
-            "It runs on its schedule while it's enabled, or when you choose Run now."
-        }
+/// Which of its triggers the next run of `automation` is due by, by its place.
+fn next_trigger(automation: &Automation) -> Option<usize> {
+    use crate::automations::schedule::Compiled;
+    let next = automation.next.as_ref()?;
+    let mut schedules = automation
+        .definition
+        .all_triggers()
+        .enumerate()
+        .filter_map(|(index, when)| Some((index, when.schedule()?)));
+    let (first, _) = schedules.clone().next()?;
+    if schedules.clone().nth(1).is_none() {
+        return Some(first);
+    }
+    schedules
+        .find(|(_, schedule)| {
+            Compiled::new(schedule)
+                .and_then(|schedule| schedule.next_after(next.due_ms.saturating_sub(1)))
+                .is_ok_and(|due| due.due_ms == next.due_ms)
+        })
+        .map(|(index, _)| index)
+}
+
+/// What a person does to give `definition`'s bot its first run, where nothing
+/// on its page tells.
+fn first_run(definition: &Definition) -> &'static str {
+    if definition.has_steward() {
+        "Mark work with Steward in Candidates or a worktree's menu."
+    } else {
+        ""
     }
 }
 
@@ -785,14 +685,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_command_is_tried_at_the_pace_a_person_would_say() {
-        assert_eq!(tried(300, 30), "Every 5 minutes, for up to 30 seconds");
-        assert_eq!(tried(60, 60), "Every minute, for up to 1 minute");
-        assert_eq!(tried(3600, 90), "Every hour, for up to 90 seconds");
-        assert_eq!(tried(7200, 1), "Every 2 hours, for up to 1 second");
-    }
-
-    #[test]
     fn long_instructions_are_cut_where_that_saves_room() {
         assert_eq!(first_part("Review what changed."), None);
         let nearly = "A line\n".repeat(FIRST_LINES + 1);
@@ -801,5 +693,33 @@ mod tests {
         assert_eq!(first_part(&long).unwrap().lines().count(), FIRST_LINES);
         let wide = "é".repeat(3000);
         assert_eq!(first_part(&wide).unwrap().chars().count(), FIRST_CHARACTERS);
+    }
+
+    /// When it runs next is said of the schedule it is due by.
+    #[test]
+    fn a_bots_next_run_is_beside_the_schedule_that_has_it() {
+        let at = |bot: &Automation| {
+            let triggers = State::default().triggers(bot, &Calendar::now());
+            triggers
+                .iter()
+                .position(|row| format!("{row:?}").contains("Next: "))
+        };
+        let daily = |hour| {
+            When::Schedule(Schedule {
+                pattern: SchedulePattern::Daily { hour, minute: 0 },
+                timezone: "UTC".into(),
+            })
+        };
+        let mut bot = super::super::test_support::automation();
+        bot.enabled = true;
+        bot.definition.when = When::External { label: None };
+        bot.definition.bot.extra_triggers = vec![daily(9)];
+        bot.next = Some(crate::automations::Occurrence {
+            due_ms: 17 * 3_600_000,
+            local: "1970-01-01T17:00".into(),
+        });
+        assert_eq!(at(&bot), Some(1));
+        bot.definition.bot.extra_triggers.push(daily(17));
+        assert_eq!(at(&bot), Some(2));
     }
 }

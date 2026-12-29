@@ -2,7 +2,7 @@
 //! what it says at its end, what it offers to do, and what finds it.
 
 use crate::{
-    automations::{AWAITING_SIGN_IN, FiringState, LifecycleCause, PromptScope, Summary, When},
+    automations::{AWAITING_SIGN_IN, FiringState, LifecycleCause, Summary, When},
     moment::Calendar,
     ui_controls::Icon,
 };
@@ -109,7 +109,7 @@ impl Offers {
         // trigger.
         let by_hand = row.runs_by_hand.unwrap_or(row.next.is_some());
         let runs = match &row.event {
-            Some(When::PermissionPrompt { .. }) => Runs::WhileOn,
+            _ if row.answers_when_run() => Runs::WhileOn,
             // One that an event starts may have another trigger beside that.
             Some(When::PullRequestMerged { .. } | When::StewardQueue { .. }) if !by_hand => {
                 Runs::No
@@ -210,21 +210,31 @@ pub fn last_label(row: &Summary) -> Option<&str> {
     }
 }
 
-/// Which project a bot belongs to. One an event in every project starts belongs
-/// to none: its agent runs in whichever is open.
+/// Which project a bot belongs to. One that only events in every project start
+/// belongs to none: its agent runs in whichever is open.
 pub fn place(row: &Summary) -> Cow<'_, str> {
-    match row.event.as_ref().and_then(When::scope) {
-        Some(PromptScope::Everywhere) => "Every project".into(),
-        _ if row.project_agnostic => "No project".into(),
-        _ => crate::ui_controls::display_path(&row.directory),
+    if row.answers_everywhere() {
+        return "Every project".into();
+    }
+    let own = if row.project_agnostic {
+        "No project".into()
+    } else {
+        crate::ui_controls::display_path(&row.directory)
+    };
+    if row.reaches_every_project() {
+        format!("{own}, and every project for some triggers").into()
+    } else {
+        own
     }
 }
 
 /// What tells `row` apart from another of its name, and how it stands: where,
 /// how its last run went, and when it runs next or what starts it. The row
-/// itself says `end`.
+/// itself says `end`. Of several triggers it names the first and counts the
+/// rest, which [`trigger_words`] has for a search.
 pub fn facts(row: &Summary, end: Option<End>, calendar: &Calendar) -> String {
     let started_by_hand = !row.enabled && row.waiting.is_some();
+    let others = row.trigger_count.saturating_sub(1);
     [
         Some(place(row).into_owned()),
         match end {
@@ -247,11 +257,36 @@ pub fn facts(row: &Summary, end: Option<End>, calendar: &Calendar) -> String {
                 .map(|at| format!("Next: {}", calendar.moment(at)))
                 .or_else(|| row.trigger_label.clone()),
         },
+        match others {
+            0 => None,
+            1 => Some("+1 trigger".to_owned()),
+            _ => Some(format!("+{others} triggers")),
+        },
     ]
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
     .join(" · ")
+}
+
+/// What a search finds `row` by of each of its triggers.
+pub fn trigger_words(row: &Summary) -> String {
+    let first = row
+        .trigger_label
+        .clone()
+        .or_else(|| row.event.as_ref().map(When::trigger_summary));
+    let others = row.other_triggers.iter().flat_map(|when| {
+        // As its page names it, and as `facts` does the first.
+        [
+            Some(when.trigger_summary()),
+            when.event_summary().map(str::to_owned),
+        ]
+    });
+    std::iter::once(first)
+        .chain(others)
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// The states a search finds `row` by.

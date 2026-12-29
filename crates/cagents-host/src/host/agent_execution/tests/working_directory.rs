@@ -453,7 +453,7 @@ fn project_agnostic_bot_working_directory_opens_without_open_project_and_rejects
         bot: crate::automations::BotOptions {
             pinned: false,
             project_agnostic: true,
-            extra_triggers: Vec::new(),
+            ..Default::default()
         },
         visibility: Some(crate::automations::Visibility::Headless),
         session_mode: crate::automations::SessionMode::Reuse,

@@ -7,14 +7,15 @@
 
 use super::{
     AUTOMATION_PROVIDERS, COMPACT_HEADER_WIDTH,
-    bot_page::{Fact, first_runs_fact, hides_text, kept_fact_row, permissions_fact, trigger_fact},
+    bot_page::{Fact, first_runs_fact, hides_text, kept_fact_row, permissions_fact},
     formatting::provider_index,
     page,
+    triggers::{TriggerRow, trigger_rows},
 };
 use crate::{
     agent_execution::{Surface, Target},
     automations::{
-        CommandChoice, Definition, PromptScope, REMOVED_SINCE, Request, SAVED_OTHERWISE,
+        CommandChoice, Definition, REMOVED_SINCE, Request, SAVED_OTHERWISE,
         share::{OpenProject, Project, Shared},
     },
     design::{self, space},
@@ -98,10 +99,10 @@ struct Said {
     name: String,
     /// Beneath its name.
     named: &'static str,
+    triggers: Vec<TriggerRow>,
     facts: Vec<Fact>,
-    /// Beneath the choice of its project, before one is chosen and after.
+    /// Beneath the choice of its project, until one is chosen.
     asks_project: String,
-    has_project: String,
     /// Its instructions, if anything hidden in them is written out.
     instructions: Option<String>,
 }
@@ -183,9 +184,11 @@ impl ImportReview {
         }
     }
 
-    /// Whether the person chose something here, which leaving would lose.
+    /// Whether the person chose something here, which leaving would lose. Once
+    /// some were imported and no other is ticked, the page has done its work.
     pub fn touched(&self) -> bool {
-        self.touched
+        let done = self.bots.iter().any(|bot| bot.saved) && self.to_add().is_empty();
+        self.touched && !done
     }
 
     /// What leaving would lose.
@@ -488,19 +491,20 @@ impl ImportReview {
         ];
         // What was added is a bot like any other now, with a page of its own.
         if !bot.saved {
+            rows.extend(bot.said.triggers.iter().map(TriggerRow::kept));
             rows.extend(bot.said.facts.iter().map(kept_fact_row));
             if bot.shared.project.is_some() && !homeless {
                 let options: Vec<_> = self.places.iter().map(|it| it.label.clone()).collect();
                 let detail = match bot.place {
-                    Some(_) => &bot.said.has_project,
-                    None => &bot.said.asks_project,
+                    Some(_) => "",
+                    None => bot.said.asks_project.as_str(),
                 };
                 let select = ui_controls::field::select(options, bot.place, move |place| {
                     Message::Place(index, place)
                 })
                 .name("Project")
                 .asks("Choose a project");
-                rows.push(field("Project", detail.as_str(), select.into()));
+                rows.push(field("Project", detail, select.into()));
             }
             let open = bot.instructions_open;
             let toggle = button::disclosure("Show instructions", "Hide instructions", open)
@@ -565,85 +569,38 @@ impl Said {
         calendar: &Calendar,
     ) -> Self {
         let definition = definition(shared, command, nowhere());
-        let mut facts = facts(shared, command, &definition, calendar);
-        let worktrees = |without: &str| {
-            let scopes: Vec<_> = definition
-                .all_triggers()
-                .filter(|when| when.stewards())
-                .map(|when| when.scope())
-                .collect();
-            if scopes.is_empty() {
-                return None;
-            }
-            let own = if scopes.contains(&Some(PromptScope::Everywhere)) {
-                ", or in its own project's folder"
-            } else {
-                ""
-            };
-            Some(format!(
-                "Runs in each item's worktree. One without a worktree runs in {without}{own}"
-            ))
-        };
-        let has_project = worktrees("this project's folder").unwrap_or_default();
+        let mut facts = facts(shared, command, &definition);
         let mut asks_project = String::new();
         match &shared.project {
             None => facts.push(Fact::new(
                 "Project",
                 "No project",
-                worktrees("a folder of its own")
-                    .unwrap_or_else(|| "Its runs share a folder of their own".into()),
+                "Its runs share a folder of their own",
             )),
             Some(project) if homeless => {
                 facts.push(Fact::new("Project", project_in_full(project), ""));
             }
             Some(project) => {
                 asks_project = format!("It was in {}", project_in_full(project));
-                if !has_project.is_empty() {
-                    asks_project.push_str(". ");
-                    asks_project.push_str(&has_project);
-                }
             }
         }
         Self {
             name: revealed_line(&shared.name).into_owned(),
             named,
+            triggers: trigger_rows(&definition, calendar),
             facts,
             asks_project,
-            has_project,
             instructions: reveal(&shared.instructions),
         }
     }
 }
 
-/// What starts a bot, all it would run, and what it may do.
-fn facts(
-    shared: &Shared,
-    saved: &SavedCommand,
-    definition: &Definition,
-    calendar: &Calendar,
-) -> Vec<Fact> {
+/// All a bot would run besides its triggers' commands, and what it may do.
+fn facts(shared: &Shared, saved: &SavedCommand, definition: &Definition) -> Vec<Fact> {
     let agent = &definition.agent;
-    // Each trigger has a place of its own, so that no line of a command can
-    // pass for another.
-    let mut facts: Vec<_> = definition
-        .all_triggers()
-        .enumerate()
-        .map(|(at, when)| {
-            let name = if at == 0 { "Trigger" } else { "Also" };
-            let zone = when
-                .schedule()
-                .and_then(|schedule| jiff::tz::db().get(&schedule.timezone).ok());
-            trigger_fact(name, when, zone.as_ref(), calendar)
-        })
-        .collect();
-    let everywhere = definition
-        .all_triggers()
-        .any(|when| when.scope() == Some(PromptScope::Everywhere));
-    if everywhere {
-        facts.push(Fact::new("Starts for", "Every project", ""));
-    }
+    let mut facts = Vec::with_capacity(8);
     // Its answers let other agents go on, which the trigger alone doesn't say.
-    if definition.all_triggers().any(|when| when.answers_prompts()) {
+    if definition.has_permission_prompt() {
         facts.push(Fact::new("Answers for you", "Permission prompts", ""));
     }
     facts.extend(first_runs_fact(definition));

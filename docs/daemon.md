@@ -945,6 +945,12 @@ knows what 0.2.23 added to bots and pull requests:
 - Both forget comments on a pull request that weren't sent. Copy those you want
   to keep.
 
+Releases before this one start a bot by its first trigger, and from 0.2.23 on also by
+its other schedules, commands and outside triggers. If its first trigger is one of
+those, its other triggers for permission requests, merges and the steward queue start
+nothing until you update again; they aren't lost, unless you change the bot's
+settings on 0.2.19.
+
 A retained native conversation that its provider refuses to reattach, for
 example because Codex no longer finds the thread's rollout in its account
 storage, does not fail the restore. The replacement daemon still starts and

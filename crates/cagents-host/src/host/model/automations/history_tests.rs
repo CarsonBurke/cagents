@@ -1480,6 +1480,7 @@ fn scoped_history_prune_work_does_not_grow_with_unrelated_inventory() {
                 command: None,
                 agreed_command: None,
                 trigger_source: None,
+                trigger_id: None,
             };
             insert_firing(tx, &firing, &occurrence_key(1, &firing.trigger)).unwrap();
         }
@@ -1612,6 +1613,7 @@ fn a_linked_computers_runs_push_out_no_others() {
             command: None,
             agreed_command: None,
             trigger_source: linked.then(|| "laptop".into()),
+            trigger_id: None,
         };
         insert_firing(&tx, &firing, &occurrence_key(1, &firing.trigger)).unwrap();
     }

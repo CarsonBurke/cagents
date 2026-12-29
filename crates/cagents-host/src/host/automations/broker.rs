@@ -26,13 +26,14 @@ use super::{
 use crate::{
     automations::{
         AWAITING_RETRY, Automation, Firing, FiringState, SessionMode, SkipReason, StartProblem,
-        Trigger,
+        Trigger, TriggerId, When,
     },
     host::{
         agent_execution::{self, continuation::Routed},
         chat::Availability,
         model::{
-            AccountRoute, AutomationsChanged, Claimed, Registry, SlotRetry, UnlaunchedPrecheck,
+            AccountRoute, AutomationsChanged, Claimed, Registry, SlotRetry, Started,
+            UnlaunchedPrecheck, automation_merges::Listener, steward_queue::Steward,
         },
         state::{HostLock, SharedHost},
         torture_fault,
@@ -121,7 +122,8 @@ struct Inner {
     command_in_flight: Mutex<CommandTriggersInFlight>,
 }
 
-type CommandTriggerKey = (Uuid, u64, usize);
+/// A bot, its execution revision and which of its triggers it is.
+type CommandTriggerKey = (Uuid, u64, TriggerId);
 type CommandTriggers = BTreeMap<CommandTriggerKey, CommandTrigger>;
 
 /// The shortest interval whose checks are each written down. A daemon that
@@ -150,6 +152,8 @@ const WAITS_FOR_BOT: &str = "It holds what its command found before it was pause
 /// A shell command trigger between its checks.
 struct CommandTrigger {
     due: Instant,
+    /// What `due` is the time of, once its bot was seen to have it.
+    checks: Option<Checks>,
     started: Option<StartedRun>,
     in_a_row: u32,
     /// Whether its command was started and hasn't been heard of since. A daemon
@@ -162,6 +166,15 @@ struct CommandTrigger {
     /// What its command found, until a run takes it up: the command may have
     /// taken it from where it was, so it isn't run again before that.
     held: Option<Held>,
+}
+
+/// A trigger command with its times, and where it runs. It stays due when it was
+/// for as long as these stay. The revision they are from can't say, as history
+/// keeps only those that something ran under.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Checks {
+    trigger: When,
+    directory: PathBuf,
 }
 
 /// The command of a trigger, and where it runs. What it found belongs to its
@@ -274,6 +287,7 @@ impl CommandTrigger {
     fn new(due: Instant) -> Self {
         Self {
             due,
+            checks: None,
             started: None,
             in_a_row: 0,
             checking: false,
@@ -753,6 +767,7 @@ impl Drop for Broker {
 fn dispatch_run(
     host: &SharedHost,
     definition: &crate::automations::Definition,
+    trigger: &Trigger,
     accepted: crate::agent_execution::Accepted,
     directory: Arc<std::fs::File>,
 ) -> Result<(), String> {
@@ -765,7 +780,7 @@ fn dispatch_run(
     if person_used {
         use crate::agent_execution::Start;
         return match agent_execution::start(host, &accepted) {
-            Ok(Start::Queued { .. }) if definition.when.answers_prompts() => {
+            Ok(Start::Queued { .. }) if trigger.answers_prompts() => {
                 Err(agent_execution::CONVERSATION_BUSY.into())
             }
             Ok(Start::Queued { .. }) => registry
@@ -837,13 +852,13 @@ impl Handle {
             request,
             confirmed,
             shown_command,
-            false,
+            None,
             external,
         )
     }
 
-    /// `own_trigger` is for a run that the bot's own trigger command starts,
-    /// whose output it takes without an external trigger, and for which nobody
+    /// `own_trigger` is the bot's own trigger whose command starts the run,
+    /// which takes its output without an external trigger, and for which nobody
     /// was shown a saved command.
     #[allow(clippy::too_many_arguments)]
     fn run_now_inner(
@@ -853,7 +868,7 @@ impl Handle {
         request: Uuid,
         confirmed: bool,
         shown_command: Option<u64>,
-        own_trigger: bool,
+        own_trigger: Option<TriggerId>,
         external: Option<crate::automations::ExternalTrigger>,
     ) -> Result<Firing, service::Error> {
         if !confirmed {
@@ -900,7 +915,7 @@ impl Handle {
                         .into(),
                 );
             }
-            if !own_trigger
+            if own_trigger.is_none()
                 && let Some(external) = &external
                 && !automation.definition.accepts_external_trigger(external)
             {
@@ -910,26 +925,32 @@ impl Handle {
                 );
             }
         } else if !automation.definition.starts_without_app_event() {
-            return Err(match automation.definition.when {
-                crate::automations::When::PermissionPrompt { .. } => {
-                    "This automation runs when an agent asks for permission, not by hand"
+            return Err(
+                match automation.definition.all_triggers().collect::<Vec<_>>()[..] {
+                    [When::PermissionPrompt { .. }] => {
+                        "This automation runs when an agent asks for permission, not by hand"
+                    }
+                    [When::PullRequestMerged { .. }] => {
+                        "This automation runs when a worktree's pull request merges, not by hand"
+                    }
+                    [When::StewardQueue { .. }] => {
+                        "This automation runs when something is in the steward queue, not by hand"
+                    }
+                    _ => "This automation runs when one of its triggers starts it, not by hand",
                 }
-                crate::automations::When::PullRequestMerged { .. } => {
-                    "This automation runs when a worktree's pull request merges, not by hand"
-                }
-                crate::automations::When::StewardQueue { .. } => {
-                    "This automation runs when something is in the steward queue, not by hand"
-                }
-                crate::automations::When::Schedule(_)
-                | crate::automations::When::External { .. }
-                | crate::automations::When::ShellCommand { .. } => unreachable!(),
-            }
-            .into());
+                .into(),
+            );
         }
         service::validate_target(&host, &automation.definition, &identity)?;
         agent_execution::selected_account(&automation.definition.agent)?;
         self.retire_expired_reuse(&host, Some(id));
-        let routed = self.route(&host, id, None, None, false);
+        let by =
+            own_trigger.or_else(|| external_trigger(&automation.definition, external.as_ref()));
+        let started = Started {
+            trigger: Trigger::Manual { request },
+            by,
+        };
+        let routed = self.route(&host, id, &started.trigger, None, None, false);
         let (trigger_input, trigger_source) = format_external_trigger(external.as_ref());
         // One that names no source still wasn't started by hand.
         let trigger_source =
@@ -937,11 +958,11 @@ impl Handle {
         let (claim, launching) = self.claim_manual_with(
             id,
             revision,
-            request,
+            started,
             automation.next,
             confirmed,
             shown_command,
-            !own_trigger,
+            own_trigger.is_none(),
             trigger_input.as_deref(),
             trigger_source.as_deref(),
             require_enabled,
@@ -962,14 +983,15 @@ impl Handle {
             .map_err(Into::into)
     }
 
-    /// Starts a run of `id`, an automation that answers permission prompts,
-    /// told about `prompts` of them by `input`, after its own prompt. Those of
-    /// the linked computer `device` get a conversation of their own. The
-    /// caller, a prompt-answering thread, holds shared control admission.
+    /// Starts a run of `id`, an automation that answers permission prompts by
+    /// its trigger `by`, told about `prompts` of them by `input`, after its own
+    /// prompt. Those of the linked computer `device` get a conversation of their
+    /// own. The caller, a prompt-answering thread, holds shared control admission.
     pub(super) fn fire_on_prompts(
         &self,
         id: Uuid,
         execution_revision: u64,
+        by: Option<TriggerId>,
         prompts: u32,
         input: &str,
         device: Option<&str>,
@@ -978,7 +1000,8 @@ impl Handle {
             request: Uuid::new_v4(),
             prompts,
         };
-        let firing = self.fire_on_event(id, execution_revision, trigger, input, None, device)?;
+        let started = Started { trigger, by };
+        let firing = self.fire_on_event(id, execution_revision, started, input, None, device)?;
         self.0
             .registry
             .lock()
@@ -986,27 +1009,29 @@ impl Handle {
             .automation_firing(firing)
     }
 
-    /// Starts a run of `id`, an automation a merge starts, told about
-    /// `merge` after its own prompt. The caller, the merge-watching thread,
+    /// Starts a run of the automation `listener`, which a merge starts, told
+    /// about `merge` after its own prompt. The caller, the merge-watching thread,
     /// holds shared control admission.
     pub(super) fn fire_on_merge(
         &self,
-        id: Uuid,
-        execution_revision: u64,
+        listener: &Listener,
         merge: &crate::automations::merges::Merge,
     ) -> Result<(), String> {
-        let trigger = merge.trigger(Uuid::new_v4());
-        self.fire_on_event(id, execution_revision, trigger, &merge.input(), None, None)
+        let started = Started {
+            trigger: merge.trigger(Uuid::new_v4()),
+            by: Some(listener.trigger),
+        };
+        let revision = listener.execution_revision;
+        self.fire_on_event(listener.id, revision, started, &merge.input(), None, None)
             .map(drop)
     }
 
-    /// Starts a run of `id`, an automation that works through the steward
+    /// Starts a run of the automation `steward`, which works through the steward
     /// queue, about the item waiting there as `attempt`. The caller, the
     /// thread above, holds shared control admission.
     pub(super) fn fire_on_steward(
         &self,
-        id: Uuid,
-        execution_revision: u64,
+        steward: &Steward,
         attempt: Uuid,
         work: &crate::candidates::steward::Work,
     ) -> Result<(), String> {
@@ -1017,8 +1042,13 @@ impl Handle {
             mode: work.mode,
         };
         let input = serde_json::to_string(work).map_err(|error| error.to_string())?;
+        let started = Started {
+            trigger,
+            by: Some(steward.trigger),
+        };
+        let revision = steward.execution_revision;
         let project = Some(work.project.as_path());
-        self.fire_on_event(id, execution_revision, trigger, &input, project, None)
+        self.fire_on_event(steward.id, revision, started, &input, project, None)
             .map(drop)
     }
 
@@ -1029,7 +1059,7 @@ impl Handle {
         &self,
         id: Uuid,
         execution_revision: u64,
-        trigger: Trigger,
+        started: Started,
         input: &str,
         project: Option<&Path>,
         source: Option<&str>,
@@ -1041,10 +1071,11 @@ impl Handle {
         // The scheduler closes an agent that outlived its reuse time when it
         // wakes; an event can arrive first, as after the computer sleeps.
         self.retire_expired_reuse(&host, Some(id));
-        let routed = self.route(&host, id, project, None, source.is_some());
+        let apart = source.is_some();
+        let routed = self.route(&host, id, &started.trigger, project, None, apart);
         let route = &routed.route;
         let (claim, launching) =
-            self.claim_on_event(id, execution_revision, trigger, input, source, route)?;
+            self.claim_on_event(id, execution_revision, started, input, source, route)?;
         routed.accepted(claim.accepted.as_ref());
         let firing = claim.firing.id;
         let result = self.launch(&host, claim);
@@ -1057,7 +1088,7 @@ impl Handle {
         &self,
         id: Uuid,
         execution_revision: u64,
-        trigger: Trigger,
+        started: Started,
         input: &str,
         source: Option<&str>,
         route: &AccountRoute,
@@ -1068,7 +1099,7 @@ impl Handle {
                 id,
                 execution_revision,
                 None,
-                trigger,
+                started,
                 None,
                 false,
                 Some(input),
@@ -1129,12 +1160,13 @@ impl Handle {
     /// so no registry lock is held. What else can't be read is left to the
     /// launch, which says what is wrong with it. A run that works in another
     /// `project` than the automation's own takes the account chosen for that.
-    /// `firing` is the run's, once claimed. One kept `apart` never goes on in
-    /// the chat the automation reuses.
+    /// `trigger` starts it, and `firing` is the run's, once claimed. One kept
+    /// `apart` never goes on in the chat the automation reuses.
     fn route(
         &self,
         host: &SharedHost,
         id: Uuid,
+        trigger: &Trigger,
         project: Option<&Path>,
         firing: Option<&Firing>,
         apart: bool,
@@ -1184,7 +1216,7 @@ impl Handle {
                     definition.agent.target.repository = project.to_owned();
                 }
                 let firing = firing.map(|firing| firing.id);
-                agent_execution::continuation::route(host, definition, firing)
+                agent_execution::continuation::route(host, definition, trigger, firing)
             })
             .unwrap_or_else(|error| {
                 tracing::debug!(%id, %error, "cannot tell whether an automation's account can take its work");
@@ -1204,6 +1236,7 @@ impl Handle {
             Ok(project) => self.route(
                 host,
                 firing.automation,
+                &firing.trigger,
                 project.as_deref(),
                 Some(firing),
                 firing.asked_by().is_some(),
@@ -1233,7 +1266,7 @@ impl Handle {
         self.claim_manual_with(
             id,
             revision,
-            request,
+            Trigger::Manual { request }.into(),
             next,
             confirmed,
             shown_command,
@@ -1251,7 +1284,7 @@ impl Handle {
         &self,
         id: Uuid,
         revision: u64,
-        request: Uuid,
+        started: Started,
         next: Option<crate::automations::Occurrence>,
         confirmed: bool,
         shown_command: Option<u64>,
@@ -1270,7 +1303,7 @@ impl Handle {
                 id,
                 revision,
                 None,
-                Trigger::Manual { request },
+                started,
                 next,
                 confirmed,
                 input,
@@ -1317,19 +1350,19 @@ impl Handle {
         };
         self.read_triggers_again();
         let mut told = self.settle_held();
-        self.carry_held();
+        self.carry_triggers();
         let now = Instant::now();
         let mut live_keys = BTreeSet::new();
         let mut due_candidates = Vec::new();
         let mut next_delay: Option<Duration> = None;
-        let absent: Vec<_> = {
+        {
             let mut timers = self
                 .0
                 .command_triggers
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             for (bot, target_identity) in bots {
-                for (index, trigger) in bot.definition.all_triggers().enumerate() {
+                for (id, trigger) in bot.definition.triggers() {
                     let crate::automations::When::ShellCommand {
                         command,
                         interval_seconds,
@@ -1338,12 +1371,21 @@ impl Handle {
                     else {
                         continue;
                     };
-                    let key = (bot.id, bot.execution_revision, index);
+                    let key = (bot.id, bot.execution_revision, id);
                     live_keys.insert(key);
                     let interval = Duration::from_secs(u64::from(*interval_seconds));
                     let timer = timers
                         .entry(key)
                         .or_insert_with(|| CommandTrigger::new(now));
+                    let directory = &bot.definition.agent.target.directory;
+                    if !timer.checks.as_ref().is_some_and(|checks| {
+                        checks.trigger == *trigger && checks.directory == *directory
+                    }) {
+                        timer.checks = Some(Checks {
+                            trigger: trigger.clone(),
+                            directory: directory.clone(),
+                        });
+                    }
                     let noted = timer.note.clone();
                     timer.seen_with(bot.active_firing, now);
                     if let Some(active) = bot.active_firing
@@ -1382,13 +1424,7 @@ impl Handle {
                     });
                 }
             }
-            timers
-                .keys()
-                .filter(|key| !live_keys.contains(key))
-                .copied()
-                .collect()
-        };
-        self.drop_triggers(&absent);
+        }
         if told {
             tell_windows(host);
         }
@@ -1597,26 +1633,38 @@ impl Handle {
         told
     }
 
-    /// Has output that no run took up follow its bot, whose execution revision
-    /// is another one whenever it is paused, turned on or edited, and forgets
-    /// that of a trigger which is gone or has another command.
-    fn carry_held(&self) {
-        let held: Vec<_> = self
+    /// Has the triggers follow their bots, whose execution revision is another
+    /// one whenever one is paused, turned on or edited: each stays due when it
+    /// was, whatever becomes of the others of its bot. One that has another
+    /// command, or runs it elsewhere or at other times, starts afresh, though
+    /// output of the same command that no run took up is still given to a run.
+    /// Those that are gone are forgotten, with what they hold.
+    fn carry_triggers(&self) {
+        let known: Vec<_> = self
             .0
             .command_triggers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .filter_map(|(key, trigger)| Some((*key, trigger.held.as_ref()?.from.clone())))
+            .map(|(key, trigger)| {
+                let from = trigger.held.as_ref().map(|held| held.from.clone());
+                (*key, trigger.checks.clone(), from)
+            })
             .collect();
-        if held.is_empty() {
+        if known.is_empty() {
             return;
         }
-        let moved: Vec<_> = {
+        /// Where a trigger is now, and whether it is just as it was.
+        struct Place {
+            key: CommandTriggerKey,
+            unchanged: bool,
+        }
+        let moved: Vec<(CommandTriggerKey, Option<Place>)> = {
             let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-            held.into_iter()
-                .filter_map(|(key, from)| {
-                    let (id, revision, index) = key;
+            known
+                .into_iter()
+                .filter_map(|(key, checks, from)| {
+                    let (id, revision, trigger) = key;
                     let bot = match registry.automation(id) {
                         Ok(bot) => bot,
                         Err(error) if error == crate::automations::NOT_FOUND => {
@@ -1625,25 +1673,36 @@ impl Handle {
                         // One that can't be read may still be there.
                         Err(_) => return None,
                     };
-                    let is_it = |trigger: &crate::automations::When| {
-                        matches!(
-                            trigger,
-                            crate::automations::When::ShellCommand { command, .. }
-                                if *command == from.command
-                        )
+                    if bot.execution_revision == revision && from.is_none() {
+                        return None;
+                    }
+                    let now = &bot.definition;
+                    let directory = &now.agent.target.directory;
+                    let unchanged = bot.execution_revision == revision
+                        || checks.is_some_and(|before| {
+                            before.directory == *directory
+                                && now.trigger(trigger) == Some(&before.trigger)
+                        });
+                    let place = match from {
+                        None => unchanged.then_some(trigger),
+                        Some(from) => {
+                            let is_it = |when: &When| {
+                                matches!(when, When::ShellCommand { command, .. }
+                                    if *command == from.command)
+                            };
+                            // Written again as another trigger, it still is
+                            // what brought this.
+                            let same = now.trigger(trigger).is_some_and(is_it);
+                            same.then_some(trigger)
+                                .or_else(|| Some(now.triggers().find(|(_, when)| is_it(when))?.0))
+                                .filter(|_| *directory == from.directory)
+                        }
                     };
-                    // Its place is another one once a trigger before it is
-                    // removed.
-                    let mut triggers = bot.definition.all_triggers();
-                    let index_now = if triggers.nth(index).is_some_and(is_it) {
-                        Some(index)
-                    } else {
-                        bot.definition.all_triggers().position(is_it)
-                    };
-                    let now_at = index_now
-                        .filter(|_| bot.definition.agent.target.directory == from.directory)
-                        .map(|index| (id, bot.execution_revision, index));
-                    (now_at != Some((id, revision, index))).then_some((key, now_at))
+                    let place = place.map(|now_is| Place {
+                        key: (id, bot.execution_revision, now_is),
+                        unchanged: unchanged && now_is == trigger,
+                    });
+                    (place.as_ref().map(|place| place.key) != Some(key)).then_some((key, place))
                 })
                 .collect()
         };
@@ -1654,53 +1713,47 @@ impl Handle {
                 .command_triggers
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            for (key, now_at) in moved {
-                if let Some(now_at) = now_at {
-                    let now = Instant::now();
-                    let there = timers
-                        .entry(now_at)
-                        .or_insert_with(|| CommandTrigger::new(now));
-                    // It waits its turn behind what is found there already.
-                    if there.held.is_some() || there.checking {
-                        continue;
-                    }
-                    if let Some(trigger) = timers.remove(&key)
-                        && let Some(mut held) = trigger.held
-                        && let Some(there) = timers.get_mut(&now_at)
-                    {
-                        // Its bot may be another now, so it is asked at once.
-                        held.retry = now;
-                        there.held = Some(held);
-                        there.note = trigger.note;
-                    }
-                } else {
-                    timers.remove(&key);
+            let now = Instant::now();
+            for (key, place) in moved {
+                let Some(place) = place else {
+                    changed |= timers.remove(&key).is_some();
+                    continue;
+                };
+                // It waits its turn behind what is found there already.
+                if timers
+                    .get(&place.key)
+                    .is_some_and(|there| there.held.is_some() || there.checking)
+                {
+                    continue;
                 }
+                let Some(mut trigger) = timers.remove(&key) else {
+                    continue;
+                };
                 changed = true;
+                // Its bot may be another now, so it is asked at once.
+                if let Some(held) = &mut trigger.held {
+                    held.retry = now;
+                }
+                if place.unchanged && !timers.contains_key(&place.key) {
+                    // The check under way ends with the revision it is of.
+                    if std::mem::take(&mut trigger.checking) {
+                        trigger.due = now;
+                    }
+                    timers.insert(place.key, trigger);
+                } else if trigger.held.is_some() {
+                    let there = timers
+                        .entry(place.key)
+                        .or_insert_with(|| CommandTrigger::new(now));
+                    there.held = trigger.held;
+                    there.note = trigger.note;
+                    if place.unchanged {
+                        // What found this was its latest check.
+                        there.due = there.due.max(trigger.due);
+                    }
+                }
             }
         }
         if changed {
-            self.save_triggers();
-        }
-    }
-
-    /// Forgets the triggers `absent`, of bots that are off, changed or removed,
-    /// but for what they hold, which [`Self::carry_held`] sees to.
-    fn drop_triggers(&self, absent: &[CommandTriggerKey]) {
-        if absent.is_empty() {
-            return;
-        }
-        let dropped = {
-            let mut timers = self
-                .0
-                .command_triggers
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let before = timers.len();
-            timers.retain(|key, trigger| trigger.held.is_some() || !absent.contains(key));
-            timers.len() != before
-        };
-        if dropped {
             self.save_triggers();
         }
     }
@@ -1789,7 +1842,7 @@ impl Handle {
     /// Asks for a run that takes up what the trigger `key` holds, which stays
     /// held until there is one.
     fn start_held(&self, host: &SharedHost, key: CommandTriggerKey) {
-        let (bot, execution_revision, _) = key;
+        let (bot, execution_revision, trigger) = key;
         let held = self
             .0
             .command_triggers
@@ -1819,7 +1872,7 @@ impl Handle {
                 held.request,
                 true,
                 None,
-                true,
+                Some(trigger),
                 Some(crate::automations::ExternalTrigger {
                     input: (!held.output.text.is_empty()).then(|| held.output.text.clone()),
                     source: Some(held.source.clone()),
@@ -1943,10 +1996,22 @@ impl Handle {
             .is_ok_and(|firing| firing.state == FiringState::Skipped)
     }
 
-    /// Why trigger commands of `bot` start nothing, where that isn't plain.
+    /// Whether [`Self::trigger_notes`] may say something of `bot`.
+    pub(super) fn has_trigger_commands(&self, bot: Uuid) -> bool {
+        self.0
+            .command_triggers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .any(|(id, ..)| *id == bot)
+    }
+
+    /// Why trigger commands of `bot`, which is `definition`, start nothing,
+    /// where that isn't plain.
     pub(super) fn trigger_notes(
         &self,
         bot: Uuid,
+        definition: &crate::automations::Definition,
         enabled: bool,
     ) -> Vec<crate::automations::TriggerNote> {
         self.0
@@ -1955,10 +2020,13 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .filter(|((id, ..), _)| *id == bot)
-            .filter_map(|((.., index), trigger)| {
+            .filter_map(|((.., trigger_id), trigger)| {
+                let index = definition
+                    .triggers()
+                    .position(|(id, _)| id == *trigger_id)?;
                 let holds = trigger.held.as_ref().filter(|held| held.run.is_none());
                 Some(crate::automations::TriggerNote {
-                    index: *index,
+                    index,
                     said: match holds {
                         Some(_) if !enabled => WAITS_FOR_BOT.into(),
                         _ => trigger.note.clone()?,
@@ -2078,7 +2146,7 @@ impl Handle {
                 let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
                 // One answering prompts tries again later instead: the cause
                 // may pass, and off it would leave every later prompt waiting.
-                let pause = (!claim.definition.when.answers_prompts()).then_some(problem);
+                let pause = (!claim.firing.trigger.answers_prompts()).then_some(problem);
                 registry.fail_automation_start(claim.firing.id, error, now, pause)?;
                 if claim.definition.precheck.is_some() {
                     // Target/account refusal happened before Worker::launch.
@@ -2096,7 +2164,13 @@ impl Handle {
             torture_fault::AUTOMATION_AFTER_CLAIM_BEFORE_LAUNCH,
         );
         if let Some(accepted) = claim.accepted {
-            let result = dispatch_run(host, &claim.definition, accepted, directory);
+            let result = dispatch_run(
+                host,
+                &claim.definition,
+                &claim.firing.trigger,
+                accepted,
+                directory,
+            );
             if result.is_err() {
                 self.settle_dispatch(
                     claim.firing.id,
@@ -2242,29 +2316,18 @@ impl Handle {
         let Some(previous) = &automation.next else {
             return Ok(());
         };
-        let schedules: Vec<_> = automation
+        let schedules = automation
             .definition
-            .all_triggers()
-            .filter_map(|when| when.schedule())
-            .collect();
-        if schedules.is_empty() {
-            return Ok(());
-        }
+            .triggers()
+            .filter_map(|(id, when)| Some((id, when.schedule()?)));
         let mut plan: Option<crate::automations::schedule::Due> = None;
-        for schedule in &schedules {
+        for (trigger, schedule) in schedules {
             match Compiled::new(schedule).and_then(|compiled| compiled.due(previous, now)) {
-                Ok(candidate) => {
-                    let take = match &plan {
-                        None => true,
-                        Some(current) => {
-                            (candidate.fire.is_some() && current.fire.is_none())
-                                || (candidate.fire.is_some() == current.fire.is_some()
-                                    && candidate.next.due_ms < current.next.due_ms)
-                        }
-                    };
-                    if take {
-                        plan = Some(candidate);
-                    }
+                Ok(due) => {
+                    plan = Some(match plan {
+                        Some(other) => other.with(due),
+                        None => due,
+                    });
                 }
                 // Its schedule can't be worked out, as when a system update took
                 // its time zone away. It never comes right by itself.
@@ -2278,22 +2341,16 @@ impl Handle {
                             automation.id,
                             automation.execution_revision,
                             previous,
+                            trigger,
                             error,
                             now,
                         );
                 }
             }
         }
-        let mut plan = plan.expect("schedules is non-empty");
-        if schedules.len() > 1 {
-            let after = plan.fire.as_ref().map_or(now, |f| f.due_ms.max(now));
-            if let Ok(Some(earliest)) =
-                service::next_after_definition(&automation.definition, after)
-                && earliest.due_ms < plan.next.due_ms
-            {
-                plan.next = earliest;
-            }
-        }
+        let Some(plan) = plan else {
+            return Ok(());
+        };
         if let Some(occurrence) = plan.fire {
             let expected = if plan.missed && occurrence.due_ms > previous.due_ms {
                 self.0
@@ -2311,7 +2368,10 @@ impl Handle {
             } else {
                 previous
             };
-            let routed = self.route(host, automation.id, None, None, false);
+            let trigger = Trigger::Scheduled {
+                occurrence: occurrence.clone(),
+            };
+            let routed = self.route(host, automation.id, &trigger, None, None, false);
             let claim = {
                 let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
                 // One started just before it may have taken the last slot.
@@ -2322,9 +2382,7 @@ impl Handle {
                     automation.id,
                     automation.execution_revision,
                     Some(expected),
-                    Trigger::Scheduled {
-                        occurrence: occurrence.clone(),
-                    },
+                    trigger,
                     Some(plan.next),
                     false,
                     None,
@@ -2851,7 +2909,7 @@ impl Handle {
             service::target_to_start(host, &automation.definition, &identity)
         {
             // As in `launch`, one answering prompts tries again later.
-            let pause = (!automation.definition.when.answers_prompts()).then_some(problem);
+            let pause = (!firing.trigger.answers_prompts()).then_some(problem);
             self.0
                 .registry
                 .lock()
@@ -2940,12 +2998,18 @@ impl Handle {
         match service::target_to_start(host, &automation.definition, &identity) {
             Ok((directory, _)) => self.settle_dispatch(
                 firing.id,
-                dispatch_run(host, &automation.definition, accepted, directory),
+                dispatch_run(
+                    host,
+                    &automation.definition,
+                    &firing.trigger,
+                    accepted,
+                    directory,
+                ),
                 now,
             ),
             Err((error, problem)) => {
                 // As in `launch`, one answering prompts tries again later.
-                let pause = (!automation.definition.when.answers_prompts()).then_some(problem);
+                let pause = (!firing.trigger.answers_prompts()).then_some(problem);
                 self.0
                     .registry
                     .lock()
@@ -3023,7 +3087,7 @@ impl Handle {
         // provider leaves nothing to look into. Its agent is closed, and the
         // next prompt starts a new conversation. One of the steward queue is
         // closed too: its item says that it needs the person.
-        let when = &detail.definition.when;
+        let trigger = &firing.trigger;
         let unsent_interrupted = run.state == crate::agent_execution::State::Interrupted
             && self
                 .0
@@ -3033,10 +3097,10 @@ impl Handle {
                 .run_interrupted_before_send(run.id)?;
         let replaces = match run.state {
             crate::agent_execution::State::Interrupted => {
-                when.outlives_interruption() || unsent_interrupted
+                trigger.outlives_interruption() || unsent_interrupted
             }
             crate::agent_execution::State::Failed => {
-                when.answers_prompts()
+                trigger.answers_prompts()
                     && detail.definition.session_mode == SessionMode::Reuse
                     // It only came while the person was at work there.
                     && !(used && run.started_ms.is_none())
@@ -3684,6 +3748,27 @@ const MAX_TRIGGER_WRITTEN: usize = 2 * crate::automations::MAX_TRIGGER_INPUT_BYT
 
 /// What the run's prompt ends with, and where the trigger came from. All of it
 /// is from outside, so it goes in as data.
+/// Which external trigger of `definition` it is that `external` came by: the
+/// one with the label it names as its source, or else the first.
+fn external_trigger(
+    definition: &crate::automations::Definition,
+    external: Option<&crate::automations::ExternalTrigger>,
+) -> Option<TriggerId> {
+    let source = external?.source.as_deref().map(str::trim);
+    let labels: Vec<_> = definition
+        .triggers()
+        .filter_map(|(id, when)| match when {
+            When::External { label } => Some((id, label.as_deref().map(str::trim))),
+            _ => None,
+        })
+        .collect();
+    labels
+        .iter()
+        .find(|(_, label)| source.is_some() && *label == source)
+        .or(labels.first())
+        .map(|(id, _)| *id)
+}
+
 fn format_external_trigger(
     external: Option<&crate::automations::ExternalTrigger>,
 ) -> (Option<String>, Option<String>) {

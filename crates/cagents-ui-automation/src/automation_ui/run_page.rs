@@ -154,7 +154,7 @@ impl State {
             // without it or the chat is the person's now.
             let cut_off = firing.state == FiringState::Interrupted
                 && !run.chat_detached
-                && !run.definition.when.outlives_interruption();
+                && !firing.trigger.outlives_interruption();
             let note = stuck.or(if cut_off {
                 Some("Its bot is paused because this run was cut off. Check what its chat got done, end that chat, then enable the bot again.")
             } else if firing.awaits_subagents() {

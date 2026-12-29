@@ -4,6 +4,16 @@
 use super::*;
 use crate::{automations::UnsentAutomation, commands::UnsentAgent};
 
+/// What each of [`KINDS`] is kept as, which other versions read.
+const TRIGGERS_KEPT: [&str; KINDS.len()] = [
+    "On a schedule",
+    "When an agent asks for permission",
+    "When a pull request merges",
+    "When triggered externally (CLI)",
+    "When a command trigger succeeds",
+    "When the steward queue has items",
+];
+
 /// Whether JSON, which keeps what is unsent, can name `target`'s paths.
 fn can_be_kept(target: &Target) -> bool {
     [&target.repository, &target.directory]
@@ -56,7 +66,7 @@ impl Draft {
                 .map(|choice| &choice.target)
                 .filter(|target| can_be_kept(target))
                 .cloned(),
-            trigger: TRIGGERS[self.trigger].into(),
+            trigger: TRIGGERS_KEPT[self.trigger].into(),
             schedule: SCHEDULES[self.schedule].into(),
             scope: self.scope,
             at_once: self.at_once,
@@ -74,6 +84,8 @@ impl Draft {
             pinned: self.pinned,
             project_agnostic: self.has_own_folder(),
             extra_triggers: self.extra_triggers.clone(),
+            trigger_ids: self.trigger_ids.clone(),
+            last_trigger_id: self.last_trigger_id,
             trigger_label: self.trigger_label.clone(),
             trigger_command: self.trigger_command.clone(),
             trigger_interval: self.trigger_interval.clone(),
@@ -143,7 +155,10 @@ impl Draft {
                 .iter()
                 .position(|choice| choice.target == written)
         });
-        if let Some(index) = TRIGGERS.iter().position(|name| *name == unsent.trigger) {
+        if let Some(index) = TRIGGERS_KEPT
+            .iter()
+            .position(|name| *name == unsent.trigger)
+        {
             self.trigger = index;
         }
         if let Some(index) = SCHEDULES.iter().position(|name| *name == unsent.schedule) {
@@ -172,6 +187,8 @@ impl Draft {
             }
         }
         self.extra_triggers = unsent.extra_triggers;
+        self.trigger_ids = unsent.trigger_ids;
+        self.last_trigger_id = unsent.last_trigger_id;
         self.trigger_label = unsent.trigger_label;
         self.trigger_command = unsent.trigger_command;
         self.trigger_interval = unsent.trigger_interval;

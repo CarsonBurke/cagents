@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    CommandTrigger, CommandTriggerKey, CommandTriggers, Held, TriggerCommand, TriggerOutput,
+    Checks, CommandTrigger, CommandTriggerKey, CommandTriggers, Held, TriggerCommand, TriggerId,
+    TriggerOutput,
 };
 
 pub(super) const NAME: &str = "automation-triggers.json";
@@ -59,9 +60,12 @@ struct Saved<Trigger> {
 struct SavedTrigger {
     bot: Uuid,
     execution_revision: u64,
-    index: usize,
+    /// One less than its ID, as earlier releases count their places from 0.
+    index: TriggerId,
     /// How long after `saved_ms` it is due.
     wait_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checks: Option<Checks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,26 +88,25 @@ fn millis(time: Duration) -> u64 {
 pub(super) fn encode(triggers: &CommandTriggers, now: Instant, now_ms: u64) -> io::Result<Vec<u8>> {
     let triggers = triggers
         .iter()
-        .map(
-            |(&(bot, execution_revision, index), trigger)| SavedTrigger {
-                bot,
-                execution_revision,
-                index,
-                wait_ms: if trigger.checking {
-                    0
-                } else {
-                    millis(trigger.due.saturating_duration_since(now))
-                },
-                note: trigger.note.clone(),
-                held: trigger.held.as_ref().map(|held| SavedOutput {
-                    request: held.request,
-                    text: held.output.text.clone(),
-                    digest: held.output.digest.to_hex().to_string(),
-                    from: held.from.clone(),
-                    source: held.source.clone(),
-                }),
+        .map(|(&(bot, execution_revision, id), trigger)| SavedTrigger {
+            bot,
+            execution_revision,
+            index: id.saturating_sub(1),
+            wait_ms: if trigger.checking {
+                0
+            } else {
+                millis(trigger.due.saturating_duration_since(now))
             },
-        )
+            checks: trigger.checks.clone(),
+            note: trigger.note.clone(),
+            held: trigger.held.as_ref().map(|held| SavedOutput {
+                request: held.request,
+                text: held.output.text.clone(),
+                digest: held.output.digest.to_hex().to_string(),
+                from: held.from.clone(),
+                source: held.source.clone(),
+            }),
+        })
         .collect();
     serde_json::to_vec(&Saved {
         saved_ms: now_ms,
@@ -148,8 +151,8 @@ pub(super) fn join(triggers: &mut CommandTriggers, read: CommandTriggers) {
             there.note = late.note;
         } else {
             // It waits its turn, as output of an earlier revision does.
-            let (bot, _, index) = key;
-            triggers.insert((bot, 0, index), late);
+            let (bot, _, id) = key;
+            triggers.insert((bot, 0, id), late);
         }
     }
 }
@@ -201,6 +204,7 @@ fn read_trigger(
     let saved: SavedTrigger = serde_json::from_value(saved)?;
     let wait = Duration::from_millis(saved.wait_ms.saturating_sub(passed));
     let mut trigger = CommandTrigger::new(now.checked_add(wait).unwrap_or(now));
+    trigger.checks = saved.checks;
     trigger.note = saved.note;
     if let Some(held) = saved.held {
         let digest = blake3::Hash::from_hex(held.digest)
@@ -220,5 +224,6 @@ fn read_trigger(
             )
         });
     }
-    Ok(((saved.bot, saved.execution_revision, saved.index), trigger))
+    let id = saved.index.saturating_add(1);
+    Ok(((saved.bot, saved.execution_revision, id), trigger))
 }

@@ -1767,8 +1767,9 @@ Right-click a bot in the sidebar for the same actions, and to pin it. **Enable**
 and **Run now** there, and **Paused** at the end of its row, start it at once if
 you enabled it before and it hasn't been changed since. Otherwise its page opens,
 for you to read and press **Enable** there; one that follows a saved command always
-opens. The search button above the list finds a name, a folder or a state: try
-`paused`, `failed` or `waiting`.
+opens. **Enable** in a bot's inspector starts it at once, except for one that follows a
+saved command. The search button above the list finds a name, a folder, what starts a
+bot or a state: try `paused`, `failed` or `waiting`.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
@@ -1809,7 +1810,7 @@ before its agent starts, at most one a day for each automation. It opens the
 automation, whose history says why, and where **Run now** makes up for it. A run
 that its own first command turned down sends none.
 
-**When a command trigger succeeds** runs a shell command of yours again and again,
+**A command succeeds** runs a shell command of yours again and again,
 outside the agent's permissions. Each time it exits with zero, a run starts and is
 given its output. The same output starts another run no sooner than 5 minutes after
 the last one ended, and waits longer each time it comes again, up to an hour.
@@ -2011,6 +2012,32 @@ pages and JSON.
 To make another like it, `cagents automation duplicate AUTOMATION_ID` adds a
 paused copy.
 
+#### Change what starts a bot
+
+A bot can have several triggers, of any kinds: up to 17, counting the first.
+
+```sh
+cagents bot triggers BOT_ID
+cagents bot add-trigger BOT_ID --revision REVISION --definition trigger.json
+cagents bot edit-trigger BOT_ID TRIGGER_ID --revision REVISION --definition trigger.json
+cagents bot remove-trigger BOT_ID TRIGGER_ID --revision REVISION
+```
+
+`triggers` lists them with their IDs and the bot's revision. `add-trigger --help`
+shows a trigger of each kind to write in the file. This works for the bots that come
+with cagents too, and an update of cagents leaves the triggers you gave them alone.
+
+Changing one leaves the others as they are: each keeps its ID, is due when it was
+due, and still waits for what it waited for. The bot is then paused until you enable
+it. A run under way goes on; one that hasn't begun is called off. A bot's only trigger
+can't be removed: edit it, or pause the bot.
+
+Each run is told only what the trigger that started it found, and `cagents bot run`
+says which one that was. The rest belongs to the bot as a whole: pausing it stops
+every trigger, and two that come at the same moment don't give two runs side by side.
+A schedule that comes due during another run is skipped, while a merge, a command's
+output, a permission request or an item in the steward queue waits for that run to end.
+
 #### Share automations as a file
 
 ```sh
@@ -2082,7 +2109,7 @@ Agents can't use these commands to list or answer requests.
 ### Automations that answer permission prompts
 
 An automation can start when an agent asks for permission instead of on a schedule:
-choose **When an agent asks for permission** as its **Trigger**, and **Every project**
+choose **An agent asks for permission** as its **Trigger**, and **Every project**
 or one of them under **Projects**. Its runs then answer the permission prompts and
 questions your chats stop on there. Its prompt, which you write, says what to allow,
 refuse or leave for you. Whatever it says, cagents lets an automation only pick one of
@@ -2122,7 +2149,7 @@ than one is on, a chat's prompts go to one for its own project before one for ev
 project.
 
 One that answers in every project belongs to no single project; its page says
-**Every project**. Its agent runs in a folder of its own.
+**Every project** beside that trigger. Its agent runs in a folder of its own.
 The one cagents adds for you, and one saved by an older cagents, may run in an open
 project instead: when that project closes it moves to another open one and keeps
 answering. It turns off only when you close the last open project, and moves to the
@@ -2162,7 +2189,7 @@ says how many; add `--all` to list them.
 ### Automations that run when a pull request merges
 
 An automation can also start when the pull request of one of your worktrees
-merges: choose **When a pull request merges** as its **Trigger**, then
+merges: choose **A pull request merges** as its **Trigger**, then
 **Every project** or the one whose merges count under **Projects**. With every
 project, its runs share a folder of their own; one that was saved in a project's
 checkout keeps working there, and **Projects** says which. The background service
@@ -2192,8 +2219,8 @@ request's page, in a worktree's menu in the sidebar, or with
 `cagents work steward add`, in one of two ways:
 **Steward**, which leaves merging to you, or **Steward and merge**. The phone app
 has **Steward** on the page of a branch or pull request. Marking
-starts nothing by itself: an automation of yours does, once you choose **When
-the steward queue has items** as its **Trigger** and turn it on.
+starts nothing by itself: an automation of yours does, once you choose **The
+steward queue has items** as its **Trigger** and turn it on.
 
 Each run takes one item, in the order you queued them, and works in that item's
 worktree. What stewarding means is up to your prompt, which is sent as you wrote
@@ -2268,10 +2295,10 @@ Codex, which has to be installed and signed in.
   your sidebar, also with no window open.
 
 A built-in you haven't edited is improved by later versions of cagents. Once you
-edit anything but its account, where its runs are shown or its reuse time, it stays
-as you left it; its page notes when a newer default exists, and **Restore default…** in its **⋯**
+edit anything but its triggers, its account, where its runs are shown or its reuse
+time, it stays as you left it; its page notes when a newer default exists, and **Restore default…** in its **⋯**
 menu opens the editor with the default filled in and those three kept, to review and
-save. A removed built-in isn't added back on its own: the Automations list offers
+save. Saving it removes the triggers you added. A removed built-in isn't added back on its own: the Automations list offers
 **Add Permission reviewer** or **Add Merged worktree check**. The Permission
 reviewer answers in one chat until that has been idle for 30 minutes, then starts a
 new one; change that under **Keep the same chat for**.

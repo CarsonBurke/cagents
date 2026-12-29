@@ -239,12 +239,7 @@ impl Deciding {
 
 fn active(registry: &Registry) -> Active {
     let [answerer] = <[_; 1]>::try_from(registry.prompt_answerers().unwrap()).unwrap();
-    Active {
-        id: answerer.id,
-        revision: answerer.revision,
-        execution_revision: answerer.execution_revision,
-        created_ms: answerer.created_ms,
-    }
+    Active::of(&answerer).unwrap()
 }
 
 #[test]
@@ -527,7 +522,7 @@ impl Here {
     /// Has a run decide a prompt of this computer's own.
     fn locally(&self) -> crate::automations::Firing {
         let revision = self.by.execution_revision;
-        let fired = (self.broker).fire_on_prompts(self.by.id, revision, 1, "Prompt P1", None);
+        let fired = (self.broker).fire_on_prompts(self.by.id, revision, None, 1, "Prompt P1", None);
         self.ended(fired.unwrap().id)
     }
 

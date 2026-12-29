@@ -69,11 +69,12 @@ pub(super) fn text(instructions: &str) -> &str {
     instructions.trim_end()
 }
 
-/// What a chat of `automation` is to go by now, if it answers prompts.
+/// What a chat of `automation` is to go by now, if all it does is answer
+/// prompts. A chat that other runs go on in too is told in each prompt instead.
 fn wanted(automation: &Automation) -> Option<String> {
     let definition = &automation.definition;
     definition
-        .has_permission_prompt()
+        .only_answers_prompts()
         .then(|| text(&definition.prompt).to_owned())
 }
 

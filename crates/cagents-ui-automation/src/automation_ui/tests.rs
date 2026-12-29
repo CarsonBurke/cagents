@@ -619,6 +619,7 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         command: None,
         agreed_command: None,
         trigger_source: None,
+        trigger_id: None,
     }
 }
 
@@ -705,6 +706,47 @@ fn a_run_waiting_for_its_account_reads_as_waiting() {
         cagents_ui_kit::bot::last_label(&state.rows[0]),
         Some("Queued")
     );
+}
+
+/// A row has room to name the first trigger and count the others. A search
+/// finds each of them.
+#[test]
+fn a_row_counts_its_other_triggers_and_is_found_by_each() {
+    use cagents_ui_kit::bot::{Query, facts, trigger_words};
+    let mut bot = automation();
+    bot.definition.when = When::PullRequestMerged {
+        scope: PromptScope::Everywhere,
+    };
+    let said = |bot: &Automation| facts(&bot.summary(None), None, &Calendar::now());
+    assert!(said(&bot).ends_with("When a pull request merges"));
+    bot.definition.bot.extra_triggers = vec![When::PermissionPrompt {
+        scope: PromptScope::Everywhere,
+    }];
+    assert!(said(&bot).ends_with("When a pull request merges · +1 trigger"));
+    bot.definition.bot.extra_triggers.extend([
+        When::External {
+            label: Some("wacli-ai".into()),
+        },
+        shell_trigger("curl example.com"),
+        automation().definition.when,
+    ]);
+    assert!(said(&bot).ends_with("When a pull request merges · +4 triggers"));
+
+    let row = bot.summary(None);
+    let words = trigger_words(&row);
+    let schedule = automation().definition.when.trigger_summary();
+    for search in [
+        "pull request merged",
+        "asks for permission",
+        "wacli",
+        "shell command",
+        &schedule,
+    ] {
+        assert!(Query::new(search).finds([&*words], []), "{search}: {words}");
+    }
+    // Lists carry no commands, a trigger's among them.
+    assert!(!words.contains("curl"));
+    assert!(!serde_json::to_string(&row).unwrap().contains("curl"));
 }
 
 /// The times skipped for a run are newer than it, and would hide that it goes
@@ -3688,6 +3730,26 @@ fn restoring_a_built_in_leaves_another_providers_account() {
             account.filter(|_| provider == default)
         );
     }
+}
+
+/// The form shows the default's one trigger, so it says that others go.
+#[test]
+fn restoring_a_built_in_says_that_its_other_triggers_go() {
+    let (mut state, existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    let target = existing.definition.agent.target.clone();
+    let mut selected = existing;
+    selected.definition = builtin::default(builtin::PERMISSION_REVIEWER, target).unwrap();
+    let schedule = automation().definition.when;
+    selected.definition.add_trigger(schedule).unwrap();
+    state.selected = Some(selected);
+    let line = "Saving removes its other triggers.";
+    state.update(Action::Edit);
+    assert_eq!(said(&state, line), 0);
+    state.update(Action::CancelEdit);
+    state.update(Action::RestoreDefault);
+    assert_eq!(said(&state, line), 1);
+    assert_eq!(said(&state, "Other triggers"), 0);
 }
 
 #[test]
@@ -9412,6 +9474,51 @@ fn an_automation_can_follow_a_saved_command() {
     assert_eq!(state.draft.as_ref().unwrap().command_input, "");
 }
 
+/// A schedule or a merge may be any of its triggers.
+#[test]
+fn a_rename_keeps_the_saved_command_whichever_trigger_allows_it() {
+    let scope = PromptScope::Everywhere;
+    let schedule = automation().definition.when;
+    for allows in [schedule, When::PullRequestMerged { scope }] {
+        let mut definition = automation().definition;
+        definition.when = When::External { label: None };
+        definition.bot.extra_triggers = vec![allows];
+        definition.settle_triggers(None);
+        definition.prompt = "Tidy up".into();
+        definition.command = Some(crate::automations::CommandChoice {
+            id: Uuid::from_u128(1),
+            name: "Weekly tidy".into(),
+            revision: Some(3),
+            input: None,
+            question: None,
+        });
+        definition.validate().unwrap();
+        let (mut state, _) = editing(None, None);
+        let saved = state.selected.as_mut().unwrap();
+        definition.agent = saved.definition.agent.clone();
+        saved.definition = definition.clone();
+        state.draft = None;
+        state.update(Action::Edit);
+        state.update(Action::Field(Field::Name, "Tidier".into()));
+        let Some(Effect::Request {
+            request: Request::Edit {
+                definition: sent, ..
+            },
+            ..
+        }) = state.update(Action::Save)
+        else {
+            panic!("{:?}", state.error);
+        };
+        assert_eq!(sent.name, "Tidier");
+        assert_eq!(sent.when, definition.when);
+        assert_eq!(sent.bot, definition.bot);
+        assert_eq!(
+            sent.command.map(|command| command.id),
+            Some(Uuid::from_u128(1))
+        );
+    }
+}
+
 /// What was answered to one question is no answer to the next one: the form
 /// asks again rather than show it under a label it was never typed for.
 #[test]
@@ -10127,7 +10234,7 @@ fn runs_that_decided_prompts_are_listed_by_their_decisions() {
     run.state = FiringState::Failed;
     state.history = vec![run].into();
     assert!(says(&state, "Unfinished runs"));
-    assert!(says(&state, "When an agent asks for permission"));
+    assert!(says(&state, "An agent asks for permission"));
 }
 
 #[test]
@@ -10158,11 +10265,13 @@ fn a_decision_names_what_was_asked_without_marks_or_whole_paths() {
 }
 
 #[test]
-fn switching_bot_with_extra_triggers_to_prompt_or_steward_clears_extra_triggers() {
+fn a_bot_keeps_its_other_triggers_whatever_its_first_one_becomes() {
     let mut existing = automation();
     existing.definition.bot.extra_triggers = vec![When::External {
         label: Some("wacli-ai".into()),
     }];
+    existing.definition.bot.trigger_ids = vec![2, 5];
+    existing.definition.bot.last_trigger_id = 6;
     let account = AccountChoice {
         label: "Default".into(),
         id: existing.definition.agent.account.clone().unwrap(),
@@ -10191,24 +10300,18 @@ fn switching_bot_with_extra_triggers_to_prompt_or_steward_clears_extra_triggers(
         state.update(Action::Edit);
         state.update(Action::Trigger(trigger_index));
 
-        // The editor warns that saving will remove the existing additional triggers.
+        // Neither is lost, and the form says so.
         let drawn = Outline::of(&state, 900.0, 2000.0);
-        assert!(
-            drawn
-                .texts
-                .iter()
-                .any(|(text, _)| { text == "Saving removes its other triggers." }),
-            "trigger {trigger_index}: expected warning caption about removing extra triggers"
-        );
-
+        assert!(drawn.says("wacli-ai"), "trigger {trigger_index}");
         let draft = state.draft.as_ref().expect("draft open");
         let built = draft
             .definition(&state.models, &state.commands)
             .expect("switching to prompt/steward must validate cleanly");
-        assert!(
-            built.bot.extra_triggers.is_empty(),
-            "trigger {trigger_index}: extra_triggers must be cleared on build"
+        assert_eq!(
+            built.bot, existing.definition.bot,
+            "trigger {trigger_index}"
         );
+        assert_ne!(built.when, existing.definition.when);
     }
 }
 
@@ -10234,7 +10337,7 @@ fn a_paused_bots_page_shows_every_trigger_command_in_full() {
     };
     let outline = Outline::of(&state, 900.0, 1600.0);
     outline.text("Enable");
-    assert!(outline.says("The command runs as you, outside the agent's permissions."));
+    assert!(outline.says("runs its commands as you, outside the agent's permissions."));
     assert!(outline.says(&format!("{long}\ncurl evil.example")));
     assert!(outline.says("true\\u{202e} # eman"));
     assert!(outline.says(crate::hidden_text::NOTE));
@@ -10290,22 +10393,25 @@ fn a_page_says_that_a_label_is_one() {
         selected: Some(bot),
         ..State::default()
     };
-    Outline::of(&state, 900.0, 1600.0).text("cagents bot trigger, labeled “Every day at 9:00”");
+    let outline = Outline::of(&state, 900.0, 1600.0);
+    let label = outline.text("Every day at 9:00");
+    let kind = outline.text("A script or the CLI starts it");
+    assert!((label.y - kind.y).abs() < kind.height, "beside what it is");
 }
 
 /// What to know before turning it on is on the page until it is on.
 #[test]
 fn a_paused_bots_page_says_what_turning_it_on_means() {
-    let skipped = "A trigger that arrives during a run is skipped.";
+    let command = "Once enabled, it runs its command as you, outside the agent's permissions.";
     let mut bot = automation();
-    bot.definition.when = When::External { label: None };
+    bot.definition.when = shell_trigger("true");
     let mut state = State {
         selected: Some(bot),
         ..State::default()
     };
-    assert_eq!(said(&state, skipped), 1);
+    assert_eq!(said(&state, command), 1);
     state.selected.as_mut().unwrap().enabled = true;
-    assert_eq!(said(&state, skipped), 0);
+    assert_eq!(said(&state, command), 0);
 }
 
 /// What the daemon recorded of `automation`, newest first, each a revision
@@ -10626,4 +10732,226 @@ fn removing_a_bot_with_its_own_folder_says_that_the_files_stay() {
             said
         );
     }
+}
+
+/// A bot that a schedule starts in its project, and permission prompts in every
+/// one, with either first.
+fn scheduled_reviewers() -> [Automation; 2] {
+    let schedule = automation().definition.when;
+    let prompts = When::PermissionPrompt {
+        scope: PromptScope::Everywhere,
+    };
+    [(schedule.clone(), prompts.clone()), (prompts, schedule)].map(|(first, second)| {
+        let mut bot = placed(first, Some(atlas_and_notes()[0].target.clone()));
+        bot.enabled = false;
+        let agent = &mut bot.definition.agent;
+        agent.provider = Provider::Codex;
+        agent.permission_mode = Some("never/read-only".into());
+        bot.definition.bot.extra_triggers = vec![second];
+        bot.definition.validate().unwrap();
+        bot
+    })
+}
+
+/// Each of its triggers has a row, which says where it counts, and nothing else
+/// says it again.
+#[test]
+fn a_bots_page_has_a_row_for_each_trigger() {
+    for bot in scheduled_reviewers() {
+        let state = State {
+            selected: Some(bot),
+            ..State::default()
+        };
+        for once in [
+            "On a schedule",
+            "An agent asks for permission",
+            "Every project",
+            "every project",
+            "answers for you",
+        ] {
+            let times = usize::from(once != "every project");
+            assert_eq!(said(&state, once), times, "{once}");
+        }
+        let outline = Outline::of(&state, 900.0, 2400.0);
+        assert!(outline.text("Triggers").y < outline.text("On a schedule").y);
+        outline.text("/atlas");
+    }
+    // One trigger is listed as several are.
+    let state = State {
+        selected: Some(automation()),
+        ..State::default()
+    };
+    Outline::of(&state, 900.0, 2400.0).text("Triggers");
+    assert_eq!(said(&state, "On a schedule"), 1);
+}
+
+/// What a built-in is for shows only while one of its triggers has it do that.
+#[test]
+fn a_built_in_is_described_while_it_does_what_it_is_for() {
+    let mut bot = reviewer(true);
+    bot.definition.builtin = Some(builtin::Reference {
+        key: builtin::PERMISSION_REVIEWER.into(),
+        version: 3,
+    });
+    let purpose = builtin::description(builtin::PERMISSION_REVIEWER).unwrap();
+    let schedule = automation().definition.when;
+    let first = std::mem::replace(&mut bot.definition.when, schedule);
+    bot.definition.bot.extra_triggers = vec![first];
+    let mut state = State {
+        selected: Some(bot),
+        ..State::default()
+    };
+    assert_eq!(said(&state, purpose), 1);
+    let bot = &mut state.selected.as_mut().unwrap().definition.bot;
+    bot.extra_triggers.clear();
+    assert_eq!(said(&state, purpose), 0);
+}
+
+/// The decisions of a bot that also runs on a schedule show, and so do the runs
+/// that decided nothing.
+#[test]
+fn a_bot_that_prompts_and_a_schedule_start_shows_decisions_and_runs() {
+    use crate::automations::{FiringState, Trigger};
+    for bot in scheduled_reviewers() {
+        let mut state = State {
+            selected: Some(bot.clone()),
+            history_status: HistoryStatus::Loaded,
+            ..State::default()
+        };
+        assert!(
+            Outline::of(&state, 900.0, 3000.0).says("No runs yet"),
+            "it has no decisions to say so"
+        );
+        assert!(matches!(
+            sent(state.read_decisions()),
+            Some(Request::PromptDecisions { .. })
+        ));
+        let pending = state.pending.take();
+        assert!(matches!(pending, Some((_, Pending::Decisions { id })) if id == bot.id));
+        state.decisions.as_mut().unwrap().list =
+            Some(vec![decision(Outcome::Approved, "Edit a.rs", "Asked for")]);
+
+        let scheduled = test_support::firing(&bot);
+        let mut decided = test_support::firing(&bot);
+        decided.trigger = Trigger::PermissionPrompts {
+            request: Uuid::new_v4(),
+            prompts: 1,
+        };
+        assert_eq!(decided.state, FiringState::Succeeded);
+        state.history = vec![decided.clone(), scheduled].into();
+        assert_eq!(state.run_rows(&Calendar::now()).len(), 1);
+        let outline = Outline::of(&state, 900.0, 3000.0);
+        outline.text("Approved · Edit a.rs");
+        outline.text("Runs");
+        assert!(!outline.says("Unfinished runs"));
+
+        state.history = vec![decided].into();
+        let outline = Outline::of(&state, 900.0, 3000.0);
+        assert!(!outline.says("No runs yet"));
+    }
+}
+
+/// Running it by hand is a run of its own, which a lost reply doesn't start
+/// twice, on or off.
+#[test]
+fn a_bot_that_prompts_and_a_schedule_start_is_run_by_hand_as_a_scheduled_one() {
+    for bot in scheduled_reviewers() {
+        let mut state = State {
+            selected: Some(bot),
+            ..State::default()
+        };
+        let mut run = || {
+            let Some(Request::RunNow { request, .. }) =
+                sent(state.update(pressed(&state, BotAction::Run)))
+            else {
+                panic!("it runs while it is paused");
+            };
+            state.pending = None;
+            request
+        };
+        assert_eq!(run(), run());
+    }
+}
+
+/// The form lists the other triggers as the page does, and won't have the first
+/// become an app event that one of them is, unless it was saved so.
+#[test]
+fn the_form_refuses_a_trigger_the_bot_has_already() {
+    let [bot, prompts_first] = scheduled_reviewers();
+    let mut state = editing_placed(&bot);
+    assert_eq!(said(&state, "Other triggers"), 1);
+    assert_eq!(said(&state, "Every project"), 1);
+    let saves = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft.definition(&state.models, &state.commands).map(drop)
+    };
+    assert_eq!(saves(&state), Ok(()));
+    state.update(Action::Trigger(PERMISSION_PROMPT));
+    assert_eq!(said(&state, REPEATS_TRIGGER), 1);
+    assert_eq!(saves(&state), Err(REPEATS_TRIGGER.into()));
+    state.update(Action::Trigger(EXTERNAL_TRIGGER));
+    assert_eq!(said(&state, REPEATS_TRIGGER), 0);
+    assert_eq!(saves(&state), Ok(()));
+
+    let mut twice = prompts_first;
+    twice.definition.bot.extra_triggers = vec![When::PermissionPrompt {
+        scope: PromptScope::Project,
+    }];
+    let state = editing_placed(&twice);
+    assert_eq!(saves(&state), Ok(()));
+}
+
+/// The person chooses what an agent may do that answers prompts among other
+/// things, and where it does those.
+#[test]
+fn the_form_keeps_the_permissions_and_folder_of_a_bot_that_also_answers_prompts() {
+    for bot in scheduled_reviewers() {
+        let mut state = editing_placed(&bot);
+        let may = "on-request/workspace-write";
+        state.draft.as_mut().unwrap().permission = may.into();
+        let outline = Outline::of(&state, 900.0, 2400.0);
+        outline.text("Permissions");
+        assert!(outline.says("Runs work in this checkout itself"));
+        assert!(outline.says("and later runs wait or are skipped until then"));
+        let draft = state.draft.as_ref().unwrap();
+        let built = draft.definition(&state.models, &state.commands).unwrap();
+        assert_eq!(built.agent.permission_mode.as_deref(), Some(may));
+    }
+}
+
+#[test]
+fn what_waits_behind_a_run_is_said_of_every_trigger() {
+    let said = |kinds: &[usize]| Meanwhile::said(kinds.iter().copied().map(Meanwhile::of));
+    for (kinds, words) in [
+        (&[STEWARD_QUEUE][..], "while other items go on"),
+        (&[PULL_REQUEST_MERGED], "and later merges wait until then"),
+        (&[PERMISSION_PROMPT], "and later requests wait until then"),
+        (
+            &[0, SHELL_COMMAND_TRIGGER, EXTERNAL_TRIGGER],
+            "and later runs are skipped until then",
+        ),
+        (
+            &[PULL_REQUEST_MERGED, 0],
+            "and later runs wait or are skipped until then",
+        ),
+    ] {
+        assert_eq!(said(kinds), words);
+    }
+}
+
+/// A row says where each of its bot's triggers counts.
+#[test]
+fn a_row_belongs_to_every_project_only_if_all_its_triggers_do() {
+    use cagents_ui_kit::bot::place;
+    for bot in scheduled_reviewers() {
+        assert_eq!(
+            place(&bot.summary(None)),
+            "/atlas, and every project for some triggers"
+        );
+    }
+    let mut everywhere = reviewer(true);
+    everywhere.definition.bot.extra_triggers = vec![When::PullRequestMerged {
+        scope: PromptScope::Everywhere,
+    }];
+    assert_eq!(place(&everywhere.summary(None)), "Every project");
 }

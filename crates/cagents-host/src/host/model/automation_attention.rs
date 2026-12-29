@@ -123,12 +123,10 @@ pub(super) fn stage(tx: &Transaction<'_>, run: &Run) -> Result<(), ExecutionErro
     let Some(kind) = kind else { return Ok(()) };
     // What it decided is told in the chats it answered. It may finish many
     // times an hour, with nothing to come and see.
-    if kind == Kind::Succeeded
-        && super::automation_prompts::answers_prompts(tx, *id).map_err(ExecutionError::Reject)?
-    {
+    if kind == Kind::Succeeded && firing.trigger.answers_prompts() {
         return Ok(());
     }
-    if repeats_failure(tx, *id, run, firing.revision)? {
+    if firing.trigger.answers_prompts() && repeats_failure(tx, *id, run, firing.revision)? {
         return Ok(());
     }
     let event = Event {
@@ -162,8 +160,8 @@ pub(super) fn stage(tx: &Transaction<'_>, run: &Run) -> Result<(), ExecutionErro
     Ok(())
 }
 
-/// Whether `run` only says again what the last alert of an automation that
-/// answers prompts did. One keeps trying for as long as its runs fail, as
+/// Whether `run`, which answers prompts, only says again what the last alert
+/// of such a run of its automation did. One keeps trying for as long as its runs fail, as
 /// through an outage overnight, and is reported once until a run works or the
 /// automation is edited. A run that was stopped, because it hung or the person
 /// answered first, neither starts nor ends a streak of failures.
@@ -174,16 +172,14 @@ fn repeats_failure(
     revision: u64,
 ) -> Result<bool, ExecutionError> {
     let stopped = run.state == State::Cancelled;
-    if !stopped && !matches!(run.state, State::Failed | State::Interrupted)
-        || !super::automation_prompts::answers_prompts(tx, automation)
-            .map_err(ExecutionError::Reject)?
-    {
+    if !stopped && !matches!(run.state, State::Failed | State::Interrupted) {
         return Ok(false);
     }
     let last: Option<String> = tx
         .query_row(
             "SELECT r.state FROM automation_firings f JOIN agent_runs r ON r.id=f.run_id
              WHERE f.automation=?1 AND f.revision=?2 AND r.id<>?3
+               AND json_type(f.record, '$.trigger.permission_prompts') IS NOT NULL
                AND (?4 OR r.state<>'cancelled')
              ORDER BY f.created_ms DESC, f.id DESC LIMIT 1",
             params![

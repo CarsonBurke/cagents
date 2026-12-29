@@ -204,7 +204,20 @@ fn process_user(
                 .automations(after, limit)?;
             if let Ok(handle) = handle() {
                 for summary in &mut listed {
-                    summary.trigger_notes = handle.trigger_notes(summary.id, summary.enabled);
+                    if !handle.has_trigger_commands(summary.id) {
+                        continue;
+                    }
+                    let saved = registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .automation(summary.id);
+                    if let Ok(automation) = saved {
+                        summary.trigger_notes = handle.trigger_notes(
+                            summary.id,
+                            &automation.definition,
+                            summary.enabled,
+                        );
+                    }
                 }
             }
             return Ok(Response::Listed(listed));
@@ -215,7 +228,8 @@ fn process_user(
                 .unwrap_or_else(|p| p.into_inner())
                 .shown_automation(id)?;
             if let Ok(handle) = handle() {
-                automation.trigger_notes = handle.trigger_notes(id, automation.enabled);
+                automation.trigger_notes =
+                    handle.trigger_notes(id, &automation.definition, automation.enabled);
             }
             return Ok(Response::Automation(Box::new(automation)));
         }
@@ -323,7 +337,8 @@ fn process_user(
             .unwrap_or_else(|p| p.into_inner())
             .explain_pause(automation);
         if let Ok(handle) = handle() {
-            automation.trigger_notes = handle.trigger_notes(automation.id, automation.enabled);
+            automation.trigger_notes =
+                handle.trigger_notes(automation.id, &automation.definition, automation.enabled);
         }
     }
     super::changed(host);
@@ -866,7 +881,7 @@ pub(super) fn enabled(
     } else {
         None
     };
-    if automation.definition.has_permission_prompt() && !automation.definition.has_schedule() {
+    if automation.definition.has_permission_prompt() {
         let waiting = super::prompts::waiting_prompts(host);
         let waiting = if waiting.is_empty() {
             Vec::new()
@@ -891,7 +906,8 @@ pub(super) fn enabled(
         if enabled {
             registry.require_shown_command(id, shown_command)?;
         }
-        registry.set_prompt_automation_enabled(id, revision, enabled, confirmed, &waiting, now)
+        registry
+            .set_prompt_automation_enabled(id, revision, enabled, next, confirmed, &waiting, now)
     } else if !automation.definition.has_schedule() {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         if enabled {
@@ -1165,8 +1181,7 @@ pub(super) fn prepare_builtin(
         .unwrap_or_else(|p| p.into_inner())
         .model()?;
     let unmoved = saved == Some(&definition.agent.target);
-    let directory = project_folder(&definition.agent.target.directory)?;
-    project_folder(&definition.agent.target.repository)?;
+    let directory = target_folder(&definition.agent.target)?;
     let project =
         crate::project_location::resolve(&definition.agent.target.repository, Some(&model))?;
     definition.agent.target.directory = if unmoved {
@@ -1186,24 +1201,31 @@ pub(super) fn prepare_builtin(
     Ok((definition, identity))
 }
 
-/// Where the folder of a project at `path` is, or why it can't be used, for
-/// the person who chose it.
-fn project_folder(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+/// Where the folder `target` works in is, or why it or its project's can't be
+/// used, for the person who chose them.
+fn target_folder(target: &crate::agent_execution::Target) -> Result<std::path::PathBuf, String> {
+    let repository = &target.repository;
+    // A project is known by its Git directory, a person knows its folder.
+    let project = crate::project_location::main_checkout_of(repository).unwrap_or(repository);
+    // First, as a folder in a project that is gone is gone with it.
+    std::fs::canonicalize(repository)
+        .map_err(|error| cannot_open("project's folder", project, &error))?;
+    std::fs::canonicalize(&target.directory)
+        .map_err(|error| cannot_open("folder", &target.directory, &error))
+}
+
+fn cannot_open(what: &str, folder: &std::path::Path, error: &std::io::Error) -> String {
     use std::io::ErrorKind;
-    std::fs::canonicalize(path).map_err(|error| {
-        // A project is known by its Git directory, a person knows its folder.
-        let folder = crate::project_location::main_checkout_of(path).unwrap_or(path);
-        let folder = folder.display();
-        match error.kind() {
-            ErrorKind::NotFound => format!(
-                "The project's folder isn't there: {folder}. It may have been moved or deleted."
-            ),
-            ErrorKind::PermissionDenied => {
-                format!("cagents doesn't have permission to open the project's folder: {folder}.")
-            }
-            _ => format!("Cannot open the project's folder {folder}: {error}"),
+    let folder = folder.display();
+    match error.kind() {
+        ErrorKind::NotFound => {
+            format!("The {what} isn't there: {folder}. It may have been moved or deleted.")
         }
-    })
+        ErrorKind::PermissionDenied => {
+            format!("cagents doesn't have permission to open the {what}: {folder}.")
+        }
+        _ => format!("Cannot open the {what} {folder}: {error}"),
+    }
 }
 
 pub(super) fn validate_target(
@@ -1295,18 +1317,38 @@ mod tests {
     };
 
     #[test]
-    fn a_project_whose_folder_is_gone_is_refused_by_the_folders_name() {
+    fn a_folder_that_is_gone_is_refused_by_its_name() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
-        assert_eq!(project_folder(&root), Ok(root.clone()));
+        let folder = |repository: &std::path::Path, directory: &std::path::Path| {
+            target_folder(&crate::agent_execution::Target {
+                repository: repository.into(),
+                directory: directory.into(),
+                placement: None,
+            })
+        };
         let site = root.join("site");
+        let worktree = root.join("site-fix");
         let gone = format!(
             "The project's folder isn't there: {}. It may have been moved or deleted.",
             site.display()
         );
-        for path in [&site, &site.join(".git")] {
-            assert_eq!(project_folder(path), Err(gone.clone()));
+        for (repository, directory) in [
+            (&site, &site),
+            (&site.join(".git"), &site),
+            (&site.join(".git"), &worktree),
+        ] {
+            assert_eq!(folder(repository, directory), Err(gone.clone()));
         }
+
+        // Its project is there still, and only the worktree isn't.
+        std::fs::create_dir_all(site.join(".git")).unwrap();
+        let gone = format!(
+            "The folder isn't there: {}. It may have been moved or deleted.",
+            worktree.display()
+        );
+        assert_eq!(folder(&site.join(".git"), &worktree), Err(gone));
+        assert_eq!(folder(&site.join(".git"), &site), Ok(site));
     }
 
     #[test]
@@ -2087,7 +2129,7 @@ mod tests {
             bot: crate::automations::BotOptions {
                 pinned: false,
                 project_agnostic: true,
-                extra_triggers: Vec::new(),
+                ..Default::default()
             },
             visibility: Some(crate::automations::Visibility::Headless),
             session_mode: crate::automations::SessionMode::Fresh,

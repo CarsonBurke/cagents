@@ -1485,7 +1485,7 @@ fn live_sessions(host: &SharedHost, shown: bool) -> Vec<board::LiveSession> {
             } else {
                 HashMap::new()
             };
-            let answering = registry.prompt_answering_automations()?;
+            let answering = registry.only_prompt_answering_automations()?;
             let reviewers: HashSet<_> = registry
                 .agents_hosting(live.iter().map(|live| live.id))?
                 .iter()

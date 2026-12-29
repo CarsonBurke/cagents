@@ -640,3 +640,126 @@ fn a_stopped_automation_given_another_trigger_or_project_listens_from_when_it_is
         assert_eq!(registry.merge_listeners().unwrap()[0].armed_ms, 3_000);
     }
 }
+
+/// Each owes the merges since it was given and turned on, whatever becomes of
+/// the bot's other triggers.
+#[test]
+fn each_merge_trigger_listens_from_when_it_was_given() {
+    let (mut registry, _directory, target) = fixture();
+    let daily = |hour| {
+        When::Schedule(Schedule {
+            pattern: SchedulePattern::Daily { hour, minute: 0 },
+            timezone: "UTC".into(),
+        })
+    };
+    let merges = |scope| When::PullRequestMerged { scope };
+    let mut bot = definition(target.clone(), daily(9));
+    let own = bot.add_trigger(merges(PromptScope::Project)).unwrap();
+    let bot = registry.create_automation(bot, 100, identity()).unwrap();
+    let switch = |registry: &mut Registry, enabled, now| {
+        let saved = registry.automation(bot.id).unwrap();
+        let scheduled = enabled && saved.definition.has_schedule();
+        let next = scheduled.then(|| crate::automations::Occurrence {
+            due_ms: 1_000_000,
+            local: "2026-12-01T09:00".into(),
+        });
+        match next {
+            Some(_) => registry.set_automation_enabled(bot.id, saved.revision, next, true, now),
+            None => {
+                registry.set_event_automation_enabled(bot.id, saved.revision, enabled, true, now)
+            }
+        }
+        .unwrap();
+    };
+    let armed = |registry: &Registry| -> Vec<_> {
+        let listeners = registry.merge_listeners().unwrap();
+        let mut armed: Vec<_> = listeners
+            .iter()
+            .map(|listener| (listener.trigger, listener.armed_ms))
+            .collect();
+        armed.sort_unstable();
+        armed
+    };
+    let edit = |registry: &mut Registry, now, change: &dyn Fn(&mut Definition)| {
+        let saved = registry.automation(bot.id).unwrap();
+        let mut definition = saved.definition;
+        change(&mut definition);
+        let edited = registry
+            .edit_automation(bot.id, saved.revision, definition, now, identity())
+            .unwrap();
+        assert!(!edited.enabled, "it starts in another way than was agreed");
+        assert!(registry.merge_listeners().unwrap().is_empty());
+        switch(registry, true, now + 50);
+    };
+    switch(&mut registry, true, 500);
+    assert_eq!(armed(&registry), [(own, 500)]);
+
+    // Another one listens only from when it is on.
+    edit(&mut registry, 600, &|bot| {
+        bot.add_trigger(merges(PromptScope::Everywhere)).unwrap();
+    });
+    let every = own + 1;
+    assert_eq!(armed(&registry), [(own, 500), (every, 650)]);
+    // The one for the project goes first, and a merge starts the bot once.
+    assert_eq!(registry.merge_listeners().unwrap()[0].trigger, own);
+
+    // The first trigger changed, and then removed, changes nothing for them.
+    edit(&mut registry, 700, &|bot| {
+        bot.edit_trigger(1, daily(10)).unwrap()
+    });
+    assert_eq!(armed(&registry), [(own, 500), (every, 650)]);
+    edit(&mut registry, 800, &|bot| bot.remove_trigger(1).unwrap());
+    assert_eq!(armed(&registry), [(own, 500), (every, 650)]);
+    edit(&mut registry, 900, &|bot| bot.remove_trigger(own).unwrap());
+    assert_eq!(armed(&registry), [(every, 650)]);
+
+    // Turned off by the person, it owes nothing from before.
+    switch(&mut registry, false, 1_000);
+    switch(&mut registry, true, 1_100);
+    assert_eq!(armed(&registry), [(every, 1_100)]);
+}
+
+/// A release that knows no merges, permission prompts or steward queue leaves
+/// them on a bot that something else starts first.
+#[test]
+fn other_triggers_and_their_ids_survive_a_downgrade() {
+    let (mut registry, directory, target) = fixture();
+    let mut bot = definition(
+        target,
+        When::Schedule(Schedule {
+            pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+            timezone: "UTC".into(),
+        }),
+    );
+    let scope = PromptScope::Project;
+    for when in [
+        When::External { label: None },
+        When::PullRequestMerged { scope },
+        When::StewardQueue { scope, at_once: 2 },
+    ] {
+        bot.add_trigger(when).unwrap();
+    }
+    let bot = registry.create_automation(bot, 100, identity()).unwrap();
+    let mut without = bot.definition;
+    without.remove_trigger(2).unwrap();
+    let bot = registry
+        .edit_automation(bot.id, bot.revision, without, 150, identity())
+        .unwrap();
+    let ids: Vec<_> = bot.definition.triggers().map(|(id, _)| id).collect();
+    assert_eq!(ids, [1, 3, 4]);
+    let path = directory.path().join("model.sqlite3");
+    drop(registry);
+    let older = super::super::AUTOMATION_TRIGGERS_SCHEMA - 1;
+    Registry::downgrade_at(&path, older).unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    let back = registry.automation(bot.id).unwrap();
+    assert_eq!(back.definition, bot.definition);
+    let mut other = back.definition;
+    assert_eq!(
+        other.add_trigger(When::External { label: None }).unwrap(),
+        5
+    );
+    registry
+        .edit_automation(bot.id, back.revision, other, 200, identity())
+        .unwrap();
+}

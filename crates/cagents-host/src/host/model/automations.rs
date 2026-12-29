@@ -35,8 +35,9 @@ pub(super) fn migrate_history(tx: &Transaction<'_>) -> Result<(), String> {
 use crate::automations::LifecycleCause;
 use crate::automations::{
     AccountReason, Automation, CommandChoice, Definition, Firing, FiringState, HistoryCursor,
-    HistoryPage, MAX_HISTORY_PAGE, Occurrence, PromptScope, RunAccount, SUBAGENTS_AT_WORK,
-    SessionMode, StartProblem, Summary, Visibility, WAITED_FOR_ANSWER, When,
+    HistoryPage, MAX_HISTORY_PAGE, Occurrence, RunAccount, SUBAGENTS_AT_WORK, SessionMode,
+    StartProblem, Summary, Trigger, TriggerId, Visibility, WAITED_FOR_ANSWER, When,
+    schedule::Compiled,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
 
@@ -177,10 +178,12 @@ pub(super) fn close_project(
         .prepare(
             "SELECT record FROM automations WHERE deleted_ms IS NULL AND (repository=?1
                  OR (NOT ?2 AND enabled=1 AND repository NOT IN (SELECT repository FROM projects)
-                     AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope'), json_extract(record, '$.definition.steward_queue.scope')) = 'everywhere'))",
+                     AND record LIKE '%everywhere%'))",
         )
         .map_err(|e| e.to_string())?
-        .query_map(params![repository, another_open], |row| row.get::<_, String>(0))
+        .query_map(params![repository, another_open], |row| {
+            row.get::<_, String>(0)
+        })
         .map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| e.to_string())?;
@@ -189,7 +192,12 @@ pub(super) fn close_project(
         if automation.definition.is_project_agnostic() {
             continue;
         }
-        if another_open && answers_everywhere(&automation) {
+        let everywhere = automation.definition.answers_everywhere();
+        let own = super::repository_key(&automation.definition.agent.target.repository)?;
+        if !everywhere && own != repository {
+            continue;
+        }
+        if another_open && everywhere {
             automation.channel = None;
             automation.updated_ms = now_ms;
             write_automation(tx, &automation)?;
@@ -315,11 +323,70 @@ fn row_exists(
         .map_err(|error| error.to_string())
 }
 
-/// Whether an event in any project starts `automation`, such as one that
-/// answers the prompts of every project's agents, so it belongs to no single
-/// project.
-fn answers_everywhere(automation: &Automation) -> bool {
-    automation.definition.when.scope() == Some(crate::automations::PromptScope::Everywhere)
+/// Which rows of `automations`, whose record is `record`, have a trigger of
+/// the `kind`, as its definition names it.
+pub(super) fn has_trigger(record: &str, kind: &str) -> String {
+    format!(
+        "(json_type({record}, '$.definition.{kind}') = 'object'
+          OR EXISTS (SELECT 1 FROM json_each({record}, '$.definition.extra_triggers') AS extra
+                     WHERE json_type(extra.value, '$.{kind}') = 'object'))"
+    )
+}
+
+/// Whether the run `firing` answers permission prompts.
+pub(super) fn firing_answers_prompts(db: &Connection, firing: Uuid) -> Result<bool, String> {
+    Ok(read_firing(db, firing)?.trigger.answers_prompts())
+}
+
+/// What starts a run, and which trigger of its bot that is where whoever
+/// claims it knows.
+pub(crate) struct Started {
+    pub(crate) trigger: Trigger,
+    pub(crate) by: Option<TriggerId>,
+}
+
+impl From<Trigger> for Started {
+    fn from(trigger: Trigger) -> Self {
+        Self { trigger, by: None }
+    }
+}
+
+impl Started {
+    /// The trigger of `definition` that it is: the one its claimant names, or
+    /// the schedule that has its time, or the first of its kind.
+    fn starter(&self, definition: &Definition) -> Option<TriggerId> {
+        self.by.or_else(|| {
+            let mut of_its_kind = definition
+                .triggers()
+                .filter(|(_, when)| self.trigger.is_of(when));
+            match &self.trigger {
+                Trigger::Scheduled { occurrence } => {
+                    of_its_kind.find(|(_, when)| has_time(when, occurrence))
+                }
+                _ => of_its_kind.next(),
+            }
+            .map(|(id, _)| id)
+        })
+    }
+}
+
+fn has_time(when: &When, occurrence: &Occurrence) -> bool {
+    when.schedule()
+        .and_then(|schedule| Compiled::new(schedule).ok())
+        .is_some_and(|schedule| schedule.has(occurrence))
+}
+
+/// `occurrence` as a person reads it, and the time zone of the schedule of
+/// `definition` whose time it is.
+fn time_of<'a>(definition: &'a Definition, occurrence: &Occurrence) -> (String, &'a str) {
+    let zones = || definition.all_triggers().filter_map(When::schedule);
+    let zone = definition
+        .all_triggers()
+        .filter(|when| has_time(when, occurrence))
+        .find_map(When::schedule)
+        .or_else(|| zones().next())
+        .map_or("", |schedule| schedule.timezone.as_str());
+    (occurrence.local.replacen('T', " ", 1), zone)
 }
 
 pub(super) fn migrate_detachment(tx: &Transaction<'_>) -> Result<(), String> {
@@ -457,11 +524,12 @@ pub(super) fn firing_waits(
 /// Has the steward queue's item that `firing` works on, if any, say how it
 /// stands, for a change that leaves the automation itself as it was.
 fn settle_item(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String> {
+    if !firing.trigger.stewards() {
+        return Ok(());
+    }
     match find_automation(tx, firing.automation)? {
-        Some(automation) if automation.definition.when.stewards() => {
-            steward_queue::settle(tx, &automation)
-        }
-        _ => Ok(()),
+        Some(automation) => steward_queue::settle(tx, &automation),
+        None => Ok(()),
     }
 }
 
@@ -525,8 +593,7 @@ pub(super) fn interruption_pauses(db: &Connection, firing: &Firing) -> Result<bo
     {
         return Ok(false);
     }
-    let definition = firing_definition(db, firing)?;
-    Ok(!definition.when.outlives_interruption())
+    Ok(!firing.trigger.outlives_interruption())
 }
 
 fn automation_chat_detached(db: &Connection, agent: crate::model::AgentId) -> Result<bool, String> {
@@ -2085,7 +2152,7 @@ impl Registry {
         let minutes = automation.definition.reuse_minutes;
         let Some(agent) = automation
             .reuse_agent
-            .filter(|_| minutes.is_some() || automation.definition.when.answers_prompts())
+            .filter(|_| minutes.is_some() || automation.definition.has_permission_prompt())
         else {
             return Ok(None);
         };
@@ -2182,6 +2249,7 @@ impl Registry {
         id: Uuid,
         revision: u64,
         expected: &Occurrence,
+        by: TriggerId,
         diagnostic: String,
         now_ms: u64,
     ) -> Result<(), String> {
@@ -2223,6 +2291,7 @@ impl Registry {
             command: None,
             agreed_command: None,
             trigger_source: None,
+            trigger_id: Some(by),
         };
         insert_firing(&tx, &firing, &key)?;
         if automation.definition.precheck.is_some() {
@@ -2277,6 +2346,14 @@ impl Registry {
             occurrence: expected.clone(),
         };
         let key = occurrence_key(revision, &trigger);
+        let trigger_id = Started::from(trigger.clone()).starter(&automation.definition);
+        let (from, from_zone) = time_of(&automation.definition, expected);
+        let (up_to, zone) = time_of(&automation.definition, &next);
+        let from = if from_zone == zone {
+            from
+        } else {
+            format!("{from} ({from_zone})")
+        };
         // It waited for a precheck slot until it was too late to start.
         let no_slot = automation.definition.precheck.is_some() && precheck_slots_full(&tx)?;
         // It could not have started in time either.
@@ -2303,19 +2380,12 @@ impl Registry {
                 SkipReason::MissedDeadline
             }),
             diagnostic: Some(format!(
-                "{}Skipped every time from {} up to its next, {} ({}).",
+                "{}Skipped every time from {from} up to its next, {up_to} ({zone}).",
                 if overlaps && waits_for_answer(&tx, &automation)? {
                     format!("{WAITED_FOR_ANSWER} ")
                 } else {
                     String::new()
-                },
-                expected.local.replacen('T', " ", 1),
-                next.local.replacen('T', " ", 1),
-                automation
-                    .definition
-                    .all_triggers()
-                    .find_map(|when| when.schedule())
-                    .map_or("", |schedule| schedule.timezone.as_str())
+                }
             )),
             skipped_occurrences: None,
             account: None,
@@ -2324,6 +2394,7 @@ impl Registry {
             command: None,
             agreed_command: None,
             trigger_source: None,
+            trigger_id,
         };
         insert_firing(&tx, &firing, &key)?;
         // Where the latest can still run, the reader has that run instead.
@@ -2704,11 +2775,15 @@ impl Registry {
                 "SELECT id, record FROM automations
                  WHERE deleted_ms IS NULL
                    AND COALESCE(json_extract(record, '$.definition.project_agnostic'), 0) = 0
-                   AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope'), json_extract(record, '$.definition.steward_queue.scope')) = 'everywhere'
                    AND repository NOT IN (SELECT repository FROM projects)",
             )
             .map_err(|error| error.to_string())?;
-        read_list("automations", &mut query, [])?.collect()
+        read_list("automations", &mut query, [])?
+            .filter(|read| {
+                read.as_ref()
+                    .map_or(true, |bot: &Automation| bot.definition.answers_everywhere())
+            })
+            .collect()
     }
 
     /// Enabled bots that declare at least one `When::ShellCommand` trigger,
@@ -2764,7 +2839,7 @@ impl Registry {
         // Only where its agent runs changes.
         let mut moved = automation.definition.clone();
         moved.agent.target = definition.agent.target.clone();
-        if !answers_everywhere(&automation) || moved != definition {
+        if !automation.definition.answers_everywhere() || moved != definition {
             return Err("Only an automation an event in every project starts moves, and only its project changes".into());
         }
         let home = super::repository_key(&automation.definition.agent.target.repository)?;
@@ -2867,6 +2942,7 @@ impl Registry {
         require_revision(&automation, expected_revision)?;
         definition.visibility = definition.visibility.or(automation.definition.visibility);
         definition.settle_account(Some(&automation.definition));
+        definition.settle_triggers(Some(&automation.definition));
         settle_question(&tx, &mut definition, Some(&automation.definition));
         fill_in_command(&tx, &mut definition, Some(&automation.definition))?;
         // What only looks different runs nothing, so it needs no open project.
@@ -2893,7 +2969,13 @@ impl Registry {
             || (material && target_changed)
             || scope_changed;
         let new_target = definition.agent.target != automation.definition.agent.target;
-        if material && (automation.active_firing.is_some() || automation.blocked.is_some()) {
+        // What starts the next run is nothing to one under way, which goes on
+        // as it was started, just as when its bot is paused.
+        let only_starts = definition.only_starts_unlike(&automation.definition) && !target_changed;
+        if material
+            && !only_starts
+            && (automation.active_firing.is_some() || automation.blocked.is_some())
+        {
             return Err(match active_firing_waits(&tx, &automation)? {
                 true => CANCEL_WAITING.into(),
                 false => {
@@ -2915,20 +2997,11 @@ impl Registry {
             && !target_changed
             && !previous_target.has_fingerprint()
             && target_identity.has_fingerprint();
-        // One started by its own project's merges never listened to those of
-        // the project it moves to.
-        let another_trigger = automation.definition.when != definition.when
-            || matches!(
-                definition.when,
-                When::PullRequestMerged {
-                    scope: PromptScope::Project
-                }
-            ) && automation.definition.agent.target.repository
-                != definition.agent.target.repository;
+        // Told from the triggers as they are now saved, with their IDs.
         let stays_on = upgrades
             && !target_changed
             && crate::automations::builtin::stays_on(&automation.definition, &definition);
-        automation.definition = definition;
+        let previous = std::mem::replace(&mut automation.definition, definition);
         automation.updated_ms = now_ms;
         if material {
             automation.target_identity = target_identity.raw().clone();
@@ -2965,9 +3038,7 @@ impl Registry {
         };
         write_revision(&tx, &automation, saved_target)?;
         write_automation(&tx, &automation)?;
-        if another_trigger {
-            automation_merges::disarm(&tx, automation.id)?;
-        }
+        automation_merges::edited(&tx, &automation, &previous)?;
         automation_audit::record(&tx, &automation, LifecycleCause::Edited, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
@@ -3430,7 +3501,9 @@ pub(super) fn set_enabled_in(
     automation.updated_ms = now_ms;
     write_revision(tx, &automation, &target_identity)?;
     write_automation(tx, &automation)?;
-    if !automation.enabled {
+    if automation.enabled {
+        automation_merges::arm_new(tx, automation.id, now_ms)?;
+    } else {
         automation_merges::disarm(tx, automation.id)?;
     }
     automation_audit::record(
@@ -3467,6 +3540,7 @@ pub(super) fn create_automation_with_id(
     let target_identity = target_identity.into();
     definition.validate()?;
     crate::automations::builtin::check(&definition)?;
+    definition.settle_triggers(None);
     settle_question(tx, &mut definition, None);
     fill_in_command(tx, &mut definition, None)?;
     definition.visibility.get_or_insert(Visibility::Headfull);
@@ -3540,9 +3614,7 @@ fn find_automation(db: &Connection, id: Uuid) -> Result<Option<Automation>, Stri
 fn write_automation(tx: &Connection, automation: &Automation) -> Result<(), String> {
     let armed = automation_merges::armed(tx, automation.id)?;
     write_automation_alone(tx, automation)?;
-    if let Some(armed) = armed {
-        automation_merges::keep_arm(tx, automation.id, armed)?;
-    }
+    automation_merges::keep_armed(tx, automation, armed)?;
     steward_queue::settle(tx, automation)
 }
 
@@ -3864,7 +3936,7 @@ impl Registry {
         id: Uuid,
         expected_execution_revision: u64,
         expected_next: Option<&Occurrence>,
-        trigger: crate::automations::Trigger,
+        started: impl Into<Started>,
         next: Option<Occurrence>,
         confirmed_manual: bool,
         input: Option<&str>,
@@ -3874,7 +3946,7 @@ impl Registry {
             id,
             expected_execution_revision,
             expected_next,
-            trigger,
+            started,
             next,
             confirmed_manual,
             input,
@@ -3890,7 +3962,7 @@ impl Registry {
         id: Uuid,
         expected_execution_revision: u64,
         expected_next: Option<&Occurrence>,
-        trigger: crate::automations::Trigger,
+        started: impl Into<Started>,
         next: Option<Occurrence>,
         confirmed_manual: bool,
         input: Option<&str>,
@@ -3901,7 +3973,7 @@ impl Registry {
             id,
             expected_execution_revision,
             expected_next,
-            trigger,
+            started,
             next,
             confirmed_manual,
             input,
@@ -3921,7 +3993,7 @@ impl Registry {
         id: Uuid,
         expected_execution_revision: u64,
         expected_next: Option<&Occurrence>,
-        trigger: crate::automations::Trigger,
+        started: impl Into<Started>,
         next: Option<Occurrence>,
         confirmed_manual: bool,
         input: Option<&str>,
@@ -3937,6 +4009,9 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let mut automation = read_automation(&tx, id)?;
+        let started = started.into();
+        let trigger_id = started.starter(&automation.definition);
+        let trigger = started.trigger;
         let occurrence = occurrence_key(expected_execution_revision, &trigger);
         let merge = match &trigger {
             Trigger::PullRequestMerged { request, .. } => Some(*request),
@@ -4003,22 +4078,12 @@ impl Registry {
             }
             Trigger::Manual { .. } => {}
             Trigger::PermissionPrompts { .. } => {
-                if !automation.enabled
-                    || !matches!(
-                        automation.definition.when,
-                        crate::automations::When::PermissionPrompt { .. }
-                    )
-                {
+                if !automation.enabled || trigger_id.is_none() {
                     return Err("The automation no longer answers permission prompts".into());
                 }
             }
             Trigger::PullRequestMerged { .. } => {
-                if !automation.enabled
-                    || !matches!(
-                        automation.definition.when,
-                        crate::automations::When::PullRequestMerged { .. }
-                    )
-                {
+                if !automation.enabled || trigger_id.is_none() {
                     return Err("The automation no longer runs when a pull request merges".into());
                 }
             }
@@ -4026,7 +4091,7 @@ impl Registry {
                 return Err(crate::terminal_ipc::RETIRED_STEWARD_QUEUE.into());
             }
             Trigger::StewardQueue { attempt, .. } => {
-                if !automation.enabled || !automation.definition.when.stewards() {
+                if !automation.enabled || trigger_id.is_none() {
                     return Err("The automation no longer works through the steward queue".into());
                 }
                 if !steward_queue::waits(&tx, *attempt)? {
@@ -4041,7 +4106,7 @@ impl Registry {
             || project_is_open(&tx, &automation.definition.agent.target.repository)?;
         // One answering in every project whose project just closed is moved
         // to an open one before it runs again; until then, nothing starts.
-        if !project_open && answers_everywhere(&automation) {
+        if !project_open && automation.definition.answers_everywhere() {
             let another_open: bool = tx
                 .query_row("SELECT EXISTS(SELECT 1 FROM projects)", [], |row| {
                     row.get(0)
@@ -4067,10 +4132,14 @@ impl Registry {
             }
             capacity_full = true;
         }
-        let has_room = if attempt.is_some() {
-            steward_queue::has_room(&tx, &automation)?
-        } else {
-            automation.has_room()
+        // Only runs of the steward queue go on side by side. Whatever else
+        // starts the bot takes turns with every run of it.
+        let queue = trigger_id
+            .filter(|_| attempt.is_some())
+            .and_then(|id| automation.definition.trigger(id));
+        let has_room = match queue {
+            Some(queue) => steward_queue::has_room(&tx, &automation, queue.at_once())?,
+            None => automation.active_firing.is_none(),
         };
         // As with prompts and merges, the caller waits for an earlier run to
         // finish rather than skipping a merge or an item of the steward queue.
@@ -4111,6 +4180,7 @@ impl Registry {
             command: None,
             agreed_command,
             trigger_source: trigger_source.map(str::to_owned),
+            trigger_id,
         };
         let mut definition = automation.definition.clone();
         keep_apart(&mut definition, &firing);
@@ -4794,13 +4864,13 @@ fn accept_firing(
     if let AccountRoute::Refused(why, problem) = route {
         // One answering prompts tries again at the next instead: the cause
         // may pass, and off it would leave every later prompt waiting.
-        let pause = (!definition.when.answers_prompts()).then_some(*problem);
+        let pause = (!firing.trigger.answers_prompts()).then_some(*problem);
         refuse_start(tx, automation, firing, why.clone(), pause, now_ms)?;
         return Ok(None);
     }
     let creates_agent = matches!(&destination, Destination::New(_));
     if creates_agent && let AccountRoute::Wait { wait, refusal } = route {
-        if definition.when.answers_prompts() {
+        if firing.trigger.answers_prompts() {
             // An agent is stopped until its prompt is answered, and a person
             // may answer it instead.
             refuse_start(tx, automation, firing, refusal.clone(), None, now_ms)?;
@@ -4880,7 +4950,10 @@ fn accept_firing(
         _ => None,
     };
     let stands = match (&standing, &destination) {
-        (Some(text), Destination::New(spec)) => standing::can_have(spec, text),
+        // A chat that runs of other triggers go on in is told in each prompt.
+        (Some(text), Destination::New(spec)) => {
+            definition.only_answers_prompts() && standing::can_have(spec, text)
+        }
         (Some(text), Destination::Existing(agent)) => {
             let agent =
                 super::execution::read_agent(tx, *agent).map_err(|error| error.to_string())?;
@@ -4909,7 +4982,7 @@ fn accept_firing(
         // Nor does what one item of the steward queue adds, or what came with
         // one trigger from outside, keep the next from its run. A merge has
         // input too, and is kept for once the person has seen to the prompt.
-        let pause = (!definition.when.answers_prompts() && work.is_none() && !sent_from_outside)
+        let pause = (!firing.trigger.answers_prompts() && work.is_none() && !sent_from_outside)
             .then_some(StartProblem::Request);
         refuse_start(tx, automation, firing, why, pause, now_ms)?;
         return Ok(None);
@@ -4999,7 +5072,7 @@ fn accept_firing(
             // The savepoint took back all there was, so nothing was sent and
             // the same firing is tried again, for a merge its only one. A
             // person may answer a prompt instead of waiting for its run.
-            if !definition.when.answers_prompts() {
+            if !firing.trigger.answers_prompts() {
                 super::automation_sign_ins::start_refused(tx, firing, &diagnostic, now_ms)?;
                 firing.state = FiringState::Accepted;
                 firing.diagnostic = Some(unsent::tried_again(&diagnostic));

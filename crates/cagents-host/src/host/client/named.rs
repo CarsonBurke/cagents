@@ -548,24 +548,32 @@ fn refuse_unknown_automation(
     operation: &crate::automations::Request,
     known: impl Fn(&crate::automations::Definition) -> bool,
 ) -> Result<(), ProtocolError> {
+    if is_unknown_automation(host, operation, known)? {
+        return Err(needs_newer_peer());
+    }
+    Ok(())
+}
+
+/// Whether `operation` is about a saved automation that isn't `known`.
+fn is_unknown_automation(
+    host: &SharedHost,
+    operation: &crate::automations::Request,
+    known: impl Fn(&crate::automations::Definition) -> bool,
+) -> Result<bool, ProtocolError> {
     use crate::automations::Request;
     let (Request::Show { id } | Request::Edit { id, .. } | Request::SetEnabled { id, .. }) =
         operation
     else {
-        return Ok(());
+        return Ok(false);
     };
     let registry = super::super::agent_execution::registry(host)
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error, true))?;
     // A missing automation is the request's own refusal to give.
-    let unknown = registry
+    Ok(registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .automation(*id)
-        .is_ok_and(|automation| !known(&automation.definition));
-    if unknown {
-        return Err(needs_newer_peer());
-    }
-    Ok(())
+        .is_ok_and(|automation| !known(&automation.definition)))
 }
 
 fn carries_event_definition(response: &crate::automations::Response) -> bool {

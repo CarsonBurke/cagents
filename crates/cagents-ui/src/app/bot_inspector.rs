@@ -27,9 +27,9 @@ impl TriggerKind {
 
     const fn label(self) -> &'static str {
         match self {
-            Self::ShellCommand => "Shell command",
-            Self::External => "CLI / External push",
-            Self::Schedule => "Schedule (cron)",
+            Self::ShellCommand => crate::automation_ui::BY_A_COMMAND,
+            Self::External => crate::automation_ui::BY_A_SCRIPT,
+            Self::Schedule => crate::automation_ui::ON_A_SCHEDULE,
         }
     }
 }
@@ -181,24 +181,39 @@ pub enum Action {
     },
 }
 
-/// Turns on bot `id` if the person has agreed to just that before, and gives
-/// it as it then is; nothing where its page has to be read first.
+/// Where the person pressed Enable, and at which revision that had the bot.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Saw {
+    /// A row says little of it.
+    Row(u64),
+    /// The inspector says what they agree to, as its page does.
+    Inspector(u64),
+}
+
+/// Turns on bot `id` if the person agrees to it by what they `saw`, or did to
+/// just that before, and gives it as it then is; nothing where its page has to
+/// be read first.
 fn enable_agreed(
     mut send: impl FnMut(Request) -> Result<Response, String>,
     id: Uuid,
-    saw: u64,
+    saw: Saw,
 ) -> Result<Option<Automation>, String> {
     let automation = shown_bot(id, send(Request::Show { id })?)?;
-    // A record that can't be read says nothing, so the page is.
-    let events = match send(Request::Audit {
-        id,
-        before: None,
-        limit: crate::automation_ui::AGREEMENT_EVENTS,
-    }) {
-        Ok(Response::Audit(page)) => page.events,
-        _ => return Ok(None),
+    let agreed = match saw {
+        Saw::Inspector(revision) => crate::automation_ui::enables_as_shown(&automation, revision),
+        Saw::Row(revision) => match send(Request::Audit {
+            id,
+            before: None,
+            limit: crate::automation_ui::AGREEMENT_EVENTS,
+        }) {
+            Ok(Response::Audit(page)) => {
+                crate::automation_ui::enables_unread(&automation, revision, &page.events)
+            }
+            // A record that can't be read says nothing, so the page is.
+            _ => false,
+        },
     };
-    if !crate::automation_ui::enables_unread(&automation, saw, &events) {
+    if !agreed {
         return Ok(None);
     }
     match send(Request::SetEnabled {
@@ -498,7 +513,16 @@ impl Cagents {
 
     /// The revision of bot `id` that its inspector shows.
     fn drawn_revision(&self, id: Uuid) -> Option<u64> {
-        self.bot_inspector.cache.get(&id).map(|bot| bot.revision)
+        self.drawn_bot(id).map(|bot| bot.revision)
+    }
+
+    /// Bot `id` as its inspector shows it.
+    fn drawn_bot(&self, id: Uuid) -> Option<&Automation> {
+        self.bot_inspector.cache.get(&id).or_else(|| {
+            self.automation_ui
+                .selected_automation()
+                .filter(|selected| selected.id == id)
+        })
     }
 
     /// Opens bot `id`'s page with the keyboard on Enable, beside what that
@@ -509,9 +533,10 @@ impl Cagents {
         open
     }
 
-    /// Turns on bot `id`, wherever the person is, if they agreed before to just
-    /// what it is and `saw` it so; otherwise its page shows what that would run.
-    pub(super) fn enable_bot(&mut self, id: Uuid, saw: u64) -> Task<Message> {
+    /// Turns on bot `id`, wherever the person is, if they agree to what it is by
+    /// what they `saw` or did before; otherwise its page shows what that would
+    /// run.
+    pub(super) fn enable_bot(&mut self, id: Uuid, saw: Saw) -> Task<Message> {
         if self.refuse_workspace_write() || !self.bot_inspector.mutating.insert(id) {
             return Task::none();
         }
@@ -634,9 +659,7 @@ impl Cagents {
                     return Task::none();
                 }
                 let currently_enabled = self
-                    .bot_inspector
-                    .cache
-                    .get(&id)
+                    .drawn_bot(id)
                     .map(|a| a.enabled)
                     .or_else(|| {
                         self.automation_ui
@@ -648,7 +671,7 @@ impl Cagents {
                     .unwrap_or(false);
                 if !currently_enabled {
                     return match self.drawn_revision(id) {
-                        Some(revision) => self.enable_bot(id, revision),
+                        Some(revision) => self.enable_bot(id, Saw::Inspector(revision)),
                         None => self.review_before_enabling(id),
                     };
                 }
@@ -790,7 +813,7 @@ impl Cagents {
                 iced::Task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         edit_bot_on_client(context, id, |automation| {
-                            automation.definition.bot.extra_triggers.push(when);
+                            automation.definition.add_trigger(when)?;
                             automation.definition.validate()
                         })
                     })
@@ -825,8 +848,9 @@ impl Cagents {
                                     "This bot changed while you were viewing it; try again.".into(),
                                 );
                             }
-                            if extra_index < automation.definition.bot.extra_triggers.len() {
-                                automation.definition.bot.extra_triggers.remove(extra_index);
+                            let shown = automation.definition.triggers().nth(extra_index + 1);
+                            if let Some((trigger, _)) = shown {
+                                automation.definition.remove_trigger(trigger)?;
                             }
                             automation.definition.validate()
                         })
@@ -933,11 +957,7 @@ impl Cagents {
     /// to a Bot. Returns `None` for normal project chats, terminals, and editors.
     pub(super) fn bot_pane(&self, card: CardId) -> Option<context_sections::Pane<'_>> {
         let bot_id = self.card_bot_id(card)?;
-        let cached = self.bot_inspector.cache.get(&bot_id).or_else(|| {
-            self.automation_ui
-                .selected_automation()
-                .filter(|selected| selected.id == bot_id)
-        });
+        let cached = self.drawn_bot(bot_id);
         let summary = self
             .automation_ui
             .summaries()
@@ -1034,10 +1054,21 @@ impl Cagents {
         enabled: bool,
         runs: Option<Result<(), &'static str>>,
     ) -> Element<'a, Message> {
-        let mut column = widget::column::with_capacity(9)
+        let mut column = widget::column::with_capacity(11)
             .spacing(space::S)
             .padding([space::XXS, design::list::GUTTER])
             .width(Length::Fill);
+
+        // What is agreed to by Enable is read before it.
+        if let Some(paused) = cached.filter(|automation| !automation.enabled) {
+            let definition = &paused.definition;
+            if let Some(purpose) = crate::automation_ui::purpose(definition) {
+                column = column.push(design::body(purpose));
+            }
+            if let Some(allows) = crate::automation_ui::consent(definition) {
+                column = column.push(design::body(allows));
+            }
+        }
 
         let press =
             |action, held: bool| (!modal_open && !held).then_some(Message::BotInspector(action));
@@ -1084,11 +1115,8 @@ impl Cagents {
 
         if let Some(automation) = cached {
             let calendar = crate::ui_controls::Calendar::now();
-            let facts = self.automation_ui.facts(automation, &calendar);
-            column = column.push(crate::automation_ui::facts_card(facts, |fact| {
-                let Some(index) = fact.trigger() else {
-                    return Vec::new();
-                };
+            let triggers = self.automation_ui.triggers(automation, &calendar);
+            column = column.push(crate::automation_ui::triggers_card("", triggers, |index| {
                 let mut controls: Vec<Element<'_, Message>> = Vec::with_capacity(3);
                 let found = automation
                     .trigger_notes
@@ -1133,6 +1161,9 @@ impl Cagents {
                 }
                 controls
             }));
+            column = column.push(crate::automation_ui::facts_card(
+                self.automation_ui.facts(automation),
+            ));
         } else {
             column = column.push(
                 design::caption("Loading the bot…")
@@ -1140,12 +1171,9 @@ impl Cagents {
             );
         }
 
-        // Inline "+ Add trigger" builder (only for bots whose primary trigger
-        // supports additional composable triggers and below the daemon limit).
-        let supports_extra_triggers = cached.is_some_and(|a| {
-            !a.definition.when.answers_prompts()
-                && !a.definition.when.stewards()
-                && a.definition.bot.extra_triggers.len() < crate::automations::MAX_EXTRA_TRIGGERS
+        // Inline "Add trigger" builder, up to as many as the daemon allows.
+        let takes_another_trigger = cached.is_some_and(|a| {
+            a.definition.bot.extra_triggers.len() < crate::automations::MAX_EXTRA_TRIGGERS
         });
         if let Some(draft) = self
             .bot_inspector
@@ -1159,7 +1187,7 @@ impl Cagents {
                 self.add_trigger_form(draft, busy, modal_open),
                 widget::Id::new("bot.inspector.trigger.form"),
             ));
-        } else if supports_extra_triggers {
+        } else if takes_another_trigger {
             column = column.push(
                 crate::ui_controls::button::secondary("Add trigger").on_press_maybe(
                     (!busy && !modal_open)
@@ -1456,6 +1484,7 @@ mod tests {
             project_agnostic: true,
             trigger_label: Some("wacli-ai".into()),
             trigger_count: 2,
+            other_triggers: Vec::new(),
             runs_by_hand: None,
             channel: None,
             reuse_agent: None,
@@ -1583,6 +1612,7 @@ mod tests {
             project_agnostic: true,
             trigger_label: None,
             trigger_count: 1,
+            other_triggers: Vec::new(),
             runs_by_hand: None,
             channel: None,
             reuse_agent: Some(crate::model::AgentId::from_uuid(pa_card.as_uuid())),
@@ -1778,7 +1808,7 @@ mod tests {
         }
     }
 
-    /// Enable from a row or the inspector leaves the pane alone, unless what it
+    /// Enable from the inspector or a row leaves the pane alone, unless what it
     /// would run has to be read first.
     #[test]
     fn enabling_a_bot_opens_its_page_only_to_read_it() {
@@ -1816,7 +1846,7 @@ mod tests {
         };
         let agreed = event(LifecycleCause::Enabled, true);
         let edited = event(LifecycleCause::Edited, false);
-        let ask = |saw: u64, record: Option<LifecycleEvent>, turned: Result<(), &str>| {
+        let ask = |saw: Saw, record: Option<LifecycleEvent>, turned: Result<(), &str>| {
             let mut asked = Vec::new();
             let result = enable_agreed(
                 |request| {
@@ -1848,7 +1878,7 @@ mod tests {
             (asked, result)
         };
 
-        let (asked, on) = ask(bot.revision, Some(agreed.clone()), Ok(()));
+        let (asked, on) = ask(Saw::Row(bot.revision), Some(agreed.clone()), Ok(()));
         assert!(on.unwrap().is_some_and(|bot| bot.enabled));
         assert!(
             matches!(
@@ -1869,9 +1899,9 @@ mod tests {
         );
         // Its page is read first where nothing says it was agreed to.
         for (saw, record) in [
-            (bot.revision, None),
-            (bot.revision, Some(edited)),
-            (bot.revision.wrapping_sub(1), Some(agreed.clone())),
+            (Saw::Row(bot.revision), None),
+            (Saw::Row(bot.revision), Some(edited)),
+            (Saw::Row(bot.revision.wrapping_sub(1)), Some(agreed.clone())),
         ] {
             let (asked, on) = ask(saw, record, Ok(()));
             assert_eq!(on, Ok(None));
@@ -1883,8 +1913,67 @@ mod tests {
                 "{asked:?}"
             );
         }
-        let (_, refused) = ask(bot.revision, Some(agreed), Err("It changed"));
+        let (_, refused) = ask(Saw::Row(bot.revision), Some(agreed), Err("It changed"));
         assert_eq!(refused, Err("It changed".to_owned()));
+
+        // The inspector says what is agreed to, so one press there is enough,
+        // whatever was agreed to before, unless the bot has changed since.
+        let (asked, on) = ask(Saw::Inspector(bot.revision), None, Ok(()));
+        assert!(on.unwrap().is_some_and(|bot| bot.enabled));
+        assert!(
+            matches!(
+                asked.as_slice(),
+                [
+                    Request::Show { .. },
+                    Request::SetEnabled {
+                        enabled: true,
+                        confirmed: true,
+                        ..
+                    },
+                ]
+            ),
+            "{asked:?}"
+        );
+        let (asked, on) = ask(Saw::Inspector(bot.revision.wrapping_sub(1)), None, Ok(()));
+        assert_eq!(on, Ok(None));
+        assert!(matches!(asked.as_slice(), [Request::Show { .. }]));
+    }
+
+    /// What pressing Enable agrees to is read before it, and only until then.
+    #[test]
+    fn the_inspector_says_what_enabling_agrees_to_before_the_button() {
+        use crate::automations::PromptScope::Everywhere;
+        let app = crate::app::tests::context_inspector_test_app(true);
+        let texts = |bot: &Automation| {
+            let body =
+                app.bot_inspector_body(bot.id, Some(bot), None, false, false, bot.enabled, None);
+            crate::app::chat_ui::tests::texts(body, iced::Size::new(400.0, 1200.0))
+        };
+        let place = |texts: &[String], what: &str| texts.iter().position(|text| text == what);
+        let mut bot = crate::automation_ui::test_support::automation();
+        bot.enabled = false;
+        bot.definition.bot.extra_triggers = vec![When::PermissionPrompt { scope: Everywhere }];
+        let consent =
+            "Once enabled, it reads the chats that ask for permission and answers for you.";
+        let paused = texts(&bot);
+        assert!(place(&paused, consent).unwrap() < place(&paused, "Enable").unwrap());
+
+        // A built-in's own description says it instead.
+        let mut reviewer = bot.clone();
+        reviewer.definition.builtin = Some(crate::automations::builtin::Reference {
+            key: crate::automations::builtin::PERMISSION_REVIEWER.into(),
+            version: 4,
+        });
+        let paused = texts(&reviewer);
+        let purpose = crate::automations::builtin::description(
+            crate::automations::builtin::PERMISSION_REVIEWER,
+        )
+        .unwrap();
+        assert!(place(&paused, purpose).unwrap() < place(&paused, "Enable").unwrap());
+        assert_eq!(place(&paused, consent), None);
+
+        bot.enabled = true;
+        assert_eq!(place(&texts(&bot), consent), None);
     }
 
     /// Pausing a bot from its row goes on beside a form open for another.
@@ -1904,6 +1993,35 @@ mod tests {
         }));
         assert_eq!(app.automation_ui.in_flight_for_test(), None);
         assert!(app.automation_ui.draft_dirty());
+    }
+
+    /// Any bot takes another trigger, whatever starts it, until it has as many
+    /// as the daemon allows.
+    #[test]
+    fn a_trigger_can_be_added_whatever_the_first_is() {
+        use crate::automations::PromptScope::Everywhere;
+        let app = crate::app::tests::context_inspector_test_app(true);
+        let offers = |bot: &Automation| {
+            let body = app.bot_inspector_body(bot.id, Some(bot), None, false, false, true, None);
+            crate::app::chat_ui::tests::texts(body, iced::Size::new(400.0, 1200.0))
+                .iter()
+                .any(|text| text == "Add trigger")
+        };
+        let mut bot = crate::automation_ui::test_support::automation();
+        for when in [
+            bot.definition.when.clone(),
+            When::PermissionPrompt { scope: Everywhere },
+            When::StewardQueue {
+                scope: Everywhere,
+                at_once: 2,
+            },
+        ] {
+            bot.definition.when = when;
+            assert!(offers(&bot), "{:?}", bot.definition.when);
+        }
+        bot.definition.bot.extra_triggers =
+            vec![When::External { label: None }; crate::automations::MAX_EXTRA_TRIGGERS];
+        assert!(!offers(&bot));
     }
 
     /// Only the bot's own inspector says it otherwise.

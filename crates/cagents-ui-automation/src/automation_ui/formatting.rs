@@ -24,33 +24,10 @@ pub(super) fn command_in_full(command: &str) -> Cow<'_, str> {
     crate::hidden_text::reveal_command(command).map_or(Cow::Borrowed(command), Cow::Owned)
 }
 
-/// [`when_description`] for where a person agrees to it, with all of the
-/// command that a trigger runs.
-pub(super) fn trigger_in_full(when: &When, calendar: &Calendar) -> String {
-    match when {
-        When::ShellCommand {
-            command,
-            interval_seconds,
-            timeout_seconds,
-        } => format!(
-            "{}:\n{}",
-            tried(*interval_seconds, *timeout_seconds),
-            command_in_full(command)
-        ),
-        _ => labeled_external(when).unwrap_or_else(|| {
-            crate::hidden_text::shown_line(&when_description(when, calendar)).into_owned()
-        }),
-    }
-}
-
-/// How often a command that starts runs is tried, and for how long.
-pub(super) fn tried(interval_seconds: u32, timeout_seconds: u32) -> String {
+/// How often a command that starts runs is tried, as `Every 5 minutes`.
+pub(super) fn every(interval_seconds: u32) -> String {
     let every = lasting(interval_seconds);
-    format!(
-        "Every {}, for up to {}",
-        every.strip_prefix("1 ").unwrap_or(&every),
-        lasting(timeout_seconds)
-    )
+    format!("Every {}", every.strip_prefix("1 ").unwrap_or(&every))
 }
 
 /// `seconds` in the largest unit that says them whole, as `5 minutes`.
@@ -65,61 +42,6 @@ pub(super) fn lasting(seconds: u32) -> String {
     format!("{count} {unit}{plural}")
 }
 
-/// An external trigger with its label, as [`When::labeled_external`] says it to
-/// a terminal, where the command's name is quoted as one.
-pub(super) fn labeled_external(when: &When) -> Option<String> {
-    when.labeled_external()
-        .map(|said| said.replacen('`', "", 2))
-}
-
-/// What to know of the app event that starts `definition` before it is turned
-/// on, if anything. The rest is said of each trigger by [`enabling_effect`].
-pub(super) fn enabling_note(definition: &Definition) -> Option<String> {
-    use crate::candidates::steward::Mode::Merge;
-    let when = &definition.when;
-    let event = when.event_summary().unwrap_or_default();
-    // What a built-in is for is said above it, and says some of this.
-    let described = definition
-        .builtin
-        .as_ref()
-        .is_some_and(|it| builtin::description(&it.key).is_some());
-    let note = if when.answers_prompts() && described {
-        return None;
-    } else if when.answers_prompts() {
-        "Its agent reads each waiting prompt, then approves, denies or answers it, or leaves it for you. You can answer any prompt first.".into()
-    } else if when.stewards() {
-        format!(
-            "{event}, it takes them in order, up to {} at once besides runs that wait for you, those already waiting first. Each run works on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it.",
-            when.at_once(),
-            Merge.label(),
-            Merge.word(),
-        )
-    } else if !matches!(when, When::PullRequestMerged { .. }) {
-        return None;
-    } else if described {
-        "Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge.".into()
-    } else {
-        format!(
-            "{event}, it runs once for that merge, told which pull request and worktree. Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge."
-        )
-    };
-    Some(note)
-}
-
-/// What to know of a trigger before it is turned on, if anything.
-pub(super) fn enabling_effect(when: &When) -> Option<&'static str> {
-    match when {
-        When::ShellCommand { .. } => Some(
-            "The command runs as you, outside the agent's permissions. A run starts when it exits with 0. If its output hasn't changed since the last run, another starts only after 5 minutes or more.",
-        ),
-        When::External { .. } => Some("A trigger that arrives during a run is skipped."),
-        When::Schedule(_) => Some(
-            "A run is skipped if the one before is still going, or if it's missed by more than 15 minutes.",
-        ),
-        _ => None,
-    }
-}
-
 /// What an agent of `provider` started with permission `mode` is said to have.
 pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
     mode.map_or("The agent's default", |mode| {
@@ -127,18 +49,40 @@ pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
     })
 }
 
-/// What becomes of the work after a run that waits for an answer: what the
-/// steward queue holds goes to other runs, a merge waits, and a scheduled run
-/// is skipped.
-pub(super) fn while_asking(stewards: bool, merges: bool, answers: bool) -> &'static str {
-    if stewards {
-        "while other items go on"
-    } else if answers {
-        "and later requests wait until then"
-    } else if merges {
-        "and later merges wait until then"
-    } else {
-        "and later runs are skipped until then"
+/// What becomes of runs that come while the one before waits for an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Meanwhile {
+    /// An item of the steward queue goes to a run of its own.
+    GoesOn,
+    MergeWaits,
+    RequestWaits,
+    Skipped,
+}
+
+impl Meanwhile {
+    /// For the runs that a trigger of `kind` starts, one of [`KINDS`].
+    pub(super) fn of(kind: usize) -> Self {
+        match kind {
+            STEWARD_QUEUE => Self::GoesOn,
+            PULL_REQUEST_MERGED => Self::MergeWaits,
+            PERMISSION_PROMPT => Self::RequestWaits,
+            _ => Self::Skipped,
+        }
+    }
+
+    /// Of a bot whose runs come by any of `each`.
+    pub(super) fn said(each: impl IntoIterator<Item = Self>) -> &'static str {
+        let mut each = each.into_iter();
+        let first = each.next().unwrap_or(Self::Skipped);
+        if each.any(|other| other != first) {
+            return "and later runs wait or are skipped until then";
+        }
+        match first {
+            Self::GoesOn => "while other items go on",
+            Self::MergeWaits => "and later merges wait until then",
+            Self::RequestWaits => "and later requests wait until then",
+            Self::Skipped => "and later runs are skipped until then",
+        }
     }
 }
 

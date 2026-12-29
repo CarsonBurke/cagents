@@ -175,6 +175,36 @@ pub(super) fn with_visibility(
     )
 }
 
+/// What an older peer is told that shows a bot, but would lose some of what
+/// starts it by writing it.
+const NEEDS_NEWER_TO_CHANGE: &str =
+    "This version of cagents can't change a bot with these triggers; update cagents";
+
+/// Refuses an edit of a bot with triggers that its peer takes not to go
+/// together: it would write the others off, or leave out which is which.
+fn refuse_edit_without_triggers(
+    host: &SharedHost,
+    operation: &crate::automations::Request,
+    negotiated: Capabilities,
+) -> Result<(), ProtocolError> {
+    if !matches!(operation, crate::automations::Request::Edit { .. })
+        || negotiated.contains(Capability::BotTriggers)
+    {
+        return Ok(());
+    }
+    let combines = is_unknown_automation(host, operation, |definition| {
+        !definition.combines_triggers()
+    })?;
+    if combines {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            NEEDS_NEWER_TO_CHANGE,
+            false,
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn json(
     host: &SharedHost,
     client_id: ClientId,
@@ -206,6 +236,7 @@ pub(super) fn json(
                 || (definition.bot.extra_triggers.is_empty()
                     && (!is_mutation || !definition.is_project_agnostic())))
     })?;
+    refuse_edit_without_triggers(host, &operation, negotiated)?;
     if !supports_bots {
         crate::host::automations::service::keep_bot_options_for_older_peers(host, &mut operation);
     }
@@ -323,6 +354,7 @@ mod tests {
             project_agnostic: false,
             trigger_label: None,
             trigger_count: 0,
+            other_triggers: Vec::new(),
             runs_by_hand: None,
             channel: None,
             reuse_agent: None,
@@ -506,8 +538,15 @@ mod tests {
             timeout_seconds: 15,
         }];
         let with_extra = registry
-            .create_automation(extra_def, 100, identity)
+            .create_automation(extra_def, 100, identity.clone())
             .unwrap();
+        let mut mixed = with_extra.definition.clone();
+        mixed
+            .add_trigger(When::PullRequestMerged {
+                scope: crate::automations::PromptScope::Project,
+            })
+            .unwrap();
+        let mixed = registry.create_automation(mixed, 120, identity).unwrap();
 
         let mut state = HostState::new(HostSessionProof {
             host_session_id: HostSessionId::new("older-json-peer-fixture"),
@@ -537,6 +576,22 @@ mod tests {
                 .is_err()
             );
         }
+
+        // One that knows bots, but not that any triggers go together, may turn
+        // such a bot on and off, but not write it.
+        let edit = |bot: &crate::automations::Automation| Request::Edit {
+            id: bot.id,
+            revision: bot.revision,
+            definition: bot.definition.clone(),
+        };
+        let newer = Capabilities::supported();
+        let older = newer.without(Capability::BotTriggers);
+        let refused = refuse_edit_without_triggers(&host, &edit(&mixed), older).unwrap_err();
+        assert_eq!(refused.message, NEEDS_NEWER_TO_CHANGE);
+        assert!(refuse_edit_without_triggers(&host, &edit(&mixed), newer).is_ok());
+        assert!(refuse_edit_without_triggers(&host, &edit(&with_extra), older).is_ok());
+        let show = Request::Show { id: mixed.id };
+        assert!(refuse_edit_without_triggers(&host, &show, older).is_ok());
 
         // Pre-BotAutomations AutomationJson edit clearing reuse_minutes and
         // command keeps bot.pinned without restoring reuse_minutes or command.

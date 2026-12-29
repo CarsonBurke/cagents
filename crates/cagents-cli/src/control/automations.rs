@@ -13,6 +13,7 @@ pub(in crate::control) mod devices;
 mod facts;
 mod proposals;
 mod share;
+mod triggers;
 
 pub(super) fn execute(command: AutomationCommand) -> Result<CommandOutput, AppError> {
     execute_with_context(command, &ServiceRequestContext::capture())
@@ -64,6 +65,23 @@ pub(super) fn execute_with_context(
             };
             return devices::execute(id, choice, context);
         }
+        AutomationCommand::Triggers { id } => return triggers::list(id, context),
+        AutomationCommand::AddTrigger {
+            id,
+            revision,
+            definition,
+        } => return triggers::add(id, revision, &definition, context),
+        AutomationCommand::EditTrigger {
+            id,
+            trigger,
+            revision,
+            definition,
+        } => return triggers::edit(id, trigger, revision, &definition, context),
+        AutomationCommand::RemoveTrigger {
+            id,
+            trigger,
+            revision,
+        } => return triggers::remove(id, trigger, revision, context),
         command => command,
     };
     let authority = &context.authority;
@@ -441,25 +459,8 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
             automation.execution_revision,
         ),
         cagents::hidden_text::shown_line(&automation.definition.name).into_owned(),
-        format!("Starts: {}", when_human(&automation.definition.when)),
     ];
-    for extra in &automation.definition.bot.extra_triggers {
-        lines.push(format!("Trigger: {}", when_human(extra)));
-    }
-    for trigger in automation.definition.all_triggers() {
-        if let cagents::automations::When::ShellCommand {
-            command,
-            interval_seconds,
-            timeout_seconds,
-        } = trigger
-        {
-            lines.push(shell_trigger_human(
-                command,
-                *interval_seconds,
-                *timeout_seconds,
-            ));
-        }
-    }
+    lines.extend(triggers::starts(&automation.definition));
     if automation.definition.bot.pinned || automation.definition.bot.project_agnostic {
         let mut flags = Vec::new();
         if automation.definition.bot.pinned {
@@ -946,7 +947,13 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     };
     let mut lines = vec![header];
 
-    let mut facts = vec![trigger_human(firing, now_ms)];
+    let mut started = trigger_human(firing, now_ms);
+    if let Some(trigger) = firing.trigger_id
+        && !detail.definition.bot.extra_triggers.is_empty()
+    {
+        started.push_str(&format!(", trigger {trigger}"));
+    }
+    let mut facts = vec![started];
     if let Some(started) = firing.started_ms {
         facts.push(format!(
             "Started {}",
@@ -1013,7 +1020,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     if firing.release_pending && !firing.awaits_subagents() {
         let cut_off = firing.state == FiringState::Interrupted
             && !detail.chat_detached
-            && !detail.definition.when.outlives_interruption();
+            && !firing.trigger.outlives_interruption();
         lines.push(
             if cut_off {
                 "Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then enable the automation again."
@@ -1234,6 +1241,12 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
         AutomationCommand::Proposal { id, .. } => ("automation.proposal", Request::Proposal { id }),
         AutomationCommand::Trigger { .. } => {
             unreachable!("trigger is handled before request()")
+        }
+        AutomationCommand::Triggers { .. }
+        | AutomationCommand::AddTrigger { .. }
+        | AutomationCommand::EditTrigger { .. }
+        | AutomationCommand::RemoveTrigger { .. } => {
+            unreachable!("a bot's triggers are read before one is changed")
         }
         AutomationCommand::Duplicate { .. }
         | AutomationCommand::Export { .. }
@@ -1463,6 +1476,8 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
             "pinned",
             "project_agnostic",
             "extra_triggers",
+            "trigger_ids",
+            "last_trigger_id",
         ] {
             if known.get(field).is_none() {
                 known[field] = Value::Null;
@@ -1556,6 +1571,7 @@ mod tests {
             project_agnostic: false,
             trigger_label: None,
             trigger_count: 0,
+            other_triggers: Vec::new(),
             runs_by_hand: None,
             channel: None,
             reuse_agent: None,
@@ -1724,6 +1740,7 @@ mod tests {
             command: None,
             agreed_command: None,
             trigger_source: None,
+            trigger_id: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -1767,6 +1784,7 @@ mod tests {
             command: None,
             agreed_command: None,
             trigger_source: None,
+            trigger_id: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed\tNightly review";
         let facts = "Started by hand · Requested 1 min ago · Ended 59 sec ago · /repo";
@@ -1912,6 +1930,7 @@ mod tests {
             command: None,
             agreed_command: None,
             trigger_source: None,
+            trigger_id: None,
         };
         let page = HistoryPage {
             firings: vec![firing],
@@ -2673,6 +2692,7 @@ mod tests {
             agreed_command: None,
             command: None,
             trigger_source: None,
+            trigger_id: None,
         };
         let run_now = |firing: Firing| {
             response_output(
@@ -2918,6 +2938,7 @@ mod tests {
             project_agnostic: false,
             trigger_label: None,
             trigger_count: 0,
+            other_triggers: Vec::new(),
             runs_by_hand: None,
             channel: None,
             reuse_agent: None,
@@ -3072,6 +3093,7 @@ mod tests {
             agreed_command: None,
             command: None,
             trigger_source: None,
+            trigger_id: None,
         };
         let truncated_result = ResultSummary {
             text: "Summary...".into(),
@@ -3386,6 +3408,7 @@ mod tests {
             agreed_command: None,
             command: None,
             trigger_source: None,
+            trigger_id: None,
         };
         let mut detail = test_detail(firing, None);
         detail.definition = definition;
@@ -3541,6 +3564,7 @@ mod tests {
             agreed_command: None,
             command: None,
             trigger_source: Some("wacli-ai".into()),
+            trigger_id: None,
         };
         assert_eq!(trigger_human(&manual_firing, 5000), "Triggered (wacli-ai)");
         manual_firing.trigger_source = None;

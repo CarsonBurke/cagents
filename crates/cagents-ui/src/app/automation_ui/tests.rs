@@ -61,6 +61,7 @@ fn receipt() -> RunDetail {
             command: None,
             agreed_command: None,
             trigger_source: None,
+            trigger_id: None,
         },
         agent: None,
         run: Some(run),

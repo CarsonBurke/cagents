@@ -22,13 +22,40 @@ pub struct Compiled {
 }
 
 #[cfg(feature = "host")]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Due {
     pub fire: Option<Occurrence>,
     pub next: Occurrence,
     /// At least one older due occurrence was omitted. A single history entry
     /// reports the missed interval rather than allocating a row per minute.
     pub missed: bool,
+}
+
+#[cfg(feature = "host")]
+impl Due {
+    /// What is due of two schedules of one bot. Both starting it, one run
+    /// takes the later time, as it does for two times of one schedule.
+    pub fn with(self, other: Self) -> Self {
+        let both = self.fire.is_some() && other.fire.is_some();
+        let (earlier, later) = if self.fire_ms() <= other.fire_ms() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        Self {
+            missed: earlier.missed || later.missed || both && earlier.fire_ms() != later.fire_ms(),
+            next: if earlier.next.due_ms < later.next.due_ms {
+                earlier.next
+            } else {
+                later.next
+            },
+            fire: later.fire,
+        }
+    }
+
+    fn fire_ms(&self) -> Option<u64> {
+        self.fire.as_ref().map(|fire| fire.due_ms)
+    }
 }
 
 impl Compiled {
@@ -100,6 +127,13 @@ impl Compiled {
             });
         }
         Err("Schedule exceeded the bounded timezone-transition search".into())
+    }
+
+    #[cfg(feature = "host")]
+    /// Whether `occurrence` is one of its own times.
+    pub fn has(&self, occurrence: &Occurrence) -> bool {
+        self.next_after(occurrence.due_ms.saturating_sub(1))
+            .is_ok_and(|next| next == *occurrence)
     }
 
     #[cfg(feature = "host")]
@@ -213,6 +247,35 @@ mod tests {
                 .due_ms,
             ms("2025-11-02T10:00:00Z")
         );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn two_schedules_of_a_bot_start_one_run_and_then_the_sooner_is_due() {
+        let nine = cron("0 9 * * *", "UTC");
+        let half_past = cron("30 9 * * *", "UTC");
+        let previous = nine.next_after(ms("2026-12-01T08:00:00Z")).unwrap();
+        let due = |now: &str| {
+            let now = ms(now);
+            let (one, other) = (
+                nine.due(&previous, now).unwrap(),
+                half_past.due(&previous, now).unwrap(),
+            );
+            let both = one.clone().with(other.clone());
+            let turned = other.with(one);
+            assert_eq!(both, turned, "whichever comes first");
+            both
+        };
+        // Only the one that is due starts it, and the other is next.
+        let at_nine = due("2026-12-01T09:00:01Z");
+        assert_eq!(at_nine.fire.unwrap().local, "2026-12-01T09:00");
+        assert_eq!(at_nine.next.local, "2026-12-01T09:30");
+        assert!(!at_nine.missed);
+        // Both passed while nothing ran: one run, for the later.
+        let late = due("2026-12-01T09:31:00Z");
+        assert_eq!(late.fire.unwrap().local, "2026-12-01T09:30");
+        assert_eq!(late.next.local, "2026-12-02T09:00");
+        assert!(late.missed);
     }
 
     #[cfg(feature = "ui")]

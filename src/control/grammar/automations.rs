@@ -3,6 +3,23 @@ use super::standard_input;
 use super::{PathBuf, Subcommand};
 use uuid::Uuid;
 
+/// What `add-trigger` and `edit-trigger` take, the JSON of which the CLI's
+/// tests read, followed by what a change means for the bot.
+macro_rules! trigger_help {
+    () => {
+        r#"A trigger, one of:
+
+{"schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "America/Vancouver"}}
+{"external": {"label": "CI"}}
+{"shell_command": {"command": "gh run list --limit 1", "interval_seconds": 300, "timeout_seconds": 30}}
+{"pull_request_merged": {"scope": "project"}}
+{"permission_prompt": {"scope": "everywhere"}}
+{"steward_queue": {"scope": "project", "at_once": 2}}
+
+The other triggers stay as they are: when each is next due, and what each waits for. A run under way goes on, though one that hasn't begun is called off. The bot is then paused until you enable it, since it would start on its own in another way than you agreed to."#
+    };
+}
+
 /// A definition with only what `create` and `propose` can't fill in, the
 /// JSON of which the CLI's tests read, followed by what else it takes.
 macro_rules! definition_help {
@@ -24,7 +41,7 @@ Its agent works in the current folder, in a new chat for each run, unless you sa
 - "session_mode" is "fresh" or "reuse", which keeps to one chat.
 - "pattern" is also {"hourly": {"minute": 0}}, {"weekdays": {"hour": 9, "minute": 0}}, {"weekly": {"weekday": 1, "hour": 9, "minute": 0}} or {"cron": {"expression": "0 9 * * 1-5"}}.
 - Replace "schedule" with "external": {"label": "source"} (for `cagents bot trigger`) or "shell_command": {"command": "...", "interval_seconds": 60, "timeout_seconds": 30}.
-- Bot options: "pinned": true, "project_agnostic": true (runs in its own workspace without a project), and "extra_triggers": [...] for additional triggers."#
+- Bot options: "pinned": true, "project_agnostic": true (runs in its own workspace without a project), and "extra_triggers": [...] for additional triggers, of any kinds, up to 16. On a saved bot, `cagents bot add-trigger` adds one."#
     };
 }
 
@@ -154,6 +171,53 @@ pub enum AutomationCommand {
             help = "JSON definition file; use - for standard input. Omit to keep the saved one."
         )]
         definition: Option<PathBuf>,
+    },
+    /// List a bot's triggers with their IDs.
+    #[command(
+        after_help = "A trigger keeps its ID when it or another one changes. A run says which of several started it."
+    )]
+    Triggers {
+        /// The stable bot ID.
+        id: Uuid,
+    },
+    /// Give a bot another trigger, whether you made it or it came with cagents.
+    #[command(after_help = trigger_help!())]
+    AddTrigger {
+        /// The stable bot ID.
+        id: Uuid,
+        /// Exact revision returned by triggers or show; stale edits are refused.
+        #[arg(long)]
+        revision: u64,
+        /// JSON trigger file; use - for standard input.
+        #[arg(long)]
+        definition: PathBuf,
+    },
+    /// Change one of a bot's triggers, which keeps its ID.
+    #[command(after_help = trigger_help!())]
+    EditTrigger {
+        /// The stable bot ID.
+        id: Uuid,
+        /// The trigger's ID, as triggers lists it.
+        trigger: u32,
+        /// Exact revision returned by triggers or show; stale edits are refused.
+        #[arg(long)]
+        revision: u64,
+        /// JSON trigger file; use - for standard input.
+        #[arg(long)]
+        definition: PathBuf,
+    },
+    /// Remove one of a bot's triggers.
+    #[command(
+        after_help = "The other triggers stay as they are. A run under way goes on, though one that hasn't begun is called off. The bot is then paused until you enable it. A bot's only trigger can't be removed: edit it, or pause the bot."
+    )]
+    RemoveTrigger {
+        /// The stable bot ID.
+        id: Uuid,
+        /// The trigger's ID, as triggers lists it.
+        trigger: u32,
+        /// Exact revision returned by triggers or show; stale edits are refused.
+        #[arg(long)]
+        revision: u64,
     },
     /// Enable an automation at its exact revision.
     #[command(after_help = "Confirms unattended execution of the displayed definition revision.")]
@@ -331,6 +395,8 @@ impl AutomationCommand {
         match self {
             Self::Propose { definition, .. }
             | Self::Create { definition }
+            | Self::AddTrigger { definition, .. }
+            | Self::EditTrigger { definition, .. }
             | Self::Edit {
                 definition: Some(definition),
                 ..

@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::{Registry, records::readable};
 use crate::{
-    automations::{Automation, Firing, FiringState, PromptScope, When},
+    automations::{Automation, Firing, FiringState, PromptScope, TriggerId, When},
     candidates::{
         items::ItemRef,
         steward::{Entry, MAX_AT_ONCE, Mode, Queue, State, Taker, name, same_work},
@@ -105,6 +105,8 @@ pub(crate) const AUTOMATION_BLOCKED: &str =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Steward {
     pub(crate) id: Uuid,
+    /// Its trigger. One with several is listed once for each.
+    pub(crate) trigger: TriggerId,
     pub(crate) name: String,
     pub(crate) execution_revision: u64,
     /// Its own project.
@@ -139,6 +141,7 @@ pub(crate) fn taker<'a>(stewards: &'a [Steward], project: &std::path::Path) -> O
                 steward.scope,
                 steward.created_ms,
                 steward.id,
+                steward.trigger,
             )
         })
 }
@@ -301,24 +304,29 @@ pub(super) fn waits(tx: &Transaction<'_>, attempt: Uuid) -> Result<bool, String>
 /// One that waits for the person does no work, so it leaves its place to the
 /// next item rather than have one question hold up the queue; those left
 /// waiting are bounded too, as each keeps its agent.
-pub(super) fn has_room(db: &Connection, automation: &Automation) -> Result<bool, String> {
-    if automation.has_room() {
+/// No item is worked on beside a run that something else started.
+pub(super) fn has_room(
+    db: &Connection,
+    automation: &Automation,
+    at_once: usize,
+) -> Result<bool, String> {
+    let held: Vec<_> = automation.held().collect();
+    if held.is_empty() {
         return Ok(true);
     }
-    let held: Vec<_> = automation.held().collect();
     if held.len() >= MAX_AT_ONCE as usize {
         return Ok(false);
     }
     let held_json = serde_json::to_string(&held).map_err(|error| error.to_string())?;
-    let waiting: usize = db
+    let (waiting, others): (usize, bool) = db
         .prepare_cached(
-            "SELECT count(*) FROM automation_firings
-             WHERE id IN (SELECT value FROM json_each(?1))
-               AND json_extract(record, '$.state') = 'waiting'",
+            "SELECT count(*) FILTER (WHERE json_extract(record, '$.state') = 'waiting'),
+                 count(*) FILTER (WHERE json_type(record, '$.trigger.steward_queue') IS NULL) > 0
+             FROM automation_firings WHERE id IN (SELECT value FROM json_each(?1))",
         )
-        .and_then(|mut query| query.query_row([held_json], |row| row.get(0)))
+        .and_then(|mut query| query.query_row([held_json], |row| Ok((row.get(0)?, row.get(1)?))))
         .map_err(|error| error.to_string())?;
-    Ok(held.len().saturating_sub(waiting) < automation.definition.when.at_once())
+    Ok(!others && held.len().saturating_sub(waiting) < at_once)
 }
 
 /// When the first of the runs ended that `automation` still holds.
@@ -566,47 +574,45 @@ impl Registry {
     pub(crate) fn stewards(&self) -> Result<Vec<Steward>, String> {
         let records: Vec<String> = self
             .db
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT record FROM automations WHERE deleted_ms IS NULL
                      AND (enabled = 1 OR json_extract(record, '$.blocked') IS NOT NULL)
-                     AND json_type(record, '$.definition.steward_queue') = 'object'",
-            )
+                     AND {}",
+                super::automations::has_trigger("record", "steward_queue")
+            ))
             .and_then(|mut query| {
                 query
                     .query_map([], |row| row.get(0))?
                     .collect::<rusqlite::Result<_>>()
             })
             .map_err(|error| error.to_string())?;
-        records
-            .into_iter()
-            .filter_map(|record| {
-                let automation = serde_json::from_str::<Automation>(&record).ok()?;
-                let When::StewardQueue { scope, .. } = automation.definition.when else {
-                    return None;
+        let mut stewards = Vec::new();
+        for record in records {
+            let Ok(automation) = serde_json::from_str::<Automation>(&record) else {
+                continue;
+            };
+            let holds_ended_ms = first_ended(&self.db, &automation)?;
+            let blocked = automation.blocked.is_some();
+            for (trigger, when) in automation.definition.triggers() {
+                let When::StewardQueue { scope, .. } = when else {
+                    continue;
                 };
-                let has_room = match has_room(&self.db, &automation) {
-                    Ok(has_room) => has_room,
-                    Err(error) => return Some(Err(error)),
-                };
-                let holds_ended_ms = match first_ended(&self.db, &automation) {
-                    Ok(ended) => ended,
-                    Err(error) => return Some(Err(error)),
-                };
-                let blocked = automation.blocked.is_some();
-                Some(Ok(Steward {
-                    holds_ended_ms,
+                stewards.push(Steward {
                     id: automation.id,
-                    has_room: has_room && !blocked,
+                    trigger,
+                    has_room: !blocked && has_room(&self.db, &automation, when.at_once())?,
                     blocked,
+                    holds_ended_ms,
                     execution_revision: automation.execution_revision,
                     created_ms: automation.created_ms,
-                    scope,
-                    name: automation.definition.name,
-                    repository: automation.definition.agent.target.repository,
-                    directory: automation.definition.agent.target.directory,
-                }))
-            })
-            .collect()
+                    scope: *scope,
+                    name: automation.definition.name.clone(),
+                    repository: automation.definition.agent.target.repository.clone(),
+                    directory: automation.definition.agent.target.directory.clone(),
+                });
+            }
+        }
+        Ok(stewards)
     }
 
     /// The items that wait, in the order they are taken.

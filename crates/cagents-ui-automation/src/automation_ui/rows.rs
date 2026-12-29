@@ -141,11 +141,12 @@ fn retained<P: PartialEq + 'static>(
 }
 
 impl State {
-    /// Whether the open automation's runs show as the decisions they made.
+    /// Whether the open automation's runs that answered prompts show as the
+    /// decisions they made.
     pub(super) fn lists_decisions(&self) -> bool {
         self.selected
             .as_ref()
-            .is_some_and(|selected| selected.definition.when.answers_prompts())
+            .is_some_and(|selected| selected.definition.has_permission_prompt())
     }
 
     /// The loaded runs, each named by its automation where runs of several
@@ -164,7 +165,9 @@ impl State {
             self.history
                 .iter()
                 .filter(|firing| {
-                    !decisions_listed || firing.state != crate::automations::FiringState::Succeeded
+                    !decisions_listed
+                        || !firing.trigger.answers_prompts()
+                        || firing.state != crate::automations::FiringState::Succeeded
                 })
                 .map(|firing| run_row(firing, named, calendar))
                 .collect()
@@ -423,6 +426,7 @@ mod tests {
             command: None,
             agreed_command: None,
             trigger_source: None,
+            trigger_id: None,
         }
     }
 
