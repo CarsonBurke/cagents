@@ -91,7 +91,7 @@ STUBS = {
                 # Like `start`, everything after `--` is the program and its arguments.
                 --) program=("${args[@]:i + 1}"); break ;;
                 shot) shot=${args[i + 1]} ;;
-                env) printf 'export NESTED_MARKER=nested\\n'; exit 0 ;;
+                env) printf 'export NESTED_MARKER=nested NIRI_SOCKET=stub-nested-niri\\n'; exit 0 ;;
                 observe)
                     [ ! -e "$STUB_LOG/observe-error" ] || exit 1
                     if [ -e "$STUB_LOG/observe-malformed" ]; then printf 'invalid'; exit 0; fi
@@ -2492,15 +2492,64 @@ class Evidence(EvidenceFixture):
         self.assertNotIn("--portal", starts[0])
         self.assertIn("--portal gtk", starts[1])
 
-    def test_nested_commands_reach_the_bus_and_settings_the_app_reads(self) -> None:
+    def test_nested_commands_reach_the_bus_the_app_is_on(self) -> None:
         self.built()
-        show = ("sh", "-c", 'printf "%s %s" "$DBUS_SESSION_BUS_ADDRESS" "$XDG_CONFIG_HOME"')
+        show = ("printenv", "DBUS_SESSION_BUS_ADDRESS")
         self.run_tool("start", "after")
-        self.assertTrue(self.run_tool("nested", *show).stdout.startswith("stub "))
+        self.assertEqual(self.run_tool("nested", *show).stdout, "stub\n")
         self.run_tool("stop")
         self.run_tool("start", "after", "--portal", "gtk")
-        self.assertEqual(self.run_tool("nested", *show).stdout,
-                         f"stub-portal-bus {self.task}/compositor/config")
+        self.assertEqual(self.run_tool("nested", *show).stdout, "stub-portal-bus\n")
+        self.run_tool("stop")
+
+    def test_nested_commands_get_the_apps_home_and_state_and_never_the_accounts(self) -> None:
+        # A cagents started through nested once used the account's development
+        # state and its real provider accounts.
+        self.built()
+        self.run_tool("start", "after", "--instance", "own")
+        caller = {"CLAUDE_CONFIG_DIR": "/account/.claude", "CODEX_HOME": "/account/.codex",
+                  "XDG_DATA_HOME": "/account/data", "XDG_STATE_HOME": "/account/state",
+                  "CAGENTS_DEVELOPMENT_INSTANCE": "account", "ACCOUNT_TOKEN": "secret"}
+
+        def environment(command: str) -> dict[str, str]:
+            printed = self.run_tool(command, "env", "-0", extra=caller).stdout
+            return dict(entry.split("=", 1) for entry in printed.split("\0") if entry)
+
+        nested, fixture = environment("nested"), environment("env")
+        self.assertEqual(nested["HOME"], f"{self.task}/fixture/home")
+        self.assertEqual(nested["CAGENTS_DEVELOPMENT_INSTANCE"], "own")
+        # The compositor's tools may be installed in the account's home.
+        self.assertTrue(nested["PATH"].startswith(fixture["PATH"] + ":"), nested["PATH"])
+        session = {"WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "NIRI_SOCKET"}
+        self.assertLessEqual({"NIRI_SOCKET", "DBUS_SESSION_BUS_ADDRESS"}, set(nested))
+        for added in session | {"PATH"}:
+            nested.pop(added, None)
+            fixture.pop(added, None)
+        self.assertEqual(nested, fixture)
+        self.run_tool("stop")
+
+    def test_a_signal_to_nested_reaches_its_command(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        nested = subprocess.Popen([str(SCRIPT), "nested", "sh", "-c", "echo $$; exec sleep 60"], env=self.env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        with nested:
+            self.assertEqual(int(nested.stdout.readline()), nested.pid)
+            nested.terminate()
+        self.run_tool("stop")
+
+    def test_drive_starts_no_program_in_the_accounts_home(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        for arguments in (("exec", "--", "env"), ("--json", "--window", "x", "exec", "env"), ("start", "env")):
+            with self.subTest(arguments=arguments):
+                refused = self.run_tool("drive", *arguments, check=False)
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn("use: nested CMD", refused.stderr)
+        self.run_tool("drive", "type", "exec")
+        driven = [line for line in (self.logs / "harness").read_text().splitlines() if "--session evidence" in line]
+        self.assertTrue(driven[-1].endswith(" type exec"), driven)
+        self.assertFalse([line for line in driven if line.endswith(" env") and "exec" in line], driven)
         self.run_tool("stop")
 
     @unittest.skipUnless(shutil.which("gio"), "needs GIO to resolve and launch desktop handlers")
@@ -2677,7 +2726,7 @@ class Evidence(EvidenceFixture):
         self.assertNotIn("--cef", (self.logs / "runner").read_text())
         self.assertIn(f"XDG_DATA_HOME={fixture}/data", (self.logs / "runner-env").read_text())
 
-        self.assertEqual(self.run_tool("nested", "printenv", "NESTED_MARKER").stdout.strip(), "nested")
+        self.assertEqual(self.run_tool("nested", "printenv", "NIRI_SOCKET").stdout.strip(), "stub-nested-niri")
         self.run_tool("drive", "observe")
         self.assertIn("--session evidence observe", (self.logs / "harness").read_text())
 

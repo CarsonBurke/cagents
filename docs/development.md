@@ -4216,8 +4216,19 @@ under [Settings keys](configuration.md#settings-keys); `system`, the fixture's
 default, draws light. Set it back the same way if a later step expects the
 System theme. In a session started with `--portal gtk`, `evidence nested
 gsettings set org.gnome.desktop.interface color-scheme prefer-dark` changes
-what the portal reports. A relaunched app then drew dark, but the running app
+what the portal reports. `nested gsettings get` still prints the default, as it
+reads the fixture's settings rather than the portal's; for those, run `nested
+env XDG_CONFIG_HOME=TASK/compositor/config gsettings get ...`. A relaunched app then drew dark, but the running app
 stayed light when this was tested, so prefer `app_theme`.
+
+`nested CMD...` runs a command on the session's compositor and the app's bus, in
+the environment the app has: the fixture's home, XDG and provider directories
+and the session's instance. A `cagents` or `scripts/run-development` started
+through it therefore can't reach the account's development state or sign-ins.
+Variables set in the calling shell don't pass through; set them after `nested`
+with `env NAME=VALUE`. The caller's `PATH` is searched last, for `niri` and
+`wtype`. `drive` keeps the account's home for niri-harness's own files, so it
+refuses the harness's `exec` and `start`.
 
 Outside a steps file, the individual commands drive a session step by step:
 
