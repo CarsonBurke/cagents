@@ -35,6 +35,7 @@ mod draft_view;
 mod duplicate;
 mod formatting;
 mod more_menu;
+mod page;
 mod rows;
 mod run_page;
 mod run_result;
@@ -68,6 +69,8 @@ const SAVED_PAUSED: &str = "Saved. It’s paused until you enable it.";
 /// Leads why a new automation's save failed when it couldn't be read either.
 const SAVE_UNKNOWN: &str =
     "Couldn’t tell whether this automation was saved. What you wrote is still here.";
+/// Heads why a saved automation couldn't be turned on.
+const SAVED_STILL_PAUSED: &str = "Saved, but it’s paused.";
 /// Leads the refusal to turn an automation on again once its folder was
 /// confirmed, until it is on.
 const FOLDER_STILL_PAUSED: &str = "Folder confirmed, but it's still paused.";
@@ -113,7 +116,20 @@ const SHELL_COMMAND_TRIGGER: usize = 4;
 /// The editor's index of a run started by an item of the steward queue: the
 /// last one, which only a daemon that has the queue is offered.
 const STEWARD_QUEUE: usize = 5;
-const SCOPES: [PromptScope; 2] = [PromptScope::Everywhere, PromptScope::Project];
+/// Whose events start an automation's runs and where those work, as the one
+/// choice the editor makes of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Every project's events, or no project where nothing is watched: runs
+    /// work in a folder of the automation's own.
+    OwnFolder,
+    /// Every project's events, with runs in the project's checkout it was
+    /// saved with: how built-ins are added, and automations were before they
+    /// could have a folder of their own.
+    KeptCheckout,
+    /// One project, by the first target listed for it.
+    Project(usize),
+}
 /// The reuse times the editor offers, in minutes; `None` keeps the agent for
 /// as long as it stays open. A saved time not among them is offered too.
 const REUSE_TIMES: [Option<u32>; 7] = [
@@ -161,7 +177,7 @@ pub struct AccountChoice {
     pub id: AccountId,
 }
 
-pub use crate::launch_form::{ModelChoice, Models};
+pub use crate::launch_form::{ModelChoice, ModelSource, Models};
 use crate::launch_form::{ModelSelection, PROVIDERS as AUTOMATION_PROVIDERS};
 
 #[derive(Debug, Clone, Copy)]
@@ -206,16 +222,29 @@ pub enum Action {
     /// does.
     Duplicate,
     CancelEdit,
+    /// Saves the draft, and has it on from then.
+    SaveAndEnable,
+    /// What the saved command chosen in the form says; see
+    /// [`State::command_to_read`].
+    CommandRead {
+        id: Uuid,
+        result: std::sync::Arc<Result<commands::Command, String>>,
+    },
+    /// Reads that again after it couldn't be read.
+    ReadCommand,
     KeepDraft(u64),
     DiscardDraft(u64),
     Save,
     Field(Field, String),
-    Provider(usize),
-    Account(usize),
+    /// Chooses the agent its runs use, as an index into the providers, and the
+    /// account it works on; see [`Draft::agent_choices`].
+    Agent(usize, DraftAccount),
     Model(ModelChoice),
     Effort(Option<String>),
-    /// Chooses the project it runs in, by the first target listed for it.
-    Project(usize),
+    /// Chooses whose events start it and where it runs, from
+    /// [`Draft::places`].
+    Place(Place),
+    /// Chooses which of the project's checkouts it runs in.
     Target(usize),
     /// Chooses what its agent may do, from [`Draft::permission_choices`].
     Permission(usize),
@@ -224,21 +253,15 @@ pub enum Action {
     Placeholder(usize),
     /// Chooses what starts its runs, from [`TRIGGERS`].
     Trigger(usize),
-    /// Chooses whose prompts it answers, from [`SCOPES`].
-    Scope(usize),
     /// Chooses how many items of the steward queue it works on at once: one
     /// more than this.
     AtOnce(usize),
     Schedule(usize),
     Weekday(usize),
-    Reuse(bool),
-    ProjectAgnostic(bool),
-    Pinned(bool),
-    /// Chooses how long its agent stays for the next run, from
-    /// [`Draft::reuse_times`].
-    ReuseTime(usize),
+    /// Chooses how long one chat serves its runs: only the run it was made
+    /// for, or, one further on, one of [`Draft::reuse_times`].
+    Keep(usize),
     Precheck(bool),
-    ToggleAdvanced,
     /// Shows or hides the selected automation's instructions and launch
     /// settings, which fold beneath its actions.
     ToggleLaunchSettings,
@@ -309,7 +332,10 @@ impl Action {
         matches!(self, Self::KeepDraft(_) | Self::DiscardDraft(_))
     }
     pub fn background(&self) -> bool {
-        matches!(self, Self::Received { .. } | Self::Tick)
+        matches!(
+            self,
+            Self::Received { .. } | Self::CommandRead { .. } | Self::Tick
+        )
     }
 }
 
@@ -451,6 +477,15 @@ fn shown_command(automation: &Automation) -> Option<u64> {
     automation.definition.command.as_ref()?.revision
 }
 
+/// What a saved command says, read for the form that chose it.
+struct CommandRead {
+    id: Uuid,
+    /// The revision it was read for.
+    listed: u64,
+    /// `None` until it is back.
+    text: Option<Result<Box<commands::Command>, String>>,
+}
+
 /// The button that confirms an automation's folder, as it was drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FolderPress {
@@ -483,6 +518,14 @@ enum Pending {
     /// after all, or changed since the draft opened on it.
     Resave,
     Mutate,
+    /// Has the daemon look at the folder of the automation being edited, which
+    /// saving it to be on would agree to.
+    CheckSave,
+    /// Turns on the automation just saved.
+    EnableSaved {
+        /// It was on before the edit, which paused it.
+        was_on: bool,
+    },
     /// Has the daemon look at an automation's folder again before it is
     /// confirmed, so another one put there since the button was drawn is told
     /// rather than saved.
@@ -541,7 +584,12 @@ impl Pending {
     fn command(self) -> bool {
         matches!(
             self,
-            Self::Save | Self::Resave | Self::Mutate | Self::OpenRun
+            Self::Save
+                | Self::Resave
+                | Self::CheckSave
+                | Self::EnableSaved { .. }
+                | Self::Mutate
+                | Self::OpenRun
         ) || self.folder_press().is_some()
     }
 
@@ -653,7 +701,7 @@ struct Confirmation {
 
 /// The account a draft's runs use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DraftAccount {
+pub enum DraftAccount {
     /// Each run is routed as it starts, as new chats are.
     Auto,
     /// One of the draft's accounts, by its index there.
@@ -681,10 +729,11 @@ struct DraftValues {
     account: DraftAccount,
     account_chosen: bool,
     target: Option<usize>,
-    project_agnostic: bool,
+    own_folder: bool,
     pinned: bool,
     trigger: usize,
-    scope: PromptScope,
+    /// Only while something is watched.
+    scope: Option<PromptScope>,
     at_once: u32,
     schedule: usize,
     weekday: usize,
@@ -706,6 +755,25 @@ pub struct Draft {
     base: Option<(Uuid, u64)>,
     /// The saved definition this edits, as it was at that revision.
     saved: Option<Box<Definition>>,
+    /// Whether that is on, and so stays on when an edit is saved.
+    enabled: bool,
+    /// Whether a run it is stopped at keeps it from being turned on.
+    blocked: bool,
+    /// Whether the person asked to have it on once it is saved.
+    enables: bool,
+    /// The revision of its saved command the form showed as Save was pressed,
+    /// or why it showed none. Turning it on agrees to that one alone.
+    agreed_command: Result<Option<u64>, String>,
+    /// The revision whose folder the daemon has looked at since Save was
+    /// pressed, or the person has agreed to; and why, if it couldn't.
+    folder_look: Option<(u64, Result<(), String>)>,
+    /// The doubt about that folder the form tells of, which saving again
+    /// agrees to.
+    folder_doubt: Option<StartProblem>,
+    /// What the saved command its runs follow says, once read.
+    command_read: Option<CommandRead>,
+    /// Whose models were last asked for; see [`State::models_to_read`].
+    models_asked: Option<ModelSource>,
     /// What was sent to be saved since then, whose replies may have been lost.
     sent: Vec<Definition>,
     /// Why its last save was refused, while the automation is read again.
@@ -740,8 +808,21 @@ pub struct Draft {
     /// Whether that was picked for it here or before, rather than only saved
     /// with it; see [`Definition::account_chosen`].
     account_chosen: bool,
+    /// Where it ran when its trigger was last changed from one that watches
+    /// projects, so that changing it back keeps what it watched.
+    left_watching: Option<Option<Place>>,
+    /// The checkout of the project chosen, which stays while none is; see
+    /// [`Draft::working_target`].
     target: Option<usize>,
+    /// Whether it has no project, unless it watches something: then `scope`
+    /// says.
     project_agnostic: bool,
+    /// The checkout it was saved with where every project's events start it.
+    kept_checkout: Option<usize>,
+    /// Whether its runs work there while every project's events start it.
+    in_kept_checkout: bool,
+    /// The checkout it was saved with, where that is no longer listed.
+    gone_checkout: Option<usize>,
     pinned: bool,
     extra_triggers: Vec<When>,
     /// What starts its runs: an index into [`TRIGGERS`].
@@ -757,7 +838,6 @@ pub struct Draft {
     /// How long its agent stays for the next run, when it reuses one.
     reuse_minutes: Option<u32>,
     precheck: bool,
-    advanced: bool,
     /// The built-in it began as, which saving keeps.
     builtin: Option<builtin::Reference>,
     prompt: text_editor::Content<cosmic::Renderer>,
@@ -793,6 +873,14 @@ impl Draft {
             new_id: Uuid::new_v4(),
             base: None,
             saved: None,
+            enabled: false,
+            blocked: false,
+            enables: false,
+            agreed_command: Ok(None),
+            folder_look: None,
+            folder_doubt: None,
+            command_read: None,
+            models_asked: None,
             sent: Vec::new(),
             refusal: None,
             replaces: false,
@@ -815,8 +903,12 @@ impl Draft {
             account: DraftAccount::Auto,
             unlisted_account: None,
             account_chosen: false,
+            left_watching: None,
             target: (!targets.is_empty()).then_some(0),
             project_agnostic: targets.is_empty(),
+            kept_checkout: None,
+            in_kept_checkout: false,
+            gone_checkout: None,
             pinned: false,
             extra_triggers: Vec::new(),
             trigger: 0,
@@ -828,7 +920,6 @@ impl Draft {
             reuse: false,
             reuse_minutes: None,
             precheck: false,
-            advanced: false,
             prompt: text_editor::Content::new(),
             command: None,
             command_name: String::new(),
@@ -843,9 +934,10 @@ impl Draft {
         if let Some(automation) = existing {
             value.base = Some((automation.id, automation.revision));
             value.saved = Some(Box::new(automation.definition.clone()));
+            value.enabled = automation.enabled;
+            value.blocked = automation.blocked.is_some();
             value.fill(&automation.definition);
         }
-        value.reveal_hidden_settings();
         value.refresh_timezone_matches();
         value.baseline = Some(value.values());
         value
@@ -907,30 +999,33 @@ impl Draft {
                         )
                     },
                 );
-            let label = self
+            let checkout = self
                 .targets
                 .iter()
-                .find(|entry| entry.target.directory == definition.agent.target.directory)
-                .map_or_else(
-                    || {
-                        format!(
-                            "{} (no longer listed)",
-                            folder_name(&definition.agent.target.directory)
-                        )
-                    },
-                    // The checkout is there; what differs is where its runs show.
-                    |entry| {
-                        format!(
-                            "{}, {}",
-                            entry.label,
-                            if definition.agent.target.channel().is_some() {
-                                "in a chosen channel"
-                            } else {
-                                "shown with its worktree"
-                            }
-                        )
-                    },
-                );
+                .find(|entry| entry.target.directory == definition.agent.target.directory);
+            if checkout.is_none() {
+                self.gone_checkout = self.target;
+            }
+            let label = checkout.map_or_else(
+                || {
+                    format!(
+                        "{} (no longer listed)",
+                        folder_name(&definition.agent.target.directory)
+                    )
+                },
+                // The checkout is there; what differs is where its runs show.
+                |entry| {
+                    format!(
+                        "{}, {}",
+                        entry.label,
+                        if definition.agent.target.channel().is_some() {
+                            "in a chosen channel"
+                        } else {
+                            "shown with its worktree"
+                        }
+                    )
+                },
+            );
             self.targets.push(TargetChoice {
                 project,
                 label,
@@ -939,6 +1034,9 @@ impl Draft {
                 may_leave,
             });
         }
+        self.in_kept_checkout = definition.when.scope() == Some(PromptScope::Everywhere)
+            && !definition.bot.project_agnostic;
+        self.kept_checkout = self.target.filter(|_| self.in_kept_checkout);
         self.reuse = definition.session_mode == SessionMode::Reuse;
         self.reuse_minutes = definition.reuse_minutes;
         self.prompt = text_editor::Content::with_text(&definition.prompt);
@@ -1035,7 +1133,6 @@ impl Draft {
     fn start_on(&mut self, index: usize, models: &Models) {
         self.provider = index;
         self.choose_model(ModelChoice::Default, models);
-        self.reveal_hidden_settings();
         self.baseline = Some(self.values());
     }
 
@@ -1081,16 +1178,17 @@ impl Draft {
             provider: self.provider,
             account: self.account,
             account_chosen: self.account_chosen,
-            target: self.target,
-            project_agnostic: self.project_agnostic,
+            target: self.working_target(),
+            own_folder: self.has_own_folder(),
             pinned: self.pinned,
             trigger: self.trigger,
-            scope: self.scope,
+            scope: self.watches().then_some(self.scope),
             at_once: self.at_once,
             schedule: self.schedule,
             weekday: self.weekday,
             reuse: self.reuse,
-            reuse_minutes: self.reuse_minutes,
+            // One left from another choice is not saved without it.
+            reuse_minutes: self.reuse_minutes.filter(|_| self.reuse),
             precheck: self.precheck,
             prompt: self.prompt.text(),
             command: self.command,
@@ -1100,7 +1198,7 @@ impl Draft {
         }
     }
     /// The reuse times offered: [`REUSE_TIMES`], with the saved and chosen
-    /// times when neither is among them, shortest first after "Never".
+    /// times when neither is among them, shortest first and no limit last.
     fn reuse_times(&self) -> Vec<Option<u32>> {
         let mut times = REUSE_TIMES.to_vec();
         let saved = self
@@ -1112,7 +1210,7 @@ impl Draft {
                 times.push(time);
             }
         }
-        times.sort();
+        times.sort_by_key(|time| (time.is_none(), *time));
         times
     }
 
@@ -1133,6 +1231,226 @@ impl Draft {
         (0..self.targets.len())
             .filter(|index| self.targets[*index].target.repository == chosen.target.repository)
             .collect()
+    }
+
+    /// Whether events of projects start it, so that whose do is to be chosen.
+    fn watches(&self) -> bool {
+        self.answers_prompts() || self.runs_on_merges() || self.stewards()
+    }
+
+    fn watches_every_project(&self) -> bool {
+        self.watches() && self.scope == PromptScope::Everywhere
+    }
+
+    /// Whether its runs work in a folder of the automation's own, rather than
+    /// in a project.
+    fn has_own_folder(&self) -> bool {
+        if self.watches() {
+            self.watches_every_project() && !self.in_kept_checkout
+        } else {
+            self.project_agnostic
+        }
+    }
+
+    /// The target its runs work in; none in a folder of its own, or while no
+    /// project is chosen.
+    fn working_target(&self) -> Option<usize> {
+        if self.has_own_folder() {
+            None
+        } else if self.watches_every_project() {
+            self.kept_checkout
+        } else {
+            self.target
+        }
+        .filter(|index| *index < self.targets.len())
+    }
+
+    /// The places the editor offers, with what each is called.
+    fn places(&self) -> Vec<(String, Place)> {
+        let own = if self.watches() {
+            "Every project"
+        } else {
+            "None"
+        };
+        let mut places = Vec::new();
+        match self.kept_checkout.filter(|_| self.watches()) {
+            // Its agent only reads, so where it does is no choice to make
+            // while it can start there.
+            Some(kept) if self.answers_prompts() && self.gone_checkout != Some(kept) => {
+                places.push((own.to_owned(), Place::KeptCheckout));
+            }
+            kept => {
+                places.push((own.to_owned(), Place::OwnFolder));
+                if let Some(kept) = kept {
+                    let kept = &self.targets[kept];
+                    let main = crate::workspace_model::primary_checkout(&kept.target.repository);
+                    places.push((
+                        if kept.target.directory == main {
+                            format!("{own}, working in {}", kept.project)
+                        } else {
+                            format!("{own}, working in {}, {}", kept.project, kept.label)
+                        },
+                        Place::KeptCheckout,
+                    ));
+                }
+            }
+        }
+        let projects = self.projects();
+        places.extend(projects.iter().map(|index| {
+            let choice = &self.targets[*index];
+            let same = projects
+                .iter()
+                .filter(|other| self.targets[**other].project == choice.project)
+                .count();
+            let name = if same > 1 {
+                format!(
+                    "{} ({})",
+                    choice.project,
+                    crate::ui_controls::display_path(crate::workspace_model::primary_checkout(
+                        &choice.target.repository
+                    ))
+                )
+            } else {
+                choice.project.clone()
+            };
+            (name, Place::Project(*index))
+        }));
+        places
+    }
+
+    /// The one of [`Self::places`] it has; none while its project has to be
+    /// chosen again.
+    fn place(&self) -> Option<Place> {
+        if self.has_own_folder() {
+            Some(Place::OwnFolder)
+        } else if self.watches_every_project() {
+            self.working_target().map(|_| Place::KeptCheckout)
+        } else {
+            self.project_targets().first().copied().map(Place::Project)
+        }
+    }
+
+    /// Starts it another way, in the project it has.
+    fn choose_trigger(&mut self, index: usize) {
+        let (watched, place) = (self.watches(), self.place());
+        self.trigger = index;
+        if watched == self.watches() {
+            return;
+        }
+        if watched {
+            if self.scope == PromptScope::Project {
+                self.project_agnostic = false;
+            }
+            self.left_watching = Some(self.place());
+        } else if self.left_watching.take() != Some(place) {
+            self.scope = if self.project_agnostic {
+                PromptScope::Everywhere
+            } else {
+                PromptScope::Project
+            };
+        }
+    }
+
+    fn choose_place(&mut self, place: Place) {
+        let watches = self.watches();
+        match place {
+            Place::OwnFolder | Place::KeptCheckout if watches => {
+                self.scope = PromptScope::Everywhere;
+                self.in_kept_checkout = place == Place::KeptCheckout;
+            }
+            Place::OwnFolder => self.project_agnostic = true,
+            // Offered only where something is watched.
+            Place::KeptCheckout => {}
+            Place::Project(index) => {
+                // The project it is already in keeps the worktree chosen.
+                if !self.project_targets().contains(&index) {
+                    self.target = Some(index);
+                }
+                if watches {
+                    self.scope = PromptScope::Project;
+                } else {
+                    self.project_agnostic = false;
+                }
+            }
+        }
+    }
+
+    /// Whether it is to be on once saved: the person asked for that, or it is
+    /// on and stays so.
+    fn turns_on(&self) -> bool {
+        self.enables || self.enabled
+    }
+
+    /// What the daemon found of its folder at the revision it is based on.
+    fn folder_look(&self) -> Option<&Result<(), String>> {
+        let (_, base) = self.base?;
+        self.folder_look
+            .as_ref()
+            .filter(|(revision, _)| *revision == base)
+            .map(|(_, looked)| looked)
+    }
+
+    /// `definition` as the daemon settles it before saving.
+    fn settled(&self, mut definition: Definition) -> Definition {
+        definition.settle_account(self.saved.as_deref());
+        definition
+    }
+
+    /// Whether saving it pauses one that is on, since what its command says
+    /// couldn't be shown.
+    fn pauses_unread(&self, models: &Models, commands: &[commands::Summary]) -> bool {
+        self.enabled
+            && !self.reads_command()
+            && self.shown_command(commands).is_err()
+            && self.saved.as_ref().is_some_and(|saved| {
+                self.definition(models, commands)
+                    .is_ok_and(|edited| !self.settled(edited).same_execution_as(saved))
+            })
+    }
+
+    /// Whether saving may turn it on, which one already on needs no button
+    /// for.
+    fn offers_enable(&self) -> bool {
+        !self.enabled && !self.blocked
+    }
+
+    /// What the saved command its runs follow says, as the form shows it, or
+    /// why it doesn't.
+    fn command_text(
+        &self,
+        commands: &[commands::Summary],
+    ) -> Option<Result<&commands::Command, &str>> {
+        const REMOVED: &str = "That command was removed. Choose another";
+        let id = self.runs_command()?;
+        match self.command_read.as_ref().filter(|read| read.id == id) {
+            Some(read) => read
+                .text
+                .as_ref()
+                .map(|text| text.as_deref().map_err(String::as_str)),
+            None => (!commands.is_empty() && !commands.iter().any(|command| command.id == id))
+                .then_some(Err(REMOVED)),
+        }
+    }
+
+    fn reads_command(&self) -> bool {
+        self.runs_command().is_some_and(|id| {
+            self.command_read
+                .as_ref()
+                .is_some_and(|read| read.id == id && read.text.is_none())
+        })
+    }
+
+    /// The revision of the saved command its runs follow that the person
+    /// could read in the form: none without one.
+    fn shown_command(&self, commands: &[commands::Summary]) -> Result<Option<u64>, String> {
+        if self.runs_command().is_none() {
+            return Ok(None);
+        }
+        match self.command_text(commands) {
+            Some(Ok(command)) => Ok(Some(command.revision)),
+            Some(Err(why)) => Err(why.to_owned()),
+            None => Err("What its command says couldn't be shown before it was saved.".into()),
+        }
     }
 
     /// The permissions its agent can start with, as a definition names them.
@@ -1259,7 +1577,6 @@ impl Draft {
         let mut draft = Self::new(targets, accounts, None);
         let target = targets.first()?.target.clone();
         draft.fill(&builtin::default(key, target)?);
-        draft.reveal_hidden_settings();
         draft.baseline = Some(draft.values());
         Some(draft)
     }
@@ -1271,14 +1588,17 @@ impl Draft {
         let Some(reference) = self.builtin.clone() else {
             return false;
         };
-        let Some(target) = self
-            .target
-            .and_then(|index| self.targets.get(index))
-            .map(|target| target.target.clone())
-        else {
+        let own_folder = self.has_own_folder();
+        let target = if own_folder {
+            self.saved.as_ref().map(|saved| saved.agent.target.clone())
+        } else {
+            self.working_target()
+                .map(|index| self.targets[index].target.clone())
+        };
+        let Some(target) = target else {
             return false;
         };
-        let Some(default) = builtin::default(&reference.key, target.clone()) else {
+        let Some(mut default) = builtin::default(&reference.key, target.clone()) else {
             return false;
         };
         let reuse_minutes =
@@ -1286,6 +1606,8 @@ impl Draft {
                 .then_some(self.reuse_minutes);
         let (account, chosen) = (self.account, self.account_chosen);
         let provider = self.provider;
+        default.bot.pinned = self.pinned;
+        default.bot.project_agnostic = own_folder;
         self.fill(&default);
         // An account belongs to one provider.
         if self.provider == provider {
@@ -1297,7 +1619,6 @@ impl Draft {
         {
             self.reuse_minutes = minutes;
         }
-        self.reveal_hidden_settings();
         true
     }
 
@@ -1351,27 +1672,15 @@ impl Draft {
         };
         !self.account_chosen
             && self
-                .target
-                .and_then(|index| self.targets.get(index))
+                .working_target()
+                .map(|index| &self.targets[index])
                 .zip(self.accounts.get(account))
                 .is_some_and(|(target, account)| target.may_leave.contains(&account.id))
     }
 
-    /// Whether it names an account that somebody chose for it, as far as can
-    /// be told: an older automation on its target's default was only saved with
-    /// it.
-    fn names_chosen_account(&self) -> bool {
-        let DraftAccount::Listed(account) = self.account else {
-            return false;
-        };
-        self.account_chosen
-            || self.accounts.get(account).map(|account| &account.id) != self.default_account()
-    }
-
     /// The account its target starts the chosen provider's work on.
     fn default_account(&self) -> Option<&AccountId> {
-        self.targets
-            .get(self.target?)?
+        self.targets[self.working_target()?]
             .defaults
             .get(&provider(self.provider))
     }
@@ -1379,54 +1688,61 @@ impl Draft {
     /// The models its runs can choose from: those of the account it names, or
     /// of its target's own under Auto.
     fn models<'a>(&self, models: &'a Models) -> &'a [crate::chat::Model] {
-        let account = match self.account {
+        models.of(provider(self.provider), self.models_account())
+    }
+
+    /// The account whose models those are, where that is known.
+    fn models_account(&self) -> Option<&AccountId> {
+        match self.account {
             DraftAccount::Listed(index) => self.accounts.get(index).map(|account| &account.id),
             DraftAccount::Auto => self.default_account(),
             DraftAccount::Gone => None,
-        };
-        models.of(provider(self.provider), account)
+        }
     }
 
-    /// The accounts offered for the chosen provider, after Auto.
-    fn account_choices(&self) -> Vec<DraftAccount> {
-        let listed = self
-            .accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, account)| account.provider == provider(self.provider))
-            .map(|(index, _)| DraftAccount::Listed(index));
-        std::iter::once(DraftAccount::Auto).chain(listed).collect()
-    }
-
-    /// Whether it can't be saved until something under "Show more settings"
-    /// is chosen.
-    fn needs_hidden_choice(&self) -> bool {
-        self.account == DraftAccount::Gone
-            || (self.answers_prompts()
-                && crate::automations::prompts::read_only_mode(provider(self.provider)).is_none())
-    }
-
-    /// Opens "Show more settings" when something there was chosen, so that it
-    /// is seen, or has to be. A saved automation's name is above it.
-    fn reveal_hidden_settings(&mut self) {
-        self.advanced = self.needs_hidden_choice()
-            || self.provider != 0
-            || self.names_chosen_account()
-            || !self.launch.model.is_empty()
-            || self.launch.effort.is_some()
-            || self.precheck
-            || self.reuse;
+    /// The agents offered with their accounts, by what each is called: any
+    /// account first, then each of its own.
+    fn agent_choices(
+        &self,
+        turned_off: &BTreeSet<Provider>,
+    ) -> Vec<(String, (usize, DraftAccount))> {
+        let mut choices = Vec::new();
+        for index in self.offered_providers(turned_off) {
+            let provider = provider(index);
+            let agent = provider.label();
+            let listed = self
+                .accounts
+                .iter()
+                .enumerate()
+                .filter(|(_, account)| account.provider == provider)
+                .collect::<Vec<_>>();
+            choices.push((
+                if listed.is_empty() {
+                    agent.to_owned()
+                } else {
+                    format!("{agent} · any account")
+                },
+                (index, DraftAccount::Auto),
+            ));
+            choices.extend(listed.into_iter().map(|(account, choice)| {
+                (
+                    format!("{agent} · {}", choice.label),
+                    (index, DraftAccount::Listed(account)),
+                )
+            }));
+        }
+        choices
     }
 
     /// Validates the shell-command trigger fields as entered.
     fn shell_command_when(&self) -> Result<When, String> {
         let command = self.trigger_command.clone();
-        if command.trim().is_empty()
-            || command.len() > crate::automations::MAX_PRECHECK_BYTES
-            || command.contains('\0')
-        {
+        if command.trim().is_empty() {
+            return Err("Enter the trigger command".into());
+        }
+        if command.len() > crate::automations::MAX_PRECHECK_BYTES || command.contains('\0') {
             return Err(format!(
-                "A command trigger must contain 1–{} bytes without NUL characters",
+                "The trigger command must fit in {} bytes, without NUL characters",
                 crate::automations::MAX_PRECHECK_BYTES
             ));
         }
@@ -1442,7 +1758,7 @@ impl Draft {
             })
             .ok_or_else(|| {
                 format!(
-                    "Command trigger interval must be between {} and {} seconds",
+                    "Enter how often to run the command, from {} to {} seconds",
                     crate::automations::MIN_COMMAND_TRIGGER_INTERVAL_SECONDS,
                     crate::automations::MAX_COMMAND_TRIGGER_INTERVAL_SECONDS
                 )
@@ -1455,7 +1771,7 @@ impl Draft {
             .filter(|s| (1..=crate::automations::MAX_PRECHECK_SECONDS).contains(s))
             .ok_or_else(|| {
                 format!(
-                    "Command trigger timeout must be between 1 and {} seconds",
+                    "Enter how long the command may take, from 1 to {} seconds",
                     crate::automations::MAX_PRECHECK_SECONDS
                 )
             })?;
@@ -1464,26 +1780,6 @@ impl Draft {
             interval_seconds,
             timeout_seconds,
         })
-    }
-
-    /// Whether a refusal to save is about something under "Show more
-    /// settings": a model's effort, or anything once what, when and where are
-    /// filled in.
-    fn refused_for_hidden_setting(&self, models: &Models) -> bool {
-        let visible_trigger_valid = match self.trigger {
-            0 => self.schedule().is_ok(),
-            SHELL_COMMAND_TRIGGER => self.shell_command_when().is_ok(),
-            _ => true,
-        };
-        self.launch.check(self.models(models)).is_err()
-            || ((self.runs_command().is_some() || !self.prompt.text().trim().is_empty())
-                && (self.project_agnostic || self.target.is_some())
-                && visible_trigger_valid)
-    }
-
-    #[cfg(test)]
-    fn custom(&self, models: &Models) -> bool {
-        self.launch.is_custom(self.models(models))
     }
 
     #[cfg(test)]
@@ -1571,12 +1867,11 @@ impl Draft {
             DraftAccount::Listed(index) => self.accounts.get(index).map(|account| &account.id),
             DraftAccount::Gone => {
                 return Err(
-                    "The account it was saved with is no longer listed. Choose Auto or another account"
-                        .into(),
+                    "The account it was saved with is no longer listed. Choose another".into(),
                 );
             }
         };
-        let target = if self.project_agnostic {
+        let target = if self.has_own_folder() {
             if let Some(saved) = self.saved.as_ref().filter(|saved| {
                 saved.bot.project_agnostic && !saved.agent.target.directory.as_os_str().is_empty()
             }) {
@@ -1589,10 +1884,9 @@ impl Draft {
                 }
             }
         } else {
-            self.target
-                .and_then(|index| self.targets.get(index))
-                .map(|choice| choice.target.clone())
-                .ok_or("Choose the project it works in")?
+            self.working_target()
+                .map(|index| self.targets[index].target.clone())
+                .ok_or("Choose a project")?
         };
         let command = self
             .runs_command()
@@ -1648,7 +1942,7 @@ impl Draft {
             builtin: self.builtin.clone(),
             bot: crate::automations::BotOptions {
                 pinned: self.pinned,
-                project_agnostic: self.project_agnostic,
+                project_agnostic: self.has_own_folder(),
                 extra_triggers: if self.answers_prompts() || self.stewards() {
                     Vec::new()
                 } else {
@@ -2253,7 +2547,7 @@ impl State {
         self.notice = None;
         true
     }
-    /// Opens a draft preconfigured as a persistent, pinned, project-agnostic bot.
+    /// Opens a draft preconfigured as a persistent, pinned bot without a project.
     pub fn start_new_bot_draft(&mut self) {
         self.notice = None;
         let mut draft = Draft::new(&self.targets, &self.accounts, None);
@@ -2295,7 +2589,10 @@ impl State {
         })
     }
     fn saving(&self) -> bool {
-        matches!(self.pending, Some((_, Pending::Save | Pending::Resave)))
+        matches!(
+            self.pending,
+            Some((_, Pending::Save | Pending::Resave | Pending::CheckSave))
+        )
     }
     pub fn can_discard_draft(&self) -> bool {
         self.draft.is_some() && !self.saving()
@@ -2534,7 +2831,7 @@ impl State {
             Action::Pause(id) => self.selected.as_ref().is_some_and(|it| it.id == *id),
             Action::AddBuiltin(_) => true,
             Action::Trigger(index) => self.draft.is_some() && *index < TRIGGERS.len(),
-            Action::Scope(index) => self.draft.is_some() && *index < SCOPES.len(),
+            Action::Place(_) => self.draft.is_some(),
             Action::AtOnce(index) => self.draft.is_some() && *index < MAX_AT_ONCE as usize,
             Action::CloseRun => self.run.is_some(),
             Action::CancelRun { automation, firing } => {
@@ -2543,22 +2840,19 @@ impl State {
             Action::OpenSession => self.run.as_ref().and_then(openable_run_agent).is_some(),
             Action::CancelEdit
             | Action::Save
+            | Action::SaveAndEnable
             | Action::Field(..)
-            | Action::Account(..)
             | Action::Model(..)
             | Action::Effort(..)
-            | Action::Reuse(..)
             | Action::Command(..)
             | Action::CommandInput(..)
             | Action::Precheck(..) => self.draft.is_some(),
-            Action::ReuseTime(index) => self
+            Action::Keep(index) => self
                 .draft
                 .as_ref()
-                .is_some_and(|draft| *index < draft.reuse_times().len()),
-            Action::Provider(index) => self.draft.as_ref().is_some_and(|draft| {
-                *index < AUTOMATION_PROVIDERS.len() && *index != draft.provider
-            }),
-            Action::Target(index) | Action::Project(index) => self
+                .is_some_and(|draft| *index <= draft.reuse_times().len()),
+            Action::Agent(index, _) => self.draft.is_some() && *index < AUTOMATION_PROVIDERS.len(),
+            Action::Target(index) => self
                 .draft
                 .as_ref()
                 .is_some_and(|draft| *index < draft.targets.len()),
@@ -2621,9 +2915,26 @@ impl State {
         let draft = self.draft.as_mut()?;
         match draft.definition(&self.models, &self.commands) {
             Ok(definition) => {
-                // As the daemon settles it before saving.
-                let mut sent = definition.clone();
-                sent.settle_account(draft.saved.as_deref());
+                let sent = draft.settled(definition.clone());
+                // Saving gives it whatever folder is now at its path, which
+                // turning it on would agree to unseen. An edit of how it
+                // looks leaves it the folder it has.
+                if let Some((id, revision)) = draft.base
+                    && draft.turns_on()
+                    && draft.folder_look().is_none()
+                    && draft.saved.as_ref().is_some_and(|saved| {
+                        saved.agent.target == sent.agent.target && !sent.only_looks_unlike(saved)
+                    })
+                {
+                    let request = Request::SetEnabled {
+                        id,
+                        revision,
+                        enabled: true,
+                        confirmed: false,
+                        shown_command: None,
+                    };
+                    return self.request(Pending::CheckSave, request);
+                }
                 draft.sent.push(sent);
                 let request = match draft.base {
                     Some((id, revision)) => Request::Edit {
@@ -2639,13 +2950,133 @@ impl State {
                 self.request(Pending::Save, request)
             }
             Err(error) => {
-                if draft.refused_for_hidden_setting(&self.models) {
-                    draft.advanced = true;
-                }
                 self.set_error(error, true);
                 None
             }
         }
+    }
+
+    /// The daemon looked at the folder of the automation being saved. A doubt
+    /// about it is told before anything is saved. Where it couldn't tell, the
+    /// edit is saved and not turned on.
+    fn save_checked(&mut self, result: &Result<Response, String>) -> Option<Effect> {
+        let draft = self.draft.as_mut()?;
+        let doubt = result
+            .as_ref()
+            .err()
+            .and_then(|refusal| StartProblem::folder_doubt(refusal));
+        if let Some(doubt) = doubt {
+            draft.folder_doubt = Some(doubt);
+            let folder = draft
+                .saved
+                .as_ref()
+                .map(|saved| {
+                    crate::ui_controls::display_path(&saved.agent.target.directory).into_owned()
+                })
+                .unwrap_or_default();
+            let why = if doubt == StartProblem::FolderDifferent {
+                format!("A different folder is now at {folder}.")
+            } else {
+                format!("cagents can't tell whether {folder} is still the same folder.")
+            };
+            self.set_error(
+                format!("{why} If it's the right one, save again to use it."),
+                true,
+            );
+            return None;
+        }
+        let looked = match result {
+            Err(refusal) if refusal.contains(crate::automations::CONFIRM_ENABLING) => Ok(()),
+            // That is about what the edit replaces, and may have put right.
+            _ if draft
+                .saved
+                .as_ref()
+                .is_some_and(|saved| saved.startable().is_err()) =>
+            {
+                Err(
+                    "Its folder couldn’t be checked first. If it’s the right one, choose Enable."
+                        .to_owned(),
+                )
+            }
+            Err(refusal) => Err(format!(
+                "Its folder couldn’t be checked first: {}",
+                crate::design::failure_cause(refusal)
+            )),
+            Ok(_) => Err("Its folder couldn’t be checked first.".to_owned()),
+        };
+        draft.folder_look = draft.base.map(|(_, revision)| (revision, looked));
+        self.save()
+    }
+
+    /// The automation was saved, and is to be on. An edit that changes what
+    /// its runs do paused it, so it is turned on again at the revision saved.
+    fn enable_saved(&mut self, draft: &Draft) -> Option<Effect> {
+        let saved = self.selected.as_ref()?;
+        let looked = draft.folder_look().cloned().unwrap_or(Ok(()));
+        let shown_command = match looked.and_then(|()| draft.agreed_command.clone()) {
+            Ok(shown) => shown,
+            Err(why) => {
+                self.set_error(format!("{SAVED_STILL_PAUSED}\n{why}"), true);
+                return None;
+            }
+        };
+        let request = Request::SetEnabled {
+            id: saved.id,
+            revision: saved.revision,
+            enabled: true,
+            confirmed: true,
+            shown_command,
+        };
+        self.request(
+            Pending::EnableSaved {
+                was_on: draft.enabled,
+            },
+            request,
+        )
+    }
+
+    /// What can be chosen in the open form, as it is known now.
+    pub fn set_models(&mut self, models: Models) {
+        self.models = models;
+    }
+
+    /// Whose models the open form offers, if they weren't asked for since it
+    /// opened or changed to them. No account means the one its provider's
+    /// work would start on.
+    pub fn models_to_read(&mut self) -> Option<ModelSource> {
+        let draft = self.draft.as_mut()?;
+        let source = (provider(draft.provider), draft.models_account().cloned());
+        if draft.models_asked.as_ref() == Some(&source) {
+            return None;
+        }
+        draft.models_asked = Some(source.clone());
+        Some(source)
+    }
+
+    /// The saved command whose text the open form is to show and hasn't
+    /// asked for as it is listed now. The answer is an
+    /// [`Action::CommandRead`].
+    pub fn command_to_read(&mut self) -> Option<Uuid> {
+        let draft = self.draft.as_mut()?;
+        let id = draft.runs_command()?;
+        let listed = self
+            .commands
+            .iter()
+            .find(|command| command.id == id)?
+            .revision;
+        if draft
+            .command_read
+            .as_ref()
+            .is_some_and(|read| (read.id, read.listed) == (id, listed))
+        {
+            return None;
+        }
+        draft.command_read = Some(CommandRead {
+            id,
+            listed,
+            text: None,
+        });
+        Some(id)
     }
 
     /// Whether `result`, read after a save failed, has that save in it: only
@@ -2699,6 +3130,8 @@ impl State {
                         .iter()
                         .any(|sent| sent.saved_as(&current.definition));
                 draft.saved = Some(Box::new(current.definition.clone()));
+                draft.enabled = current.enabled;
+                draft.blocked = current.blocked.is_some();
                 self.selected = Some(*current);
                 changed.then_some(edited)
             }
@@ -2723,12 +3156,7 @@ impl State {
                 let why = crate::design::failure_cause(&refusal);
                 self.set_error(format!("{SAVE_UNKNOWN}\n{why}"), true);
             }
-            None => {
-                // The daemon doesn't say which field it refused, and the
-                // visible ones passed here: show the rest beside it.
-                draft.advanced = true;
-                self.set_error(refusal, true);
-            }
+            None => self.set_error(refusal, true),
         }
         None
     }
@@ -3700,6 +4128,18 @@ impl State {
             self.show_commands();
             return None;
         }
+        // It changes nothing else, whatever is under way.
+        if let Action::CommandRead { id, result } = action {
+            if let Some(read) = self
+                .draft
+                .as_mut()
+                .and_then(|draft| draft.command_read.as_mut())
+                .filter(|read| read.id == id)
+            {
+                read.text = Some(std::sync::Arc::unwrap_or_clone(result).map(Box::new));
+            }
+            return None;
+        }
         // Whatever else the person does closes it; see `update`.
         if let Action::Menu(open) = action {
             self.menu_open = self
@@ -3922,6 +4362,9 @@ impl State {
                 // the automation was saved with.
                 return self.save_folder(press);
             }
+            if matches!(pending, Pending::CheckSave) {
+                return self.save_checked(&result);
+            }
             let pending = match pending {
                 Pending::Resave if self.save_landed(&result) => Pending::Save,
                 Pending::Resave => return self.read_after_refusal(result),
@@ -3931,6 +4374,12 @@ impl State {
                 Err(error) => {
                     let error = match pending {
                         Pending::ResumeFolder(_) => self.stays_paused(&error),
+                        Pending::EnableSaved { .. } => {
+                            // Its runs are still to be read.
+                            self.changed = true;
+                            let why = crate::design::failure_cause(&error);
+                            format!("{SAVED_STILL_PAUSED}\n{why}")
+                        }
                         _ => error,
                     };
                     if let (Pending::Save, Some(draft)) = (pending, &mut self.draft) {
@@ -4059,14 +4508,33 @@ impl State {
                         self.opened = Some(id);
                     }
                     if matches!(pending, Pending::Save) {
-                        self.draft = None;
+                        let draft = self.draft.take();
                         self.set_automation_section(Section::Automations);
                         self.history.clear();
                         self.history_status = HistoryStatus::Unrequested;
                         self.history_next = None;
                         let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
                         self.requested_run = None;
-                        self.notice = Some(if enabled { "Saved." } else { SAVED_PAUSED }.into());
+                        match draft.filter(|draft| !enabled && draft.turns_on()) {
+                            Some(draft) => {
+                                if let Some(turns_on) = self.enable_saved(&draft) {
+                                    return Some(turns_on);
+                                }
+                            }
+                            None => {
+                                self.notice =
+                                    Some(if enabled { "Saved." } else { SAVED_PAUSED }.into());
+                            }
+                        }
+                    } else if let Pending::EnableSaved { was_on } = pending {
+                        self.notice = Some(
+                            if was_on {
+                                "Saved."
+                            } else {
+                                "Saved and enabled."
+                            }
+                            .into(),
+                        );
                     } else if let (Pending::SaveFolder(press), Some(saved)) =
                         (pending, &self.selected)
                     {
@@ -4095,10 +4563,10 @@ impl State {
                         self.notice = None;
                     }
                     if self.selected.as_ref().is_some_and(|read| read.enabled)
-                        && self
-                            .error
-                            .as_deref()
-                            .is_some_and(|error| error.starts_with(FOLDER_STILL_PAUSED))
+                        && self.error.as_deref().is_some_and(|error| {
+                            error.starts_with(FOLDER_STILL_PAUSED)
+                                || error.starts_with(SAVED_STILL_PAUSED)
+                        })
                     {
                         self.clear_error();
                     }
@@ -4635,7 +5103,7 @@ impl State {
             }
             Action::Trigger(index) if index < TRIGGERS.len() => {
                 if let Some(draft) = &mut self.draft {
-                    draft.trigger = index;
+                    draft.choose_trigger(index);
                     // An answering automation runs on a provider that can
                     // read only; the first that can replaces one that can't.
                     if draft.answers_prompts()
@@ -4649,15 +5117,14 @@ impl State {
                         draft.choose_account(DraftAccount::Auto);
                         draft.choose_model(ModelChoice::Default, &self.models);
                         draft.permission.clear();
-                        // Its agent was changed for it, which is to be seen.
-                        draft.advanced = true;
                     }
-                    draft.advanced |= draft.needs_hidden_choice();
                 }
             }
-            Action::Scope(index) => {
-                if let (Some(draft), Some(scope)) = (&mut self.draft, SCOPES.get(index)) {
-                    draft.scope = *scope;
+            Action::Place(place) => {
+                if let Some(draft) = &mut self.draft
+                    && draft.places().iter().any(|(_, offered)| *offered == place)
+                {
+                    draft.choose_place(place);
                 }
             }
             Action::AtOnce(index) if index < MAX_AT_ONCE as usize => {
@@ -4709,7 +5176,23 @@ impl State {
                 self.notice = None;
             }
             Action::KeepDraft(_) | Action::DiscardDraft(_) => {}
-            Action::Save => return self.save(),
+            Action::Save | Action::SaveAndEnable => {
+                let draft = self.draft.as_mut()?;
+                draft.enables = matches!(action, Action::SaveAndEnable);
+                draft.agreed_command = draft.shown_command(&self.commands);
+                // Pressed again, it agrees to the folder it was told of.
+                draft.folder_look = draft
+                    .folder_doubt
+                    .take()
+                    .and(draft.base)
+                    .map(|(_, revision)| (revision, Ok(())));
+                return self.save();
+            }
+            Action::ReadCommand => {
+                if let Some(draft) = &mut self.draft {
+                    draft.command_read = None;
+                }
+            }
             Action::Field(field, value) => {
                 if let Some(draft) = &mut self.draft {
                     *match field {
@@ -4734,17 +5217,28 @@ impl State {
                     }
                 }
             }
-            Action::Provider(index) if index < AUTOMATION_PROVIDERS.len() => {
-                if let Some(draft) = &mut self.draft
-                    && draft.provider != index
-                {
-                    draft.provider = index;
+            Action::Agent(index, account) if index < AUTOMATION_PROVIDERS.len() => {
+                if let Some(draft) = &mut self.draft {
+                    if draft.provider != index {
+                        draft.provider = index;
+                        // Model IDs, effort names and permissions belong to
+                        // one provider.
+                        draft.choose_account(DraftAccount::Auto);
+                        draft.choose_model(ModelChoice::Default, &self.models);
+                        draft.permission.clear();
+                    }
                     // An account belongs to one provider.
-                    draft.choose_account(DraftAccount::Auto);
-                    // Model IDs, effort names and permissions belong to one
-                    // provider.
-                    draft.choose_model(ModelChoice::Default, &self.models);
-                    draft.permission.clear();
+                    let offered = match account {
+                        DraftAccount::Auto => true,
+                        DraftAccount::Listed(listed) => draft
+                            .accounts
+                            .get(listed)
+                            .is_some_and(|account| account.provider == provider(index)),
+                        DraftAccount::Gone => false,
+                    };
+                    if offered {
+                        draft.choose_account(account);
+                    }
                 }
             }
             Action::Model(choice) => {
@@ -4755,22 +5249,6 @@ impl State {
             Action::Effort(effort) => {
                 if let Some(draft) = &mut self.draft {
                     draft.launch.effort = effort;
-                }
-            }
-            Action::Account(index) => {
-                if let Some(draft) = &mut self.draft
-                    && let Some(choice) = draft.account_choices().get(index)
-                {
-                    draft.choose_account(*choice);
-                }
-            }
-            Action::Project(index) => {
-                // The project it is already in keeps the worktree chosen.
-                if let Some(draft) = &mut self.draft
-                    && index < draft.targets.len()
-                    && !draft.project_targets().contains(&index)
-                {
-                    draft.target = Some(index);
                 }
             }
             Action::Target(index) => {
@@ -4838,39 +5316,22 @@ impl State {
                     draft.weekday = index;
                 }
             }
-            Action::Reuse(value) => {
+            Action::Keep(index) => {
                 if let Some(draft) = &mut self.draft {
-                    draft.reuse = value;
-                }
-            }
-            Action::ProjectAgnostic(value) => {
-                if let Some(draft) = &mut self.draft {
-                    draft.project_agnostic = value;
-                    if !value && draft.target.is_none() && !draft.targets.is_empty() {
-                        draft.target = Some(0);
+                    match index.checked_sub(1) {
+                        None => draft.reuse = false,
+                        Some(index) => {
+                            if let Some(time) = draft.reuse_times().get(index).copied() {
+                                draft.reuse = true;
+                                draft.reuse_minutes = time;
+                            }
+                        }
                     }
-                }
-            }
-            Action::Pinned(value) => {
-                if let Some(draft) = &mut self.draft {
-                    draft.pinned = value;
-                }
-            }
-            Action::ReuseTime(index) => {
-                if let Some(draft) = &mut self.draft
-                    && let Some(time) = draft.reuse_times().get(index).copied()
-                {
-                    draft.reuse_minutes = time;
                 }
             }
             Action::Precheck(value) => {
                 if let Some(draft) = &mut self.draft {
                     draft.precheck = value;
-                }
-            }
-            Action::ToggleAdvanced => {
-                if let Some(draft) = &mut self.draft {
-                    draft.advanced = !draft.advanced;
                 }
             }
             Action::ToggleLaunchSettings => {
@@ -5183,51 +5644,20 @@ impl State {
             .spacing(space::S)
             .align_y(Alignment::Center)
             .height(Length::Fixed(crate::design::PRIMARY_CONTROL_SIZE));
-        let opened = |id: Uuid| {
-            self.selected
-                .as_ref()
-                .filter(|selected| selected.id == id)
-                .map(|selected| crate::hidden_text::shown_line(&selected.definition.name))
-        };
-        let trail = if let Some(draft) = &self.draft {
-            // An edit returns to the automation it changes; a new draft to
-            // the view it was started from.
-            Some(match draft.base.and_then(|(id, _)| opened(id)) {
-                Some(name) => breadcrumb(
-                    [(view.into(), None), (name, Some(Action::CancelEdit))],
-                    "Edit",
-                    Some(1),
-                    busy,
-                ),
-                None => breadcrumb(
-                    [(view.into(), Some(Action::CancelEdit))],
-                    if draft.base.is_some() {
-                        "Edit automation"
-                    } else {
-                        "New bot"
-                    },
-                    None,
-                    busy,
-                ),
-            })
-        } else {
-            self.confirmation.as_ref().map(|confirmation| {
-                breadcrumb(
-                    [
-                        (view.into(), None),
-                        (
-                            crate::hidden_text::shown_line(
-                                &confirmation.automation.definition.name,
-                            ),
-                            Some(Action::CancelConfirmation),
-                        ),
-                    ],
-                    "Remove",
-                    Some(1),
-                    busy,
-                )
-            })
-        };
+        let trail = self.confirmation.as_ref().map(|confirmation| {
+            breadcrumb(
+                [
+                    (view.into(), None),
+                    (
+                        crate::hidden_text::shown_line(&confirmation.automation.definition.name),
+                        Some(Action::CancelConfirmation),
+                    ),
+                ],
+                "Remove",
+                Some(1),
+                busy,
+            )
+        });
         let progress = self.header_progress(busy);
         let Some(trail) = trail else {
             let new = (!busy).then_some(Action::New);
@@ -5268,21 +5698,44 @@ impl State {
         if let Some(progress) = progress {
             row = row.push(progress_indicator(progress));
         }
-        // However long the form, saving it is always in reach. The trail
-        // leads back without saving, so a narrow pane needs no Cancel.
-        if self.draft.is_some() {
-            if !compact {
-                row = row.push(button("Cancel", Action::CancelEdit, !busy));
-            }
-            row = row.push(
-                crate::ui_controls::button::primary("Save")
-                    .on_press_maybe((!busy).then_some(Action::Save)),
-            );
-        }
         widget::container(row)
             .padding([space::S, space::L])
             .width(Length::Fill)
             .into()
+    }
+
+    /// The form's header: the bot's name, and leaving or saving. It stays put
+    /// over the form, so that saving is in reach however long that is.
+    fn draft_header<'a>(&'a self, draft: &'a Draft, busy: bool, width: f32) -> Element<'a, Action> {
+        let mut controls = Vec::with_capacity(4);
+        controls.extend(self.header_progress(busy).map(progress_indicator));
+        controls.push(button("Cancel", Action::CancelEdit, !busy));
+        if draft.offers_enable() {
+            let unread = draft
+                .shown_command(&self.commands)
+                .is_err()
+                .then_some("What its command says has to show first");
+            controls.push(button("Save", Action::Save, !busy));
+            controls.push(explained(
+                crate::ui_controls::button::primary("Save and enable")
+                    .on_press_maybe((!busy && unread.is_none()).then_some(Action::SaveAndEnable)),
+                unread,
+            ));
+        } else {
+            // It is read in a moment, and staying on goes by it.
+            let reading = draft.enabled && draft.reads_command();
+            controls.push(
+                crate::ui_controls::button::primary("Save")
+                    .on_press_maybe((!busy && !reading).then_some(Action::Save))
+                    .into(),
+            );
+        }
+        let top = if width < COMPACT_HEADER_WIDTH {
+            space::M
+        } else {
+            space::XL
+        };
+        page::column(page::title_row(draft.title(), controls), width, top, 0.0).into()
     }
 
     /// What the header says it waits for: the request that keeps the pane
@@ -5417,11 +5870,17 @@ impl State {
             if let Some(limit) = self.edit_limit() {
                 content = content.push(crate::design::caption(limit));
             }
+            if draft.pauses_unread(&self.models, &self.commands) {
+                content = content.push(crate::design::caption(
+                    "Saving pauses it, because what its command says couldn’t be shown.",
+                ));
+            }
             content = content.push(draft.view(
                 &self.models,
                 &self.commands,
                 &self.turned_off,
                 self.steward_queue,
+                calendar,
             ));
         } else {
             if self.run.is_none() {
@@ -5562,15 +6021,11 @@ impl State {
                                 .icon(crate::ui_controls::Icon::Alarm.handle()),
                         )
                     } else {
-                        // Project-agnostic bots work without an open project,
-                        // while built-ins and project-scoped automations need one.
+                        // One without a project can be made while none is
+                        // open; built-ins need one.
                         let placeholder = crate::ui_controls::placeholder("No automations yet")
                             .icon(crate::ui_controls::Icon::Alarm.handle())
-                            .detail(if self.has_targets {
-                                "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed."
-                            } else {
-                                "Create a project-agnostic bot now, or open a project folder to run project-scoped automations and built-ins. Bots keep running while this window is closed."
-                            });
+                            .detail("Run an agent on a schedule, or when something happens, such as a pull request merging. It runs with this window closed too.");
                         Some(if self.has_targets {
                             match removed_builtins.first() {
                                 Some(key) => placeholder.action(
@@ -5933,7 +6388,21 @@ impl State {
         }
         let vertical =
             || cosmic::iced::widget::scrollable::Direction::Vertical(crate::design::scrollbar());
-        let content: Element<'_, Action> = if scrolls {
+        let editing = self.draft.as_ref().filter(|_| self.confirmation.is_none());
+        let content: Element<'_, Action> = if editing.is_some() {
+            // A field Tab reaches below the fold scrolls into view.
+            crate::interaction::overflow_fade_y(
+                crate::interaction::reveal_focus(
+                    widget::scrollable(page::column(content, width, space::L, space::XL))
+                        .id(widget::Id::new("automations.form"))
+                        .direction(vertical())
+                        .class(cosmic::style::iced::Scrollable::Minimal)
+                        .height(Length::Fill)
+                        .width(Length::Fill),
+                ),
+                crate::design::base,
+            )
+        } else if scrolls {
             crate::interaction::overflow_fade_y(
                 widget::scrollable(content.padding(crate::design::with_vertical_rail(
                     cosmic::iced::Padding::from(space::L),
@@ -6034,22 +6503,16 @@ impl State {
         // Its place is kept while there is none: a field typed into beneath it
         // stays the same field as the reason comes and goes.
         let refusal = widget::container(
-            self.draft
-                .as_ref()
-                .filter(|_| self.confirmation.is_none())
+            editing
                 .and_then(|draft| draft.refusal(self.error.as_deref()))
                 .map_or_else(
                     || widget::Space::new().into(),
                     |refusal| {
                         crate::interaction::overflow_fade_y(
-                            widget::scrollable(
-                                widget::container(refusal)
-                                    .padding([space::S, space::L])
-                                    .width(Length::Fill),
-                            )
-                            .direction(vertical())
-                            .class(cosmic::style::iced::Scrollable::Minimal)
-                            .width(Length::Fill),
+                            widget::scrollable(page::column(refusal, width, space::S, 0.0))
+                                .direction(vertical())
+                                .class(cosmic::style::iced::Scrollable::Minimal)
+                                .width(Length::Fill),
                             crate::design::base,
                         )
                     },
@@ -6058,8 +6521,16 @@ impl State {
         .max_height(size.height * STACKED_LIST_SHARE)
         .width(Length::Fill);
         widget::column::with_children(vec![
-            self.header(busy, width),
-            crate::design::horizontal_rule(),
+            match editing {
+                Some(draft) => self.draft_header(draft, busy, width),
+                None => self.header(busy, width),
+            },
+            // The form scrolls away under its header, as a page of Settings
+            // does.
+            match editing {
+                Some(_) => widget::Space::new().into(),
+                None => crate::design::horizontal_rule(),
+            },
             refusal.into(),
             body,
         ])
@@ -6135,6 +6606,11 @@ impl State {
     /// What a draft opened now could run in.
     pub fn targets_for_test(&self) -> &[TargetChoice] {
         &self.targets
+    }
+
+    /// What an open draft can choose its model from.
+    pub fn models_for_test(&self) -> &Models {
+        &self.models
     }
 
     /// The sequence of the request the daemon has yet to answer.

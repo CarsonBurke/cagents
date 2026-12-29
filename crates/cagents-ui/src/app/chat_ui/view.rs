@@ -18,12 +18,13 @@ mod schedule;
 mod task_stops;
 mod transcript_memo;
 mod turn_view;
+pub(in crate::app) use crate::launch_form::effort_label;
 use composer_view::{SessionControls, send_changes_control};
 use model_picker::*;
 pub(super) use model_picker::{
     MODEL_LIST, advertised_default, default_display_parts, model_choice_label,
 };
-pub(in crate::app) use model_picker::{ModelCatalogs, effort_label, resolve_model_label};
+pub(in crate::app) use model_picker::{ModelCatalogs, resolve_model_label};
 use request_plan::*;
 pub(super) use request_view::{RequestCard, RequestSurface, highlighted_answer};
 pub(super) use schedule::{ScheduleStop, stop_prompt};

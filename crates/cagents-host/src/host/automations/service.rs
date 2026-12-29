@@ -559,8 +559,7 @@ pub(super) fn edit(
         let target_changed = !previous_target.matches(&identity);
         definition.visibility = definition.visibility.or(previous.definition.visibility);
         definition.settle_account(Some(&previous.definition));
-        let material = !definition.same_execution_as(&previous.definition)
-            || (definition.saved_as(&previous.definition) && target_changed);
+        let material = definition.needs_consent_again(&previous.definition, target_changed);
         let scope_changed =
             definition.is_project_agnostic() != previous.definition.is_project_agnostic();
         let new_agent = !definition.same_launch_as(&previous.definition)

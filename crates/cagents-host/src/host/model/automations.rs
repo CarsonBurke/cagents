@@ -2847,8 +2847,7 @@ impl Registry {
         // Saving the unchanged target after its directory was replaced is an
         // explicit refresh of that definition; it must pause for new consent.
         // A presentation edit never refreshes filesystem authority.
-        let material = !definition.same_execution_as(&automation.definition)
-            || (definition.saved_as(&automation.definition) && target_changed);
+        let material = definition.needs_consent_again(&automation.definition, target_changed);
         let scope_changed =
             definition.is_project_agnostic() != automation.definition.is_project_agnostic();
         let new_agent = !definition.same_launch_as(&automation.definition)

@@ -50,7 +50,8 @@ impl Draft {
             },
             account_chosen: self.account_chosen,
             target: self
-                .target
+                .working_target()
+                .or(self.target)
                 .and_then(|index| self.targets.get(index))
                 .map(|choice| &choice.target)
                 .filter(|target| can_be_kept(target))
@@ -71,7 +72,7 @@ impl Draft {
             shell: self.shell.text(),
             timeout: self.timeout.clone(),
             pinned: self.pinned,
-            project_agnostic: self.project_agnostic,
+            project_agnostic: self.has_own_folder(),
             extra_triggers: self.extra_triggers.clone(),
             trigger_label: self.trigger_label.clone(),
             trigger_command: self.trigger_command.clone(),
@@ -164,14 +165,17 @@ impl Draft {
         self.timeout = unsent.timeout;
         self.pinned = unsent.pinned;
         self.project_agnostic = unsent.project_agnostic;
+        if self.watches_every_project() {
+            self.in_kept_checkout = !unsent.project_agnostic;
+            if self.in_kept_checkout {
+                self.kept_checkout = self.target;
+            }
+        }
         self.extra_triggers = unsent.extra_triggers;
         self.trigger_label = unsent.trigger_label;
         self.trigger_command = unsent.trigger_command;
         self.trigger_interval = unsent.trigger_interval;
         self.trigger_timeout = unsent.trigger_timeout;
-        self.reveal_hidden_settings();
-        // A new one's name is there too.
-        self.advanced |= self.base.is_none() && !self.name.is_empty();
         self.refresh_timezone_matches();
     }
 }

@@ -20223,6 +20223,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         automation_ui: crate::automation_ui::State::default(),
         bot_inspector: bot_inspector::State::default(),
         automation_accounts: 0,
+        form_models: 0,
         automation_reads_ahead: Default::default(),
         prompt_answering: crate::prompt_answering_ui::State::default(),
         work_ui: crate::work_ui::State::default(),

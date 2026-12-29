@@ -20,7 +20,7 @@ const LABEL_MIN_WIDTH: f32 = 140.0;
 const ROW_LINE_HEIGHT: f32 = design::PRIMARY_CONTROL_SIZE;
 
 pub struct Setting<'a, Message> {
-    label: &'static str,
+    label: Cow<'a, str>,
     detail: Cow<'a, str>,
     control: Element<'a, Message>,
     error: Option<&'a str>,
@@ -34,6 +34,7 @@ pub struct Setting<'a, Message> {
 
 impl<'a, Message: Clone + 'a> Setting<'a, Message> {
     /// Keep the label searchable when the native control already displays it.
+    /// The row is one line tall, unless it is also [`Self::stacked`].
     pub fn label_in_control(mut self) -> Self {
         self.label_in_control = true;
         self
@@ -123,7 +124,7 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
                 design::heading(self.label).into()
             } else {
                 highlighted(
-                    self.label.to_owned(),
+                    self.label.into_owned(),
                     query,
                     design::heading_font(),
                     design::text_heading(),
@@ -243,12 +244,33 @@ fn folded(text: &str) -> String {
     text.to_lowercase().replace('’', "'")
 }
 
+/// The width of a field for a path, an address or another long value.
+pub const TEXT_INPUT_WIDTH: f32 = 240.0;
+/// The width of a field for a number.
+pub const AMOUNT_INPUT_WIDTH: f32 = 72.0;
+
+/// A number typed beside its unit.
+pub fn amount<'a, Message: Clone + 'static>(
+    input: crate::ui_controls::field::TextInput<'a, Message>,
+    unit: &'static str,
+) -> Element<'a, Message> {
+    widget::row::with_children([
+        input.width(Length::Fixed(AMOUNT_INPUT_WIDTH)).into(),
+        design::body(unit).into(),
+    ])
+    .spacing(space::S)
+    .align_y(iced::Alignment::Center)
+    .into()
+}
+
 pub fn field<'a, Message: Clone + 'a>(
-    label: &'static str,
+    label: impl Into<Cow<'a, str>>,
     detail: impl Into<Cow<'a, str>>,
     control: Element<'a, Message>,
 ) -> Setting<'a, Message> {
+    let label = label.into();
     Setting {
+        keywords: label.to_lowercase().replace([' ', '-'], "_"),
         label,
         detail: detail.into(),
         control,
@@ -257,7 +279,6 @@ pub fn field<'a, Message: Clone + 'a>(
         label_in_control: false,
         stacked: false,
         switch: false,
-        keywords: label.to_lowercase().replace([' ', '-'], "_"),
         choices: &[],
     }
 }
@@ -380,6 +401,7 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
                 // it, so the rows of a card keep one rhythm.
                 let line = !self.compact
                     && setting.label_in_control
+                    && !setting.stacked
                     && setting.detail.is_empty()
                     && setting.error.is_none()
                     && setting.warning.is_none();
@@ -639,6 +661,34 @@ mod tests {
                 assert_eq!(named[0].node().toggled(), Some(Toggled::True));
             }
         }
+    }
+
+    #[test]
+    fn a_stacked_control_that_names_itself_keeps_its_own_height() {
+        use iced::advanced::{layout, widget::Tree};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let height = |stacked: bool| {
+            let row = field::<()>(
+                "What it says",
+                "",
+                widget::Space::new().width(1).height(200).into(),
+            )
+            .label_in_control();
+            let row = if stacked { row.stacked() } else { row };
+            let mut card = group("", "", vec![row]).view("", "").unwrap();
+            let mut tree = Tree::new(&card);
+            card.as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 600.0)),
+                )
+                .size()
+                .height
+        };
+        assert!(height(false) < 200.0, "a switch's row is one line tall");
+        assert!(height(true) >= 200.0, "nothing of it is cut off");
     }
 
     #[test]

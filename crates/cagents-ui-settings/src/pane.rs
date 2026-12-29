@@ -11,7 +11,9 @@ use cagents::{
 use cagents_ui_kit::{
     design::{self, space},
     interaction,
-    settings_widgets::{self, Group, Setting, field as setting_field, group as settings_group},
+    settings_widgets::{
+        self, Group, Setting, TEXT_INPUT_WIDTH, field as setting_field, group as settings_group,
+    },
     sidebar,
     ui_controls::{self, Icon, sentence},
     workspace_widget,
@@ -148,10 +150,6 @@ pub struct UpdateFace {
 }
 
 const CONTENT_MAX_WIDTH: f32 = 640.0;
-/// The width of a field for a path, an address or another long value.
-const TEXT_INPUT_WIDTH: f32 = 240.0;
-/// The width of a field for a number.
-const AMOUNT_INPUT_WIDTH: f32 = 72.0;
 
 fn release_notes_button<'a>(url: &str) -> Element<'a, Action> {
     ui_controls::button::quiet("Release notes")
@@ -187,13 +185,10 @@ fn setting_amount<'a>(
     setting_field(
         field.label(),
         detail,
-        widget::row::with_children([
-            text_input(value, field, error, AMOUNT_INPUT_WIDTH).into(),
-            design::body(unit).into(),
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center)
-        .into(),
+        settings_widgets::amount(
+            text_input(value, field, error, settings_widgets::AMOUNT_INPUT_WIDTH),
+            unit,
+        ),
     )
     .error(error)
 }

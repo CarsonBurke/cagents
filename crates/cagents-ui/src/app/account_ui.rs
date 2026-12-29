@@ -1456,6 +1456,11 @@ impl State {
         crate::app::chat_ui::resolve_model_label(provider, model, catalogs)
     }
 
+    /// Which model lists are known, by a number that each change raises.
+    pub(super) fn catalog_version(&self) -> u64 {
+        self.catalog_version
+    }
+
     /// Cached cross-provider model lists for chat transcripts and agent rows.
     pub(super) fn model_catalogs(&self) -> Arc<crate::app::chat_ui::ModelCatalogs> {
         let mut cached = self.shared_catalogs.borrow_mut();

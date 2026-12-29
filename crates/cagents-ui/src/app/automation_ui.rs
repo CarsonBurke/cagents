@@ -684,6 +684,31 @@ impl Cagents {
         }
     }
 
+    /// Offers an open bot or command form the models known now, at the end of
+    /// an update that may have opened it or learned of others, and asks for
+    /// those it hasn't asked for, as a chat's model picker does.
+    pub(super) fn sync_form_models(&mut self) -> Task<Message> {
+        let mut unread = self.commands.pane.models_to_read();
+        unread.extend(self.automation_ui.models_to_read());
+        let version = self.account_ui.catalog_version();
+        if self.form_models != version && self.utility_card(&CardKind::Automations).is_some() {
+            self.form_models = version;
+            let models = self.automation_models();
+            self.automation_ui.set_models(models.clone());
+            self.commands.pane.set_models(models);
+        }
+        let reads: Vec<_> = unread
+            .into_iter()
+            .map(|(provider, account)| {
+                let account = account
+                    .and_then(|id| self.known_account(&id))
+                    .unwrap_or_else(|| self.default_account(provider));
+                self.read_account_models(account)
+            })
+            .collect();
+        Task::batch(reads)
+    }
+
     /// Everything a draft about to open copies its choices from.
     pub(super) fn refresh_automation_choices(&mut self) {
         let mut targets = Vec::new();
@@ -811,7 +836,7 @@ impl Cagents {
         } else {
             Task::none()
         };
-        let sends = matches!(action, Action::Save);
+        let sends = matches!(action, Action::Save | Action::SaveAndEnable);
         let task = self.apply_automation_ui(action, None, None);
         if sends {
             self.save_unsent_text();
@@ -833,6 +858,27 @@ impl Cagents {
             self.automation_ui.set_session_titles(titles);
         }
         Task::batch([task, answering, self.save_unsent_text_soon()])
+    }
+
+    /// Reads the saved command that the automation form open here shows the
+    /// text of, unless it has it.
+    pub(super) fn read_automation_command(&mut self) -> Task<Message> {
+        use crate::commands::{Request, Response};
+        let Some(id) = self.automation_ui.command_to_read() else {
+            return Task::none();
+        };
+        super::command_ui::send(Request::Show { id }).map(move |result| {
+            let result = match result {
+                Ok(Response::Command(command)) => Ok(*command),
+                Ok(Response::Refused(error)) => Err(error.to_string()),
+                Ok(_) => Err("The background service answered with something else".into()),
+                Err(failure) => Err(failure.to_string()),
+            };
+            cosmic::Action::App(Message::AutomationUi(Action::CommandRead {
+                id,
+                result: Arc::new(result),
+            }))
+        })
     }
 
     /// Applies a daemon's reply. One that shows a run on an account added
@@ -917,6 +963,7 @@ impl Cagents {
             _ => None,
         };
         let effect = self.automation_ui.update(action);
+        let reads_command = self.read_automation_command();
         if let Some(selected) = self.automation_ui.selected_automation() {
             self.bot_inspector
                 .cache
@@ -1094,9 +1141,9 @@ impl Cagents {
                     self.synchronize_workspace_scroll(),
                 ])
             };
-            Task::batch([focus, task, refresh_inspector])
+            Task::batch([focus, task, refresh_inspector, reads_command])
         } else {
-            Task::batch([task, next_focus, refresh_inspector])
+            Task::batch([task, next_focus, refresh_inspector, reads_command])
         }
     }
 

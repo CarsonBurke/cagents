@@ -183,7 +183,11 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([reread, self.command_pane_effect(effect)])
+                Task::batch([
+                    reread,
+                    self.command_pane_effect(effect),
+                    self.read_automation_command(),
+                ])
             }
             Action::Users(read, _) if read != self.commands.users_read => Task::none(),
             Action::Users(_, result) => {
