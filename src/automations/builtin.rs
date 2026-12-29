@@ -261,7 +261,7 @@ fn same_apart_from_triggers(default: &Definition, definition: &Definition) -> bo
 /// triggers the latest default can't have.
 ///
 /// One whose triggers the person changed doesn't take a default whose agent may
-/// do something else, as the Permission reviewer's third version may: they
+/// do something else, as the Permission reviewer's may since version 3: they
 /// chose those triggers for what it could do then. It goes on as it is.
 pub fn upgraded(definition: &Definition) -> Option<Definition> {
     let reference = definition.builtin.as_ref()?;
@@ -306,31 +306,42 @@ fn follow(definition: &Definition, mut upgraded: Definition) -> Option<Definitio
 }
 
 /// Whether `definition` answers prompts by the rules of its own default, which
-/// it has or is about to take: the Permission reviewer nobody edited.
+/// it has or is about to take: the Permission reviewer nobody edited, but
+/// maybe for what starts it.
 pub fn brings_rules(definition: &Definition) -> bool {
     let reviews = definition
         .builtin
         .as_ref()
         .is_some_and(|reference| reference.key == PERMISSION_REVIEWER);
-    reviews && unedited(definition)
+    let current = || {
+        let newest = default(PERMISSION_REVIEWER, definition.agent.target.clone());
+        newest.is_some_and(|newest| {
+            newest.builtin == definition.builtin && same_apart_from_triggers(&newest, definition)
+        })
+    };
+    reviews && (current() || upgraded(definition).is_some())
 }
 
 /// Whether an upgrade from `saved` to `definition` leaves it on, though the
 /// person hasn't agreed to what it may do now: only that of a Permission
-/// reviewer they never edited, its triggers included, from an earlier version
-/// to version 4, which runs with full access, as from version 3. Any other
-/// upgrade that changes what a built-in may do turns it off until they turn it
-/// on again.
+/// reviewer they never edited, from an earlier version to version 4. If they
+/// changed its triggers, only from version 3, which ran with the same full
+/// access. Any other upgrade that changes what a built-in may do turns it off
+/// until they turn it on again.
 pub fn stays_on(saved: &Definition, definition: &Definition) -> bool {
     let at = |definition: &Definition| {
+        let default = began_as(definition)?;
         let reference = definition.builtin.as_ref()?;
-        (reference.key == PERMISSION_REVIEWER && unedited(definition)).then_some(reference.version)
+        (reference.key == PERMISSION_REVIEWER && same_apart_from_triggers(&default, definition))
+            .then_some(reference.version)
     };
     matches!(at(saved), Some(1..=3))
         && at(definition) == Some(4)
         && saved.agent.account == definition.agent.account
         && saved.agent.target == definition.agent.target
+        && saved.when == definition.when
         && saved.bot == definition.bot
+        && (unedited(saved) || saved.agent.permission_mode == definition.agent.permission_mode)
 }
 
 /// Whether a built-in at `reference` that reuses its agent (`reusing`) for
@@ -500,9 +511,9 @@ mod tests {
         })
     }
 
-    /// The first reviewer in each way its triggers can be changed.
-    fn changed_triggers() -> [Definition; 3] {
-        let first = || default_at(PERMISSION_REVIEWER, 1, target()).unwrap();
+    /// The reviewer at `version` in each way its triggers can be changed.
+    fn changed_triggers(version: u32) -> [Definition; 3] {
+        let first = || default_at(PERMISSION_REVIEWER, version, target()).unwrap();
         let mut more = first();
         more.bot.pinned = true;
         more.add_trigger(schedule()).unwrap();
@@ -519,9 +530,9 @@ mod tests {
 
     #[test]
     fn changed_triggers_stay_the_persons_while_the_rest_follows_new_versions() {
-        let mut later = default_at(PERMISSION_REVIEWER, 3, target()).unwrap();
+        let mut later = default(PERMISSION_REVIEWER, target()).unwrap();
         later.agent.permission_mode = Some(ONLY_READS.into());
-        for changed in changed_triggers() {
+        for changed in changed_triggers(1) {
             assert!(!unedited(&changed), "the default can be restored");
             let next = follow(&changed, later.clone()).unwrap();
             assert_eq!(next.when, changed.when);
@@ -536,11 +547,36 @@ mod tests {
         }
     }
 
-    /// Version 3 has full access, which nobody agreed to for other triggers.
+    /// Later versions have full access, which nobody agreed to for other
+    /// triggers.
     #[test]
     fn a_reviewer_with_changed_triggers_keeps_only_reading() {
-        for changed in changed_triggers() {
+        for changed in changed_triggers(1) {
             assert_eq!(upgraded(&changed), None);
+            assert!(!brings_rules(&changed));
+        }
+    }
+
+    /// Version 3 had full access already, so version 4 only tells it more.
+    #[test]
+    fn a_third_reviewer_with_changed_triggers_takes_the_fourth_and_stays_on() {
+        let fourth = default(PERMISSION_REVIEWER, target()).unwrap();
+        for changed in changed_triggers(3) {
+            assert!(brings_rules(&changed));
+            let next = upgraded(&changed).unwrap();
+            assert_eq!(next.builtin, fourth.builtin);
+            assert_eq!(next.prompt, fourth.prompt);
+            assert_eq!(next.agent, changed.agent);
+            assert_eq!(next.when, changed.when);
+            assert_eq!(next.bot, changed.bot);
+            assert!(stays_on(&changed, &next));
+            assert!(brings_rules(&next));
+            // Not with the triggers it came with, nor for more than it could do.
+            assert!(!stays_on(&changed, &fourth));
+            let mut reads = changed;
+            reads.agent.permission_mode = Some(ONLY_READS.into());
+            assert_eq!(upgraded(&reads), None);
+            assert!(!stays_on(&reads, &next));
         }
     }
 

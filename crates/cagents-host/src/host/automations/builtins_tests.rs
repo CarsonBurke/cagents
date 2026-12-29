@@ -397,12 +397,12 @@ fn the_reviewers_reuse_time_carries_over_when_added_or_brought_up_to_date() {
 
 /// The Permission reviewer of cagents 0.2.24 in `host`, its second version, on
 /// as it came.
-fn second_reviewer(host: &SharedHost) -> crate::automations::Automation {
+fn reviewer_at(host: &SharedHost, version: u32) -> crate::automations::Automation {
     let registry = agent_execution::registry(host).unwrap();
     let project = registry.lock().unwrap().projects().unwrap().remove(0);
     let target = service::project_target(project.repository);
-    let second = builtin::default_at(PERMISSION_REVIEWER, 2, target).unwrap();
-    let (definition, identity) = service::prepare_builtin(host, second, None).unwrap();
+    let earlier = builtin::default_at(PERMISSION_REVIEWER, version, target).unwrap();
+    let (definition, identity) = service::prepare_builtin(host, earlier, None).unwrap();
     let on = Legacy {
         enabled: true,
         ..Default::default()
@@ -432,12 +432,15 @@ fn changed_by_the_person(
         .unwrap()
 }
 
-/// The third version has full access. One whose triggers the person changed
+/// From the third version on it has full access. An earlier one whose triggers the person changed
 /// isn't given that, nor turned off: it goes on as it was, by the rules it had.
 #[test]
 fn an_update_leaves_a_reviewer_with_changed_triggers_on_and_only_reading() {
     use crate::{
-        automations::{PromptScope, When, prompts::FORMER_RULES, prompts::FORMER_RULES_KEY},
+        automations::{
+            PromptScope, When,
+            prompts::{FORMER_RULES, FORMER_RULES_KEY, FORMER_TASK_RULES, FORMER_TASK_RULES_KEY},
+        },
         host::agent_execution::tests::{fixture, isolated},
     };
     if isolated(
@@ -448,7 +451,7 @@ fn an_update_leaves_a_reviewer_with_changed_triggers_on_and_only_reading() {
         return;
     }
     let (host, _, path) = fixture();
-    second_reviewer(&host);
+    reviewer_at(&host, 2);
     let before = changed_by_the_person(&host, |definition| {
         let scope = PromptScope::Project;
         definition
@@ -457,30 +460,73 @@ fn an_update_leaves_a_reviewer_with_changed_triggers_on_and_only_reading() {
     });
     // Whatever kept the rules from it, it isn't brought up to date instead.
     let database = Connection::open(crate::secure_file::sqlite_path(&path)).unwrap();
-    database
-        .execute(
-            "INSERT INTO automation_builtins_added(key, added_ms) VALUES (?1, 1)",
-            [FORMER_RULES_KEY],
-        )
-        .unwrap();
+    for key in [FORMER_RULES_KEY, FORMER_TASK_RULES_KEY] {
+        database
+            .execute(
+                "INSERT INTO automation_builtins_added(key, added_ms) VALUES (?1, 1)",
+                [key],
+            )
+            .unwrap();
+    }
     assert!(seed_from(&host, None));
     assert_eq!(reviewer(&host), before);
 
     database
         .execute(
-            "DELETE FROM automation_builtins_added WHERE key = ?1",
-            [FORMER_RULES_KEY],
+            "DELETE FROM automation_builtins_added WHERE key IN (?1, ?2)",
+            [FORMER_RULES_KEY, FORMER_TASK_RULES_KEY],
         )
         .unwrap();
     assert!(seed_from(&host, None));
     let after = reviewer(&host);
     assert!(after.enabled);
     let mut expected = before.definition;
-    expected.prompt = format!("{}\n\n{FORMER_RULES}", expected.prompt.trim_end());
+    expected.prompt = format!(
+        "{}\n\n{FORMER_RULES}\n\n{FORMER_TASK_RULES}",
+        expected.prompt.trim_end()
+    );
     assert_eq!(after.definition, expected, "nothing else of it changed");
     assert_eq!(
         after.definition.agent.permission_mode.as_deref(),
         Some("never/read-only")
+    );
+    assert!(seed_from(&host, None));
+    assert_eq!(reviewer(&host), after);
+}
+
+/// The third version had full access already, so one with another trigger takes
+/// the fourth's instructions, with nothing added to them, and stays on.
+#[test]
+fn an_update_keeps_a_third_reviewer_with_an_added_trigger_on() {
+    use crate::{
+        automations::When,
+        host::agent_execution::tests::{fixture, isolated},
+    };
+    if isolated(
+        "host::automations::builtins::tests::an_update_keeps_a_third_reviewer_with_an_added_trigger_on",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, _) = fixture();
+    reviewer_at(&host, 3);
+    let before = changed_by_the_person(&host, |definition| {
+        definition
+            .add_trigger(When::External { label: None })
+            .unwrap();
+    });
+    assert!(seed_from(&host, None));
+    let after = reviewer(&host);
+    assert!(after.enabled);
+    let target = before.definition.agent.target.clone();
+    let mut expected = builtin::default(PERMISSION_REVIEWER, target).unwrap();
+    expected.agent.account = before.definition.agent.account.clone();
+    expected.bot = before.definition.bot.clone();
+    assert_eq!(after.definition, expected);
+    assert_eq!(
+        after.definition.agent.permission_mode,
+        before.definition.agent.permission_mode
     );
     assert!(seed_from(&host, None));
     assert_eq!(reviewer(&host), after);
@@ -501,7 +547,7 @@ fn an_update_leaves_a_reviewer_on_whose_added_trigger_was_removed() {
         return;
     }
     let (host, _, _) = fixture();
-    second_reviewer(&host);
+    reviewer_at(&host, 2);
     let mut added = None;
     changed_by_the_person(&host, |definition| {
         added = Some(
@@ -517,7 +563,7 @@ fn an_update_leaves_a_reviewer_on_whose_added_trigger_was_removed() {
     assert!(seed_from(&host, None));
     let after = reviewer(&host);
     assert!(after.enabled);
-    assert_eq!(after.definition.builtin.as_ref().unwrap().version, 3);
+    assert_eq!(after.definition.builtin.as_ref().unwrap().version, 4);
     assert_eq!(after.definition.bot, before.definition.bot);
     assert!(builtin::unedited(&after.definition));
 }
