@@ -212,6 +212,8 @@ impl cosmic::Application for Window {
             iced::Subscription::run_with(self.watch_attempt, watch_progress),
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Window(iced::window::Event::Focused) => Some(Message::GainedFocus),
+                // This window only follows the update, which goes on.
+                iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::Close),
                 _ => None,
             }),
         ])

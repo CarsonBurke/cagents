@@ -108,6 +108,11 @@ impl Application for DaemonStop {
     fn core_mut(&mut self) -> &mut Core {
         &mut self.core
     }
+    // Closing answers the question with no, and waits for a stop under way, as
+    // Cancel does: the tray reports how that ended.
+    fn on_app_exit(&mut self) -> Option<StopMessage> {
+        Some(StopMessage::Cancel)
+    }
     fn on_close_requested(&self, _: window::Id) -> Option<StopMessage> {
         Some(StopMessage::Cancel)
     }
@@ -233,6 +238,7 @@ impl Application for DaemonStop {
     fn subscription(&self) -> Subscription<StopMessage> {
         event::listen_with(|event, _, _| match event {
             iced::Event::Keyboard(event) => Some(StopMessage::Key(event)),
+            iced::Event::Window(window::Event::CloseRequested) => Some(StopMessage::Cancel),
             _ => None,
         })
     }
@@ -558,6 +564,18 @@ mod tests {
         }
         let _unpolled = app.update(StopMessage::Refresh);
         assert!(app.pending, "Refresh can be asked again");
+    }
+
+    #[test]
+    fn closing_the_dialog_never_confirms_and_waits_for_a_stop_under_way() {
+        let mut app = confirmation(3);
+        let Some(close @ StopMessage::Cancel) = app.on_app_exit() else {
+            panic!("the title bar's button answers with Cancel");
+        };
+        let _unpolled = app.update(StopMessage::Confirm);
+        let waits = app.update(close);
+        assert_eq!(waits.units(), 0, "the dialog stays to report the stop");
+        assert!(app.pending);
     }
 
     #[test]
