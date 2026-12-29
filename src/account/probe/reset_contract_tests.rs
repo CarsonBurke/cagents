@@ -1151,3 +1151,148 @@ fn change_state(root: &Path, provider: &str, change: impl FnOnce(&mut Value)) {
         .unwrap();
     }
 }
+
+/// Records that come to agree drop what settled them. When they differ
+/// again, the service says whose the credentials are, so a login it confirms
+/// keeps its resets and one it doesn't stays in conflict.
+#[cfg_attr(not(debug_assertions), ignore = "reset fixtures need debug assertions")]
+#[tokio::test]
+async fn the_service_settles_records_that_disagree_again() {
+    use super::super::cache::Settled;
+    let Some(root) = fake_providers("the_service_settles_records_that_disagree_again").await else {
+        return;
+    };
+    const ME: &str = "fixture@example.test";
+    const OTHER: &str = "other@example.test";
+    let claude = Account::system(Provider::Claude);
+    let key = claude.cache_key().unwrap();
+    let cache = Cache::at(root.join("dispute-cache"));
+    let second = root.join("second-record");
+    std::fs::create_dir(&second).unwrap();
+    std::fs::write(second.join(".claude.json"), "{}").unwrap();
+    let second_names =
+        |email: &str| std::fs::write(second.join("fixture-auth-email"), email).unwrap();
+    let service_names = |email: &str| {
+        change_state(&root, "claude", |state| {
+            state["profile"]["account"]["email"] = json!(email);
+        });
+    };
+    let service_refuses = |reads: Value| {
+        change_state(&root, "claude", |state| state["refused_reads"] = reads);
+    };
+    let read = || async {
+        match run_forced(
+            claude.clone(),
+            Some(cache.clone()),
+            Reuse::Refresh,
+            Some(second.clone()),
+            TIMEOUT,
+        )
+        .await
+        {
+            Outcome::Answered {
+                identity: Some(identity),
+                snapshot,
+                ..
+            } => {
+                assert!(!snapshot.resets.is_empty());
+                identity
+            }
+            outcome => panic!("fake Claude usage read failed: {outcome:?}"),
+        }
+    };
+    let settled_at = || match cache.settled(&key) {
+        Some(Settled::Reported {
+            reported,
+            other,
+            checked_at,
+        }) => {
+            assert_eq!((reported.as_str(), other.as_str()), (ME, OTHER));
+            Some(checked_at)
+        }
+        None => None,
+        settled => panic!("unexpected settlement: {settled:?}"),
+    };
+    let last_checked = |checked_at: u64| {
+        let settled = Settled::Reported {
+            reported: ME.into(),
+            other: OTHER.into(),
+            checked_at,
+        };
+        cache.settle(&key, Some(settled)).unwrap();
+    };
+
+    second_names(OTHER);
+    assert_eq!(read().await.disputed_by, None);
+    assert!(settled_at().is_some());
+
+    second_names(ME);
+    assert_eq!(read().await.disputed_by, None);
+    assert_eq!(settled_at(), None);
+
+    // Nobody can say: the disagreement is shown.
+    second_names(OTHER);
+    service_refuses(json!(["profile"]));
+    assert_eq!(read().await.disputed_by.as_deref(), Some(OTHER));
+    assert_eq!(settled_at(), None);
+    service_refuses(json!([]));
+
+    // The credentials are the other login's: a conflict, and no reset.
+    service_names(OTHER);
+    let disputed = read().await;
+    assert_eq!(disputed.disputed_by.as_deref(), Some(OTHER));
+    assert!(!super::super::resets::may_act_for(
+        Some(&disputed),
+        Some(&disputed)
+    ));
+    assert_eq!(settled_at(), None);
+
+    // Confirmed again, without anyone signing in.
+    service_names(ME);
+    let confirmed = read().await;
+    assert!(super::super::resets::may_act_for(
+        Some(&confirmed),
+        identity(ME).as_ref()
+    ));
+    let first = settled_at().unwrap();
+
+    // Settled recently, the pair is not asked about again.
+    service_names(OTHER);
+    assert_eq!(read().await.disputed_by, None);
+    assert_eq!(settled_at(), Some(first));
+
+    // Settled long ago, it is, and stands while the service can't say.
+    last_checked(1);
+    service_refuses(json!(["profile"]));
+    assert_eq!(read().await.disputed_by, None);
+    assert_eq!(settled_at(), Some(1));
+    service_refuses(json!([]));
+    assert_eq!(read().await.disputed_by.as_deref(), Some(OTHER));
+    assert_eq!(settled_at(), None);
+    last_checked(1);
+    service_names(ME);
+    assert_eq!(read().await.disputed_by, None);
+    assert!(settled_at().unwrap() >= first);
+}
+
+/// A sign-in that finishes while the service is asked still settles the
+/// check that follows it.
+#[test]
+fn a_confirmed_login_leaves_a_newer_sign_in_on_record() {
+    use super::super::cache::Settled;
+    let directory = tempfile::tempdir().unwrap();
+    let cache = Cache::at(directory.path().join("cache"));
+    let signed_in = Some(Settled::SignedIn { at: 5 });
+    cache.settle("system", signed_in.clone()).unwrap();
+    for confirmed in [true, false] {
+        record_answer(
+            &cache,
+            "system",
+            &identity("me@example.test").unwrap(),
+            "other@example.test".into(),
+            confirmed,
+            9,
+        );
+        assert_eq!(cache.settled("system"), signed_in);
+    }
+}

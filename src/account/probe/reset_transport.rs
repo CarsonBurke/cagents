@@ -512,6 +512,20 @@ impl Client {
         self.verified_profile(expected).await.map(|_| ())
     }
 
+    /// Whose the frozen bearer is, against `reported`: `Some(true)` where the
+    /// service names that login, `Some(false)` where it names another
+    /// address, and `None` where it said neither.
+    pub(super) async fn belongs_to(&self, reported: &Identity) -> Option<bool> {
+        let profile = self.request("GET", "/api/oauth/profile", None).await.ok()?;
+        if self.verify_profile(&profile, reported).is_ok() {
+            return Some(true);
+        }
+        let named = profile_email(&profile).map(str::trim)?;
+        let expected = reported.email.as_deref()?.trim();
+        // An organization that differs, renamed perhaps, isn't another login.
+        (!named.is_empty() && !named.eq_ignore_ascii_case(expected)).then_some(false)
+    }
+
     /// Optional display metadata is fetched once per login, separately from
     /// the usage cadence. Consume verification never uses this display cache.
     pub(super) async fn plan(
@@ -654,10 +668,7 @@ impl Client {
     }
 
     fn verify_profile(&self, profile: &Value, expected: &Identity) -> Result<(), String> {
-        let email = profile["account"]["email"]
-            .as_str()
-            .or_else(|| profile["account"]["email_address"].as_str());
-        if email
+        if profile_email(profile)
             .zip(expected.email.as_deref())
             .is_none_or(|(actual, expected)| {
                 actual.trim().is_empty() || !actual.trim().eq_ignore_ascii_case(expected.trim())
@@ -775,6 +786,13 @@ write-out = "\n%{{http_code}} %{{exitcode}}"
         group.finish().await;
         result
     }
+}
+
+fn profile_email(profile: &Value) -> Option<&str> {
+    let account = &profile["account"];
+    account["email"]
+        .as_str()
+        .or_else(|| account["email_address"].as_str())
 }
 
 /// Claude Code's own agent. The server offers reset grants only to the

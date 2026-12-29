@@ -376,6 +376,10 @@ def server(root):
             if self.path == "/api/oauth/profile":
                 with state_file(home, readonly=True) as state:
                     profile = copy.deepcopy(state.get("profile", profile_seed()))
+                    refused = "profile" in state.get("refused_reads", ())
+                if refused:
+                    self.response(429, {"error": "fixture is limiting this read"})
+                    return
                 self.response(200, profile)
                 return
             if self.path.split("?", 1)[0] != "/api/oauth/usage":

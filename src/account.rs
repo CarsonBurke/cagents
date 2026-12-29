@@ -1147,10 +1147,10 @@ pub struct Identity {
     /// apart from its credentials, and `claude auth status` reports that
     /// record without asking the service. One set of credentials can therefore be
     /// described by two records naming two logins (see
-    /// [`Account::launch_home`]); nothing a probe can read without a token
-    /// says which is right, so the probe reports both rather than vouch for
-    /// either. Only the system account's default home can have a second
-    /// record.
+    /// [`Account::launch_home`]). The probe asks the service whose they are,
+    /// and where it doesn't confirm the reported login, reports both rather
+    /// than vouch for either. Only the system account's default home can have
+    /// a second record.
     pub disputed_by: Option<String>,
 }
 

@@ -198,6 +198,12 @@ impl RecordedLogin {
 #[cfg(any(feature = "ui", feature = "host"))]
 pub const SIGN_IN_SETTLES_FOR: u64 = 10 * 60 * 1000;
 
+/// How long, in milliseconds, a settled disagreement stands before the
+/// service is asked again whose the credentials are. It outlasts this while
+/// the service can't say: only another login's credentials undo it.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub const SETTLED_FOR: u64 = 24 * 60 * 60 * 1000;
+
 /// What a probe reports of the system login's two records, and how the
 /// settlement recorded for them changes: `reported` is the record the CLI
 /// read, `other` what the second record names, `previous` the identity the
@@ -210,6 +216,7 @@ pub const SIGN_IN_SETTLES_FOR: u64 = 10 * 60 * 1000;
 /// record has changed login since the last probe while the other stayed as
 /// it was. Only signing in rewrites the login a record names. A record that
 /// cannot be read settles nothing, and leaves what the last probe reported.
+/// What this leaves disputed, the probe asks the service about.
 ///
 /// The second element is `None` to leave the settlement as it is, or the
 /// settlement to record in its place.
@@ -236,7 +243,9 @@ pub fn settle_dispute(
                 .and_then(|previous| previous.disputed_by.clone());
             return (shown, None);
         }
-        // The records agree: nothing is left to settle.
+        // The records agree: nothing is left to settle. Should they differ
+        // again, one was rewritten since, perhaps the other one, so what was
+        // settled before says nothing of it. The probe asks the service.
         RecordedLogin::Login(_) | RecordedLogin::Nobody => {
             return (None, settled.is_some().then_some(None));
         }
@@ -244,6 +253,7 @@ pub fn settle_dispute(
     let settle = Some(Some(Settled::Reported {
         reported: email.trim().to_owned(),
         other: other.clone(),
+        checked_at: now,
     }));
     let (known_other, expired) = match settled {
         Some(Settled::SignedIn { at }) => {
@@ -257,6 +267,7 @@ pub fn settle_dispute(
         Some(Settled::Reported {
             reported: settled_reported,
             other: settled_other,
+            ..
         }) => {
             if same(settled_reported, email) && same(settled_other, &other) {
                 return (None, None);
@@ -1186,6 +1197,7 @@ mod tests {
         let settled = Settled::Reported {
             reported: "me@example.com".into(),
             other: "other@example.com".into(),
+            checked_at: NOW,
         };
         // First seen: reported, and nothing recorded.
         assert_eq!(decide(&me, other(), None, None), (shown(), None));
@@ -1231,6 +1243,7 @@ mod tests {
         let after_settling = Settled::Reported {
             reported: "old@example.com".into(),
             other: "other@example.com".into(),
+            checked_at: NOW,
         };
         assert_eq!(
             decide(
