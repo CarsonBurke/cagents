@@ -663,6 +663,15 @@ struct StoredPeer {
 }
 
 impl StoredPeer {
+    /// The label its link gave it, unless that names nothing.
+    fn name(&self) -> &str {
+        if self.label.chars().any(char::is_alphanumeric) {
+            &self.label
+        } else {
+            ANOTHER_COMPUTER
+        }
+    }
+
     /// Those of `deciders` whose choice already ended here.
     fn ended(&self, deciders: &[Decider]) -> Vec<uuid::Uuid> {
         let ended = deciders
@@ -1120,8 +1129,7 @@ pub(in crate::host) fn computer_at(path: &Path, peer: uuid::Uuid) -> String {
     let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
     Store::load(path)
         .ok()
-        .and_then(|store| store.peer(peer).map(|stored| stored.label.clone()))
-        .filter(|label| label.chars().any(char::is_alphanumeric))
+        .and_then(|store| store.peer(peer).map(|stored| stored.name().to_owned()))
         .unwrap_or_else(|| ANOTHER_COMPUTER.to_owned())
 }
 
@@ -1179,11 +1187,11 @@ pub(in crate::host) fn answerers() -> Result<Vec<Answerer>, ProtocolError> {
     let answers = peers.filter(|stored| !stored.prompt_deciders.is_empty());
     Ok(answers
         .map(|stored| {
-            let deciders = stored.prompt_deciders.into_iter();
+            let deciders = stored.prompt_deciders.iter();
             Answerer {
                 peer: stored.peer,
-                computer: stored.label,
-                automations: deciders.map(|decider| decider.name).collect(),
+                computer: stored.name().to_owned(),
+                automations: deciders.map(|decider| decider.name.clone()).collect(),
             }
         })
         .collect())

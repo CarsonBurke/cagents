@@ -5,7 +5,7 @@ use crate::{
     agent_execution::{Authority, Destination, Lineage, Submit},
     automations::{
         PromptScope, When,
-        prompts::{Verdict, VerdictKind},
+        prompts::{Verdict, VerdictKind, remote::Answering},
     },
     device_trust::{LinkKey, Relay, Request as Trust, relay_proof},
     host::{
@@ -15,6 +15,7 @@ use crate::{
         automations::prompts::{Handle, Inner, Sending},
         sandbox_approvals::{SandboxApprovals, SandboxRequest},
     },
+    terminal_ipc::named::DeviceAnswerers,
 };
 
 const MODULE: &str = "host::automations::prompts::remote::tests";
@@ -979,7 +980,17 @@ fn a_computer_stopped_here_stays_stopped_until_it_is_chosen_again() {
     let allowed = trust::prompt_deciders(device.laptop).unwrap().unwrap();
     let stopped = allowed[0].clone();
 
-    // It can't stop or start anyone over the connection it relays with.
+    // It can't list, stop or start anyone over the connection it relays with.
+    for request in [
+        Answering::Read,
+        Answering::Stop {
+            peer: device.laptop,
+        },
+    ] {
+        let asked =
+            crate::host::client::ask_fixture(&device.host, CLIENT, DeviceAnswerers(request));
+        denied_to(asked.unwrap_err());
+    }
     denied_to(stop(&device.host, CLIENT, device.laptop).unwrap_err());
     std::thread::scope(|scope| {
         let watching = scope.spawn(|| {
@@ -1022,6 +1033,41 @@ fn a_computer_stopped_here_stays_stopped_until_it_is_chosen_again() {
     // Stopping one that isn't linked, or again, changes nothing.
     stop(&device.host, PERSON, device.laptop).unwrap();
     stop(&device.host, PERSON, Uuid::new_v4()).unwrap();
+}
+
+/// A stop that was confirmed is one no answer lands after. It takes effect
+/// before it is confirmed, and another computer's answers don't hold it up.
+#[test]
+fn a_stop_waits_for_an_answer_being_handed_over() {
+    if isolated(&format!(
+        "{MODULE}::a_stop_waits_for_an_answer_being_handed_over"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, _) = Device::asking();
+    let offers = device.host.services().prompt_offers();
+    let _others = offers.hand_over(Uuid::new_v4());
+    let handing = offers.hand_over(device.laptop);
+    std::thread::scope(|scope| {
+        let stopping = scope.spawn(|| stop(&device.host, PERSON, device.laptop).unwrap());
+        eventually(
+            || trust::answerers().unwrap().is_empty(),
+            "the stop waited before it took effect",
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!stopping.is_finished());
+        drop(handing);
+        stopping.join().unwrap();
+    });
+    // Nothing is left counted.
+    let approval = Request::Watch {
+        by: reviewer().automation,
+        seen: None,
+    };
+    assert_eq!(device.serve(approval), Reply::NotAllowed);
+    assert_eq!(offers.handing.lock().unwrap().len(), 1);
 }
 
 /// The person can stop it at any moment, and each part looks again before it

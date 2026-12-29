@@ -700,14 +700,13 @@ cagents device answering                 # who answers here, and with which bots
 cagents device answering --stop desktop  # by the name or ID in that list
 ```
 
-In the app, **Settings → Chats** lists them under **Computers that answer
-permission prompts**, each with **Stop**. A window that works with a device lists
-that device's.
-
-It takes effect at once, also while that computer is off or can't be reached, and
-an answer on its way is refused. Only you can stop one: an agent is refused,
+It takes effect at once, also while that computer is off or can't be reached. An
+answer on its way is refused. One that is just being given still counts, and the
+stop is confirmed only after it. Only you can stop one: an agent is refused,
 whatever its approvals. The computer can't turn itself back on. You let it answer
-again there, by choosing this device for the bot once more. Prompts that waited until then stay yours to answer.
+again there, by choosing this device for the bot once more. Prompts that waited
+until then stay yours to answer. If you go back to a cagents too old for this, it
+can forget the stop.
 
 This says who may answer. It is no protection from a computer you no longer trust,
 since a link runs over your SSH login. For that, remove its key from this

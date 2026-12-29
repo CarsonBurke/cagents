@@ -81,18 +81,8 @@ pub(super) fn serve(
         return false;
     }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
-    if host.peers().relays(client_id) && !relays(&frame, capability) {
-        return push_error(
-            delivery,
-            host,
-            frame.request_id,
-            ProtocolError::new(
-                ProtocolErrorCode::PermissionDenied,
-                "This connection relays a linked computer's mail and answers to prompts, and may do nothing else",
-                false,
-            ),
-        )
-        .is_ok();
+    if let Err(error) = admit_relay(host, client_id, &frame, capability) {
+        return push_error(delivery, host, frame.request_id, error).is_ok();
     }
     let entered = Instant::now();
     let taking_up = host.lifecycle().taking_up();
@@ -217,6 +207,48 @@ pub(super) fn serve(
     }
     let lapsed = peer_request.is_some_and(super::super::device_trust::InFlightRequest::finish);
     keep_open && !lapsed
+}
+
+/// Refuses a connection that relays a linked computer's mail all but what
+/// [`relays`] lets it ask.
+fn admit_relay(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    capability: Option<crate::terminal_ipc::capabilities::Capability>,
+) -> Result<(), ProtocolError> {
+    if host.peers().relays(client_id) && !relays(frame, capability) {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            "This connection relays a linked computer's mail and answers to prompts, and may do nothing else",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+/// What the daemon answers `client_id` that asks for `operation`.
+#[cfg(test)]
+pub(in crate::host) fn ask_fixture<O: Operation>(
+    host: &SharedHost,
+    client_id: ClientId,
+    operation: O,
+) -> Result<O::Reply, ProtocolError> {
+    let proof = current_proof(host);
+    let frame = NamedEnvelope::new(PROTOCOL_VERSION, 1, proof.clone(), O::CAPABILITY, operation);
+    let frame = frame.unwrap();
+    let negotiated = Capabilities::supported();
+    let capability = frame.capability().filter(|&name| negotiated.contains(name));
+    admit_relay(host, client_id, &frame, capability)?;
+    let (stream, _client) = UnixStream::pair().unwrap();
+    let request = RequestMeta {
+        negotiated,
+        entered: Instant::now(),
+    };
+    let (reply, _) = dispatch(
+        host, client_id, &stream, &frame, &proof, request, &mut None, &mut None,
+    )?;
+    Ok(reply.decode_payload().unwrap())
 }
 
 /// Whether a connection that relays a linked computer's mail may ask this: it

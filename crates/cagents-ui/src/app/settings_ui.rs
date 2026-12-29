@@ -26,7 +26,6 @@ pub(super) struct State {
     /// it works with this computer, whose settings hold them.
     pub(super) device_trust: Option<device_project_trust::State>,
     pub(super) project_trust: chat_ui::TrustAnswers,
-    pub(super) answerers: answerers_ui::State,
 }
 
 impl State {
@@ -47,7 +46,6 @@ impl State {
             reset_keyboard_nav: None,
             device_trust: None,
             project_trust: Default::default(),
-            answerers: Default::default(),
         }
     }
 
@@ -754,7 +752,6 @@ impl Cagents {
                     .map(|provider| (provider, self.account_ui.provider_settings_status(provider)))
                     .collect(),
                 project_trust: self.project_trust(),
-                answerers: self.answerers(),
                 trust_unreadable: self.trust_unreadable(),
                 updates: self.update_summary(),
                 browser_frames,
@@ -777,7 +774,6 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::SettingsChanged { field, value } => Message::SettingsChanged { field, value },
         Action::TrustProject { project, trusted } => Message::TrustProject { project, trusted },
         Action::ReadDeviceTrust => Message::DeviceProjectTrust(device_project_trust::Action::Retry),
-        Action::Answerers(request) => Message::Answerers(answerers_ui::Action::Ask(request)),
         Action::SettingsDraftChanged { field, value } => {
             Message::SettingsDraftChanged { field, value }
         }

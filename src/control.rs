@@ -4166,7 +4166,9 @@ impl ControlClient {
         request: crate::automations::prompts::remote::Answering,
     ) -> Result<Option<Vec<crate::automations::prompts::remote::Answerer>>, ControlError> {
         let request = crate::terminal_ipc::named::DeviceAnswerers(request);
-        let reply = self.request_named(request)?;
+        // A stop waits for an answer that is just being given.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let reply = self.request_named_until(request, deadline)?;
         Ok(reply.map(|crate::terminal_ipc::named::DeviceAnswerersReply(reply)| reply))
     }
 

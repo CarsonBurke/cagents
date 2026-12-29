@@ -381,8 +381,6 @@ impl Capability {
             Self::DevicePrompts => "device.prompts.v2",
             Self::PromptDevices => "automation.prompt_devices.v1",
             Self::DeviceDraftCommands => "device.draft_commands.v2",
-            Self::DeviceDraftCommands => "device.draft_commands.v1",
-            Self::DeviceDraftCommands => "device.draft_commands.v1",
             Self::DeviceAnswerers => "device.answerers.v1",
         }
     }

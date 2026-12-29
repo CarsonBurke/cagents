@@ -11,7 +11,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -71,6 +71,11 @@ pub(in crate::host) struct Offers {
     /// The prompts an answer is being applied to. Each is held apart, so that
     /// a session slow to take its answer holds up no other's.
     applying: Mutex<BTreeMap<Named, Arc<Mutex<()>>>>,
+    /// How many answers of each computer are past the look at whether it may
+    /// answer, and not yet with their session.
+    handing: Mutex<BTreeMap<Uuid, usize>>,
+    /// Told as one of them is.
+    handed: Condvar,
     /// Held while whom the person allows changes.
     setting: Mutex<()>,
     /// Whether what an earlier daemon settled was kept for this one.
@@ -125,6 +130,22 @@ impl Offers {
         applied
     }
 
+    /// Counts an answer of `peer` as being handed over until this is dropped. It
+    /// is taken before the look at whether `peer` may answer.
+    fn hand_over(&self, peer: Uuid) -> Handing<'_> {
+        let mut handing = self.handing.lock().unwrap_or_else(|p| p.into_inner());
+        *handing.entry(peer).or_default() += 1;
+        Handing(self, peer)
+    }
+
+    /// Waits until no answer of `peer` is being handed over. One that takes
+    /// longer than `within` has expired by then, and its session refuses it.
+    fn until_handed_over(&self, peer: Uuid, within: Duration) {
+        let handing = self.handing.lock().unwrap_or_else(|p| p.into_inner());
+        let busy = |handing: &mut BTreeMap<Uuid, usize>| handing.contains_key(&peer);
+        drop(self.handed.wait_timeout_while(handing, within, busy));
+    }
+
     /// Keeps what an earlier daemon settled from being forgotten before every
     /// session it is about had time to come back. Once for each daemon, before
     /// anything is settled or offered.
@@ -165,6 +186,25 @@ impl Offers {
     fn watch(&self) -> Watching<'_> {
         self.watching.fetch_add(1, Ordering::AcqRel);
         Watching(self)
+    }
+}
+
+/// How long a stop waits for an answer being handed over: until that expired,
+/// with room for what comes between the look and the send.
+const HANDED_OVER: Duration = Duration::from_millis(super::ANSWER_DELIVERY_MS + 2_000);
+
+struct Handing<'a>(&'a Offers, Uuid);
+
+impl Drop for Handing<'_> {
+    fn drop(&mut self) {
+        let mut handing = self.0.handing.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = handing.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                handing.remove(&self.1);
+            }
+        }
+        self.0.handed.notify_all();
     }
 }
 
@@ -254,9 +294,10 @@ pub(in crate::host) fn set_allowed(
 }
 
 /// Stops the linked computer `peer` answering the prompts here, as the person
-/// asked over `client`, whether or not that computer can be reached. An answer
-/// on its way is refused. The caller has already refused a connection that
-/// acts for an agent.
+/// asked over `client`, whether or not that computer can be reached. Once this
+/// returns none of its answers lands any more: one on its way is refused, and
+/// one already being handed to its session is waited for. The caller has
+/// already refused a connection that acts for an agent.
 pub(in crate::host) fn stop(
     host: &SharedHost,
     client: ClientId,
@@ -268,10 +309,13 @@ pub(in crate::host) fn stop(
         ));
     }
     let offers = host.services().prompt_offers();
-    let _setting = offers.setting.lock().unwrap_or_else(|p| p.into_inner());
-    if trust::stop_prompt_deciders(peer)? {
-        offers.changed();
+    {
+        let _setting = offers.setting.lock().unwrap_or_else(|p| p.into_inner());
+        if trust::stop_prompt_deciders(peer)? {
+            offers.changed();
+        }
     }
+    offers.until_handed_over(peer, HANDED_OVER);
     Ok(())
 }
 
@@ -490,6 +534,7 @@ impl<'a> Asker<'a> {
             if let Some((_, answered)) = offers.answered().iter().find(known) {
                 return Ok(Reply::Answered(answered.clone()));
             }
+            let _handing = offers.hand_over(self.peer);
             // It may have been stopped while another's was applied.
             if !self.is_allowed()? {
                 return Ok(Reply::NotAllowed);

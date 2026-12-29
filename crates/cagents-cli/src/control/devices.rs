@@ -458,7 +458,7 @@ fn answering(client: &mut ControlClient, stop: Option<&str>) -> Result<CommandOu
     }
     let human = match &stopped {
         Some(computer) => format!(
-            "{} no longer answers the permission prompts here.",
+            "{0} no longer answers the permission prompts here.\nTo let it answer again, choose this device for the bot on {0}.",
             cagents::hidden_text::shown_line(&computer.computer)
         ),
         None => list_answerers(&answerers),
@@ -488,7 +488,7 @@ fn named<'a>(answerers: &'a [Answerer], name: &str) -> Result<&'a Answerer, AppE
         (None, _) => Err(AppError::new(
             "device",
             format!(
-                "No computer named {name} answers the permission prompts here. `cagents device answering` lists those that do."
+                "No computer named {name} answers the permission prompts here. See `cagents device answering`."
             ),
         )),
     }
@@ -510,7 +510,10 @@ fn list_answerers(answerers: &[Answerer]) -> String {
             answerer.peer
         )
     });
-    lines.collect::<Vec<_>>().join("\n")
+    lines
+        .chain(["hint: `cagents device answering --stop COMPUTER` stops one".into()])
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The identity this computer links to `device` with. Linking again
@@ -721,11 +724,14 @@ mod tests {
         assert!(named(&all, "laptop").is_err());
         assert_eq!(
             list_answerers(&all[2..]),
-            format!("nuc: Permission reviewer ({})", all[2].peer)
+            format!(
+                "nuc: Permission reviewer ({})\nhint: `cagents device answering --stop COMPUTER` stops one",
+                all[2].peer
+            )
         );
         // A computer names itself, so it can't pass for another line.
         let hostile = [answerer(4, "nuc\nlaptop\u{202e}")];
-        assert_eq!(list_answerers(&hostile).lines().count(), 1);
+        assert_eq!(list_answerers(&hostile).lines().count(), 2);
         assert!(!list_answerers(&hostile).contains('\u{202e}'));
     }
 

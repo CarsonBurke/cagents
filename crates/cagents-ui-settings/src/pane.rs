@@ -30,11 +30,9 @@ use super::{
     shortcut_conflicts::{self, DraftShortcut},
 };
 
-mod answerers;
 mod device_trust;
 mod font_picker;
 
-pub use answerers::{Answerers, Answers};
 pub use device_trust::{DeviceAnswers, Trust, reset_trust_detail};
 pub use font_picker::{FontFocus, FontPicker, FontPickerAction, FontPickerEffect};
 
@@ -59,8 +57,6 @@ pub enum Action {
     },
     /// Asks the window's device again which projects it trusts.
     ReadDeviceTrust,
-    /// Reads the computers that answer permission prompts again, or stops one.
-    Answerers(cagents::automations::prompts::remote::Answering),
     ResetSettings,
     SetDefaultAccount(account::AccountId),
     SetAutomaticAccount(agent::Provider),
@@ -852,7 +848,6 @@ pub struct SettingsContext<'a> {
     /// Every provider, in the order the app lists them, and how it stands.
     pub providers: Vec<(agent::Provider, Cow<'a, str>)>,
     pub project_trust: Trust<'a>,
-    pub answerers: Answerers<'a>,
     /// This computer's settings file can't say which projects chats trust.
     pub trust_unreadable: bool,
     pub updates: UpdateSummary,
@@ -1535,7 +1530,6 @@ vec![settings_group("", "", fields),            settings_group(
                     .keywords("composer status bar");
             [text, messages, composer_status_bar]
                 .into_iter()
-                .chain(answerers::group(&context.answerers, context.device))
                 .chain(dictation_group(draft, &context.dictation))
                 .collect()
         }
@@ -3712,7 +3706,6 @@ mod keyboard_table_tests {
                 .map(|provider| (provider, "Ready".into()))
                 .collect(),
             project_trust: Trust::Here(Vec::new()),
-            answerers: Answerers::Unsaid,
             trust_unreadable: false,
             updates: UpdateSummary {
                 status: String::new(),
@@ -3808,38 +3801,6 @@ mod keyboard_table_tests {
             answers,
         };
         settings_group("Trust", "", trust.settings(&draft))
-    }
-
-    #[test]
-    fn a_computer_that_answers_prompts_can_be_stopped_by_name() {
-        use cagents::automations::prompts::remote::Answerer;
-        let desk = Answerer {
-            peer: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
-            // It names itself, so it can't pass for another line.
-            computer: "desk\nnuc".into(),
-            automations: vec!["Permission reviewer".into()],
-        };
-        let button = |answers, name: &str| {
-            let known = Answerers::Known(vec![(&desk, answers)]);
-            let group = answerers::group(&known, Some("amd")).unwrap();
-            let controls = announced_in(group.view("Chats", "").unwrap());
-            find(&controls, name).enabled
-        };
-        let name = |word| {
-            format!(
-                "{word} {}",
-                cagents::hidden_text::shown_line(&desk.computer)
-            )
-        };
-        assert!(!name("Stop").contains('\n'));
-        assert!(button(Answers::Yes { waits: false }, &name("Stop")));
-        assert!(!button(Answers::Yes { waits: true }, &name("Stop")));
-        assert!(button(Answers::NotStopped, &name("Stop")));
-        assert!(!button(Answers::Stopped, &name("Stopped")));
-        // Where nothing can be stopped, nothing is said.
-        assert!(answerers::group(&Answerers::Known(Vec::new()), None).is_none());
-        assert!(answerers::group(&Answerers::Unsaid, None).is_none());
-        assert!(answerers::group(&Answerers::Unread, None).is_some());
     }
 
     #[test]
