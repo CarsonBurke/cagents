@@ -678,6 +678,7 @@ impl Adapter for Claude {
                 Event::Subagent { id, .. } => !self.refused_agents.contains(id),
                 Event::AgentAddress(_)
                 | Event::SubagentItem { .. }
+                | Event::SubagentHistory { .. }
                 | Event::SubagentTextDelta { .. }
                 | Event::SubagentItemsRemoved { .. }
                 | Event::ToolSettlement {
@@ -698,7 +699,7 @@ impl Adapter for Claude {
                 items,
                 has_earlier: history.offset > 0,
             });
-            step.events.extend(children);
+            step.events.extend(self.earlier_children(children));
             // The indexed end can lack tasks the plan began with.
             step.events.extend(
                 plan.filter(|_| history.ending.is_none())

@@ -72,6 +72,61 @@ impl Claude {
         }
     }
 
+    /// The `events` replaying subagents' transcripts read as history: each
+    /// one's items once, as they last stood, and a step left running stopped
+    /// as [`Self::stop_earlier_steps`] has it, unless the subagent itself may
+    /// still be running.
+    pub(super) fn earlier_children(&self, events: Vec<Event>) -> Vec<Event> {
+        let mut children: Vec<(String, Vec<Event>)> = Vec::new();
+        let mut rest = Vec::new();
+        for event in events {
+            let (id, event) = match event {
+                Event::SubagentItem { id, item } => (id, Event::Item(item)),
+                Event::ToolSettlement {
+                    parent: Some(id),
+                    id: item,
+                    status,
+                    exit_code,
+                    detail,
+                } => (
+                    id,
+                    Event::ToolSettlement {
+                        parent: None,
+                        id: item,
+                        status,
+                        exit_code,
+                        detail,
+                    },
+                ),
+                event => {
+                    // What a later record took back is no longer the child's.
+                    if let Event::SubagentItemsRemoved { id, ids } = &event
+                        && let Some((_, events)) =
+                            children.iter_mut().find(|(child, _)| child == id)
+                    {
+                        events.retain(
+                            |event| !matches!(event, Event::Item(item) if ids.contains(&item.id)),
+                        );
+                    }
+                    rest.push(event);
+                    continue;
+                }
+            };
+            match children.iter_mut().find(|(child, _)| *child == id) {
+                Some((_, events)) => events.push(event),
+                None => children.push((id, vec![event])),
+            }
+        }
+        rest.extend(children.into_iter().map(|(id, events)| {
+            let mut items = settled(events);
+            if !self.background_agents.contains(&id) {
+                self.stop_earlier_steps(&mut items);
+            }
+            Event::SubagentHistory { id, items }
+        }));
+        rest
+    }
+
     pub(super) fn remember_failure_receipt(&mut self, receipt: Option<[u8; 32]>) {
         if let Some(receipt) = receipt {
             self.failure_receipts.push_back(receipt);

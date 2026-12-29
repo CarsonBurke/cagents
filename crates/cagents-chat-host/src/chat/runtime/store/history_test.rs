@@ -40,6 +40,12 @@ impl HistoryHarness {
         self.apply(step.events);
     }
 
+    /// Stops what still runs, as when the provider exits.
+    pub fn exit(&mut self) {
+        self.store.stop_running_steps().unwrap();
+        super::super::stop_snapshot_steps(&mut self.snapshot);
+    }
+
     pub fn apply(&mut self, events: Vec<Event>) {
         let mut indices: BTreeMap<_, _> = self
             .snapshot

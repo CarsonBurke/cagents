@@ -1252,40 +1252,32 @@ impl Store {
         // stamped where the daemon actually sees it. Replayed history is not
         // something the daemon just watched happen, so it keeps whatever the
         // provider supplied.
-        if let ItemOrigin::Live { at } = origin {
-            item.at = at;
-            item.started_at = at;
+        let old: Option<Item> = previous
+            .as_ref()
+            .map(|(_, _, metadata, _)| postcard::from_bytes(metadata))
+            .transpose()?;
+        match origin {
+            ItemOrigin::Live { at } => item.observed(old.as_ref(), at),
+            _ => item.read_back(old.as_ref()),
         }
         let mut preserve_input = false;
-        if let Some((previous_id, _, metadata, _)) = &previous {
-            let old: Item = postcard::from_bytes(metadata)?;
-            item.started_at = old.started_at.or(old.at).or(item.started_at);
-            if *previous_id == item.id {
-                // A reader's message the provider repeats keeps the place in its
-                // turn it had when it first arrived.
-                if !older && old.reader_message() && item.reader_message() {
-                    item.set_steered(old.steered());
+        if let Some(((previous_id, ..), old)) = previous.as_ref().zip(old)
+            && *previous_id == item.id
+        {
+            // A reader's message the provider repeats keeps the place in its
+            // turn it had when it first arrived.
+            if !older && old.reader_message() && item.reader_message() {
+                item.set_steered(old.steered());
+            }
+            if let (
+                ItemContent::Tool { name, input, .. },
+                ItemContent::Tool { name: old_name, .. },
+            ) = (&mut item.content, old.content)
+            {
+                if name.is_empty() {
+                    *name = old_name;
                 }
-                if older {
-                    item.at = item.at.or(old.at);
-                } else if matches!(old.content, ItemContent::Delivery { .. })
-                    && matches!(item.content, ItemContent::Delivery { .. })
-                {
-                    // A delivery arrives once. Its row rewritten later, as a
-                    // report whose text the provider gives after its heading,
-                    // still arrived when it first did.
-                    item.at = old.at.or(item.at);
-                }
-                if let (
-                    ItemContent::Tool { name, input, .. },
-                    ItemContent::Tool { name: old_name, .. },
-                ) = (&mut item.content, old.content)
-                {
-                    if name.is_empty() {
-                        *name = old_name;
-                    }
-                    preserve_input = input.is_empty();
-                }
+                preserve_input = input.is_empty();
             }
         }
         let mut warning = None;
@@ -2254,6 +2246,7 @@ impl Store {
         if matches!(
             event,
             Event::SubagentItem { .. }
+                | Event::SubagentHistory { .. }
                 | Event::SubagentItemsRemoved { .. }
                 | Event::SubagentMerged { .. }
         ) {
@@ -2323,8 +2316,7 @@ impl Store {
                     return Err("Output delta does not follow the cached output".into());
                 }
                 let at = observed_at();
-                item.started_at = item.started_at.or(item.at).or(at);
-                item.at = at;
+                item.grew(at, at);
                 let metadata = postcard::to_stdvec(&item)?;
                 let transaction = self.db.transaction()?;
                 insert_body(&transaction, &id, field, offset as i64, &delta)?;
@@ -2350,6 +2342,8 @@ impl Store {
                     self.dirty = true;
                     return Ok(out);
                 }
+                // A provider replaying history event by event says when each
+                // message came.
                 if let Some(warning) = self.put_inner(item, false)? {
                     out.push(nonfatal(warning));
                 }
@@ -2776,8 +2770,7 @@ impl Store {
             // continuation arrives. Leave that item intact.
             return Ok(());
         }
-        item.started_at = item.started_at.or(item.at).or(append.began);
-        item.at = append.at;
+        item.grew(append.began, append.at);
         let metadata = postcard::to_stdvec(&item)?;
         let transaction = self.db.transaction()?;
         if offset == 0 && length != 0 && !delta.is_empty() {
@@ -2856,8 +2849,7 @@ impl Store {
         if !delta.is_empty() {
             // A streaming item is restamped by every delta, so the stamp a
             // finished item carries is the moment its last delta arrived.
-            item.started_at = item.started_at.or(item.at).or(append.began);
-            item.at = append.at;
+            item.grew(append.began, append.at);
             let stamped = postcard::to_stdvec(&item)?;
             let transaction = self.db.transaction()?;
             insert_body(&transaction, id, 0, length, delta)?;
@@ -3289,8 +3281,7 @@ impl Store {
             {
                 *status = crate::chat::ToolStatus::Stopped;
                 // It ended now, so its duration runs to the provider's exit.
-                item.started_at = item.started_at.or(item.at);
-                item.at = observed_at();
+                item.ended(observed_at());
                 let id: String = row.get(0).map_err(|e| e.to_string())?;
                 stopped.push((id, postcard::to_stdvec(&item).map_err(|e| e.to_string())?));
             }

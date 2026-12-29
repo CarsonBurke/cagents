@@ -7721,10 +7721,15 @@ fn a_helpers_saved_skill_instructions_are_its_steps_output() {
             Event::Item(item) => vec![item],
             _ => Vec::new(),
         })
-        .chain(replayed.events.iter().filter_map(|event| match event {
-            Event::SubagentItem { id, item } if id == "agent-call" => Some(item),
-            _ => None,
-        }))
+        .chain(
+            replayed
+                .events
+                .iter()
+                .flat_map(|event| match event.subagent_items() {
+                    Some(("agent-call", items)) => items,
+                    _ => &[],
+                }),
+        )
         .rfind(|item| item.id == "child-skill")
         .unwrap_or_else(|| panic!("{events}"));
     assert!(
@@ -7981,7 +7986,13 @@ fn a_scheduled_run_reads_the_same_live_and_reopened() {
     let live_runs = runs(&live);
     assert_eq!(live_runs.len(), 2, "{live:?}");
     assert!(live_runs.iter().all(|item| item.role == Role::User));
-    assert_eq!(live_runs, runs(&history), "{history:?}");
+    let mut reopened = runs(&history);
+    // Only the transcript says when each came: a live one is stamped as it
+    // is seen.
+    for run in &mut reopened {
+        assert!(run.at.take().is_some(), "{history:?}");
+    }
+    assert_eq!(live_runs, reopened, "{history:?}");
     // Each run's answer follows its notice in both.
     for items in [&live, &history] {
         let order = items
@@ -8023,6 +8034,77 @@ fn synthetic_context_peer_delivery_and_assistant_text_remain_visible() {
     assert!(
         matches!(&deliveries(&answer)[..], [(Role::Assistant, ItemContent::Text { text, .. })] if text == "Skill findings")
     );
+}
+
+/// Reopened, a conversation's messages keep the times their transcript
+/// recorded, and none of them passes for a turn that finished here.
+#[test]
+fn a_reopened_conversation_keeps_when_its_messages_came() {
+    use crate::chat::runtime::history_test::HistoryHarness;
+
+    let ask = json!({"type":"user","uuid":"ask","timestamp":"2026-12-20T09:00:00.500Z",
+        "message":{"content":"Tidy the shed"}});
+    let answer = json!({"type":"assistant","uuid":"answer","parentUuid":"ask",
+        "timestamp":"2026-12-20T09:05:00Z",
+        "message":{"id":"msg","content":[{"type":"text","text":"It is tidy."}]}});
+    let mut shown = HistoryHarness::default();
+    let page = correlation_history(vec![ask, answer.clone()])
+        .page()
+        .unwrap();
+    let mut adapter = Claude::default();
+    let mut step = adapter.replay_history_page(&page).unwrap();
+    // An untimed record, as one of an older version, says nothing.
+    let mut untimed = answer.clone();
+    untimed["parent_tool_use_id"] = json!("call");
+    untimed["uuid"] = json!("helper-untimed");
+    untimed["message"]["id"] = json!("helper-untimed");
+    untimed.as_object_mut().unwrap().remove("timestamp");
+    let mut child = answer;
+    child["parent_tool_use_id"] = json!("call");
+    child["uuid"] = json!("helper");
+    child["message"]["id"] = json!("helper");
+    // The step the helper was at when the computer lost power.
+    let mut cut = child.clone();
+    cut["uuid"] = json!("helper-cut");
+    cut["message"] = json!({"id":"helper-cut","content":[
+        {"type":"tool_use","id":"cut","name":"Bash","input":{"command":"sweep"}}]});
+    let mut sidecar = Step::default();
+    for record in [child, untimed, cut] {
+        adapter
+            .message_with_tools(&record, &mut sidecar, true)
+            .unwrap();
+    }
+    step.events.extend(adapter.earlier_children(sidecar.events));
+    shown.apply_step(step);
+
+    let times: Vec<_> = shown
+        .items
+        .iter()
+        .map(|item| (item.at, item.started_at))
+        .collect();
+    assert_eq!(times[0].0, Some(1_797_757_200_500));
+    assert_eq!(times[1].0, Some(1_797_757_500_000));
+    // The helper worked then, not as its conversation was read, and nobody
+    // saw how long its steps took, also once Claude exits.
+    for _ in 0..2 {
+        let helper: Vec<_> = shown.subagents[0]
+            .items
+            .iter()
+            .map(|item| (item.at, item.started_at, item.content.status()))
+            .collect();
+        let came = Some(1_797_757_500_000);
+        assert_eq!(
+            helper,
+            [
+                (came, None, None),
+                (None, None, None),
+                (came, None, Some(ToolStatus::Stopped)),
+            ]
+        );
+        shown.exit();
+    }
+    assert_eq!(shown.finished_at, None);
+    assert!(shown.completions.is_empty());
 }
 
 /// A reopened chat does not add what the live one never showed: a task's
@@ -9542,21 +9624,15 @@ fn history_subagent_sidecar_keeps_mid_turn_peer_queued_command() {
     let child_deliveries: Vec<(&str, &str)> = step
         .events
         .iter()
-        .filter_map(|event| match event {
-            Event::SubagentItem {
-                id: parent,
-                item:
-                    Item {
-                        id,
-                        content:
-                            ItemContent::Delivery {
-                                kind: DeliveryKind::Message,
-                                body,
-                                ..
-                            },
-                        ..
-                    },
-            } if parent == "agent-tool" => Some((id.as_str(), body.as_str())),
+        .filter_map(Event::subagent_items)
+        .filter(|(parent, _)| *parent == "agent-tool")
+        .flat_map(|(_, items)| items)
+        .filter_map(|item| match &item.content {
+            ItemContent::Delivery {
+                kind: DeliveryKind::Message,
+                body,
+                ..
+            } => Some((item.id.as_str(), body.as_str())),
             _ => None,
         })
         .collect();
@@ -10990,14 +11066,15 @@ fn uncorrelated_agent_command_and_workflow_tasks_keep_their_fallback_rows() {
 fn shown_command(step: &Step, tool: &str) -> Option<(Option<String>, ItemContent)> {
     step.events.iter().rev().find_map(|event| match event {
         Event::Item(item) if item.id == tool => Some((None, item.content.clone())),
-        Event::SubagentItem { id, item } if item.id == tool => {
-            Some((Some(id.clone()), item.content.clone()))
-        }
         Event::History { items, .. } => items
             .iter()
             .find(|item| item.id == tool)
             .map(|item| (None, item.content.clone())),
-        _ => None,
+        event => {
+            let (id, items) = event.subagent_items()?;
+            let item = items.iter().find(|item| item.id == tool)?;
+            Some((Some(id.to_owned()), item.content.clone()))
+        }
     })
 }
 

@@ -330,7 +330,8 @@ impl Runtime {
         }
         // A message that follows by itself goes on with the work, and the line
         // above the composer says why a usage limit stopped it.
-        let words = (self.closing().is_some()
+        let words = (self.finished_stamp.is_some()
+            && self.closing().is_some()
             && !self.limit_line_in_view()
             && self.unalerted.get().says(outcome))
         .then(|| outcome.label().to_owned());

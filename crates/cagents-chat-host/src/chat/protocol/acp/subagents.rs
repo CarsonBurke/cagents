@@ -188,6 +188,11 @@ impl Subagents {
         }
     }
 
+    /// When the conversation `id` was last at work, where its records say.
+    pub fn last_active(&self, id: &str) -> Option<u64> {
+        self.records.as_ref()?.last_active(id)
+    }
+
     /// Lists the subagent an `invoke_subagent` call starts, once the call is
     /// under way, and takes it off if the call fails, which started none. A
     /// call still pending, as while it awaits approval, lists none yet.

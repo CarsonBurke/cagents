@@ -46,6 +46,7 @@ fn fresh(child: &str, bytes: usize) -> TextCopySource {
 pub(super) fn prepare(state: &mut Snapshot, event: &Event) -> Update {
     let child = match event {
         Event::SubagentItem { id, .. }
+        | Event::SubagentHistory { id, .. }
         | Event::SubagentTextDelta { id, .. }
         | Event::SubagentOutputDelta { id, .. }
         | Event::SubagentItemsRemoved { id, .. }
@@ -85,40 +86,37 @@ pub(super) fn prepare(state: &mut Snapshot, event: &Event) -> Update {
             (item.id.clone(), source)
         })
         .collect();
-    match event {
-        Event::SubagentItem { item, .. } => {
-            let next = text(item)
-                .filter(|body| body.len() <= MAX_BYTES)
-                .map(|body| {
-                    let previous = agent
-                        .and_then(|agent| agent.items.iter().find(|old| old.id == item.id))
-                        .and_then(|old| text(old))
-                        .filter(|old| body.starts_with(old));
-                    let mut source = previous
-                        .and_then(|_| entries.get(&item.id).cloned().flatten())
-                        .unwrap_or_else(|| fresh(child, body.len()));
-                    source.bytes = body.len() as u64;
-                    source
-                });
-            entries.insert(item.id.clone(), next);
-        }
-        Event::SubagentTextDelta { item_id, delta, .. } => {
-            // A delta without a known initial full item may be only a suffix.
-            let next = entries
-                .get(item_id)
-                .cloned()
-                .flatten()
-                .and_then(|mut source| {
-                    let bytes = source.bytes.checked_add(delta.len() as u64)?;
-                    if bytes > MAX_BYTES as u64 {
-                        return None;
-                    }
-                    source.bytes = bytes;
-                    Some(source)
-                });
-            entries.insert(item_id.clone(), next);
-        }
-        _ => {}
+    for item in event.subagent_items().map_or(&[][..], |(_, items)| items) {
+        let next = text(item)
+            .filter(|body| body.len() <= MAX_BYTES)
+            .map(|body| {
+                let previous = agent
+                    .and_then(|agent| agent.items.iter().find(|old| old.id == item.id))
+                    .and_then(|old| text(old))
+                    .filter(|old| body.starts_with(old));
+                let mut source = previous
+                    .and_then(|_| entries.get(&item.id).cloned().flatten())
+                    .unwrap_or_else(|| fresh(child, body.len()));
+                source.bytes = body.len() as u64;
+                source
+            });
+        entries.insert(item.id.clone(), next);
+    }
+    if let Event::SubagentTextDelta { item_id, delta, .. } = event {
+        // A delta without a known initial full item may be only a suffix.
+        let next = entries
+            .get(item_id)
+            .cloned()
+            .flatten()
+            .and_then(|mut source| {
+                let bytes = source.bytes.checked_add(delta.len() as u64)?;
+                if bytes > MAX_BYTES as u64 {
+                    return None;
+                }
+                source.bytes = bytes;
+                Some(source)
+            });
+        entries.insert(item_id.clone(), next);
     }
     Update {
         child: Some((child.clone(), entries)),

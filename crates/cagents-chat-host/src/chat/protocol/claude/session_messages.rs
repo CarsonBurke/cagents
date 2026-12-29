@@ -1,5 +1,18 @@
 use super::*;
 
+/// Gives the items read from the transcript's `record` the time it was
+/// written. Reading it back is not when they came.
+fn date(events: &mut [Event], record: &Value) {
+    let Some(at) = super::super::recorded_at(record) else {
+        return;
+    };
+    for event in events {
+        if let Event::Item(item) | Event::SubagentItem { item, .. } = event {
+            item.at.get_or_insert(at);
+        }
+    }
+}
+
 impl Claude {
     /// The listed model a turn running on `model` is on. A turn names the
     /// full ID it runs on, `claude-opus-5-5`, while the list offers aliases
@@ -285,6 +298,7 @@ impl Claude {
             if let Some(message) = message {
                 let start = step.events.len();
                 self.apply_message(message, &mut step, true, false);
+                date(&mut step.events[start..], &record.frame);
                 if let Some(notice) = record.stop_notice {
                     for event in &mut step.events[start..] {
                         if let Event::Item(item) = event {
@@ -369,7 +383,11 @@ impl Claude {
             self.saved_outputs.begin();
             self.read_saved_outputs(frame);
         }
+        let start = step.events.len();
         self.apply_message(message, step, history, fresh_live_carrier);
+        if history {
+            date(&mut step.events[start..], frame);
+        }
         Ok(())
     }
     /// Reads the outputs `frame`'s results say Claude Code saved, for

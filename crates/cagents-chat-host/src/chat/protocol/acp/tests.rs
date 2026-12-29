@@ -7238,9 +7238,11 @@ fn listed(step: &Step) -> Vec<(&str, &str, Option<ToolStatus>, Option<bool>)> {
 fn child_steps(step: &Step) -> Vec<(&str, &str, ToolStatus)> {
     step.events
         .iter()
-        .filter_map(|event| match event {
-            Event::SubagentItem { id, item } => Some((
-                id.as_str(),
+        .filter_map(Event::subagent_items)
+        .flat_map(|(id, items)| items.iter().map(move |item| (id, item)))
+        .map(|(id, item)| {
+            (
+                id,
                 item.id.as_str(),
                 match &item.content {
                     ItemContent::Command { status, .. } | ItemContent::Tool { status, .. } => {
@@ -7248,8 +7250,7 @@ fn child_steps(step: &Step) -> Vec<(&str, &str, ToolStatus)> {
                     }
                     other => panic!("not a step: {other:?}"),
                 },
-            )),
-            _ => None,
+            )
         })
         .collect()
 }
@@ -12392,5 +12393,71 @@ fn ordinary_failure_advances_queue_and_keeps_prior_error_above_turn_two() {
             })
             .expect("turn 2 prompt follows turn 1 error");
         assert!(error_index < second_index, "{provider:?}");
+    }
+}
+
+/// A replay says no times, but Antigravity's records say when the
+/// conversation was last at work.
+#[test]
+fn a_restored_antigravity_conversation_keeps_when_it_was_last_active() {
+    // Timestamps 1797757200.0s (field 1, created) and 1797757500.25s
+    // (field 8, completed).
+    let created = b"\x0a\x06\x08\x90\xb2\x9e\xd9\x06";
+    let completed = b"\x42\x0b\x08\xbc\xb4\x9e\xd9\x06\x10\x80\xe5\x9a\x77";
+    for (metadata, expected) in [
+        (
+            Some([created.as_slice(), completed].concat()),
+            Some(1_797_757_500_250),
+        ),
+        (Some(created.to_vec()), Some(1_797_757_200_000)),
+        (Some(b"\xff".to_vec()), None),
+        // A version that keeps none.
+        (None, None),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let session = "c25e32a9-5629-4617-889f-844d0916b3ff";
+        let mut launch = launch(&[], Some(session));
+        launch.provider = crate::agent::Provider::Antigravity;
+        launch
+            .recipe
+            .environment
+            .insert("HOME".into(), home.path().to_str().unwrap().into());
+        let (_, mut acp) = prepare(&TEST_PROFILE, &launch).unwrap();
+        let db = AgyRecords::new(home.path(), session).conversation(session);
+        db.execute_batch("INSERT INTO steps (idx) VALUES (0), (1)")
+            .unwrap();
+        if let Some(metadata) = metadata {
+            db.execute_batch("ALTER TABLE steps ADD COLUMN metadata BLOB")
+                .unwrap();
+            db.execute("UPDATE steps SET metadata = ?1 WHERE idx = 1", [metadata])
+                .unwrap();
+        }
+        let initialize = acp.initialize().unwrap();
+        let opened = acp
+            .receive(reply(only_write(&initialize), agy_initialize()))
+            .unwrap();
+        for (kind, text) in [
+            ("user_message_chunk", "Tidy the shed"),
+            ("agent_message_chunk", "Tidy now"),
+        ] {
+            acp.receive(update(
+                session,
+                json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}}),
+            ))
+            .unwrap();
+        }
+        let step = acp.receive(reply(only_write(&opened), agy_new())).unwrap();
+        let items = step
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::History { items, .. } => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            items.iter().map(|item| item.at).collect::<Vec<_>>(),
+            [None, expected]
+        );
     }
 }
