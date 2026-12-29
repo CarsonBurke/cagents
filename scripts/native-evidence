@@ -131,12 +131,15 @@ both use the same fixture data and selected providers.
                   from this shell beyond locale and terminal settings and
                   where Cargo and rustup live. Between sessions it runs under
                   the side the last session ran, with no daemon running.
-  drive ARGS...   Run niri-harness against the session (observe, click, key...).
-  nested CMD...   Run a command in the nested compositor's environment, on the
-                  app's bus, so with --portal, gsettings set changes what the
-                  session's portal reports to the app. To shoot a state held
-                  by a key, such as Alt held across a Tab, run the hold in the
-                  background: `nested wtype -M alt -k Tab -s 9000 -m alt &`.
+  drive ARGS...   Run niri-harness against the session (observe, click, key...),
+                  but not its exec or start: nested runs programs.
+  nested CMD...   Run a command in the app's environment: env's, with the nested
+                  compositor's display and socket and the app's bus. Nothing
+                  else comes from this shell but PATH, searched last, for tools
+                  such as niri and wtype. With --portal, gsettings set changes
+                  what the session's portal reports to the app. To shoot a
+                  state held by a key, such as Alt held across a Tab, run the
+                  hold in the background: `nested wtype -M alt -k Tab -s 9000 -m alt &`.
                   A shot takes several seconds, so hold well past the shots
                   meant to land within it. wtype brings its own keymap, in
                   which its first key has Escape's keycode; right after a
@@ -869,11 +872,17 @@ current_side() {
 
 # Starts from an empty environment. Credentials, agents and the desktop bus in the
 # caller's shell stay out; the authority refusal has already run by this point.
-# Only the app inherits session variables, which belong to the nested desktop.
+# Only the app and what nested runs inherit session variables, which belong to
+# the nested desktop.
 # Git reaches only local repositories, so a fixture project's github.com
 # remote, which the offline forge needs, is never fetched from or pushed to.
 session_variables=
+app_session_variables='WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS NIRI_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XCURSOR_THEME XCURSOR_SIZE'
 session_path=
+# Where a nested command's tools are looked for last, and whether it replaces
+# this shell, so that a signal to native-evidence reaches the command.
+tools_path=
+fixture_exec=
 require_task_path() {
     require_fixture_home "$1" "$2"
     case "$fixture_home_resolved/" in
@@ -923,7 +932,7 @@ fixture_env() {
     # The first library has cagents programs drop the variable, for both.
     [ ! -f "$state/neutral-host-name.so" ] || passed+=("LD_PRELOAD=$state/neutral-host-name.so:$state/slept-clock.so")
     # Times show in UTC, not in this machine's zone.
-    env -i "${passed[@]}" TZ=UTC \
+    ${fixture_exec:+exec} env -i "${passed[@]}" TZ=UTC \
         CAGENTS_DEVELOPMENT_DEVICE_STATS="$stats" \
         HOME="$fixture/home" XDG_RUNTIME_DIR="$runtime" \
         CLAUDE_CONFIG_DIR="$fixture/home/.claude" CODEX_HOME="$fixture/home/.codex" \
@@ -932,7 +941,7 @@ fixture_env() {
         CARGO_HOME="${CARGO_HOME:-$real_home/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$real_home/.rustup}" \
         CARGO_TARGET_DIR="$target" CAGENTS_ZIG="$zig" \
         CAGENTS_EVIDENCE_FIXTURE="$fixture" CAGENTS_DEVELOPMENT_INSTANCE="$instance_name" GIT_ALLOW_PROTOCOL=file \
-        PATH="$session_path$fixture/bin:$cargo_bin:${zig%/*}:/usr/local/bin:/usr/bin" \
+        PATH="$session_path$fixture/bin:$cargo_bin:${zig%/*}:/usr/local/bin:/usr/bin${tools_path:+:$tools_path}" \
         "$@"
 }
 
@@ -1978,7 +1987,7 @@ run_app() {
     fi
     cd -- "$checkout"
     record_app_env
-    session_variables='WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS NIRI_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XCURSOR_THEME XCURSOR_SIZE'
+    session_variables=$app_session_variables
     write_session_cargo "$side" "$checkout"
     session_path=$state/session-bin:
     # The runner still calls scripts/cargo-gate, which must not join the shared queue,
@@ -2547,7 +2556,21 @@ cmd_notification() {
     esac
 }
 
+# The harness keeps the account's HOME, where its own tools and cache are, so it
+# must not start a program: a cagents there would use the account's state.
+refuse_drive_programs() {
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+            --session | --window | --observer) shift; [ "$#" -eq 0 ] || shift ;;
+            -*) shift ;;
+            exec | start) die "drive does not run programs, which would get this account's home; use: nested CMD..." 2 ;;
+            *) return 0 ;;
+        esac
+    done
+}
+
 cmd_drive() {
+    refuse_drive_programs "$@"
     current_side >/dev/null
     nested_session_env
     # Healing moves the pointer, which would disturb hover states between shots.
@@ -2578,14 +2601,24 @@ cmd_drive() {
     return "$status"
 }
 
+# The app's own environment, so that nothing run in the session, a cagents or
+# scripts/run-development above all, finds the account's home, providers or
+# development state. The compositor's tools, niri and wtype, may be installed in
+# the account's home, so its PATH comes last.
 cmd_nested() {
-    current_side >/dev/null
+    [ "$#" -gt 0 ] || die 'nested needs a command' 2
+    local side
+    side=$(current_side)
+    load_side "$side" "$state/source"
     nested_session_env
     local session_environment
     session_environment=$(timeout -k 5 30 niri-harness --session "$session_name" env)
     eval "$session_environment"
     join_app_env
-    exec "$@"
+    session_variables=$app_session_variables
+    tools_path=$(path_without_shims)
+    fixture_exec=1
+    fixture_env "$@"
 }
 
 cmd_shot() {
