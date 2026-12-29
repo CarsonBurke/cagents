@@ -5475,6 +5475,11 @@ mod tests {
                 Waits::No,
             ),
             (bare(AskForm::Plan), Stand::PassedOver, Waits::No),
+            (
+                bare(AskForm::Command),
+                Stand::GivenBack("Stopped".into()),
+                Waits::No,
+            ),
             (bare(AskForm::Other), Stand::Unknown, Waits::NotKnownYet),
             (bare(AskForm::Other), Stand::Forgotten, Waits::No),
         ];

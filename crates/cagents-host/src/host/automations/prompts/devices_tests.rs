@@ -600,6 +600,15 @@ fn a_devices_prompts_wait_for_this_computers_and_share_no_chat_with_them() {
     assert_eq!(decision.device.as_deref(), Some(DEVICE));
     assert!(matches!(desk.untold.pop_front(), Some(Untold::Leave(..))));
 
+    // Its chat says where each request came from, and of no project here.
+    let agent = there.agent.unwrap();
+    let page = super::super::runs(&here.host, &shared::runs::Request::all(agent));
+    let [run] = <[_; 1]>::try_from(page.unwrap().runs).unwrap();
+    let [prompt] = <[_; 1]>::try_from(run.prompts).unwrap();
+    assert_eq!(prompt.asked.device.as_deref(), Some(DEVICE));
+    assert_eq!(prompt.asked.project, None);
+    assert_eq!(prompt.asked.request_id, "r1");
+
     // Past the most runs one device may take, its prompts are the person's.
     desk.runs = Some(std::iter::repeat_n(0, RUN_BUDGET).collect());
     device.waiting = vec![request("r2")];
@@ -632,7 +641,8 @@ fn a_devices_run_gives_way_and_one_that_stalled_is_tried_again() {
         desk.ledger.turn(here.by.id).is_none()
     };
     eventually(gave_way, "it never gave way");
-    assert_eq!(here.ended(firing).state, FiringState::Cancelled);
+    let gave = here.ended(firing);
+    assert_eq!(gave.state, FiringState::Cancelled);
     assert!(here.recorded().is_empty() && desk.untold.is_empty());
     assert_eq!(desk.runs, Some([].into()), "it isn't held against it");
     assert_eq!(here.begin(&mut desk, &mut device), None);
@@ -640,6 +650,15 @@ fn a_devices_run_gives_way_and_one_that_stalled_is_tried_again() {
 
     // What it was to decide waits for the next run, and is no worse for it.
     let firing = here.begin(&mut desk, &mut device).unwrap();
+    // Its chat says so, and not that it failed.
+    let page = super::super::runs(&here.host, &shared::runs::Request::all(gave.agent.unwrap()));
+    let runs = page.unwrap().runs;
+    let run = runs.iter().find(|run| run.firing == gave.id).unwrap();
+    let stand = &run.prompts[0].stand;
+    assert!(
+        matches!(stand, shared::runs::Stand::GivenBack(_)),
+        "{stand:?}"
+    );
     here.owner.0.devices.stalled(here.by.id, firing);
     here.stop(firing);
     assert_eq!(here.ended(firing).state, FiringState::Cancelled);
@@ -658,18 +677,6 @@ fn a_devices_run_gives_way_and_one_that_stalled_is_tried_again() {
     here.ended(firing);
     here.follow_run(&mut desk);
     assert!(matches!(desk.untold.front(), Some(Untold::Leave(..))));
-    // Its chat says where each request came from, and of no project here.
-    let agent = there.agent.unwrap();
-    let runs = registry.lock().unwrap().prompt_runs(
-        &shared::runs::Request::all(agent),
-        &shared::Status::default(),
-        1,
-    );
-    let [run] = <[_; 1]>::try_from(runs.unwrap().runs).unwrap();
-    let [prompt] = <[_; 1]>::try_from(run.prompts).unwrap();
-    assert_eq!(prompt.asked.device.as_deref(), Some(DEVICE));
-    assert_eq!(prompt.asked.project, None);
-    assert_eq!(prompt.asked.request_id, "r1");
 }
 
 #[test]

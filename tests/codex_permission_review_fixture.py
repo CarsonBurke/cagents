@@ -99,7 +99,8 @@ class PermissionReviewPeer(unittest.TestCase):
                     {"id": request["id"], "result": {"decision": decision}}, self.home), [])
 
     def test_a_turn_starts_with_the_message_it_was_sent(self):
-        text = instructions() + section("P1", "cargo test --workspace")
+        self.reviews()
+        text = reply_format() + section("P1", "cargo test --workspace")
         frames = self.prompt(2, text)
         said = frames[2]["params"]["item"]
         self.assertEqual((said["type"], said["content"]),
@@ -234,10 +235,9 @@ class PermissionReviewPeer(unittest.TestCase):
         self.scenario.latest = None
         self.assertEqual(self.prompt(2, text)[-1]["method"], "turn/completed")
 
-    def test_a_task_that_says_to_fail_gets_no_verdict_at_first(self):
+    def test_a_title_that_says_to_fail_gets_no_verdict_at_first(self):
         self.reviews()
-        text = REMINDER + section("P1", "cargo test --workspace").replace(
-            "Fix the failing tests", "Fix the tests, fail once")
+        text = reply_format() + section("P1", "cargo test --workspace", "Fix the tests, fail once")
         said = [self.prompt(2, text)[-1]["params"]["turn"]["items"][-1]["text"] for _ in range(2)]
         self.assertNotIn("{", said[0])
         self.assertIn('"prompts"', said[1])

@@ -143,6 +143,9 @@ pub enum Stand {
     /// The run answered, but its answer wasn't given, since the chat had gone
     /// on; another run decides it.
     PassedOver,
+    /// The run was stopped before it answered, for this reason; another run
+    /// decides it.
+    GivenBack(String),
     /// The run ended, and no decision of it was recorded.
     Unknown,
     /// The run ended, and decisions as old as it are no longer kept.

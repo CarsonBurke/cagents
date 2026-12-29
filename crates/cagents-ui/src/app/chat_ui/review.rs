@@ -797,6 +797,13 @@ pub(super) fn came_of(prompt: &Prompt) -> CameOf {
                 "Its chat had gone on before the answer came.",
             );
         }
+        Stand::GivenBack(why) => {
+            let why = match sentence(why) {
+                why if why.is_empty() => "Its run was stopped before it answered.".into(),
+                why => why,
+            };
+            return muted(Icon::Repeat, "Decided again.", &why);
+        }
         Stand::Unknown => return muted(Icon::Minus, "No decision was recorded.", ""),
         Stand::Forgotten => {
             return muted(Icon::Minus, "What came of it is no longer known.", "");

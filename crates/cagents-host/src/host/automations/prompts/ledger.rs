@@ -751,6 +751,11 @@ impl Ledger {
         self.which(|tracked| !tracked.reviewing && tracked.failures > 0)
     }
 
+    /// Every prompt that waits for a turn, its first or another.
+    pub(super) fn queued(&self) -> Vec<PromptRef> {
+        self.which(|tracked| !tracked.reviewing)
+    }
+
     fn which(&self, which: impl Fn(&Tracked) -> bool) -> Vec<PromptRef> {
         self.prompts
             .iter()

@@ -23,8 +23,8 @@ use std::{
 use uuid::Uuid;
 
 use super::{
-    ACTIVE_RECHECK, By, Claim, Handle, Key, LOST, Ledger, Turn, UNREAD, agent_execution, chat,
-    failed, record, superseded, unanswered, withdrawn,
+    ACTIVE_RECHECK, By, Claim, Handle, Key, LOST, Ledger, Progress, Turn, UNREAD, agent_execution,
+    chat, failed, record, superseded, unanswered, withdrawn,
 };
 use crate::{
     agent_execution::State as RunState,
@@ -89,6 +89,8 @@ struct State {
     /// The automations that were on then.
     enabled: Vec<Active>,
     followers: BTreeMap<String, Follower>,
+    /// How the prompts of each device followed stood at the last look.
+    progress: BTreeMap<String, Progress>,
     /// The last run of each automation that was ended because it stopped
     /// responding.
     stalled: BTreeMap<Uuid, Uuid>,
@@ -251,6 +253,19 @@ impl Devices {
             .collect()
     }
 
+    /// How the prompts of each device followed stood at the last look.
+    pub(super) fn progress(&self) -> BTreeMap<String, Progress> {
+        self.state().progress.clone()
+    }
+
+    fn keep_progress(&self, device: &str, progress: Progress) {
+        let mut state = self.state();
+        // One no longer followed says nothing more of its prompts.
+        if state.followers.contains_key(device) {
+            state.progress.insert(device.to_owned(), progress);
+        }
+    }
+
     /// Stops following every device for good. What runs decide goes on, as it
     /// does for this computer's own.
     pub(super) fn close(&self) {
@@ -307,6 +322,7 @@ impl State {
                 follower.control.retry();
             } else {
                 follower.control.stop();
+                self.progress.remove(device);
             }
             kept
         });
@@ -736,6 +752,8 @@ impl Desk {
                 self.ledger.turn(self.by.id).is_some()
                     || self.ledger.due(soon).contains_key(&self.by.id)
             };
+            let progress = Progress::of(&self.ledger);
+            owner.0.devices.keep_progress(&self.device, progress);
             // One left for the person is told before a watch, which takes long.
             if !self.untold.is_empty() {
                 continue;
@@ -1146,7 +1164,9 @@ impl Desk {
                 super::keep_asked(
                     registry,
                     &firing,
-                    contexts.iter().map(|(session, context)| (*session, context)),
+                    contexts
+                        .iter()
+                        .map(|(session, context)| (*session, context)),
                 );
                 return Ok(firing.id);
             }

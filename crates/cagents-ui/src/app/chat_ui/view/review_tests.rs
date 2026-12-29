@@ -261,6 +261,14 @@ fn each_way_a_request_can_stand_says_so() {
             "Failed. Its reply couldn't be read.",
         ),
         (Stand::PassedOver, "Decided again."),
+        (
+            Stand::GivenBack(String::new()),
+            "Decided again. Its run was stopped before it answered.",
+        ),
+        (
+            Stand::GivenBack("The background service was stopped".into()),
+            "Decided again. The background service was stopped.",
+        ),
         (Stand::Unknown, "No decision was recorded."),
         (Stand::Forgotten, "What came of it is no longer known."),
         (

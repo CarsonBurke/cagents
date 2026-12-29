@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     agent::Provider,
-    agent_execution::{Spec, Surface, Target},
+    agent_execution::{HostedSession, Spec, State, Surface, Target, Update},
     automations::{
         Definition, Schedule, SchedulePattern, SessionMode, Trigger, Visibility,
         builtin::{self, PERMISSION_REVIEWER, PERMISSION_REVIEWER_ID},
@@ -1137,8 +1137,33 @@ impl Asking {
         }
     }
 
+    fn asked(&self, id: &str, command: &str, at_ms: u64) -> runs::Asked {
+        runs::Asked {
+            form: chat::request_summary::AskForm::Command,
+            text: command.into(),
+            project: Some("project".into()),
+            chat: Some("Fix the login tests".into()),
+            ..runs::Asked::recorded_in(&self.decision(id, None, at_ms))
+        }
+    }
+
     /// A run about the prompt `id`, whose record is kept unless it is `old`.
     fn asks(&mut self, id: &str, old: bool, at_ms: u64) -> Firing {
+        let firing = self.asks_for(id, "cargo test", at_ms);
+        if old {
+            self.registry
+                .db
+                .execute(
+                    "DELETE FROM automation_prompt_runs WHERE firing = ?1",
+                    [firing.id.to_string()],
+                )
+                .unwrap();
+        }
+        firing
+    }
+
+    /// A run about the prompt `id`, which asks for `command`.
+    fn asks_for(&mut self, id: &str, command: &str, at_ms: u64) -> Firing {
         let revision = self
             .registry
             .automation(self.automation)
@@ -1162,18 +1187,9 @@ impl Asking {
                 at_ms,
             )
             .unwrap();
-        if !old {
-            let asked = runs::Asked {
-                form: chat::request_summary::AskForm::Command,
-                text: "cargo test".into(),
-                project: Some("project".into()),
-                chat: Some("Fix the login tests".into()),
-                ..runs::Asked::recorded_in(&self.decision(id, None, at_ms))
-            };
-            self.registry
-                .record_prompt_run(&claim.firing, vec![asked])
-                .unwrap();
-        }
+        self.registry
+            .record_prompt_run(&claim.firing, vec![self.asked(id, command, at_ms)])
+            .unwrap();
         let agent = self.registry.agent(claim.firing.agent.unwrap()).unwrap();
         if agent.session.is_none() {
             let chat = chat::fresh_session(
@@ -1212,6 +1228,10 @@ impl Asking {
         self.registry
             .reconcile_automation_run(run.id, at_ms + 2)
             .unwrap();
+        // One cut off holds the automation until the person looked at it.
+        if state == State::Interrupted {
+            return;
+        }
         // The next run goes on in the same chat.
         let agent = self.registry.agent(run.agent).unwrap();
         self.registry
@@ -1227,13 +1247,43 @@ impl Asking {
         }
     }
 
-    fn runs(&self, firing: &Firing, now_ms: u64) -> Vec<PromptRun> {
-        let all = runs::Request::all(firing.agent.unwrap());
-        self.page(&all, &Status::default(), now_ms).runs
+    /// Ends `firing`, which left the prompt `id` for the person.
+    fn leaves(&mut self, id: &str, firing: &Firing, at_ms: u64) {
+        self.ends(firing, State::Succeeded, None, at_ms);
+        let left = Decision {
+            outcome: Outcome::Deferred,
+            ..self.decision(id, Some(firing), at_ms + 5)
+        };
+        self.registry.record_prompt_decision(&left).unwrap();
     }
 
-    fn page(&self, request: &runs::Request, now: &Status, now_ms: u64) -> runs::Page {
-        self.registry.prompt_runs(request, now, now_ms).unwrap()
+    fn prompt(&self, id: &str) -> PromptRef {
+        PromptRef {
+            session: self.session,
+            request_id: id.into(),
+        }
+    }
+
+    fn here(&self, id: &str) -> OnDevice {
+        OnDevice {
+            device: None,
+            prompt: self.prompt(id),
+        }
+    }
+
+    fn found(&self, request: &runs::Request) -> FoundRuns {
+        let now = Underway::default();
+        self.registry.prompt_runs(request, &now, LATER).unwrap()
+    }
+
+    fn runs(&self, firing: &Firing, now_ms: u64) -> Vec<PromptRun> {
+        let all = runs::Request::all(firing.agent.unwrap());
+        self.page(&all, &Underway::default(), now_ms).runs
+    }
+
+    fn page(&self, request: &runs::Request, now: &Underway, now_ms: u64) -> runs::Page {
+        let found = self.registry.prompt_runs(request, now, now_ms).unwrap();
+        found.page(request, |_| Waits::No).unwrap()
     }
 
     /// Runs about `count` prompts, each of which it decided.
@@ -1333,13 +1383,13 @@ fn the_runs_are_read_a_page_at_a_time() {
     let mut asking = Asking::new();
     let firings = asking.decides(PAGE_RUNS as u64 + 3);
     let mut request = runs::Request::all(firings[0].agent.unwrap());
-    let newest = asking.page(&request, &Status::default(), LATER);
+    let newest = asking.page(&request, &Underway::default(), LATER);
     let read =
         |page: &runs::Page| -> Vec<Uuid> { page.runs.iter().map(|run| run.firing).collect() };
     let ids: Vec<Uuid> = firings.iter().map(|firing| firing.id).collect();
     assert_eq!(read(&newest), ids[3..]);
     request.before = newest.older;
-    let rest = asking.page(&request, &Status::default(), LATER);
+    let rest = asking.page(&request, &Underway::default(), LATER);
     assert_eq!(read(&rest), ids[..3]);
     assert_eq!(rest.older, None);
 }
@@ -1362,7 +1412,7 @@ fn long_requests_make_shorter_pages() {
     let mut request = runs::Request::all(firings[0].agent.unwrap());
     let mut read = Vec::new();
     loop {
-        let page = asking.page(&request, &Status::default(), LATER);
+        let page = asking.page(&request, &Underway::default(), LATER);
         assert!(serde_json::to_vec(&page).unwrap().len() < 2 * PAGE_BYTES);
         read.splice(0..0, page.runs.iter().map(|run| run.firing));
         request.before = page.older;
@@ -1390,20 +1440,20 @@ fn only_what_changed_is_read_again() {
             })
             .collect()
     };
-    let all = asking.page(&runs::Request::all(agent), &Status::default(), LATER);
+    let all = asking.page(&runs::Request::all(agent), &Underway::default(), LATER);
     let again = runs::Request {
         since_ms: Some(1_000),
         held: held(&all),
         ..runs::Request::all(agent)
     };
     assert_eq!(
-        asking.page(&again, &Status::default(), LATER),
+        asking.page(&again, &Underway::default(), LATER),
         runs::Page::default()
     );
 
     asking.ends(&deciding, State::Failed, Some("Lost"), 1_100);
     let next = asking.asks("r5", false, 2_000);
-    let changed = asking.page(&again, &Status::default(), LATER);
+    let changed = asking.page(&again, &Underway::default(), LATER);
     let ids: Vec<Uuid> = changed.runs.iter().map(|run| run.firing).collect();
     assert_eq!(ids, [deciding.id, next.id]);
 }
@@ -1414,25 +1464,130 @@ fn only_what_changed_is_read_again() {
 fn a_request_left_for_the_person_says_whether_it_still_waits() {
     let mut asking = Asking::new();
     let firing = asking.asks("r1", false, 100);
-    asking.ends(&firing, State::Succeeded, None, 110);
-    let left = Decision {
-        outcome: Outcome::Deferred,
-        ..asking.decision("r1", Some(&firing), 120)
-    };
-    asking.registry.record_prompt_decision(&left).unwrap();
+    asking.leaves("r1", &firing, 110);
     let all = runs::Request::all(firing.agent.unwrap());
-    let waiting = Status {
-        left: vec![PromptRef {
-            session: asking.session,
-            request_id: "r1".into(),
-        }],
-        ..Status::default()
-    };
-    let waits = asking.page(&all, &waiting, LATER);
+    let page = |waits| asking.found(&all).page(&all, |_| waits).unwrap();
+    assert_eq!(asking.found(&all).left(), [asking.prompt("r1")]);
+    let waits = page(Waits::Yes);
     assert!(waits.runs[0].waits());
-    let answered = asking.page(&all, &Status::default(), LATER);
+    assert!(page(Waits::NotKnownYet).runs[0].waits());
+    let answered = page(Waits::No);
     assert!(!answered.runs[0].waits());
     assert_ne!(waits.runs[0].mark, answered.runs[0].mark);
+}
+
+/// A provider that restarted may give one prompt the ID another had. What
+/// waits under it, or is decided under it now, is the newer one.
+#[test]
+fn an_id_used_again_says_nothing_of_the_older_prompt() {
+    let mut asking = Asking::new();
+    let left = asking.asks("r1", false, 100);
+    asking.leaves("r1", &left, 110);
+    let failed = asking.asks("r2", false, 200);
+    asking.ends(&failed, State::Failed, Some("Lost"), 210);
+    let silent = asking.asks("r3", false, 300);
+    asking.ends(&silent, State::Succeeded, None, 310);
+    let all = runs::Request::all(left.agent.unwrap());
+    let queued = Underway {
+        queued: ["r2", "r3"].map(|id| asking.here(id)).into(),
+        ..Underway::default()
+    };
+    let stands = |asking: &Asking| -> Vec<runs::Prompt> {
+        let mut runs = asking.page(&all, &queued, LATER).runs;
+        runs.truncate(3);
+        runs.into_iter().flat_map(|run| run.prompts).collect()
+    };
+    let [_, tried, passed] = <[_; 3]>::try_from(stands(&asking)).unwrap();
+    assert!(tried.again);
+    assert_eq!(passed.stand, Stand::PassedOver);
+
+    for (at, id) in ["r1", "r2", "r3"].into_iter().enumerate() {
+        let at_ms = 1_000 * (at as u64 + 1);
+        let firing = asking.asks_for(id, "cargo publish", at_ms);
+        asking.leaves(id, &firing, at_ms + 10);
+    }
+    let found = asking.found(&all);
+    assert_eq!(found.left().len(), 3, "only the newer ones may wait");
+    let [_, tried, passed] = <[_; 3]>::try_from(stands(&asking)).unwrap();
+    assert_eq!(tried.stand, Stand::Failed("Lost".into()));
+    assert!(!tried.again);
+    assert_eq!(passed.stand, Stand::Unknown);
+}
+
+/// One stopped for an update, or for a prompt that goes first, goes to the
+/// next run, which is no failure.
+#[test]
+fn a_run_that_gave_its_prompt_up_didnt_fail() {
+    let cases: [(State, Option<&str>); 3] = [
+        (State::Cancelled, None),
+        (State::Interrupted, None),
+        (State::Cancelled, Some("laptop")),
+    ];
+    for (state, device) in cases {
+        let mut asking = Asking::new();
+        let stopped = asking.asks("r1", false, 100);
+        let asked = runs::Asked {
+            device: device.map(str::to_owned),
+            ..asking.asked("r1", "cargo test", 100)
+        };
+        let keep = |asking: &Asking, firing: &Firing| {
+            let prompts = vec![asked.clone()];
+            asking.registry.record_prompt_run(firing, prompts).unwrap();
+        };
+        keep(&asking, &stopped);
+        asking.ends(&stopped, state, Some("Stopped for the update"), 110);
+        let all = runs::Request::all(stopped.agent.unwrap());
+        let stand = |asking: &Asking, queued: &Underway| {
+            let run = asking.page(&all, queued, LATER).runs.remove(0);
+            run.prompts[0].stand.clone()
+        };
+        let given_back = Stand::GivenBack("Stopped for the update".into());
+        let waits = |device: Option<&str>| Underway {
+            queued: vec![OnDevice {
+                device: device.map(str::to_owned),
+                ..asking.here("r1")
+            }],
+            ..Underway::default()
+        };
+        assert_eq!(stand(&asking, &waits(device)), given_back);
+        // A device names its sessions itself, so it may be another's.
+        assert_ne!(stand(&asking, &waits(Some("desktop"))), given_back);
+        if state == State::Cancelled {
+            let next = asking.asks("r1", false, 200);
+            keep(&asking, &next);
+            assert_eq!(stand(&asking, &Underway::default()), given_back);
+        }
+    }
+}
+
+/// A reader is told which of its runs are kept no more, whichever page it
+/// reads.
+#[test]
+fn runs_no_longer_kept_are_named() {
+    let mut asking = Asking::new();
+    let firings = asking.decides(2);
+    let gone = Uuid::new_v4();
+    let held = |firing| runs::Held {
+        firing,
+        mark: String::new(),
+    };
+    let request = runs::Request {
+        since_ms: Some(LATER),
+        held: vec![held(firings[0].id), held(gone)],
+        ..runs::Request::all(firings[0].agent.unwrap())
+    };
+    let page = asking.page(&request, &Underway::default(), LATER);
+    assert_eq!(page.gone, [gone]);
+    assert_eq!(page.runs.len(), 1);
+    let older = runs::Request {
+        before: Some(runs::Place {
+            at_ms: 1,
+            firing: gone,
+        }),
+        ..request
+    };
+    let page = asking.page(&older, &Underway::default(), LATER);
+    assert_eq!((page.runs.len(), page.gone), (0, vec![gone]));
 }
 
 /// Where decisions as old as a run were dropped, that none is there says
@@ -1449,4 +1604,44 @@ fn a_run_older_than_the_decisions_kept_is_forgotten() {
         asking.registry.record_prompt_decision(&later).unwrap();
     }
     assert_eq!(stand(&asking), Stand::Forgotten);
+}
+
+/// Each computer's decisions are dropped by themselves, so how far back they go
+/// is its own to say.
+#[test]
+fn the_oldest_decision_kept_is_by_computer() {
+    let asking = Asking::new();
+    let oldest = |device| asking.registry.oldest_kept_decision(device).unwrap();
+    let decide = |device: Option<&str>, count: usize, from: u64| {
+        for at in from..from + count as u64 {
+            let decided = Decision {
+                device: device.map(str::to_owned),
+                ..asking.decision(&format!("r{at}"), None, at)
+            };
+            asking.registry.record_prompt_decision(&decided).unwrap();
+        }
+    };
+    decide(None, 3, 100);
+    decide(Some("desktop"), 3, 100);
+    let more = DECISIONS_BETWEEN_PRUNES as usize;
+    decide(Some("laptop"), RETAINED_LINKED_DECISIONS + more, 1_000);
+    // It was dropped down to as many as are kept at least once.
+    assert!(oldest(Some("laptop")).is_some_and(|oldest| oldest > 1_000));
+    assert_eq!(oldest(Some("desktop")), None);
+    assert_eq!(oldest(None), None);
+    decide(None, RETAINED_DECISIONS, 10_000);
+    assert!(oldest(None).is_some());
+    assert_eq!(oldest(Some("desktop")), None);
+}
+
+/// A session comes back while it has a card or an agent.
+#[test]
+fn a_session_without_a_card_or_an_agent_isnt_kept() {
+    let mut asking = Asking::new();
+    let firing = asking.asks("r1", false, 100);
+    let agent = asking.registry.agent(firing.agent.unwrap()).unwrap();
+    let own = agent.session.unwrap().id();
+    let sessions = BTreeSet::from([own, asking.session]);
+    let kept = asking.registry.sessions_kept(&sessions).unwrap();
+    assert_eq!(kept, BTreeSet::from([own]));
 }

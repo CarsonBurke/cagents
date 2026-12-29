@@ -17,12 +17,12 @@ use crate::{
     automations::{
         Automation, Firing, FiringState, PromptScope, When, builtin,
         prompts::{
-            Decision, Outcome, PromptRef, Status,
-            runs::{self, PromptRun, Stand},
+            Decision, Outcome, PromptRef,
+            runs::{self, PromptRun, Stand, Waits},
         },
     },
     chat,
-    model::{AgentId, TerminalId},
+    model::TerminalId,
 };
 
 /// Decisions on this computer's own prompts kept, newest first; older ones are
@@ -732,28 +732,27 @@ impl Registry {
     }
 
     /// What the runs of an agent that `request` asks for were asked, and what
-    /// came of it. `now` has the prompts runs are deciding, those that wait
-    /// for another, and those left for the person that still wait.
+    /// came of it. `now` has where the prompts of runs are by then, read before
+    /// this: one decided since is among the decisions here.
     pub(crate) fn prompt_runs(
         &self,
         request: &runs::Request,
-        now: &Status,
+        now: &Underway,
         now_ms: u64,
-    ) -> Result<runs::Page, String> {
+    ) -> Result<FoundRuns, String> {
         let Origin::Automation { id: automation } = self.agent(request.agent)?.origin else {
             return Err("This agent isn't an automation's".into());
         };
         let mut rows = self.prompt_run_rows(automation, request)?;
         let more = rows.len() > PAGE_RUNS;
         rows.truncate(PAGE_RUNS);
-        let mut older = rows.last().filter(|_| more).map(|row| runs::Place {
+        let older = rows.last().filter(|_| more).map(|row| runs::Place {
             at_ms: row.firing.created_ms,
             firing: row.firing.id,
         });
         let mut decisions = self.decisions_of_runs(automation, &rows)?;
-        let decided_since = self.oldest_kept_decision()?;
         // Newest first, as the rows are.
-        let mut found = Vec::with_capacity(rows.len());
+        let mut read = Vec::with_capacity(rows.len());
         for RunRow { firing, record } in rows {
             let decided = decisions.remove(&firing.id).unwrap_or_default();
             let (asked, sent) = match record {
@@ -763,45 +762,90 @@ impl Registry {
             if asked.is_empty() {
                 continue;
             }
-            let run = firing.run.and_then(|run| self.agent_run(run).ok());
             let sent = sent.or_else(|| {
                 let request = self.agent_request(firing.run?).ok()?;
                 Some(runs::sent_digest(&request.prompt))
             });
-            let stands = Stands {
-                firing: &firing,
-                run: run.as_ref(),
-                now,
-                now_ms,
-                forgotten: decided_since.is_some_and(|since| firing.created_ms <= since),
-            };
+            read.push(ReadRun {
+                firing,
+                sent,
+                prompts: with_decisions(asked, decided),
+            });
+        }
+        let later = self.later_runs(&read)?;
+        let mut kept_since = HashMap::new();
+        let mut found = Vec::with_capacity(read.len());
+        for ReadRun {
+            firing,
+            sent,
+            prompts,
+        } in read
+        {
+            let run = firing.run.and_then(|run| self.agent_run(run).ok());
+            let mut stands = Vec::with_capacity(prompts.len());
+            for (asked, decision) in prompts {
+                let since = match kept_since.get(&asked.device) {
+                    Some(since) => *since,
+                    None => {
+                        let since = self.oldest_kept_decision(asked.device.as_deref())?;
+                        kept_since.insert(asked.device.clone(), since);
+                        since
+                    }
+                };
+                let stands_by = StandsBy {
+                    firing: &firing,
+                    run: run.as_ref(),
+                    now,
+                    now_ms,
+                    later: later.of(&asked, place(&firing)),
+                    forgotten: since.is_some_and(|since| firing.created_ms <= since),
+                };
+                stands.push(stands_by.prompt(asked, decision));
+            }
             found.push(PromptRun {
                 firing: firing.id,
                 at_ms: firing.created_ms,
                 sent,
                 mark: String::new(),
-                prompts: stands.of(asked, decided),
+                prompts: stands,
             });
         }
-        self.settle_repeats(automation, request.agent, &mut found)?;
-        let mut page = Vec::with_capacity(found.len());
-        let mut bytes = 0;
-        for mut run in found {
-            let written = serde_json::to_vec(&run.prompts).map_err(|error| error.to_string())?;
-            run.mark = crate::digest::sha256_hex(&written)[..MARK_CHARS].to_owned();
-            let held = request.held.iter().find(|held| held.firing == run.firing);
-            if held.is_some_and(|held| held.mark == run.mark) {
-                continue;
-            }
-            if !page.is_empty() && bytes + written.len() > PAGE_BYTES {
-                older = page.last().map(PromptRun::place);
-                break;
-            }
-            bytes += written.len();
-            page.push(run);
+        Ok(FoundRuns {
+            newest_first: found,
+            older,
+            gone: self.runs_gone(automation, &request.held)?,
+        })
+    }
+
+    /// Which of `held` nothing is kept of any more.
+    fn runs_gone(&self, automation: Uuid, held: &[runs::Held]) -> Result<Vec<Uuid>, String> {
+        if held.is_empty() {
+            return Ok(Vec::new());
         }
-        page.reverse();
-        Ok(runs::Page { runs: page, older })
+        let gone: Vec<String> = self
+            .db
+            .prepare_cached(
+                "SELECT value FROM json_each(?1) WHERE NOT EXISTS(
+                     SELECT 1 FROM automation_firings WHERE id = value AND automation = ?2)
+                 OR (NOT EXISTS(SELECT 1 FROM automation_prompt_runs WHERE firing = value)
+                     AND NOT EXISTS(
+                         SELECT 1 FROM automation_prompt_decisions WHERE automation = ?2
+                             AND CASE WHEN json_valid(record)
+                                 THEN json_extract(record, '$.firing') END = value))",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map(
+                        params![
+                            firing_ids(held.iter().map(|held| held.firing)),
+                            automation.to_string()
+                        ],
+                        |row| row.get(0),
+                    )?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(gone.iter().filter_map(|id| id.parse().ok()).collect())
     }
 
     /// The runs `request` asks for, newest first, and one more than a page
@@ -811,11 +855,6 @@ impl Registry {
         automation: Uuid,
         request: &runs::Request,
     ) -> Result<Vec<RunRow>, String> {
-        let held: Vec<String> = request
-            .held
-            .iter()
-            .map(|held| held.firing.to_string())
-            .collect();
         let rows: Vec<(String, Option<String>)> = self
             .db
             .prepare_cached(
@@ -833,7 +872,7 @@ impl Registry {
                             automation.to_string(),
                             request.agent.to_string(),
                             request.since_ms.unwrap_or(0) as i64,
-                            serde_json::Value::from(held).to_string(),
+                            firing_ids(request.held.iter().map(|held| held.firing)),
                             request.before.map(|before| before.at_ms as i64),
                             request.before.map(|before| before.firing.to_string()),
                             PAGE_RUNS as i64 + 1,
@@ -862,7 +901,6 @@ impl Registry {
         let Some(oldest) = rows.last() else {
             return Ok(HashMap::new());
         };
-        let firings: Vec<String> = rows.iter().map(|row| row.firing.id.to_string()).collect();
         let records: Vec<String> = self
             .db
             .prepare_cached(
@@ -878,7 +916,7 @@ impl Registry {
                         params![
                             automation.to_string(),
                             oldest.firing.created_ms as i64,
-                            serde_json::Value::from(firings).to_string()
+                            firing_ids(rows.iter().map(|row| row.firing.id))
                         ],
                         |row| row.get(0),
                     )?
@@ -896,56 +934,63 @@ impl Registry {
         Ok(decisions)
     }
 
-    /// From when every decision is still kept, or `None` while none was ever
-    /// dropped.
-    fn oldest_kept_decision(&self) -> Result<Option<u64>, String> {
+    /// From when every decision on the prompts of `device`, or of this
+    /// computer, is still kept, or `None` while none of them was ever dropped.
+    fn oldest_kept_decision(&self, device: Option<&str>) -> Result<Option<u64>, String> {
+        let retained = match device {
+            None => RETAINED_DECISIONS,
+            Some(_) => RETAINED_LINKED_DECISIONS,
+        };
         self.db
             .query_row(
-                "SELECT COUNT(*), MIN(at_ms) FROM automation_prompt_decisions",
-                [],
+                &format!(
+                    "SELECT COUNT(*), MIN(at_ms) FROM automation_prompt_decisions
+                     WHERE {DECIDED_WITH} IS ?1"
+                ),
+                [device],
                 |row| Ok((row.get::<_, u64>(0)?, row.get::<_, Option<u64>>(1)?)),
             )
-            .map(|(kept, oldest)| oldest.filter(|_| kept >= RETAINED_DECISIONS as u64))
+            .map(|(kept, oldest)| oldest.filter(|_| kept >= retained as u64))
             .map_err(|error| error.to_string())
     }
 
-    /// A prompt whose answer wasn't given is asked about again: one that a
-    /// later run of `agent` was asked too says that it was, once it no longer
-    /// waits. `found` are runs of it, newest first.
-    fn settle_repeats(
-        &self,
-        automation: Uuid,
-        agent: AgentId,
-        found: &mut [PromptRun],
-    ) -> Result<(), String> {
-        let undecided = |stand: &Stand| matches!(stand, Stand::Unknown | Stand::Deciding);
-        let Some(oldest) = found
-            .iter()
-            .rev()
-            .find(|run| run.prompts.iter().any(|prompt| undecided(&prompt.stand)))
-            .map(|run| run.at_ms)
-        else {
-            return Ok(());
+    /// The newest run asked about each prompt of `read`, newest first, whose
+    /// stand depends on whether there is a later one: those no decision was
+    /// recorded of, and those left for the person.
+    fn later_runs(&self, read: &[ReadRun]) -> Result<LaterRuns, String> {
+        let mut newest = HashMap::new();
+        let mut since = None;
+        for run in read {
+            for (asked, decision) in &run.prompts {
+                if decision
+                    .as_ref()
+                    .is_none_or(|decision| decision.outcome == Outcome::Deferred)
+                {
+                    since = Some(run.firing.created_ms);
+                    newest.insert(LaterRuns::key(asked), None);
+                }
+            }
+        }
+        let Some(since) = since else {
+            return Ok(LaterRuns(newest));
         };
-        let records: Vec<(u64, String, String)> = self
+        // Of every agent: one that hung is closed, and the next run has another.
+        let mut statement = self
             .db
             .prepare_cached(
                 "SELECT f.created_ms, f.id, p.record FROM automation_firings f
                  JOIN automation_prompt_runs p ON p.firing = f.id
-                 WHERE f.automation = ?1 AND f.created_ms >= ?2
-                   AND json_extract(f.record, '$.agent') = ?3",
+                 WHERE f.created_ms >= ?1",
             )
-            .and_then(|mut statement| {
-                statement
-                    .query_map(
-                        params![automation.to_string(), oldest as i64, agent.to_string()],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )?
-                    .collect::<rusqlite::Result<_>>()
+            .map_err(|error| error.to_string())?;
+        let records = statement
+            .query_map([since as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .map_err(|error| error.to_string())?;
-        let mut last_asked: HashMap<(TerminalId, String), runs::Place> = HashMap::new();
-        for (at_ms, firing, record) in records {
+        for record in records {
+            let (at_ms, firing, record): (u64, String, String) =
+                record.map_err(|error| error.to_string())?;
             let (Ok(firing), Ok(record)) = (
                 firing.parse(),
                 serde_json::from_str::<runs::Record>(&record),
@@ -954,22 +999,39 @@ impl Registry {
             };
             let place = runs::Place { at_ms, firing };
             for asked in record.prompts {
-                let last = last_asked
-                    .entry((asked.session, asked.request_id))
-                    .or_insert(place);
-                *last = place.max(*last);
-            }
-        }
-        for run in found {
-            let place = run.place();
-            for prompt in run.prompts.iter_mut().filter(|it| undecided(&it.stand)) {
-                let key = (prompt.asked.session, prompt.asked.request_id.clone());
-                if last_asked.get(&key).is_some_and(|last| *last > place) {
-                    prompt.stand = Stand::PassedOver;
+                if let Some(newest) = newest.get_mut(&LaterRuns::key(&asked))
+                    && newest.as_ref().is_none_or(|(last, _)| *last < place)
+                {
+                    *newest = Some((place, asked));
                 }
             }
         }
-        Ok(())
+        Ok(LaterRuns(newest))
+    }
+
+    /// Which of `sessions` still have a card or an agent, and so come back
+    /// after a restart.
+    pub(crate) fn sessions_kept(
+        &self,
+        sessions: &BTreeSet<TerminalId>,
+    ) -> Result<BTreeSet<TerminalId>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM panes WHERE kind = 'chat' AND resource = ?1)
+                     OR EXISTS(SELECT 1 FROM live_agents WHERE session_id = ?1)",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut kept = BTreeSet::new();
+        for session in sessions {
+            let here: bool = statement
+                .query_row([session.to_string()], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            if here {
+                kept.insert(*session);
+            }
+        }
+        Ok(kept)
     }
 
     /// Keeps that `request` is done with, so it is not taken up again after
@@ -1396,69 +1458,234 @@ struct RunRow {
     record: Option<runs::Record>,
 }
 
-/// What the prompts of one run are to be read by.
-struct Stands<'a> {
-    firing: &'a Firing,
-    run: Option<&'a Run>,
-    /// The prompts being decided, waiting for another run, or left waiting.
-    now: &'a Status,
-    now_ms: u64,
-    /// Whether decisions from when it ran may have been dropped.
-    forgotten: bool,
+/// A [`RunRow`] with what was decided of each prompt in it.
+struct ReadRun {
+    firing: Firing,
+    sent: Option<String>,
+    prompts: Vec<(runs::Asked, Option<Decision>)>,
 }
 
-impl Stands<'_> {
-    /// How each prompt of `asked` stands, by its decision in `decided`.
-    fn of(&self, asked: Vec<runs::Asked>, mut decided: Vec<Decision>) -> Vec<runs::Prompt> {
-        asked
-            .into_iter()
-            .map(|asked| {
-                let decision = decided.iter().position(|decision| {
-                    decision.session == asked.session && decision.request_id == asked.request_id
-                });
-                let stand = match decision {
-                    Some(at) => Stand::Decided(Box::new(decided.remove(at))),
-                    None => self.undecided(&asked),
-                };
-                // A device names its sessions itself, so one may be called as
-                // one here is.
-                let waits = asked.device.is_none()
-                    && matches!(
-                        &stand,
-                        Stand::Decided(decision) if decision.outcome == Outcome::Deferred
-                    )
-                    && is_among(&self.now.left, &asked);
-                runs::Prompt {
-                    asked,
-                    stand,
-                    waits,
-                }
+/// A prompt as the device that has it names it: `None` for this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OnDevice {
+    pub(crate) device: Option<String>,
+    pub(crate) prompt: PromptRef,
+}
+
+impl OnDevice {
+    fn is(&self, asked: &runs::Asked) -> bool {
+        self.prompt.session == asked.session
+            && self.prompt.request_id == asked.request_id
+            && self.device == asked.device
+    }
+}
+
+/// The prompts that go to an automation and aren't settled.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Underway {
+    /// Those a run is deciding.
+    pub(crate) deciding: Vec<OnDevice>,
+    /// Those that wait for a run, their first or another.
+    pub(crate) queued: Vec<OnDevice>,
+}
+
+/// What [`Registry::prompt_runs`] found.
+#[derive(Debug)]
+pub(crate) struct FoundRuns {
+    newest_first: Vec<PromptRun>,
+    older: Option<runs::Place>,
+    gone: Vec<Uuid>,
+}
+
+impl FoundRuns {
+    /// The prompts here that were left for the person and may wait for them.
+    pub(crate) fn left(&self) -> Vec<PromptRef> {
+        let prompts = self.newest_first.iter().flat_map(|run| &run.prompts);
+        prompts
+            .filter(|prompt| prompt.waits != Waits::No)
+            .map(|prompt| PromptRef {
+                session: prompt.asked.session,
+                request_id: prompt.asked.request_id.clone(),
             })
             .collect()
     }
 
+    /// The page that answers `request`, in which each of [`Self::left`] waits
+    /// as `waits` says.
+    pub(crate) fn page(
+        self,
+        request: &runs::Request,
+        waits: impl Fn(&PromptRef) -> Waits,
+    ) -> Result<runs::Page, String> {
+        let mut older = self.older;
+        let mut page: Vec<PromptRun> = Vec::with_capacity(self.newest_first.len());
+        let mut bytes = 0;
+        for mut run in self.newest_first {
+            for prompt in &mut run.prompts {
+                if prompt.waits != Waits::No {
+                    prompt.waits = waits(&PromptRef {
+                        session: prompt.asked.session,
+                        request_id: prompt.asked.request_id.clone(),
+                    });
+                }
+            }
+            let written = serde_json::to_vec(&run.prompts).map_err(|error| error.to_string())?;
+            run.mark = crate::digest::sha256_hex(&written)[..MARK_CHARS].to_owned();
+            let held = request.held.iter().find(|held| held.firing == run.firing);
+            if held.is_some_and(|held| held.mark == run.mark) {
+                continue;
+            }
+            if !page.is_empty() && bytes + written.len() > PAGE_BYTES {
+                older = page.last().map(PromptRun::place);
+                break;
+            }
+            bytes += written.len();
+            page.push(run);
+        }
+        page.reverse();
+        Ok(runs::Page {
+            runs: page,
+            older,
+            gone: self.gone,
+        })
+    }
+}
+
+type AskedId = (Option<String>, TerminalId, String);
+
+/// The newest run asked about each of some prompts, and as what. A provider
+/// that restarted gives the ID of one prompt to another.
+struct LaterRuns(HashMap<AskedId, Option<(runs::Place, runs::Asked)>>);
+
+impl LaterRuns {
+    fn key(asked: &runs::Asked) -> AskedId {
+        (
+            asked.device.clone(),
+            asked.session,
+            asked.request_id.clone(),
+        )
+    }
+
+    /// What was asked under the ID of `asked` after the run at `place`.
+    fn of(&self, asked: &runs::Asked, place: runs::Place) -> Later {
+        match self.0.get(&Self::key(asked)) {
+            Some(Some((last, again))) if *last > place => {
+                if again.form == asked.form && again.text == asked.text {
+                    Later::Again
+                } else {
+                    Later::Another
+                }
+            }
+            _ => Later::Nothing,
+        }
+    }
+}
+
+/// What a later run was asked about under the ID of a prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Later {
+    Nothing,
+    /// The same prompt.
+    Again,
+    /// Another prompt, given the same ID.
+    Another,
+}
+
+fn place(firing: &Firing) -> runs::Place {
+    runs::Place {
+        at_ms: firing.created_ms,
+        firing: firing.id,
+    }
+}
+
+fn firing_ids(firings: impl Iterator<Item = Uuid>) -> String {
+    let ids: Vec<String> = firings.map(|id| id.to_string()).collect();
+    serde_json::Value::from(ids).to_string()
+}
+
+/// Each of `asked` with its own of a run's `decided`.
+fn with_decisions(
+    asked: Vec<runs::Asked>,
+    mut decided: Vec<Decision>,
+) -> Vec<(runs::Asked, Option<Decision>)> {
+    let of = |asked: runs::Asked| {
+        let decision = decided.iter().position(|decision| {
+            decision.session == asked.session && decision.request_id == asked.request_id
+        });
+        let decision = decision.map(|at| decided.remove(at));
+        (asked, decision)
+    };
+    asked.into_iter().map(of).collect()
+}
+
+/// What a prompt a run was asked about stands by.
+struct StandsBy<'a> {
+    firing: &'a Firing,
+    run: Option<&'a Run>,
+    now: &'a Underway,
+    now_ms: u64,
+    later: Later,
+    /// Whether decisions from when it ran may have been dropped.
+    forgotten: bool,
+}
+
+impl StandsBy<'_> {
+    /// How `asked` stands, by the `decision` recorded of it. Whether one left
+    /// for the person waits is left open.
+    fn prompt(&self, asked: runs::Asked, decision: Option<Decision>) -> runs::Prompt {
+        let stand = match decision {
+            Some(decision) => Stand::Decided(Box::new(decision)),
+            None => self.undecided(&asked),
+        };
+        // A linked device doesn't say what waits there once it was left.
+        let may_wait = asked.device.is_none()
+            && self.later == Later::Nothing
+            && matches!(&stand, Stand::Decided(decision) if decision.outcome == Outcome::Deferred);
+        let again = matches!(stand, Stand::Failed(_)) && self.is_queued(&asked);
+        runs::Prompt {
+            asked,
+            stand,
+            waits: if may_wait {
+                Waits::NotKnownYet
+            } else {
+                Waits::No
+            },
+            again,
+        }
+    }
+
+    /// Whether it waits for another run. Only the newest one asked can tell by
+    /// the ID.
+    fn is_queued(&self, asked: &runs::Asked) -> bool {
+        self.later == Later::Nothing && self.now.queued.iter().any(|prompt| prompt.is(asked))
+    }
+
     fn undecided(&self, asked: &runs::Asked) -> Stand {
-        if self.firing.state.is_active()
-            || is_among(&self.now.deciding, asked)
-            || self.answers_on_their_way()
+        if self.later == Later::Nothing
+            && (self.firing.state.is_active()
+                || self.now.deciding.iter().any(|prompt| prompt.is(asked))
+                || self.answers_on_their_way())
         {
             return Stand::Deciding;
         }
-        if self.firing.state == FiringState::Succeeded {
-            return if is_among(&self.now.retrying, asked) {
-                Stand::PassedOver
-            } else if self.forgotten {
-                Stand::Forgotten
-            } else {
-                Stand::Unknown
-            };
+        let again = self.later == Later::Again || self.is_queued(asked);
+        match self.firing.state {
+            FiringState::Succeeded if again => Stand::PassedOver,
+            FiringState::Succeeded if self.forgotten => Stand::Forgotten,
+            FiringState::Succeeded => Stand::Unknown,
+            // It was stopped, for an update or for another prompt that goes
+            // first, or cut off, which says nothing of the prompt.
+            state if again && state != FiringState::Failed => Stand::GivenBack(self.why()),
+            _ => Stand::Failed(self.why()),
         }
-        let why = self
-            .run
+    }
+
+    /// What the run said of how it ended.
+    fn why(&self) -> String {
+        self.run
             .and_then(|run| run.result.diagnostic.clone())
             .or_else(|| self.firing.diagnostic.clone())
-            .unwrap_or_default();
-        Stand::Failed(why)
+            .unwrap_or_default()
     }
 
     /// Whether it ended so lately that its answers may yet be given, which is
@@ -1471,12 +1698,6 @@ impl Stands<'_> {
                 .finished_ms
                 .is_some_and(|finished| self.now_ms.saturating_sub(finished) < GIVING_MS)
     }
-}
-
-fn is_among(prompts: &[PromptRef], asked: &runs::Asked) -> bool {
-    prompts
-        .iter()
-        .any(|prompt| prompt.session == asked.session && prompt.request_id == asked.request_id)
 }
 
 fn record_decision(db: &rusqlite::Connection, decision: &Decision) -> Result<(), String> {
@@ -1536,6 +1757,21 @@ fn settle_in(db: &rusqlite::Connection, settled: &Settled) -> Result<(), String>
 
 #[cfg(test)]
 impl Registry {
+    /// Gives `session` an open agent, as one its workspace shows has.
+    pub(in crate::host) fn show_session_for_test(&self, session: &chat::Session) {
+        let channel = crate::model::ChannelId::new();
+        let mut agent = crate::agent_execution::Agent::fixture_placed_in(channel);
+        agent.session = Some(crate::agent_execution::HostedSession::Chat(session.clone()));
+        let (id, session) = (agent.id.to_string(), session.id.to_string());
+        self.db
+            .execute(
+                "INSERT INTO agents(id, origin, record, session_id, closed)
+                 VALUES (?1, '\"User\"', ?2, ?3, 0)",
+                params![id, encode(&agent).unwrap(), session],
+            )
+            .unwrap();
+    }
+
     pub(in crate::host) fn set_settle_prompt_failure_for_test(
         &self,
         refuse: bool,

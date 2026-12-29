@@ -42,12 +42,14 @@ use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
     automations::{
         Firing, FiringState, PromptScope, Request, Response,
-        prompts::{self as shared, Coverage, Decision, Outcome, PromptRef, Status, runs},
+        prompts::{
+            self as shared, Coverage, Decision, Outcome, PromptRef, Status, runs, runs::Waits,
+        },
     },
     chat,
     host::{
         agent_execution,
-        model::automation_prompts::{Answerer, Settled, route},
+        model::automation_prompts::{Answerer, OnDevice, Settled, Underway, route},
         state::{HostLock, SharedHost},
         wake::Wake,
     },
@@ -207,11 +209,34 @@ struct Inner {
     devices: devices::Devices,
 }
 
-/// The prompts runs are deciding, and those that wait to be tried again.
+/// The prompts runs are deciding, and those that wait for one.
 #[derive(Debug, Clone, Default)]
 struct Progress {
     deciding: Vec<PromptRef>,
+    /// Those of a failed run, to be tried again.
     retrying: Vec<PromptRef>,
+    /// Those and every other that waits for a run.
+    queued: Vec<PromptRef>,
+}
+
+impl Progress {
+    fn of(ledger: &Ledger) -> Self {
+        Self {
+            deciding: ledger.deciding(),
+            retrying: ledger.retrying(),
+            queued: ledger.queued(),
+        }
+    }
+
+    /// Adds these prompts of `device`, or of this computer, to `underway`.
+    fn add_to(self, underway: &mut Underway, device: Option<&str>) {
+        let on = |prompt| OnDevice {
+            device: device.map(str::to_owned),
+            prompt,
+        };
+        underway.deciding.extend(self.deciding.into_iter().map(on));
+        underway.queued.extend(self.queued.into_iter().map(on));
+    }
 }
 
 #[derive(Default)]
@@ -451,13 +476,7 @@ impl Handle {
                 }
             };
             drop(host);
-            let progress = {
-                let work = self.work();
-                Progress {
-                    deciding: work.ledger.deciding(),
-                    retrying: work.ledger.retrying(),
-                }
-            };
+            let progress = Progress::of(&self.work().ledger);
             *self.progress() = progress;
             if !self.0.wake.wait(observed, next) {
                 return;
@@ -1371,23 +1390,73 @@ pub(super) fn runs(
 ) -> Result<shared::runs::Page, String> {
     let registry = agent_execution::registry(host)?;
     let now = now()?;
-    let Progress { deciding, retrying } =
-        handle(host).map_or_else(Progress::default, |handle| handle.progress().clone());
-    let settled = registry
+    // A prompt leaves these once its decision is recorded, so they are read
+    // before the decisions. It is settled before that, so what is settled is
+    // read after them.
+    let mut underway = Underway::default();
+    if let Some(answering) = handle(host) {
+        let own = answering.progress().clone();
+        own.add_to(&mut underway, None);
+        for (device, progress) in answering.0.devices.progress() {
+            progress.add_to(&mut underway, Some(&device));
+        }
+    }
+    let found = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .settled_prompts(now, SETTLED_RETENTION_MS)?
-        .0;
-    let standing = Status {
-        sessions: Vec::new(),
-        left: still_shown(host, settled),
-        deciding,
-        retrying,
+        .prompt_runs(request, &underway, now)?;
+    let left = found.left();
+    let waits = waits(host, &registry, &left, now)?;
+    found.page(request, |prompt| {
+        let at = left.iter().position(|left| left == prompt);
+        at.map_or(Waits::No, |at| waits[at])
+    })
+}
+
+/// Whether each of `left`, which were left for the person, still waits for
+/// them.
+fn waits(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    left: &[PromptRef],
+    now: u64,
+) -> Result<Vec<Waits>, String> {
+    if left.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (settled, kept) = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut settled = registry.settled_prompts(now, SETTLED_RETENTION_MS)?.0;
+        settled.retain(|prompt| left.iter().any(|left| is(left, prompt)));
+        let sessions = settled.iter().map(|prompt| prompt.session).collect();
+        (settled, registry.sessions_kept(&sessions)?)
     };
-    registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .prompt_runs(request, &standing, now)
+    // Read before what is shown, so that one coming back meanwhile isn't taken
+    // for one that no longer waits.
+    let away: Vec<bool> = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        left.iter()
+            .map(|left| {
+                kept.contains(&left.session)
+                    && !state.chats.contains_key(&left.session)
+                    && settled.iter().any(|prompt| is(left, prompt))
+            })
+            .collect()
+    };
+    let shown = still_shown(host, settled);
+    Ok(left
+        .iter()
+        .zip(away)
+        .map(|(left, away)| match away {
+            _ if shown.contains(left) => Waits::Yes,
+            true => Waits::NotKnownYet,
+            false => Waits::No,
+        })
+        .collect())
+}
+
+fn is(prompt: &PromptRef, settled: &Settled) -> bool {
+    prompt.session == settled.session && prompt.request_id == settled.request_id
 }
 
 /// Has `id`, an automation that answers permission prompts, answer those that
@@ -1444,8 +1513,9 @@ fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Resu
     if answering.is_none() && !crate::host::workspace_reopening(host) {
         return Ok(Status::default());
     }
-    let Progress { deciding, retrying } =
-        answering.map_or_else(Progress::default, |handle| handle.progress().clone());
+    let Progress {
+        deciding, retrying, ..
+    } = answering.map_or_else(Progress::default, |handle| handle.progress().clone());
     let live: Vec<(TerminalId, std::path::PathBuf)> = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1848,9 +1918,9 @@ fn scan(
 mod tests {
     use super::{
         super::service::{Moved, Moves},
-        Answerer, By, Decision, Inner, Key, Outcome, PROGRESS_SAMPLE, SETTLED_RETENTION_MS,
-        STALLED_AFTER, Started, TerminalId, Turn, Watch, Work, agent_execution, answer_waiting,
-        chat, context, failed, now, scan,
+        Answerer, By, Decision, Inner, Key, Outcome, PROGRESS_SAMPLE, PromptRef,
+        SETTLED_RETENTION_MS, STALLED_AFTER, Started, TerminalId, Turn, Waits, Watch, Work,
+        agent_execution, answer_waiting, chat, context, failed, now, scan,
         session::WROTE,
         shared,
     };
@@ -2531,6 +2601,33 @@ mod tests {
             }
             deciding.close();
         }
+    }
+
+    #[test]
+    fn one_left_for_the_person_waits_while_its_session_shows_it_or_is_to_come_back() {
+        let deciding = Deciding::new();
+        let host = &deciding.host;
+        let left = [PromptRef {
+            session: deciding.key.0,
+            request_id: deciding.key.1.clone(),
+        }];
+        let waits = || super::waits(host, &deciding.registry, &left, 1).unwrap();
+        assert_eq!(waits(), [Waits::No], "it was left by nobody yet");
+        deciding.run("allow", || {
+            crate::host::chat::tests::attached_command(host, 1, deciding.key.0, typed("Wait"))
+                .unwrap();
+        });
+        assert_eq!(waits(), [Waits::Yes]);
+        // As the daemon starts, before the session is back.
+        let away = host.lock().unwrap().chats.remove(&deciding.key.0).unwrap();
+        assert_eq!(waits(), [Waits::No], "nothing would bring it back");
+        let registry = deciding.registry.lock().unwrap();
+        registry.show_session_for_test(&away.session());
+        drop(registry);
+        assert_eq!(waits(), [Waits::NotKnownYet]);
+        host.lock().unwrap().chats.insert(deciding.key.0, away);
+        assert_eq!(waits(), [Waits::Yes]);
+        deciding.close();
     }
 
     /// Whatever became of the run it was first sent to, also where the daemon
