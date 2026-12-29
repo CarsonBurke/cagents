@@ -198,7 +198,7 @@ pub fn consent(definition: &Definition) -> Option<String> {
     };
     let triggers = || definition.all_triggers();
     let mut allows: Vec<Cow<'_, str>> = Vec::with_capacity(3);
-    if definition.has_permission_prompt() && !triggers().any(described) {
+    if triggers().any(|when| when.answers_prompts() && !described(when)) {
         allows.push("reads the chats that ask for permission and answers for you".into());
     }
     if definition.has_steward() && definition.prompt.contains("{mode}") {
@@ -322,5 +322,16 @@ mod tests {
             version: 2,
         });
         assert_eq!(consent(&bot), None);
+
+        // The other built-in's tells of merges, not of prompts it is given.
+        bot.builtin = Some(builtin::Reference {
+            key: builtin::MERGED_WORKTREES.into(),
+            version: 1,
+        });
+        bot.when = When::PullRequestMerged { scope };
+        assert_eq!(
+            consent(&bot).unwrap(),
+            "Once enabled, it reads the chats that ask for permission and answers for you."
+        );
     }
 }
