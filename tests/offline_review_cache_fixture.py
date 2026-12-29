@@ -224,6 +224,29 @@ class OfflineReviewCache(unittest.TestCase):
         self.assertEqual([issue["number"] for issue in pr["closingIssuesReferences"]["nodes"]], [41])
         self.assertEqual(pr["latestOpinionatedReviews"]["nodes"][0]["state"], "CHANGES_REQUESTED")
 
+    def test_a_failed_job_has_a_log_and_runs_again_as_another_job(self):
+        self.helper("--live", "--discussed")
+        job = "repos/octo-org/fixture-app/actions/jobs/"
+        log = self.gh_run("api", "--allow-escape-sequences", job + "1/logs").stdout
+        self.assertIn("2026-11-18T10:17:02.1234567Z thread 'cache::", log)
+        self.assertIn("terminal escape sequences", self.gh_run("api", job + "1/logs", check=False).stderr)
+        failed = [step for step in self.gh("api", job + "1")["steps"] if step["conclusion"] == "failure"]
+        self.assertEqual([(step["name"], step["started_at"]) for step in failed], [("Run tests", "2026-11-18T10:17:02Z")])
+        self.assertIn("(HTTP 404)", self.gh_run("api", job + "3/logs", check=False).stderr)
+        again = ("api", "--method", "POST", "repos/octo-org/fixture-app/actions/runs/570/rerun-failed-jobs")
+        config = self.fixture / "home" / ".config"
+        refusal = config / "fixture-forge-rerun-error"
+        refusal.write_text("This workflow run cannot be retried")
+        refused = self.gh_run(*again, check=False)
+        self.assertEqual((refused.returncode, refused.stderr),
+                         (1, "gh: This workflow run cannot be retried (HTTP 403)\n"))
+        refusal.unlink()
+        self.gh_run(*again)
+        checks = json.loads((config / "fixture-forge-prs.json").read_text())[0]["statusCheckRollup"]
+        again = next(check for check in checks if check["name"] == "test (ubuntu-latest)")
+        self.assertEqual((again["status"], again["detailsUrl"].rsplit("/", 1)[1]), ("IN_PROGRESS", "1001"))
+        self.assertFalse([check for check in checks if check["conclusion"] == "FAILURE"])
+
     def test_live_checkout_query_matches_the_existing_worktree_and_remote_branch(self):
         seed = json.loads(self.helper("--live").stdout)
         source = (GITHUB_SOURCE / "github/checkout.rs").read_text()

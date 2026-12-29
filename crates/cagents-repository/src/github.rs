@@ -29,6 +29,7 @@ mod activity;
 mod authored;
 mod base_checks;
 mod branch_heads;
+mod check_logs;
 pub mod checkout;
 #[cfg(feature = "host")]
 mod command_context;
@@ -51,6 +52,7 @@ pub use activity::{ActivityEntry, Happened, PullRequestActivity, Reviewer, Revie
 pub use authored::AuthoredPullRequests;
 pub use base_checks::{BaseChecks, OnBase};
 pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
+pub use check_logs::{FailedStep, LogPart, names_a_problem};
 pub use conditional::{ProbeOutcome, ProbeState, Revalidation, checks_settling, issues_probe_path};
 pub use failing_checks::{BROWSING_CHECKS_WAIT, REFRESH_CHECKS_WAIT};
 pub use numbered::{Issue, Numbered, PULL_REQUEST_CHECKS_BATCH, PULL_REQUEST_NUMBER_BATCH};
@@ -714,7 +716,7 @@ impl PullRequestCheck {
 
     /// The Actions run and job its link names. GitHub numbers both as it makes
     /// them, so a later run has the higher pair, as has a job run again.
-    fn run_and_job(&self) -> Option<(u64, u64)> {
+    pub fn run_and_job(&self) -> Option<(u64, u64)> {
         // After the owner and the repository, which can have any name.
         let path = self.link.path_segments()?.skip(2).collect::<Vec<_>>();
         let ["actions", "runs", run, "job", job] = path[..] else {
@@ -1548,6 +1550,30 @@ pub trait GitHubReviewApi: Send + Sync {
     ) -> Result<PullRequestActivity, GitHubError> {
         Err(GitHubError::Inspection(
             "The conversation is unavailable with this review service".into(),
+        ))
+    }
+
+    /// What the steps of the Actions job `job` that failed said, shortened.
+    fn failed_log(
+        &self,
+        _repository: &GitHubRepoKey,
+        _job: u64,
+        _cancellation: &CancellationToken,
+    ) -> Result<Vec<FailedStep>, GitHubError> {
+        Err(GitHubError::Inspection(
+            "Logs are unavailable with this review service".into(),
+        ))
+    }
+
+    /// Has the failed jobs of the Actions run `run` run again.
+    fn rerun_failed_jobs(
+        &self,
+        _repository: &GitHubRepoKey,
+        _run: u64,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        Err(GitHubError::Inspection(
+            "Running checks again is unavailable with this review service".into(),
         ))
     }
 
@@ -3077,6 +3103,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
         repository: &GitHubRepoKey,
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, GitHubError> {
+        self.run_answered(command, repository, cancellation, |_| false)
+    }
+
+    /// As [`Self::run_checked`], where a failure that `answers` says nothing
+    /// against the host, and backs off no other read of it.
+    fn run_answered(
+        &self,
+        command: &CommandSpec,
+        repository: &GitHubRepoKey,
+        cancellation: &CancellationToken,
+        answers: impl FnOnce(&GitHubError) -> bool,
+    ) -> Result<ProcessOutput, GitHubError> {
         self.with_transport_scope(&repository.authority(), command_resource(command), || {
             repository.validate()?;
             if let Some(limit) = polling::rate_limit(&repository.authority()) {
@@ -3086,6 +3124,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .execute(command, cancellation)
                 .map_err(GitHubError::from)
                 .and_then(|output| self.checked_output(output, repository));
+            if result.as_ref().is_err_and(answers) {
+                return result;
+            }
             charge_host(repository, result)
         })
     }
@@ -3610,6 +3651,24 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<PullRequestActivity, GitHubError> {
         self.pull_request_activity(key, cancellation)
+    }
+
+    fn failed_log(
+        &self,
+        repository: &GitHubRepoKey,
+        job: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<FailedStep>, GitHubError> {
+        self.failed_job_log(repository, job, cancellation)
+    }
+
+    fn rerun_failed_jobs(
+        &self,
+        repository: &GitHubRepoKey,
+        run: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        self.rerun_failed_jobs_of(repository, run, cancellation)
     }
 
     fn start_review(

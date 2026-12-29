@@ -19,8 +19,8 @@ use super::*;
 use crate::chat_pictures::{CommittedPicture, Unread};
 use crate::github::polling::RateLimit;
 use crate::github::{
-    AddReviewThreadRequest, GitHubError, GitHubReviewApi, ListPullRequestsRequest, PendingReview,
-    PullRequest, PullRequestActivity, PullRequestComment, PullRequestConversation,
+    AddReviewThreadRequest, FailedStep, GitHubError, GitHubReviewApi, ListPullRequestsRequest,
+    PendingReview, PullRequest, PullRequestActivity, PullRequestComment, PullRequestConversation,
     PullRequestFilePage, PullRequestFiles, PullRequestPage, PullRequestReviewThread,
     ReplyToThreadRequest, ReviewContext, ReviewMutationOutcome, ReviewRefresh, SubmitReviewRequest,
     SubmittedReview, review_requests,
@@ -264,6 +264,16 @@ pub enum ReviewOperation {
     Picture(CommittedPicture),
     /// Its conversation, checks and links. Appended.
     Activity(PullRequestKey),
+    /// Why an Actions job failed. Appended.
+    FailedLog {
+        repository: GitHubRepoKey,
+        job: u64,
+    },
+    /// Has the failed jobs of an Actions run run again. Appended.
+    RerunFailedJobs {
+        repository: GitHubRepoKey,
+        run: u64,
+    },
 }
 
 /// A picture's file, as base64 text in JSON.
@@ -299,6 +309,8 @@ pub enum ReviewAnswer {
     Picture(Result<PictureBytes, Unread>),
     /// Appended.
     Activity(Box<PullRequestActivity>),
+    /// Appended.
+    FailedLog(Vec<FailedStep>),
 }
 
 /// Why a [`ReviewOperation`] has no answer, keeping what the review tells
@@ -392,7 +404,9 @@ impl ReviewOperation {
             | Self::Discard { repository, .. }
             | Self::ResolveThread { repository, .. }
             | Self::SetFileViewed { repository, .. }
-            | Self::SetFilesViewed { repository, .. } => Some(repository),
+            | Self::SetFilesViewed { repository, .. }
+            | Self::FailedLog { repository, .. }
+            | Self::RerunFailedJobs { repository, .. } => Some(repository),
         }
     }
 
@@ -412,7 +426,11 @@ impl ReviewOperation {
             github(repository.validate())?;
         }
         match self {
-            Self::Remotes | Self::RangeEntries { .. } | Self::MatchRemote(_) => Ok(()),
+            Self::Remotes
+            | Self::RangeEntries { .. }
+            | Self::MatchRemote(_)
+            | Self::FailedLog { .. }
+            | Self::RerunFailedJobs { .. } => Ok(()),
             Self::FetchRange(PullRequestFetch { remote, number, .. }) => {
                 // Only a remote's name, never a path or an option: Git takes
                 // a bare name that isn't a configured remote as a path, so
@@ -615,6 +633,12 @@ impl ReviewOperation {
             Self::Files(key) => ReviewAnswer::Files(api.pull_request_files(&key, c)?),
             Self::Conversation(key) => ReviewAnswer::Conversation(api.conversation(&key, c)?),
             Self::Activity(key) => ReviewAnswer::Activity(Box::new(api.activity(&key, c)?)),
+            Self::FailedLog { repository, job } => {
+                ReviewAnswer::FailedLog(api.failed_log(&repository, job, c)?)
+            }
+            Self::RerunFailedJobs { repository, run } => {
+                ReviewAnswer::Done(api.rerun_failed_jobs(&repository, run, c)?)
+            }
             Self::PullRequest(key) => {
                 ReviewAnswer::PullRequest(Box::new(api.pull_request(&key, c)?))
             }

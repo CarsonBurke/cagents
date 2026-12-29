@@ -467,20 +467,44 @@ def talk_about(pr, config):
     def at(minute, second=0):
         return f"2026-11-18T10:{minute:02}:{second:02}Z"
 
+    # Each workflow is a run of its own, so that the failed jobs of one can
+    # run again while another is still under way.
+    runs = {"CI": 570, "Documentation": 571, "macOS": 572}
+
     def run(name, conclusion, seconds, workflow="CI"):
         done = conclusion is not None
         number = len(pr["statusCheckRollup"]) + 1
         pr["statusCheckRollup"].append({
             "__typename": "CheckRun", "name": name, "status": "COMPLETED" if done else "IN_PROGRESS",
             "conclusion": conclusion, "workflowName": workflow, "event": "pull_request",
-            "detailsUrl": f"{REMOTE}/actions/runs/570/job/{number}", "startedAt": at(12),
+            "detailsUrl": f"{REMOTE}/actions/runs/{runs[workflow]}/job/{number}", "startedAt": at(12),
             "completedAt": at(12 + seconds // 60, seconds % 60) if done else None})
 
     run("test (ubuntu-latest)", "FAILURE", 318)
-    run("test (macos-latest)", None, 0)
+    run("test", None, 0, "macOS")
     run("lint", "SUCCESS", 48)
     run("build", "SUCCESS", 185)
     run("docs", "SKIPPED", 0, "Documentation")
+    logs = config / "fixture-forge-job-logs"
+    logs.mkdir(exist_ok=True)
+    said_by_tests = ["##[group]Run cargo test --locked", "cargo test --locked", "##[endgroup]", "", "running 212 tests"]
+    said_by_tests += [f"test handler::tests::serves_{number:03} ... ok" for number in range(140)]
+    said_by_tests += ["test cache::tests::a_region_shares_its_language ... \x1b[31mFAILED\x1b[m", "",
+                      "---- cache::tests::a_region_shares_its_language stdout ----",
+                      "thread 'cache::tests::a_region_shares_its_language' panicked at src/cache.rs:48:9:",
+                      "assertion `left == right` failed", '  left: "/index:fr-CA"', ' right: "/index:fr"', ""]
+    said_by_tests += [f"test server::tests::answers_{number:03} ... ok" for number in range(71)]
+    said_by_tests += ["", "test result: FAILED. 211 passed; 1 failed; 0 ignored; finished in 4.02s", "",
+                      "##[error]Process completed with exit code 101."]
+    steps = [("Set up job", ["Current runner version: '2.331.0'"], 1, "success"),
+             ("Run tests", said_by_tests, 2, "failure"),
+             ("Complete job", ["Cleaning up orphan processes"], 3, "success")]
+    write(logs / "1.log", "".join(f"2026-11-18T10:17:{second:02}.1234567Z {line}\n"
+                                  for _, said, second, _ in steps for line in said))
+    write(logs / "1.json", json.dumps({"id": 1, "status": "completed", "conclusion": "failure", "steps": [
+        {"number": number, "name": name, "status": "completed", "conclusion": conclusion,
+         "started_at": f"2026-11-18T10:17:{second:02}Z", "completed_at": f"2026-11-18T10:17:{second:02}Z"}
+        for number, (name, _, second, conclusion) in enumerate(steps, 1)]}) + "\n")
     pr["labels"] = [{"name": "bug", "color": "d73a4a", "description": "Something isn't working"},
                     {"name": "area: cache", "color": "0e8a16", "description": None}]
     pr["fixtureAssignees"] = ["octocat"]

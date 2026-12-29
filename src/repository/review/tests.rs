@@ -169,6 +169,14 @@ fn each_operation_runs_the_services_own_commands() {
         },
         ReviewOperation::Conversation(key(7)),
         ReviewOperation::Activity(key(7)),
+        ReviewOperation::FailedLog {
+            repository: repository(),
+            job: 7,
+        },
+        ReviewOperation::RerunFailedJobs {
+            repository: repository(),
+            run: 7,
+        },
         ReviewOperation::PullRequest(key(7)),
         ReviewOperation::SearchPullRequests {
             repository: repository(),

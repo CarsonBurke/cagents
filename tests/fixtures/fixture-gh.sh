@@ -56,6 +56,15 @@
 #       pull request or a commit's SHA; without it, a person did. An open seed
 #       into main whose body says `Closes #N` would close issue N, and merging
 #       it here does.
+#   home/.config/fixture-forge-job-logs/JOB.log  The whole log of the Actions
+#       job JOB, each line after the time it was printed, as GitHub keeps it.
+#       Without it, GitHub has none (404).
+#   home/.config/fixture-forge-job-logs/JOB.json  The job itself, as GitHub's
+#       REST API answers it: `steps`, each with name, conclusion, started_at
+#       and completed_at. Without it, no step is known to have failed (404).
+#   home/.config/fixture-forge-rerun-error  GitHub's words as it refuses to run
+#       failed jobs again. Without it, the failed checks whose detailsUrl names
+#       the run are in progress from then on, as jobs with new numbers.
 #   home/.config/fixture-forge-canonical-repository  The canonical OWNER/NAME
 #       to return for case-insensitive matches in repo view.
 #   home/.config/fixture-forge-delay  Seconds every answer waits first.
@@ -961,6 +970,49 @@ review_write() {
     fi
 }
 
+# What the Actions job at $endpoint, which a seeded check names, said and when
+# its steps ran.
+actions_job() {
+    name=${endpoint##*/actions/jobs/}
+    case $name in
+        */logs) name=${name%/logs}.log ;;
+        *) name=$name.json ;;
+    esac
+    case $name in *[!0-9a-z.]*) rest_not_found ;; esac
+    [ -f "$config/fixture-forge-job-logs/$name" ] || rest_not_found
+    if ! "$escapes" && grep -q "$(printf '\033')" "$config/fixture-forge-job-logs/$name"; then
+        printf '%s\n' 'the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway' >&2
+        exit 1
+    fi
+    cat -- "$config/fixture-forge-job-logs/$name"
+}
+
+# The failed jobs of the Actions run at $endpoint run again.
+actions_rerun() {
+    run=${endpoint%/rerun-failed-jobs}
+    run=${run##*/}
+    case $run in '' | *[!0-9]*) rest_not_found ;; esac
+    check_seed
+    if [ -f "$config/fixture-forge-rerun-error" ]; then
+        refusal=$(cat -- "$config/fixture-forge-rerun-error")
+        jq -cn --arg message "$refusal" '{message: $message, status: "403"}'
+        printf 'gh: %s (HTTP 403)\n' "$refusal" >&2
+        exit 1
+    fi
+    exec 9>>"$config/fixture-forge-create.lock"
+    flock 9
+    next=$(mktemp "$pull_requests.XXXXXX")
+    jq --arg run "$run" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+        map(if .statusCheckRollup then .statusCheckRollup |= map(
+            if .conclusion == "FAILURE" and (.detailsUrl // "" | contains("/actions/runs/\($run)/job/"))
+            then . + {status: "IN_PROGRESS", conclusion: null, startedAt: $now, completedAt: null,
+                detailsUrl: (.detailsUrl | sub("/job/(?<job>[0-9]+)$"; "/job/\(.job | tonumber + 1000)"))}
+            else . end) else . end)' "$pull_requests" > "$next"
+    mv -- "$next" "$pull_requests"
+    log_review_write "rerun	$run"
+    printf '{}\n'
+}
+
 rest_not_found() {
     ! "$include" || headers '404 Not Found' core
     printf '%s' '{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}'
@@ -981,10 +1033,11 @@ api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
     mutation= variables= slug= node= review_path= branches= numbers= merge_head= merge_method= merge_title= merge_body=
     search_open= search_all= search_text= open_cursor= open_limit=50 all_limit=100 if_none_match=
-    projection=.
+    projection=. escapes=false
     while [ "$#" -gt 0 ]; do
         case $1 in
             -i | --include) include=true ;;
+            --allow-escape-sequences) escapes=true ;;
             -X | --method) need "$#" "$1"; shift; method=$1 ;;
             -H | --header)
                 need "$#" "$1"
@@ -1481,6 +1534,8 @@ api() {
             ! "$include" || headers '200 OK' core
             printf '%s\n' "$item" | jq -c "$projection"
             ;;
+        GET:repos/*/actions/jobs/*) actions_job ;;
+        POST:repos/*/actions/runs/*/rerun-failed-jobs) actions_rerun ;;
         POST:repos/*/pulls/*/comments)
             slug=${endpoint#repos/}
             slug=${slug%%/pulls/*}

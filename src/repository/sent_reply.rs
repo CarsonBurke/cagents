@@ -214,7 +214,8 @@ impl ReviewAnswer {
             | Self::ReviewRequestHistoryPage(_)
             | Self::MatchedRemote(_)
             | Self::Picture(_)
-            | Self::Activity(_)) => answer,
+            | Self::Activity(_)
+            | Self::FailedLog(_)) => answer,
         }
     }
 }

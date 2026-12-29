@@ -136,7 +136,8 @@ impl State {
         if page == Page::Conversation {
             return self.show_latest();
         }
-        operation::snap_to(description.scroll.clone(), RelativeOffset::START)
+        let start = operation::snap_to(description.scroll.clone(), RelativeOffset::START);
+        ActionTask::batch([start, self.show_only_failure()])
     }
 
     /// Scrolls the conversation, where it shows, to its end.

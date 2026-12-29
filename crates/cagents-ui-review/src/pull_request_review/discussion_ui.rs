@@ -2636,7 +2636,8 @@ impl State {
     /// What failed, quoted for an agent, while the page is on it.
     fn failure_shown(&self) -> Option<String> {
         let target = self.target.as_ref().filter(|_| self.shows_failure())?;
-        Some(quotation::failed_checks(self.failed_checks()?, target))
+        self.logs_shown()
+            .or_else(|| Some(quotation::failed_checks(self.failed_checks()?, target)))
     }
 
     /// GitHub accepts no new comment into a pending review of an older head.

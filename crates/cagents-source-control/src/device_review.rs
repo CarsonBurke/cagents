@@ -5,11 +5,11 @@
 use super::{answer_repository, predates_request};
 use cagents::chat_pictures::{CommittedPicture, Unread};
 use cagents::github::{
-    AddReviewThreadRequest, GitHubError, GitHubReviewApi, GitHubService, ListPullRequestsRequest,
-    PendingReview, PullRequest, PullRequestActivity, PullRequestComment, PullRequestConversation,
-    PullRequestFilePage, PullRequestFiles, PullRequestPage, PullRequestReviewThread,
-    ReplyToThreadRequest, ReviewContext, ReviewMutationOutcome, ReviewRefresh, SubmitReviewRequest,
-    SubmittedReview,
+    AddReviewThreadRequest, FailedStep, GitHubError, GitHubReviewApi, GitHubService,
+    ListPullRequestsRequest, PendingReview, PullRequest, PullRequestActivity, PullRequestComment,
+    PullRequestConversation, PullRequestFilePage, PullRequestFiles, PullRequestPage,
+    PullRequestReviewThread, ReplyToThreadRequest, ReviewContext, ReviewMutationOutcome,
+    ReviewRefresh, SubmitReviewRequest, SubmittedReview,
     polling::{self, RateLimit},
     review_requests,
 };
@@ -139,6 +139,10 @@ impl DeviceReview {
             ReviewOperation::MergeBase { key, .. }
             | ReviewOperation::AddSingleThread { key, .. } => {
                 Some((key.repository.authority(), "core"))
+            }
+            ReviewOperation::FailedLog { repository, .. }
+            | ReviewOperation::RerunFailedJobs { repository, .. } => {
+                Some((repository.authority(), "core"))
             }
             operation => operation
                 .repository()
@@ -377,6 +381,38 @@ impl GitHubReviewApi for DeviceReview {
             answer!(Activity),
         )
         .map(|activity| *activity)
+    }
+
+    fn failed_log(
+        &self,
+        repository: &GitHubRepoKey,
+        job: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<FailedStep>, GitHubError> {
+        self.forge(
+            ReviewOperation::FailedLog {
+                repository: repository.clone(),
+                job,
+            },
+            cancellation,
+            answer!(FailedLog),
+        )
+    }
+
+    fn rerun_failed_jobs(
+        &self,
+        repository: &GitHubRepoKey,
+        run: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        self.change(
+            ReviewOperation::RerunFailedJobs {
+                repository: repository.clone(),
+                run,
+            },
+            cancellation,
+            answer!(Done),
+        )
     }
 
     fn start_review(

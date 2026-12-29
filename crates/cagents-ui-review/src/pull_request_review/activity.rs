@@ -1,10 +1,12 @@
 //! What surrounds a pull request's changes: who and what it is linked to, its
 //! checks, and its conversation, read from GitHub apart from the review.
 
+mod failed_check;
+
 use super::*;
 use crate::{
     github::{
-        GitHubLabel, Happened, Issue, PullRequestActivity, Reviewer, ReviewerAnswer,
+        FailedStep, GitHubLabel, Happened, Issue, PullRequestActivity, Reviewer, ReviewerAnswer,
         merging::Against,
     },
     github_markdown::{self, Article},
@@ -28,15 +30,31 @@ pub enum Action {
     Retry,
     /// What a comment's text did, by the comment's ID.
     Text(String, github_markdown::Action),
+    /// Shows why the Actions job of a check failed, or hides it.
+    ShowLog(u64),
+    /// Reads a job's log once more, which couldn't be.
+    ReadLogAgain(u64),
+    LogRead {
+        generation: u64,
+        job: u64,
+        result: Result<Vec<FailedStep>, String>,
+    },
+    /// Has every run with jobs that failed run those again.
+    Rerun,
+    RerunAnswered {
+        generation: u64,
+        run: u64,
+        result: Result<(), failed_check::NotAsked>,
+    },
 }
 
 impl Action {
     /// Whether this only brings what was already asked for.
     pub fn is_completion(&self) -> bool {
         match self {
-            Self::Loaded { .. } => true,
+            Self::Loaded { .. } | Self::LogRead { .. } | Self::RerunAnswered { .. } => true,
             Self::Text(_, action) => action.is_completion(),
-            Self::Retry => false,
+            Self::Retry | Self::ShowLog(_) | Self::ReadLogAgain(_) | Self::Rerun => false,
         }
     }
 }
@@ -60,6 +78,10 @@ pub(super) struct Activity {
     /// Whether the conversation is to go to its end once the next read is
     /// in it: it had none before, or the person just added to it.
     follow: bool,
+    /// Why jobs failed, by the job, of those that were looked at.
+    logs: HashMap<u64, failed_check::Log>,
+    /// The Actions runs asked to run again, by the run.
+    reruns: HashMap<u64, failed_check::Rerun>,
 }
 
 struct Check {
@@ -67,6 +89,9 @@ struct Check {
     name: String,
     took: Option<String>,
     link: Url,
+    /// The Actions run and job of this repository it is, which GitHub has a
+    /// log of.
+    run_and_job: Option<(u64, u64)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -311,7 +336,7 @@ fn took(started: Option<&str>, completed: Option<&str>) -> Option<String> {
     })
 }
 
-fn checks(activity: &PullRequestActivity) -> Vec<Check> {
+fn checks(activity: &PullRequestActivity, repository: Option<&GitHubRepoKey>) -> Vec<Check> {
     let mut checks: Vec<Check> = activity
         .checks
         .iter()
@@ -326,6 +351,9 @@ fn checks(activity: &PullRequestActivity) -> Vec<Check> {
                 .then(|| took(check.started_at.as_deref(), check.completed_at.as_deref()))
                 .flatten(),
             link: check.link.clone(),
+            run_and_job: repository
+                .filter(|repository| failed_check::is_of(&check.link, repository))
+                .and_then(|_| check.run_and_job()),
         })
         .collect();
     // One in a state this build doesn't know comes last.
@@ -336,14 +364,22 @@ fn checks(activity: &PullRequestActivity) -> Vec<Check> {
 }
 
 impl Check {
-    fn view<'a>(&self) -> Element<'a, super::Action> {
+    /// Its row, which opens its page, or shows its `log` where that is known to
+    /// be shown or not.
+    fn view<'a>(&self, log: Option<(u64, bool)>) -> Element<'a, super::Action> {
         let state = self
             .state
             .map_or("unknown", crate::ui_controls::check_state_label);
         let mut row = list_row(None, self.name.clone())
-            .name(format!("Open the {} check, {state}", self.name))
+            .name(match log {
+                Some(_) => format!("Why the {} check failed", self.name),
+                None => format!("Open the {} check, {state}", self.name),
+            })
             .dense()
-            .on_press(super::Action::OpenUrl(self.link.clone()));
+            .on_press(match log {
+                Some((job, _)) => super::Action::Activity(Action::ShowLog(job)),
+                None => super::Action::OpenUrl(self.link.clone()),
+            });
         row = match self.state {
             Some(shown) => row.icon_element(crate::ui_controls::check_state_glyph(
                 shown,
@@ -354,6 +390,20 @@ impl Check {
         };
         if let Some(took) = &self.took {
             row = row.trailing(quiet_caption(took.clone()));
+        }
+        // One that opens in place says so.
+        if let Some((_, open)) = log {
+            let chevron = if open {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
+            let row = row.trailing(tinted(
+                chevron,
+                design::COMPACT_ICON_SIZE,
+                design::muted_icon_color,
+            ));
+            return crate::interaction::expanded(row, open);
         }
         row.into()
     }
@@ -433,11 +483,13 @@ impl Activity {
                 .checks
                 .iter()
                 .any(|check| check.state == Some(CheckState::Pending))
+            || self.awaits_rerun()
     }
 
-    fn adopt(&mut self, read: Arc<PullRequestActivity>) {
+    fn adopt(&mut self, read: Arc<PullRequestActivity>, repository: Option<&GitHubRepoKey>) {
         self.rows = rows(&read);
-        self.checks = checks(&read);
+        self.checks = checks(&read, repository);
+        self.forget_replaced_jobs();
         self.summary = ChecksSummary::of(self.checks.iter().filter_map(|check| check.state));
         self.read = Some(read);
     }
@@ -532,15 +584,22 @@ impl State {
                 match result {
                     Ok(activity) => {
                         self.activity.failed = None;
+                        self.activity.settle_reruns();
                         self.activity.read_from = self.activity.asked_at;
-                        let follow = std::mem::take(&mut self.activity.follow)
-                            || self.activity.read.is_none();
+                        let first = self.activity.read.is_none();
+                        let follow = std::mem::take(&mut self.activity.follow) || first;
                         if self.activity.read.as_ref() != Some(&activity) {
-                            self.activity.adopt(activity);
+                            let repository = self.target.as_ref().map(|target| &target.repository);
+                            self.activity.adopt(activity, repository);
                         }
                         let texts = self.read_texts();
+                        let log = if first {
+                            self.show_only_failure()
+                        } else {
+                            ActionTask::none()
+                        };
                         if follow {
-                            texts.chain(self.show_latest())
+                            ActionTask::batch([texts.chain(self.show_latest()), log])
                         } else {
                             texts
                         }
@@ -552,6 +611,19 @@ impl State {
                 }
             }
             Action::Retry => self.refresh_activity(true),
+            Action::ShowLog(job) => self.show_log(job),
+            Action::ReadLogAgain(job) => self.read_log(job),
+            Action::LogRead {
+                generation,
+                job,
+                result,
+            } => self.log_read(generation, job, result),
+            Action::Rerun => self.rerun_failed(),
+            Action::RerunAnswered {
+                generation,
+                run,
+                result,
+            } => self.rerun_answered(generation, run, result),
             Action::Text(id, action) => {
                 if let Some(link) = self
                     .activity
@@ -602,7 +674,8 @@ impl State {
     /// once, for tests that look at the result.
     #[cfg(any(test, feature = "test-support"))]
     pub fn show_activity_now(&mut self, activity: PullRequestActivity) {
-        self.activity.adopt(Arc::new(activity));
+        let repository = self.target.as_ref().map(|target| &target.repository);
+        self.activity.adopt(Arc::new(activity), repository);
         drop(self.read_texts());
         let Some(read) = &self.activity.read else {
             return;
@@ -728,16 +801,18 @@ impl State {
                     "Puts the failed checks in a chat, where you send it",
                 )
             });
-        let head = widget::row::with_capacity(2)
+        let head = widget::row::with_capacity(3)
             .push(widget::container(quiet_caption(summary.label.as_str())).width(Length::Fill))
+            .push_maybe(self.rerun_control())
             .push_maybe(ask)
             .spacing(space::S)
             .align_y(Alignment::Center)
             .padding([0.0, space::S]);
         let mut page = widget::column::with_capacity(3)
             .push(head)
+            .push_maybe(self.rerun_refused())
             .push(widget::column::with_children(
-                activity.checks.iter().map(Check::view),
+                activity.checks.iter().map(|check| self.check_view(check)),
             ))
             .spacing(space::S);
         if read.unlisted_checks > 0

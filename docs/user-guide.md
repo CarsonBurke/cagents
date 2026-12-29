@@ -712,8 +712,11 @@ shown, says so and links to GitHub.
 Above the description are its labels, who it is assigned to, whose review it
 waits for and the issues it closes besides those the description names.
 **Checks**, above the files, says how many are failing or running, and lists them
-all, those first, with how long each took. Press one to open it on GitHub, or
-**Ask an agent** beneath them, which takes along what failed. **Conversation** holds the comments,
+all, those first, with how long each took. Press one to open it on GitHub. A
+GitHub Actions check that failed opens in place instead, with the part of its log
+that says why; when it is the only one, it is open already. **Re-run failed jobs**,
+above them, has GitHub try them again, and **Ask an agent**, beneath them, takes
+along what failed, with the logs that are open. **Conversation** holds the comments,
 reviews and commits, oldest first, and opens at the latest; a comment you post
 leads there. With the files hidden, the three are tabs. Comments on lines of the
 code are beside those lines, in each file's diff.
