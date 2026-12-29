@@ -238,6 +238,16 @@ fn a_discussion_that_arrives_before_its_review_shows_once_the_review_does() {
     let action = arrived(&state);
     drop(state.update(action));
     assert!(state.discussion.has_conversation());
+
+    // Nothing changed since before it was asked for, so it stands.
+    let (mut state, _) = test_support::state();
+    drop(state.update(Action::Open(target(1))));
+    let mut unchanged = loaded(Vec::new(), Vec::new());
+    unchanged.discussion_stamp = Some(target(1).pull_request.updated_at.clone());
+    finish_load(&mut state, unchanged);
+    let action = arrived(&state);
+    drop(state.update(action));
+    assert!(!state.force_conversation);
 }
 
 #[test]
@@ -318,12 +328,17 @@ async fn closing_a_pending_review_load_does_not_pause_host_polling() {
     let mut completions = 0;
     while let Some(action) = stream.next().await {
         if let iced::runtime::Action::Output(action) = action {
-            assert!(matches!(&action, Action::Loaded { result: Err(_), .. }));
+            // The review, and the discussion asked for beside it.
+            assert!(matches!(
+                &action,
+                Action::Loaded { result: Err(_), .. }
+                    | Action::Discussion(discussion_ui::Action::Loaded { result: Err(_), .. })
+            ));
             drop(state.update_inner(action));
             completions += 1;
         }
     }
-    assert_eq!(completions, 1);
+    assert_eq!(completions, 2);
     assert_eq!(state.load, LoadState::Idle);
     assert!(state.target.is_none());
     assert!(crate::github::polling::ready(host, false));
@@ -1664,14 +1679,20 @@ fn a_devices_rate_limit_replaces_the_selected_review_load_error_on_retry() {
             let asked = asked.clone();
             let limit = limit.clone();
             move |request| {
-                asked.fetch_add(1, Ordering::SeqCst);
                 let RepositoryRequest::Review { operation, .. } = request else {
                     panic!("expected a review request");
                 };
+                if matches!(
+                    operation,
+                    ReviewOperation::Refresh(_) | ReviewOperation::Context(_)
+                ) {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                }
                 let failure = match operation {
                     ReviewOperation::Refresh(_) => ReviewFailure::Failed(load_error.into()),
                     ReviewOperation::Context(_) => ReviewFailure::RateLimited(limit.clone()),
-                    other => panic!("unexpected review operation {other:?}"),
+                    // What a review that opens asks for beside it.
+                    _ => ReviewFailure::Failed("not this one".into()),
                 };
                 Ok(RepositoryReply::Review(Err(failure)))
             }

@@ -358,6 +358,9 @@ pub(super) enum Ahead {
 
 pub(super) struct DiscussionState {
     pub(super) ahead: Option<Ahead>,
+    /// When GitHub last changed the pull request, as known when `ahead` was
+    /// asked for.
+    ahead_of: Option<String>,
     revision: u64,
     conversation: Option<Arc<PullRequestConversation>>,
     /// The account `conversation` was read as. Another one's pending comments
@@ -481,6 +484,7 @@ impl Default for DiscussionState {
     fn default() -> Self {
         Self {
             ahead: None,
+            ahead_of: None,
             revision: 0,
             conversation: None,
             read_as: None,
@@ -1032,7 +1036,13 @@ impl State {
 
     /// Reads the discussion while the review is still being read.
     pub(super) fn load_discussion_ahead(&mut self) -> ActionTask {
+        let owed = self.force_conversation;
         let reading = self.load_discussion();
+        self.force_conversation = owed;
+        self.discussion.ahead_of = self
+            .target
+            .as_ref()
+            .map(|target| target.pull_request.updated_at.clone());
         self.discussion.loading = false;
         self.discussion.ahead = Some(Ahead::Reading);
         reading
@@ -1379,10 +1389,17 @@ impl State {
                 self.discussion.loading = false;
                 match result {
                     Ok(conversation) => {
-                        // GitHub may have answered it before a comment that
-                        // the review's own answer counts, so the next refresh
+                        // One asked for ahead may lack a comment that the
+                        // review's own answer counts, unless nothing changed
+                        // since before it was asked for. The next refresh then
                         // reads it once more.
-                        self.force_conversation = ahead;
+                        self.force_conversation = ahead
+                            && self.discussion.ahead_of.as_ref().is_none_or(|before| {
+                                self.loaded_snapshot
+                                    .as_ref()
+                                    .and_then(|loaded| loaded.discussion_stamp.as_ref())
+                                    != Some(before)
+                            });
                         self.discussion.rewritten = false;
                         if let Some(error) = &mut self.discussion.submit_error
                             && error.starts_with(UNREAD)

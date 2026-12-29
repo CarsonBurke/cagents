@@ -924,6 +924,7 @@ enum CancellationNotifier {
     Descriptor(Arc<OwnedFd>),
     #[cfg(feature = "ui")]
     HangUp(std::os::unix::net::UnixStream),
+    Child(CancellationToken),
 }
 
 impl CancellationNotifier {
@@ -941,6 +942,7 @@ impl CancellationNotifier {
             Self::HangUp(connection) => {
                 let _ = connection.shutdown(std::net::Shutdown::Both);
             }
+            Self::Child(token) => token.cancel(),
             Self::Descriptor(descriptor) => {
                 let one = 1_u64;
                 loop {
@@ -982,6 +984,19 @@ impl CancellationToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    /// A token that is cancelled with this one while the guard is kept, and
+    /// can be cancelled without it: for work that only some of an operation
+    /// needs.
+    pub fn child(&self) -> (Self, CancellationWaker<'_>) {
+        let child = Self::new();
+        let tie = self.register_notifier(CancellationNotifier::Child(child.clone()));
+        if self.is_cancelled() {
+            // Cancelled before the registration, which it didn't see.
+            child.cancel();
+        }
+        (child, tie)
     }
 
     /// Registers a waker for the duration of one blocking wait. The returned
@@ -1412,6 +1427,20 @@ pub fn shell_quote(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_child_token_is_cancelled_with_its_parent_and_not_the_other_way() {
+        let parent = CancellationToken::new();
+        {
+            let (child, _tie) = parent.child();
+            child.cancel();
+            assert!(!parent.is_cancelled());
+        }
+        let (child, _tie) = parent.child();
+        parent.cancel();
+        assert!(child.is_cancelled());
+        assert!(parent.child().0.is_cancelled());
+    }
 
     #[test]
     fn a_quoted_word_stays_one_word_in_a_posix_shell_and_in_fish() {

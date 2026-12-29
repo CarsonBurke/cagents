@@ -3332,7 +3332,7 @@ impl State {
         let git = self.git.clone();
         let previous = self.loaded_snapshot.clone();
         // Nothing the discussion's request needs is in the review's answer.
-        let discussion = if previous.is_none() {
+        let discussion = if self.context.is_none() {
             self.load_discussion_ahead()
         } else {
             ActionTask::none()
@@ -5948,7 +5948,7 @@ fn listed_range(
     target: &ReviewTarget,
     remote: &str,
     cancellation: &CancellationToken,
-) -> Option<PullRequestRange> {
+) -> Option<(PullRequestFetch, Result<PullRequestRange, RepositoryError>)> {
     let listed = &target.pull_request;
     let fetch = PullRequestFetch {
         remote: remote.to_owned(),
@@ -5957,8 +5957,8 @@ fn listed_range(
         base: Some(Oid::parse(listed.base_ref_oid.as_deref()?).ok()?),
         head: Oid::parse(&listed.head_ref_oid).ok()?,
     };
-    git.fetch_pull_request_range(&target.worktree, &fetch, cancellation)
-        .ok()
+    let range = git.fetch_pull_request_range(&target.worktree, &fetch, cancellation);
+    Some((fetch, range))
 }
 
 /// What a scoped thread returned, or its panic here.
@@ -5988,17 +5988,23 @@ fn load_review(
     let (initial, mut header, remote, mut early) = if previous.is_some() {
         (api.review_refresh(&key, cancellation), None, None, None)
     } else {
+        // What GitHub says of a pull request it won't show is said at once.
+        let (beside, _tie) = cancellation.child();
+        let beside = &beside;
         std::thread::scope(|scope| {
-            let header = scope.spawn(|| api.pull_request(&key, cancellation));
+            let header = scope.spawn(|| api.pull_request(&key, beside));
             let git = scope.spawn(|| {
-                let remote = review_remote(git, target, cancellation);
+                let remote = review_remote(git, target, beside);
                 let range = remote
                     .as_ref()
                     .ok()
-                    .and_then(|remote| listed_range(git, target, remote, cancellation));
+                    .and_then(|remote| listed_range(git, target, remote, beside));
                 (remote, range)
             });
             let initial = api.review_refresh(&key, cancellation);
+            if initial.is_err() {
+                beside.cancel();
+            }
             let header = joined(header);
             let (remote, range) = joined(git);
             (initial, Some(header), Some(remote), range)
@@ -6092,13 +6098,13 @@ fn load_review(
         };
         let range = early
             .take()
-            .filter(|range| {
-                range.head == fetch.head && Some(&range.base_tip) == fetch.base.as_ref()
+            .filter(|(listed, range)| {
+                *listed == fetch
+                    && !matches!(range, Err(RepositoryError::PullRequestHeadMoved { .. }))
             })
-            .filter(|range| range.base_branch == fetch.base_branch)
             .map_or_else(
                 || git.fetch_pull_request_range(&target.worktree, &fetch, cancellation),
-                Ok,
+                |(_, range)| range,
             );
         match range {
             Ok(range) => {

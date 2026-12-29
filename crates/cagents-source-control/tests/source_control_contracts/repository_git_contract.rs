@@ -4029,6 +4029,31 @@ fn a_pull_request_fetch_writes_only_its_private_refs_and_proves_the_head() {
             None
         );
     }
+    // So is a commit that is here without all of its files.
+    fixture.git_in_work(&["checkout", "--quiet", "-b", "partial"]);
+    fixture.write("c.txt", b"lost\n");
+    fixture.git_in_work(&["add", "-A"]);
+    let partial = fixture.commit("partial");
+    let lost = fixture.text(&["rev-parse", "HEAD:c.txt"]);
+    let (directory, file) = lost.trim().split_at(2);
+    fixture.git_in_work(&["checkout", "--quiet", "main"]);
+    fixture.git_in_work(&["branch", "-D", "partial"]);
+    fs::remove_file(
+        fixture
+            .work()
+            .join(".git/objects")
+            .join(directory)
+            .join(file),
+    )
+    .expect("a loose object");
+    let partial = PullRequestFetch {
+        head: partial,
+        ..fetch.clone()
+    };
+    assert_eq!(
+        service.pull_request_range_here(&fixture.work(), &partial, &CancellationToken::new()),
+        None
+    );
     assert_eq!(fixture.text(&["for-each-ref"]), refs_after);
     fixture.git_in_work(&["remote", "set-url", "origin", origin_url]);
 
