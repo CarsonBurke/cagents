@@ -4,6 +4,15 @@ use super::terminal_ui::ProgramExit;
 use super::*;
 use cosmic::app::Task;
 
+/// A card that wears chrome, and where it is listed.
+struct Worn<'a> {
+    card: &'a CardState,
+    /// The first channel holding it, for where it works.
+    home: Option<&'a crate::model::ProjectChannel>,
+    /// The first titled channel holding it, as `card_display_title` finds it.
+    titled: Option<&'a crate::model::ProjectChannel>,
+}
+
 impl Cagents {
     /// A card kind's names and mark, with the Automations pane named for the
     /// commands it shows while it shows them.
@@ -344,36 +353,48 @@ impl Cagents {
             self.sync_terminal_ordinals();
         }
         let held_closed = self.closed_cards_on_the_strip();
-        // The first titled channel holding each card, as `card_display_title`
-        // finds it, in one pass rather than one channel scan per chat.
-        // And the first channel holding it at all, for where it works.
-        let mut titled_channels = HashMap::new();
-        let mut home_channels = HashMap::new();
+        // One pass over the channels, which list closed cards too, rather than
+        // one scan of them per card.
+        let mut worn: Vec<Worn> = self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| Self::wears_chrome(card, &held_closed))
+            .map(|card| Worn {
+                card,
+                home: None,
+                titled: None,
+            })
+            .collect();
+        let places: HashMap<CardId, usize> = worn
+            .iter()
+            .enumerate()
+            .map(|(place, worn)| (worn.card.id, place))
+            .collect();
         for channel in &self.durable.channels {
             for card in &channel.cards {
-                home_channels.entry(*card).or_insert(channel);
+                let Some(worn) = places.get(card).map(|place| &mut worn[*place]) else {
+                    continue;
+                };
+                worn.home.get_or_insert(channel);
                 if !channel.title.is_empty() {
-                    titled_channels.entry(*card).or_insert(channel);
+                    worn.titled.get_or_insert(channel);
                 }
             }
         }
         // Which tabs show their numbers, before any is dressed.
         let (terminal_titles, chat_names) = {
             let roots = self.lazy_worktree_roots();
-            let channeled = worktree_ui::channeled_cards(&self.durable);
             let mut titles = HashMap::new();
             let mut names = HashMap::new();
-            for card in &self.durable.cards {
-                if let Some(title) = self.terminal_tab_title(card, &held_closed, &roots, &channeled)
+            for Worn { card, home, titled } in &worn {
+                if let Some(title) =
+                    self.terminal_tab_title(card, &held_closed, &roots, home.is_some())
                 {
                     titles.insert(card.id, title);
-                } else if let Some(name) = self.chat_name_beside_others(
-                    card,
-                    titled_channels.get(&card.id).copied(),
-                    home_channels.get(&card.id).copied(),
-                    &held_closed,
-                    &roots,
-                ) {
+                } else if let Some(name) =
+                    self.chat_name_beside_others(card, *titled, *home, &held_closed, &roots)
+                {
                     names.insert(card.id, name);
                 }
             }
@@ -388,17 +409,9 @@ impl Cagents {
             .chat_names
             .renumber(|id| positions.get(id).copied().unwrap_or(usize::MAX));
         let mut presentation_updates = Vec::new();
-        let mut dressed = 0;
-        for card in &self.durable.cards {
-            if !Self::wears_chrome(card, &held_closed) {
-                continue;
-            }
-            dressed += 1;
-            let (chrome, title) = self.project_card_chrome(
-                card,
-                titled_channels.get(&card.id).copied(),
-                home_channels.get(&card.id).copied(),
-            );
+        let dressed = worn.len();
+        for Worn { card, home, titled } in worn {
+            let (chrome, title) = self.project_card_chrome(card, titled, home);
             if let Some(chrome) = chrome {
                 self.card_chrome.insert(card.id, chrome);
             }
@@ -639,12 +652,16 @@ impl Cagents {
         let mut retitled = false;
         let (titles, names) = {
             let roots = self.lazy_worktree_roots();
-            let channeled = worktree_ui::channeled_cards(&self.durable);
             let titles = cards
                 .iter()
                 .map(|id| {
+                    let channeled = self
+                        .durable
+                        .channels
+                        .iter()
+                        .any(|channel| channel.cards.contains(id));
                     let title = self.card_state(*id).and_then(|card| {
-                        self.terminal_tab_title(card, &held_closed, &roots, &channeled)
+                        self.terminal_tab_title(card, &held_closed, &roots, channeled)
                     });
                     (*id, title)
                 })
@@ -891,12 +908,13 @@ impl Cagents {
 
     /// What `card`'s tab is titled, or `None` for a tab that shows no
     /// number: not a terminal, closed beyond the strip, or titled by the user.
+    /// `channeled` says whether some channel holds it.
     pub(super) fn terminal_tab_title<'a>(
         &'a self,
         card: &'a CardState,
         held_closed: &[CardId],
         roots: &impl worktree_ui::ResolveRoot<'a>,
-        channeled: &HashSet<CardId>,
+        channeled: bool,
     ) -> Option<TerminalTabTitle> {
         let CardKind::Terminal(session) = &card.kind else {
             return None;
@@ -916,7 +934,7 @@ impl Cagents {
         let title = Self::terminal_title_or_process(session, reported, directory);
         let scope = self.unchanneled_card_worktree_indexed(card, roots);
         // As `pane_row_title` shows it, beside the checkout's own row.
-        let place = scope.filter(|_| !channeled.contains(&card.id));
+        let place = scope.filter(|_| !channeled);
         let key = self.titled_beside_place(card, &title, place).to_owned();
         Some(TerminalTabTitle {
             scope: scope.unwrap_or_else(|| Path::new("")).to_owned(),
