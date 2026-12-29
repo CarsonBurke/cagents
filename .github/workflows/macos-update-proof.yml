@@ -48,6 +48,8 @@ env:
 jobs:
   update-proof:
     name: Update proof on Apple Silicon
+    # Nothing runs on a branch.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-15
     timeout-minutes: 210
     steps:
@@ -56,6 +58,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Refuse a tag that is no release of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/require-release-ref
 
       - name: Ensure Homebrew tools for rehearsal fixtures and feeds
         run: |
@@ -97,10 +104,13 @@ jobs:
           FROM_TAG: ${{ inputs.from_tag }}
           CAGENTS_CARGO_PROFILE: ${{ inputs.cargo_profile }}
         run: |
-          git rev-parse --verify "${FROM_TAG}^{commit}" >/dev/null
+          if [[ ! $FROM_TAG =~ ^v[0-9.]+$ ]] || ! git merge-base --is-ancestor "refs/tags/$FROM_TAG" HEAD; then
+            echo "::error::$FROM_TAG is no release tag that the tested revision comes after."
+            exit 1
+          fi
           old_src="$RUNNER_TEMP/src-old"
           mkdir -p "$old_src"
-          git archive "$FROM_TAG" | tar -xf - -C "$old_src"
+          git archive "refs/tags/$FROM_TAG" | tar -xf - -C "$old_src"
           (
             cd "$old_src"
             scripts/package-macos --no-smoke --output "$RUNNER_TEMP/pkg-old"

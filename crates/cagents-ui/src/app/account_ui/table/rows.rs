@@ -16,7 +16,7 @@ pub(super) fn automatic_row<'a>(provider: Provider, chosen: bool) -> Element<'a,
     );
     line(
         radio,
-        design::body("Automatic").into(),
+        design::body("Auto").into(),
         Vec::new(),
         iced::widget::Space::new().into(),
         ACTIONS_WIDTH,
@@ -1720,8 +1720,8 @@ pub(super) fn in_use_warning<'a>(cards: usize, linked: bool) -> Element<'a, Mess
     }
 }
 
-/// Warns when the account being removed or forgotten is currently the default
-/// account for its provider or for one or more projects.
+/// Says which new chats use the account being removed or forgotten, and what
+/// they will use instead.
 fn default_warning<'a>(
     state: &'a State,
     account: &'a AccountState,
@@ -1738,47 +1738,40 @@ fn default_warning<'a>(
     if !is_default && total_projects == 0 {
         return None;
     }
-    let mut parts = Vec::new();
-    if is_default {
-        let remaining: Vec<&AccountState> = state
-            .of(provider)
-            .filter(|other| other.id != account.id && !other.account.is_brokered())
-            .collect();
-        let next = match remaining.as_slice() {
-            [only] => format!("New chats will use {} instead.", state.referred_name(only)),
-            [] => String::new(),
-            _ => "New chats will choose among your remaining accounts automatically.".to_owned(),
-        };
-        if next.is_empty() {
-            parts.push(format!(
-                "This is your default {} account.",
-                provider.label()
-            ));
-        } else {
-            parts.push(format!(
-                "This is your default {} account. {next}",
-                provider.label()
-            ));
-        }
-    }
-    if current_project.is_some() || other_projects > 0 {
-        let scope = match (current_project, other_projects) {
+    let scope = (current_project.is_some() || other_projects > 0).then(|| {
+        match (current_project, other_projects) {
             (Some(name), 0) => name.to_owned(),
             (Some(name), 1) => format!("{name} and 1 other project"),
             (Some(name), count) => format!("{name} and {count} other projects"),
             (None, 1) => "1 project".to_owned(),
             (None, count) => format!("{count} projects"),
-        };
-        if is_default {
-            parts.push(format!("It is also the account for {scope}."));
-        } else {
-            parts.push(format!(
-                "This is the default account for {scope}. New chats there will use your provider default instead."
-            ));
         }
-    }
+    });
+    let warning = if is_default {
+        let remaining: Vec<&AccountState> = state
+            .of(provider)
+            .filter(|other| other.id != account.id && !other.account.is_brokered())
+            .collect();
+        let next = match remaining.as_slice() {
+            [only] => format!(" They will use {} instead.", state.referred_name(only)),
+            [] => String::new(),
+            _ => " They will go back to Auto, which picks one of your other accounts.".to_owned(),
+        };
+        let also = scope
+            .map(|scope| format!(", and {scope} is set to it"))
+            .unwrap_or_default();
+        format!(
+            "New {} chats use this account{also}.{next}",
+            provider.label()
+        )
+    } else {
+        let scope = scope?;
+        format!(
+            "New chats in {scope} use this account. They will start where those of your other projects do instead."
+        )
+    };
     Some(
-        design::caption(parts.join(" "))
+        design::caption(warning)
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .into(),
     )

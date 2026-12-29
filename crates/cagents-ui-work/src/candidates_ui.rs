@@ -1,10 +1,9 @@
-//! The Candidates view of the Work pane: every branch in progress and every
-//! open pull request, as one list across projects to go through, pick from
-//! and act on. What an agent filed for review is the same work under a title
-//! and description of its own, and has a page, where the user reads what
-//! changed, tells the agent what to do next, and opens the pull request or
-//! dismisses it. Another branch opens on the same page, with only what Git
-//! has to say of it ([`branch`]).
+//! Candidates: every branch in progress and every open pull request, as one
+//! list across projects to go through, pick from and act on. What an agent
+//! filed for review is the same work under a title and description of its own,
+//! and has a page, where the user reads what changed, tells the agent what to
+//! do next, and opens the pull request or dismisses it. Another branch opens
+//! on the same page, with only what Git has to say of it ([`branch`]).
 //!
 //! The daemon owns all of it. The branches and pull requests are the Work
 //! board's ([`crate::work_ui`]), which the daemon pushes; what was filed is
@@ -54,7 +53,7 @@ use crate::{
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
-    sidebar::{RowDeletion, SidebarProject},
+    sidebar::{ProjectCommand, RowDeletion, SidebarEditor, SidebarProject},
     steward_ui,
     ui_controls::{Icon, listbox::option_id},
     work::{Board, Forge, WorkSession as _},
@@ -75,12 +74,8 @@ pub const MAX_LISTED: usize = 1_000;
 /// the daemon looks at the candidates' branches and sessions while someone
 /// asks.
 pub const LIST_POLL: Duration = Duration::from_secs(10);
-/// How long the rows hold their places after the person last did something
-/// here. Work that changes meanwhile changes where it stands; only when they
-/// have been away a while is it sorted again.
-const SETTLED: Duration = Duration::from_secs(10 * 60);
-/// How long they do so while a pull request opened from here is read, whose
-/// place the next one goes on from.
+/// How long the rows hold their places while a pull request opened from here
+/// is read, whose place the next one goes on from.
 const READING: Duration = Duration::from_secs(60 * 60);
 
 /// A live agent session as the daemon's directory reports it, for naming a
@@ -189,7 +184,7 @@ impl Facts {
             }
             facts
                 .reviews
-                .extend(project.last_reviews_requested().map(|pr| Review {
+                .extend(project.reviews_to_give().map(|pr| Review {
                     project: project.repository.clone(),
                     number: pr.number,
                     title: pr.title.clone(),
@@ -369,6 +364,8 @@ pub enum Action {
     /// Reads what was filed and the open page when each is due: their
     /// schedule.
     Tick,
+    /// The pointer came over the list, or left it.
+    Pointed(bool),
     /// The answer to a read of what was filed: `None` when the revision it
     /// checked first was the one last read.
     Listed(Ticket, Result<Option<Listed>, String>),
@@ -446,8 +443,8 @@ pub enum Action {
     /// visit. A page closed or replaced since never sees it, so a slow read
     /// cannot land on another page.
     Answer(u64, page::Action),
-    /// What the parts this view takes from the Work board do: switching to
-    /// another of the pane's views, and what the board says of itself.
+    /// What the parts this view takes from the Work board do: what the board
+    /// says of itself.
     Work(Box<work_ui::Action>),
 }
 
@@ -458,7 +455,8 @@ impl Action {
         matches!(
             self,
             Self::ProjectMenu(false) | Self::ReviewsMenu(false) | Self::Dismiss(_)
-        ) || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
+        ) || matches!(self, Self::Work(action) if action.closes_details())
+            || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
     }
 
     /// Whether this is a reply from work the application carried out, which
@@ -473,45 +471,44 @@ impl Action {
                 | Self::LookKept(..)
         ) || matches!(self, Self::Page(action) if action.is_reply())
     }
-
-    /// Whether this answers a change the person asked for, such as a
-    /// dismissal, rather than a read. What it still owes them, such as
-    /// deleting a dismissed candidate's worktree or saying a dismissal
-    /// failed, follows even once the view that asked is gone.
-    pub fn answers_change(&self) -> bool {
-        matches!(
-            self,
-            Self::Dismissed { .. } | Self::MarkedRead(..) | Self::LookKept(..)
-        ) || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.answers_change())
-    }
 }
 
-/// What a row's menu offers besides stewarding: the places its work is in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a row's menu offers besides stewarding: the places its work is in, and
+/// deleting its worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowCommand {
-    OpenChat,
+    /// Go to this chat or terminal in its worktree.
+    OpenSession(TerminalId),
     OpenWorktree,
+    /// Open its worktree in the editor of this id.
+    OpenEditor(String),
+    /// Show its worktree in the file manager.
+    Reveal,
     OpenOnGitHub,
     OpenLinearIssue,
     CopyBranch,
+    CopyPath,
+    DeleteWorktree,
 }
 
 impl RowCommand {
-    const ALL: [Self; 5] = [
-        Self::OpenChat,
-        Self::OpenWorktree,
-        Self::OpenOnGitHub,
-        Self::OpenLinearIssue,
-        Self::CopyBranch,
-    ];
-
     /// What it does for `item`, or nothing where that has no such place.
-    fn effect(self, item: &crate::work::Item) -> Option<work_ui::Effect> {
+    fn effect(&self, item: &crate::work::Item) -> Option<work_ui::Effect> {
         use work_ui::Effect;
+        let on_worktree = |command| {
+            Some(Effect::OnWorktree {
+                project: item.project.clone(),
+                path: item.worktree.as_ref()?.path.clone(),
+                command,
+            })
+        };
         match self {
-            Self::OpenChat => {
-                rows::agent_to_open(item).map(|session| Effect::FocusSession(session.id))
-            }
+            Self::OpenSession(session) => (item.sessions.iter())
+                .any(|known| known.id == *session)
+                .then_some(Effect::FocusSession(*session)),
+            Self::OpenEditor(editor) => on_worktree(ProjectCommand::OpenEditor(editor.clone())),
+            Self::Reveal => on_worktree(ProjectCommand::Reveal),
+            Self::CopyPath => on_worktree(ProjectCommand::CopyPath),
             Self::OpenWorktree => Some(Effect::OpenWorktree {
                 project: item.project.clone(),
                 path: item.worktree.as_ref()?.path.clone(),
@@ -521,8 +518,20 @@ impl RowCommand {
             )),
             Self::OpenLinearIssue => Some(Effect::OpenUrl(item.linear.as_ref()?.url.clone()?)),
             Self::CopyBranch => Some(Effect::Copy(work_ui::copy_branch(item)?.clone())),
+            Self::DeleteWorktree => {
+                on_worktree(ProjectCommand::Delete).filter(|_| rows::has_linked_worktree(item))
+            }
         }
     }
+}
+
+/// What the window can do with the folder of a row's worktree.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Folders<'a> {
+    /// The editors installed, which can each open it.
+    pub editors: &'a [SidebarEditor],
+    /// The device whose projects the window shows, if not this computer's.
+    pub device: Option<&'a str>,
 }
 
 /// What only the application can do for this view.
@@ -709,13 +718,14 @@ pub struct State {
     /// Which rows folded away are listed, where the person chose. Until then
     /// they are only where the filter leaves nothing else.
     unfolded: HashMap<Fold, bool>,
-    /// When the person last did something here, which holds the rows still.
-    touched: Option<Instant>,
+    /// Whether the pointer is over the list, which holds the rows still.
+    pointed: bool,
+    /// Whether the rows have been listed with all a first look needs, after
+    /// which their kind is the person's to change.
+    listed: bool,
     /// When the pull request being read was opened from here.
     reading: Option<Instant>,
-    /// Whether they scrolled the list since this was last looked at, and
-    /// how far down it is and how tall its view, which the list notes.
-    scrolled: Cell<bool>,
+    /// How far down the list is and how tall its view, which it notes.
     scroll: Cell<(f32, f32)>,
     /// The open menu: its opener's identity.
     menu: Option<&'static str>,
@@ -949,6 +959,26 @@ impl State {
         self.deletions.get(&self.item(row)?.worktree.as_ref()?.path)
     }
 
+    /// Whether the list, where it is on screen, shows the row of the work in
+    /// `worktree`: not folded away, filtered out, scrolled past or under a
+    /// page.
+    pub fn shows_worktree(&self, worktree: &Path) -> bool {
+        if self.page.is_some() || !self.ready() {
+            return false;
+        }
+        let is_it = |line: &Line| {
+            matches!(line, Line::Row(row) if self.item(&self.rows[*row])
+                .and_then(|item| item.worktree.as_ref())
+                .is_some_and(|tree| tree.path == worktree))
+        };
+        let Some(line) = self.lines.iter().position(is_it) else {
+            return false;
+        };
+        let (top, view) = self.scroll.get();
+        let bottom = list::height_of(&self.lines[..=line]);
+        bottom - list::height_of(&self.lines[line..=line]) >= top && bottom <= top + view
+    }
+
     /// The rows folded under `fold` that selecting it selects: those whose
     /// worktree is being deleted are dealt with.
     fn pickable(&self, fold: Fold) -> impl Iterator<Item = &CardRef> {
@@ -959,9 +989,20 @@ impl State {
     }
 
     /// Where `command` leads from a row, or `None` where its work has no such
-    /// place, or is losing it.
-    fn row_effect(&self, row: &Row, command: RowCommand) -> Option<work_ui::Effect> {
-        if command == RowCommand::OpenWorktree && self.deletes_worktree(row) {
+    /// place, or is losing it. A worktree isn't deleted from under its agent.
+    fn row_effect(&self, row: &Row, command: &RowCommand) -> Option<work_ui::Effect> {
+        if matches!(
+            command,
+            RowCommand::OpenWorktree
+                | RowCommand::OpenEditor(_)
+                | RowCommand::Reveal
+                | RowCommand::CopyPath
+                | RowCommand::DeleteWorktree
+        ) && self.deletes_worktree(row)
+        {
+            return None;
+        }
+        if *command == RowCommand::DeleteWorktree && row.worked_on {
             return None;
         }
         command.effect(self.item(row)?)
@@ -1580,7 +1621,6 @@ impl State {
         if self.board.as_ref().map(Arc::as_ptr) == board.map(Arc::as_ptr) {
             return;
         }
-        self.note_scroll();
         let held = self.holds(Instant::now());
         // The daemon sends the board again whenever it has read the projects,
         // mostly to say when that was, which no row shows.
@@ -1594,23 +1634,24 @@ impl State {
         }
     }
 
-    /// What the view needs read when it is shown: what was filed, and when
-    /// `include_page` is true, the open page's candidate. Someone who comes
-    /// back to it finds the latest work first, unless they left a selection
-    /// among the rows or are reading what they opened from one.
-    pub fn shown_again(&mut self, include_page: bool) -> Vec<Effect> {
+    /// What the view needs read when it is shown: what was filed, and the
+    /// open page's candidate. Someone who comes back to it finds the latest
+    /// work first, unless they left a selection among the rows or are reading
+    /// what they opened from one.
+    pub fn shown_again(&mut self) -> Vec<Effect> {
         self.now_ms = now_ms();
-        self.touched = Some(Instant::now());
+        // One that is there says so once it moves.
+        self.pointed = false;
         if self.selection.is_empty() && !self.reads_on(Instant::now()) {
             self.filter.pull_requests = self.kind_to_list();
             self.arrange(None);
         }
-        self.read_again(include_page)
+        self.read_again()
     }
 
-    fn read_again(&mut self, include_page: bool) -> Vec<Effect> {
+    fn read_again(&mut self) -> Vec<Effect> {
         let mut effects: Vec<Effect> = self.read().into_iter().collect();
-        if include_page && let Some(page) = &mut self.page {
+        if let Some(page) = &mut self.page {
             effects.extend(page.refresh().into_iter().map(Effect::Page));
         }
         effects
@@ -1682,9 +1723,9 @@ impl State {
 
     pub fn update(&mut self, action: Action) -> Vec<Effect> {
         self.now_ms = now_ms();
-        self.note_scroll();
-        if !action.is_reply() && !matches!(action, Action::Refresh | Action::Tick) {
-            self.touched = Some(Instant::now());
+        if !action.is_reply()
+            && !matches!(action, Action::Refresh | Action::Tick | Action::Pointed(_))
+        {
             // Anything else the person does settles the rows being swept.
             if !matches!(
                 action,
@@ -1795,10 +1836,14 @@ impl State {
                     Vec::new()
                 }
             }
+            Action::Pointed(pointed) => {
+                self.pointed = pointed;
+                Vec::new()
+            }
             Action::Refresh => {
                 // A read in flight may predate what this is to show.
                 self.list.owe(Instant::now());
-                self.read_again(true)
+                self.read_again()
             }
             Action::Tick => {
                 let mut effects: Vec<Effect> = self.freshen().into_iter().collect();
@@ -1923,7 +1968,7 @@ impl State {
             }
             Action::OnRow(card, command) => (self.rows.iter())
                 .find(|row| row.card == card)
-                .and_then(|row| self.row_effect(row, command))
+                .and_then(|row| self.row_effect(row, &command))
                 .map(Effect::Board)
                 .into_iter()
                 .collect(),
@@ -2319,6 +2364,7 @@ impl State {
         let mut effects = page.set_theme(self.theme);
         effects.extend(page.refresh());
         self.page = Some(page);
+        self.pointed = false;
         self.visit = self.visit.wrapping_add(1);
         effects.into_iter().map(Effect::Page).collect()
     }
@@ -2359,22 +2405,12 @@ impl State {
         self.board.is_some() && (self.list.loaded() || self.list.error().is_some())
     }
 
-    /// Scrolling the list is doing something here, though it sends nothing.
-    fn note_scroll(&mut self) {
-        if self.scrolled.take() {
-            self.touched = Some(Instant::now());
-        }
-    }
-
-    /// Whether the rows hold their places as the work changes: while some
-    /// are selected, and for a while after the person did anything here.
+    /// Whether the rows hold their places as the work changes: while one could
+    /// move from under the pointer, some are selected, or one opened from here
+    /// is read. Else what an agent is at now would stand last. The keyboard is
+    /// on a row, and moves with it.
     fn holds(&self, now: Instant) -> bool {
-        self.ready()
-            && (!self.selection.is_empty()
-                || self
-                    .touched
-                    .is_some_and(|at| now.saturating_duration_since(at) < SETTLED)
-                || self.reads_on(now))
+        self.ready() && (self.pointed || !self.selection.is_empty() || self.reads_on(now))
     }
 
     /// Whether a pull request opened from here is still being read.
@@ -2397,10 +2433,11 @@ impl State {
             self.selection
                 .retain(&self.rows.iter().map(|row| &row.card).collect());
         }
-        // Another kind would move every row there is to press.
-        if !held || self.lines.is_empty() {
+        // Another kind would take away every row there is to press.
+        if !self.listed || self.lines.is_empty() {
             self.filter.pull_requests = self.kind_to_list();
         }
+        self.listed = self.ready();
         self.arrange(standing);
         self.find_stewarded();
         self.find_unread();
@@ -2437,7 +2474,7 @@ impl State {
             .as_ref()
             .map(|board| Listing::of(&self.rows, board, &self.filter, standing.as_ref()))
             .unwrap_or_default();
-        self.counts = Counts::of(&self.rows, &self.filter);
+        self.counts = Counts::of(&self.rows, &self.filter, &self.listing);
         self.figures = Figures::of(&self.rows, &self.listing);
         self.several_projects = self.listing.several_projects(&self.rows);
         self.set_lines();
@@ -2628,10 +2665,10 @@ impl State {
         self.selection.anchor_at(&card);
         self.cursor = Some(Cursor::Card(card.clone()));
         let agent = (self.rows.iter())
-            .find(|row| row.card == card && !row.is_work())
-            .and_then(|row| self.item(row))
-            .filter(|item| item.pull_request.is_none())
-            .and_then(rows::agent_to_open);
+            .find(|row| row.card == card)
+            .and_then(|row| Some((row, self.item(row)?)))
+            .filter(|(row, item)| row.only_agent || rows::has_nothing_to_read(item))
+            .and_then(|(_, item)| rows::agent_to_open(item));
         if let Some(agent) = agent {
             return vec![Effect::OpenChat(agent.id)];
         }
@@ -3080,6 +3117,7 @@ impl State {
     pub fn view<'a>(
         &'a self,
         work: &'a work_ui::State,
+        folders: Folders<'a>,
         modal_open: bool,
         daemon_health: &'a crate::daemon_health::State,
     ) -> Element<'a, Action> {
@@ -3103,6 +3141,7 @@ impl State {
         list::View {
             state: self,
             work,
+            folders,
             modal_open,
             daemon_health,
         }
@@ -3252,20 +3291,4 @@ impl State {
             page.age(by);
         }
     }
-}
-
-/// Shared for the Worktrees view: the candidate filed from each worktree,
-/// the open one first.
-pub fn by_worktree(candidates: &[Candidate]) -> HashMap<PathBuf, Arc<Candidate>> {
-    let mut by_worktree: HashMap<PathBuf, Arc<Candidate>> = HashMap::new();
-    for candidate in candidates {
-        let replace = by_worktree.get(&candidate.worktree).is_none_or(|known| {
-            (rows::is_open(&candidate.state), candidate.created_ms)
-                > (rows::is_open(&known.state), known.created_ms)
-        });
-        if replace {
-            by_worktree.insert(candidate.worktree.clone(), Arc::new(candidate.clone()));
-        }
-    }
-    by_worktree
 }

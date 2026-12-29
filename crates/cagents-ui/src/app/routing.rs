@@ -275,10 +275,6 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                 | crate::prompt_answering_ui::Action::Received { .. }
         ),
         Message::WorkUi(action) => !action.background(),
-        // Its actions open dialogs of their own, which a dialog already open
-        // must refuse. A menu still closes: a dialog that opened over it
-        // hides it, and it must not come back when the dialog goes.
-        Message::WorktreesUi(action) => !action.closes_menu(),
         // Its answers and menu closes land under a dialog; what the user
         // starts from it waits for the dialog to go.
         Message::CandidatesUi(action) => {
@@ -286,7 +282,9 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                 && !action.is_reply()
                 && !matches!(
                     action,
-                    crate::candidates_ui::Action::Refresh | crate::candidates_ui::Action::Tick
+                    crate::candidates_ui::Action::Refresh
+                        | crate::candidates_ui::Action::Tick
+                        | crate::candidates_ui::Action::Pointed(_)
                 )
         }
         Message::BranchPage(_, action) => !action.is_reply(),
@@ -572,7 +570,6 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                             | sidebar::BotsAction::Review(_)
                             | sidebar::BotsAction::Open(_),
                     )
-                    | SidebarAction::OpenWork
                     | SidebarAction::NextDecision
                     | SidebarAction::NextFailed
             )

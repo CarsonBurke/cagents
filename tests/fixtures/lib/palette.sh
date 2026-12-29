@@ -2,7 +2,7 @@
 # `evidence` defined as the scene's function that runs scripts/native-evidence.
 #
 #   palette TEXT   opens the palette, types TEXT and runs what it lists first:
-#                  '# TITLE' opens a channel, 'Open Work board' the board
+#                  '# TITLE' opens a channel, 'Candidates' the list
 
 palette() {
     local tries

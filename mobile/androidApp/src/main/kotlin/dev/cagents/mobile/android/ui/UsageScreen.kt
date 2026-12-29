@@ -204,7 +204,7 @@ private fun LazyListScope.providerAccounts(
             }
             if (provider.automatic && provider.accounts.size > 1) {
                 Text(
-                    "Automatic: new work goes to the account with the most room.",
+                    "Auto: new work goes to the account with the most room.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -225,7 +225,7 @@ private fun ChooseDefault(choice: DefaultChoice, choosing: DefaultChoice?, enabl
     val under = choosing != null && choosing.provider.id == choice.provider.id && choosing.account?.id == account?.id
     val label = when {
         under -> "Saving…"
-        account == null -> "Choose automatically"
+        account == null -> "Use Auto"
         else -> "Use for new chats"
     }
     TextButton(
@@ -246,7 +246,7 @@ private fun AccountCard(account: AccountUsage, provider: AccountProvider, comput
             Column(Modifier.semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                     Text(account.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-                    if (account.default) Tag("Default")
+                    if (account.default) Tag("Used for new chats")
                     account.plan?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = muted) }
                 }
                 accountStatus(account, provider, clock)?.let { status ->

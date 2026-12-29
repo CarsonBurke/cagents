@@ -773,6 +773,7 @@ impl Draft {
         let chosen = choices
             .iter()
             .position(|choice| *choice == (self.provider, self.account));
+        let providers = choices.iter().map(|(index, _)| provider(*index)).collect();
         let detail = if self.may_leave_account() {
             "Runs may move to another account when this one is out of usage. Choose it again to keep them on it."
         } else {
@@ -787,11 +788,14 @@ impl Draft {
         } else {
             None
         };
-        select_row("Account", detail, names, chosen, move |index| {
+        let select = crate::ui_controls::field::select(names, chosen, move |index| {
             let (provider, account) = choices[index];
             Action::Agent(provider, account)
         })
-        .error(error)
+        .providers(providers)
+        .quiet()
+        .name("Account");
+        field("Account", detail, select.into()).error(error)
     }
 
     /// The timezone is typed to search the system's zones; a match fills it.

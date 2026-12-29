@@ -817,7 +817,7 @@ impl Cagents {
             SidebarAction::OpenSettings => self.open_utility_card(CardKind::Settings),
             SidebarAction::EnterBotMode => {
                 let refresh = if !self.automation_ui.list_loaded() {
-                    self.update_automation_ui(crate::automation_ui::Action::Refresh)
+                    self.update_automation_ui(crate::automation_ui::Action::ReadList)
                 } else {
                     Task::none()
                 };
@@ -842,8 +842,8 @@ impl Cagents {
                     Task::none()
                 }
             }
-            SidebarAction::ToggleBotsSection
-            | SidebarAction::BotSearchChanged(_) => Task::none(),
+            SidebarAction::ToggleBotsSection => Task::none(),
+            SidebarAction::BotSearchChanged(_) => self.load_searched_bots(),
             SidebarAction::OpenBot(id) => self.open_bot(id),
             SidebarAction::TogglePinBot { id, pinned } => {
                 self.handle_bot_inspector(bot_inspector::Action::TogglePin { id, pinned })
@@ -851,7 +851,6 @@ impl Cagents {
             SidebarAction::NewBot => self.open_new_bot(),
             SidebarAction::AddBuiltinBot(key) => self.add_builtin_bot(key),
             SidebarAction::Bots(action) => self.act_on_bots(action),
-            SidebarAction::OpenWork => self.open_work(false),
             SidebarAction::NextDecision => self.open_next_decision(),
             SidebarAction::NextFailed => self.open_next_failed(),
             // The handle clamps to its own rendered bounds, and the
@@ -1417,6 +1416,7 @@ impl Cagents {
             SidebarAction::SearchChanged(query) => Task::batch([
                 self.save_window_view_soon(),
                 self.settle_device_statuses_search(&query),
+                self.load_searched_bots(),
             ]),
             SidebarAction::SetFilter(_)
             | SidebarAction::ToggleProject(_)

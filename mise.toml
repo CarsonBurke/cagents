@@ -146,7 +146,7 @@ usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-t
 run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) exec scripts/cargo-lane --then "clippy {{vars.review}} --lib --bins" clippy {{vars.review}} "$@" ;; esac; exec scripts/cargo-lane clippy {{vars.review}} "$@"'
 
 [tasks."check:work"]
-description = "Type-check and lint the Work board, Candidates and Worktrees views without building the application"
+description = "Type-check and lint the Candidates and the Work board's data without building the application"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) exec scripts/cargo-lane --then "clippy {{vars.work}} --lib --bins" clippy {{vars.work}} "$@" ;; esac; exec scripts/cargo-lane clippy {{vars.work}} "$@"'
 

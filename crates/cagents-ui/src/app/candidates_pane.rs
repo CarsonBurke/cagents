@@ -1,4 +1,4 @@
-//! The Work pane's Candidates view, as the application drives it: handing it
+//! The Candidates pane, as the application drives it: handing it
 //! the Work board, reading what was filed and the live sessions from the
 //! daemon and Git off the update thread, and carrying out a page's actions
 //! through the window's own handlers, so a candidate's channel, its pull
@@ -24,58 +24,6 @@ use crate::work_ui::{CardRef, Destination};
 const KEPT_ABOVE: f32 = 120.0;
 
 impl Cagents {
-    /// Whether the window offers candidates. While it does not, it neither
-    /// shows nor reads them: every way in below does nothing, and an answer
-    /// to a read from before they were turned off is dropped. An answer to
-    /// a change, such as a dismissal, still finishes what it began.
-    pub(super) fn candidates_enabled(&self) -> bool {
-        self.settings.candidates_enabled
-    }
-
-    /// Brings the window in line with whether candidates are offered, after
-    /// the settings changed here or in another window. Turned off, the
-    /// candidates are forgotten, so no worktree or conversation links to
-    /// one, and a Work pane showing them shows the worktrees instead.
-    /// Turned back on, a Work pane on screen showing the worktrees reads
-    /// them for its links.
-    pub(super) fn sync_candidates_enabled(&mut self) -> Task<Message> {
-        let enabled = self.candidates_enabled();
-        if self.work_ui.offers_candidates() == enabled {
-            return Task::none();
-        }
-        self.work_ui.offer_candidates(enabled);
-        self.worktrees_ui.offer_candidates(enabled);
-        if enabled {
-            return if (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
-                && self.work_pane_visible()
-            {
-                self.candidates_shown()
-            } else {
-                Task::none()
-            };
-        }
-        let dismissed = if self.candidates_selection_ui.dialog.is_some() {
-            self.update_candidates_selection(super::candidates_selection_ui::Action::Dismiss)
-        } else {
-            Task::none()
-        };
-        self.candidates_ui.reset();
-        for runtime in self.cards.values_mut() {
-            if let CardRuntime::PullRequests(pane) = runtime {
-                pane.branch = None;
-            }
-        }
-        self.sync_worktree_candidates();
-        let layout = if self.work_ui.shows_candidates() {
-            self.update_work_ui(crate::work_ui::Action::Layout(
-                crate::work_ui::Layout::Worktrees,
-            ))
-        } else {
-            Task::none()
-        };
-        Task::batch([dismissed, layout])
-    }
-
     pub(super) fn update_candidates_ui(&mut self, action: Action) -> Task<Message> {
         let answered: Vec<_> = match &action {
             Action::Dismissed { results, .. } => results.iter().map(|(id, _)| *id).collect(),
@@ -87,16 +35,10 @@ impl Cagents {
     }
 
     fn apply_candidates_action(&mut self, action: Action) -> Task<Message> {
-        if !self.candidates_enabled() {
-            return self.finish_candidates_change(action);
-        }
         // The schedule reads only what is on screen and due.
         if matches!(action, Action::Tick) {
             return self.candidates_caught_up();
         }
-        // Only an answer changes what is listed, so only one is carried to
-        // the Worktrees view's rows.
-        let answered = action.is_reply();
         let list_succeeded = matches!(&action, Action::Listed(_, Ok(_)));
         let page_succeeded = matches!(
             &action,
@@ -116,19 +58,15 @@ impl Cagents {
         self.candidates_ui.set_unusable(self.unusable_providers());
         let had_row = self.candidates_ui.keyboard_focus().is_some();
         effects.extend(self.candidates_ui.update(action));
-        if answered {
-            self.sync_worktree_candidates();
-        }
         if list_succeeded {
             // "Until tomorrow" is true only for a day, and a reset passes
             // without a word from the chat.
             self.refresh_candidate_halts();
         }
-        // A late ChannelReady must not pull the person away if the Work pane
-        // is no longer visibly showing Candidates (for example, they switched
-        // layouts or moved to another pane that scrolled Work off-screen).
-        let open_channel_allowed =
-            !channel_ready || (self.work_ui.shows_candidates() && self.work_pane_visible());
+        // A late ChannelReady must not pull the person away once Candidates is
+        // no longer on screen, such as after they moved to another pane that
+        // scrolled it out of view.
+        let open_channel_allowed = !channel_ready || self.work_pane_visible();
         let mut tasks = effects
             .into_iter()
             .filter(|effect| {
@@ -137,9 +75,7 @@ impl Cagents {
             .map(|effect| self.candidates_effect(effect))
             .collect::<Vec<_>>();
         let needs_follow_up = (list_succeeded && self.candidates_ui.list_owed())
-            || (page_succeeded
-                && self.work_ui.shows_candidates()
-                && self.candidates_ui.page_owed());
+            || (page_succeeded && self.candidates_ui.page_owed());
         if needs_follow_up {
             tasks.push(self.candidates_caught_up());
         }
@@ -147,45 +83,17 @@ impl Cagents {
         Task::batch(tasks)
     }
 
-    /// Carries out, while candidates are off, what an answer to a change
-    /// asked for before they were turned off still owes the person: deleting
-    /// the worktrees a dismissal named, and saying how it went. Nothing is
-    /// read or shown, and what the answer listed is forgotten again.
-    fn finish_candidates_change(&mut self, action: Action) -> Task<Message> {
-        if !action.answers_change() {
-            return Task::none();
-        }
-        let effects = self.candidates_ui.update(action);
-        self.candidates_ui.reset();
-        Task::batch(
-            effects
-                .into_iter()
-                .filter(|effect| {
-                    matches!(
-                        effect,
-                        Effect::Notice { .. }
-                            | Effect::DeleteWorktrees { .. }
-                            | Effect::Page(PageEffect::DeleteWorktree(_))
-                    )
-                })
-                .map(|effect| self.candidates_effect(effect))
-                .collect::<Vec<_>>(),
-        )
-    }
-
-    /// The listed row the keyboard goes to when `card`, the Work pane, is
+    /// The listed row the keyboard goes to when `card`, the Candidates pane, is
     /// given it by a key. After the pointer it goes to the pane's title, as
     /// a row taking it would scroll the list away from what is pointed at.
     pub(super) fn candidates_row_for_keys(&self, card: CardId) -> Option<widget::Id> {
         (!crate::interaction::pointer_pressed_last()
-            && matches!(self.cards.get(&card), Some(CardRuntime::Work))
-            && self.candidates_enabled()
-            && self.work_ui.shows_candidates())
+            && matches!(self.cards.get(&card), Some(CardRuntime::Work)))
         .then(|| self.candidates_ui.keyboard_focus())
         .flatten()
     }
 
-    /// Moves the keyboard from the Work pane's title, which holds it while
+    /// Moves the keyboard from the Candidates pane's title, which holds it while
     /// the list is read, to the list's row now that there is one. `had_row`
     /// says whether there was one before.
     pub(super) fn hand_keyboard_to_candidates(&self, had_row: bool) -> Task<Message> {
@@ -200,15 +108,9 @@ impl Cagents {
         })
     }
 
-    /// Shows the Work pane on the candidates, opening `id`'s page when
-    /// given, from a link elsewhere in the window.
+    /// Shows the Candidates pane, where every way to it leads, opening `id`'s
+    /// page when given, from a link elsewhere in the window.
     pub(super) fn open_candidates(&mut self, id: Option<CandidateId>) -> Task<Message> {
-        if !self.candidates_enabled() {
-            return Task::none();
-        }
-        let layout = self.update_work_ui(crate::work_ui::Action::Layout(
-            crate::work_ui::Layout::Candidates,
-        ));
         let opened = self.open_utility_card(CardKind::Work);
         let shown = self.candidates_shown();
         let page = match id {
@@ -223,7 +125,7 @@ impl Cagents {
             }
             None => Task::none(),
         };
-        Task::batch([layout, opened, shown, page])
+        Task::batch([opened, shown, page])
     }
 
     /// Why closing the window would lose feedback written on a candidate: it
@@ -259,16 +161,10 @@ impl Cagents {
 
     /// Reads what the view shows when it comes on screen.
     pub(super) fn candidates_shown(&mut self) -> Task<Message> {
-        if !self.candidates_enabled() {
-            return Task::none();
-        }
         self.refresh_candidates_pane();
         self.show_candidates_board();
         let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
-        effects.extend(
-            self.candidates_ui
-                .shown_again(self.work_ui.shows_candidates()),
-        );
+        effects.extend(self.candidates_ui.shown_again());
         Task::batch(
             effects
                 .into_iter()
@@ -277,8 +173,7 @@ impl Cagents {
         )
     }
 
-    /// Hands the view the Work board as it is now, while the pane shows it or
-    /// a branch opened from it is still open.
+    /// Hands the view the Work board as it is now.
     pub(super) fn show_candidates_board(&mut self) {
         let read = |runtime: &CardRuntime| match runtime {
             CardRuntime::PullRequests(pane) => {
@@ -289,18 +184,13 @@ impl Cagents {
         if !self.cards.values().any(read) {
             self.candidates_ui.done_reading();
         }
-        let shown = self.work_ui.shows_candidates() || self.open_branches().next().is_some();
-        if self.candidates_enabled() && shown {
-            self.candidates_ui.show_board(self.work_ui.board());
-        }
+        self.candidates_ui.show_board(self.work_ui.board());
     }
 
     /// Hands the view what keeps each chat's agent from finishing its work,
-    /// from what the window is told anyway.
+    /// from what the window is told anyway. It hears of it with no pane open
+    /// too, so that what it says of a chat never lags behind the sidebar.
     pub(super) fn refresh_candidate_halts(&mut self) {
-        if !(self.candidates_enabled() && self.work_ui.shows_candidates()) {
-            return;
-        }
         let mut halts: HashMap<_, _> = self
             .unfinished_chats()
             .map(|(chat, fact)| (chat, Halt::Stopped(fact.clone())))
@@ -322,16 +212,13 @@ impl Cagents {
         self.candidates_ui.set_halts(halts);
     }
 
-    /// Takes the window's projects and settings again, as the Worktrees view
-    /// does, while a Work pane shows the candidates.
+    /// Takes the window's settings again, and its projects while a pane lists
+    /// the candidates.
     pub(super) fn refresh_candidates_pane(&mut self) {
         self.candidates_ui
             .set_pull_request_filter(self.settings.candidates_pull_request_filter);
-        self.worktrees_ui
-            .set_pull_request_filter(self.settings.work_pull_request_filter);
-        if !(self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
-            || !self.candidates_enabled()
-        {
+        self.refresh_candidate_halts();
+        if !self.live_panes_active() {
             return;
         }
         self.candidates_ui
@@ -339,35 +226,22 @@ impl Cagents {
         let revision = sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
         self.candidates_ui
             .refresh(revision, &self.sidebar_model.projects);
-        self.refresh_candidate_halts();
     }
 
     /// Reads the list again when it is older than the view's own poll, for
     /// a conversation's Work rows that link to candidates while the view
     /// is not on screen.
     pub(super) fn freshen_candidates(&mut self) -> Task<Message> {
-        if !self.candidates_enabled() {
-            return Task::none();
-        }
         match self.candidates_ui.freshen() {
             Some(effect) => self.candidates_effect(effect),
             None => Task::none(),
         }
     }
 
-    /// Hands the Worktrees view the open candidate filed from each checkout,
-    /// which its row links to.
-    pub(super) fn sync_worktree_candidates(&mut self) {
-        self.worktrees_ui
-            .set_candidates(crate::candidates_ui::by_worktree(
-                self.candidates_ui.candidates(),
-            ));
-    }
-
     /// Owes the list and any open candidate page a read when the daemon pushes
     /// `CandidatesChanged`, and catches up immediately if the view is watched.
     pub(super) fn candidates_changed(&mut self) -> Task<Message> {
-        if !self.candidates_enabled() || !self.live_panes_active() {
+        if !self.live_panes_active() {
             return Task::none();
         }
         self.candidates_ui.owe();
@@ -385,9 +259,7 @@ impl Cagents {
         }
         self.refresh_candidates_pane();
         let mut effects: Vec<Effect> = self.candidates_ui.freshen().into_iter().collect();
-        if self.work_ui.shows_candidates() {
-            effects.extend(self.candidates_ui.freshen_page());
-        }
+        effects.extend(self.candidates_ui.freshen_page());
         let mut tasks = vec![branches];
         tasks.extend(
             effects
@@ -431,22 +303,14 @@ impl Cagents {
             .min()
     }
 
-    /// Whether candidates are read for a Work pane on screen: listed, or
-    /// linked from its Worktrees view.
-    pub(super) fn candidates_on_screen(&self) -> bool {
-        self.candidates_enabled()
-            && (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
-            && self.work_pane_visible()
-    }
-
     /// Whether candidates on screen are read on their schedule: in a window
     /// someone can see, with nothing over them.
     pub(super) fn candidates_watched(&self) -> bool {
-        self.refresh_ui.watching() && !self.modal_is_open() && self.candidates_on_screen()
+        self.refresh_ui.watching() && !self.modal_is_open() && self.work_pane_visible()
     }
 
-    /// Whether an open Work pane is on screen, the only place that lists
-    /// candidates or links worktrees to them.
+    /// Whether an open Candidates pane is on screen, the only place that lists
+    /// candidates.
     pub(super) fn work_pane_visible(&self) -> bool {
         self.durable.cards.iter().any(|card| {
             card.kind == CardKind::Work
@@ -455,33 +319,21 @@ impl Cagents {
         })
     }
 
-    /// The panes that show what a branch changes.
-    fn open_branches(&self) -> impl Iterator<Item = CardId> {
-        self.cards.iter().filter_map(|(card, runtime)| {
-            let CardRuntime::PullRequests(pane) = runtime else {
-                return None;
-            };
-            pane.branch.is_some().then_some(*card)
-        })
-    }
-
     /// Whether what a branch changes is on screen.
     pub(super) fn branch_on_screen(&self) -> bool {
-        self.open_branches()
-            .any(|card| self.workspace.visibility(card) == Some(VisibilityClass::Visible))
+        self.cards.keys().any(|card| {
+            self.branch_page(*card).is_some()
+                && self.workspace.visibility(*card) == Some(VisibilityClass::Visible)
+        })
     }
 
     /// Reads the list or the open page again when the sooner falls due,
     /// while the view is on screen in a window someone can see, and so a
     /// branch opened from it.
     pub(super) fn candidates_subscription(&self) -> Subscription<Message> {
-        // The Worktrees view links each checkout to its candidate, so it
-        // keeps the list fresh too.
         let watched = self.candidates_watched();
-        let list = (watched.then(|| self.candidates_ui.list_due_at())).flatten();
-        let page = (watched && self.work_ui.shows_candidates())
-            .then(|| self.candidates_ui.page_due_at())
-            .flatten();
+        let list = watched.then(|| self.candidates_ui.list_due_at()).flatten();
+        let page = watched.then(|| self.candidates_ui.page_due_at()).flatten();
         let due = [list, page, self.branches_due_at()]
             .into_iter()
             .flatten()
@@ -765,7 +617,7 @@ impl Cagents {
         let Some(shown) = self.branch_page(card).map(|branch| branch.card().clone()) else {
             return Task::none();
         };
-        let said = if !(self.candidates_enabled() && self.candidates_ui.ready()) {
+        let said = if !self.candidates_ui.ready() {
             "Open Candidates to go through its branches."
         } else if let Some(next) = self.candidates_ui.branch_beside(&shown, forward) {
             let read = self.candidates_ui.opened(&next);
@@ -827,9 +679,8 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
         };
-        // A Work pane closed since has forgotten its list.
-        let shown = (pane.from_candidates)
-            .filter(|_| self.candidates_enabled() && self.candidates_ui.ready())?;
+        // A Candidates pane closed since has forgotten its list.
+        let shown = (pane.from_candidates).filter(|_| self.candidates_ui.ready())?;
         let next = self
             .candidates_ui
             .pull_requests_beside(&pane.repository, shown, forward)
@@ -870,8 +721,7 @@ impl Cagents {
     /// read once it is before them. A commit pushed while the pane stays open
     /// counts only once they do something there: they may be elsewhere.
     pub(super) fn pull_request_read(&mut self, card: CardId) -> Task<Message> {
-        if !self.candidates_enabled()
-            || !self.refresh_ui.focused
+        if !self.refresh_ui.focused
             || self.workspace.visibility(card) != Some(VisibilityClass::Visible)
         {
             return Task::none();
@@ -1830,7 +1680,6 @@ mod tests {
     #[test]
     fn a_row_opens_the_page_of_what_was_filed_from_it() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.candidates_enabled = true;
         drop(app.open_candidates(None));
         let filed = filed();
         let id = filed.id;
@@ -1875,13 +1724,11 @@ mod tests {
     }
 
     /// Feedback that isn't sent is saved with the window, so neither closing
-    /// it, an update, a crash nor turning candidates off loses it.
+    /// it, an update, a crash nor closing the pane loses it.
     #[test]
     fn feedback_that_is_not_sent_is_saved_with_the_window() {
         use cosmic::iced::widget::text_editor;
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.candidates_enabled = true;
-        drop(app.sync_candidates_enabled());
         let id = CandidateId::from(uuid::Uuid::from_u128(7));
         drop(app.open_candidates(Some(id)));
         app.navigation_save = None;
@@ -1898,15 +1745,15 @@ mod tests {
             "Split this function"
         );
 
-        // Turned off, there is nowhere to show it, and it is still kept.
-        app.settings.candidates_enabled = false;
-        drop(app.sync_candidates_enabled());
+        // With the pane closed it is shown nowhere, and is still kept.
+        let pane = app.workspace.focused().expect("the pane it opened");
+        app.teardown_removed_card(pane);
+        assert!(app.candidates_ui.page().is_none());
         let saved = app.persistent_workspace().unsent_text.clone();
         assert_eq!(saved.feedback[&id].comment, "Split this function");
 
         // The window that comes back shows it where it was written.
         let mut back = crate::app::tests::context_inspector_test_app(false);
-        back.settings.candidates_enabled = true;
         back.restore_unsent_text(saved);
         drop(back.open_candidates(Some(id)));
         let page = back.candidates_ui.page().expect("the page it was on");
@@ -1920,8 +1767,6 @@ mod tests {
         use cosmic::iced::widget::text_editor;
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.window_comes_back = false;
-        app.settings.candidates_enabled = true;
-        drop(app.sync_candidates_enabled());
         let window = window::Id::unique();
         app.core.set_main_window_id(Some(window));
         let id = CandidateId::from(uuid::Uuid::from_u128(7));
@@ -1969,7 +1814,6 @@ mod tests {
         use crate::candidates_ui::test_support as list;
         use cosmic::iced::keyboard::{Key, Location, Modifiers, key, key::Named};
         let (mut app, _) = crate::app::tests::pull_request_test_app(&[7]);
-        app.settings.candidates_enabled = true;
         drop(app.open_candidates(None));
         let mut listed = list::board(
             &["atlas"],
@@ -2041,7 +1885,6 @@ mod tests {
     fn a_branch_page_opens_the_pull_request_the_branch_got() {
         use crate::candidates_ui::test_support as list;
         let (mut app, _) = crate::app::tests::pull_request_test_app(&[7]);
-        app.settings.candidates_enabled = true;
         drop(app.open_candidates(None));
         app.candidates_ui.set_local(true);
         let mut item = list::branch("atlas", "fix/zoom", "Keep the zoom", 1);
@@ -2072,14 +1915,18 @@ mod tests {
         let pane = app.pull_requests_card(Path::new("/repo")).unwrap();
         let visit = app.branch_page(pane).expect("its branch is shown").visit();
 
-        // The board keeps coming while the Work pane shows something else.
-        drop(app.update_work_ui(crate::work_ui::Action::Layout(
-            crate::work_ui::Layout::Worktrees,
-        )));
+        // The board comes over one watch for both panes, while they are seen.
+        let subscriptions = |app: &Cagents| {
+            cosmic::iced::advanced::subscription::into_recipes(app.work_subscription()).len()
+        };
         app.workspace.resize_viewport(2_400.0);
         app.workspace.native_scroll(0.0, 2_400.0);
         app.refresh_ui.focused = true;
-        assert!(app.work_board_watched());
+        assert!(app.work_pane_visible() && app.branch_on_screen());
+        assert_eq!(subscriptions(&app), 2, "one watch and one clock");
+        app.refresh_ui.focused = false;
+        assert_eq!(subscriptions(&app), 0, "nobody sees the page");
+        app.refresh_ui.focused = true;
         item.pull_request = Some(list::pull_request(7, "Keep the zoom"));
         show(&mut app, 2, &item);
         assert!(app.candidates_ui.open_branch(&card).is_none(), "it has one");
@@ -2145,13 +1992,11 @@ mod tests {
     }
 
     /// Whether feedback on its way arrives is not known yet, so the window
-    /// waits for it, with candidates on or off.
+    /// waits for it.
     #[test]
     fn the_window_waits_for_feedback_on_its_way() {
         use cosmic::iced::widget::text_editor;
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.candidates_enabled = true;
-        drop(app.sync_candidates_enabled());
         let window = window::Id::unique();
         app.core.set_main_window_id(Some(window));
         drop(app.open_candidates(Some(CandidateId::from(uuid::Uuid::from_u128(7)))));
@@ -2161,28 +2006,21 @@ mod tests {
             ))),
         ))));
         drop(app.update_candidates_ui(Action::Page(PageAction::Send)));
-        app.settings.candidates_enabled = false;
-        drop(app.sync_candidates_enabled());
         assert!(app.window_update_blocker().is_some());
         drop(app.update(Message::WindowCloseRequested(window)));
         assert_eq!(app.dialogs.transient_work_close, Some(window));
     }
 
     /// The list opens on pull requests. Another choice stays when the pane is
-    /// opened again, and is not the Worktrees view's.
+    /// opened again.
     #[test]
     fn the_list_opens_on_pull_requests_and_keeps_another_choice() {
         use crate::settings::PullRequestFilter;
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.candidates_enabled = true;
         drop(app.open_candidates(None));
         assert_eq!(
             app.candidates_ui.pull_request_filter(),
             PullRequestFilter::With
-        );
-        assert_eq!(
-            app.worktrees_ui.pull_request_filter(),
-            PullRequestFilter::Any
         );
 
         drop(app.update_candidates_ui(Action::PullRequests(PullRequestFilter::Without)));
@@ -2194,10 +2032,6 @@ mod tests {
         assert_eq!(
             app.settings.candidates_pull_request_filter,
             PullRequestFilter::Without
-        );
-        assert_eq!(
-            app.worktrees_ui.pull_request_filter(),
-            PullRequestFilter::Any
         );
     }
 
@@ -2232,7 +2066,6 @@ mod tests {
     }
 
     fn candidate_page_with_pr_board(app: &mut Cagents, project_path: &str, number: u64, url: &str) {
-        app.settings.candidates_enabled = true;
         drop(app.open_candidates(None));
         let filed = wire::Candidate {
             id: CandidateId::from(uuid::Uuid::from_u128(42)),
@@ -2438,12 +2271,10 @@ mod tests {
         let setup = || {
             let (mut app, first_channel, second_channel, _conversation) =
                 crate::app::channel_ui::tests::channel_with_a_conversation();
-            app.settings.candidates_enabled = true;
             drop(app.select_channel(first_channel));
             drop(app.open_candidates(None));
             app.workspace.resize_viewport(1200.0);
             assert!(app.work_pane_visible());
-            assert!(app.work_ui.shows_candidates());
 
             let filed = wire::Candidate {
                 id: CandidateId::from(uuid::Uuid::from_u128(77)),
@@ -2479,28 +2310,6 @@ mod tests {
         let id = filed.id;
         filed.channel = Some(second_channel);
         drop(app.update_candidates_ui(Action::Back));
-        drop(app.update_candidates_ui(Action::Answer(
-            visit,
-            PageAction::ChannelReady(Ok(Box::new(filed))),
-        )));
-        assert_eq!(app.durable.active_channel, Some(first_channel));
-        assert_eq!(
-            app.candidates_ui
-                .candidates()
-                .iter()
-                .find(|c| c.id == id)
-                .and_then(|c| c.channel),
-            Some(second_channel)
-        );
-
-        // Switching the Work pane away from Candidates also suppresses opening
-        // the channel from a late ChannelReady while keeping candidate state fresh.
-        let (mut app, first_channel, second_channel, mut filed, visit) = setup();
-        let id = filed.id;
-        filed.channel = Some(second_channel);
-        drop(app.update_work_ui(crate::work_ui::Action::Layout(
-            crate::work_ui::Layout::Worktrees,
-        )));
         drop(app.update_candidates_ui(Action::Answer(
             visit,
             PageAction::ChannelReady(Ok(Box::new(filed))),

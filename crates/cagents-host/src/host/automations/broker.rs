@@ -929,7 +929,7 @@ impl Handle {
         service::validate_target(&host, &automation.definition, &identity)?;
         agent_execution::selected_account(&automation.definition.agent)?;
         self.retire_expired_reuse(&host, Some(id));
-        let routed = self.route(&host, id, None, None);
+        let routed = self.route(&host, id, None, None, false);
         let (trigger_input, trigger_source) = format_external_trigger(external.as_ref());
         // One that names no source still wasn't started by hand.
         let trigger_source =
@@ -963,20 +963,22 @@ impl Handle {
     }
 
     /// Starts a run of `id`, an automation that answers permission prompts,
-    /// told about `prompts` of them by `input`, after its own prompt. The
-    /// caller, the prompt-answering thread, holds shared control admission.
+    /// told about `prompts` of them by `input`, after its own prompt. Those of
+    /// the linked computer `device` get a conversation of their own. The
+    /// caller, a prompt-answering thread, holds shared control admission.
     pub(super) fn fire_on_prompts(
         &self,
         id: Uuid,
         execution_revision: u64,
         prompts: u32,
         input: &str,
+        device: Option<&str>,
     ) -> Result<Firing, String> {
         let trigger = Trigger::PermissionPrompts {
             request: Uuid::new_v4(),
             prompts,
         };
-        let firing = self.fire_on_event(id, execution_revision, trigger, input, None)?;
+        let firing = self.fire_on_event(id, execution_revision, trigger, input, None, device)?;
         self.0
             .registry
             .lock()
@@ -994,7 +996,7 @@ impl Handle {
         merge: &crate::automations::merges::Merge,
     ) -> Result<(), String> {
         let trigger = merge.trigger(Uuid::new_v4());
-        self.fire_on_event(id, execution_revision, trigger, &merge.input(), None)
+        self.fire_on_event(id, execution_revision, trigger, &merge.input(), None, None)
             .map(drop)
     }
 
@@ -1015,12 +1017,14 @@ impl Handle {
             mode: work.mode,
         };
         let input = serde_json::to_string(work).map_err(|error| error.to_string())?;
-        self.fire_on_event(id, execution_revision, trigger, &input, Some(&work.project))
+        let project = Some(work.project.as_path());
+        self.fire_on_event(id, execution_revision, trigger, &input, project, None)
             .map(drop)
     }
 
     /// Starts a run and returns its firing. `project` is where it works, if
-    /// not in the automation's own.
+    /// not in the automation's own, and `source` whose event it is, if not
+    /// this computer's.
     fn fire_on_event(
         &self,
         id: Uuid,
@@ -1028,6 +1032,7 @@ impl Handle {
         trigger: Trigger,
         input: &str,
         project: Option<&Path>,
+        source: Option<&str>,
     ) -> Result<Uuid, String> {
         let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
         if agent_execution::mailbox::defers_for_update(&host) {
@@ -1036,9 +1041,10 @@ impl Handle {
         // The scheduler closes an agent that outlived its reuse time when it
         // wakes; an event can arrive first, as after the computer sleeps.
         self.retire_expired_reuse(&host, Some(id));
-        let routed = self.route(&host, id, project, None);
+        let routed = self.route(&host, id, project, None, source.is_some());
+        let route = &routed.route;
         let (claim, launching) =
-            self.claim_on_event(id, execution_revision, trigger, input, &routed.route)?;
+            self.claim_on_event(id, execution_revision, trigger, input, source, route)?;
         routed.accepted(claim.accepted.as_ref());
         let firing = claim.firing.id;
         let result = self.launch(&host, claim);
@@ -1053,11 +1059,12 @@ impl Handle {
         execution_revision: u64,
         trigger: Trigger,
         input: &str,
+        source: Option<&str>,
         route: &AccountRoute,
     ) -> Result<(Claimed, Option<PendingLaunch<'_>>), String> {
         let now = service::now()?;
         self.claim_off_schedule(|registry| {
-            registry.claim_automation_routed(
+            registry.claim_automation_triggered(
                 id,
                 execution_revision,
                 None,
@@ -1065,6 +1072,8 @@ impl Handle {
                 None,
                 false,
                 Some(input),
+                source,
+                false,
                 route,
                 now,
             )
@@ -1120,13 +1129,15 @@ impl Handle {
     /// so no registry lock is held. What else can't be read is left to the
     /// launch, which says what is wrong with it. A run that works in another
     /// `project` than the automation's own takes the account chosen for that.
-    /// `firing` is the run's, once claimed.
+    /// `firing` is the run's, once claimed. One kept `apart` never goes on in
+    /// the chat the automation reuses.
     fn route(
         &self,
         host: &SharedHost,
         id: Uuid,
         project: Option<&Path>,
         firing: Option<&Firing>,
+        apart: bool,
     ) -> Routed {
         let automation = self
             .0
@@ -1149,7 +1160,7 @@ impl Handle {
                 // another account.
                 let kept = automation
                     .reuse_agent
-                    .filter(|_| definition.session_mode == SessionMode::Reuse)
+                    .filter(|_| definition.session_mode == SessionMode::Reuse && !apart)
                     .filter(|_| firing.is_none_or(|firing| firing.run.is_none()));
                 if let Some(kept) = kept {
                     let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1193,7 +1204,13 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .steward_project(firing);
         match project {
-            Ok(project) => self.route(host, firing.automation, project.as_deref(), Some(firing)),
+            Ok(project) => self.route(
+                host,
+                firing.automation,
+                project.as_deref(),
+                Some(firing),
+                firing.asked_by().is_some(),
+            ),
             Err(error) => {
                 tracing::debug!(firing = %firing.id, %error, "cannot tell which project's account a run takes");
                 Routed::to(AccountRoute::Saved)
@@ -2297,7 +2314,7 @@ impl Handle {
             } else {
                 previous
             };
-            let routed = self.route(host, automation.id, None, None);
+            let routed = self.route(host, automation.id, None, None, false);
             let claim = {
                 let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
                 // One started just before it may have taken the last slot.

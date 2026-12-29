@@ -635,14 +635,18 @@ fn facts(
     if agent.surface == Surface::Terminal {
         runs_on.push_str(", in a terminal");
     }
-    for chosen in [&agent.model, &agent.reasoning_effort]
-        .into_iter()
-        .flatten()
-    {
-        runs_on.push_str(" · ");
-        runs_on.push_str(&revealed_line(chosen));
-    }
-    facts.push(Fact::new("Agent", runs_on, ""));
+    facts.push(Fact::new("Agent", runs_on, "").by(agent.provider));
+    // Its own defaults go without saying, as on a bot's page.
+    facts.extend(
+        agent
+            .model
+            .as_deref()
+            .map(|model| Fact::new("Model", revealed_line(model), "")),
+    );
+    facts.extend(agent.reasoning_effort.as_deref().map(|effort| {
+        let effort = crate::launch_form::effort_label(effort);
+        Fact::new("Effort", revealed_line(&effort), "")
+    }));
     facts.push(permissions_fact(definition));
     facts.push(Fact::new("Each run", definition.each_run(), ""));
     if let Some(command) = &shared.command {

@@ -340,7 +340,7 @@ fn an_unsaved_automation_blocks_switching_but_can_open_another_window() {
             .notice
             .details
             .as_deref()
-            .is_some_and(|detail| detail.contains("automation has unsaved changes"))
+            .is_some_and(|detail| detail.contains("bot has unsaved changes"))
     }));
 
     drop(app.update(Message::Device(Action::OpenDeviceWindow(0))));
@@ -2920,7 +2920,6 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
             before: None,
         },
         SidebarAction::OpenRepositoryPicker,
-        SidebarAction::OpenWork,
         SidebarAction::NewChannel { project_id },
         SidebarAction::RenameChannel(channel),
         SidebarAction::MarkChannelRead(channel),

@@ -244,8 +244,6 @@ pub(super) enum NoticeKey {
     PrCheckout(CardId),
     /// Finding the chat to ask about something quoted from this card.
     AskedLines(CardId),
-    /// Pinning a card of the Work board. Pinning again withdraws it.
-    WorkPin,
     /// Reading this device project, which lost the connection. An outage the
     /// window's banner names withdraws it.
     ProjectLost(ProjectId),
@@ -674,16 +672,6 @@ impl NoticeLog {
         };
         for entry in &mut self.entries {
             entry.put_away |= entry.id == id || entry.shares_cause(&shown);
-        }
-    }
-
-    /// Takes `key`'s answer out of the status bar because the row it is about
-    /// has shown it: one thing is told in one place. It stays in Notices, and
-    /// one with details says more than the row does, so it stays in both.
-    pub(super) fn shown_on_row(&mut self, key: NoticeKey) {
-        for entry in &mut self.entries {
-            entry.put_away |=
-                entry.notice.details.is_none() && entry.notice.key.as_ref() == Some(&key);
         }
     }
 

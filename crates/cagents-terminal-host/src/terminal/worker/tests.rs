@@ -1823,22 +1823,46 @@ fn fail_transcript_after_root_reap(detached_job: bool) {
         let record = crate::terminal::holder::evidence(&socket).unwrap().unwrap();
         let (recovery, _) = holder::inspect(&socket, &record, &proof).unwrap();
         assert_eq!(recovery.source.id, source.id);
-        assert!(job.0.signal(libc::SIGKILL).unwrap());
-        crate::test_timing::eventually("the holder to reap the detached job", || {
-            job.0.reaped().unwrap()
-        });
         fs::remove_dir(&transcript).unwrap();
-        TerminalHandle::spawn(
-            source.clone(),
-            TerminalConfig {
-                adoption: Some(socket.clone()),
-                ..config()
-            },
-            |_| {},
-        )
-        .unwrap()
-        .shutdown()
-        .unwrap();
+        let adopt = || {
+            TerminalHandle::spawn(
+                source.clone(),
+                TerminalConfig {
+                    adoption: Some(socket.clone()),
+                    ..config()
+                },
+                |_| {},
+            )
+            .unwrap()
+        };
+        // Only a Mac's holder reports what outlived the root, so only there
+        // can the daemon that adopts it wait for the job.
+        #[cfg(target_os = "macos")]
+        {
+            use super::super::ipc::TerminalCloseResult;
+
+            let terminal = adopt();
+            crate::test_timing::eventually("the adopted cleanup to wait for the job", || {
+                assert!(!terminal.is_completed(), "the job still runs");
+                terminal.awaiting_natural_cleanup()
+            });
+            assert_eq!(
+                terminal.close_checked(false),
+                TerminalCloseResult::Active,
+                "a failed start's job is this terminal's to stop"
+            );
+            assert_eq!(terminal.close_checked(true), TerminalCloseResult::Closed);
+            assert!(job.0.wait_for_exit(Duration::from_secs(5)).unwrap());
+            crate::test_timing::eventually("the holder to retire", || holder.exited().unwrap());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(job.0.signal(libc::SIGKILL).unwrap());
+            crate::test_timing::eventually("the holder to reap the detached job", || {
+                job.0.reaped().unwrap()
+            });
+            adopt().shutdown().unwrap();
+        }
         assert!(!socket.exists());
         assert!(!socket.with_extension("json").exists());
         return;

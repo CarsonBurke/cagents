@@ -2584,7 +2584,7 @@ fn wait_for_exited_family(
             .exited_within(Duration::ZERO)
             .map_err(|error| format!("observe child exit: {error}"))
             .and_then(|exited| {
-                if !exited || child.has_live_pinned_family() {
+                if !exited || child.awaits_jobs() {
                     Ok(SessionStatus::Live)
                 } else {
                     close_processes::session_status(child.pid(), child.reaper(), deadline)

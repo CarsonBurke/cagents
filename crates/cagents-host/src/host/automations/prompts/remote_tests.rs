@@ -67,6 +67,7 @@ impl Device {
             marks: Default::default(),
             started_ms: 0,
             asked: Default::default(),
+            devices: Default::default(),
         }));
         host.services()
             .set_prompt_answering(Some(answering.clone()));
@@ -138,8 +139,12 @@ impl Device {
         assert_eq!(set, Reply::Set);
     }
 
+    /// As a person chooses the device anew.
     fn allow(&self) {
-        self.set(vec![reviewer()]);
+        self.set(vec![Decider {
+            choice: Uuid::new_v4(),
+            ..reviewer()
+        }]);
     }
 
     /// Starts an agent and returns its session once it waits on a prompt.
@@ -316,6 +321,7 @@ fn reviewer() -> Decider {
     Decider {
         automation: Uuid::from_u128(3),
         name: "Permission reviewer".into(),
+        choice: Uuid::from_u128(30),
     }
 }
 
@@ -496,7 +502,19 @@ fn what_a_linked_computer_says_takes_one_short_line_of_the_history() {
         assert_eq!(device.serve(leave), Reply::Left);
     };
 
-    leave(first, Some(long.clone()));
+    // Sent on several connections at once, it is still one record.
+    std::thread::scope(|scope| {
+        let prompt = device.prompt(first);
+        for _ in 0..4 {
+            let (prompt, why) = (prompt.clone(), Some(long.clone()));
+            let by = reviewer().automation;
+            let device = &device;
+            scope.spawn(move || {
+                let left = device.serve(Request::Leave { by, prompt, why });
+                assert_eq!(left, Reply::Left);
+            });
+        }
+    });
     let (outcome, said) = reason(first);
     assert_eq!(outcome, Outcome::Failed);
     assert!(said.starts_with("No ") && said.contains("u{1b}"), "{said}");
@@ -802,6 +820,7 @@ fn a_linked_computer_is_given_nothing_until_a_person_allows_it() {
     device.set(vec![Decider {
         automation: Uuid::from_u128(4),
         name: "Another".into(),
+        choice: Uuid::from_u128(40),
     }]);
     device.gives_nothing(&approval);
     device.allow();
@@ -860,6 +879,83 @@ fn a_computer_stopped_before_its_answer_is_applied_decides_nothing() {
         || device.decisions() == "allow\n",
         "the other session never went on",
     );
+}
+
+/// A computer whose choice was recorded but never heard so says it again. By
+/// then a person may have stopped it here, which only another choice undoes.
+#[test]
+fn a_choice_that_ended_here_is_never_taken_up_again() {
+    if isolated(&format!(
+        "{MODULE}::a_choice_that_ended_here_is_never_taken_up_again"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (mut device, _) = Device::asking();
+    let (host, laptop) = (device.host.clone(), device.laptop);
+    let say = |deciders| set_allowed(&host, PERSON, laptop, deciders).unwrap();
+    let id = reviewer().automation;
+    assert_eq!(say(vec![reviewer()]), Reply::Set);
+    // It is another choice than the one before, so what waited is the person's.
+    assert!(device.offered().is_empty());
+    // Said twice, it is as if said once: what it is offered stays offered.
+    let waiting = device.ask("ASK_PERMISSION second");
+    assert_eq!(say(vec![reviewer()]), Reply::Set);
+    assert_eq!(device.offered(), [waiting]);
+    let approval = device.decide(waiting, yes());
+    device.set(Vec::new());
+    assert_eq!(say(vec![reviewer()]), Reply::Stopped(vec![id]));
+    device.gives_nothing(&approval);
+
+    // Not along with one that is new, nor under another name.
+    let renamed = Decider {
+        name: "Renamed".into(),
+        ..reviewer()
+    };
+    let another = Decider {
+        automation: Uuid::from_u128(4),
+        name: "Another".into(),
+        choice: Uuid::from_u128(40),
+    };
+    let both = vec![another.clone(), renamed];
+    assert_eq!(say(both), Reply::Stopped(vec![id]));
+    assert_eq!(
+        trust::prompt_deciders(device.laptop).unwrap(),
+        Some(Vec::new())
+    );
+    // A refusal takes nothing from a computer that may answer.
+    let other = device.another_computers();
+    other.connect();
+    other.allow();
+    let offered = device.ask("ASK_PERMISSION third");
+    assert_eq!(say(vec![reviewer()]), Reply::Stopped(vec![id]));
+    assert_eq!(other.offered(), [offered]);
+    other.set(Vec::new());
+
+    // Another choice is, and it ends the one before it as a stop does.
+    let choice = |choice| Decider {
+        choice: Uuid::from_u128(choice),
+        ..reviewer()
+    };
+    assert_eq!(say(vec![choice(31)]), Reply::Set);
+    assert_eq!(say(vec![choice(32)]), Reply::Set);
+    assert_eq!(say(vec![choice(31)]), Reply::Stopped(vec![id]));
+    assert_eq!(
+        trust::prompt_deciders(device.laptop).unwrap(),
+        Some(vec![choice(32)])
+    );
+    // So does linking that computer again.
+    device.link();
+    assert_eq!(say(vec![choice(32)]), Reply::Stopped(vec![id]));
+    // Also if that came between the look at what ended and the write.
+    let late = trust::set_prompt_deciders(device.laptop, vec![choice(32)]);
+    assert_eq!(late.unwrap(), [id]);
+    assert_eq!(
+        trust::prompt_deciders(device.laptop).unwrap(),
+        Some(Vec::new())
+    );
+    assert_eq!(say(vec![choice(33)]), Reply::Set);
 }
 
 /// The person can stop it at any moment, and each part looks again before it
@@ -945,10 +1041,9 @@ fn what_waits_stays_the_persons_as_another_computer_is_allowed() {
     // Allowing what is allowed, under a new name, takes nothing from it.
     let last = first.ask("ASK_PERMISSION last");
     let decided = first.decide(last, yes());
-    first.set(vec![Decider {
-        name: "Renamed".into(),
-        ..reviewer()
-    }]);
+    let mut named = trust::prompt_deciders(first.laptop).unwrap().unwrap();
+    named[0].name = "Renamed".into();
+    first.set(named);
     assert_eq!(first.answer(&decided).outcome, Outcome::Approved);
     let notes = first.notes(last);
     assert!(notes[0].starts_with("Approved by Renamed"), "{notes:?}");

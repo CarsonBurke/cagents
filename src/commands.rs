@@ -829,7 +829,7 @@ impl RoutingReason {
     /// How the run's account was chosen, in a reader's words.
     pub fn describe(&self) -> String {
         match self {
-            Self::SelectedAccount => "the default account for this project".into(),
+            Self::SelectedAccount => "the account new chats in this project use".into(),
             Self::PaceSurplus {
                 remaining_basis_points,
                 window_remaining_basis_points,

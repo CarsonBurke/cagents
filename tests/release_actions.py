@@ -184,7 +184,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertNotRegex(release_jobs["publish"], r"(?m)^    if:")
         # Everything else builds, and only for a qualification: a tag's run has none of it.
         self.assertIn("    if: github.event_name == 'push'\n", admit)
-        self.assertIn("    if: github.event_name == 'workflow_dispatch'\n", release_jobs["qualify"])
+        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'\n", release_jobs["qualify"])
         for name, job in release_jobs.items():
             if name in ("admit", "sign", "publish", "qualify", "push", "workflow_dispatch"):
                 continue
@@ -226,7 +226,8 @@ class ReleaseWorkflow(unittest.TestCase):
         settings, *steps = qualify.split("      - name: ")
         self.assertEqual(textwrap.dedent(settings), textwrap.dedent("""\
             name: Choose the commit to qualify
-            if: github.event_name == 'workflow_dispatch'
+            # Nothing runs on a branch.
+            if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
             runs-on: ubuntu-24.04
             timeout-minutes: 10
             permissions:
@@ -264,7 +265,8 @@ class ReleaseWorkflow(unittest.TestCase):
             self.assertIn(f"          COMMIT: {chosen}\n", release_jobs[name])
         self.assertIn("\n          ref: ${{ inputs.commit }}\n", step(macos_workflow(), "Check out the release source"))
         self.assertIn("\n          commit: ${{ inputs.commit }}\n", macos_workflow())
-        self.assertNotRegex(macos_workflow(), r"github\.sha|GITHUB_SHA")
+        # It only compares its own commit with the one it builds.
+        self.assertNotRegex(macos_workflow().replace("/compare/$COMMIT...$GITHUB_SHA", ""), r"github\.sha|GITHUB_SHA")
         self.assertIn("COMMIT: ${{ inputs.commit }}", macos_shard_action())
         self.assertIn("COMMIT: ${{ inputs.commit }}", macos_bundle_action())
 
@@ -604,12 +606,46 @@ printf '%s\\n' "$answer"
                     if name != "ui":
                         self.assertIn("    strategy: *images\n", macos[name])
                         self.assertIn("    outputs: *made\n    steps: *build\n", macos[name])
-            self.assertIn(f"    needs: [{shard}]\n    if: ${{{{ !cancelled() && needs.{shard}.outputs.artifact_id == ''"
+            self.assertIn(f"    needs: [{shard}]\n    if: ${{{{ !cancelled() && github.ref == 'refs/heads/main' && needs.{shard}.outputs.artifact_id == ''"
                           f" && needs.{shard}.outputs.failed != 'true' }}}}\n", macos[f"{shard}-again"])
         self.assertIn(f'.name == "{self.CHECKOUT}"', macos["ui"])
         self.assertIn(f"      - name: {self.CHECKOUT}\n        if: steps.claim.outputs.claimed == 'true'\n", macos["ui"])
         # Also for a job that ran out of time, which GitHub calls cancelled.
         self.assertIn("if: ${{ !success() }}\n", step(macos["ui"], "Tell a failure from having had no Mac"))
+
+    def test_a_run_at_a_tag_is_of_a_release_on_main(self):
+        tip = {"object": {"sha": "e" * 40}}
+        for ref, answers, refused in (
+            ("refs/heads/main", ["fails"], None), ("refs/tags/v0.2.24", [tip, {"status": "ahead"}], None),
+            ("refs/tags/v0.2.24", [tip, {"status": "identical"}], None),
+            ("refs/tags/v0.2.24", ["fails", tip, "fails", tip, {"status": "ahead"}], None),
+            ("refs/tags/v0.2.24", [tip, {"status": "diverged"}], "is not on main"),
+            ("refs/tags/v0.2.24", ["fails"], "GitHub does not say"),
+            *((ref, [tip, {"status": "ahead"}], "neither main nor a release tag") for ref in (
+                "refs/tags/vfoo", "refs/tags/v0.2.24-topic", "refs/tags/v0.2", "refs/tags/main", "refs/heads/v0.2.24", "refs/heads/topic"))):
+            with self.subTest(ref=ref, answers=answers):
+                result, _ = self.run_script([str(ROOT / ".github/require-release-ref")], *answers, GITHUB_REF=ref, GITHUB_SHA=self.HEAD)
+                self.assertEqual(result.returncode, 1 if refused else 0, result.stderr)
+                self.assertIn(refused or "", result.stdout)
+        self.assertRegex(workflow(), r'(?m)^    tags:\n      - "v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+"\n')
+
+    def test_a_mac_refuses_a_commit_that_is_not_on_main(self):
+        name = "Refuse a commit that is not on main"
+        for answers, commit, refused in (
+            ([{"status": "ahead"}], self.COMMIT, None), ([{"status": "identical"}], self.COMMIT, None),
+            (["fails", {"status": "ahead"}], self.COMMIT, None), ([{"status": "diverged"}], self.COMMIT, "is not on main"),
+            ([{"status": "behind"}], self.COMMIT, "is not on main"), (["fails"], self.COMMIT, "GitHub does not say"),
+            # A branch could move after it was looked at.
+            ([{"status": "ahead"}], "topic", "a full SHA"), ([{"status": "ahead"}], "", "a full SHA")):
+            with self.subTest(answers=answers, commit=commit):
+                result, _ = self.run_step(name, *answers, COMMIT=commit, GITHUB_SHA=self.HEAD)
+                self.assertEqual(result.returncode, 1 if refused else 0, result.stderr)
+                self.assertIn(refused or "", result.stdout)
+                if commit == self.COMMIT:
+                    self.assertIn(f"api repos/owner/repo/compare/{commit}...{self.HEAD} ", (self.root / "gh.log").read_text())
+        build = jobs(macos_workflow())["ui"]
+        self.assertLess(build.index(f"- name: {name}\n        if: steps.claim.outputs.claimed == 'true'\n"),
+                        build.index(f"- name: {self.CHECKOUT}\n"))
 
     @staticmethod
     def artifacts(*listed):

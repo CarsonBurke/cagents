@@ -4248,7 +4248,7 @@ fn source_control_untracked_status_survives_membership_read_after_leaving_panel(
         Some("1 change")
     );
 
-    // Leaving Source Control (e.g. switching to the Worktrees pane) triggers a
+    // Leaving Source Control (e.g. switching to the Files tab) triggers a
     // membership-only local read while `workspace_shown()` is false. A terminal
     // pane folds its workspace section per-pane rather than via the window fold.
     app.pane_inspectors.set_workspace_folded(card, true);

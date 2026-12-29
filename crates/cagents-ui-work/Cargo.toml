@@ -10,7 +10,7 @@ publish = false
 [lints]
 workspace = true
 
-# The Work board, Candidates review, and Worktrees views. They build on the
+# Candidates, and what it reads of the Work board. They build on the
 # shared library and the UI kit without depending on the application, so editing
 # them does not recompile cagents-ui and ceditor never builds them.
 [features]

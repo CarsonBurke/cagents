@@ -1,5 +1,5 @@
 //! How a linked computer's automations answer prompts waiting on this device,
-//! through the `device.prompts.v1` capability.
+//! through the `device.prompts.v2` capability.
 //!
 //! The computer's daemon asks over a connection it proved with a
 //! [`Relay::Authenticate`](crate::device_trust::Relay::Authenticate), as it
@@ -33,7 +33,9 @@ pub enum Request {
     /// The linked computer this device knows as `peer` may answer the prompts
     /// here with exactly `deciders`, so none stops it. It is the person's, so
     /// it comes over a connection of their own, never one that proved a relay.
-    /// What waits as one is added stays the person's to answer.
+    /// What waits as one is added stays the person's to answer. One whose
+    /// choice already ended on the device is refused ([`Reply::Stopped`]), so
+    /// sending this again after its reply was lost never undoes a stop there.
     SetAllowed { peer: Uuid, deciders: Vec<Decider> },
     /// The prompts waiting here for automation `by`, as soon as they are no
     /// longer those the reply `seen` named, or [`Reply::Unchanged`] after
@@ -58,6 +60,9 @@ pub struct Decider {
     pub automation: Uuid,
     /// What the notes on the device call it.
     pub name: String,
+    /// The person's choice of this device for it. Choosing it anew, as after it
+    /// was stopped, makes another.
+    pub choice: Uuid,
 }
 
 /// One prompt on the device, by its session and its [`digest`].
@@ -71,6 +76,9 @@ pub struct Named {
 pub enum Reply {
     /// The device recorded a [`Request::SetAllowed`].
     Set,
+    /// It recorded nothing: the choice of these automations ended there. A
+    /// person has to choose the device for them again.
+    Stopped(Vec<Uuid>),
     /// The device's record doesn't name that automation, as once someone
     /// stopped it there. Nothing was sent or done.
     NotAllowed,

@@ -56,6 +56,18 @@ thread_local! {
     static DELAY_NEXT_CENSUS: std::cell::RefCell<Option<crossbeam_channel::Sender<Duration>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_KILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Fails this thread's next kill of a family before it signals anything, as
+/// one whose deadline has passed does.
+#[cfg(test)]
+pub(super) fn fail_next_kill_for_test() {
+    FAIL_NEXT_KILL.set(true);
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn fail_next_census_for_test() {
     FAIL_NEXT_CENSUS.set(true);
@@ -985,6 +997,10 @@ impl FrozenFamily {
 
     pub(super) fn kill(&mut self, deadline: Instant) -> Result<(), String> {
         check_deadline(deadline)?;
+        #[cfg(test)]
+        if FAIL_NEXT_KILL.take() {
+            return Err(CLOSE_INSPECTION_EXPIRED.into());
+        }
         self.kill_survivors()
     }
 

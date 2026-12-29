@@ -206,13 +206,13 @@ class RepositoryManifest(unittest.TestCase):
     def test_the_workflow_tests_the_revision_it_was_defined_in(self):
         text = (ROOT / contracts.WORKFLOW).read_text()
         self.assertFalse(re.search(r"^\s*ref:", text, re.MULTILINE), "every job must check out the event's own revision")
-        self.assertIn("on:\n  push:\n    branches:\n      - main\n  workflow_call:\n    inputs:\n      suites:\n", text, "only main runs it")
+        self.assertIn("on:\n  push:\n    branches:\n      - main\n  workflow_call:\n\n", text, "only main runs it")
 
     def test_the_workflow_runs_every_planned_job(self):
         first, more = self.workflow()
         self.assertIn("    name: Script contracts 1\n", first[0])
         self.assertIn("    outputs:\n      more: ${{ steps.plan.outputs.more }}\n", first[0])
-        self.assertIn('scripts/script-contracts plan --outputs ${SINCE:+"$SINCE"} ${SUITES:+--suites "$SUITES"} >> "$GITHUB_OUTPUT"\n', first[1]["Plan the suites"])
+        self.assertIn('scripts/script-contracts plan --outputs ${SINCE:+"$SINCE"} >> "$GITHUB_OUTPUT"\n', first[1]["Plan the suites"])
         self.assertIn("    name: Script contracts ${{ matrix.job }}\n    needs: contracts\n", more[0])
         self.assertIn("        include: ${{ fromJSON(needs.contracts.outputs.more) }}\n", more[0])
         for (_, steps), units in ((first, "steps.plan.outputs.units"), (more, "matrix.units")):
@@ -228,12 +228,100 @@ class RepositoryManifest(unittest.TestCase):
         self.assertIn("GH_TOKEN: ${{ github.token }}\n", first["Plan the suites"])
         daily = (ROOT / ".github/workflows/script-contracts-daily.yml").read_text()
         self.assertIn(f"    uses: ./{contracts.WORKFLOW}\n", daily)
-        # A branch's run can name suites. One on main can't, as its pass would read as main's daily one.
-        self.assertIn("          SUITES: ${{ inputs.suites }}\n", first["Plan the suites"])
-        self.assertIn("    if: github.ref != 'refs/heads/main' || !inputs.suites\n", daily)
-        self.assertIn("    with:\n      suites: ${{ inputs.suites || '' }}\n", daily)
         for text in ((ROOT / contracts.WORKFLOW).read_text(), daily):
             self.assertRegex(text, r"(?m)^permissions:\n  contents: read\n(?:  #.*\n)?  actions: read\n$")
+
+    def test_nothing_runs_on_a_branch(self):
+        """Only main is built and tested. What a person can start refuses any branch but main."""
+        # GitHub runs *.yaml too, which nothing here reads.
+        self.assertEqual([path.name for path in (ROOT / ".github/workflows").iterdir() if path.suffix != ".yml"], [], "name it *.yml")
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            with self.subTest(path.name):
+                head, _, jobs = path.read_text().partition("\njobs:\n")
+                triggers = {name: body for name, body in re.findall(r"^  (\w+):.*\n((?:(?:    .*|  #.*)?\n)*)", re.search(
+                    r"^on:\n((?:(?: .*)?\n)+)", head, re.MULTILINE)[1], re.MULTILINE)}
+                self.assertLessEqual(set(triggers), {"push", "schedule", "release", "workflow_call", "workflow_dispatch", "workflow_run"})
+                for name in {"push", "workflow_run"} & set(triggers):
+                    self.assertRegex(triggers[name], r"(?m)^    branches:\n      - main\n(?!      - )|^    tags:\n      - \"v")
+                for job in re.split(r"(?m)^  (?=[\w-]+:$)", jobs)[1:] if "workflow_dispatch" in triggers else ():
+                    condition = (re.search(r"^    if: (.*)$", job, re.MULTILINE) or [None, ""])[1]
+                    # One that needs another is skipped with it, unless its condition says otherwise.
+                    follows = re.search(r"^    needs:", job, re.MULTILINE) and (
+                        not re.search(r"always\(\)|cancelled\(\)", condition) or ".result == 'success'" in condition)
+                    self.assertTrue(follows or "github.ref == 'refs/heads/main'" in condition
+                                    or condition in ("github.event_name == 'push'", "github.event_name == 'release'"),
+                                    f"{job.partition(':')[0]} would run on a branch: {condition}")
+                    if "refs/tags/" in condition:
+                        # Its name could be any that starts so. The job's first use of the tag is to check it.
+                        self.assertRegex(job, r"uses: actions/checkout@.*\n(?:        .*\n)*\n?      - name: .*\n        env:\n"
+                                              r"          GH_TOKEN: .*\n        run: \.github/require-release-ref\n")
+
+    @staticmethod
+    def dispatch_inputs(text):
+        """The inputs a workflow takes when started by hand, by indentation: hosted Pythons may have no YAML parser.
+        Down to them it refuses any line that is not a plain key alone."""
+        above, found, down = [], set(), ["on", "workflow_dispatch", "inputs"]
+        triggers = False
+        for line in text.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip())
+            while above and above[-1][0] >= indent:
+                above.pop()
+            key = re.fullmatch(r"""(['"]?)([\w-]+)\1:(\s.*)?""", line.strip())
+            parents = [name for _, name in above]
+            path = [*parents, key[2] if key else None]
+            above.append((indent, path[-1]))
+            if parents == down[:len(parents)] and not key or path == down[:len(path)] and (key[3] or "").partition(" #")[0].strip():
+                raise AssertionError(f"write it as a plain key on its own line: {line}")
+            triggers = triggers or path == ["on"]
+            if parents == down:
+                found.add(path[-1])
+        if not triggers:
+            raise AssertionError("nothing says what it runs on")
+        return found
+
+    def test_the_inputs_of_a_workflow_are_found_however_they_are_written(self):
+        text = ("on:\n  push:\n  workflow_dispatch: # by hand\n    # Why.\n\n    inputs:\n  # Out of line.\n      source-commit:\n"
+                "        description: >-\n          commit: of what\n        default: x\n      'quoted':\n        type: string\n"
+                "  workflow_call:\n    inputs:\n      other:\n        type: string\njobs:\n  inputs:\n    name: x\n")
+        self.assertEqual(self.dispatch_inputs(text), {"source-commit", "quoted"})
+        plain = "name: x\non:\n  workflow_dispatch:\n    inputs:\n      commit:\n        type: string\n"
+        self.assertEqual(self.dispatch_inputs(plain), {"commit"})
+        for key in ("on", "workflow_dispatch", "inputs", "commit"):
+            other = plain.replace(f"{key}:", f"{key} :")
+            with self.subTest(other), self.assertRaisesRegex(AssertionError, "a plain key"):
+                self.dispatch_inputs(other)
+        for other in ("on: {workflow_dispatch: {inputs: {commit: {}}}}\n", "on:\n  workflow_dispatch: {inputs: {commit: {}}}\n",
+                      "on:\n  workflow_dispatch:\n    inputs: {commit: {}}\n", "on:\n  {workflow_dispatch: {inputs: {commit: {}}}}\n",
+                      "on:\n  workflow_dispatch:\n    {inputs: {commit: {}}}\n", "on:\n  workflow_dispatch:\n    inputs:\n      {commit: {}}\n",
+                      "{on: {workflow_dispatch: {inputs: {commit: {}}}}}\n", "on:\n  workflow_dispatch: *shared\n",
+                      "on:\n  workflow_dispatch:\n    <<: *shared\n", "on:\n  ? workflow_dispatch\n", '"\\x6fn":\n  workflow_dispatch:\n'):
+            with self.subTest(other), self.assertRaisesRegex(AssertionError, "a plain key"):
+                self.dispatch_inputs(other)
+        with self.assertRaisesRegex(AssertionError, "nothing says what it runs on"):
+            self.dispatch_inputs("name: x\njobs:\n  on:\n    name: x\n")
+
+    def test_a_run_on_main_builds_no_commit_of_a_branch(self):
+        """An input could name one, and later builds start from what a run on main leaves."""
+        refusals = {
+            ("release.yml", "commit"): 'scripts/release-actions require-qualifiable "$COMMIT"\n',
+            ("release-macos.yml", "commit"): '"repos/$GITHUB_REPOSITORY/compare/$COMMIT...$GITHUB_SHA"',
+            ("macos-update-proof.yml", "from_tag"): 'git merge-base --is-ancestor "refs/tags/$FROM_TAG" HEAD',
+        }
+        # What these name is published already, or is no revision.
+        others = {("release-canary.yml", "version"), ("release-canary.yml", "from_version"), ("release-canary.yml", "wait_minutes"),
+                  ("release-macos.yml", "qualification"), ("release.yml", "verify_macos"), ("release.yml", "automatic"),
+                  ("release-signing-key.yml", "command"),
+                  *(("release-status.yml", name) for name in ("withdraw", "reason", "platform", "restore", "latest", "sha256")),
+                  *(("macos.yml", name) for name in ("step", "suite", "filter")),
+                  *(("macos-update-proof.yml", name) for name in ("profile", "cargo_profile"))}
+        found = set()
+        for path in (ROOT / ".github/workflows").glob("*.yml"):
+            found |= {(path.name, name) for name in self.dispatch_inputs(path.read_text())}
+        self.assertEqual(found, set(refusals) | others, "a new input that names a commit must refuse one that is not on main")
+        for (name, _), refusal in refusals.items():
+            self.assertEqual((ROOT / ".github/workflows" / name).read_text().count(refusal), 1, name)
 
     def test_no_workflow_has_a_colon_that_ends_its_value_early(self):
         # GitHub refuses the whole file for one, and says so only in a run of it.
@@ -1392,12 +1480,6 @@ def run(): return WORKERS
         self.assertEqual(contracts.persons_suites(repository, suites, "topic"), ["two"])
         self.assertEqual(contracts.persons_suites(repository, suites, "main"), [])
         self.assertEqual(contracts.persons_suites(repository, [], "topic"), [])
-        result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "plan", "--suites", "update rehearsal,doctor", "--outputs"],
-                                capture_output=True, text=True, check=True)
-        units = json.loads(result.stdout.splitlines()[0].removeprefix("units="))
-        self.assertEqual({name for name, _ in units}, {"update rehearsal", "doctor"})
-        with self.assertRaisesRegex(contracts.ContractError, "No suite is named 'nobody'"):
-            contracts.named(["doctor", "nobody"])
 
     def test_a_skip_for_an_agents_authority_has_to_say_so(self):
         marked = f'@unittest.skipIf(any(n in os.environ for n in AUTHORITY), "needs a {contracts.PERSONS_SHELL}")\ndef test(): pass\n'

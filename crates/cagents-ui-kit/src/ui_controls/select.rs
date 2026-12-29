@@ -35,6 +35,7 @@ use iced_accessibility::{
 use crate::design::{self, space};
 
 use super::{Icon, accessible_bounds::place};
+use crate::agent::Provider;
 
 static CHEVRON_DOWN: LazyLock<svg::Handle> =
     LazyLock::new(|| svg::Handle::from_memory(Icon::ChevronDown.svg()));
@@ -53,6 +54,9 @@ const MENU_ROW_GAP: f32 = design::POPOVER_ROW_GAP;
 const MENU_ROW_PAD_X: f32 = design::POPOVER_ROW_INSET_X;
 const MENU_CHECK_SIZE: f32 = design::LEADING_ICON_SIZE as f32;
 const MENU_CHECK_GAP: f32 = space::S;
+const PROVIDER_ICON_SIZE: f32 = design::LEADING_ICON_SIZE as f32;
+/// What an option's icon takes before its words.
+const PROVIDER_ICON_ROOM: f32 = PROVIDER_ICON_SIZE + space::S;
 
 /// A single-choice select control styled in the shell's design system.
 pub struct Select<'a, S, Message>
@@ -63,6 +67,7 @@ where
     id: Option<Id>,
     name: Option<Cow<'a, str>>,
     options: Cow<'a, [S]>,
+    providers: Vec<Provider>,
     selected: Option<usize>,
     on_select: Box<dyn Fn(usize) -> Message + 'static>,
     placeholder: Option<Cow<'a, str>>,
@@ -88,6 +93,7 @@ where
         id: None,
         name: None,
         options: options.into(),
+        providers: Vec::new(),
         selected,
         on_select: Box::new(on_select),
         placeholder: None,
@@ -143,6 +149,47 @@ where
         self.text_size = size;
         self
     }
+
+    /// Whose each option is, in their order: its icon goes before the option,
+    /// and assistive technology reads its name there.
+    pub fn providers(mut self, providers: Vec<Provider>) -> Self {
+        debug_assert_eq!(providers.len(), self.options.len());
+        self.providers = providers;
+        self
+    }
+
+    /// The option at `index` as assistive technology reads it.
+    fn spoken(&self, index: usize) -> Option<Cow<'_, str>> {
+        let option = self.options.get(index)?.as_ref();
+        Some(match self.providers.get(index) {
+            Some(provider) => format!("{}, {option}", provider.label()).into(),
+            None => option.into(),
+        })
+    }
+}
+
+/// Draws `provider`'s icon at `x`, centred on `y`.
+fn draw_provider(
+    renderer: &mut Renderer,
+    provider: Provider,
+    x: f32,
+    y: f32,
+    color: Color,
+    clip: Rectangle,
+) {
+    let handle = super::provider_icon(provider);
+    let cosmic::widget::icon::Data::Svg(artwork) = handle.data else {
+        return;
+    };
+    let mut artwork = svg::Svg::new(artwork);
+    if handle.symbolic {
+        artwork = artwork.color(color);
+    }
+    let bounds = Rectangle::new(
+        Point::new(x, y - PROVIDER_ICON_SIZE / 2.0),
+        Size::new(PROVIDER_ICON_SIZE, PROVIDER_ICON_SIZE),
+    );
+    svg::Renderer::draw_svg(renderer, artwork, bounds, clip);
 }
 
 /// Local widget state for [`Select`]. Exposed as `pub(crate)` so
@@ -401,8 +448,10 @@ where
                     .then_some(state.placeholder_width)
             })
             .unwrap_or(state.max_option_width.max(48.0));
+        let icon = self.selected.and_then(|i| self.providers.get(i));
         let intrinsic = Size::new(
             TRIGGER_PAD_LEFT
+                + icon.map_or(0.0, |_| PROVIDER_ICON_ROOM)
                 + label_width
                 + TRIGGER_CHEVRON_GAP
                 + TRIGGER_CHEVRON_SIZE
@@ -646,8 +695,19 @@ where
             None => (self.placeholder.as_deref(), true),
         };
         if let Some(content) = label {
-            let text_width =
-                (chevron_x - TRIGGER_CHEVRON_GAP - (bounds.x + TRIGGER_PAD_LEFT)).max(0.0);
+            let mut text_x = bounds.x + TRIGGER_PAD_LEFT;
+            if let Some(provider) = self.selected.and_then(|i| self.providers.get(i)) {
+                draw_provider(
+                    renderer,
+                    *provider,
+                    text_x,
+                    bounds.center_y(),
+                    on,
+                    *viewport,
+                );
+                text_x += PROVIDER_ICON_ROOM;
+            }
+            let text_width = (chevron_x - TRIGGER_CHEVRON_GAP - text_x).max(0.0);
             let text_color = if disabled {
                 design::disabled_color(theme)
             } else if is_placeholder && !self.asks {
@@ -656,7 +716,7 @@ where
                 on
             };
             let text_clip = Rectangle {
-                x: bounds.x + TRIGGER_PAD_LEFT,
+                x: text_x,
                 y: bounds.y,
                 width: text_width,
                 height: bounds.height,
@@ -683,7 +743,7 @@ where
                         wrapping: text::Wrapping::None,
                         ellipsize: text::Ellipsize::None,
                     },
-                    Point::new(bounds.x + TRIGGER_PAD_LEFT, bounds.center_y()),
+                    Point::new(text_x, bounds.center_y()),
                     text_color,
                     clip,
                     natural,
@@ -720,6 +780,11 @@ where
         let menu_width = trigger.width.max(
             design::POPOVER_INSET * 2.0
                 + MENU_ROW_PAD_X * 2.0
+                + if self.providers.is_empty() {
+                    0.0
+                } else {
+                    PROVIDER_ICON_ROOM
+                }
                 + state.max_option_width
                 + MENU_CHECK_GAP
                 + MENU_CHECK_SIZE
@@ -728,6 +793,7 @@ where
         Some(overlay::Element::new(Box::new(MenuOverlay {
             state,
             options: &self.options,
+            providers: &self.providers,
             selected: self.selected,
             on_select: self.on_select.as_ref(),
             trigger,
@@ -748,9 +814,9 @@ where
         let mut node = Node::new(Role::ComboBox);
         let value = self
             .selected
-            .and_then(|i| self.options.get(i))
-            .map(AsRef::as_ref)
-            .or(self.placeholder.as_deref());
+            .and_then(|i| self.spoken(i))
+            .or_else(|| self.placeholder.as_deref().map(Cow::Borrowed));
+        let value = value.as_deref();
         if let Some(value) = value {
             node.set_value(value);
         }
@@ -780,10 +846,10 @@ where
         let mut ids = state.option_ids.borrow_mut();
         ids.resize_with(self.options.len(), Id::unique);
         let inner = inner_rect(state.menu);
-        let options = A11yTree::join(self.options.iter().zip(ids.iter()).enumerate().map(
-            |(index, (option, id))| {
+        let options = A11yTree::join(ids.iter().take(self.options.len()).enumerate().map(
+            |(index, id)| {
                 let mut row = Node::new(Role::ListBoxOption);
-                row.set_label(option.as_ref());
+                row.set_label(self.spoken(index).unwrap_or_default());
                 row.set_selected(self.selected == Some(index));
                 row.set_position_in_set(index);
                 row.set_size_of_set(self.options.len());
@@ -829,6 +895,7 @@ where
 struct MenuOverlay<'a, S, Message> {
     state: &'a mut State,
     options: &'a [S],
+    providers: &'a [Provider],
     selected: Option<usize>,
     on_select: &'a dyn Fn(usize) -> Message,
     trigger: Rectangle,
@@ -1196,14 +1263,19 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     );
                 }
 
-                let text_width = (check_x - MENU_CHECK_GAP - (row.x + MENU_ROW_PAD_X)).max(0.0);
+                let mut text_x = row.x + MENU_ROW_PAD_X;
+                if let Some(provider) = self.providers.get(index) {
+                    draw_provider(renderer, *provider, text_x, row.center_y(), on, inner);
+                    text_x += PROVIDER_ICON_ROOM;
+                }
+                let text_width = (check_x - MENU_CHECK_GAP - text_x).max(0.0);
                 let widths = if is_selected {
                     &self.state.measured_widths
                 } else {
                     &self.state.regular_widths
                 };
                 let slot = Rectangle {
-                    x: row.x + MENU_ROW_PAD_X,
+                    x: text_x,
                     width: text_width,
                     ..row
                 };
@@ -1228,7 +1300,7 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                         wrapping: text::Wrapping::None,
                         ellipsize: text::Ellipsize::None,
                     },
-                    Point::new(row.x + MENU_ROW_PAD_X, row.center_y()),
+                    Point::new(text_x, row.center_y()),
                     on,
                     slot,
                     widths.get(index).copied().unwrap_or(0.0),
@@ -1413,6 +1485,17 @@ mod tests {
         assert_eq!(
             announced(themes(Some(1))),
             (Some("Dark".into()), Some("Dark".into()))
+        );
+        // An icon says whose an option is, so its name is read with it.
+        let accounts = select(&["Auto", "Auto"][..], Some(1), |index| index)
+            .providers(vec![Provider::Claude, Provider::Codex])
+            .name("Account");
+        assert_eq!(
+            announced(accounts),
+            (
+                Some("Account".into()),
+                Some(format!("{}, Auto", Provider::Codex.label()))
+            )
         );
     }
 

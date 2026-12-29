@@ -2178,7 +2178,7 @@ impl RunAccount {
                 ". Every account may run out, and this one holds up the least work".into()
             }
             (AccountReason::Chosen, _) => ", the account this automation names".into(),
-            (AccountReason::Default, _) => ", the default account for its project".into(),
+            (AccountReason::Default, _) => ", the account new chats in its project use".into(),
             (AccountReason::SameAgent, _) => ", the account its agent was already on".into(),
             (AccountReason::Routed(reason), _) => format!(": {}", reason.describe()),
         };
@@ -2201,6 +2201,14 @@ pub const AWAITING_CONNECTION: &str = "Waiting for the network";
 pub const AWAITING_RETRY: &str = "Trying again";
 
 impl Firing {
+    /// The linked computer whose prompts this run decides, by the name it had
+    /// here. `None` where they are this computer's own.
+    pub fn asked_by(&self) -> Option<&str> {
+        matches!(self.trigger, Trigger::PermissionPrompts { .. })
+            .then_some(self.trigger_source.as_deref())
+            .flatten()
+    }
+
     /// Whether it was skipped because the run before it was asking the person
     /// something.
     pub fn awaited_answer(&self) -> bool {

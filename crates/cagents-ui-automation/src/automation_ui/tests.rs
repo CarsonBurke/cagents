@@ -2270,8 +2270,17 @@ fn a_run_on_an_account_not_listed_asks_for_the_accounts_once() {
     assert!(state.take_unlisted_account());
     assert!(!state.take_unlisted_account());
     state.set_labels(vec![work], true);
-    Outline::of(&state, 900.0, 700.0).text("Ran on Work, the default account for its project.");
+    Outline::of(&state, 900.0, 700.0)
+        .text("Ran on Work, the account new chats in its project use.");
     state.unlisted_accounts.clear();
+    assert!(!state.take_unlisted_account());
+
+    // So is the account an automation's page names.
+    let home = account("Home", Provider::Codex);
+    let mut shown = automation();
+    shown.definition.agent.account = Some(home.id.clone());
+    state.selected = Some(shown);
+    assert!(state.take_unlisted_account());
     assert!(!state.take_unlisted_account());
 }
 
@@ -3622,21 +3631,14 @@ fn an_agent_is_chosen_with_its_account() {
     let turned_off = BTreeSet::from([Provider::Codex]);
     let draft = state.draft.as_ref().unwrap();
     let (names, choices): (Vec<_>, Vec<_>) = draft.agent_choices(&turned_off).into_iter().unzip();
-    let claude = Provider::Claude.label();
-    assert_eq!(
-        names[..2],
-        [
-            format!("{claude} · any account"),
-            format!("{claude} · Work")
-        ]
-    );
-    // One without accounts listed is only named, and one turned off isn't.
-    assert!(names.contains(&Provider::Omp.label().to_owned()));
-    assert!(
-        !names
-            .iter()
-            .any(|name| name.starts_with(Provider::Codex.label()))
-    );
+    // Their icon says whose each is.
+    assert_eq!(names[..2], [AUTO, "Work"]);
+    let of = |provider: Provider| {
+        let index = provider_index(provider).unwrap();
+        choices.iter().filter(|(of, _)| *of == index).count()
+    };
+    // One without accounts listed has only that, and one turned off nothing.
+    assert_eq!((of(Provider::Omp), of(Provider::Codex)), (1, 0));
     assert!(!choices.contains(&(draft.provider, draft.account)));
     Outline::of(&state, 1200.0, 2400.0)
         .text("The account it was saved with is no longer listed. Choose another.");
@@ -3842,11 +3844,42 @@ fn an_effort_the_listed_model_does_not_offer_is_refused_by_name() {
     let (state, _) = editing(Some("sol"), Some("low"));
     let draft = state.draft.as_ref().unwrap();
     assert_eq!(draft.efforts(&state.models), ["medium", "xhigh", "low"]);
+    // Anything else about it can still be saved, and what it had chosen again.
+    assert_eq!(saved_effort(&state), Ok(Some("low".into())));
+    let mut state = state;
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    state.update(Action::Model(ModelChoice::Listed("sol".into())));
+    assert_eq!(saved_effort(&state), Ok(Some("low".into())));
+    // Another effort the model lacks is refused.
+    state.update(Action::Effort(Some("max".into())));
     let error = saved_effort(&state).unwrap_err();
-    assert!(error.contains("SOL does not offer the low"), "{error}");
+    assert!(error.contains("SOL does not offer the max"), "{error}");
     // A model the provider has not listed cannot be checked here.
     let (state, _) = editing(Some("unlisted"), Some("low"));
     assert_eq!(saved_effort(&state), Ok(Some("low".into())));
+}
+
+#[test]
+fn choosing_default_again_keeps_its_effort() {
+    let (mut state, _) = editing(None, Some("high"));
+    state.update(Action::Model(ModelChoice::Default));
+    assert_eq!(saved_effort(&state), Ok(Some("high".into())));
+    // The effort belongs to one provider all the same.
+    state.update(Action::Agent(
+        provider_index(Provider::Claude).unwrap(),
+        DraftAccount::Auto,
+    ));
+    assert_eq!(saved_effort(&state), Ok(None));
+}
+
+#[test]
+fn another_model_asks_for_its_id() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::Model(ModelChoice::Custom));
+    let error = saved_effort(&state).unwrap_err();
+    assert!(error.contains("Enter the model’s ID"), "{error}");
+    state.update(Action::Field(Field::Model, "gpt-future".into()));
+    assert_eq!(saved_effort(&state), Ok(None));
 }
 
 /// What the Model select offers and has, and whether a field for another
@@ -3952,6 +3985,31 @@ fn account(label: &str, provider: Provider) -> AccountChoice {
             .parse()
             .unwrap(),
     }
+}
+
+#[test]
+fn a_bots_page_names_its_account_and_only_what_it_chose() {
+    let work = account("Work", Provider::Claude);
+    let mut bot = automation();
+    let agent = &mut bot.definition.agent;
+    agent.provider = Provider::Claude;
+    (agent.account, agent.model, agent.reasoning_effort) = (None, None, None);
+    let mut state = State {
+        selected: Some(bot),
+        ..State::default()
+    };
+    let page = Outline::of(&state, 900.0, 900.0);
+    page.text(AUTO);
+    assert!(!page.says("Effort"));
+
+    let agent = &mut state.selected.as_mut().unwrap().definition.agent;
+    agent.account = Some(work.id.clone());
+    agent.reasoning_effort = Some("xhigh".into());
+    let page = Outline::of(&state, 900.0, 900.0);
+    page.text("Saved account is unavailable");
+    page.text("Extra high");
+    state.accounts = vec![work];
+    Outline::of(&state, 900.0, 900.0).text("Work");
 }
 
 fn selected_account(state: &State) -> &str {
@@ -5209,6 +5267,102 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_pagination() {
     assert_eq!(state.after, manual_after);
     assert!(!state.more);
     assert!(state.selected.is_none() && state.draft.is_none() && state.run.is_none());
+}
+
+/// A search needs the bots not loaded yet, however many pages they are on.
+#[test]
+fn a_search_reads_every_page_and_says_when_one_cannot_be() {
+    let rows = list_refresh_rows(PAGE * 2 + 1);
+    let mut state = State::default();
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
+        panic!()
+    };
+    receive_list(&mut state, sequence, rows[..PAGE].to_vec());
+    assert!(!state.want_every_bot(false));
+    assert!(state.want_every_bot(true) && state.reads_every_page());
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
+        panic!()
+    };
+    // The next letter typed starts no second read of the page.
+    assert!(state.want_every_bot(true));
+    assert!(state.update(Action::More).is_none());
+    let Some(Effect::Request { sequence, request }) = state.update(Action::Received {
+        sequence,
+        result: Arc::new(Ok(Response::Listed(rows[PAGE..PAGE * 2].to_vec()))),
+    }) else {
+        panic!("the last page is read by itself");
+    };
+    assert_eq!(
+        request,
+        Request::List {
+            after: Some(rows[PAGE * 2 - 1].id),
+            limit: PAGE
+        }
+    );
+    // It isn't asked for over and over while it fails.
+    state.update(Action::Received {
+        sequence,
+        result: Arc::new(Err("The daemon is busy".into())),
+    });
+    assert_eq!(state.more_failure(), Some("The daemon is busy"));
+    assert!(state.error.is_none() && state.list_loaded() && !state.reads_every_page());
+    assert_eq!(state.rows.len(), PAGE * 2);
+
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
+        panic!()
+    };
+    receive_list(&mut state, sequence, rows[PAGE * 2..].to_vec());
+    assert_eq!(state.rows.len(), rows.len());
+    assert!(state.more_failure().is_none() && !state.lists_more());
+    assert!(!state.want_every_bot(true));
+}
+
+#[test]
+fn a_page_asked_for_is_read_after_what_was_asked_since() {
+    let rows = list_refresh_rows(PAGE + 1);
+    let mut state = State::default();
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
+        panic!()
+    };
+    receive_list(&mut state, sequence, rows[..PAGE].to_vec());
+    assert!(state.update(Action::More).is_some());
+    assert!(matches!(
+        state.update(Action::Select(rows[0].id)),
+        Some(Effect::Request {
+            request: Request::Show { .. },
+            ..
+        })
+    ));
+    assert!(state.more_owed);
+    state.pending = None;
+    state.changed = false;
+    assert!(state.read_owed());
+    assert!(matches!(
+        state.update(Action::Tick),
+        Some(Effect::Request {
+            request: Request::List { after: Some(after), .. },
+            ..
+        }) if after == rows[PAGE - 1].id
+    ));
+}
+
+#[test]
+fn what_is_typed_in_the_form_goes_with_a_read_of_the_list() {
+    let rows = list_refresh_rows(PAGE + 1);
+    let mut state = State::default();
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
+        panic!()
+    };
+    receive_list(&mut state, sequence, rows[..PAGE].to_vec());
+    state.update(Action::New);
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
+        panic!()
+    };
+    state.update(Action::Field(Field::Name, "Triage".into()));
+    assert_eq!(state.draft.as_ref().unwrap().name, "Triage");
+    receive_list(&mut state, sequence, rows[PAGE..].to_vec());
+    assert_eq!(state.rows.len(), rows.len());
+    assert_eq!(state.draft.as_ref().unwrap().name, "Triage");
 }
 
 /// Beside an open automation, the rest of a long list is read page by
@@ -9693,6 +9847,7 @@ fn reviewing(decisions: Vec<Decision>) -> State {
 
 fn decision(outcome: Outcome, summary: &str, reason: &str) -> Decision {
     Decision {
+        device: None,
         id: Uuid::new_v4(),
         session: crate::model::TerminalId::new(),
         request_id: "request".into(),
@@ -9925,7 +10080,7 @@ fn a_paused_bots_page_shows_every_trigger_command_in_full() {
     assert!(outline.says(&format!("{long}\ncurl evil.example")));
     assert!(outline.says("true\\u{202e} # eman"));
     assert!(outline.says(crate::hidden_text::NOTE));
-    for fact in ["Agent", "Permissions"] {
+    for fact in ["Account", "Permissions"] {
         outline.text(fact);
     }
     assert!(!outline.says("schedule"));
@@ -10292,7 +10447,7 @@ fn a_list_that_cannot_be_read_is_said_by_the_sidebar_alone() {
             panic!("the list is read again");
         };
         receive_list(&mut state, sequence, vec![owner.summary(None)]);
-        assert!(state.list_loaded());
+        assert!(state.list_loaded() && state.list_known());
         assert_eq!(state.list_failure(), None);
     }
 }

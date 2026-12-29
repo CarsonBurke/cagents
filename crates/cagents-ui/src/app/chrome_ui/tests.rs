@@ -3827,11 +3827,11 @@ fn window_controls_divider_mounts_and_accounts_width_only_when_window_controls_s
     let divider = bounds
         .get("chrome.window-controls-divider")
         .expect("trailing divider mounts when window controls are shown");
-    let worktrees = bounds["worktrees.control"];
+    let candidates = bounds["candidates.control"];
     assert!((divider.width - divider_width).abs() < 0.1, "{divider:?}");
     assert!(
-        divider.x >= worktrees.x + worktrees.width,
-        "divider {divider:?} should sit right of toolbar {worktrees:?}"
+        divider.x >= candidates.x + candidates.width,
+        "divider {divider:?} should sit right of toolbar {candidates:?}"
     );
 
     // 2. Window controls disabled on the header or empty `end`: no divider.

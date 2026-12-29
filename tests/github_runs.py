@@ -782,15 +782,6 @@ Post job cleanup."""))
         self.job(3, name="macOS behavior")
         self.assertEqual(self.read()[0][MAC]["detail"], failed[MAC]["detail"])
 
-    def test_a_run_of_named_script_suites_is_no_daily_run_of_main(self):
-        daily = ".github/workflows/script-contracts-daily.yml"
-        self.now = 1_800_000_000
-        run = {"path": daily, "run_number": 5, "event": "workflow_dispatch", "head_branch": "main",
-               "head_repository": {"full_name": REPOSITORY}, "created_at": self.stamp()}
-        for title, counts in (("Script suites: doctor", False), ("Daily script contracts", True), (None, True)):
-            with self.subTest(title=title):
-                self.assertEqual(github_runs.created_since(REPOSITORY, [run | {"display_title": title}], daily, 0, 0), counts)
-
     def test_a_daily_run_no_machine_took_hides_no_failure(self):
         self.run_at(1, "success", path=MAC, event="schedule")
         self.run_at(2, "failure", path=MAC, event="schedule")
@@ -890,6 +881,21 @@ class Suspects(GitHub):
             HEADING, f"  {short[3]} both", f"  {short[1]} rename a field", f"  {short[2]} add a test", "",
             f"Commits since {self.commits[0][:12]}, which passed:",
             *(f"  {short[index]} {said}" for index, said in ((4, "something else"), (3, "both"), (2, "add a test"), (1, "rename a field"))), ""])
+
+    def test_a_main_that_no_longer_compiles_for_a_mac_names_the_commit(self):
+        path = ".github/workflows/rust-macos.yml"
+        self.run_at(0, "success", path=path)
+        self.read()
+        self.run_at(4, "failure", path=path)
+        self.job(4, name="Compile for a Mac", step="Compile what ships", log=self.verdict(lane="macos", errors=["src/tests.rs"]))
+        entry = self.read()[0][path]
+        self.assertIn(f"[Rust for a Mac run 4](https://github.example/runs/104) of main failed at `{self.commits[4]}`", entry["opening"])
+        self.assertEqual(self.likely(path), ["add a test"])
+        self.assertIn("  src/tests.rs:1: error: said", entry["detail"])
+        # It ends with the next run that passes.
+        self.commits.append(self.commit("mend it", "src/tests.rs", "fn mended() {}\n"))
+        self.run_at(5, "success", path=path)
+        self.assertIsNone(self.read()[0][path]["detail"])
 
     def test_nothing_is_likely_when_no_commit_changed_what_failed(self):
         self.run_at(0, "success")
@@ -1363,6 +1369,8 @@ not ok 4 - a title
         limited = {
             SCRIPTS: suites | {"more": {"Run this job's suites"}}, ".github/workflows/script-contracts-daily.yml": {},
             ".github/workflows/mobile.yml": {"test": {"Test the shared protocol client and the app", "Build the minified preview"}},
+            ".github/workflows/rust-macos.yml": {"check": {"Start from main's build output", "Compile what ships",
+                                                           "Pack the build output for later runs", "Keep the build output"}},
             WEBSITE: {"build": {"Install dependencies", "Test and build website", "List the pages this deployment changes"},
                       "deploy": {"Deploy to GitHub Pages"}},
             MAC: {"behavior": {"Files, folders, ports and tools", "Processes", "Coming back and changing versions",

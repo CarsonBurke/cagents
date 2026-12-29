@@ -1326,7 +1326,6 @@ mod tests {
         use iced::widget::text_editor;
         // GitHub's last answer didn't have 9, which is listed all the same.
         let (mut app, _) = pull_request_test_app(&[8, 7, 5]);
-        app.settings.candidates_enabled = true;
         drop(app.open_candidates(None));
         // Listed by when each was touched last, which isn't by number, and
         // one branch has no pull request.
@@ -1886,7 +1885,6 @@ mod tests {
     #[test]
     fn a_pull_request_is_read_when_the_person_looks_at_it() {
         let (mut app, _) = pull_request_test_app(&[7]);
-        app.settings.candidates_enabled = true;
         app.refresh_ui.focused = true;
         drop(app.workspace.resize_viewport(3000.0));
         let card = open_review(&mut app);
@@ -2621,7 +2619,6 @@ mod tests {
 
         // Channel B opens Candidates with PRs #5, #7, and #9 in order.
         drop(app.navigate_to_channel(candidates_channel));
-        app.settings.candidates_enabled = true;
         drop(app.open_candidates(None));
         let items = [5, 7, 9].into_iter().zip(1..).map(|(number, place)| Item {
             project: "/repo".into(),

@@ -2796,6 +2796,16 @@ impl SidebarState {
         }
     }
 
+    /// Whether what is typed in the sidebar is looked for among the bots.
+    pub fn searches_bots(&self) -> bool {
+        let nav = &self.nav;
+        if nav.bot_mode {
+            !nav.bot_query.trim().is_empty()
+        } else {
+            nav.controls_expanded && !nav.query.trim().is_empty()
+        }
+    }
+
     /// Whether Bot Mode shows its filter.
     pub fn bot_search_open(&self) -> bool {
         self.nav.bot_search_open
@@ -3245,7 +3255,6 @@ impl SidebarState {
             | SidebarAction::CreatePullRequest { .. }
             | SidebarAction::OpenSettings
             | SidebarAction::Bots(_)
-            | SidebarAction::OpenWork
             | SidebarAction::NextDecision
             | SidebarAction::NextFailed
             | SidebarAction::Stage { .. }

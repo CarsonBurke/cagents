@@ -16,6 +16,8 @@ pub struct Fact {
     trigger: Option<usize>,
     /// The value is a command or another text of several lines.
     written: bool,
+    /// The agent whose icon the value stands beside.
+    provider: Option<Provider>,
 }
 
 impl Fact {
@@ -30,11 +32,18 @@ impl Fact {
             detail: detail.into(),
             trigger: None,
             written: false,
+            provider: None,
         }
     }
 
     pub(super) fn written(mut self) -> Self {
         self.written = true;
+        self
+    }
+
+    /// Puts the icon of `provider` before the value.
+    pub(super) fn by(mut self, provider: Provider) -> Self {
+        self.provider = Some(provider);
         self
     }
 
@@ -72,6 +81,7 @@ pub(super) fn fact_row<'a, Message: Clone + 'static>(
         fact.value.into(),
         fact.detail.into(),
         fact.written,
+        fact.provider,
         controls,
     )
 }
@@ -83,6 +93,7 @@ pub(super) fn kept_fact_row<Message: Clone + 'static>(fact: &Fact) -> Setting<'_
         fact.value.as_str().into(),
         fact.detail.as_str().into(),
         fact.written,
+        fact.provider,
         Vec::new(),
     )
 }
@@ -92,6 +103,7 @@ fn row_of<'a, Message: Clone + 'static>(
     value: Cow<'a, str>,
     detail: Cow<'a, str>,
     written: bool,
+    provider: Option<Provider>,
     controls: Vec<Element<'a, Message>>,
 ) -> Setting<'a, Message> {
     // A command can go on without a place to break, and nothing of it may run
@@ -101,6 +113,10 @@ fn row_of<'a, Message: Clone + 'static>(
         value.width(Length::Fill).into()
     } else {
         value.into()
+    };
+    let value = match provider {
+        Some(provider) => beside_provider(provider, value),
+        None => value,
     };
     let value = if controls.is_empty() {
         value
@@ -309,35 +325,33 @@ impl State {
         Fact::new("Project", value, detail)
     }
 
-    fn agent_facts(&self, definition: &Definition) -> [Fact; 2] {
+    fn agent_facts(&self, definition: &Definition) -> Vec<Fact> {
         let agent = &definition.agent;
-        // Its own defaults go without saying.
-        let chosen = [&agent.model, &agent.reasoning_effort]
-            .into_iter()
-            .flatten()
-            .map(|chosen| format!(" · {chosen}"))
-            .collect::<String>();
-        let name = provider_index(agent.provider).map_or(agent.provider.label(), |index| {
-            AUTOMATION_PROVIDERS[index].label()
-        });
-        let account = agent.account.as_ref().map(|saved| {
+        let account = agent.account.as_ref().map_or(AUTO, |saved| {
             self.accounts
                 .iter()
                 .chain(&self.archived_accounts)
                 .find(|account| account.id == *saved)
-                .map_or_else(
-                    || "Saved account is unavailable".to_owned(),
-                    |account| format!("Account: {}", account.label),
-                )
+                .map_or("Saved account is unavailable", |account| {
+                    account.label.as_str()
+                })
         });
-        [
-            Fact::new(
-                "Agent",
-                format!("{name}{chosen}"),
-                account.unwrap_or_default(),
-            ),
-            permissions_fact(definition),
-        ]
+        let mut facts = vec![Fact::new("Account", account, "").by(agent.provider)];
+        // Its own defaults go without saying.
+        facts.extend(
+            agent
+                .model
+                .as_deref()
+                .map(|model| Fact::new("Model", model, "")),
+        );
+        facts.extend(
+            agent
+                .reasoning_effort
+                .as_deref()
+                .map(|effort| Fact::new("Effort", crate::launch_form::effort_label(effort), "")),
+        );
+        facts.push(permissions_fact(definition));
+        facts
     }
 
     /// `selected`'s name, and what can be done with it.
@@ -356,37 +370,24 @@ impl State {
         if self.history.iter().any(|run| run.agent.is_some()) {
             controls.push(button("Open chat", Action::OpenChat(selected.id), !busy));
         }
-        if selected.definition.when.answers_prompts() {
-            let refused = blocked.or((!selected.enabled).then_some("Enable it first"));
-            controls.push(
-                self.pressed_once(explained(
-                    crate::ui_controls::button::secondary(BotAction::Run.label())
-                        .id(run_button_id())
-                        .on_press_maybe(
-                            (!busy && refused.is_none()).then_some(Action::RunNow(shown)),
-                        ),
-                    refused,
-                )),
-            );
-        } else if selected.definition.can_run_manually() {
-            // What started any other event's run is what the run is about, so
-            // nothing starts one by hand.
-            controls.push(
-                self.pressed_once(explained(
-                    crate::ui_controls::button::secondary(BotAction::Run.label())
-                        .id(run_button_id())
-                        .instead(
-                            "Retry run",
-                            self.manual_requests
-                                .get(&selected.id)
-                                .is_some_and(|(revision, _)| {
-                                    *revision == selected.execution_revision
-                                }),
-                        )
-                        .on_press_maybe((!busy && held.is_none()).then_some(Action::RunNow(shown))),
-                    held,
-                )),
-            );
+        let paused_by = self.system_pause().map(|pause| pause.cause);
+        if let Some(runs) = run_by_hand(selected, paused_by) {
+            let refused = runs.err();
+            let run = crate::ui_controls::button::secondary(BotAction::Run.label())
+                .id(run_button_id())
+                .on_press_maybe((!busy && refused.is_none()).then_some(Action::RunNow(shown)));
+            // Asking again for the prompts that wait is no retry.
+            let run = if selected.definition.when.answers_prompts() {
+                run
+            } else {
+                run.instead(
+                    "Retry run",
+                    self.manual_requests
+                        .get(&selected.id)
+                        .is_some_and(|(revision, _)| *revision == selected.execution_revision),
+                )
+            };
+            controls.push(self.pressed_once(explained(run, refused)));
         }
         controls.push(button(BotAction::Edit.label(), Action::Edit, !busy));
         // Either keeps the room of both, so the one after it stays put.

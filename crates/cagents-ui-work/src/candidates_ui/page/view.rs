@@ -1612,7 +1612,7 @@ impl Page {
                             format!(", {}", uncommitted.to_lowercase())
                         })
                     ))
-                    .class(crate::work_ui::card_style(false))
+                    .class(crate::work_ui::card_style())
                     .padding([space::XS, space::S])
                     .width(Length::Fill)
                     .on_press_maybe(self.gated(context, Action::ToggleFile(file))),

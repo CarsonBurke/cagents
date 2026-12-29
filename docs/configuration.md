@@ -156,7 +156,6 @@ early_updates = false
 update_providers_automatically = true
 provider_cli_storage_limit_mib = 8192
 work_stale_after_days = 7
-candidates_enabled = true
 terminal_keeps_shell_keys = true
 shortcut_defaults_revision = 12
 preference_defaults_revision = 5
@@ -306,9 +305,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `project_trust` | table | empty | Your answer for each project you were asked about or switched on or off, by the path cagents keeps it under, or for a folder that can't be confirmed to belong to one, by its own path: `true` trusts it in chats, `false` doesn't. An answer applies whether `trust_projects_in_chats` is on or off. `false` also comes before a yes in the agent itself, and counts for everything in the folder that has no `true` of its own; see [Turn a project off](user-guide.md#turn-a-project-off); with `true`, what you answered there stands. If the file can't be read, every project counts as `false`. Change one under **Settings → Projects → Trust**, which in a device's window changes it on that device |
 | `work_stale_after_days` | integer | `7` | Days without a commit, a file change, agent activity or a change to its pull request after which a [Work board](user-guide.md#work-board) card moves to **Stale**. Between 1 and 365; set it under **Settings → Projects → Work**. The daemon reads it from this file too |
 | `delete_finished_worktrees` | boolean | `false` | On Linux, deletes a worktree a day after its pull request merged if it holds no unsaved work and nothing in cagents uses it, and keeps its branch; see [Delete finished worktrees by themselves](user-guide.md#delete-finished-worktrees-by-themselves). Set it under **Settings → Projects → Work** for the computer the window runs on; the daemon reads it from this file |
-| `candidates_enabled` | boolean | `true` | Offers [candidates](user-guide.md#candidates), your open pull requests and branches in progress as one list to go through. When `false`, the window removes the Candidates view, its header button, its links on worktrees and pull request chats, the **Open candidates** palette entry and shortcut, and stops reading candidates from the daemon. The `open_candidates` chords then go to any other action you bind them to, and come back when candidates are turned on if they are still free. The `cagents candidates` commands still work. Set it under **Settings → Projects → Work** |
-| `work_pull_request_filter` | string | `"any"` | Which work the Worktrees view lists by its pull request: `"any"`, `"with"` or `"without"` |
-| `candidates_pull_request_filter` | string | `"with"` | The same for the Candidates view. With `"with"`, a project that has branches and no pull request lists its branches |
+| `candidates_pull_request_filter` | string | `"with"` | Which work [Candidates](user-guide.md#candidates) lists by its pull request: `"any"`, `"with"` or `"without"`. With `"with"`, a project that has branches and no pull request lists its branches |
 | `terminal_keeps_shell_keys` | boolean | `true` | While a terminal has focus, gives the program in it the default shortcuts that shells and terminal programs use too. When `false`, those shortcuts act in cagents. Set it under **Settings → Keyboard**; see [Keys a terminal keeps](#keys-a-terminal-keeps) |
 | `check_for_updates` | boolean | `true` | Looks for a new release at startup, every six hours, and on opening **Settings → About** when the last check is over 15 minutes old. A check that cannot reach the release server is retried with backoff, and About offers **Try again**. The daemon looks every hour, also without a window, and gets a new release ready in the background: it fetches what changed and tries it out on a copy of what is stored. With this off, cagents looks only when asked: by About's **Check for updates**, or when somebody chose to have a version here |
 | `early_updates` | boolean | `false` | Also offers nightly versions of cagents, which are newer than the one everyone is offered and which few people have used yet. Set it with **Get nightly versions** under **Settings → About**, on each computer that is to have them: linked computers don't follow to a nightly. Turned off again, cagents keeps the version it has until a newer one is out for everyone |
@@ -704,7 +701,7 @@ ignored-file check cannot finish, the notice says so instead of reporting
 nothing. Each merged worktree is noticed once per app launch.
 
 The notice never deletes anything. To remove a worktree, choose **Delete
-worktree…** from its **⋯** menu in the Worktrees pane and confirm; the branch is
+worktree…** from its row's right-click menu in Candidates and confirm; the branch is
 retained. To have finished ones deleted without being asked, turn on
 [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves).
 The option is saved as

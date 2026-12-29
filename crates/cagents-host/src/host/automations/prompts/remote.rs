@@ -190,7 +190,7 @@ fn denied(message: &str) -> ProtocolError {
 ///
 /// What waits as one is allowed that wasn't stays the person's, as when one
 /// here is turned on, also if another computer was deciding it. So stopping one
-/// and allowing it again starts over.
+/// and allowing it again starts over, as another choice of it does.
 pub(in crate::host) fn set_allowed(
     host: &SharedHost,
     client: ClientId,
@@ -225,9 +225,16 @@ pub(in crate::host) fn set_allowed(
             Err(trust::not_linked())
         };
     };
+    // Before anything that waits is left to the person for it.
+    let ended = trust::ended_deciders(peer, &deciders)?;
+    if !ended.is_empty() {
+        return Ok(Reply::Stopped(ended));
+    }
     let was = |decider: &Decider| {
         let mut allowed = allowed.iter();
-        allowed.any(|allowed| allowed.automation == decider.automation)
+        allowed.any(|allowed| {
+            (allowed.automation, allowed.choice) == (decider.automation, decider.choice)
+        })
     };
     let gains = !deciders.iter().all(was);
     // Before it is allowed, so that nothing waiting now is offered to it.
@@ -238,7 +245,10 @@ pub(in crate::host) fn set_allowed(
         keep_settled(&registry, &waiting, now).map_err(internal)?;
         offers.looks().retain(|(looked, _), _| *looked != peer);
     }
-    trust::set_prompt_deciders(peer, deciders)?;
+    let ended = trust::set_prompt_deciders(peer, deciders)?;
+    if !ended.is_empty() {
+        return Ok(Reply::Stopped(ended));
+    }
     offers.changed();
     Ok(Reply::Set)
 }
@@ -411,7 +421,7 @@ impl<'a> Asker<'a> {
             }
             Err(Undescribed::MovedOn(error)) => {
                 tracing::debug!(%error, session = %key.0, "a prompt's session moved on");
-                self.leave_for_person(registry, &key, &request, Some(MOVED_ON))?;
+                self.leave(registry, &place.1, Some(MOVED_ON.into()))?;
                 return Ok(Reply::Gone);
             }
         };
@@ -419,7 +429,7 @@ impl<'a> Asker<'a> {
         let look = Look { id, context };
         if serde_json::to_vec(&look).map_err(internal)?.len() > self.look_bytes {
             let why = "It is too long to send to another computer";
-            self.leave_for_person(registry, &key, &request, Some(why))?;
+            self.leave(registry, &place.1, Some(why.into()))?;
             return Ok(Reply::Gone);
         }
         // Reading the session can take a while, and a stop meanwhile was
@@ -637,10 +647,18 @@ impl<'a> Asker<'a> {
         named: &Named,
         why: Option<String>,
     ) -> Result<Reply, ProtocolError> {
-        if let Some((key, request)) = self.offered(registry, named)? {
-            self.leave_for_person(registry, &key, &request, why.as_deref())?;
-        }
-        Ok(Reply::Left)
+        // As an answer is, so that one sent several times is recorded once, and
+        // one that finds the prompt answered isn't.
+        let offers = self.host.services().prompt_offers();
+        offers.one_at_a_time(named, || {
+            if !self.is_allowed()? {
+                return Ok(Reply::NotAllowed);
+            }
+            if let Some((key, request)) = self.offered(registry, named)? {
+                self.leave_for_person(registry, &key, &request, why.as_deref())?;
+            }
+            Ok(Reply::Left)
+        })
     }
 
     fn leave_for_person(

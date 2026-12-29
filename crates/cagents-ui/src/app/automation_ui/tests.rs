@@ -1145,3 +1145,31 @@ fn a_bot_whose_last_run_failed_says_so_in_its_row() {
     assert_eq!(paused.reason, "Its project was closed.");
     assert!(!paused.failed);
 }
+
+/// Usage, a slot, the model and the network come back by themselves.
+#[test]
+fn a_bot_is_marked_only_for_a_wait_the_person_can_end() {
+    use crate::automations::{
+        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CONNECTION, AWAITING_RETRY,
+        AWAITING_SIGN_IN, AWAITING_USAGE,
+    };
+    use cagents_ui_kit::bot::End;
+    let mut row = automation().summary(Some(FiringState::Accepted));
+    row.enabled = true;
+    for waiting in [
+        AWAITING_USAGE,
+        AWAITING_AGENT_SLOT,
+        AWAITING_CAPACITY,
+        AWAITING_CONNECTION,
+        AWAITING_RETRY,
+    ] {
+        row.waiting = Some(waiting.into());
+        assert_eq!(super::bot_warning(&row), None, "{waiting}");
+        assert_eq!(End::of(&row, false), Some(End::WaitsItsTurn), "{waiting}");
+    }
+    row.waiting = Some(AWAITING_SIGN_IN.into());
+    let warning = super::bot_warning(&row).unwrap();
+    assert_eq!(warning.reason, AWAITING_SIGN_IN);
+    assert!(!warning.failed);
+    assert_eq!(End::of(&row, false), None, "it is marked with the warning");
+}

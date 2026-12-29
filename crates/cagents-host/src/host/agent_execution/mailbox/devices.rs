@@ -48,14 +48,14 @@ use std::{
 };
 
 /// How long one exchange other than a watch may take.
-const REQUEST: Duration = Duration::from_secs(20);
+pub(in crate::host) const REQUEST: Duration = Duration::from_secs(20);
 /// The first pause before making a failed connection again, doubled after
 /// each failure in a row up to [`LAST_RETRY`].
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(5 * 60);
 /// The pause before asking again a device whose daemon predates the relay;
 /// a session reaching the device, as after it is updated, asks at once.
-const UNSUPPORTED_RETRY: Duration = Duration::from_secs(60 * 60);
+pub(in crate::host) const UNSUPPORTED_RETRY: Duration = Duration::from_secs(60 * 60);
 /// How soon after an answer that gave its sessions, or no new mail, another
 /// such is out of step: a device spaces its lists further apart, and answers
 /// no sooner than there is news.
@@ -70,7 +70,7 @@ const REASON_CHARS: usize = 256;
 
 /// A relay failure's reason in one plain, short line, so an untrusted peer or
 /// a multiline SSH banner cannot bloat what reports it.
-fn sanitize_reason(raw: &str) -> String {
+pub(in crate::host) fn sanitize_reason(raw: &str) -> String {
     plain_line(raw, REASON_CHARS)
 }
 
@@ -96,7 +96,7 @@ struct Watcher {
 
 /// What ends a watcher's pause or connection: being stopped, or asked to
 /// connect again at once.
-struct Control {
+pub(in crate::host) struct Control {
     state: Mutex<ControlState>,
     changed: Condvar,
     /// Monotonic generation bumped whenever a durable cross-device removal
@@ -118,7 +118,7 @@ impl Default for Control {
 
 /// Why [`Control::pause_in_state`] returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pause {
+pub(in crate::host) enum Pause {
     /// The relay was stopped.
     Stop,
     /// The pause ran its full course.
@@ -179,7 +179,7 @@ impl Control {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn stop(&self) {
+    pub(in crate::host) fn stop(&self) {
         let mut state = self.state();
         state.stopped = true;
         state.full.clear();
@@ -214,7 +214,7 @@ impl Control {
         self.kick();
     }
 
-    fn set_relay_state(&self, relay_state: RelayState) {
+    pub(in crate::host) fn set_relay_state(&self, relay_state: RelayState) {
         self.state().relay_state = relay_state;
     }
 
@@ -254,7 +254,7 @@ impl Control {
     }
 
     /// Makes the connection again at once if it is down; an open one stays.
-    fn retry(&self) {
+    pub(in crate::host) fn retry(&self) {
         let mut state = self.state();
         if !state.stopped && state.hangup.is_none() {
             state.kicked = true;
@@ -263,13 +263,26 @@ impl Control {
         }
     }
 
-    fn stopped(&self) -> bool {
+    pub(in crate::host) fn stopped(&self) -> bool {
         self.state().stopped
+    }
+
+    pub(in crate::host) fn relay_state(&self) -> RelayState {
+        self.state().relay_state.clone()
+    }
+
+    /// Takes in that its connection ended, and whether that was to make it
+    /// again at once.
+    pub(in crate::host) fn ended(&self) -> bool {
+        let mut state = self.state();
+        state.hangup = None;
+        state.full.clear();
+        std::mem::take(&mut state.kicked)
     }
 
     /// Waits `pause`, or until the relay is stopped or asked to connect
     /// again, which has then ended its connection.
-    fn rest(&self, pause: Duration) {
+    pub(in crate::host) fn rest(&self, pause: Duration) {
         drop(
             self.changed
                 .wait_timeout_while(self.state(), pause, |state| !state.stopped && !state.kicked)
@@ -279,7 +292,7 @@ impl Control {
 
     /// Records `next_state` unless stopped or already kicked, then waits
     /// `pause` or until kicked.
-    fn pause_in_state(&self, pause: Duration, next_state: RelayState) -> Pause {
+    pub(in crate::host) fn pause_in_state(&self, pause: Duration, next_state: RelayState) -> Pause {
         let mut state = self.state();
         if state.stopped {
             return Pause::Stop;
@@ -522,7 +535,7 @@ impl Relays {
 const DOWN_MARGIN: Duration = Duration::from_millis(100);
 
 /// Why a connection to a device ended.
-enum Failure {
+pub(in crate::host) enum Failure {
     /// The device's daemon predates the relay.
     Unsupported,
     /// The device answered with a refusal.
@@ -570,7 +583,7 @@ fn refusal(error: ProtocolError) -> ControlError {
 
 /// What a connection to a device was proved by.
 #[derive(Clone, Copy)]
-struct Proved {
+pub(in crate::host) struct Proved {
     link: LinkId,
     /// The peer the device knows this computer as.
     peer: uuid::Uuid,
@@ -587,30 +600,37 @@ fn connect(
     deadline: Instant,
     connected: impl FnOnce(Hangup) -> std::io::Result<()>,
 ) -> Result<(ControlClient, Proved), Failure> {
+    let client = dial(device, deadline, connected)?;
+    prove(client, device, link, deadline)
+}
+
+/// A connection to `device`'s daemon that proves nothing yet.
+pub(in crate::host) fn dial(
+    device: &str,
+    deadline: Instant,
+    connected: impl FnOnce(Hangup) -> std::io::Result<()>,
+) -> Result<ControlClient, Failure> {
     let endpoint = crate::device::registry().connect_saved(device)?;
     let socket = endpoint.existing_socket_path()?;
-    let client = ControlClient::connect_with_hangup_before(&socket, deadline, connected).map_err(
-        |error| {
-            if !matches!(error, ControlError::Connect(_) | ControlError::Configure(_))
-                && let Some(until) = endpoint
-                    .existing_down_until()
-                    .filter(|&until| until > std::time::SystemTime::now())
-            {
-                Failure::HeldDown {
-                    reason: error.to_string(),
-                    until,
-                }
-            } else {
-                error.into()
+    ControlClient::connect_with_hangup_before(&socket, deadline, connected).map_err(|error| {
+        if !matches!(error, ControlError::Connect(_) | ControlError::Configure(_))
+            && let Some(until) = endpoint
+                .existing_down_until()
+                .filter(|&until| until > std::time::SystemTime::now())
+        {
+            Failure::HeldDown {
+                reason: error.to_string(),
+                until,
             }
-        },
-    )?;
-    prove(client, device, link, deadline)
+        } else {
+            error.into()
+        }
+    })
 }
 
 /// What became of a request to a device: a refusal, which asking again
 /// would not change, or a failure to hear back.
-fn answered(error: ControlError) -> Failure {
+pub(in crate::host) fn answered(error: ControlError) -> Failure {
     match error {
         error @ ControlError::Remote { .. } => Failure::Refused(error),
         error => error.into(),
@@ -621,15 +641,25 @@ fn answered(error: ControlError) -> Failure {
 /// `deadline`, by `link` alone. A link this computer no longer allows, or one
 /// the device does not know, is refused.
 fn prove(
-    mut client: ControlClient,
+    client: ControlClient,
     device: &str,
     link: LinkId,
     deadline: Instant,
 ) -> Result<(ControlClient, Proved), Failure> {
+    prove_by(client, deadline, |nonce| {
+        trust::sign_relay(device, link, nonce)
+    })
+}
+
+/// `client`, proved by `deadline` as this computer's by what `signs` says.
+pub(in crate::host) fn prove_by(
+    mut client: ControlClient,
+    deadline: Instant,
+    signs: impl FnOnce(&[u8; SECRET_BYTES]) -> Result<trust::SignedRelay, ProtocolError>,
+) -> Result<(ControlClient, Proved), Failure> {
     let mut proved = None;
     let sign = |nonce: &[u8; SECRET_BYTES]| {
-        let trust::SignedRelay { link, peer, proof } =
-            trust::sign_relay(device, link, nonce).map_err(refusal)?;
+        let trust::SignedRelay { link, peer, proof } = signs(nonce).map_err(refusal)?;
         proved = Some(Proved { link, peer });
         Ok((peer, proof))
     };
@@ -674,12 +704,12 @@ impl Pace {
 /// retry, resetting once a connection is proved (unless the watch itself is
 /// refused) or on an explicit wake.
 #[derive(Default)]
-struct Backoff {
+pub(in crate::host) struct Backoff {
     failures: u32,
 }
 
 impl Backoff {
-    fn next_pause(&mut self) -> Duration {
+    pub(in crate::host) fn next_pause(&mut self) -> Duration {
         let pause = FIRST_RETRY
             .saturating_mul(1 << self.failures.min(8))
             .min(LAST_RETRY);
@@ -689,7 +719,10 @@ impl Backoff {
 
     /// Pause until a shared `.down` record expires without counting the
     /// skipped attempt as another failure in this watcher's own backoff.
-    fn held_down_pause(until: std::time::SystemTime, now: std::time::SystemTime) -> Duration {
+    pub(in crate::host) fn held_down_pause(
+        until: std::time::SystemTime,
+        now: std::time::SystemTime,
+    ) -> Duration {
         until
             .duration_since(now)
             .unwrap_or_default()
@@ -697,13 +730,13 @@ impl Backoff {
             .clamp(FIRST_RETRY, LAST_RETRY)
     }
 
-    fn reset(&mut self) {
+    pub(in crate::host) fn reset(&mut self) {
         self.failures = 0;
     }
 
     /// Resets backoff when a proved relay loses its transport before a watch
     /// finishes, while letting repeated watch refusals keep backing off.
-    fn note_connected_end(&mut self, failure: &Failure) {
+    pub(in crate::host) fn note_connected_end(&mut self, failure: &Failure) {
         if !matches!(failure, Failure::Refused(_)) {
             self.reset();
         }
@@ -711,7 +744,7 @@ impl Backoff {
 
     /// Updates the failure count after `pause_in_state` returns; returns
     /// `false` once the relay has stopped.
-    fn finish_pause(&mut self, outcome: Pause) -> bool {
+    pub(in crate::host) fn finish_pause(&mut self, outcome: Pause) -> bool {
         match outcome {
             Pause::Stop => false,
             Pause::TimedOut => true,
@@ -723,7 +756,11 @@ impl Backoff {
     }
 }
 
-fn record_hangup(control: &Control, backoff: &mut Backoff, hangup: Hangup) -> std::io::Result<()> {
+pub(in crate::host) fn record_hangup(
+    control: &Control,
+    backoff: &mut Backoff,
+    hangup: Hangup,
+) -> std::io::Result<()> {
     let mut state = control.state();
     if state.stopped {
         return Err(std::io::Error::other("the relay stopped"));
@@ -811,12 +848,7 @@ fn watch_over(
             }
             Ok(())
         });
-        let kicked = {
-            let mut state = control.state();
-            state.hangup = None;
-            state.full.clear();
-            std::mem::take(&mut state.kicked)
-        };
+        let kicked = control.ended();
         let failure = match ended {
             Err(failure) if !control.stopped() => failure,
             _ => return,

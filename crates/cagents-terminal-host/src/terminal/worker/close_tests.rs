@@ -584,20 +584,22 @@ fn ordinary_shutdown_stops_a_hup_ignoring_background_job_after_its_shell_exits()
     );
 }
 
-#[test]
-fn ordinary_shutdown_leaves_a_process_that_left_the_session_holding_the_pty() {
-    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
-    // setsid -f forks into a new session and is reparented, keeping the PTY
-    // as its stdio. It is not a job of this terminal: cleanup must neither
-    // signal it nor wait on it to confirm the terminal's own family.
+/// Starts a process that leaves the shell's session, with `redirections` for
+/// its stdio, and returns it once the shell is idle again.
+///
+/// `setsid -f` forks into a new session and is reparented. It is not a job of
+/// this terminal: cleanup must neither signal it nor wait on it to confirm the
+/// terminal's own family.
+fn process_outside_the_session(shell: &CloseSafetyShell, redirections: &str) -> ShutdownJob {
     #[cfg(target_os = "linux")]
-    let command = b"setsid -f sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60'; printf 'READY_%s\\n' FORKED\n";
+    let command = "setsid -f sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60'";
     #[cfg(target_os = "macos")]
     let command = {
         fs::write(
             shell.home.path().join("setsid.py"),
             r#"import os
 import signal
+import sys
 
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
 if os.fork():
@@ -605,15 +607,73 @@ if os.fork():
 os.setsid()
 with open("child.pid", "w") as pid_file:
     pid_file.write(str(os.getpid()))
-os.execl("/bin/sleep", "sleep", "60")
+os.execl(sys.argv[1], sys.argv[1], "--exact", sys.argv[2])
 "#,
         )
         .unwrap();
-        b"/usr/bin/python3 setsid.py; printf 'READY_%s\\n' FORKED\n"
+        // The kernel can withhold the environment of the system's own
+        // programs, and with it the marker the holder knows its terminal's
+        // processes by. It shows that of this test program.
+        format!(
+            "{STAND_IN}=stand-in.ready /usr/bin/python3 setsid.py '{}' {STAND_IN_TEST}",
+            std::env::current_exe().unwrap().display()
+        )
     };
-    let outside = shutdown_job(&shell, command, Some("sleep"));
+    #[cfg(target_os = "linux")]
+    let executable = "sleep".to_owned();
+    #[cfg(target_os = "macos")]
+    let executable = std::env::current_exe()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let line = format!("{command} {redirections}; printf 'READY_%s\\n' FORKED\n");
+    let outside = shutdown_job(shell, line.as_bytes(), Some(&executable));
     // Until the process that forked it exits, it is that job's child.
     shell.wait_for_text("READY_FORKED");
+    #[cfg(target_os = "macos")]
+    {
+        // The test harness prints before it runs the stand-in. Once the
+        // shell's exit has revoked the terminal, that would end it.
+        shell.wait_for("the stand-in to have printed all it does", || {
+            shell.home.path().join("stand-in.ready").exists()
+        });
+        let marker = format!("{}=", holder::CUSTODY_MARKER_ENV);
+        assert!(
+            crate::process::inspect::arguments(outside.0.pid())
+                .unwrap()
+                .environment
+                .iter()
+                .any(|entry| entry.starts_with(marker.as_bytes())),
+            "the holder can't report a process whose marker it can't read"
+        );
+    }
+    outside
+}
+
+#[cfg(target_os = "macos")]
+const STAND_IN: &str = "CAGENTS_TEST_PROCESS_OUTSIDE_THE_SESSION";
+#[cfg(target_os = "macos")]
+const STAND_IN_TEST: &str =
+    "terminal::worker::close_tests::stands_in_for_a_process_outside_the_session";
+
+/// The process [`process_outside_the_session`] starts, and nothing otherwise.
+/// It writes the file it is given once it only sleeps.
+#[cfg(target_os = "macos")]
+#[test]
+fn stands_in_for_a_process_outside_the_session() {
+    if let Some(ready) = std::env::var_os(STAND_IN) {
+        fs::write(ready, "").unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[test]
+fn ordinary_shutdown_leaves_a_process_that_left_the_session_holding_the_pty() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    let outside = process_outside_the_session(&shell, "");
     let started = Instant::now();
     let outcome = shell.terminal.shutdown();
     let elapsed = started.elapsed();
@@ -625,6 +685,25 @@ os.execl("/bin/sleep", "sleep", "60")
     assert!(
         !outside.0.wait_for_exit(Duration::ZERO).unwrap(),
         "ordinary shutdown must not stop a process outside the terminal's family"
+    );
+}
+
+/// The holder reports what outlives the root together with its exit, so a
+/// natural end always knows about this process, while a shutdown may not yet.
+#[test]
+fn a_terminal_completes_while_a_process_that_left_its_session_runs_on() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    let outside = process_outside_the_session(&shell, "</dev/null >/dev/null 2>&1");
+    shell.terminal.input(b"exit 3\n").unwrap();
+    let events = shell.terminal.events();
+    shell.wait_for("the terminal to report its own end", || {
+        events
+            .try_iter()
+            .any(|event| matches!(event, TerminalEvent::Completed { exit_code: 3, .. }))
+    });
+    assert!(
+        !outside.0.wait_for_exit(Duration::ZERO).unwrap(),
+        "a terminal's end must not stop a process outside its family"
     );
 }
 
@@ -1518,6 +1597,57 @@ fn retained_natural_cleanup_with_redirected_job_asks_then_stops_it() {
         job.0.wait_for_exit(Duration::from_secs(5)).unwrap(),
         "confirmed close must stop the retained redirected job"
     );
+    assert!(shell.terminal.is_completed());
+}
+
+/// The shell's own job keeps the cleanup pending after the shell's exit. A
+/// confirmed close then sets out to stop that job and a process that left the
+/// session, so neither may drop out of the cleanup when the close fails.
+#[test]
+fn a_failed_confirmed_close_keeps_waiting_for_a_process_outside_the_session() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    shell.terminal.set_shutdown_budget_for_test(ShutdownBudget {
+        deadline: Duration::from_millis(150),
+        ..ShutdownBudget::PATIENT
+    });
+    let outside = process_outside_the_session(&shell, "</dev/null >/dev/null 2>&1");
+    fs::remove_file(shell.home.path().join("child.pid")).unwrap();
+    let job = shutdown_job(
+        &shell,
+        b"trap '' HUP; sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60' </dev/null >/dev/null 2>&1 &\n",
+        Some("sleep"),
+    );
+    shell.terminal.input(b"exit 0\n").unwrap();
+    shell.wait_for("natural cleanup retention after PTY EOF", || {
+        shell.terminal.awaiting_natural_cleanup()
+    });
+
+    close_processes::fail_next_kill_for_test();
+    let failed = shell
+        .terminal
+        .close_retained_cleanup(true, Instant::now() + Duration::from_secs(5));
+    assert!(
+        matches!(failed, TerminalCloseResult::Unconfirmed { .. }),
+        "{failed:?}"
+    );
+    assert!(!outside.0.wait_for_exit(Duration::ZERO).unwrap());
+
+    // With the session empty, only the failed close still accounts for the
+    // process outside it.
+    assert!(job.0.signal(libc::SIGKILL).unwrap());
+    shell.wait_for("the shell's own job to be reaped", || {
+        job.0.reaped().unwrap()
+    });
+    assert_eq!(
+        shell.terminal.close_checked(false),
+        TerminalCloseResult::Active
+    );
+    assert!(!shell.terminal.is_completed());
+    assert_eq!(
+        shell.terminal.close_checked(true),
+        TerminalCloseResult::Closed
+    );
+    assert!(outside.0.wait_for_exit(Duration::from_secs(5)).unwrap());
     assert!(shell.terminal.is_completed());
 }
 

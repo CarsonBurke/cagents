@@ -791,13 +791,13 @@ impl Cagents {
         }
         if self.automation_ui.draft_close_blocker().is_some() {
             controls.push(
-                crate::ui_controls::button::primary("Keep editing automation")
+                crate::ui_controls::button::primary("Keep editing bot")
                     .on_press(Message::ReturnToAutomationBeforeClose)
                     .into(),
             );
             if self.automation_ui.draft_dirty() && self.automation_ui.can_discard_draft() {
                 controls.push(
-                    crate::ui_controls::button::destructive("Discard automation changes")
+                    crate::ui_controls::button::destructive("Discard bot changes")
                         .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
                         .on_press(Message::DiscardAutomationAndClose(
                             self.dialogs.automation_close_generation,
@@ -824,14 +824,11 @@ impl Cagents {
             }
         }
         if self.feedback_close_blocker().is_some() {
-            // Turned off, candidates are nowhere to return to.
-            if self.candidates_enabled() {
-                controls.push(
-                    crate::ui_controls::button::primary("Return to feedback")
-                        .on_press(Message::ReturnToFeedbackBeforeClose)
-                        .into(),
-                );
-            }
+            controls.push(
+                crate::ui_controls::button::primary("Return to feedback")
+                    .on_press(Message::ReturnToFeedbackBeforeClose)
+                    .into(),
+            );
             if self.candidates_ui.close_blocker().is_none() {
                 controls.push(
                     crate::ui_controls::button::destructive(

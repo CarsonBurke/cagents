@@ -377,7 +377,6 @@ fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
         SettingsField::Notifications(_)
         | SettingsField::TerminalScrollOnInput
         | SettingsField::TerminalClipboardWrite
-        | SettingsField::CandidatesEnabled
         | SettingsField::TerminalKeepsShellKeys
         | SettingsField::ConfirmMultilinePaste
         | SettingsField::NotifyMergedWorktrees
@@ -570,7 +569,6 @@ fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
     for &experiment in settings::Experiment::ALL {
         settings.set_experiment(experiment, true);
     }
-    settings.set_candidates_enabled(true);
 
     let mut fields = vec![
         SettingsField::AppTheme,
@@ -585,7 +583,6 @@ fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
         SettingsField::TerminalTheme,
         SettingsField::TerminalMinimumContrast,
         SettingsField::WorkStaleAfterDays,
-        SettingsField::CandidatesEnabled,
         SettingsField::TerminalKeepsShellKeys,
         SettingsField::TerminalFontSize,
         SettingsField::TerminalFontFamily,
@@ -974,7 +971,6 @@ fn every_choice_saved_by_0_2_19_keeps_its_value() {
         (SettingsField::CreditCagentsInCommits, "true"),
         (SettingsField::CheckForUpdates, "false"),
         (SettingsField::WorkStaleAfterDays, "21"),
-        (SettingsField::CandidatesEnabled, "false"),
         (SettingsField::ComposerStatusBar(Item::Branch), "true"),
         (SettingsField::ComposerStatusBar(Item::Account), "false"),
         (SettingsField::ComposerStatusBar(Item::Model), "false"),

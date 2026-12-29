@@ -697,7 +697,6 @@ async fn an_update_does_not_wait_for_a_choice_made_outside_settings() {
     app.settings.usage_history_days = 7;
     app.settings.expand_description_sections = !app.settings.expand_description_sections;
     app.settings.candidates_pull_request_filter = settings::PullRequestFilter::Without;
-    app.settings.work_pull_request_filter = settings::PullRequestFilter::With;
     assert_eq!(prepare_update(&mut app).await, "ok");
     app.window_exit.cancel_update_prepare();
 

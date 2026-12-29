@@ -264,6 +264,11 @@ enum Report {
         /// unreaped (macOS). Older holders omit this.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         exited_survivors: Vec<ExitedSurvivor>,
+        /// Whether the terminal's start failed and what it had started was
+        /// never confirmed gone, so its successor waits for the survivors.
+        /// Older holders omit this.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        failed_start: bool,
     },
 }
 
@@ -742,6 +747,7 @@ pub(super) fn spawn_reserved(
         descriptors,
         None,
         Vec::new(),
+        false,
         exits,
         launch_directory,
         adopts_orphans,
@@ -984,6 +990,7 @@ fn attach_with_replay_protection(
         adopts_orphans,
         report_token,
         exited_survivors,
+        failed_start,
     } = report
     else {
         return Err(format!(
@@ -1078,6 +1085,7 @@ fn attach_with_replay_protection(
         descriptors,
         exited,
         exited_survivors,
+        failed_start,
         exits,
         launch_directory,
         adopts_orphans,
@@ -1110,6 +1118,7 @@ fn watched(
     descriptors: Vec<OwnedFd>,
     exited: Option<libc::c_int>,
     exited_survivors: Vec<ExitedSurvivor>,
+    failed_start: bool,
     exits: Sender<ChildExit>,
     launch_directory: Option<crate::agent_execution::DirectoryIdentity>,
     adopts_orphans: bool,
@@ -1124,10 +1133,8 @@ fn watched(
         launch_directory,
         descriptors,
     )?;
+    let survivors = pin_exited_survivors(&exited_survivors);
     let pinned_family = Arc::new(std::sync::Mutex::new(Vec::new()));
-    if !exited_survivors.is_empty() {
-        record_pinned_into(&pinned_family, pin_exited_survivors(&exited_survivors));
-    }
     if let Some(wait_status) = exited {
         let _ = exits.try_send(Ok(Some(exit_status(wait_status))));
     }
@@ -1174,15 +1181,22 @@ fn watched(
         let _ = adopts_orphans;
         None
     };
+    let child = HeldChild {
+        pid,
+        pin: root,
+        reaper,
+        freeze_scope,
+        pinned_family,
+        awaited_jobs: std::sync::Mutex::new(Vec::new()),
+    };
+    if failed_start {
+        child.record_awaited_jobs(survivors);
+    } else {
+        child.record_pinned_family(survivors);
+    }
     Ok(Held {
         master: PtyMaster(master),
-        child: HeldChild {
-            pid,
-            pin: root,
-            reaper,
-            freeze_scope,
-            pinned_family,
-        },
+        child,
         holder,
         launch_directory,
         history,
@@ -1485,17 +1499,11 @@ impl Holder {
         {
             tracing::debug!(%error, "could not stop the failed terminal startup family");
         }
-        // For registered holders, check daemon-pinned survivors before asking
-        // the holder to release: once release_failed_start succeeds, the
-        // holder has already exited. Unregistered holders have no recovery
-        // residence, so they must receive Request::ReleaseFailedStart to enter
-        // wait_until_empty instead of exiting immediately on control EOF.
-        let cleanup = if self.registered && child.has_live_pinned_family() {
-            Err("Terminal process cleanup remains unconfirmed".into())
-        } else {
-            self.release_failed_start()
-        };
-        match cleanup {
+        // The holder releases only once everything it reported or tracks is
+        // gone. Otherwise the request tells it that this start failed: a
+        // registered one says so to its successor, and an unregistered one,
+        // which can have none, waits instead of exiting on control EOF.
+        match self.release_failed_start() {
             Ok(()) => self.finish_fresh_start(),
             Err(error) => {
                 tracing::warn!(
@@ -1857,8 +1865,14 @@ pub(super) struct HeldChild {
     /// Registry scope for close-time crash recovery journals.
     freeze_scope: Option<super::close_processes::FreezeScope>,
     /// Family members pinned while the root was still unreaped (live
-    /// observation on Linux/macOS plus pre-reap holder capture on macOS).
+    /// observation on Linux/macOS plus pre-reap holder capture on macOS). They
+    /// give a close authority over what it finds left. They don't make the
+    /// terminal wait: one still in the root's session is counted there, and
+    /// one that left it, such as a daemon started here, outlives the terminal.
     pinned_family: Arc<std::sync::Mutex<Vec<super::close_processes::PinnedMember>>>,
+    /// What a confirmed close set out to stop, and what a failed start left.
+    /// The terminal's cleanup waits for these whatever session they are in.
+    awaited_jobs: std::sync::Mutex<Vec<super::close_processes::PinnedMember>>,
 }
 
 impl HeldChild {
@@ -1882,11 +1896,32 @@ impl HeldChild {
             reaper: None,
             freeze_scope: None,
             pinned_family: Arc::new(std::sync::Mutex::new(Vec::new())),
+            awaited_jobs: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     pub(super) fn record_pinned_family(&self, members: Vec<super::close_processes::PinnedMember>) {
         record_pinned_into(&self.pinned_family, members);
+    }
+
+    /// Pins jobs the cleanup has to wait for even outside the root's session:
+    /// what a confirmed close set out to stop, and what a failed start left.
+    pub(super) fn record_awaited_jobs(&self, members: Vec<super::close_processes::PinnedMember>) {
+        let pins = members
+            .iter()
+            .filter_map(|member| member.try_clone().ok())
+            .collect();
+        record_pinned_into(&self.pinned_family, pins);
+        record_pinned_into(&self.awaited_jobs, members);
+    }
+
+    /// Whether a job from [`Self::record_awaited_jobs`] still runs.
+    pub(super) fn awaits_jobs(&self) -> bool {
+        self.awaited_jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(super::close_processes::PinnedMember::is_live)
     }
 
     pub(super) fn prune_exited_pins(&self) {
@@ -1905,16 +1940,6 @@ impl HeldChild {
         pinned
             .iter()
             .any(|member| member.group == group && member.is_live())
-    }
-
-    pub(super) fn has_live_pinned_family(&self) -> bool {
-        let pinned = self
-            .pinned_family
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        pinned
-            .iter()
-            .any(super::close_processes::PinnedMember::is_live)
     }
 
     pub(super) fn pinned_family_full(&self) -> bool {
@@ -2240,6 +2265,8 @@ struct PtyRoot {
     pin: PinnedChild,
     exit: Option<libc::c_int>,
     exited_survivors: Vec<ExitedSurvivor>,
+    /// See [`Report::Attached`].
+    failed_start: bool,
     private_tmp: Option<crate::daemon::codex_temp::PrivateDir>,
     temp_cleanup: Option<thread::JoinHandle<()>>,
     activity: Option<crate::account::login_activity::Activity>,
@@ -2645,6 +2672,7 @@ fn serve(control: UnixStream) -> i32 {
         pin,
         exit: None,
         exited_survivors: Vec::new(),
+        failed_start: false,
         private_tmp,
         temp_cleanup: None,
         activity,
@@ -2675,6 +2703,7 @@ fn serve(control: UnixStream) -> i32 {
             if root.failed_start_is_empty() {
                 Attendance::Release
             } else if residence.is_some() {
+                root.failed_start = true;
                 Attendance::Lost
             } else {
                 disposition
@@ -2814,6 +2843,9 @@ fn serve(control: UnixStream) -> i32 {
                 if residence.is_some() {
                     pending_replay = Some(replay);
                 }
+                // One whose program still ran at its adoption is a terminal
+                // like any other from then on.
+                root.failed_start &= root.exit.is_some();
                 control = successor;
                 lost = false;
             }
@@ -3252,11 +3284,13 @@ fn hand_over_root(
     history: Option<&History>,
 ) -> io::Result<Option<Handover>> {
     let adopts_orphans = root.adopts_orphans();
+    let failed_start = root.failed_start;
     let PtyRoot {
         pid,
         pin,
         exit,
         exited_survivors,
+        failed_start: _,
         private_tmp,
         temp_cleanup,
         activity,
@@ -3273,6 +3307,7 @@ fn hand_over_root(
         recovery,
         launch_directory,
         adopts_orphans,
+        failed_start,
         history,
         conversation_reports.as_ref(),
         || {
@@ -3329,6 +3364,7 @@ fn hand_over(
         recovery,
         launch_directory,
         adopts_orphans,
+        false,
         history,
         conversation_reports,
         || (exit, exited_survivors.to_vec()),
@@ -3347,6 +3383,7 @@ fn hand_over_with(
     recovery: &mut Option<Recovery>,
     launch_directory: &LaunchDirectoryPin,
     adopts_orphans: bool,
+    failed_start: bool,
     history: Option<&History>,
     conversation_reports: Option<&Endpoint>,
     observe_exit: impl FnOnce() -> (Option<libc::c_int>, Vec<ExitedSurvivor>),
@@ -3517,6 +3554,7 @@ fn hand_over_with(
         adopts_orphans,
         report_token: report_offer.map(|(token, _)| token),
         exited_survivors,
+        failed_start,
     };
     // SAFETY: the caller owns this live master for the whole bounded send.
     let master = unsafe { std::os::fd::BorrowedFd::borrow_raw(master) };

@@ -141,7 +141,9 @@ impl Fixture {
     }
 
     fn fire_of(&self, automation: &Automation) -> Firing {
-        let routed = self.handle.route(&self.host, automation.id, None, None);
+        let routed = self
+            .handle
+            .route(&self.host, automation.id, None, None, false);
         let (claim, _) = self
             .handle
             .claim_manual(
@@ -557,9 +559,10 @@ fn a_run_in_another_project_starts_on_the_account_chosen_for_that() {
         registry.set_project_default(&elsewhere, other);
     });
     let on = |project: Option<&Path>| {
-        let routed = fixture
-            .handle
-            .route(&fixture.host, fixture.automation.id, project, None);
+        let routed =
+            fixture
+                .handle
+                .route(&fixture.host, fixture.automation.id, project, None, false);
         match &routed.route {
             AccountRoute::On(on) => on.account.clone(),
             _ => panic!("an account with room takes the run"),
@@ -1338,7 +1341,7 @@ fn a_run_that_leaves_its_chat_starts_on_an_account_with_room() {
     let route = || {
         fixture
             .handle
-            .route(&fixture.host, automation.id, None, None)
+            .route(&fixture.host, automation.id, None, None, false)
             .route
     };
     assert!(matches!(route(), AccountRoute::Kept(on, _) if on == default.id()));

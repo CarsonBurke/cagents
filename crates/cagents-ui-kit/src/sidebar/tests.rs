@@ -13076,8 +13076,8 @@ fn a_hidden_query_is_neither_saved_nor_restored() {
     assert_eq!(restored.saved_view().query, "");
 }
 
-/// The sidebar once had a Pull requests filter; that list now opens from
-/// each project's Worktrees pane header. A view saved with it, the search
+/// The sidebar once had a Pull requests filter; it no
+/// longer has. A view saved with it, the search
 /// controls open or not, restores the rest of the view under All.
 #[test]
 fn a_saved_pull_request_filter_restores_as_all() {
@@ -14716,16 +14716,18 @@ fn the_first_row_leaves_the_window_controls_their_corner() {
     assert!(bare.y < controls.height, "{bare:?}");
     assert_eq!((kept.x, kept.y), (bare.x, controls.height));
 
-    // With no room for the row beside them, the toggle keeps the corner's
-    // row and the rest start beneath it.
+    // With no room for the row beside them, as where a small interface makes
+    // them wide, the toggle keeps the corner's row and settings goes beneath.
+    let controls = WindowControls {
+        width: 110.0,
+        ..controls
+    };
     let narrow = |id| place(false, EXPANDED_WIDTH_MIN, Some(controls), id);
     let toggle = narrow(toggle());
     assert!(toggle.x >= controls.width && toggle.x + toggle.width <= EXPANDED_WIDTH_MIN);
     assert_eq!(toggle.width, design::PRIMARY_CONTROL_SIZE);
     let settings = narrow(stable_id("settings"));
     assert!(settings.x < controls.width && settings.y >= toggle.y + toggle.height);
-    let work = narrow(stable_id("work"));
-    assert!(work.y == settings.y && work.x + work.width <= EXPANDED_WIDTH_MIN);
 }
 
 #[test]
@@ -18821,8 +18823,8 @@ fn live_and_reopened_pull_request_rows_keep_review_and_check_status() {
     assert!(!row.chrome.accessible_name.contains("review re-requested"));
 }
 
-/// A checkout's pull request opens from the project's pull request list in
-/// the Worktrees pane; the sidebar row always opens the checkout.
+/// A checkout's pull request opens from the project's pull request list;
+/// the sidebar row always opens the checkout.
 #[test]
 fn worktree_rows_open_their_worktree_with_or_without_a_pull_request() {
     let project = project();
@@ -25972,7 +25974,7 @@ fn a_bots_row_says_how_it_stands_and_the_filter_finds_that() {
             paused_bot(),
         ],
         BotList {
-            read: BotListRead::Loaded,
+            loaded: true,
             requests: vec![BotRequest {
                 id: uuid::Uuid::from_u128(43),
                 name: "Nightly triage".into(),
@@ -26019,18 +26021,16 @@ fn a_bots_row_says_how_it_stands_and_the_filter_finds_that() {
 
 #[test]
 fn bot_mode_tells_loading_failure_and_none_apart() {
-    for (read, said) in [
-        (BotListRead::Loading, "Loading bots…"),
-        (
-            BotListRead::Failed("No daemon".into()),
-            "Couldn't load bots",
-        ),
-        (BotListRead::Loaded, "Built-in"),
+    for (loaded, failure, said) in [
+        (false, None, "Loading bots…"),
+        (false, Some("No daemon".into()), "Couldn't load bots"),
+        (true, None, "Built-in"),
     ] {
         let (model, state) = bot_mode(
             Vec::new(),
             BotList {
-                read,
+                loaded,
+                failure,
                 ..BotList::default()
             },
         );
@@ -26038,6 +26038,214 @@ fn bot_mode_tells_loading_failure_and_none_apart() {
         for other in ["Loading bots…", "Couldn't load bots", "Built-in"] {
             assert_eq!(texts.iter().any(|t| t == other), other == said, "{texts:?}");
         }
+    }
+}
+
+/// What was read stands, and what couldn't be is said beside it.
+#[test]
+fn a_failed_read_is_said_beside_the_bots_loaded_before() {
+    let list = || BotList {
+        loaded: true,
+        ..BotList::default()
+    };
+    let (model, state) = bot_mode(
+        vec![paused_bot()],
+        BotList {
+            failure: Some("No daemon".into()),
+            ..list()
+        },
+    );
+    let texts = bot_mode_texts(&model, &state);
+    for text in [
+        "Couldn't refresh bots",
+        "Retry",
+        "Weekly digest",
+        "Built-in",
+    ] {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+
+    let (model, state) = bot_mode(
+        vec![paused_bot()],
+        BotList {
+            more: true,
+            more_failure: Some("No daemon".into()),
+            ..list()
+        },
+    );
+    let texts = bot_mode_texts(&model, &state);
+    for text in ["Couldn't load more bots", "Retry", "Weekly digest"] {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+    crate::interaction::outwait_double_click();
+    let sent = bot_mode_presses([(&model, "Retry"), (&model, "Retry")], &state);
+    assert!(
+        matches!(sent.as_slice(), [SidebarAction::Bots(BotsAction::More)]),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_filter_never_says_none_match_while_bots_are_still_to_load() {
+    let said = |list: BotList| {
+        let (model, mut state) = bot_mode(vec![paused_bot()], list);
+        state.apply(&SidebarAction::Bots(BotsAction::ToggleSearch));
+        state.apply(&SidebarAction::BotSearchChanged("zebra".into()));
+        assert!(state.searches_bots());
+        bot_mode_texts(&model, &state)
+    };
+    let list = |more, reads_rest| BotList {
+        loaded: true,
+        more,
+        reads_rest,
+        ..BotList::default()
+    };
+    for (list, expected) in [
+        (list(true, true), "Searching the rest of your bots…"),
+        (list(true, false), "No matching bots among those loaded."),
+        (list(false, false), "No matching bots."),
+    ] {
+        let texts = said(list);
+        assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
+        assert_eq!(
+            texts.iter().any(|t| t == "No matching bots."),
+            expected == "No matching bots.",
+            "{texts:?}"
+        );
+    }
+}
+
+/// They are more than what stands grouped above them.
+#[test]
+fn more_bots_heads_only_what_follows_another_group() {
+    let list = |requests| BotList {
+        loaded: true,
+        requests,
+        ..BotList::default()
+    };
+    let heads = |bots, list| {
+        let (model, state) = bot_mode(bots, list);
+        bot_mode_texts(&model, &state)
+            .iter()
+            .any(|t| t == "More bots")
+    };
+    assert!(!heads(vec![paused_bot()], list(Vec::new())));
+    let pinned = SidebarBot {
+        id: uuid::Uuid::from_u128(44),
+        pinned: true,
+        ..paused_bot()
+    };
+    assert!(heads(vec![pinned, paused_bot()], list(Vec::new())));
+    let request = BotRequest {
+        id: uuid::Uuid::from_u128(43),
+        name: "Nightly triage".into(),
+        place: "~/project".into(),
+    };
+    assert!(heads(vec![paused_bot()], list(vec![request])));
+}
+
+/// Presses `key` in the filter of Bot Mode and gives what that sends.
+fn bot_filter_key(
+    model: &SidebarModel,
+    state: &SidebarState,
+    modal_open: bool,
+    key: cosmic::iced::keyboard::key::Named,
+) -> Vec<SidebarAction> {
+    use cosmic::iced::advanced::{clipboard, widget::operation};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, keyboard, mouse};
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        view(
+            model,
+            state,
+            SidebarMode::Expanded,
+            DEFAULT_EXPANDED_WIDTH,
+            modal_open,
+        ),
+        Size::new(DEFAULT_EXPANDED_WIDTH, 700.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    ui.operate(
+        &renderer,
+        &mut operation::focusable::focus::<()>(bot_search_focus_id()),
+    );
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(key),
+            modified_key: keyboard::Key::Named(key),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    messages
+}
+
+#[test]
+fn escape_empties_the_bot_filter_and_then_puts_it_away() {
+    use cosmic::iced::keyboard::key::Named::Escape;
+    let list = BotList {
+        loaded: true,
+        ..BotList::default()
+    };
+    let (model, mut state) = bot_mode(vec![paused_bot()], list);
+    state.apply(&SidebarAction::Bots(BotsAction::ToggleSearch));
+    state.apply(&SidebarAction::BotSearchChanged("week".into()));
+    let sent = bot_filter_key(&model, &state, false, Escape);
+    assert!(
+        matches!(sent.as_slice(), [SidebarAction::BotSearchChanged(query)] if query.is_empty()),
+        "{sent:?}"
+    );
+    assert!(bot_filter_key(&model, &state, true, Escape).is_empty());
+
+    state.apply(&sent[0]);
+    assert!(state.bot_search_open());
+    let sent = bot_filter_key(&model, &state, false, Escape);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [SidebarAction::Bots(BotsAction::ToggleSearch)]
+        ),
+        "{sent:?}"
+    );
+    state.apply(&sent[0]);
+    assert!(!state.bot_search_open() && state.bot_mode());
+}
+
+/// One that isn't listed may be on a page not loaded, or have no project.
+#[test]
+fn enter_in_the_bot_filter_adds_only_a_built_in_that_is_offered() {
+    use crate::automations::builtin;
+    use cosmic::iced::keyboard::key::Named::Enter;
+    let key = builtin::KEYS[0];
+    for (more, takes_builtins) in [(false, true), (true, true), (false, false)] {
+        let (model, mut state) = bot_mode(
+            Vec::new(),
+            BotList {
+                loaded: true,
+                more,
+                takes_builtins,
+                ..BotList::default()
+            },
+        );
+        state.apply(&SidebarAction::Bots(BotsAction::ToggleSearch));
+        state.apply(&SidebarAction::BotSearchChanged(
+            builtin::name(key).unwrap().into(),
+        ));
+        let sent = bot_filter_key(&model, &state, false, Enter);
+        let adds = matches!(sent.as_slice(), [SidebarAction::AddBuiltinBot(_)]);
+        assert_eq!(adds, !more && takes_builtins, "{sent:?}");
     }
 }
 
@@ -26135,7 +26343,7 @@ fn bot_mode_presses(steps: [(&SidebarModel, &str); 2], state: &SidebarState) -> 
 #[test]
 fn the_list_is_exported_as_its_filter_shows_it_and_a_file_can_always_be_imported() {
     let loaded = || BotList {
-        read: BotListRead::Loaded,
+        loaded: true,
         ..BotList::default()
     };
     let bot = |id, name: &str| SidebarBot {
@@ -26156,6 +26364,20 @@ fn the_list_is_exported_as_its_filter_shows_it_and_a_file_can_always_be_imported
     };
     assert_eq!(press(&none, &state, "Import bots"), [BotsAction::Import]);
     assert_eq!(press(&none, &state, "Export all bots"), []);
+    // It isn't said that there are none before that is known.
+    for (list, reason) in [
+        (loaded(), "There are no bots to export"),
+        (BotList::default(), "The bots are still being read"),
+        (
+            BotList {
+                failure: Some("Not connected".into()),
+                ..BotList::default()
+            },
+            "The bots couldn't be read",
+        ),
+    ] {
+        assert_eq!(nothing_to_export(&list), reason);
+    }
 
     let (model, mut state) = bot_mode(vec![bot(41, "Triage"), bot(42, "Tests")], loaded());
     assert_eq!(
@@ -26179,7 +26401,7 @@ fn a_press_stays_with_its_bot_and_paused_is_a_button_of_its_own() {
         ..SidebarBot::default()
     };
     let loaded = || BotList {
-        read: BotListRead::Loaded,
+        loaded: true,
         ..BotList::default()
     };
     let first = [bot(41, "Issue triage"), bot(42, "Test runner")];

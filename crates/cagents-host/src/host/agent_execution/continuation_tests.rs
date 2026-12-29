@@ -13024,28 +13024,48 @@ fn a_mode_read_before_another_was_chosen_never_takes_its_place() {
     if isolated("host::agent_execution::continuation::tests::a_mode_read_before_another_was_chosen_never_takes_its_place").is_some() {
         return;
     }
+    /// Who holds the mode as it changes.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Holder {
+        /// Who chooses the next one here.
+        Chooses,
+        /// It changes in the process.
+        Nobody,
+        /// Who still saves the one before, as it changes in the process.
+        Saves,
+    }
     let chat = Limited::worked();
     let id = chat.chat.id;
     let handle = chat.handle(id);
-    let conversation = place(&chat.host, id).unwrap().name;
+    let Place { name, instance, .. } = place(&chat.host, id).unwrap();
     let modes = chat.host.services().owed_modes();
-    // Who chooses one here holds it. Nobody does where it changes in the process.
-    for is_held in [true, false] {
-        owed_modes::owe(&chat.host, &conversation, Some("acceptEdits")).unwrap();
-        chat.choose_mode(id, "acceptEdits");
-        assert_eq!(owed_mode(&chat.host, id, &handle), None);
-        let (host, name, process) = (Arc::clone(&chat.host), conversation.clone(), handle.clone());
+    for holder in [Holder::Chooses, Holder::Nobody, Holder::Saves] {
+        // Chosen by a window's command, it would be held again by who saves that
+        // it arrived, at a time this test doesn't decide.
+        changes_mode(&handle, "acceptEdits");
+        let held = modes.hold(&name, CONFIRM).unwrap();
+        held.has("acceptEdits", instance, true, None);
+        drop(held);
+        let (host, named, process) = (Arc::clone(&chat.host), name.clone(), handle.clone());
         BEFORE_A_SHOWN_MODE_COUNTS.set(Some(Box::new(move || {
             let modes = host.services().owed_modes();
-            let held = is_held.then(|| modes.hold(&name, CONFIRM).unwrap());
+            let mut held = (holder != Holder::Nobody).then(|| modes.hold(&named, CONFIRM).unwrap());
             changes_mode(&process, "plan");
-            drop(held);
+            if holder == Holder::Chooses {
+                held = None;
+            }
             assert_eq!(owed_mode(&host, id, &process), None);
-            assert_eq!(modes.kept(&name).as_deref(), Some("plan"));
+            // Nothing is noted while it is held, so there the look that began
+            // before is the one to find it.
+            let kept = match held {
+                Some(_) => "acceptEdits",
+                None => "plan",
+            };
+            assert_eq!(modes.kept(&named).as_deref(), Some(kept), "{holder:?}");
         })));
         assert_eq!(owed_mode(&chat.host, id, &handle), None);
         assert!(BEFORE_A_SHOWN_MODE_COUNTS.take().is_none());
-        assert_eq!(modes.kept(&conversation).as_deref(), Some("plan"));
+        assert_eq!(modes.kept(&name).as_deref(), Some("plan"), "{holder:?}");
     }
 }
 
