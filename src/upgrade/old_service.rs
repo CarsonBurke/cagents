@@ -315,7 +315,13 @@ fn pid(pid: i32) -> Option<u32> {
 }
 
 fn parents() -> Result<HashMap<u32, u32>, String> {
+    // One for all attempts: the launch fence is held meanwhile.
+    #[cfg(target_os = "macos")]
+    let patience = crate::process::ending::Patience::new(crate::process::ending::PATIENCE);
     settle(|| {
+        #[cfg(target_os = "macos")]
+        let running = left_running::running_within(&patience)?;
+        #[cfg(not(target_os = "macos"))]
         let running = left_running::running(&left_running::process_list())?;
         running.unread.map_or(Ok(running.parents), Err)
     })

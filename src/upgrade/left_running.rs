@@ -452,12 +452,19 @@ pub(super) fn live_record(
 /// Darwin has no `/proc`; its process table is the kernel's own.
 #[cfg(target_os = "macos")]
 pub(super) fn running(_proc_root: &Path) -> Result<Running, String> {
+    use crate::process::ending::{PATIENCE, Patience};
+
+    running_within(&Patience::new(PATIENCE))
+}
+
+/// [`running`] for one of several looks that share `patience`.
+#[cfg(target_os = "macos")]
+pub(super) fn running_within(
+    patience: &crate::process::ending::Patience,
+) -> Result<Running, String> {
     use crate::{
         pinned_process::PinnedProcess,
-        process::{
-            ending::{PATIENCE, Patience},
-            inspect, table,
-        },
+        process::{inspect, table},
     };
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
 
@@ -465,12 +472,11 @@ pub(super) fn running(_proc_root: &Path) -> Result<Running, String> {
     let mut parents = HashMap::new();
     let mut agents = Vec::new();
     let mut unread = None;
-    let patience = Patience::new(PATIENCE);
     for pid in table::list(uid).map_err(|error| error.to_string())? {
         if pid == std::process::id() {
             continue;
         }
-        let Some(record) = note(&mut unread, settle(|| live_record(pid, uid, &patience))) else {
+        let Some(record) = note(&mut unread, settle(|| live_record(pid, uid, patience))) else {
             continue;
         };
         parents.insert(pid, record.bsd.pbsi_ppid);
@@ -500,7 +506,7 @@ pub(super) fn running(_proc_root: &Path) -> Result<Running, String> {
                     .and_then(|process| process.executable())
                     .ok()
                     .or_else(|| name.as_deref().map(PathBuf::from));
-                if note(&mut unread, live_record(pid, uid, &patience)).is_none()
+                if note(&mut unread, live_record(pid, uid, patience)).is_none()
                     || executable
                         .and_then(|path| provider_running(&path, &mut std::iter::empty()))
                         .is_none()

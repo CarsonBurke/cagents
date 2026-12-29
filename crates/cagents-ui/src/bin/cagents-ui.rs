@@ -1315,6 +1315,8 @@ struct StartupError {
     /// The update this window tells the person about, and so the only one its
     /// button may set aside.
     refused: Option<cagents::upgrade::RefusedUpdate>,
+    /// The update is being set aside, after which cagents opens.
+    opening: bool,
     /// Why the last press could not even start the launcher, shown in place
     /// of a dialog that silently did nothing.
     retry_failure: Option<String>,
@@ -1324,10 +1326,37 @@ fn startup_error_text() -> cosmic::widget::Id {
     cosmic::widget::Id::new("startup-error.text")
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum StartupErrorMessage {
     Retry,
+    /// Whether the update was set aside, or why not.
+    SetAside(Result<(), String>),
     Close,
+}
+
+impl StartupError {
+    /// Opens cagents once nothing is in its way, or says what is.
+    fn open(&mut self, cleared: Result<(), String>) -> cosmic::app::Task<StartupErrorMessage> {
+        let started = cleared.and_then(|()| {
+            relaunch().map_err(|error| match self.trouble {
+                StartupTrouble::UpdateInterrupted | StartupTrouble::UpdateFromAnotherBoot => {
+                    format!("cagents could not be opened: {error}")
+                }
+                _ => format!("Retry failed: {error}"),
+            })
+        });
+        match started {
+            Ok(()) => iced::exit().map(cosmic::Action::App),
+            Err(error) => {
+                self.retry_failure = Some(error);
+                iced::widget::operation::snap_to(
+                    startup_error_text(),
+                    iced::widget::scrollable::RelativeOffset::START,
+                )
+                .map(cosmic::Action::App)
+            }
+        }
+    }
 }
 
 impl cosmic::Application for StartupError {
@@ -1359,6 +1388,7 @@ impl cosmic::Application for StartupError {
                 message,
                 trouble,
                 refused,
+                opening: false,
                 retry_failure: None,
             },
             cosmic::app::Task::none(),
@@ -1380,31 +1410,27 @@ impl cosmic::Application for StartupError {
     fn update(&mut self, message: StartupErrorMessage) -> cosmic::app::Task<StartupErrorMessage> {
         match message {
             StartupErrorMessage::Close => iced::exit().map(cosmic::Action::App),
+            // One more press while it was on its way.
+            StartupErrorMessage::Retry if self.opening => cosmic::app::Task::none(),
             StartupErrorMessage::Retry => {
-                let set_aside = self
-                    .refused
-                    .as_ref()
-                    .map_or(Ok(()), cagents::upgrade::RefusedUpdate::abandon);
-                let started = set_aside.and_then(|()| {
-                    relaunch().map_err(|error| match self.trouble {
-                        StartupTrouble::UpdateInterrupted
-                        | StartupTrouble::UpdateFromAnotherBoot => {
-                            format!("cagents could not be opened: {error}")
-                        }
-                        _ => format!("Retry failed: {error}"),
-                    })
-                });
-                match started {
-                    Ok(()) => iced::exit().map(cosmic::Action::App),
-                    Err(error) => {
-                        self.retry_failure = Some(error);
-                        iced::widget::operation::snap_to(
-                            startup_error_text(),
-                            iced::widget::scrollable::RelativeOffset::START,
-                        )
-                        .map(cosmic::Action::App)
-                    }
-                }
+                let Some(refused) = self.refused.clone() else {
+                    return self.open(Ok(()));
+                };
+                self.opening = true;
+                // This looks at every running program, and may wait for some
+                // to end.
+                iced::Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || refused.abandon())
+                            .await
+                            .unwrap_or_else(|error| Err(error.to_string()))
+                    },
+                    |set_aside| cosmic::Action::App(StartupErrorMessage::SetAside(set_aside)),
+                )
+            }
+            StartupErrorMessage::SetAside(set_aside) => {
+                self.opening = false;
+                self.open(set_aside)
             }
         }
     }
@@ -1441,7 +1467,9 @@ impl cosmic::Application for StartupError {
             .into(),
             cosmic::widget::row::with_children(vec![
                 cagents_ui::ui_controls::button::primary(self.trouble.action())
-                    .on_press(StartupErrorMessage::Retry)
+                    .on_press_maybe((!self.opening).then_some(StartupErrorMessage::Retry))
+                    .instead("Opening…", self.opening)
+                    .focus_stop(true)
                     .into(),
                 cagents_ui::ui_controls::button::secondary("Close")
                     .on_press(StartupErrorMessage::Close)

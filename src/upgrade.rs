@@ -4215,7 +4215,7 @@ pub fn abandon(agents: RunningAgents) -> Result<Abandoned, String> {
 /// asks a person whether to go on without it. While they decide, another window
 /// can set it aside, and another computer that shares the data can move it on.
 #[cfg(any(feature = "host", feature = "ui"))]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusedUpdate {
     digest: String,
 }
