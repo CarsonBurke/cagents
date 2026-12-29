@@ -162,33 +162,37 @@ impl Backing {
         Ok(())
     }
 
+    /// Keeps an item's original and leaves its preview in the item.
+    ///
+    /// Storage uncertainty never leaks into parent outcome or leaves old
+    /// originals readable. The marked preview remains useful, with no source,
+    /// and the next item starts over with a store of its own.
+    fn keep(&mut self, child: &str, item: &mut Item) {
+        if self.put(child, item).is_err() {
+            self.clear();
+        }
+        project(item);
+    }
+
     pub(super) fn observe(&mut self, event: &mut Event) {
-        let result = match event {
-            Event::SubagentItem { id, item } => {
-                let result = self.put(id, item);
-                project(item);
-                result
-            }
+        match event {
+            Event::SubagentItem { id, item } => self.keep(id, item),
             Event::SubagentHistory { id, items } => {
-                let result = items.iter().try_for_each(|item| self.put(id, item));
                 for item in items {
-                    project(item);
+                    self.keep(id, item);
                 }
-                result
             }
             Event::SubagentItemsRemoved { id, ids } => {
-                ids.iter().try_for_each(|item| self.remove(id, item))
+                if ids
+                    .iter()
+                    .try_for_each(|item| self.remove(id, item))
+                    .is_err()
+                {
+                    self.clear();
+                }
             }
-            Event::Reset { .. } => {
-                self.clear();
-                Ok(())
-            }
-            _ => Ok(()),
-        };
-        // Storage uncertainty never leaks into parent outcome or leaves old
-        // originals readable. The marked preview remains useful, with no source.
-        if result.is_err() {
-            self.clear();
+            Event::Reset { .. } => self.clear(),
+            _ => {}
         }
     }
 
@@ -615,5 +619,43 @@ mod tests {
         );
         assert!(backing.is_empty() && backing.store.is_none());
         assert!(backing.read("fresh", "new", &fresh, 0).is_err());
+    }
+
+    #[test]
+    fn a_restored_item_that_cannot_be_kept_leaves_the_rest_of_its_batch_their_originals() {
+        let mut backing = Backing::default();
+        let mut state = Snapshot::default();
+        apply(&mut backing, &mut state, notice("child", "0", "original"));
+        backing
+            .store
+            .as_mut()
+            .unwrap()
+            .read_only_for_test()
+            .unwrap();
+        let body = format!("API quota exhausted\n{}", "λ".repeat(36 * 1024));
+        let items = ["0", "1", "2"]
+            .into_iter()
+            .flat_map(|id| {
+                notice("child", id, &body)
+                    .subagent_items()
+                    .unwrap()
+                    .1
+                    .to_vec()
+            })
+            .collect();
+        apply(
+            &mut backing,
+            &mut state,
+            Event::SubagentHistory {
+                id: "child".into(),
+                items,
+            },
+        );
+        assert!(state.subagents[0].items.iter().all(|item| marked(item)));
+        assert!(state.text_copy_sources.children["child"][0].is_none());
+        for (index, id) in [(1, "1"), (2, "2")] {
+            let source = source(&state, "child", index);
+            assert_eq!(full(&mut backing, "child", id, &source).unwrap(), body);
+        }
     }
 }
