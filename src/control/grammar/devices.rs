@@ -33,6 +33,15 @@ pub enum DeviceCommand {
         /// A linked device's name.
         name: String,
     },
+    /// List the linked computers whose bots answer the permission prompts here, or stop one.
+    #[command(
+        after_help = "Only a person can stop one. It works while that computer is off or can't be reached. A person lets it answer again on that computer, by choosing this device for the bot."
+    )]
+    Answering {
+        /// Stop this computer, by its name or ID in the list.
+        #[arg(long, value_name = "COMPUTER")]
+        stop: Option<String>,
+    },
     /// Forget a device's link on this computer and on the device.
     Unlink {
         /// A linked device's name.
@@ -93,11 +102,15 @@ pub enum DeviceCommand {
 
 impl DeviceCommand {
     /// Whether the command changes a device, or which devices sessions can
-    /// use.
+    /// use. Who answers the prompts here is neither: the daemon keeps that to
+    /// the person, whatever an agent's approvals.
     pub fn changes_access(&self) -> bool {
         !matches!(
             self,
-            Self::List | Self::RetireWindow { .. } | Self::Update { check: true, .. }
+            Self::List
+                | Self::Answering { .. }
+                | Self::RetireWindow { .. }
+                | Self::Update { check: true, .. }
         )
     }
 }

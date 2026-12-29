@@ -2,6 +2,7 @@
 //! whether sessions here may use them. See [`cagents::device_trust`].
 
 use super::*;
+use cagents::automations::prompts::remote::{Answerer, Answering};
 use cagents::device_trust::{DeviceRelayStatus, LinkKey, LinkStatus, RelayState, Reply, Request};
 
 use cagents::control::grammar::devices::*;
@@ -85,6 +86,7 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
         DeviceCommand::Update { .. } | DeviceCommand::RetireWindow { .. } => {
             unreachable!("handled before the local daemon")
         }
+        DeviceCommand::Answering { stop } => answering(&mut local, stop.as_deref()),
         DeviceCommand::AllowAgents { name } => set_allowed(&mut trust, name, true),
         DeviceCommand::DenyAgents { name } => set_allowed(&mut trust, name, false),
         DeviceCommand::Unlink { name } => {
@@ -431,6 +433,86 @@ fn set_allowed(
     })
 }
 
+/// The linked computers whose bots answer the prompts here, once `stop` is
+/// stopped.
+fn answering(client: &mut ControlClient, stop: Option<&str>) -> Result<CommandOutput, AppError> {
+    let mut ask = |request| {
+        client
+            .device_answerers(request)
+            .map_err(protocol_error)?
+            .ok_or_else(|| {
+                AppError::new(
+                    "unsupported",
+                    "The running daemon is too old to say which computers answer the prompts here. Restart cagents to update it.",
+                )
+            })
+    };
+    let mut answerers = ask(Answering::Read)?;
+    let mut stopped = None;
+    if let Some(stop) = stop {
+        let computer = named(&answerers, stop)?.clone();
+        answerers = ask(Answering::Stop {
+            peer: computer.peer,
+        })?;
+        stopped = Some(computer);
+    }
+    let human = match &stopped {
+        Some(computer) => format!(
+            "{} no longer answers the permission prompts here.",
+            cagents::hidden_text::shown_line(&computer.computer)
+        ),
+        None => list_answerers(&answerers),
+    };
+    Ok(CommandOutput {
+        command: "device.answering",
+        data: json!({ "stopped": stopped.map(|computer| computer.peer), "computers": answerers }),
+        human,
+    })
+}
+
+/// The one of `answerers` that `name` is the name or ID of.
+fn named<'a>(answerers: &'a [Answerer], name: &str) -> Result<&'a Answerer, AppError> {
+    let is = |answerer: &&Answerer| {
+        answerer.peer.to_string() == name
+            || cagents::hidden_text::shown_line(&answerer.computer) == name
+    };
+    let mut named = answerers.iter().filter(is);
+    match (named.next(), named.next()) {
+        (Some(one), None) => Ok(one),
+        (Some(_), Some(_)) => Err(AppError::new(
+            "device",
+            format!(
+                "More than one computer here is named {name}. Give its ID instead, from `cagents device answering`."
+            ),
+        )),
+        (None, _) => Err(AppError::new(
+            "device",
+            format!(
+                "No computer named {name} answers the permission prompts here. `cagents device answering` lists those that do."
+            ),
+        )),
+    }
+}
+
+fn list_answerers(answerers: &[Answerer]) -> String {
+    if answerers.is_empty() {
+        return "No other computer answers the permission prompts here.".into();
+    }
+    let lines = answerers.iter().map(|answerer| {
+        let bots = answerer.automations.iter();
+        let bots: Vec<_> = bots
+            .map(|bot| cagents::hidden_text::shown_line(bot).into_owned())
+            .collect();
+        format!(
+            "{}: {} ({})",
+            cagents::hidden_text::shown_line(&answerer.computer),
+            bots.join(", "),
+            answerer.peer
+        )
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// The identity this computer links to `device` with. Linking again
 /// replaces only the key: this computer keeps its identity on the device, so
 /// the agents its sessions started there stay theirs.
@@ -622,6 +704,29 @@ mod tests {
         let fresh = link_peer(&links, "devx");
         assert!(links.iter().all(|link| link.peer != fresh));
         assert_ne!(fresh, link_peer(&links, "devx"));
+    }
+
+    #[test]
+    fn a_computer_is_stopped_by_its_name_unless_another_has_it() {
+        let answerer = |peer, computer: &str| Answerer {
+            peer: uuid::Uuid::from_u128(peer),
+            computer: computer.into(),
+            automations: vec!["Permission reviewer".into()],
+        };
+        let all = [answerer(1, "desk"), answerer(2, "desk"), answerer(3, "nuc")];
+        assert_eq!(named(&all, "nuc").unwrap(), &all[2]);
+        assert!(named(&all, "desk").unwrap_err().message.contains("ID"));
+        let id = all[1].peer.to_string();
+        assert_eq!(named(&all, &id).unwrap(), &all[1]);
+        assert!(named(&all, "laptop").is_err());
+        assert_eq!(
+            list_answerers(&all[2..]),
+            format!("nuc: Permission reviewer ({})", all[2].peer)
+        );
+        // A computer names itself, so it can't pass for another line.
+        let hostile = [answerer(4, "nuc\nlaptop\u{202e}")];
+        assert_eq!(list_answerers(&hostile).lines().count(), 1);
+        assert!(!list_answerers(&hostile).contains('\u{202e}'));
     }
 
     #[test]

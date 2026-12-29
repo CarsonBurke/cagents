@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     agent_execution::{Authority, Lineage, Origin, permission::Ceiling},
-    automations::prompts::remote::Decider,
+    automations::prompts::remote::{Answerer, Decider},
     device_trust::{
         CAPABILITY_LIFETIME, Claim, LinkId, LinkKey, LinkStatus, Reply, Request, SECRET_BYTES,
     },
@@ -1171,6 +1171,39 @@ pub(in crate::host) fn ended_deciders(
         .peer(peer)
         .map(|stored| stored.ended(deciders))
         .unwrap_or_default())
+}
+
+/// The linked computers whose automations the record here lets answer prompts.
+pub(in crate::host) fn answerers() -> Result<Vec<Answerer>, ProtocolError> {
+    let peers = read()?.peers.into_iter();
+    let answers = peers.filter(|stored| !stored.prompt_deciders.is_empty());
+    Ok(answers
+        .map(|stored| {
+            let deciders = stored.prompt_deciders.into_iter();
+            Answerer {
+                peer: stored.peer,
+                computer: stored.label,
+                automations: deciders.map(|decider| decider.name).collect(),
+            }
+        })
+        .collect())
+}
+
+/// Lets no automation of `peer` answer the prompts here, until a person chooses
+/// this device for it again. Whether any did.
+pub(in crate::host) fn stop_prompt_deciders(peer: uuid::Uuid) -> Result<bool, ProtocolError> {
+    let path = trust_path()?;
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut store = Store::load(&path).map_err(store_failed)?;
+    let mut peers = store.peers.iter_mut();
+    let Some(stored) =
+        peers.find(|stored| stored.peer == peer && !stored.prompt_deciders.is_empty())
+    else {
+        return Ok(false);
+    };
+    stored.let_answer(Vec::new());
+    store.save(&path).map_err(store_failed)?;
+    Ok(true)
 }
 
 /// Records that `peer` may answer the prompts here with exactly `deciders`,

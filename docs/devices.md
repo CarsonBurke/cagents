@@ -659,6 +659,7 @@ relays mail, and the listing says to update it.
 | `cagents device allow-agents NAME` | Lets sessions on this computer use a linked device and list the sessions running there, whose titles can quote a first prompt. |
 | `cagents device deny-agents NAME` | Stops them. Agents they already started there keep running. |
 | `cagents device unlink NAME` | Forgets the link here and on the device. |
+| `cagents device answering [--stop COMPUTER]` | Run on the device: lists the linked computers whose bots answer the permission prompts there, or stops one. |
 
 In cagents, the CLI takes `link`, `allow-agents`, `deny-agents`, `unlink` and
 `update` from a shell where [your own commands](#agents-on-a-device) act as you,
@@ -688,3 +689,26 @@ with. When `unlink` reaches the device, the device
 closes that computer's connections at once, as it does when a device is linked
 again with a new key. Unlinking deletes the key here at once, so no connection
 can be proved again even when the device cannot be reached to forget it.
+
+### Stopping a computer on the device
+
+A computer whose bots answer the permission prompts of this one can be stopped
+here, without going to it:
+
+```console
+cagents device answering                 # who answers here, and with which bots
+cagents device answering --stop desktop  # by the name or ID in that list
+```
+
+In the app, **Settings → Chats** lists them under **Computers that answer
+permission prompts**, each with **Stop**. A window that works with a device lists
+that device's.
+
+It takes effect at once, also while that computer is off or can't be reached, and
+an answer on its way is refused. Only you can stop one: an agent is refused,
+whatever its approvals. The computer can't turn itself back on. You let it answer
+again there, by choosing this device for the bot once more. Prompts that waited until then stay yours to answer.
+
+This says who may answer. It is no protection from a computer you no longer trust,
+since a link runs over your SSH login. For that, remove its key from this
+computer's `authorized_keys`.

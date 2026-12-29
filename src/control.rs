@@ -4159,6 +4159,17 @@ impl ControlClient {
         Ok(reply.map(|crate::terminal_ipc::named::DevicePromptsReply(reply)| reply))
     }
 
+    /// Reads or stops the linked computers that answer the prompts here; `None`
+    /// from a daemon that predates it.
+    pub fn device_answerers(
+        &mut self,
+        request: crate::automations::prompts::remote::Answering,
+    ) -> Result<Option<Vec<crate::automations::prompts::remote::Answerer>>, ControlError> {
+        let request = crate::terminal_ipc::named::DeviceAnswerers(request);
+        let reply = self.request_named(request)?;
+        Ok(reply.map(|crate::terminal_ipc::named::DeviceAnswerersReply(reply)| reply))
+    }
+
     /// Reads or chooses the linked devices whose prompts an automation here
     /// answers; `None` from a daemon that predates it.
     pub fn prompt_devices(

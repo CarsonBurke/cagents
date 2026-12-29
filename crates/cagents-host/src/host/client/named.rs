@@ -19,10 +19,10 @@ use crate::terminal_ipc::named::{
     ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop,
     ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished, ChatUnfinishedReply,
     ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, CommandJson, CommandJsonReply,
-    DaemonShutdownWaiting, DaemonShutdownWaitingReply, DevicePrompts, DevicePromptsReply,
-    HostedChat, InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest,
-    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, ModelCatalog,
-    ModelCatalogReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    DaemonShutdownWaiting, DaemonShutdownWaitingReply, DeviceAnswerers, DeviceAnswerersReply,
+    DevicePrompts, DevicePromptsReply, HostedChat, InterruptAgent, LimitWaitChange, LimitWaits,
+    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
+    ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
     PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply,
     PromptDevices, PromptDevicesReply, Recorded, RecoverTerminal, RemoveAgentName,
     ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
@@ -328,6 +328,7 @@ fn dispatch(
             device::relay(host, client_id, frame, proof)
         }
         Some(DevicePrompts::CAPABILITY) => device::prompts(host, client_id, frame, proof),
+        Some(DeviceAnswerers::CAPABILITY) => device::answerers(host, client_id, frame, proof),
         Some(PromptDevices::CAPABILITY) => device::prompt_devices(host, client_id, frame, proof),
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),

@@ -1400,6 +1400,29 @@ impl Operation for DevicePrompts {
     }
 }
 
+/// Reads or stops the linked computers that answer a device's prompts: see
+/// [`crate::automations::prompts::remote::Answering`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAnswerers(
+    #[serde(with = "automation_reply_json")] pub crate::automations::prompts::remote::Answering,
+);
+
+/// Those that may answer now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAnswerersReply(
+    #[serde(with = "automation_reply_json")] pub Vec<crate::automations::prompts::remote::Answerer>,
+);
+
+impl Operation for DeviceAnswerers {
+    const CAPABILITY: Capability = Capability::DeviceAnswerers;
+    type Reply = DeviceAnswerersReply;
+
+    /// Stopping one again changes nothing.
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// Chooses which linked devices' prompts an automation answers: see
 /// [`crate::automations::prompts::devices`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5311,6 +5334,57 @@ mod tests {
             assert_eq!(encoded, vec![3, wire_index, 1]);
             assert_eq!(postcard::from_bytes::<RelayReply>(&encoded).unwrap(), reply);
         }
+    }
+
+    #[test]
+    fn device_answerers_frames_match_the_recording() {
+        use crate::automations::prompts::remote::{Answerer, Answering};
+
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
+        // a field added later must be one an older peer can go without.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/device.answerers.v1.json");
+        let peer = uuid::Uuid::from_u128(1);
+        let reply = vec![Answerer {
+            peer,
+            computer: "workstation".into(),
+            automations: vec!["Permission reviewer".into()],
+        }];
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = DeviceAnswerers::CAPABILITY;
+        let framed = |envelope: &NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests = [Answering::Read, Answering::Stop { peer }].map(|request| {
+            let payload = DeviceAnswerers(request.clone());
+            let sent = NamedEnvelope::new(311, 42, proof.clone(), feature, payload).unwrap();
+            assert_eq!(sent.decode_payload::<DeviceAnswerers>().unwrap().0, request);
+            framed(&sent)
+        });
+        let payload = DeviceAnswerersReply(reply.clone());
+        let sent = NamedEnvelope::new(311, 42, proof, feature, payload).unwrap();
+        assert_eq!(
+            sent.decode_payload::<DeviceAnswerersReply>().unwrap().0,
+            reply
+        );
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests,
+            "responses": [framed(&sent)],
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, text).unwrap();
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recorded, current);
     }
 
     #[test]

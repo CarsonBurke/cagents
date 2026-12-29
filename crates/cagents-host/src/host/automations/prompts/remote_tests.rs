@@ -958,6 +958,72 @@ fn a_choice_that_ended_here_is_never_taken_up_again() {
     assert_eq!(say(vec![choice(33)]), Reply::Set);
 }
 
+/// Stopping a computer here needs nothing of it. It holds against what that
+/// computer still says without knowing, until a person there chose this device
+/// again.
+#[test]
+fn a_computer_stopped_here_stays_stopped_until_it_is_chosen_again() {
+    if isolated(&format!(
+        "{MODULE}::a_computer_stopped_here_stays_stopped_until_it_is_chosen_again"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, _) = Device::asking();
+    let approval = device.decide(device.offered()[0], yes());
+    let seen = device.watch(None).seen;
+    let answerers = || trust::answerers().unwrap();
+    assert_eq!(answerers()[0].peer, device.laptop);
+    assert_eq!(answerers()[0].automations, [reviewer().name]);
+    let allowed = trust::prompt_deciders(device.laptop).unwrap().unwrap();
+    let stopped = allowed[0].clone();
+
+    // It can't stop or start anyone over the connection it relays with.
+    denied_to(stop(&device.host, CLIENT, device.laptop).unwrap_err());
+    std::thread::scope(|scope| {
+        let watching = scope.spawn(|| {
+            device.serve(Request::Watch {
+                by: reviewer().automation,
+                seen: Some(seen),
+            })
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        stop(&device.host, PERSON, device.laptop).unwrap();
+        assert_eq!(watching.join().unwrap(), Reply::NotAllowed);
+    });
+    assert_eq!(answerers(), []);
+    device.gives_nothing(&approval);
+
+    // What that computer still says, not knowing, changes nothing. Nor does
+    // letting nobody answer, or another of its bots, forget the stop.
+    let say = |deciders| set_allowed(&device.host, PERSON, device.laptop, deciders).unwrap();
+    let id = reviewer().automation;
+    assert_eq!(say(vec![stopped.clone()]), Reply::Stopped(vec![id]));
+    assert_eq!(say(Vec::new()), Reply::Set);
+    let another = Decider {
+        automation: Uuid::from_u128(4),
+        name: "Another".into(),
+        choice: Uuid::from_u128(40),
+    };
+    assert_eq!(say(vec![another]), Reply::Set);
+    assert_eq!(say(vec![stopped]), Reply::Stopped(vec![id]));
+    device.gives_nothing(&approval);
+
+    // What waited meanwhile stays the person's, as whenever one is allowed.
+    device.allow();
+    assert_eq!(device.offered(), []);
+    let session = device.ask("ASK_PERMISSION second");
+    assert_eq!(device.offered(), [session]);
+    // The next stop ends that choice as the first did the one before.
+    let chosen = trust::prompt_deciders(device.laptop).unwrap().unwrap();
+    stop(&device.host, PERSON, device.laptop).unwrap();
+    assert_eq!(say(chosen), Reply::Stopped(vec![id]));
+    // Stopping one that isn't linked, or again, changes nothing.
+    stop(&device.host, PERSON, device.laptop).unwrap();
+    stop(&device.host, PERSON, Uuid::new_v4()).unwrap();
+}
+
 /// The person can stop it at any moment, and each part looks again before it
 /// tells the computer anything or answers for it.
 #[test]

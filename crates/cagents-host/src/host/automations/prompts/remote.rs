@@ -253,6 +253,28 @@ pub(in crate::host) fn set_allowed(
     Ok(Reply::Set)
 }
 
+/// Stops the linked computer `peer` answering the prompts here, as the person
+/// asked over `client`, whether or not that computer can be reached. An answer
+/// on its way is refused. The caller has already refused a connection that
+/// acts for an agent.
+pub(in crate::host) fn stop(
+    host: &SharedHost,
+    client: ClientId,
+    peer: Uuid,
+) -> Result<(), ProtocolError> {
+    if host.peers().linked(client) {
+        return Err(denied(
+            "Only a person stops a linked computer answering the prompts here",
+        ));
+    }
+    let offers = host.services().prompt_offers();
+    let _setting = offers.setting.lock().unwrap_or_else(|p| p.into_inner());
+    if trust::stop_prompt_deciders(peer)? {
+        offers.changed();
+    }
+    Ok(())
+}
+
 /// Serves the linked computer that `client` was proved for.
 pub(in crate::host) fn serve(
     host: &SharedHost,
