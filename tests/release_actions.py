@@ -184,7 +184,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertNotRegex(release_jobs["publish"], r"(?m)^    if:")
         # Everything else builds, and only for a qualification: a tag's run has none of it.
         self.assertIn("    if: github.event_name == 'push'\n", admit)
-        self.assertIn("    if: github.event_name == 'workflow_dispatch'\n", release_jobs["qualify"])
+        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'\n", release_jobs["qualify"])
         for name, job in release_jobs.items():
             if name in ("admit", "sign", "publish", "qualify", "push", "workflow_dispatch"):
                 continue
@@ -226,7 +226,8 @@ class ReleaseWorkflow(unittest.TestCase):
         settings, *steps = qualify.split("      - name: ")
         self.assertEqual(textwrap.dedent(settings), textwrap.dedent("""\
             name: Choose the commit to qualify
-            if: github.event_name == 'workflow_dispatch'
+            # Nothing runs on a branch.
+            if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
             runs-on: ubuntu-24.04
             timeout-minutes: 10
             permissions:
@@ -604,7 +605,7 @@ printf '%s\\n' "$answer"
                     if name != "ui":
                         self.assertIn("    strategy: *images\n", macos[name])
                         self.assertIn("    outputs: *made\n    steps: *build\n", macos[name])
-            self.assertIn(f"    needs: [{shard}]\n    if: ${{{{ !cancelled() && needs.{shard}.outputs.artifact_id == ''"
+            self.assertIn(f"    needs: [{shard}]\n    if: ${{{{ !cancelled() && github.ref == 'refs/heads/main' && needs.{shard}.outputs.artifact_id == ''"
                           f" && needs.{shard}.outputs.failed != 'true' }}}}\n", macos[f"{shard}-again"])
         self.assertIn(f'.name == "{self.CHECKOUT}"', macos["ui"])
         self.assertIn(f"      - name: {self.CHECKOUT}\n        if: steps.claim.outputs.claimed == 'true'\n", macos["ui"])

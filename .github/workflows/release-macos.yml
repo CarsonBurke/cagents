@@ -32,6 +32,8 @@ permissions:
 jobs:
   ui:
     name: ui on ${{ matrix.runner }}
+    # Nothing runs on a branch.
+    if: github.ref == 'refs/heads/main'
     strategy: &images
       fail-fast: false
       matrix:
@@ -111,7 +113,7 @@ jobs:
   ui-again:
     name: ui again on ${{ matrix.runner }}
     needs: [ui]
-    if: ${{ !cancelled() && needs.ui.outputs.artifact_id == '' && needs.ui.outputs.failed != 'true' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.ui.outputs.artifact_id == '' && needs.ui.outputs.failed != 'true' }}
     strategy: *images
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
@@ -123,6 +125,7 @@ jobs:
 
   core:
     name: core on ${{ matrix.runner }}
+    if: github.ref == 'refs/heads/main'
     strategy: *images
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
@@ -135,7 +138,7 @@ jobs:
   core-again:
     name: core again on ${{ matrix.runner }}
     needs: [core]
-    if: ${{ !cancelled() && needs.core.outputs.artifact_id == '' && needs.core.outputs.failed != 'true' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.core.outputs.artifact_id == '' && needs.core.outputs.failed != 'true' }}
     strategy: *images
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240

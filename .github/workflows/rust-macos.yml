@@ -1,13 +1,11 @@
 name: Rust for a Mac
-# scripts/rust-ci reads the place a branch's run took from here.
-run-name: ${{ inputs.place && format('Rust for a Mac in {0}', inputs.place) || 'Rust for a Mac' }}
+run-name: Rust for a Mac at ${{ github.sha }}
 
-# Says whether what a release ships compiles for Apple Silicon, on one Linux
-# machine. It links and runs nothing. `scripts/land-pr` asks for it on a pull
-# request that changes what those lanes build, and refuses one that breaks them.
-# The build host's sentinel checks main itself, with its warnings and its tests' code.
+# Says of main, minutes after a change lands, whether what a release ships compiles
+# for Apple Silicon, on one Linux machine. It links and runs nothing. The build
+# host's sentinel opens an issue when it fails, and checks main itself with its
+# warnings and its tests' code.
 on:
-  # Only to leave its build output, from which a branch's run starts.
   push:
     branches:
       - main
@@ -15,11 +13,6 @@ on:
       - "docs/**.md"
       - "website/**"
       - "mobile/**"
-  workflow_dispatch:
-    inputs:
-      place:
-        description: The place the run waits its turn in, as scripts/rust-ci chose it
-        type: string
 
 permissions:
   contents: read
@@ -27,10 +20,8 @@ permissions:
   actions: read
 
 concurrency:
-  # A branch's newer head replaces its older one. A started run of main finishes,
-  # and GitHub replaces one that is only queued with the newest.
-  group: rust-macos-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  # A started run finishes, and GitHub replaces one that is only queued with the newest.
+  group: rust-macos-main
 
 env:
   RUSTUP_TOOLCHAIN: 1.93.0
@@ -42,10 +33,6 @@ jobs:
     name: Compile for a Mac
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    concurrency:
-      # Branches take turns here as they do in rust.yml, so that main finds a machine.
-      group: rust-macos-${{ inputs.place || github.run_id }}
-      queue: max
     steps:
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -102,10 +89,10 @@ jobs:
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
 
-      # Its last line is the verdict that scripts/land-pr reads.
+      # Its last line is the verdict that main's sentinel reads.
       - name: Compile what ships
         id: check
-        timeout-minutes: 25
+        timeout-minutes: 20
         run: python3 -I -B scripts/rust-ci macos
 
       - name: Verify the source remains unchanged
@@ -116,11 +103,10 @@ jobs:
           git diff --exit-code
           git diff --cached --exit-code
 
-      # Only main's, so that no branch can put anything into another's build. Losing
-      # it costs the next run only time.
+      # Losing it costs the next run only time.
       - name: Pack the build output for later runs
         id: keep
-        if: steps.check.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()
+        if: steps.check.outcome != 'skipped' && steps.source.outcome == 'success' && !cancelled()
         timeout-minutes: 2
         continue-on-error: true
         run: python3 -I -B scripts/rust-ci keep macos "$RUNNER_TEMP/warm"

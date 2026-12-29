@@ -206,13 +206,13 @@ class RepositoryManifest(unittest.TestCase):
     def test_the_workflow_tests_the_revision_it_was_defined_in(self):
         text = (ROOT / contracts.WORKFLOW).read_text()
         self.assertFalse(re.search(r"^\s*ref:", text, re.MULTILINE), "every job must check out the event's own revision")
-        self.assertIn("on:\n  push:\n    branches:\n      - main\n  workflow_call:\n    inputs:\n      suites:\n", text, "only main runs it")
+        self.assertIn("on:\n  push:\n    branches:\n      - main\n  workflow_call:\n\n", text, "only main runs it")
 
     def test_the_workflow_runs_every_planned_job(self):
         first, more = self.workflow()
         self.assertIn("    name: Script contracts 1\n", first[0])
         self.assertIn("    outputs:\n      more: ${{ steps.plan.outputs.more }}\n", first[0])
-        self.assertIn('scripts/script-contracts plan --outputs ${SINCE:+"$SINCE"} ${SUITES:+--suites "$SUITES"} >> "$GITHUB_OUTPUT"\n', first[1]["Plan the suites"])
+        self.assertIn('scripts/script-contracts plan --outputs ${SINCE:+"$SINCE"} >> "$GITHUB_OUTPUT"\n', first[1]["Plan the suites"])
         self.assertIn("    name: Script contracts ${{ matrix.job }}\n    needs: contracts\n", more[0])
         self.assertIn("        include: ${{ fromJSON(needs.contracts.outputs.more) }}\n", more[0])
         for (_, steps), units in ((first, "steps.plan.outputs.units"), (more, "matrix.units")):
@@ -228,12 +228,27 @@ class RepositoryManifest(unittest.TestCase):
         self.assertIn("GH_TOKEN: ${{ github.token }}\n", first["Plan the suites"])
         daily = (ROOT / ".github/workflows/script-contracts-daily.yml").read_text()
         self.assertIn(f"    uses: ./{contracts.WORKFLOW}\n", daily)
-        # A branch's run can name suites. One on main can't, as its pass would read as main's daily one.
-        self.assertIn("          SUITES: ${{ inputs.suites }}\n", first["Plan the suites"])
-        self.assertIn("    if: github.ref != 'refs/heads/main' || !inputs.suites\n", daily)
-        self.assertIn("    with:\n      suites: ${{ inputs.suites || '' }}\n", daily)
         for text in ((ROOT / contracts.WORKFLOW).read_text(), daily):
             self.assertRegex(text, r"(?m)^permissions:\n  contents: read\n(?:  #.*\n)?  actions: read\n$")
+
+    def test_nothing_runs_on_a_branch(self):
+        """Only main is built and tested. What a person can start refuses any branch but main."""
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            with self.subTest(path.name):
+                head, _, jobs = path.read_text().partition("\njobs:\n")
+                triggers = {name: body for name, body in re.findall(r"^  (\w+):.*\n((?:(?:    .*|  #.*)?\n)*)", re.search(
+                    r"^on:\n((?:(?: .*)?\n)+)", head, re.MULTILINE)[1], re.MULTILINE)}
+                self.assertLessEqual(set(triggers), {"push", "schedule", "release", "workflow_call", "workflow_dispatch", "workflow_run"})
+                for name in {"push", "workflow_run"} & set(triggers):
+                    self.assertRegex(triggers[name], r"(?m)^    branches:\n      - main\n(?!      - )|^    tags:\n      - \"v")
+                for job in re.split(r"(?m)^  (?=[\w-]+:$)", jobs)[1:] if "workflow_dispatch" in triggers else ():
+                    condition = (re.search(r"^    if: (.*)$", job, re.MULTILINE) or [None, ""])[1]
+                    # One that needs another is skipped with it, unless its condition says otherwise.
+                    follows = re.search(r"^    needs:", job, re.MULTILINE) and (
+                        not re.search(r"always\(\)|cancelled\(\)", condition) or ".result == 'success'" in condition)
+                    self.assertTrue(follows or "github.ref == 'refs/heads/main'" in condition
+                                    or condition in ("github.event_name == 'push'", "github.event_name == 'release'"),
+                                    f"{job.partition(':')[0]} would run on a branch: {condition}")
 
     def test_no_workflow_has_a_colon_that_ends_its_value_early(self):
         # GitHub refuses the whole file for one, and says so only in a run of it.
@@ -1392,12 +1407,6 @@ def run(): return WORKERS
         self.assertEqual(contracts.persons_suites(repository, suites, "topic"), ["two"])
         self.assertEqual(contracts.persons_suites(repository, suites, "main"), [])
         self.assertEqual(contracts.persons_suites(repository, [], "topic"), [])
-        result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "plan", "--suites", "update rehearsal,doctor", "--outputs"],
-                                capture_output=True, text=True, check=True)
-        units = json.loads(result.stdout.splitlines()[0].removeprefix("units="))
-        self.assertEqual({name for name, _ in units}, {"update rehearsal", "doctor"})
-        with self.assertRaisesRegex(contracts.ContractError, "No suite is named 'nobody'"):
-            contracts.named(["doctor", "nobody"])
 
     def test_a_skip_for_an_agents_authority_has_to_say_so(self):
         marked = f'@unittest.skipIf(any(n in os.environ for n in AUTHORITY), "needs a {contracts.PERSONS_SHELL}")\ndef test(): pass\n'

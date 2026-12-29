@@ -1228,9 +1228,9 @@ as a possible cause in the issue. A recorded verdict or a change in the marker
 set starts a new count. Other outside-code stops preserve the count.
 
 The sentinel also reads GitHub's own runs on `main`, which test what landed but
-tell nobody when they fail. For each of the Rust, Rust compile, Script contracts,
-Daily script contracts, Mobile app, Deploy website to GitHub Pages and macOS behavior
-workflows whose newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
+tell nobody when they fail. For each of the Rust, Rust compile, Rust for a Mac,
+Script contracts, Daily script contracts, Mobile app, Deploy website to GitHub Pages
+and macOS behavior workflows whose newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
 WORKFLOW failed**, with a link to the run, the commits since the last run that
 passed, the jobs and steps that failed, and their failed tests or errors. Under
 `Likely (changed a file or test named below):` come first up to five of those
@@ -2797,12 +2797,12 @@ frontend and its retry on one thread after a crash. The log then has a
 `cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
 image in memory, where a sync costs nothing.
 
-Nothing runs on a pull request but
-[one check that it compiles for a Mac](#whether-a-change-compiles-for-a-mac), which the
-landing asks for. Every push to `main` starts two workflows, unless it
-changes only guides, the website or the mobile clients, which no lane builds or
-reads; `tests/lane_reads.py` holds them to that. `Rust compile`,
-`.github/workflows/rust-compile.yml`, says within minutes whether `main` compiles.
+Nothing runs on a branch or a pull request, and no workflow can be started for one:
+`tests/script_contracts.py` holds them to that. Every push to `main` starts three
+workflows, unless it changes only guides, the website or the mobile clients, which no
+lane builds or reads; `tests/lane_reads.py` holds them to that. `Rust compile`,
+`.github/workflows/rust-compile.yml`, says within minutes whether `main` compiles,
+and [`Rust for a Mac`](#whether-main-compiles-for-a-mac) whether it does for a Mac.
 `Rust` runs all six lanes beside it and doesn't wait for it. Two runs of `Rust` go at a
 time, even and odd by number, so one compiles what landed while the other tests, and
 each always finishes. Commits that land meanwhile wait: GitHub keeps only the newest
@@ -2826,36 +2826,11 @@ such as `"scripts/cef-dist"`, with what they import. Each lane runs without the
 scripts it isn't known to use, so a test that needs one of those fails. Write the
 path as one literal, or name it in that file's `OTHERS`.
 
-To run lanes on a branch before it lands, ask with a pull request's number or a
-branch. It uses none of `fw16`, and [a large change is worth it](#landing-a-pull-request):
-
-```sh
-scripts/rust-ci request NUMBER
-scripts/rust-ci request NUMBER --lanes host
-```
-
-It prints the run, which tests the exact head the pull request or branch had,
-without merging `main` into it, and runs every lane you name, `ui` and `host` by
-default. The branch must already contain this version of the workflow, and can't
-be a fork's. A lane that already ran at that head, or is running or queued, isn't
-started again: the command names the run and how it ended, with the
-`gh run rerun` command for a failed one. The branch's requests for older heads
-are cancelled if none of their lanes had started and the new request names them
-all. `scripts/land-pr` names what failed.
-
-The jobs branches ask for take turns on 12 of the account's 20 runners, two of which
-only check for a Mac. GitHub
-gives a free one to any job that waits, not to the one that has waited longest, so
-`main`'s lanes would otherwise wait among all of them. The command puts each lane
-where the fewest such jobs run or wait, in a concurrency group, and says how many go
-first. A branch cut before this has its lanes tested without a place, until you merge
-`main` into it.
-
 Some tests pass without checking anything when a tool they need is missing. The
 workflow installs those the lanes are known to need, including fish as the login
 shell. Nothing else tests `main` in these lanes, so a run of `main` fails when a
 test still skipped, found by what it printed; the job's summary and
-`verdict.json` name it. A requested run only names it. When you write such a test, have it
+`verdict.json` name it. When you write such a test, have it
 print `skipped: ` and the reason, and add its tool to the workflow.
 
 The machines have four cores, and memory for only two of `ui`'s compilers or
@@ -2876,13 +2851,12 @@ that doesn't stop it, take zswap's settings and the `sysctl` after them out of
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
-read-only token and no secrets. Those of `main` wait only for a runner, which they
+read-only token and no secrets. They wait only for a runner, which they
 share with releases, Pages and the script contracts.
 
 A lane starts from what `main`'s last run of it built, so Cargo compiles only what
-changed since. Each run of `main` keeps its target directory as an artifact for
-a day, `rust-warm-LANE`; a branch's run keeps none, so no branch can put
-anything into another's build. `Rust compile` keeps its own, `rust-warm-compile-LANE`. Cargo goes by the files' times, which a new checkout
+changed since. Each run keeps its target directory as an artifact for
+a day, `rust-warm-LANE`. `Rust compile` keeps its own, `rust-warm-compile-LANE`. Cargo goes by the files' times, which a new checkout
 doesn't have: `scripts/warm_target.py` gives each file the time its content first
 appeared in that chain of runs. Cargo can't see a change to the machine's own
 libraries, or a `m/mod.rs` added beside `m.rs`, so once a day a run of `main` builds everything again. When the output
@@ -2891,25 +2865,22 @@ output" step says which it was. To rule the warm start out as the cause of a
 failure, delete the repository's `rust-warm-LANE` or `rust-warm-compile-LANE`
 artifacts and run the lane again.
 
-#### Whether a change compiles for a Mac
+#### Whether main compiles for a Mac
 
 Code that only a Mac compiles, or that stops compiling only there, looks fine in every
 Linux lane, and a release then stops when its Mac build does. `Rust for a Mac`,
-`.github/workflows/rust-macos.yml`, finds it before the landing. One Linux runner
-compiles what a release ships of the `cli`, `host` and `ui` lanes for Apple Silicon, as
-`mise run check:macos:LANE -- --lib --bins` does on `fw16`, but without Clippy. It leaves
-lints, warnings and tests' code, which stop no release, to the main build sentinel.
+`.github/workflows/rust-macos.yml`, finds it first. On each push to `main`, one Linux
+runner compiles what a release ships of the `cli`, `host` and `ui` lanes for Apple
+Silicon, as `mise run check:macos:LANE -- --lib --bins` does on `fw16`, but without
+Clippy. It leaves lints, warnings and tests' code, which stop no release, to the main
+build sentinel.
 
-`scripts/land-pr NUMBER --dry-run` starts it at the branch's head when the change touches
-one of those lanes, and says on its next run what came of it. From what `main`'s last
-run built, compiling takes half a minute for a change to the app or the daemon alone and
-four minutes for one to the crate they share, after about a minute of setup; from nothing
-it takes six. The branch needs this version of the workflow, so merge `main` into an
-older one. A newer head's run replaces an older one's. What was found, and when it stops
-the landing, is under [Landing a pull request](#landing-a-pull-request).
-
-Each push to `main` runs it too, only to leave its output, `rust-warm-macos`: the sentinel
-is what reports `main`.
+After about a minute of setup, compiling from the last run's output takes half a minute
+for a change to the app or the daemon alone and four minutes for one to the crate they
+share; from nothing it takes six. When it fails, the issue "Main GitHub sentinel: Rust
+for a Mac failed" names the errors and the commits that changed those files. It holds
+no landing. For code that only a Mac compiles, `mise run check:macos:LANE` on `fw16`
+can tell you before you land it.
 
 #### Script contracts
 
@@ -3011,13 +2982,8 @@ nor remove. They skip themselves there and give "genuine user shell" in the
 reason, which `verify` asks of every skip that turns on that authority. A suite
 that skipped one ends its line with `NOT ALL RUN` rather than `ok`, and the run
 names it last. The run still exits 0, as nobody there could do better. The
-landing's dry run names such suites and whether GitHub has run them at the PR's
-head, and gives the command that has it do so. Only the suites named run, on the
-pushed branch:
-
-```sh
-gh workflow run script-contracts-daily.yml --ref BRANCH -f suites='update rehearsal'
-```
+landing's dry run names such suites. GitHub runs them once the change is on `main`:
+see there how they did.
 
 Never strip the authority to run them, and don't take a pass on `fw16` for one: it
 has a user service manager and a session bus, which GitHub's machines don't.
@@ -3573,25 +3539,6 @@ works on a draft. Fix what the branch causes before the review: fixed afterwards
 it changes the head, which then has to be reviewed again. A hold or a failing
 `main` only delays the landing.
 
-For a change of 200 lines or more to what a lane builds, it also gives the
-`scripts/rust-ci request` command for the lanes no run has tested. Start them then:
-they take GitHub up to 20 minutes, beside the review. Nothing waits for them.
-
-For a change of any size to what the `cli`, `host` or `ui` lane builds, it starts
-[the check for a Mac](#whether-a-change-compiles-for-a-mac). Run it again a few minutes
-later for the answer. The landing refuses a change with an error there, unless `main`
-failed before the branch left it with an error the branch still has, or a run of `main`
-since found all of the branch's errors. It also lands while the first run of `main` that
-has the branch's base is still going.
-
-If the error isn't yours, merge `main` in. A PR that mends `main` may uncover an error
-that the first one hid: `--allow-red-main`, which skips the check, lands it.
-
-A pass holds for later heads until the change to those lanes differs; an error only for
-the head that has it. The landing doesn't start the check. It waits a minute at most for
-one that is running, and without an answer it says so and lands: the sentinel then finds
-what slipped through.
-
 ```sh
 scripts/land-pr 1234 -R CarsonBurke/cagents --expect-head FULL_SHA
 ```
@@ -3737,19 +3684,6 @@ failing suite tests is refused until that is repaired, as with a lane: `Repairs
 runs every suite, such as one that adds a file no suite declares, is only told.
 GitHub is asked because the issue is written minutes after a run ends, and a
 landing can fall in between.
-
-It then looks at the runs `scripts/rust-ci request` started for the branch, and
-names the tests or errors that failed in each lane the PR touches. The newest verdict
-counts, for later heads too, until the PR's change to that lane, or the lines around
-it, differ: merging `main` in or editing a guide keeps the result. A job whose machine
-GitHub lost or shut down says nothing, and a rerun changes nothing until it ends.
-
-This never stops a landing. Of 76 landed PRs with such a verdict, 33 had failed. For
-14 of those, `main` failed the same that day; of the other 19, `main` went on to fail
-the same after 5 at most. Nor is a run required. In 25 hours of December 2026, 172
-landings touched a lane. Had each waited for its lanes, that would have added 16
-hours, against 78 minutes a day in which `main` was red for a change of the kind a
-run finds.
 
 Only the sentinel closes its issues (this one, **Main Rust build sentinel:
 compilation failure**, **Main Rust build sentinel: watcher error** and the
@@ -4862,12 +4796,12 @@ to be verified on a real Mac.
 The "macOS behavior" workflow runs `scripts/test-macos` on one of GitHub's
 standard Apple Silicon runners, which are free for a public repository, each
 night on `main` and by hand:
-`gh workflow run macos.yml --ref BRANCH`. When the newest run on `main` failed,
+`gh workflow run macos.yml --ref main`. When the newest run on `main` failed,
 [an issue](#watching-main-after-merges) says so until one there passes, a run by hand
 included. It runs the libraries' tests, moves
 files to the Trash, detaches and reattaches a volume, and opens the window. The
-account can run five macOS jobs at once and releases need them, so don't start
-it for every pull request. The same script runs on any Mac:
+account can run five macOS jobs at once and releases need them. It refuses a
+branch. The same script runs on any Mac:
 `scripts/test-macos system`, `daemon`, `service`, `ui` or `app`. A runner can't restart, sleep or be
 scrolled with a trackpad, so those still need a person at a Mac.
 
