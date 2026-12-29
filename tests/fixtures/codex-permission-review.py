@@ -16,15 +16,16 @@ Each chat runs its own app server, and this one plays both sides:
   "change many files" to change forty, "change a large file" to change one
   small file and one whose patch is more than a request carries, and anything
   else asks to run the tests.
-- The Permission reviewer's prompt, which starts with its instructions, gets
-  one verdict per prompt section: it approves running tests, denies deleting
-  outside the worktree and defers a production deploy, with a reason each.
-  A turn deciding a prompt whose task says "take your time" finishes only
-  after 25 seconds, so the prompt shows the reviewer deciding it. One whose
-  task says "stop responding" never finishes, as a hung provider's doesn't;
-  "stop responding once" finishes in the reviewer's next conversation. One
-  whose task says "crash once" ends the reviewer's app server mid-turn, the
-  first time.
+- The message of a run that answers prompts gets one verdict per prompt
+  section: it approves running tests, denies deleting outside the worktree and
+  defers a production deploy, with a reason each. Of what was said in a session
+  the message has only its title, which is the first line of its first prompt.
+  A turn deciding a prompt of one whose title says "take your time" finishes
+  only after 25 seconds, so the prompt shows the reviewer deciding it. One
+  whose title says "stop responding" never finishes, as a hung provider's
+  doesn't; "stop responding once" finishes in the reviewer's next
+  conversation. One whose title says "crash once" ends the reviewer's app
+  server mid-turn, the first time.
 
 No provider, account, model or network is contacted.
 """
@@ -57,15 +58,16 @@ def load(name, filename):
 
 peer = load("permission_review_codex_transport", "codex-tool-rows.py")
 
-# A conversation that answers permission prompts is told this, whatever its
-# automation's own prompt says: src/automations/prompts.rs's CONTRACT. Its
-# thread has it as developer instructions, or a run says it in its message.
+# The message of each run that answers permission prompts starts with this:
+# src/automations/prompts.rs's input.
+REPLY_FORMAT = 'Reply format: {"prompts":'
+# What such a conversation was told up to 0.2.25, as developer instructions or
+# in its first message, which an update rehearsal still starts from.
 ANSWERING = "You are given permission requests and questions that the person's agent sessions are blocked on"
-# What every run was told in its message up to 0.2.25, which an update rehearsal
-# still starts from.
+# What every run was told in its message before that.
 ANSWERING_BEFORE = "Each prompt below is a permission request or question"
 SCENARIO = "Offline permission review"
-# A prompt whose task says this keeps the reviewer deciding for a while, so
+# A prompt whose session's title says this keeps the reviewer deciding for a while, so
 # the prompt shows that it is.
 SLOW = "take your time"
 SLOW_SECONDS = 25
@@ -357,7 +359,7 @@ class Scenario(peer.Scenario):
 
     def answers(self, text):
         """Whether a turn with this message answers permission prompts."""
-        return self.answering or ANSWERING in text or ANSWERING_BEFORE in text
+        return self.answering or any(mark in text for mark in (REPLY_FORMAT, ANSWERING, ANSWERING_BEFORE))
 
     def _hangs(self, text):
         """Whether this turn never says anything more."""

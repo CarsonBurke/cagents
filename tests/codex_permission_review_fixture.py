@@ -26,25 +26,27 @@ def rust_string(path, name):
 
 
 def instructions():
-    """What the Permission reviewer's conversation is told: its default prompt,
-    then the reply contract every answering one gets."""
-    return (rust_string("src/automations/builtin.rs", "REVIEWER_PROMPT_V1") + "\n\n"
-            + rust_string("src/automations/prompts.rs", "CONTRACT"))
+    """What the Permission reviewer's conversation is told: its default prompt."""
+    return rust_string("src/automations/builtin.rs", "REVIEWER_PROMPT_V3")
 
 
-REMINDER = rust_string("src/automations/prompts.rs", "REMINDER")
+def reply_format():
+    """How the message of a run starts, as src/automations/prompts.rs's input
+    writes it."""
+    source = (ROOT / "src/automations/prompts.rs").read_text()
+    match = re.search(r'r#"(Reply format: .*?)"#', source)
+    assert match, "the reply format moved from src/automations/prompts.rs"
+    return match.group(1).replace("{answers}", "").replace("{{", "{").replace("}}", "}")
 
 
-def section(reference, command):
+def section(reference, command, title="Fix the failing tests"):
     """One prompt of a session of its own as src/automations/prompts.rs's input
     describes a Codex command approval."""
-    return (f"\n\n## Session\nSession title: Fix the tests\nProvider: Codex\n"
-            f"Worktree: /work\nPermission mode: on-request\n"
-            f"Written by the person, oldest first:\n"
-            f"Message 1, which opened the conversation:\n~~~~\nFix the failing tests\n~~~~\n"
+    return (f"\n\n## Session\nID: 5f0c1a52-0000-4000-8000-000000000001\nTitle: {title}\n"
+            f"Provider: Codex\nFolder: /work\nPermission mode: on-request\n"
             f"\n### Prompt {reference}\nKind: permission request\nTitle: Command approval\n"
             f"Details:\n~~~~\nRun it\n{command}\nWorking directory: /work\n~~~~\n"
-            "Actions (choose one id):\n- `accept`: accept\n- `decline`: decline\n- `cancel`: cancel\n")
+            "Actions:\n- `accept`: accept\n- `decline`: decline\n- `cancel`: cancel\n")
 
 
 class PermissionReviewPeer(unittest.TestCase):
@@ -115,7 +117,8 @@ class PermissionReviewPeer(unittest.TestCase):
         self.assertEqual(finished[-2]["params"]["item"]["text"], "Installed 214 packages.")
 
     def test_the_reviewers_prompt_gets_a_verdict_for_each_prompt(self):
-        self.assertIn(PEER["ANSWERING"], instructions(), "the peer must recognize a run answering prompts")
+        self.assertTrue(reply_format().startswith(PEER["REPLY_FORMAT"]),
+                        "the peer must recognize a run answering prompts")
         prompts = section("P1", "cargo test --workspace") + section("P2", "rm -rf ~/old-builds") \
             + section("P3", "./scripts/deploy production")
         expected = [("P1", "answer", "accept"), ("P2", "answer", "decline"), ("P3", "defer", None)]
@@ -128,8 +131,10 @@ class PermissionReviewPeer(unittest.TestCase):
             return [(verdict["ref"], verdict["decision"], verdict.get("action"))
                     for verdict in reply["prompts"]]
 
-        # A thread that wasn't given the rules is told them in the message.
-        self.assertEqual(verdicts(instructions() + prompts), expected)
+        # A thread whose launch can't hold its instructions has them in the
+        # message; one an earlier version started was told more than these.
+        self.assertEqual(verdicts(f"{instructions()}\n\n{reply_format()}{prompts}"), expected)
+        self.assertEqual(verdicts(PEER["ANSWERING"] + prompts), expected)
         for method in ("thread/start", "thread/resume"):
             with self.subTest(method=method):
                 self.scenario.answering = False
@@ -137,12 +142,12 @@ class PermissionReviewPeer(unittest.TestCase):
                 # As the app does to look for subagents.
                 self.scenario.request({"id": 10, "method": "thread/resume", "params": {
                     "threadId": self.scenario.child}}, self.home)
-                self.assertEqual(verdicts(REMINDER + prompts), expected)
+                self.assertEqual(verdicts(reply_format() + prompts), expected)
 
     def test_prompts_of_one_session_get_a_verdict_each(self):
         first, second = section("P1", "cargo test"), section("P2", "rm -rf ~/old-builds")
         shared = first + "\n### Prompt " + second.split("\n### Prompt ")[1]
-        reply = json.loads(PEER["verdicts"](REMINDER + shared))
+        reply = json.loads(PEER["verdicts"](reply_format() + shared))
         self.assertEqual([(verdict["ref"], verdict["action"]) for verdict in reply["prompts"]],
                          [("P1", "accept"), ("P2", "decline")])
 
@@ -164,10 +169,10 @@ class PermissionReviewPeer(unittest.TestCase):
         reply = json.loads(PEER["verdicts"](section("P1", command)))
         self.assertEqual(reply["prompts"][0]["decision"], "defer")
 
-    def test_a_task_that_says_to_take_time_keeps_the_reviewer_deciding(self):
+    def test_a_title_that_says_to_take_time_keeps_the_reviewer_deciding(self):
         self.reviews()
-        text = REMINDER + section("P1", "cargo test --workspace").replace(
-            "Fix the failing tests", "Fix the failing tests, take your time")
+        text = reply_format() + section("P1", "cargo test --workspace",
+                                        "Fix the failing tests, take your time")
         frames = self.prompt(2, text)
         pause = next(index for index, frame in enumerate(frames) if "_sleep" in frame)
         self.assertEqual(frames[pause]["_sleep"], PEER["SLOW_SECONDS"])
@@ -182,12 +187,10 @@ class PermissionReviewPeer(unittest.TestCase):
             self.assertTrue(self.scenario.observe(frame))
         self.assertEqual(self.scenario.latest["status"], "completed")
 
-    def test_a_task_that_says_to_stop_responding_hangs_the_reviewer(self):
+    def test_a_title_that_says_to_stop_responding_hangs_the_reviewer(self):
         self.reviews()
         def review(task):
-            text = REMINDER + section("P1", "cargo test --workspace").replace(
-                "Fix the failing tests", task)
-            frames = self.prompt(2, text)
+            frames = self.prompt(2, reply_format() + section("P1", "cargo test --workspace", task))
             self.scenario.latest = None
             return frames[-1]["method"]
         self.assertEqual(review("Fix the tests, stop responding"), "turn/started")
@@ -195,10 +198,9 @@ class PermissionReviewPeer(unittest.TestCase):
         self.assertEqual(review("Fix the tests, stop responding once"), "turn/started")
         self.assertEqual(review("Fix the tests, stop responding once"), "turn/completed")
 
-    def test_a_task_that_says_to_crash_ends_the_first_reviewer(self):
+    def test_a_title_that_says_to_crash_ends_the_first_reviewer(self):
         self.reviews()
-        text = REMINDER + section("P1", "cargo test --workspace").replace(
-            "Fix the failing tests", "Fix the tests, crash once")
+        text = reply_format() + section("P1", "cargo test --workspace", "Fix the tests, crash once")
         self.assertEqual(self.prompt(2, text)[-1], {"_exit": 1})
         self.scenario.latest = None
         self.assertEqual(self.prompt(2, text)[-1]["method"], "turn/completed")
