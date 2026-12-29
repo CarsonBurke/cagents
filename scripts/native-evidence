@@ -1855,6 +1855,27 @@ RULES
         printf 'the compositor exited before the session was ready; see %s\n' "$logs/kwin-$side.log" >"$state/failed"
 }
 
+# Waits until $3 for the app's own window, after `niri-harness start` ended with
+# status $2. The harness takes the first window for the app's, but an app that
+# waits for its daemon shows a notice first, which closes before its own window
+# opens: `start` fails if it looks in between, and otherwise is done too early.
+app_window_appears() {
+    local side=$1 again=$2 deadline=$3 session_environment open
+    session_environment=$(timeout -k 5 30 niri-harness --session "$session_name" env 2>/dev/null) || return 1
+    while :; do
+        open=0
+        (eval "$session_environment" && app_window_is_open) || open=$?
+        [ "$open" -ne 0 ] || break
+        # Anything but 1 is a session that is over and does not answer.
+        [ "$open" -eq 1 ] && [ ! -e "$state/failed" ] && [ "$SECONDS" -lt "$deadline" ] || return 1
+        again=1
+        sleep 0.1
+    done
+    # What `start` ends with, if it did not do that for the app's window.
+    [ "$again" -eq 0 ] ||
+        timeout -k 5 60 niri-harness --session "$session_name" observe --no-text >>"$logs/harness-$side.log" 2>&1
+}
+
 run_inner() {
     local side=$1 width=$2 startup_timeout=${3-180} failure=
     require_startup_timeout "$startup_timeout"
@@ -1864,10 +1885,12 @@ run_inner() {
     portal=$(cat "$state/portal" 2>/dev/null) || portal=
     # The nested compositor is a window in the virtual KWin desktop, which
     # sets the viewport that shots and window checks measure against.
-    if ! timeout -k 5 "$startup_outer_timeout" niri-harness start --name "$session_name" --root "$harness_root" --timeout "$startup_timeout" \
+    local deadline=$((SECONDS + startup_timeout)) started=0
+    timeout -k 5 "$startup_outer_timeout" niri-harness start --name "$session_name" --root "$harness_root" --timeout "$startup_timeout" \
         --backend window --width "$width" --env "XDG_CONFIG_HOME=$compositor_home/config" \
         ${portal:+--portal "$portal"} -- "$self" --task "$task" __app "$side" \
-        >"$logs/harness-$side.log" 2>&1; then
+        >"$logs/harness-$side.log" 2>&1 || started=$?
+    if ! app_window_appears "$side" "$started" "$deadline"; then
         failure="the app window did not appear; see $logs/harness-$side.log, $harness_root/session.log and $logs/ui-$side.log"
     elif ! source_is_current; then
         failure="$checkout changed while the session was starting; run: build $side $checkout"
