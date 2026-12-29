@@ -1822,6 +1822,7 @@ mod tests {
         model::{AgentId, RunId},
     };
     use std::{
+        collections::BTreeSet,
         sync::{Arc, Mutex},
         time::{Duration, Instant},
     };

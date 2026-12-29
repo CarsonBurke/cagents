@@ -447,6 +447,8 @@ fn a_bot_gets_the_rules_it_had_unseen_once() {
     // Edited from a reviewer that went by the session's task.
     let mut edited = builtin::default_at(PERMISSION_REVIEWER, 2, target.clone()).unwrap();
     edited.prompt.push_str("\n- Also allow Docker commands.");
+    // The registry has one built-in of a kind.
+    edited.builtin = None;
     let edited = add(&mut registry, edited);
 
     // Shared from an install that added them already.
