@@ -731,6 +731,98 @@ fn an_idle_board_runs_no_git_and_an_event_reads_only_its_worktree() {
     );
 }
 
+/// Removing a worktree takes a watched directory away, and the project counts
+/// as unwatched until its watches are registered again. Nothing happened in
+/// the others meanwhile, and a project can have a thousand of them.
+#[test]
+fn removing_a_worktree_reads_no_idle_one_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repository");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "Watch fixture"]);
+    git(&root, &["config", "user.email", "watch@example.invalid"]);
+    std::fs::write(root.join("README"), "tracked\n").unwrap();
+    git(&root, &["add", "README"]);
+    git(&root, &["commit", "-qm", "fixture"]);
+    let [removed, idle] = ["removed", "idle"].map(|name| {
+        let path = directory.path().join(name);
+        let arguments = ["worktree", "add", "-q", "-b", name];
+        git(&root, &[&arguments[..], &[path.to_str().unwrap()]].concat());
+        path.canonicalize().unwrap()
+    });
+    let root = root.canonicalize().unwrap();
+    let repository = root.join(".git");
+    let handle = fixture_handle();
+    let project = handle.shared().track(&repository, "fixture", 0, None).id;
+    let watcher = WatchFixture::default();
+    let mut scanner = Scanner {
+        monitor: Some(watcher.start(|| {})),
+        ..Scanner::default()
+    };
+    // Late enough that nobody has worked in the worktrees for a while, so
+    // only the project's own checkout has its files watched.
+    let later = now_unix_ms() + crate::work::ACTIVE_WINDOW_MS + 1;
+    let rescan = |scanner: &mut Scanner| {
+        handle
+            .shared()
+            .projects
+            .get_mut(&repository)
+            .unwrap()
+            .last_scan = Some(Instant::now() - SCAN_SPACING);
+        complete_scan_at(scanner, &handle, later);
+    };
+    rescan(&mut scanner);
+    scanner.configure(&handle);
+    coverage(&mut scanner, &handle, project, true);
+    rescan(&mut scanner);
+    let long_ago = Instant::now() - 2 * IDLE_POLL;
+    {
+        let mut shared = handle.shared();
+        let tracked = shared.projects.get_mut(&repository).unwrap();
+        let local = Arc::make_mut(tracked.local.as_mut().unwrap());
+        local.listed_at = Some(long_ago);
+        for worktree in &mut local.worktrees {
+            worktree.status_read_at = Some(long_ago);
+        }
+    }
+    let read_again = || {
+        let shared = handle.shared();
+        let local = shared.projects[&repository].local.as_ref().unwrap();
+        local
+            .worktrees
+            .iter()
+            .filter(|worktree| worktree.status_read_at > Some(long_ago))
+            .map(|worktree| worktree.path.clone())
+            .collect::<Vec<_>>()
+    };
+    let listed = || {
+        let shared = handle.shared();
+        let local = shared.projects[&repository].local.as_ref().unwrap();
+        local
+            .worktrees
+            .iter()
+            .map(|worktree| worktree.path.clone())
+            .collect::<Vec<_>>()
+    };
+
+    git(&root, &["worktree", "remove", removed.to_str().unwrap()]);
+    watcher.emit(
+        EventKind::Remove(RemoveKind::Folder),
+        repository.join("worktrees/removed"),
+    );
+    scanner.drain(&handle);
+    assert!(handle.shared().projects[&repository].unwatched.is_none());
+    rescan(&mut scanner);
+    assert_eq!(listed(), [root.clone(), idle]);
+    assert_eq!(read_again(), [root.clone()]);
+
+    scanner.configure(&handle);
+    coverage(&mut scanner, &handle, project, true);
+    rescan(&mut scanner);
+    assert_eq!(read_again(), [root]);
+}
+
 /// The index names a folder whether or not it is there, so the plan reads the
 /// same once a deleted one is back. It has to be watched again all the same.
 #[test]

@@ -1294,7 +1294,12 @@ last ones something happened in first, so what changes meanwhile shows between
 two of them. A request for a fresh board re-reads every worktree. A project whose
 bookkeeping cannot be watched is polled: each worktree comes due on its own,
 every 15 s while live and every 120 s otherwise, with the refs at each poll
-and the worktree list every 120 s.
+and the worktree list every 120 s. A watched directory that goes away, as when a
+worktree is removed, a rebase ends or a tracked folder is deleted, leaves its
+project unwatched until the watches are registered again, usually within
+seconds. What Git wrote until then was seen, so the 120 s count from the loss.
+The loss also has every worktree read again whose files the board wants watched,
+whether or not the budget reaches it.
 
 GitHub is read with `gh`. While a board is being read, each repository is asked
 every 30 seconds, otherwise every 10 minutes, enough to keep merges and pins
@@ -1329,19 +1334,27 @@ transcript reads: what an idle daemon costs follows how often it runs code.
 
 Before, someone who came back to the board also had every worktree whose files
 are not watched read again once its status was 2 minutes old, all in one scan,
-and nothing that happened meanwhile showed until it ended. On a workstation,
-reading the 1,113 worktrees of one project like that, for another reason, took
-57 s of CPU and 6.4 GB of disk reads in 32 s. By the ages of the 1,675
-worktrees on that board, coming back now reads 18 of them after 3 minutes, 49
-after an hour, 252 after four and all of them after twelve; this is worked out
-from the rule, not measured. In the fixture below every worktree is new, so all
-246 unwatched ones are stale after 2 minutes with either rule, and it shows what
-reading them 32 at a time does: with 400 worktrees of 200 directories, a commit
-made as the reads began reached the board after 2.1 and 2.6 s, where it took 5.2
-and 24.6 s before.
+and nothing that happened meanwhile showed until it ended. By the ages of the
+1,675 worktrees on one workstation's board, coming back now reads 18 of them
+after 3 minutes, 49 after an hour, 252 after four and all of them after twelve;
+this is worked out from the rule, not measured. In the fixture below every
+worktree is new, so all 246 unwatched ones are stale after 2 minutes with either
+rule, and it shows what reading them 32 at a time does: with 400 worktrees of
+200 directories, a commit made as the reads began reached the board after 2.1
+and 2.6 s, where it took 5.2 and 24.6 s before.
+
+Before, a watched directory that went away had every status over 105 s old read
+again at once, which is nearly every worktree of the project. On that
+workstation, with agents at work in a project of 1,113 worktrees, it happened
+eight times in 26 minutes, for 48 to 83 s of CPU and mostly about 6 GB of disk
+reads each time. In the fixture below, with 400 worktrees of 200 directories and
+the daemon's clock four hours ahead, removing one had the other 400 read, for
+7.4 and 8.3 s of CPU. Now 13 are read, the project's own checkout and the 12
+with uncommitted changes, for 0.8 s. A commit made a second after the removal
+reaches the board after 1.5 and 1.7 s, where it took 19 and 57 s.
 
 `scripts/measure-work-polling BIN_DIR [WORKTREES] [SECONDS] [ACTIVE]
-[DIRECTORIES]` builds a private fixture from a matched `cagents` and
+[DIRECTORIES] [HOURS]` builds a private fixture from a matched `cagents` and
 `cagentsd`: a project of WORKTREES worktrees (default 250) with DIRECTORIES
 tracked directories each (default 40), and ACTIVE (default 3) freshly edited
 worktrees. Choose enough directories to exceed the daemon's watch budget
@@ -1356,15 +1369,18 @@ it, and the CLI's are reported apart from the daemon's. It also reports
 per-thread `/proc/PID/task/*/io` deltas, so `work-scan` read calls and bytes
 can be compared directly, each thread's wakeups, and, where `systemd-run`
 can place the daemon in its own scope, the block I/O of the daemon and its
-Git processes together. Last, someone comes to look at the board: a phone
+Git processes together. Then someone comes to look at the board: a phone
 allowed to follow this daemon watches it as a window does. The script reports
 how soon they have a board, how long a commit made a second later in an
 active worktree takes to reach it, and what the daemon read again for them.
 Status is read again for that once it is 2 minutes old, so let SECONDS be more
-than 120. The fixture's
-processes and setup commits read no Git configuration outside it. It removes
-everything it created on exit and refuses agent authority; run it from
-`ssh fw16`.
+than 120. Last, once every status is that old again, a worktree nobody works in
+is removed, which takes a watched directory away, and the script reports the
+same for that. The fixture's worktrees are all new, and so all read again for
+it. To see a board of older ones, let the daemon's clock run HOURS (default 0)
+ahead, 4 as for the figures above. The fixture's processes and setup commits
+read no Git configuration outside it. It removes everything it created on exit
+and refuses agent authority; run it from `ssh fw16`.
 
 An idle project on fw16 (Ryzen 7 7840HS), `dev-runtime`, 800 worktrees of
 200 tracked directories, none active, 180 s after the load, `348b2ff29`
