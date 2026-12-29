@@ -105,7 +105,13 @@ fn darwin_finds_a_live_codex_writer_without_a_listener_node() {
     BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut ready)
         .unwrap();
-    let observed = darwin_codex_execution(pane, None, &[&socket], None);
+    let observed = darwin_codex_execution(
+        pane,
+        None,
+        &[&socket],
+        None,
+        &Patience::new(starting_patience()),
+    );
     let pid = child.id();
     drop(child.stdin.take());
     let status = child.wait().unwrap();
@@ -580,6 +586,8 @@ fn evidence(
         processes: "/proc".into(),
         exec_settle: EXEC_SETTLE,
         starting_patience: Duration::ZERO,
+        #[cfg(target_os = "macos")]
+        exit_patience: Patience::new(starting_patience()),
         deadline: None,
     }
 }

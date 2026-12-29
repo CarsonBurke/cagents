@@ -420,13 +420,18 @@ fn read_agent(proc_root: &Path, pid: u32, settled: bool) -> io::Result<Option<Ag
     }))
 }
 
-/// Darwin lists processes and then reads each, so one can end in between.
+/// Darwin lists processes and then reads each, so one can end in between. The
+/// record of one that is exiting can't be read until it has, which is waited
+/// for while there is `patience`.
 #[cfg(target_os = "macos")]
 pub(super) fn live_record(
     pid: u32,
     uid: u32,
+    patience: &crate::process::ending::Patience,
 ) -> Result<Option<crate::process::table::Record>, String> {
-    match crate::process::table::record(pid as libc::pid_t) {
+    use crate::process::{ending::Stage, table};
+
+    match table::record(pid as libc::pid_t) {
         Ok(record) if record.bsd.pbsi_uid == uid && record.bsd.pbsi_status != libc::SZOMB => {
             Ok(Some(record))
         }
@@ -437,7 +442,10 @@ pub(super) fn live_record(
         {
             Ok(None)
         }
-        Err(error) => Err(super::process_error(error)),
+        Err(error) => match table::stage(pid as libc::pid_t, patience) {
+            Ok(Stage::Ended) => Ok(None),
+            _ => Err(super::process_error(error)),
+        },
     }
 }
 
@@ -446,7 +454,10 @@ pub(super) fn live_record(
 pub(super) fn running(_proc_root: &Path) -> Result<Running, String> {
     use crate::{
         pinned_process::PinnedProcess,
-        process::{inspect, table},
+        process::{
+            ending::{PATIENCE, Patience},
+            inspect, table,
+        },
     };
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
 
@@ -454,11 +465,12 @@ pub(super) fn running(_proc_root: &Path) -> Result<Running, String> {
     let mut parents = HashMap::new();
     let mut agents = Vec::new();
     let mut unread = None;
+    let patience = Patience::new(PATIENCE);
     for pid in table::list(uid).map_err(|error| error.to_string())? {
         if pid == std::process::id() {
             continue;
         }
-        let Some(record) = note(&mut unread, settle(|| live_record(pid, uid))) else {
+        let Some(record) = note(&mut unread, settle(|| live_record(pid, uid, &patience))) else {
             continue;
         };
         parents.insert(pid, record.bsd.pbsi_ppid);
@@ -488,7 +500,7 @@ pub(super) fn running(_proc_root: &Path) -> Result<Running, String> {
                     .and_then(|process| process.executable())
                     .ok()
                     .or_else(|| name.as_deref().map(PathBuf::from));
-                if note(&mut unread, live_record(pid, uid)).is_none()
+                if note(&mut unread, live_record(pid, uid, &patience)).is_none()
                     || executable
                         .and_then(|path| provider_running(&path, &mut std::iter::empty()))
                         .is_none()
@@ -884,9 +896,39 @@ pub(super) mod tests {
         let pid = child.id();
         assert!(child.wait().unwrap().success());
         assert!(
-            live_record(pid, crate::daemon::current_uid())
-                .unwrap()
-                .is_none()
+            live_record(
+                pid,
+                crate::daemon::current_uid(),
+                &crate::process::ending::Patience::new(std::time::Duration::ZERO)
+            )
+            .unwrap()
+            .is_none()
         );
+    }
+
+    /// A person's Close, Retry or update must not be refused over a program
+    /// that is only ending.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_that_is_exiting_is_never_unreadable_in_live_record() {
+        use std::time::{Duration, Instant};
+
+        let limit = Instant::now() + Duration::from_secs(30);
+        let patience = crate::process::ending::Patience::new(Duration::from_secs(30));
+        for _ in 0..20 {
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            child.kill().unwrap();
+            // Unreaped, it stays a zombie, which this ends on.
+            while live_record(child.id(), crate::daemon::current_uid(), &patience)
+                .unwrap()
+                .is_some()
+            {
+                assert!(Instant::now() < limit, "the killed process never ended");
+            }
+            child.wait().unwrap();
+        }
     }
 }
