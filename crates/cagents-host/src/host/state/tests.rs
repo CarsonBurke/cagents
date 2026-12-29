@@ -2364,6 +2364,8 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
             crate::secure_file::prepare_private_directory(&runtime).unwrap();
             let stdout_path = output.path().join("stdout");
             let stderr_path = output.path().join("stderr");
+            let cache = output.path().join("cache");
+            crate::test_fixture::settle_fish(&cache).unwrap();
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             crate::test_fixture::isolate_update(&mut command, output.path()).unwrap();
             let mut child = OriginalChild(
@@ -2378,6 +2380,7 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
                     .env(SELECTOR_ENV, selector)
                     .env("XDG_DATA_HOME", output.path().join("data"))
                     .env("XDG_CONFIG_HOME", output.path().join("config"))
+                    .env("XDG_CACHE_HOME", &cache)
                     .env("XDG_RUNTIME_DIR", &runtime)
                     .stdout(fs::File::create(&stdout_path).unwrap())
                     .stderr(fs::File::create(&stderr_path).unwrap())
@@ -3141,6 +3144,36 @@ fn a_carried_terminal_that_certainly_ended_does_not_stop_startup() {
     }
 }
 
+/// The processes of a terminal's session, one to a line, for a failure to name
+/// what kept the terminal busy.
+#[cfg(target_os = "linux")]
+fn session_processes(session: i32) -> String {
+    use crate::process::stat::{process_stat_fields, read_lossy};
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").unwrap().flatten() {
+        // A process may end between any two of these reads.
+        let Ok(stat) = fs::read(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(fields) = process_stat_fields(&stat) else {
+            continue;
+        };
+        let [state, parent, group, of] = fields.take(4).collect::<Vec<_>>()[..] else {
+            continue;
+        };
+        if of != session.to_string() {
+            continue;
+        }
+        let command = read_lossy(entry.path().join("cmdline")).unwrap_or_default();
+        found.push(format!(
+            "{} {state}, parent {parent}, group {group}: {}",
+            entry.file_name().to_string_lossy(),
+            command.replace('\0', " ").trim_end()
+        ));
+    }
+    found.join("\n")
+}
+
 #[test]
 pub(super) fn restored_shell_links_exact_old_source_and_does_not_replay_consumed_checkpoint() {
     if !upgrade_fixture_in_fresh_process() {
@@ -3235,7 +3268,8 @@ pub(super) fn restored_shell_links_exact_old_source_and_does_not_replay_consumed
             assert!(
                 // This waits on the passwd shell's own startup in a fresh HOME.
                 prepare_started.elapsed() < Duration::from_secs(60),
-                "restored shell never became eligible after {prepare_attempts} preparation attempts"
+                "restored shell never became eligible after {prepare_attempts} preparation attempts; its session runs:\n{}",
+                session_processes(restored.holder_identity().unwrap().root.pid)
             );
             prepare_attempts += 1;
             let capability = {

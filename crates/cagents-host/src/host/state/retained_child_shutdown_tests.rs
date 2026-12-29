@@ -61,6 +61,7 @@ fn private_runtime_within(test: &str, limit: Duration) -> Option<PathBuf> {
         fs::create_dir(root.join(name)).unwrap();
         fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
     }
+    crate::test_fixture::settle_fish(&root.join("cache")).unwrap();
     let stdout = root.join("test.stdout");
     let stderr = root.join("test.stderr");
     let mut command = Command::new(std::env::current_exe().unwrap());
