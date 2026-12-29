@@ -403,6 +403,18 @@ class TimelineTest {
     }
 
     @Test
+    fun theLineCountsTheTimeWorkedAndNotTheWaitBetween() {
+        fun took(stopped: Long?, reported: Long = 160_000) = conversation(
+            user("Fix it").copy(at = 0), run("a").copy(at = 2_000), run("b").copy(at = 159_000), said("Fixed.").copy(at = stopped),
+            sent("All pass").copy(at = reported), run("c").copy(at = 165_000), said("All pass.").copy(at = 180_000), user("Thanks"),
+        ).filterIsInstance<TimelineRow.Worked>().single().tookMs
+        assertEquals(80_000, took(stopped = 60_000))
+        assertEquals(180_000, took(stopped = 60_000, reported = 50_000))
+        // Without the time the agent stopped, its wait can't be told from its work.
+        assertEquals(null, took(stopped = null))
+    }
+
+    @Test
     fun aStopStaysInViewAndAFailureIsCounted() {
         val stop = Item(id(), Role.System, ItemBody.Delivery(DeliveryKind.Notice, summary = "You stopped this turn"))
         val rows = conversation(user("Fix it"), sent("Hi"), run("a", ToolStatus.Failed), run("b"), stop, user("Again"))

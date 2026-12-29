@@ -444,6 +444,68 @@ fn what_another_agent_sends_folds_with_the_work_rather_than_ending_it() {
     assert!(rows(&runtime).contains(&"report".to_owned()));
 }
 
+/// Background work reports back after the agent answered, and it goes on:
+/// 60 seconds of work, a wait of 100, then 20 more.
+fn resumed() -> Vec<chat::Item> {
+    vec![
+        asked("p1", "Fix the flaky test", 0),
+        command("c1", chat::ToolStatus::Succeeded, 2_000),
+        command("c2", chat::ToolStatus::Succeeded, 3_000),
+        says("a1", "Fixed; the full run is still going.", 59_500),
+        report("report", "All pass.", 160_000),
+        command("c3", chat::ToolStatus::Succeeded, 165_000),
+        says("a2", "The full run passes too.", 180_000),
+        asked("p2", "Thanks", 300_000),
+    ]
+}
+
+fn first_line(items: &[chat::Item]) -> String {
+    let (runtime, _handle) = prepared_runtime_for_test(items);
+    worked_line(
+        runtime.turns[0]
+            .fold
+            .as_ref()
+            .unwrap()
+            .line
+            .as_ref()
+            .unwrap(),
+    )
+}
+
+#[test]
+fn the_line_counts_the_time_worked_and_not_the_wait_between() {
+    let mut items = resumed();
+    assert_eq!(first_line(&items), "Worked for 1m 20s · Ran 3 commands");
+    // A command left running is stamped when it ends, during the wait.
+    items[2].at = Some(159_000);
+    assert_eq!(first_line(&items), "Worked for 1m 20s · Ran 3 commands");
+    // One queued before the agent's last words were done waited on them.
+    items[4].started_at = Some(50_000);
+    assert_eq!(first_line(&items), "Worked for 3m · Ran 3 commands");
+}
+
+#[test]
+fn work_the_background_may_take_up_again_gives_no_time_yet() {
+    let mut items = resumed();
+    items[2] = command("c2", chat::ToolStatus::Waiting, 3_000);
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+}
+
+#[test]
+fn work_read_back_from_history_says_how_long_it_took() {
+    // A saved record has the one time, when it was written.
+    let mut items = resumed();
+    for item in &mut items {
+        item.started_at = None;
+    }
+    assert_eq!(first_line(&items), "Worked for 1m 20s · Ran 3 commands");
+    // Without the time the agent stopped, its wait can't be told from its
+    // work, so the line gives none.
+    items[3].at = None;
+    assert_eq!(first_line(&items), "Worked · Ran 3 commands");
+}
+
 fn report(id: &str, body: &str, at: u64) -> chat::Item {
     stamped(
         id,

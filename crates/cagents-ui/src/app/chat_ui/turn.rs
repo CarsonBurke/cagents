@@ -97,6 +97,8 @@ pub(super) struct Turn {
     /// reader set it to work again, such as a background command ending or a
     /// helper's report: what it said here ended a turn.
     pub(super) handed_back: bool,
+    /// When that set it to work again, which ends the wait after this group.
+    resumed_at: Option<u64>,
     /// Whether this group goes on with the work of the one before it, with
     /// nothing said between them: a command ran after that group's edits,
     /// so it stands beneath their cards.
@@ -184,8 +186,7 @@ pub(super) struct Fold {
 /// What a fold's line says of the work under it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct FoldLine {
-    /// From the prompt to the answer, or to the end of the work where there
-    /// is no answer; `None` without stamps for both.
+    /// How long the agent worked, see [`time_worked`].
     pub(super) worked: Option<u64>,
     /// The work counted by kind, as a group's line counts its steps: "Edited
     /// 2 files, ran 9 commands". Empty where the work was all narration.
@@ -282,6 +283,7 @@ impl Turn {
             newest_running: false,
             live: false,
             handed_back: false,
+            resumed_at: None,
             continues: false,
             writing: false,
             outcome: None,
@@ -1008,6 +1010,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
                 if state == Open::Spoke {
                     if let Some(turn) = turns.last_mut() {
                         turn.handed_back = !worked_on;
+                        turn.resumed_at = Span::of(item).start;
                     }
                     state = Open::Closed;
                 }
@@ -1151,6 +1154,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
                 && let Some(turn) = turns.last_mut()
             {
                 turn.handed_back = !worked_on;
+                turn.resumed_at = Span::of(item).start;
             }
             match turns.last_mut() {
                 Some(turn)
@@ -1605,8 +1609,8 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
             .rev()
             .find_map(|turn| turn.outcome)
             .filter(|outcome| matches!(outcome, ToolStatus::Stopped | ToolStatus::Ended));
-        let mut line = FoldLine {
-            worked: None,
+        let line = FoldLine {
+            worked: time_worked(folded, answer, items),
             summary: match work.as_slice() {
                 [] => String::new(),
                 steps => summarize_steps(steps, items, presented, failed + denied > 0, false)
@@ -1620,15 +1624,6 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
             denied,
             outcome,
         };
-        // From the prompt to the answer, or to the last of the work.
-        let end = answer
-            .and_then(|placed| Span::of(items[placed.index].borrow()).start)
-            .or_else(|| folded.iter().filter_map(|turn| turn.span.end).max());
-        line.worked = folded[0]
-            .span
-            .start
-            .zip(end)
-            .map(|(start, end)| end.saturating_sub(start));
         let mut line = Some(line);
         for (at, turn) in turns[pair[0]..=pair[0] + answering].iter_mut().enumerate() {
             turn.fold = Some(Fold {
@@ -1639,6 +1634,43 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
             });
         }
     }
+}
+
+/// How long the agent worked on `folded`, an exchange's groups up to its
+/// `answer`: from the prompt to the answer, or to the last of the work where
+/// there is none, less each wait between the agent ending a turn and
+/// something else, such as a background command ending, setting it to work
+/// again. `None` where a stamp that takes is missing, rather than a time that
+/// counts a wait as work or leaves work out.
+fn time_worked<T: Borrow<Item>>(
+    folded: &[Turn],
+    answer: Option<&Placed>,
+    items: &[T],
+) -> Option<u64> {
+    let span = |placed: &Placed| Span::of(items[placed.index].borrow());
+    let mut began = folded.first()?.span.start?;
+    let mut worked = 0;
+    let mut stretch = folded;
+    for (at, turn) in folded[..folded.len() - 1].iter().enumerate() {
+        if !turn.handed_back {
+            continue;
+        }
+        // Its words end the turn, not its span: a command it left running
+        // is stamped when it finishes, which can be what ended the wait.
+        let Some(words) = turn.prose.iter().rfind(|placed| placed.slot == Slot::Prose) else {
+            continue;
+        };
+        let ended = span(words).end?;
+        worked += ended.saturating_sub(began);
+        // What was queued for the agent can be older than its last words.
+        began = turn.resumed_at?.max(ended);
+        stretch = &folded[at + 1..];
+    }
+    let ended = match answer {
+        Some(answer) => span(answer).start,
+        None => stretch.iter().filter_map(|turn| turn.span.end).max(),
+    }?;
+    Some(worked + ended.saturating_sub(began))
 }
 
 /// Whether a helper may still be at work, as far as anything here knows:
