@@ -1407,15 +1407,30 @@ impl cosmic::Application for StartupError {
         &mut self.core
     }
 
+    // The title bar's button.
+    fn on_app_exit(&mut self) -> Option<StartupErrorMessage> {
+        Some(StartupErrorMessage::Close)
+    }
+
     fn on_close_requested(&self, _: iced::window::Id) -> Option<StartupErrorMessage> {
         Some(StartupErrorMessage::Close)
+    }
+
+    // The desktop's own ways to close a window, such as its shortcut.
+    fn subscription(&self) -> iced::Subscription<StartupErrorMessage> {
+        iced::window::close_requests().map(|_| StartupErrorMessage::Close)
     }
 
     fn update(&mut self, message: StartupErrorMessage) -> cosmic::app::Task<StartupErrorMessage> {
         match message {
             StartupErrorMessage::Close => {
                 self.closing = true;
-                iced::exit().map(cosmic::Action::App)
+                // The process ends once its window is gone and a check that
+                // still runs has finished. Exiting here would keep the window
+                // on screen until then.
+                self.core
+                    .main_window_id()
+                    .map_or_else(iced::exit, iced::window::close)
             }
             _ if self.closing => cosmic::app::Task::none(),
             // One more press while it was on its way.
@@ -1547,6 +1562,11 @@ impl cosmic::Application for StartupWait {
 
     fn on_close_requested(&self, _: iced::window::Id) -> Option<StartupWaitMessage> {
         Some(StartupWaitMessage::Hide)
+    }
+
+    // The desktop's own ways to close a window, such as its shortcut.
+    fn subscription(&self) -> iced::Subscription<StartupWaitMessage> {
+        iced::window::close_requests().map(|_| StartupWaitMessage::Hide)
     }
 
     fn update(&mut self, message: StartupWaitMessage) -> cosmic::app::Task<StartupWaitMessage> {
