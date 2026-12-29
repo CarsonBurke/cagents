@@ -232,6 +232,12 @@ where
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
+        // Measuring may parse the image, which a fixed size doesn't need.
+        if let (Length::Fixed(_), Length::Fixed(_)) = (self.width, self.height)
+        {
+            return layout::atomic(limits, self.width, self.height);
+        }
+
         // The raw w/h of the underlying image
         let Size { width, height } = renderer.measure_svg(&self.handle);
         let image_size = Size::new(width as f32, height as f32);
