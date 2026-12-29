@@ -1313,16 +1313,16 @@ a qualification runs the other jobs:
   code signature, version, launcher, bundled archive and installer. When GitHub has
   no Mac to give, it ends a job after about 15 minutes, so each part is asked of
   both `macos-15` and `macos-26`, and once more if neither comes; the first Mac to
-  start does the work. A job that got no Mac doesn't fail the run: its last job,
-  **outcome**, does when one that had a Mac failed. A run can therefore pass without
-  a package, if no Mac came. It refuses a commit that isn't on `main`. The app bundle uses macOS ad hoc code signing.
+  start does the work. GitHub marks a run failed if it had no machine for one of its
+  jobs, even when the other Mac built the part, and `continue-on-error` doesn't change
+  that. So go by the qualification, not by a red run of this workflow, which may have
+  its package. It refuses a commit that isn't on `main`. The app bundle uses macOS ad hoc code signing.
 - **files** has no signing secrets. It makes and checks the [file lists and
   pieces](#file-lists-and-pieces) of both platforms, then joins them and both
   platforms' files into the complete bundle a tag signs and publishes, and keeps it
   for three days. It waits for the Apple Silicon run, and fails if a job there that
   had a Mac failed. If the compiler rejected the code there, it fails at once and
-  cancels the rest of that run. After any other failure, rerun all jobs of that run
-  (`gh run rerun RUN_ID`, without `--failed`), then the failed ones of the
+  cancels the rest of that run. After any other failure, rerun that run's failed jobs, then those of the
   qualification. If there was no Mac to give, it warns, checks the files of the Linux
   archive alone, and keeps nothing: the run succeeds without a complete bundle, and
   the commit needs another. If you cancel a qualification, cancel its Apple Silicon
