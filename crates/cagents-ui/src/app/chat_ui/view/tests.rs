@@ -9587,6 +9587,40 @@ fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_eve
     assert_eq!(custom_menu.len(), ComposerStatusBarItem::ALL.len() + 2);
 }
 
+/// Every drawing asks for the branch, so it is looked up only for a bar that
+/// shows it.
+#[test]
+fn a_chats_place_names_its_worktrees_branch_only_where_the_bar_shows_it() {
+    use crate::model::{ProjectId, WorktreeId};
+    use crate::repository::RepositoryId;
+    use crate::sidebar::{SidebarProject, SidebarWorktree};
+
+    let (mut runtime, _handle) = furnished_runtime();
+    runtime.session.launch.recipe.working_directory = "/repo/.worktrees/fix/src".into();
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards.insert(
+        target.card,
+        crate::app::CardRuntime::Chat(Box::new(runtime)),
+    );
+    let row = |path: &str, branch: &str| {
+        SidebarWorktree::from_durable(WorktreeId::new(), path.into(), Some(branch.into()))
+    };
+    *app.sidebar_model.projects = vec![SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "repo".into(),
+        "/repo/.git".into(),
+        vec![row("/repo", "main"), row("/repo/.worktrees/fix", "fix")],
+        vec![],
+    )];
+    for (shown, branch) in [(false, None), (true, Some("fix"))] {
+        app.settings.composer_status_bar.branch = shown;
+        let place = app.chat_place(app.chat_runtime(target).unwrap());
+        assert_eq!(place.branch.as_deref(), branch);
+    }
+}
+
 /// Under a split pane's width the model is still named, in the room the
 /// account's ring, the permission mode and the context ring leave it, and its
 /// name is the first thing cut.
