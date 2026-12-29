@@ -5207,24 +5207,44 @@ fn a_row_grows_with_why_its_worktree_was_kept() {
     assert!(long[1] > even[1] + 20.0, "{long:?}");
 }
 
-/// A row is before the person where the list has it in view.
+/// A row tells of a failed deletion where the list has it in view, with room
+/// beneath for the row to grow in.
 #[test]
-fn the_list_shows_a_worktree_whose_row_is_in_view() {
+fn the_list_shows_a_failed_deletion_whose_row_is_in_view() {
     let items = (1..=9)
         .map(|n| branch("atlas", &format!("b{n}"), &format!("Branch {n}"), n))
         .collect();
     let mut state = viewing(board(&["atlas"], items), Vec::new());
-    let (first, last) = (Path::new("/trees/atlas-b1"), Path::new("/trees/atlas-b9"));
-    let three = list::height_of(&[Line::Row(0), Line::Row(1), Line::Row(2)]);
-    test_support::scrolled(&state, 0.0, three);
-    assert!(state.shows_worktree(first) && !state.shows_worktree(last));
-    assert!(!state.shows_worktree(Path::new("/trees/elsewhere")));
+    let [first, second, last] = ["b1", "b2", "b9"].map(|name| format!("/trees/atlas-{name}"));
+    let shows = |state: &State, tree: &str| state.shows_failed_deletion(Path::new(tree));
+    let one = list::height_of(&[Line::Row(0)]);
+    let two = list::height_of(&[Line::Row(0), Line::Row(1)]);
+    let room = list::failure_growth();
+    test_support::scrolled(&state, 0.0, two + room);
+    assert!(shows(&state, &first) && shows(&state, &second) && !shows(&state, &last));
+    assert!(!shows(&state, "/trees/elsewhere"));
+    // At the bottom edge, why it failed would be under it.
+    test_support::scrolled(&state, 0.0, two);
+    assert!(shows(&state, &first) && !shows(&state, &second));
     let all = list::height_of(&state.lines);
-    test_support::scrolled(&state, all - three, three);
-    assert!(!state.shows_worktree(first) && state.shows_worktree(last));
-    state.update(Action::Query("Branch 1".to_owned()));
-    test_support::scrolled(&state, 0.0, three);
-    assert!(state.shows_worktree(first) && !state.shows_worktree(last));
+    test_support::scrolled(&state, all - one, one + room);
+    assert!(!shows(&state, &first) && shows(&state, &last));
+
+    // A row that grew pushes those beneath it out of view.
+    let failure = RowDeletion::Failed {
+        reason: "What’s in the worktree changed after you confirmed. "
+            .repeat(8)
+            .into(),
+        can_keep: true,
+        review: true,
+    };
+    state.set_deletions(HashMap::from([(first.clone().into(), failure)]));
+    test_support::scrolled(&state, 0.0, two + room);
+    assert!(!shows(&state, &second));
+
+    state.update(Action::Query("Branch 2".to_owned()));
+    test_support::scrolled(&state, 0.0, two + room);
+    assert!(!shows(&state, &first) && shows(&state, &second));
 }
 
 fn agent(id: u128, provider: Option<Provider>, title: Option<&str>) -> work::Session {

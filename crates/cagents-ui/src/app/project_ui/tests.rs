@@ -4521,18 +4521,34 @@ fn a_failed_deletion_is_told_by_its_row_where_that_shows() {
     app.candidates_ui = list::viewing(list::board(&["atlas"], vec![item]), Vec::new());
 
     let target = app.project_target(project, Some(linked.id)).unwrap();
-    let mut told = |view: f32, focused: bool, reason: &str| {
+    let id = linked.id;
+    app.project_ui
+        .fail_deleting(project, id, linked.path.clone());
+    // A screen reader hears the sentence whether or not a notice shows it.
+    let told = |app: &mut Cagents, view: f32, focused: bool, reason: &str| {
         list::scrolled(&app.candidates_ui, 0.0, view);
         app.refresh_ui.focused = focused;
         app.status = None;
         app.say_deletion_stopped(&target, &Failure::retry(reason));
+        let notice = deletion_notice(&target, &Failure::retry(reason)).message;
+        let said = app.project_ui.failure_said();
+        assert_eq!(said, app.status.is_none().then_some(notice));
         app.status.is_some()
     };
-    assert!(!told(700.0, true, "fatal: cannot remove"));
-    assert!(told(0.0, true, "fatal: cannot remove"), "out of view");
-    assert!(told(700.0, false, "fatal: cannot remove"), "nobody looks");
+    let reason = "fatal: cannot remove";
+    assert!(told(&mut app, 0.0, true, reason), "out of view");
+    assert!(told(&mut app, 700.0, false, reason), "nobody looks");
     let saved = "It changed. The unsaved work is saved in refs/cagents/snapshots/1-ab.";
-    assert!(told(700.0, true, saved));
+    assert!(told(&mut app, 700.0, true, saved));
+    assert!(!told(&mut app, 700.0, true, reason));
+
+    // Trying again takes the words back, so the same failure is heard again.
+    let deletion = app.project_ui.deletions.get_mut(&id).unwrap();
+    let failure = deletion.failure.take();
+    assert_eq!(app.project_ui.failure_said(), None);
+    app.project_ui.deletions.get_mut(&id).unwrap().failure = failure;
+    app.dismiss_failed_worktree_deletion(id);
+    assert_eq!(app.project_ui.failure_said(), None);
 }
 
 /// A failed deletion the user decides to live with is put away from its

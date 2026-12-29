@@ -42,6 +42,11 @@ home's name and SYSTEM_LABELS each provider's own login's. It edits the
 fixture's accounts.toml under its lock, as every window does, so
 `cagents ls` lists them by name rather than by key alone.
 
+    website-scene.py omp-record ROOT
+
+gives Oh My Pi a usage record without any use in it, as after its install, so
+`cagents account list` has no note that there is none.
+
     website-scene.py automation ROOT PROJECT NAME
 
 prints one of the scene's saved automations in PROJECT as the JSON definition
@@ -82,6 +87,7 @@ import fcntl
 import json
 import re
 import os
+import sqlite3
 import subprocess
 import time
 import tomllib
@@ -584,10 +590,24 @@ def automation(root, project, name):
         "session_mode": "fresh", "precheck": None}))
 
 
+def omp_record(root):
+    home = require_fixture_home("HOME", Path(root) / "home")
+    path = home / ".omp" / "agent" / "agent.db"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    database = sqlite3.connect(path)
+    database.execute(
+        "CREATE TABLE IF NOT EXISTS usage_history (recorded_at INTEGER, provider TEXT, account_key TEXT,"
+        " limit_id TEXT, used_fraction REAL)")
+    database.commit()
+    database.close()
+
+
 def main():
     match sys.argv[1:]:
         case ["homes", root]:
             homes(root)
+        case ["omp-record", root]:
+            omp_record(root)
         case ["regression-turn", root, worktree]:
             regression_turn(root, worktree)
         case ["busy", root]:

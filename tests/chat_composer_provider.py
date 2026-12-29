@@ -448,7 +448,7 @@ esac
         asked = [frame["request"] for frame in output if frame.get("type") == "control_request"]
         self.assertEqual([request["tool_name"] for request in asked], ["ExitPlanMode"] * 3)
         self.assertTrue(all(request["requires_user_interaction"] for request in asked))
-        plan = self.config / "plans" / "fixture-plan.md"
+        plan = self.config / "plans" / "plan.md"
         self.assertEqual(asked[0]["input"], {"plan": "# Plan\n\n1. Edit\n", "planFilePath": str(plan)})
         # Keeping it planning revises the plan with what was asked for.
         self.assertEqual(asked[2]["input"]["plan"], "# Plan\n\n1. Edit\n\n## Revised\n\nSmaller steps\n")

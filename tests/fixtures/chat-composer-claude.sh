@@ -493,7 +493,7 @@ long_history_turn() {
 # revises the plan in the same turn, with what was asked for, and proposes it
 # again; the turn's result lists each plan kept in planning as a denial.
 plan_file=$config/fixture-plan.md
-plan_path=$config/plans/fixture-plan.md
+plan_path=
 plan_round=0
 plan_denials='[]'
 plan_turn() {
@@ -508,6 +508,8 @@ plan_turn() {
         emit_record "$(jq -cn --arg turn "$turn" --arg tool "$tool" '{type:"user",uuid:("fixture-plan-entered-"+$turn),tool_use_result:{message:"Entered plan mode. You should now focus on exploring the codebase and designing an implementation approach."},message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:"Entered plan mode. You should now focus on exploring the codebase and designing an implementation approach.\n\nIn plan mode, you should:\n1. Thoroughly explore the codebase to understand existing patterns\n2. Identify similar features and architectural approaches\n3. Consider multiple approaches and their trade-offs\n4. Use AskUserQuestion if you need to clarify the approach\n5. Design a concrete implementation strategy\n6. When ready, use ExitPlanMode to present your plan for approval\n\nRemember: DO NOT write or edit any files yet. This is a read-only exploration and planning phase."}]}}')"
     fi
     mkdir -p "$config/plans"
+    # Named after its heading.
+    plan_path=$config/plans/$(jq -Rrn '[inputs | select(startswith("# "))][0] // "plan" | ascii_downcase | gsub("[^a-z0-9]+"; "-") | gsub("^-|-$"; "")' "$plan_file").md
     cp "$plan_file" "$plan_path"
     emit_record "$(jq -cn --arg turn "$turn" '{type:"assistant",uuid:("fixture-plan-intro-"+$turn),message:{id:("fixture-plan-intro-"+$turn),role:"assistant",content:[{type:"text",text:"I have looked through the code and have a plan."}]}}')"
     tool=fixture-plan-write-$turn

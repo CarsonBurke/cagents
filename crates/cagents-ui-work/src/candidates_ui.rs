@@ -727,6 +727,8 @@ pub struct State {
     reading: Option<Instant>,
     /// How far down the list is and how tall its view, which it notes.
     scroll: Cell<(f32, f32)>,
+    /// Where the list last drew its rows, which it notes, by their keys.
+    row_places: crate::ui_controls::RowPlaces,
     /// The open menu: its opener's identity.
     menu: Option<&'static str>,
     cursor: Option<Cursor>,
@@ -960,9 +962,9 @@ impl State {
     }
 
     /// Whether the list, where it is on screen, shows the row of the work in
-    /// `worktree`: not folded away, filtered out, scrolled past or under a
-    /// page.
-    pub fn shows_worktree(&self, worktree: &Path) -> bool {
+    /// `worktree` with room for why it couldn't be deleted: not folded away,
+    /// filtered out, scrolled past, at the bottom edge or under a page.
+    pub fn shows_failed_deletion(&self, worktree: &Path) -> bool {
         if self.page.is_some() || !self.ready() {
             return false;
         }
@@ -974,9 +976,13 @@ impl State {
         let Some(line) = self.lines.iter().position(is_it) else {
             return false;
         };
+        // A row that isn't built is far from view.
+        let Some((row_top, row_bottom)) = self.row_places.borrow().get(&self.keys[line]).copied()
+        else {
+            return false;
+        };
         let (top, view) = self.scroll.get();
-        let bottom = list::height_of(&self.lines[..=line]);
-        bottom - list::height_of(&self.lines[line..=line]) >= top && bottom <= top + view
+        row_top >= top && row_bottom + list::failure_growth() <= top + view
     }
 
     /// The rows folded under `fold` that selecting it selects: those whose
