@@ -342,7 +342,8 @@ second, and the UI and WindowServer each spent about half a core on frames
 the display never showed. X11 and Windows windows take the same path.
 
 `frame_pacing` now decides how a window's frames wait. Wayland and the web
-keep the immediate request. Everywhere else, including macOS, X11 and
+keep the immediate request, but for what follows on
+[Wayland](#a-key-goes-ahead-on-wayland). Everywhere else, including macOS, X11 and
 Windows, the window's `Pacer` admits at most one frame per refresh on a grid
 of the display's refresh intervals, plus one more for input and one more again for its answer.
 Every redraw a window asks for (animation frames, timed widget redraws,
@@ -374,6 +375,24 @@ drawable's acquire block the UI thread for most of a refresh.
 `window::State::update` returns whether a theme change must redraw the
 window instead of asking winit directly. Remove this backport when the
 pinned dependency paces frames itself.
+
+## A key goes ahead on Wayland
+
+winit holds a Wayland window's redraws until the compositor calls back for the
+last frame presented, which it does once that frame is shown. While a spinner
+turns, there is nearly always such a frame, so a key's frame started at the next
+refresh and was shown at the one after.
+
+The compositor shows the last frame it was given, so a frame for a key, IME text
+or a click, and one more for its answer, now start at once and take the place of
+the one not shown yet. `PlatformPacer` counts them as the `Pacer` does, up to
+two in a refresh. A scroll, drag or resize still waits: its events come about as
+often as the display refreshes, and would have every refresh drawn twice.
+Hovering and content wait as before, and so does everything where presenting
+waits for the display, as OpenGL does, and in popups, menus and dialogs, whose
+surfaces the shell opens itself. winit-wayland's
+`WindowExtWayland::request_redraw_ahead` is ours, and so has to stay when either
+crate is updated.
 
 ## One interface per frame
 

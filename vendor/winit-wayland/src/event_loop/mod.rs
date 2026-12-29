@@ -502,12 +502,14 @@ impl EventLoop {
                 let mut window =
                     state.windows.get_mut().get_mut(window_id).unwrap().lock().unwrap();
 
-                if window.frame_callback_state() == FrameCallbackState::Requested {
+                let ahead = window_requests.get(window_id).unwrap().take_redraw_ahead();
+                if window.frame_callback_state() != FrameCallbackState::Requested {
+                    // Reset the frame callbacks state.
+                    window.frame_callback_reset();
+                } else if !ahead {
                     return None;
                 }
 
-                // Reset the frame callbacks state.
-                window.frame_callback_reset();
                 let mut redraw_requested =
                     window_requests.get(window_id).unwrap().take_redraw_requested();
 
