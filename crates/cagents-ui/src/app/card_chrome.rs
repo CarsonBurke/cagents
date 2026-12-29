@@ -284,6 +284,30 @@ impl Cagents {
         // must not show the last binding for a frame.
         projection_stage!("pane_inspectors", self.sync_pane_inspectors());
         projection_stage!("pull_request_inspector", self.sync_pull_request_inspector());
+        let source_control = self.project_source_control();
+        // `view` cannot rebuild the chrome cache itself, so refresh it here.
+        let chrome = projection_stage!("chrome", self.sync_chrome());
+        // The open palette lists panes by their chrome's titles.
+        projection_stage!("palette", self.refresh_palette());
+        let terminal_probes =
+            projection_stage!("transcript_probes", self.terminal_transcript_probes());
+        // Another project shown, or a review or the workspace switcher closed.
+        let approval =
+            projection_stage!("automation_requests", self.read_owed_automation_requests());
+        Task::batch([
+            protections,
+            worktree_owners,
+            source_control,
+            chrome,
+            terminal_probes,
+            approval,
+        ])
+    }
+
+    /// Binds the Changes and Files panel to the work it is to show, starts
+    /// what its rows still have to read, and has Git watch for the rest.
+    /// No other stage of the full projection reads the panel's rows.
+    pub(super) fn project_source_control(&mut self) -> Task<Message> {
         let binding = projection_stage!("source_control", self.rebind_source_control());
         // Interest follows the new binding and its reset section disclosures.
         let git = projection_stage!("git_interest", self.refresh_git_interest());
@@ -306,24 +330,7 @@ impl Cagents {
                 });
             self.sidebar_state.select_file(&source.key, selected);
         }
-        // `view` cannot rebuild the chrome cache itself, so refresh it here.
-        let chrome = projection_stage!("chrome", self.sync_chrome());
-        // The open palette lists panes by their chrome's titles.
-        projection_stage!("palette", self.refresh_palette());
-        let terminal_probes =
-            projection_stage!("transcript_probes", self.terminal_transcript_probes());
-        // Another project shown, or a review or the workspace switcher closed.
-        let approval =
-            projection_stage!("automation_requests", self.read_owed_automation_requests());
-        Task::batch([
-            protections,
-            worktree_owners,
-            binding,
-            chrome,
-            terminal_probes,
-            approval,
-            git,
-        ])
+        Task::batch([binding, git])
     }
 
     /// Builds chrome for cards that appeared or were renamed, drops entries for

@@ -3784,52 +3784,28 @@ impl Cagents {
                 request,
                 result,
             } => {
-                let read = key.clone();
-                let answered = result.is_ok();
-                let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
-                let loaded = self.source_control_loaded(key, request, result);
-                if loaded.is_break() {
-                    self.drop_unread_review(&read);
-                }
-                let loaded = handled!(loaded);
-                let found = if answered {
-                    self.find_lost_discards(&read)
-                } else {
-                    Task::none()
-                };
-                let (stashes, kept) = if changed {
-                    (self.load_stashes(&read), self.find_kept_discards(&read))
-                } else {
-                    (Task::none(), Task::none())
-                };
-                let reviewed = self.review_read_changes(&read);
-                Task::batch([loaded, found, stashes, kept, reviewed])
+                let (task, reach) = handled!(self.take_source_read(
+                    source_control_ui::SourceReader::Panel,
+                    key,
+                    request,
+                    result,
+                ));
+                projection = reach;
+                task
             }
             Message::SecondarySourceControlLoaded {
                 key,
                 request,
                 result,
             } => {
-                let read = key.clone();
-                let answered = result.is_ok();
-                let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
-                let loaded = self.secondary_source_control_loaded(key, request, result);
-                if loaded.is_break() {
-                    self.drop_unread_review(&read);
-                }
-                let loaded = handled!(loaded);
-                let found = if answered {
-                    self.find_lost_discards(&read)
-                } else {
-                    Task::none()
-                };
-                let (stashes, kept) = if changed {
-                    (self.load_stashes(&read), self.find_kept_discards(&read))
-                } else {
-                    (Task::none(), Task::none())
-                };
-                let reviewed = self.review_read_changes(&read);
-                Task::batch([loaded, found, stashes, kept, reviewed])
+                let (task, reach) = handled!(self.take_source_read(
+                    source_control_ui::SourceReader::Beside,
+                    key,
+                    request,
+                    result,
+                ));
+                projection = reach;
+                task
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,
@@ -4174,6 +4150,9 @@ impl Cagents {
                 self.reconcile_notice_popup(),
                 projection_stage!("transcript_probes", self.terminal_transcript_probes()),
             ]),
+            Projection::SourceControl => {
+                Task::batch([self.reconcile_notice_popup(), self.project_source_control()])
+            }
             // Panning and resizing the workspace move no label, selected
             // worktree or repository binding. A frame can end an animation
             // that releases a pane, so its worktree protection is kept.

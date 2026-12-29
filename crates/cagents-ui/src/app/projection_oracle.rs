@@ -486,6 +486,8 @@ impl Cagents {
                     )
                     | Message::QuickChat(_)
                     | Message::PullRequestUi(pull_request_ui::Action::Conversation(_))
+                    | Message::SourceControlLoaded { .. }
+                    | Message::SecondarySourceControlLoaded { .. }
                     | Message::ResumeConversation(
                         resume_ui::Action::Query(_)
                             | resume_ui::Action::Reach(_)

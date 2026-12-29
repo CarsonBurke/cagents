@@ -12389,6 +12389,16 @@ mod repository_clone_navigation {
         work_elsewhere(&mut app);
         assert!(app.inspector_sources.entries.contains_key(&key));
         assert_eq!(position(&app, card), "1/2");
+        // A read that finds the worktree's row as it was is the diff's alone.
+        drop(app.secondary_source_snapshot_task(key.clone()));
+        let projected = terminal_output_tests::projections();
+        drop(app.update(Message::SecondarySourceControlLoaded {
+            key: key.clone(),
+            request: app.inspector_sources.entries[&key].generation,
+            result: Ok(SourceControlRead::Unchanged { digest: None }),
+        }));
+        assert_eq!(terminal_output_tests::projections(), projected);
+        assert_eq!(position(&app, card), "1/2");
         let task = app.step_review_file(card, true);
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);

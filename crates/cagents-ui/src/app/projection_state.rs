@@ -38,6 +38,10 @@ pub(super) enum Projection {
     /// Nothing but the probe stage reads probes, and that stage starts the
     /// probes now due.
     TranscriptProbes,
+    /// Only what the Changes and Files panel lists was read again. `view`
+    /// draws it, and only the source control stages read it, to start the
+    /// reads it now owes.
+    SourceControl,
     /// Anything else, including every user action.
     Full,
 }
@@ -50,6 +54,7 @@ impl Projection {
             Self::Chrome => "Chrome",
             Self::ScopedChrome(_) => "ScopedChrome",
             Self::TranscriptProbes => "TranscriptProbes",
+            Self::SourceControl => "SourceControl",
             Self::Full => "Full",
         }
     }
