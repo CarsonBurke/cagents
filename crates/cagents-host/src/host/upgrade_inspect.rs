@@ -1626,6 +1626,9 @@ fn darwin_codex_writer(
     let pids = crate::process::table::list(uid)
         .map_err(|error| format!("Cannot enumerate processes: {error}"))?;
     let mut uncertainty = None;
+    // One bound for the whole census, however many processes are exiting.
+    let patience = Instant::now() + starting_patience();
+    let patience = deadline.map_or(patience, |deadline| deadline.min(patience));
     for pid in pids
         .into_iter()
         .filter(|&pid| pid > 1 && pid != std::process::id())
@@ -1634,10 +1637,11 @@ fn darwin_codex_writer(
             check_deadline(deadline)?;
         }
         let observation = observe_darwin_codex_process(deadline, || {
-            let Some(program) = crate::process::inspect_account_program(pid, uid, |executable| {
-                let name = executable.file_name().unwrap_or_default();
-                named_codex_writer(name) || codex_interpreter(name)
-            })?
+            let Some(program) =
+                crate::process::inspect_account_program(pid, uid, patience, |executable| {
+                    let name = executable.file_name().unwrap_or_default();
+                    named_codex_writer(name) || codex_interpreter(name)
+                })?
             else {
                 return Ok(None);
             };
@@ -1681,12 +1685,13 @@ fn observe_darwin_codex_process(
     let result = observe();
     if result
         .as_ref()
-        .is_err_and(|error| error.raw_os_error() == Some(libc::EIO))
+        .is_err_and(|error| matches!(error.raw_os_error(), Some(libc::EIO | libc::EINVAL)))
         && deadline.is_none_or(|deadline| {
             deadline.saturating_duration_since(Instant::now()) > STARTING_RETRY
         })
     {
-        // XNU can fail to copy the argument stack while a process changes.
+        // XNU can fail to copy the argument stack while a process changes, and
+        // answers EINVAL for one whose new task it hasn't opened to others yet.
         // Only another observation can establish unrelatedness or exit.
         std::thread::sleep(STARTING_RETRY);
         if deadline.is_none_or(|deadline| Instant::now() < deadline) {

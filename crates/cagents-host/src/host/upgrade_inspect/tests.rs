@@ -7,36 +7,31 @@ use crate::{
 
 #[cfg(target_os = "macos")]
 #[test]
-fn darwin_process_io_error_gets_one_fresh_observation() {
-    let mut calls = 0;
-    let result = observe_darwin_codex_process(None, || {
-        calls += 1;
-        if calls == 1 {
-            Err(io::Error::from_raw_os_error(libc::EIO))
-        } else {
-            Ok(None)
+fn darwin_process_read_error_gets_one_fresh_observation() {
+    for code in [libc::EIO, libc::EINVAL] {
+        let mut calls = 0;
+        let result = observe_darwin_codex_process(None, || {
+            calls += 1;
+            if calls == 1 {
+                Err(io::Error::from_raw_os_error(code))
+            } else {
+                Ok(None)
+            }
+        });
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(calls, 2);
+
+        for (deadline, expected) in [(None, 2), (Some(Instant::now()), 1)] {
+            calls = 0;
+            let error = observe_darwin_codex_process(deadline, || {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(code))
+            })
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert_eq!(calls, expected);
         }
-    });
-    assert_eq!(result.unwrap(), None);
-    assert_eq!(calls, 2);
-
-    calls = 0;
-    let error = observe_darwin_codex_process(None, || {
-        calls += 1;
-        Err(io::Error::from_raw_os_error(libc::EIO))
-    })
-    .unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(libc::EIO));
-    assert_eq!(calls, 2);
-
-    calls = 0;
-    let error = observe_darwin_codex_process(Some(Instant::now()), || {
-        calls += 1;
-        Err(io::Error::from_raw_os_error(libc::EIO))
-    })
-    .unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(libc::EIO));
-    assert_eq!(calls, 1);
+    }
 }
 
 #[cfg(target_os = "macos")]

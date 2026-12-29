@@ -1,6 +1,8 @@
 //! Bounded synchronous process execution shared by UI services and daemon workers.
 
 pub mod clock;
+#[cfg(any(all(target_os = "macos", feature = "host"), test))]
+pub mod ending;
 pub mod identity;
 mod image;
 #[cfg(target_os = "macos")]
@@ -104,33 +106,46 @@ pub struct AccountProgram {
 
 /// Observe a census candidate, reading arguments if the executable could
 /// match or its path is unreadable. Both reads refer to the same pinned PID.
+/// A candidate that can't be read because it is exiting is waited for until
+/// `deadline`, and is none once it has ended.
 ///
 /// # Errors
 ///
 /// Returns the underlying error if the candidate might still run and cannot
-/// be pinned or its needed arguments cannot be read.
+/// be pinned or its needed arguments cannot be read, and `TimedOut` if it was
+/// still exiting at the deadline.
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub fn inspect_account_program(
     pid: u32,
     uid: u32,
+    deadline: Instant,
     candidate_image: impl FnOnce(&Path) -> bool,
 ) -> io::Result<Option<AccountProgram>> {
     use crate::pinned_process::PinnedProcess;
+    use ending::Stage;
 
     let number = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
+    // `None` if the process that could not be read has ended. A pid names
+    // nothing else until its process is reaped, so an end seen here is that
+    // process's, or that of one which took its pid after it.
+    let unread = |error| match table::stage_by(number, deadline) {
+        Ok(Stage::Ended) => Ok(None),
+        Ok(Stage::Exiting) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "it is still exiting",
+        )),
+        Ok(Stage::Running) | Err(_) => Err(error),
+    };
     let pinned = match PinnedProcess::open(pid) {
         Ok(pinned) => pinned,
         Err(error) => {
             // A failed start-time read or pin cannot exclude a live writer.
-            // The short BSD record can still settle a zombie or a PID that
-            // no longer belongs to this account, without needing its image.
-            match table::short_bsd_info(number) {
-                Ok(row) if row.pbsi_status == libc::SZOMB || row.pbsi_uid != uid => {
-                    return Ok(None);
-                }
-                Err(probe) if probe.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
-                _ => return Err(error),
+            // The short BSD record can still settle an ended process or a PID
+            // that no longer belongs to this account, without its image.
+            if table::short_bsd_info(number).is_ok_and(|row| row.pbsi_uid != uid) {
+                return Ok(None);
             }
+            return unread(error);
         }
     };
     let executable = pinned.executable();
@@ -144,7 +159,15 @@ pub fn inspect_account_program(
     if pinned.exited()? {
         return Ok(None);
     }
-    let arguments = arguments?;
+    let arguments = match arguments {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            let ended = unread(error);
+            // The pin remembers the end even if another process now runs
+            // under the pid.
+            return if pinned.exited()? { Ok(None) } else { ended };
+        }
+    };
     Ok(Some(AccountProgram {
         pid: number,
         start: pinned.started_ticks(),
