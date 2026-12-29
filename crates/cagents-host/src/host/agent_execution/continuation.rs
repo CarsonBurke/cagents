@@ -83,7 +83,7 @@ mod automation;
 pub(in crate::host) mod network;
 mod waits;
 pub(in crate::host) use crate::chat::failure::SETTINGS_ON_THE_WAY;
-pub(in crate::host) use automation::{Routed, may_bill, route};
+pub(in crate::host) use automation::{Routed, kept, route};
 use waits::{After, Begin, Followed};
 pub(super) use waits::{chats_out_of_usage, out_of_usage};
 pub(in crate::host) use waits::{
@@ -3079,7 +3079,7 @@ impl<'a> Attempt<'a> {
         if let Some(carried) = carried_queue {
             self.wait.session = started.clone();
             self.wait.on = Some(choice.account.id());
-            self.went_on(&choice.account, choice.left, choice.score);
+            self.went_on(&choice.account, choice.left, choice.score, given);
             // Save where the conversation moved before submitting the carried
             // queue so the registry never stays pointing at the closed source.
             let sent = match self.save_arrival() {
@@ -3139,7 +3139,7 @@ impl<'a> Attempt<'a> {
         self.wait.session = started.clone();
         self.wait.on = Some(choice.account.id());
         self.wait.unsaid = Some(unsaid);
-        self.went_on(&choice.account, choice.left, choice.score);
+        self.went_on(&choice.account, choice.left, choice.score, given);
         // Saved before it is asked, so that whoever asks it later says so too.
         let asked = match self.save_arrival() {
             Ok(true) => self.ask(&started, given, prompt, false),

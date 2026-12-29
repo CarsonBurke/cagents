@@ -43,6 +43,8 @@ pub(in crate::host) struct Prepared<'a> {
     pub place: &'a Path,
     pub session: Session,
     pub routing: Option<&'a RoutingDecision>,
+    /// As [`RunSummary::unlisted`].
+    pub unlisted: Option<&'a str>,
     pub continued_in_background: bool,
     pub remember_project: Option<&'a GitHubRepoKey>,
     pub existing_ceilings: &'a [StatedCeiling],
@@ -71,6 +73,8 @@ struct Record {
     project: PathBuf,
     session: Session,
     routing: Option<RoutingDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unlisted: Option<String>,
     existing_ceilings: Vec<StatedCeiling>,
 }
 
@@ -391,6 +395,7 @@ pub(super) fn record_run_in(
         project: prepared.project.to_owned(),
         session: prepared.session,
         routing: prepared.routing.cloned(),
+        unlisted: prepared.unlisted.map(str::to_owned),
         existing_ceilings: prepared.existing_ceilings.to_vec(),
     };
     let origin_json = encode(origin)?;
@@ -683,6 +688,7 @@ impl Record {
             state,
             waits,
             slots,
+            unlisted: self.unlisted,
         }
     }
 }

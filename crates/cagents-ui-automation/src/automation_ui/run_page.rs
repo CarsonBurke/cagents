@@ -53,6 +53,11 @@ impl State {
             && let Some(on) = firing.describe_account(|id| self.account_name(id))
         {
             page.push(said_of_account(firing, crate::design::caption(on).into()));
+            page.extend(
+                firing
+                    .unlisted()
+                    .map(|note| crate::design::caption(note).into()),
+            );
         }
         page.extend(self.run_reasons(run));
         page.extend(self.run_prompt(run));
@@ -169,6 +174,11 @@ impl State {
             && let Some(on) = firing.describe_account(|id| self.account_name(id))
         {
             reasons.push(said_of_account(firing, crate::design::body(on).into()));
+            reasons.extend(
+                firing
+                    .unlisted()
+                    .map(|note| crate::design::caption(note).into()),
+            );
         }
         if firing.waits_for().is_some()
             && !firing.trigger.follows_enabled()

@@ -81,6 +81,7 @@ fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
             reason,
             instead_of: None,
             billed: Some(true),
+            unlisted: Some("Codex doesn't list high effort.".into()),
         };
         let firing = Firing {
             account: Some(used),
@@ -92,6 +93,14 @@ fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
         assert_eq!(described.as_deref(), Some(says));
         let saved = serde_json::to_string(&firing).unwrap();
         assert_eq!(serde_json::from_str::<Firing>(&saved).unwrap(), firing);
+        // One saved before there was such a note has none.
+        let mut before = serde_json::to_value(&firing).unwrap();
+        before["account"]
+            .as_object_mut()
+            .unwrap()
+            .remove("unlisted");
+        let before: Firing = serde_json::from_value(before).unwrap();
+        assert_eq!((before.unlisted(), before.id), (None, firing.id));
         let sent = postcard::to_allocvec(&firing).unwrap();
         assert_eq!(sent, postcard::to_allocvec(&without).unwrap());
         assert_eq!(postcard::from_bytes::<Firing>(&sent).unwrap(), without);
@@ -193,6 +202,7 @@ fn a_run_says_in_one_sentence_which_account_it_went_to_and_why() {
                     because,
                 }),
                 billed: None,
+                unlisted: None,
             }),
             ..counted_wire_firing()
         };

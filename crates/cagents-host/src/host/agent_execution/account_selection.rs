@@ -895,6 +895,20 @@ impl AccountSelection {
             .filter(|catalog| catalog.is_current(self.now))
     }
 
+    /// What to say of a run on `account` that names a `model` or `effort` its
+    /// list lacks, as is said of a new agent.
+    pub(in crate::host) fn unlisted(
+        &self,
+        account: &Account,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Option<String> {
+        // Without a model there is no list of efforts to compare with.
+        model?;
+        let catalog = self.catalog(account);
+        super::starting::unlisted_by(catalog.as_ref(), account.provider, model, effort)
+    }
+
     /// What each account's history says about its work, read only once
     /// routing compares accounts or counts an agent about to start.
     fn learned(&self) -> &Evidence {

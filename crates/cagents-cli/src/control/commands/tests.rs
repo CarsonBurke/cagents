@@ -116,6 +116,7 @@ fn accepted(id: Uuid, state: State) -> Run {
             state,
             waits: None,
             slots: None,
+            unlisted: None,
         },
         execution: agent_execution::Run {
             id: run,
@@ -1431,4 +1432,33 @@ fn command_history_and_run_report_slot_and_agent_waits() {
         "{}",
         output.human
     );
+}
+
+/// Which account takes a run is often only known once it is accepted, so that
+/// is where the one who asked for it reads that its effort isn't listed there.
+#[test]
+fn a_run_says_when_its_account_does_not_list_its_effort() {
+    const NOTE: &str = "Codex doesn't list high effort for gpt, so the agent may run at another. It lists: low, medium.";
+    let id = Uuid::from_u128(12);
+    let started = accepted(id, State::Accepted).summary;
+    let run = |unlisted: Option<&str>| {
+        let mut summary = started.clone();
+        summary.unlisted = unlisted.map(Into::into);
+        execute_with(
+            arguments(&["run", &id.to_string(), "--revision", "4"]),
+            |_| Ok("/work".into()),
+            |_, _| {
+                Ok(Response::Run(Box::new(RunOutcome::Started(
+                    summary.clone(),
+                ))))
+            },
+        )
+        .unwrap()
+    };
+    let noted = run(Some(NOTE));
+    assert_eq!(noted.human.matches(NOTE).count(), 1, "{}", noted.human);
+    assert_eq!(noted.data["run"]["unlisted"], NOTE);
+    let plain = run(None);
+    assert_eq!(noted.human, format!("{}\n{NOTE}", plain.human));
+    assert!(plain.data["run"].get("unlisted").is_none());
 }

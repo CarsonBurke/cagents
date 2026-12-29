@@ -108,6 +108,7 @@ impl Fixture {
                 place: &self.project,
                 session: Session::Background,
                 routing: Some(&route),
+                unlisted: Some("Claude Code doesn't list high effort."),
                 continued_in_background: true,
                 remember_project: resolved.repository.as_ref(),
                 existing_ceilings: &[],
@@ -175,6 +176,10 @@ fn retries_and_duplicate_aliases_keep_their_first_run_after_settlement_and_remov
     assert_eq!(summary.id, id);
     assert_eq!(summary.session, Session::Background);
     assert_eq!(summary.routing.unwrap().account.as_str(), "claude/system");
+    assert_eq!(
+        summary.unlisted.as_deref(),
+        Some("Claude Code doesn't list high effort.")
+    );
     assert_eq!(summary.provenance.command, fixture.command);
     assert_eq!(summary.provenance.revision, 1);
     assert_eq!(summary.input, first.input);
@@ -319,16 +324,17 @@ fn history_and_exact_replay_accept_records_without_new_routing_fields() {
     let mut request = fixture.request();
     let user = Origin::User;
     let accepted = fixture.submit(&user, &request, 10).unwrap();
-    let RunOutcome::ContinuedInBackground(expected) = accepted.outcome else {
+    let RunOutcome::ContinuedInBackground(mut expected) = accepted.outcome else {
         panic!("expected a background run");
     };
+    expected.unlisted = None;
     fixture
         .registry
         .db
         .execute(
             "UPDATE command_runs SET record=json_remove(
                  record, '$.routing.effort', '$.routing.variant_index',
-                 '$.routing.window', '$.routing.refused'
+                 '$.routing.window', '$.routing.refused', '$.unlisted'
              ) WHERE run=?1",
             [expected.id.to_string()],
         )
@@ -558,6 +564,7 @@ fn an_existing_agents_queued_run_keeps_the_permission_ceilings_for_dispatch() {
         place: &fixture.project,
         session: Session::Foreground,
         routing: None,
+        unlisted: None,
         continued_in_background: false,
         remember_project: None,
         existing_ceilings: &ceilings,
@@ -791,6 +798,7 @@ fn a_command_runs_in_each_worktree_and_numbers_agents_of_one_name() {
                     place,
                     session: Session::Background,
                     routing: None,
+                    unlisted: None,
                     continued_in_background: false,
                     remember_project: None,
                     existing_ceilings: &[],

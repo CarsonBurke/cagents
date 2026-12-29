@@ -4474,9 +4474,14 @@ pub(crate) enum AccountRoute {
     /// One that can take the work, and why this one.
     On(RunAccount),
     /// The run is for the agent the automation keeps, which is on this
-    /// account; and whether each use of that may be billed, by what is known
-    /// now.
-    Kept(crate::account::AccountId, Option<bool>),
+    /// account, and what is known now of its use there.
+    Kept {
+        account: crate::account::AccountId,
+        /// As [`RunAccount::billed`].
+        billed: Option<bool>,
+        /// As [`RunAccount::unlisted`].
+        unlisted: Option<String>,
+    },
     /// None can take the work now. The firing waits, or fails saying
     /// `refusal` where its work is of no use later.
     Wait { wait: AccountWait, refusal: String },
@@ -4829,20 +4834,23 @@ fn accept_firing(
             firing.account = match route {
                 AccountRoute::On(on) if creates_agent => Some(on.clone()),
                 _ if creates_agent => None,
-                _ => accepted
-                    .agent
-                    .spec
-                    .account
-                    .clone()
-                    .map(|account| RunAccount {
-                        billed: match route {
-                            AccountRoute::Kept(on, billed) if *on == account => *billed,
-                            _ => None,
-                        },
+                _ => accepted.agent.spec.account.clone().map(|account| {
+                    let (billed, unlisted) = match route {
+                        AccountRoute::Kept {
+                            account: on,
+                            billed,
+                            unlisted,
+                        } if *on == account => (*billed, unlisted.clone()),
+                        _ => (None, None),
+                    };
+                    RunAccount {
                         account,
                         reason: AccountReason::SameAgent,
                         instead_of: None,
-                    }),
+                        billed,
+                        unlisted,
+                    }
+                }),
             };
             firing.state = FiringState::Accepted;
             firing.diagnostic = waited.then(|| SLOT_WAITED.into());

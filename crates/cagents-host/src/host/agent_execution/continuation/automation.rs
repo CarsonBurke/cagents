@@ -23,7 +23,7 @@ use crate::{
         routing::{CapacityScore, Selected},
     },
     agent::Provider,
-    agent_execution::{Accepted, HostedSession},
+    agent_execution::{Accepted, HostedSession, Spec},
     automations::{
         AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CONNECTION, AWAITING_SIGN_IN,
         AWAITING_USAGE, AccountReason, Definition, LeftAccount, LeftBecause, RunAccount, When,
@@ -212,17 +212,32 @@ fn waits_for_plans(
     began.is_some_and(|began| now() < after(began, probe::ROUTING_TIMEOUT))
 }
 
-/// Whether each use of `account`, which an automation's kept agent is on, may
-/// be billed, by its last reading.
-pub(in crate::host) fn may_bill(
-    host: &SharedHost,
-    provider: Provider,
-    account: &AccountId,
-) -> Result<Option<bool>, String> {
-    let accounts = AccountSelection::current(host)?;
-    Ok(accounts
-        .account(provider, account)
-        .and_then(|account| accounts.may_bill(&account)))
+/// The route of a run in the agent an automation keeps, which has `spec` and
+/// is on `account`, by what was last read of that.
+pub(in crate::host) fn kept(host: &SharedHost, spec: &Spec, account: AccountId) -> AccountRoute {
+    let known = AccountSelection::current(host).map(|accounts| {
+        accounts
+            .account(spec.provider, &account)
+            .map_or((None, None), |account| {
+                (
+                    accounts.may_bill(&account),
+                    accounts.unlisted(
+                        &account,
+                        spec.model.as_deref(),
+                        spec.reasoning_effort.as_deref(),
+                    ),
+                )
+            })
+    });
+    let (billed, unlisted) = known.unwrap_or_else(|error| {
+        tracing::warn!(%account, %error, "cannot read the account of an automation's agent");
+        (None, None)
+    });
+    AccountRoute::Kept {
+        account,
+        billed,
+        unlisted,
+    }
 }
 
 /// The account a new run of an automation starts on, reserved for it until
@@ -281,6 +296,7 @@ pub(in crate::host) fn route(
             },
             instead_of,
             billed: accounts.may_bill(&selected.account),
+            unlisted: accounts.unlisted(&selected.account, model, effort),
         });
         let reservation = routing.reserve(
             &selected.account,
@@ -739,8 +755,15 @@ impl Attempt<'_> {
     }
 
     /// Has the firing of an automation's run say that the run went on under
-    /// `account` once it `left` another.
-    pub(super) fn went_on(&self, account: &Account, left: AccountId, score: Option<CapacityScore>) {
+    /// `account`, with the settings it is `given` there, once it `left`
+    /// another.
+    pub(super) fn went_on(
+        &self,
+        account: &Account,
+        left: AccountId,
+        score: Option<CapacityScore>,
+        given: &Kept,
+    ) {
         let (Some(run), Some(automation)) = (self.wait.run, self.wait.automation) else {
             return;
         };
@@ -755,6 +778,11 @@ impl Attempt<'_> {
             }),
             // Work moves only to a plan by itself.
             billed: Some(false),
+            unlisted: AccountSelection::current(self.host)
+                .ok()
+                .and_then(|accounts| {
+                    accounts.unlisted(account, given.model.as_deref(), given.reasoning.as_deref())
+                }),
         };
         if let Err(error) = with_registry(self.host, |registry| {
             registry.automation_run_went_on(run, on)

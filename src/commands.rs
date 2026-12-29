@@ -506,6 +506,10 @@ pub struct RunSummary {
     /// slots right now. Carried in JSON only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slots: Option<agent_execution::concurrency::SlotOccupancy>,
+    /// What is said of the run's model or effort where the account it went to
+    /// didn't list that. Carried in JSON only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlisted: Option<String>,
 }
 
 /// The layout the numbered protocol recorded. Postcard is positional, so
@@ -529,6 +533,8 @@ struct BaselineRunSummary {
     waits: Option<RunWait>,
     #[serde(skip)]
     slots: Option<agent_execution::concurrency::SlotOccupancy>,
+    #[serde(skip)]
+    unlisted: Option<String>,
 }
 
 impl Serialize for RunSummary {
@@ -967,17 +973,20 @@ mod tests {
             state: agent_execution::State::Accepted,
             waits: Some(RunWait::Slot),
             slots: Some(occupancy),
+            unlisted: Some("Codex doesn't list high effort.".into()),
         };
         let json = serde_json::to_string(&summary).unwrap();
         assert_eq!(serde_json::from_str::<RunSummary>(&json).unwrap(), summary);
 
-        // Older JSON without `waits` or `slots` deserializes cleanly.
+        // Older JSON without these deserializes cleanly.
         let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
         legacy.as_object_mut().unwrap().remove("waits");
         legacy.as_object_mut().unwrap().remove("slots");
+        legacy.as_object_mut().unwrap().remove("unlisted");
         let parsed: RunSummary = serde_json::from_value(legacy).unwrap();
         assert_eq!(parsed.waits, None);
         assert_eq!(parsed.slots, None);
+        assert_eq!(parsed.unlisted, None);
 
         // Unknown wait reasons from a newer daemon decode as `RunWait::Other`.
         let mut future: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -990,6 +999,7 @@ mod tests {
         let decoded: RunSummary = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.waits, None);
         assert_eq!(decoded.slots, None);
+        assert_eq!(decoded.unlisted, None);
         assert_eq!(decoded.id, summary.id);
         assert_eq!(decoded.state, summary.state);
     }

@@ -476,6 +476,7 @@ fn run(subject: Option<crate::commands::Subject>, input: Option<&str>) -> RunSum
         state: crate::agent_execution::State::Succeeded,
         waits: None,
         slots: None,
+        unlisted: None,
     }
 }
 
@@ -569,7 +570,10 @@ fn permissions_are_chosen_by_name_and_a_saved_one_is_kept() {
     assert!(choices.contains(&"acceptEdits".to_owned()));
     let mode = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
-        draft.definition(&state.models).unwrap().variants[0]
+        draft
+            .definition(&state.models, &state.accounts)
+            .unwrap()
+            .variants[0]
             .permission_mode
             .clone()
     };
@@ -608,7 +612,7 @@ fn a_command_form_asks_for_the_models_of_each_agent() {
     let (offered, _, selected) = launch.model_options(&[], |id| id.into());
     assert_eq!(offered, ["Default", "some-model", "Another model…"]);
     assert_eq!(selected, 1);
-    let kept = draft.definition(&state.models).unwrap();
+    let kept = draft.definition(&state.models, &state.accounts).unwrap();
     assert_eq!(kept.variants, saved.definition.variants);
 }
 
@@ -636,7 +640,7 @@ fn editing_effort(model: Option<&str>, effort: Option<&str>) -> State {
 fn drafted_effort(state: &State) -> Result<Option<String>, String> {
     let draft = state.draft.as_ref().unwrap();
     draft
-        .definition(&state.models)
+        .definition(&state.models, &state.accounts)
         .map(|definition| definition.variants[0].reasoning_effort.clone())
 }
 
@@ -685,6 +689,92 @@ fn a_command_keeps_its_saved_effort_on_the_same_accounts() {
     let mut state = editing_effort(None, Some("high"));
     state.update(Action::VariantModel(0, ModelChoice::Default));
     assert_eq!(drafted_effort(&state), Ok(Some("high".into())));
+}
+
+/// A command moved to other accounts keeps its effort only where each of them
+/// lists it, whatever its provider listed last. The refusal names the account,
+/// and only what they all offer can be chosen.
+#[test]
+fn a_moved_command_checks_its_effort_on_each_chosen_account() {
+    let mut state = editing_effort(Some("listed"), Some("high"));
+    let account = |key: u128, label: &str| AccountChoice {
+        id: format!("claude/{}", Uuid::from_u128(key)).parse().unwrap(),
+        label: label.into(),
+        provider: Provider::Claude,
+        new_chats: false,
+    };
+    let [work, home, new] = [account(1, "Work"), account(2, "Home"), account(3, "New")];
+    state.accounts = vec![work.clone(), home.clone(), new.clone()];
+    let mut models = state.models.clone();
+    let lists = |efforts: &[&str]| {
+        vec![crate::chat::Model {
+            id: "listed".into(),
+            label: "Listed".into(),
+            reasoning: efforts.iter().map(|effort| (*effort).into()).collect(),
+        }]
+    };
+    models.latest = BTreeMap::from([(Provider::Claude, lists(&["low", "high"]))]);
+    models.accounts = BTreeMap::from([
+        (work.id.clone(), lists(&["low", "medium", "high"])),
+        (home.id.clone(), lists(&["medium", "low"])),
+    ]);
+    state.set_models(models);
+    state.models_to_read();
+    state.update(Action::Automatic(false));
+    for account in [&work, &home, &new] {
+        state.update(Action::PinAccount(account.id.clone(), true));
+    }
+    let asked: Vec<_> = state
+        .models_to_read()
+        .into_iter()
+        .filter_map(|(_, account)| account)
+        .collect();
+    assert_eq!(asked, [work.id.clone(), home.id.clone(), new.id.clone()]);
+    assert_eq!(
+        drafted_effort(&state).unwrap_err(),
+        "Listed doesn’t offer High effort on Home. Choose another, or Default."
+    );
+    let offered = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        let accounts = draft.accounts(Provider::Claude);
+        let models = state.models.shared(Provider::Claude, &accounts);
+        draft.variants[0].launch.efforts(&models)
+    };
+    assert_eq!(offered(&state), ["low", "medium", "high"], "it is saved so");
+    state.update(Action::VariantEffort(0, Some("low".into())));
+    assert_eq!(offered(&state), ["low", "medium"]);
+    assert_eq!(drafted_effort(&state), Ok(Some("low".into())));
+
+    // One whose list isn't known refuses nothing beside one that takes it.
+    state.update(Action::VariantEffort(0, Some("high".into())));
+    state.update(Action::PinAccount(home.id, false));
+    assert_eq!(drafted_effort(&state), Ok(Some("high".into())));
+}
+
+/// Its account may not list a run's effort, which its row says in full.
+#[test]
+fn a_past_run_says_when_its_account_did_not_list_its_effort() {
+    const NOTE: &str = "Codex doesn't list high effort for gpt, so the agent may run at another. It lists: low, medium.";
+    let mut noted = run(None, None);
+    noted.unlisted = Some(NOTE.into());
+    let mut state = State::default();
+    let effect = state.update(Action::Select(Uuid::from_u128(7)));
+    let history = reply(
+        &mut state,
+        effect,
+        Response::Command(Box::new(command("Review", 3))),
+    );
+    reply(
+        &mut state,
+        history,
+        Response::History(vec![noted, run(None, None)]),
+    );
+    let said = texts(&state, 900.0);
+    assert_eq!(
+        said.iter().filter(|text| *text == NOTE).count(),
+        1,
+        "{said:?}"
+    );
 }
 
 #[test]

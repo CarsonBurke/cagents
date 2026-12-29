@@ -288,6 +288,42 @@ impl Fixture {
         cache.store_account(account, entry).unwrap();
     }
 
+    /// `account` was read just now, and offers Opus at `efforts`.
+    fn lists_opus_at(&self, account: &Account, efforts: &[&str]) {
+        let catalog = crate::account::cache::Catalog {
+            models: vec![chat::Model {
+                id: "opus".into(),
+                label: "Opus".into(),
+                reasoning: efforts.iter().map(|effort| (*effort).into()).collect(),
+            }],
+            observed_at: service::now().unwrap(),
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        };
+        Cache::installation()
+            .unwrap()
+            .store_account_catalog(
+                &account.cache_key().unwrap(),
+                account.provider,
+                None,
+                crate::account::observations::CatalogObservation {
+                    probed: true,
+                    ..catalog.into()
+                },
+            )
+            .unwrap();
+    }
+
+    /// An automation that runs Opus at high effort, in one agent throughout.
+    fn at_high_effort(&self) -> Automation {
+        let mut definition = self.automation.definition.clone();
+        definition.name = "High effort".into();
+        definition.session_mode = SessionMode::Reuse;
+        definition.agent.model = Some("opus".into());
+        definition.agent.reasoning_effort = Some("high".into());
+        service::create(&self.host, definition).unwrap()
+    }
+
     /// The account the reader is still to be told to sign in to.
     fn untold(&self) -> Option<Untold> {
         let registry = self.handle.0.registry.lock().unwrap();
@@ -535,6 +571,7 @@ fn a_new_run_starts_on_an_account_with_room() {
             reason: AccountReason::Default,
             instead_of: None,
             billed: Some(false),
+            unlisted: None,
         })
     );
     assert_eq!(fixture.ended(&firing).state, State::Succeeded);
@@ -1344,7 +1381,7 @@ fn a_run_that_leaves_its_chat_starts_on_an_account_with_room() {
             .route(&fixture.host, automation.id, None, None, false)
             .route
     };
-    assert!(matches!(route(), AccountRoute::Kept(on, _) if on == default.id()));
+    assert!(matches!(route(), AccountRoute::Kept { account, .. } if account == default.id()));
 
     let agent = fixture.saved(&firing).agent.unwrap();
     {
@@ -1920,4 +1957,56 @@ fn a_scheduled_run_whose_directory_is_gone_leaves_nothing_behind() {
         .query_row("SELECT count(*) FROM agents", [], |row| row.get(0))
         .unwrap();
     assert_eq!(agents, 0);
+}
+
+const HIGH_UNLISTED: &str = "Claude Code doesn't list high effort for opus, so the agent may run at another. It lists: low, medium.";
+
+/// Under Auto the account is only known once the run has it. So its record
+/// says when that doesn't list its effort, in a new agent and in the one the
+/// automation keeps.
+#[test]
+fn a_run_says_when_its_account_does_not_list_its_effort() {
+    if isolated("host::automations::broker::account_tests::a_run_says_when_its_account_does_not_list_its_effort").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let Accounts { default, .. } = &fixture.accounts;
+    fixture.lists_opus_at(default, &["low", "medium"]);
+    let automation = fixture.at_high_effort();
+    let run = || {
+        let automation = {
+            let registry = fixture.handle.0.registry.lock().unwrap();
+            registry.automation(automation.id).unwrap()
+        };
+        let firing = fixture.fire_of(&automation);
+        fixture.ended(&firing);
+        fixture.let_go(&automation);
+        fixture.saved(&firing).account.unwrap()
+    };
+    let on = run();
+    assert_eq!(on.reason, AccountReason::Default);
+    assert_eq!(on.unlisted.as_deref(), Some(HIGH_UNLISTED));
+    let on = run();
+    assert_eq!(on.reason, AccountReason::SameAgent);
+    assert_eq!(on.unlisted.as_deref(), Some(HIGH_UNLISTED));
+    fixture.lists_opus_at(default, &["low", "medium", "high"]);
+    assert_eq!(run().unlisted, None);
+}
+
+/// A run that goes on under another account says it of that one.
+#[test]
+fn a_run_that_moved_says_when_its_new_account_does_not_list_its_effort() {
+    if isolated("host::automations::broker::account_tests::a_run_that_moved_says_when_its_new_account_does_not_list_its_effort").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("USAGE_LIMIT");
+    let Accounts { default, other, .. } = &fixture.accounts;
+    fixture.lists_opus_at(default, &["low", "medium", "high"]);
+    fixture.lists_opus_at(other, &["low", "medium"]);
+    fixture.keeps_history();
+    let firing = fixture.fire_of(&fixture.at_high_effort());
+    fixture.assert_went_on(&firing);
+    let on = fixture.saved(&firing).account.unwrap();
+    assert_eq!(on.account, other.id());
+    assert_eq!(on.unlisted.as_deref(), Some(HIGH_UNLISTED));
 }

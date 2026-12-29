@@ -73,6 +73,7 @@ mod tests {
             state: State::Accepted,
             waits: None,
             slots: None,
+            unlisted: None,
         };
         let session = TerminalId::new();
         let pending = RunOutcome::AwaitingConfirmation(summary.clone());

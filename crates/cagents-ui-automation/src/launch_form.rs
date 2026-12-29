@@ -34,6 +34,36 @@ impl Models {
             .unwrap_or_default()
     }
 
+    /// What `provider` offers to runs that may go to any of `accounts`, by
+    /// those whose own list is known: a model has the efforts that every one
+    /// listing it has.
+    pub fn shared(&self, provider: Provider, accounts: &[&AccountId]) -> Cow<'_, [Model]> {
+        let mut lists = accounts
+            .iter()
+            .filter_map(|account| self.accounts.get(*account))
+            .map(Vec::as_slice);
+        let Some(first) = lists.next() else {
+            return Cow::Borrowed(self.of(provider, None));
+        };
+        let mut shared = Cow::Borrowed(first);
+        for list in lists {
+            for model in shared.to_mut() {
+                if let Some(listed) = list.iter().find(|listed| listed.id == model.id) {
+                    model
+                        .reasoning
+                        .retain(|effort| listed.reasoning.contains(effort));
+                }
+            }
+            let added: Vec<_> = list
+                .iter()
+                .filter(|listed| !shared.iter().any(|model| model.id == listed.id))
+                .cloned()
+                .collect();
+            shared.to_mut().extend(added);
+        }
+        shared
+    }
+
     /// What a chat calls `provider`'s `model`: as any list has it, or by its
     /// ID.
     pub fn label<'a>(&'a self, provider: Provider, model: &'a str) -> Cow<'a, str> {
@@ -327,8 +357,9 @@ impl ModelSelection {
     /// not offer, by name. A typed model's efforts are the provider's to
     /// check, and what was saved before stays as it is on the account it was
     /// saved for. On another, `moved`, an effort it doesn't offer would run as
-    /// a lower one or be refused, by its provider.
-    pub fn check(&self, models: &[Model], moved: bool) -> Result<(), String> {
+    /// a lower one or be refused, by its provider. The `models` are those of
+    /// the account called `on`, where a run may go to several.
+    pub fn check(&self, models: &[Model], moved: bool, on: Option<&str>) -> Result<(), String> {
         if self.custom && self.model.trim().is_empty() {
             return Err("Enter the model’s ID, or choose a model from the list".into());
         }
@@ -341,9 +372,11 @@ impl ModelSelection {
         }
         match (self.listed(models), &self.effort) {
             (Some(model), Some(effort)) if !model.reasoning.contains(effort) => Err(format!(
-                "{} doesn’t offer {} effort. Choose {}Default.",
+                "{} doesn’t offer {} effort{}. Choose {}Default.",
                 model.label,
                 effort_label(effort),
+                on.map(|account| format!(" on {account}"))
+                    .unwrap_or_default(),
                 if model.reasoning.is_empty() {
                     ""
                 } else {
@@ -443,7 +476,7 @@ impl ModelSelection {
     /// into where it is typed.
     pub fn model_picker<'a, Message: Clone + 'static>(
         &'a self,
-        models: &'a [Model],
+        models: &[Model],
         named: impl Fn(&'a str) -> Cow<'a, str>,
         choose: impl Fn(ModelChoice) -> Message + Send + Sync + 'static,
         typed: impl Fn(String) -> Message + 'static,
@@ -462,7 +495,7 @@ impl ModelSelection {
     /// [`Self::effort_select`] as a form's row.
     pub fn effort_picker<'a, Message: Clone + 'static>(
         &'a self,
-        models: &'a [Model],
+        models: &[Model],
         choose: impl Fn(Option<String>) -> Message + Send + Sync + 'static,
     ) -> Option<Element<'a, Message>> {
         Some(row("Reasoning effort", self.effort_select(models, choose)?))
