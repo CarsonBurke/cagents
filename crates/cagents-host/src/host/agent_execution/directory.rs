@@ -830,7 +830,11 @@ pub(in crate::host) fn named(projects: &[ModelProject], name: &Path) -> Result<P
             projects.len(),
             projects
                 .iter()
-                .map(|project| project.repository.display().to_string())
+                .map(|project| {
+                    crate::workspace_model::primary_checkout(&project.repository)
+                        .display()
+                        .to_string()
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
@@ -1393,6 +1397,21 @@ fn session_scopes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_two_projects_share_is_refused_with_their_folders() {
+        let project = |repository: &str, ordinal| ModelProject {
+            kind: Default::default(),
+            repository: repository.into(),
+            name: "app".into(),
+            ordinal,
+        };
+        let projects = [project("/a/app/.git", 1), project("/b/app/.git", 2)];
+        assert_eq!(
+            named(&projects, Path::new("App")).unwrap_err(),
+            "2 open projects are named App; pass one's path: /a/app, /b/app"
+        );
+    }
 
     /// An account as [`super::super::account_info::Accounts::of`] reports
     /// it at `now`: windows, staleness and all, from one usage reading.

@@ -2693,6 +2693,11 @@ fn project_close_refuses_to_take_channels_with_it_unconfirmed() {
     );
     assert_eq!(error.kind, "confirmation");
     assert!(
+        error.message.starts_with("closing `/repo` "),
+        "the project is named by its folder, not its .git: {}",
+        error.message
+    );
+    assert!(
         error.message.contains(&doomed.to_string()),
         "the refusal names the channels rather than counting them: {}",
         error.message

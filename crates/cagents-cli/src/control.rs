@@ -4073,7 +4073,7 @@ fn remove_project(
                 kind: "confirmation",
                 message: format!(
                     "closing `{}` {}; pass --yes to confirm:\n{}",
-                    repository.display(),
+                    format::project_folder(&repository).display(),
                     effects.join(" and "),
                     listed.join("\n"),
                 ),
