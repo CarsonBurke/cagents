@@ -43,7 +43,21 @@ pub(super) struct FormDevices {
     /// What was chosen in the form before the window went, until the devices
     /// are read.
     left: Option<UnsentDevices>,
+    /// What [`Self::left`] comes to where the devices can't be read.
+    unread: Unread,
     row: Option<DevicesRow>,
+}
+
+/// Devices chosen in a form that can't be saved, because none could be read.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Unread {
+    /// They are still to be.
+    #[default]
+    Kept,
+    /// The person was told, and that saving again goes on without them.
+    Told,
+    /// They saved again.
+    Dropped,
 }
 
 impl FormDevices {
@@ -395,6 +409,11 @@ impl Draft {
         row.choice()
     }
 
+    /// Whether it was saved without the devices chosen in it.
+    pub(super) fn dropped_devices(&self) -> bool {
+        self.devices.unread == Unread::Dropped
+    }
+
     /// Whether devices were chosen in the form that aren't saved.
     pub(super) fn changes_devices(&self) -> bool {
         self.offers_devices() && self.devices.unsent().is_some()
@@ -467,6 +486,7 @@ impl State {
     pub(super) fn read_devices_again(&mut self) {
         if let Some(draft) = &mut self.draft {
             draft.devices.failure = None;
+            draft.devices.unread = Unread::Kept;
             draft.devices.asked = false;
         }
     }
@@ -511,17 +531,27 @@ impl State {
 
     /// Keeps the form, once the bot is saved, where the devices chosen in it
     /// before the window went can't be saved because none are read yet. Whether
-    /// it did.
+    /// it did. Where they can't be read, saving again goes on without them.
     pub(super) fn keeps_unread_devices(&mut self) -> bool {
-        let unread = self.draft.as_ref().is_some_and(|draft| {
+        let Some(draft) = self.draft.as_mut().filter(|draft| {
             draft.offers_devices() && draft.devices.row.is_none() && draft.devices.left.is_some()
-        });
-        if !unread || self.show_saved().is_none() {
+        }) else {
+            return false;
+        };
+        let devices = &mut draft.devices;
+        let why = devices.failure.clone();
+        if why.is_some() {
+            if devices.unread == Unread::Told {
+                devices.unread = Unread::Dropped;
+                return false;
+            }
+            devices.unread = Unread::Told;
+        }
+        if self.show_saved().is_none() {
             return false;
         }
-        let devices = self.draft.as_ref().map(|draft| &draft.devices);
-        let why = devices.and_then(|devices| devices.failure.clone());
-        self.say_devices_unsaved(why.as_deref());
+        let goes_on = why.is_some();
+        self.say_devices_unsaved(why.as_deref(), goes_on);
         true
     }
 
@@ -536,13 +566,21 @@ impl State {
         Some(id)
     }
 
-    fn say_devices_unsaved(&mut self, why: Option<&str>) {
+    /// `goes_on` if saving again leaves the devices as they were.
+    fn say_devices_unsaved(&mut self, why: Option<&str>, goes_on: bool) {
         let off = self.selected.as_ref().is_some_and(|saved| !saved.enabled);
-        let next = match &self.draft {
+        let next = match (&self.draft, goes_on) {
             // One that was on has only Save, which turns it on again.
-            Some(draft) if off && draft.enabled => "Save again to turn it on.",
-            Some(draft) if off && draft.enables => "Save and enable again to turn it on.",
-            _ => "Save again.",
+            (Some(draft), false) if off && draft.enabled => "Save again to turn it on.",
+            (Some(draft), true) if off && draft.enabled => {
+                "Save again to turn it on with the devices it had."
+            }
+            (Some(draft), false) if off && draft.enables => "Save and enable again to turn it on.",
+            (Some(draft), true) if off && draft.enables => {
+                "Save and enable again to turn it on with the devices it had."
+            }
+            (_, false) => "Save again.",
+            (_, true) => "Save again to keep the devices it had.",
         };
         let mut error = format!("Saved, but its devices weren’t. {next}");
         if let Some(why) = why {
@@ -563,7 +601,7 @@ impl State {
         }
         self.pending = None;
         if let Err(why) = result {
-            self.say_devices_unsaved(Some(&why));
+            self.say_devices_unsaved(Some(&why), false);
             return None;
         }
         let form = self.draft.take();

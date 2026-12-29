@@ -376,7 +376,7 @@ fn devices_that_were_not_saved_say_what_turns_the_bot_on() {
         saved.enabled = stays_on;
         state.selected = Some(saved);
         state.draft.as_mut().unwrap().enables = press;
-        state.say_devices_unsaved(None);
+        state.say_devices_unsaved(None, false);
         state.error.unwrap()
     };
     let says = |next| format!("Saved, but its devices weren’t. {next}");
@@ -499,10 +499,14 @@ fn ticks_that_came_back_are_not_dropped_by_an_early_save() {
         again.pending = Some((again.sequence, Pending::Save));
         saved.revision += 1;
         assert!(received(&mut again, &saved).is_none());
-        let why = if failed { "\nNo answer" } else { "" };
+        let next = if failed {
+            "Save again to keep the devices it had.\nNo answer"
+        } else {
+            "Save again."
+        };
         assert_eq!(
             again.error,
-            Some(format!("Saved, but its devices weren’t. Save again.{why}"))
+            Some(format!("Saved, but its devices weren’t. {next}"))
         );
         assert!(again.notice.is_none() && again.draft_dirty());
         // They are read again, and there to be saved.
@@ -511,4 +515,56 @@ fn ticks_that_came_back_are_not_dropped_by_an_early_save() {
         let kept = again.draft.as_ref().unwrap().devices_choice().unwrap();
         assert_eq!(kept.devices, ["laptop", "office"]);
     }
+}
+
+/// A form whose ticks came back while the devices can't be read is finished by
+/// saving again, as it said: the bot is on with the devices it had.
+#[test]
+fn ticks_that_cannot_be_read_do_not_hold_the_bot_back() {
+    let (mut state, mut saved) = form();
+    choose(&mut state, &["office"]);
+    let unsent = state.unsent();
+    let mut again = State {
+        selected: Some(saved.clone()),
+        ..State::default()
+    };
+    again.restore_unsent(unsent);
+    again.update(super::super::Action::Edit);
+    let fails = |state: &mut State| {
+        let read = state.devices_to_read().expect("they are read again");
+        state.update(super::super::Action::DevicesRead {
+            form: read.form,
+            result: Arc::new(Err("Couldn't read your devices.\nNo answer".into())),
+        });
+    };
+    fails(&mut again);
+    // The save paused it.
+    saved.enabled = false;
+    let save = |state: &mut State, saved: &mut Automation| {
+        saved.revision += 1;
+        state.pending = Some((state.sequence, Pending::Save));
+        received(state, saved)
+    };
+    assert!(save(&mut again, &mut saved).is_none());
+    let error = again.error.clone().unwrap();
+    assert!(
+        error.contains("Save again to turn it on with the devices it had."),
+        "{error}"
+    );
+    fails(&mut again);
+    let Some(Effect::Request {
+        request: super::super::Request::SetEnabled { enabled: true, .. },
+        ..
+    }) = save(&mut again, &mut saved)
+    else {
+        panic!("it is turned on: {:?}", again.error);
+    };
+    assert!(!again.has_draft());
+    saved.enabled = true;
+    saved.revision += 1;
+    received(&mut again, &saved);
+    assert_eq!(
+        again.notice.as_deref(),
+        Some("Saved. Your choice of devices wasn’t applied.")
+    );
 }
