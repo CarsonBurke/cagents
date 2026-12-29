@@ -6,7 +6,7 @@
 //! prompts no automation here covers, and holds a decision to what one here is
 //! held to: the prompt must still wait, unchanged, in a session answering isn't
 //! turned off for; the answer must be one an automation may give; and a yes
-//! needs the person to have written nothing there since the first look.
+//! needs the person to have written nothing there since it was first offered.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -59,8 +59,7 @@ const PACE: Duration = Duration::from_secs(1);
 
 struct Looked {
     id: Uuid,
-    /// How often the person had written in its session just before an
-    /// automation was first told of it, on this look or an earlier one.
+    /// How often the person had written in its session as it was first offered.
     written: u64,
 }
 
@@ -454,7 +453,17 @@ impl<'a> Asker<'a> {
             let now = super::now().map_err(internal)?;
             #[cfg(test)]
             offers.reads.fetch_add(1, Ordering::Relaxed);
-            let waiting = waiting(&offered(self.host, registry, now).map_err(internal)?);
+            let written = self.host.services().written();
+            let before = written.before_look();
+            let offered = offered(self.host, registry, now).map_err(internal)?;
+            let prompts = offered
+                .iter()
+                .map(|((session, _), request)| (*session, request));
+            // Before any waits its turn there.
+            written
+                .seen(self.host, registry, prompts, &before, now)
+                .map_err(internal)?;
+            let waiting = waiting(&offered);
             if seen != Some(waiting.seen.as_str()) {
                 return Ok(Reply::Waiting(waiting));
             }
@@ -491,7 +500,7 @@ impl<'a> Asker<'a> {
         let now = super::now().map_err(internal)?;
         let written = self.host.services().written();
         let written = written
-            .sending(self.host, registry, key.0, &request, now)
+            .sending(registry, key.0, &request, now)
             .map_err(internal)?;
         let Some(context) = context(self.host, key.0, &request) else {
             return Ok(Reply::Gone);

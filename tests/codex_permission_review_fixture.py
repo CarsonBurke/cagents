@@ -27,7 +27,7 @@ def rust_string(path, name):
 
 def instructions():
     """What the Permission reviewer's conversation is told: its default prompt."""
-    return rust_string("src/automations/builtin.rs", "REVIEWER_PROMPT_V3")
+    return rust_string("src/automations/builtin.rs", "REVIEWER_PROMPT_V4")
 
 
 def reply_format():

@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// Why a prompt an automation granted is left for the person.
-pub(super) const WROTE: &str = "You wrote in the session while it was deciding";
+pub(super) const WROTE: &str = "You wrote in the session while this waited";
 
 /// Whether a session can be waiting on prompts someone may answer.
 pub(super) fn answerable(handle: &chat::runtime::Handle) -> bool {
@@ -190,7 +190,7 @@ impl Kept {
 ///   session. `still_on` says so, asked here right before the send. An answer
 ///   it stops is withdrawn.
 /// - For a yes, the person wrote nothing in the session since they had
-///   `written` so often, when an automation was first told of the prompt.
+///   `written` so often, when the prompt was first an automation's to decide.
 ///   Otherwise the prompt is left for them.
 ///
 /// No lock is held over the send, so a switch acknowledged before that check

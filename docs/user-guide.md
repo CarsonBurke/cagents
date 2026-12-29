@@ -2099,7 +2099,8 @@ don't apply in this chat: put what should hold there in the prompt.
 
 Up to 0.2.24 cagents added rules of its own after the prompt, which you couldn't see.
 An automation you wrote or edited before then now has them at the end of its prompt,
-to change or delete as you like.
+to change or delete as you like. A **Permission reviewer** you edited is also told there
+how to judge without the session's task, which it is no longer sent.
 
 Each run is given the requests that wait: what each asks, its answers, and which chat
 asks it, by its ID, title, agent, folder and permission mode, and by its device if that
@@ -2127,8 +2128,8 @@ answering. It turns off only when you close the last open project, and moves to 
 next project you open, still off until you turn it on.
 
 You can answer a prompt at any time; if you answer first, the automation's answer is
-dropped. If you write in the chat after it was first given a request and it would have
-allowed that, the request is left for you, also after cagents restarted. A prompt has no
+dropped. If you write in the chat while a request waits there and it would have allowed
+that, the request is left for you, also after cagents restarted. A prompt has no
 time limit: when many arrive at once, they wait their turn. One is left for you when the
 automation can't tell what you'd want, when it asks about more than a run can read, such
 as a very large patch, when it has no way to refuse only that request, when it was
@@ -2253,7 +2254,8 @@ cagents work steward remove fix/login
 ### Built-in automations
 
 cagents ships ready-made automations you can add and adjust. Each starts off;
-turn it on, edit it, run it or remove it like any automation you wrote.
+turn it on, edit it, run it or remove it like any automation you wrote. Both run on
+Codex, which has to be installed and signed in.
 
 - **Permission reviewer** answers permission prompts for you, in every project. It
   blocks what's plainly harmful and leaves questions, forms and plans to you. It runs

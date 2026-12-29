@@ -651,6 +651,27 @@ fn a_yes_decided_before_the_person_wrote_is_left_for_them() {
     assert_eq!(device.answer(&refusal).outcome, Outcome::Denied);
 }
 
+/// The laptop looks at a prompt only once its turn comes.
+#[test]
+fn a_yes_counts_what_the_person_wrote_since_the_prompt_was_offered() {
+    if isolated(&format!(
+        "{MODULE}::a_yes_counts_what_the_person_wrote_since_the_prompt_was_offered"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, session) = Device::asking();
+    assert_eq!(device.offered(), [session]);
+    device.write(session, "Don't run anything yet");
+    let left = device.answer(&device.decide(session, yes()));
+    assert_eq!(
+        (left.outcome, left.reason.as_str()),
+        (Outcome::Deferred, WROTE)
+    );
+    assert_eq!(device.decisions(), "");
+}
+
 /// A run that failed or gave way is followed by another look, also after a
 /// restart.
 #[test]

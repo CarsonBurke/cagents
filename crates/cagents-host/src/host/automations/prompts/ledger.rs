@@ -84,7 +84,7 @@ pub(super) struct Turn {
     /// started.
     pub(super) prompts: Vec<(String, Key, chat::Request)>,
     /// How often the person had written in each one's session as it was first
-    /// sent to an automation. A linked device keeps that itself for its own.
+    /// seen. A linked device keeps that itself for its own.
     pub(super) written: BTreeMap<Key, u64>,
 }
 
@@ -506,6 +506,12 @@ impl Ledger {
             given.push(key);
         }
         given
+    }
+
+    /// The prompts that wait for an automation, or that one is deciding.
+    pub(super) fn undecided(&self) -> impl Iterator<Item = (TerminalId, &chat::Request)> {
+        let prompts = self.prompts.iter();
+        prompts.map(|((session, _), tracked)| (*session, &tracked.request))
     }
 
     /// The prompts each automation's next turn should decide, oldest first:

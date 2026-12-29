@@ -401,6 +401,17 @@ pub const FORMER_RULES: &str = "Rules cagents used to add by itself:
 /// that were.
 pub const FORMER_RULES_KEY: &str = "permission-prompt-rules";
 
+/// What instructions that go by [`TASK_RULE`] are followed by once, after
+/// [`FORMER_RULES`]: a run isn't told the session's task any more.
+pub const FORMER_TASK_RULES: &str = "The session's task isn't sent any more, so don't defer for want of it. Judge each request by what it does: ordinary work in the session's own folder and on its own branch, such as tests, edits, installs, commits and pushes, is what its task needs. Read a script file before you allow it.";
+
+/// How the Permission reviewer judged before version 3, which one the person
+/// edited may still say.
+pub const TASK_RULE: &str = "Follow the session's stated task";
+
+/// What the store keeps once [`FORMER_TASK_RULES`] were added.
+pub const FORMER_TASK_RULES_KEY: &str = "permission-prompt-task-rules";
+
 /// The prompts a run decides, and the form its reply is read in: facts, not
 /// instructions, which are the automation's own. What is known of a session is
 /// said once for all its prompts.
