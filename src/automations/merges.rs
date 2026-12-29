@@ -66,7 +66,7 @@ impl Merge {
     /// What a run is told, after the automation's own prompt.
     pub fn input(&self) -> String {
         let title: String = self.title.chars().take(MAX_TITLE_CHARS).collect();
-        let mut prompt = Prompt::new(MERGED);
+        let mut prompt = Prompt::for_trigger(MERGED);
         prompt.data([
             ("pull_request", self.number.into()),
             ("repository", self.repository.as_str().into()),
