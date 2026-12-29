@@ -1821,16 +1821,16 @@ class BuildMemoryWatch(unittest.TestCase):
             env = {**os.environ, "RUST_CI_OUT": str(out)}
             with subprocess.Popen([sys.executable, "-c", harness], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
                 try:
-                    deadline = ci.time.time() + 10
-                    while not ready.exists() and ci.time.time() < deadline:
+                    deadline = time.time() + 10
+                    while not ready.exists() and time.time() < deadline:
                         if proc.poll() is not None:
                             break
-                        ci.time.sleep(0.05)
+                        time.sleep(0.05)
                     self.assertTrue(ready.exists(), f"child build process did not start (rc={proc.poll()})")
                     while not (out / "build.log").exists() or not (out / "build.log").read_text():
-                        if ci.time.time() >= deadline:
+                        if time.time() >= deadline:
                             break
-                        ci.time.sleep(0.02)
+                        time.sleep(0.02)
                     proc.terminate()
                     stdout, stderr = proc.communicate(timeout=10)
                 finally:
