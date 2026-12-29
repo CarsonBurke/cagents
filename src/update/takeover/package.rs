@@ -412,7 +412,15 @@ mod tests {
         let programs = tempfile::tempdir().unwrap();
         let programs = programs.path().canonicalize().unwrap();
         let daemon = programs.join("cagentsd");
-        fs::copy("/usr/bin/sleep", &daemon).unwrap();
+        // Copied by another process: a descriptor open here for writing would be
+        // shared with whatever a parallel test forks, and starting the copy
+        // meanwhile fails with ETXTBSY.
+        let copied = Command::new("cp")
+            .arg("/usr/bin/sleep")
+            .arg(&daemon)
+            .status()
+            .unwrap();
+        assert!(copied.success());
         // One program can be many, and goes by the name it was started with.
         let mut child = Command::new(&daemon)
             .arg0("sleep")
