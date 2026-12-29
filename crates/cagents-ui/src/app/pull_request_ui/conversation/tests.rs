@@ -408,6 +408,9 @@ fn rows_keep_their_places_while_the_list_fills_in() {
     // `/retry` became #38 where it was; `/cache` is #41's, so its row
     // joined #41's, and #35 comes after what was shown.
     assert_eq!(rows_of(&state), ["#41", "docs", "#38", "#35"]);
+    // Nor does reading their states again.
+    state.show_pull_requests(&Observations::default());
+    assert_eq!(rows_of(&state), ["#41", "docs", "#38", "#35"]);
 
     // A relation that changes the daemon's order moves nothing either.
     show(

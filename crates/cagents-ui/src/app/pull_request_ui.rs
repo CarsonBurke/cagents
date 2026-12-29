@@ -1693,6 +1693,42 @@ pub(super) mod tests {
         })
     }
 
+    /// A pull request the conversation opened, as GitHub last said it is.
+    pub(super) fn opened(
+        number: u64,
+        state: crate::work::PullRequestState,
+    ) -> crate::work::ConversationPullRequest {
+        let mut row = crate::work::ConversationPullRequest {
+            repository: repository(),
+            number,
+            relation: Relation::Created,
+            by_subagent: false,
+            current_branch: false,
+            pull_request: None,
+            observed_at_unix_ms: None,
+            diff: None,
+            checks: Vec::new(),
+            changed_files: None,
+        };
+        row.pull_request = Some(crate::work::PullRequest {
+            number,
+            title: format!("Change {number}"),
+            url: row.url(),
+            state,
+            draft: false,
+            head_oid: String::new(),
+            contains_local_head: true,
+            checks: None,
+            review: None,
+            updated_at: String::new(),
+            read: None,
+            size: None,
+            created_at: None,
+            mergeable: None,
+        });
+        row
+    }
+
     /// GitHub's first answer about `conversation`: these pull requests.
     pub(in crate::app) fn listed_rows(
         conversation: TerminalId,
@@ -1801,7 +1837,7 @@ pub(super) mod tests {
     /// whether or not the settings list mentions just now.
     #[test]
     fn copies_take_the_rows_the_list_draws_in_its_order() {
-        use crate::work::{PullRequest, PullRequestState};
+        use crate::work::PullRequestState::{Merged, Open};
         let (
             mut app,
             Panes {
@@ -1809,36 +1845,11 @@ pub(super) mod tests {
             },
         ) = working_app(&[], Vec::new());
         // Merged first, so folding them moves them.
-        let mut rows: Vec<(u64, Relation)> =
-            (1..=9).map(|number| (number, Relation::Created)).collect();
-        rows.push((10, Relation::Mentioned));
-        let mut action = listed(conversation, 2, &rows, true);
-        let Action::Conversation(conversation::Watch::Listed { list, .. }) = &mut action else {
-            unreachable!("listed lists");
-        };
-        for row in &mut Arc::get_mut(list).unwrap().pull_requests {
-            row.pull_request = Some(PullRequest {
-                number: row.number,
-                title: format!("Change {}", row.number),
-                url: row.url(),
-                state: if row.number <= 6 {
-                    PullRequestState::Merged
-                } else {
-                    PullRequestState::Open
-                },
-                draft: false,
-                head_oid: String::new(),
-                contains_local_head: true,
-                checks: None,
-                review: None,
-                updated_at: String::new(),
-                read: None,
-                size: None,
-                created_at: None,
-                mergeable: None,
-            });
-        }
-        drop(app.handle_pull_request_ui(action));
+        let mut rows: Vec<_> = (1..=10)
+            .map(|number| opened(number, if number <= 6 { Merged } else { Open }))
+            .collect();
+        rows[9].relation = Relation::Mentioned;
+        drop(app.handle_pull_request_ui(listed_rows(conversation, rows)));
         let copy = |app: &Cagents, copying| {
             app.copy_pull_requests(chat, &copying, CopyAs::Number)
                 .map(|(text, _)| text)
@@ -3189,10 +3200,15 @@ pub(super) mod tests {
 #[cfg(test)]
 mod workload {
     use super::*;
-    use crate::work::{ConversationWorktree, Relation};
+    use crate::work::{
+        ConversationWorktree,
+        PullRequestState::{Merged, Open},
+        Relation,
+    };
     use std::time::{Duration, Instant};
 
     const WORKTREES: usize = 3000;
+    const TEAM: u64 = 250;
 
     #[test]
     #[ignore = "timing workload; run optimized with --ignored --nocapture"]
@@ -3289,18 +3305,32 @@ mod workload {
                 summary.median, summary.p95, summary.worst
             );
         };
-        time("work summary", &|| {
-            drop(std::hint::black_box(app.work_summary(chat)))
-        });
-        time("panel pin (per update)", &|| {
-            drop(std::hint::black_box(app.inspector_panel_pin()))
-        });
-        time("sections view", &|| {
-            drop(std::hint::black_box(app.context_card_view(
-                chat,
-                app.pane_inspector_toggle(chat, true),
-            )))
-        });
+        let frame = |app: &Cagents| {
+            time("work summary", &|| {
+                drop(std::hint::black_box(app.work_summary(chat)))
+            });
+            time("panel pin (per update)", &|| {
+                drop(std::hint::black_box(app.inspector_panel_pin()))
+            });
+            time("sections view", &|| {
+                drop(std::hint::black_box(app.context_card_view(
+                    chat,
+                    app.pane_inspector_toggle(chat, true),
+                )))
+            });
+        };
+        frame(&app);
+
+        // A chat whose agents have opened hundreds, nearly all of them merged.
+        let rows = (1..=TEAM)
+            .map(|number| super::tests::opened(number, if number > 8 { Merged } else { Open }));
+        drop(app.handle_pull_request_ui(super::tests::listed_rows(conversation, rows.collect())));
+        assert_eq!(app.work_summary(chat).count, TEAM as usize);
+        for shown in [false, true] {
+            app.context_sections.merged_shown = shown;
+            eprintln!("{TEAM} pull requests, the merged ones shown: {shown}");
+            frame(&app);
+        }
     }
 
     #[test]

@@ -147,6 +147,11 @@ pub struct State {
     /// goes after what is shown, and a worktree found to head a pull
     /// request becomes that pull request's row where it is.
     slots: Vec<Slot>,
+    /// Where `list` has the work of each row, in the order they are shown,
+    /// and then any it names that has no row yet. Found once per list and
+    /// placement rather than on every frame: a chat whose agents worked on
+    /// hundreds of pull requests lists them all.
+    order: Vec<Listed>,
     /// The worktree the changes and files follow until another is asked
     /// for, where the conversation doesn't edit the one it runs in. Kept
     /// across sorts, so they don't change under the reader.
@@ -154,9 +159,6 @@ pub struct State {
     /// When the rows were last sorted, by the daemon's clock, which each
     /// list is dated by; `None` before any were shown.
     sorted_at_unix_ms: Option<u64>,
-    /// How many rows the Work section lists, counted once per list rather
-    /// than on every frame that shows it.
-    work_count: usize,
     /// The moment its pull requests' states were last held to, by the rule
     /// the chat's links follow (see [`State::hold_pull_requests`]).
     held_at: u64,
@@ -170,6 +172,63 @@ pub struct State {
 }
 
 type RunWorkOf = (Option<Arc<ConversationPullRequests>>, Option<Option<u64>>);
+
+/// Where a list has one piece of work: at which of its pull requests, and of
+/// its worktrees.
+#[derive(Debug, Clone, Copy)]
+enum Listed {
+    PullRequest { row: usize, worktree: Option<usize> },
+    Worktree(usize),
+}
+
+impl Listed {
+    /// The work `list` names, as the daemon orders it: pull requests first,
+    /// each with the worktree whose branch it is from, then the worktrees
+    /// none of them is from.
+    fn all(list: &ConversationPullRequests) -> Vec<Self> {
+        // A worktree's pull request is of the conversation's own repository.
+        let own = |row: &ConversationPullRequest| {
+            list.repository
+                .as_ref()
+                .is_some_and(|own| own.same_repository(&row.repository))
+        };
+        let mut heading = HashMap::new();
+        for (index, worktree) in list.worktrees.iter().enumerate() {
+            if let Some(number) = worktree.pull_request {
+                heading.entry(number).or_insert(index);
+            }
+        }
+        let mut alone = vec![true; list.worktrees.len()];
+        let mut all = Vec::with_capacity(list.pull_requests.len() + alone.len());
+        for (index, row) in list.pull_requests.iter().enumerate() {
+            if !row.relation.worked_on() {
+                continue;
+            }
+            let worktree = heading.get(&row.number).copied().filter(|_| own(row));
+            if let Some(worktree) = worktree {
+                alone[worktree] = false;
+            }
+            all.push(Self::PullRequest {
+                row: index,
+                worktree,
+            });
+        }
+        let alone = alone.into_iter().enumerate().filter(|(_, alone)| *alone);
+        all.extend(alone.map(|(index, _)| Self::Worktree(index)));
+        all
+    }
+
+    /// The work it is in `list`, the one it was found in.
+    fn work(self, list: &ConversationPullRequests) -> Work<'_> {
+        match self {
+            Self::PullRequest { row, worktree } => Work::PullRequest {
+                row: &list.pull_requests[row],
+                worktree: worktree.map(|worktree| &list.worktrees[worktree]),
+            },
+            Self::Worktree(worktree) => Work::Worktree(&list.worktrees[worktree]),
+        }
+    }
+}
 
 /// What one Work row is known by: its pull request, its worktree, or both
 /// once the worktree is found to head the pull request.
@@ -278,9 +337,16 @@ impl State {
     pub(super) fn show_pull_requests(&mut self, seen: &Observations) -> Option<TerminalId> {
         let shown = seen.show_conversation(self.listed.as_ref()?);
         let changed = self.list.as_ref() != Some(&shown);
+        self.order = Listed::all(&shown);
+        self.order.sort_by_cached_key(|listed| {
+            let work = listed.work(&shown);
+            self.slots
+                .iter()
+                .position(|slot| slot.names(&work))
+                .unwrap_or(usize::MAX)
+        });
         self.list = Some(shown);
         self.lapses_at = None;
-        self.work_count = self.count_work();
         changed.then_some(self.conversation).flatten()
     }
 
@@ -361,14 +427,9 @@ impl State {
     pub(crate) fn work(&self) -> Vec<Work<'_>> {
         #[cfg(test)]
         WORK_BUILDS.with(|builds| builds.set(builds.get() + 1));
-        let mut work = self.listed_work();
-        work.sort_by_cached_key(|work| {
-            self.slots
-                .iter()
-                .position(|slot| slot.names(work))
-                .unwrap_or(usize::MAX)
-        });
-        work
+        self.list.as_deref().map_or_else(Vec::new, |list| {
+            self.order.iter().map(|listed| listed.work(list)).collect()
+        })
     }
 
     /// The worktree of `work` the inspector's changes and files show: the
@@ -414,22 +475,6 @@ impl State {
         first
     }
 
-    /// The work the latest list names, as the daemon orders it: pull
-    /// requests first, then the worktrees none of them heads.
-    fn listed_work(&self) -> Vec<Work<'_>> {
-        let mut work: Vec<Work<'_>> = self
-            .rows()
-            .iter()
-            .filter(|row| row.relation.worked_on())
-            .map(|row| Work::PullRequest {
-                row,
-                worktree: self.worktree_of(row),
-            })
-            .collect();
-        work.extend(self.worktrees_alone().map(Work::Worktree));
-        work
-    }
-
     /// Fits the latest list into the rows shown, and keeps the worktree the
     /// changes and files follow while `openable` says Projects lists it.
     ///
@@ -443,30 +488,30 @@ impl State {
     /// longer listed leaves. Placing the same list again changes nothing
     /// until the next sort is due.
     pub(super) fn place(&mut self, openable: &dyn Fn(&Path) -> bool) {
-        let now = self
-            .list
-            .as_deref()
-            .map_or(0, |list| list.generated_at_unix_ms);
-        let mut listed = self.listed_work();
+        let Some(list) = self.list.clone() else {
+            return;
+        };
+        let now = list.generated_at_unix_ms;
+        let mut order = Listed::all(&list);
+        let work: Vec<Work<'_>> = order.iter().map(|listed| listed.work(&list)).collect();
+        self.followed = self
+            .followed_in(&work, openable)
+            .map(|worktree| worktree.path.clone());
         let due = self
             .sorted_at_unix_ms
             .is_none_or(|at| now.saturating_sub(at) >= RESORT_AFTER_MS);
-        let followed = self
-            .followed_in(&listed, openable)
-            .map(|worktree| worktree.path.clone());
-        let sort = self.slots.is_empty() || due;
-        if sort {
+        if self.slots.is_empty() || due {
             // Stable, so work with the same time, or none, keeps the
             // daemon's order.
-            listed.sort_by_cached_key(|work| std::cmp::Reverse(changed_at(work)));
-        }
-        let listed: Vec<Slot> = listed.iter().map(Slot::of).collect();
-        self.followed = followed;
-        if sort {
-            self.slots = listed;
-            self.sorted_at_unix_ms = (!self.slots.is_empty()).then_some(now);
+            order.sort_by_cached_key(|listed| std::cmp::Reverse(changed_at(&listed.work(&list))));
+            self.slots = (order.iter())
+                .map(|listed| Slot::of(&listed.work(&list)))
+                .collect();
+            self.sorted_at_unix_ms = (!order.is_empty()).then_some(now);
+            self.order = order;
             return;
         }
+        let listed: Vec<Slot> = work.iter().map(Slot::of).collect();
         // Each row goes to the work with its pull request, else to the work
         // in its worktree, so a worktree moved to another pull request's
         // branch takes no row from a pull request still listed.
@@ -484,24 +529,19 @@ impl State {
                     })
             })
             .collect();
-        let mut next = self.slots.len();
-        let mut placed: Vec<(usize, Slot)> = listed
-            .into_iter()
-            .enumerate()
-            .map(|(index, slot)| {
-                let place = owners
-                    .iter()
-                    .position(|owner| *owner == Some(index))
-                    .unwrap_or_else(|| {
-                        next += 1;
-                        next - 1
-                    });
-                (place, slot)
-            })
-            .collect();
+        let mut places = vec![usize::MAX; listed.len()];
+        for (place, owner) in owners.into_iter().enumerate().rev() {
+            if let Some(index) = owner {
+                places[index] = place;
+            }
+        }
         // Stable, so new work keeps the daemon's order among itself.
-        placed.sort_by_key(|(place, _)| *place);
-        self.slots = placed.into_iter().map(|(_, slot)| slot).collect();
+        let mut placed: Vec<_> = places.into_iter().zip(order).zip(listed).collect();
+        placed.sort_by_key(|((place, _), _)| *place);
+        (self.order, self.slots) = placed
+            .into_iter()
+            .map(|((_, listed), slot)| (listed, slot))
+            .unzip();
     }
 
     fn chosen<'c>(&self, choices: &'c Choices) -> Option<&'c Chosen> {
@@ -558,36 +598,6 @@ impl State {
             .map(worktree_branch)
     }
 
-    /// The edited worktree whose branch `row` heads, shown on the row.
-    fn worktree_of(&self, row: &ConversationPullRequest) -> Option<&ConversationWorktree> {
-        let list = self.list.as_deref()?;
-        if !row.relation.worked_on()
-            || !list
-                .repository
-                .as_ref()
-                .is_some_and(|repository| repository.same_repository(&row.repository))
-        {
-            return None;
-        }
-        list.worktrees
-            .iter()
-            .find(|worktree| worktree.pull_request == Some(row.number))
-    }
-
-    /// The edited worktrees no listed row shows: those whose branch heads
-    /// no pull request the conversation worked on.
-    pub(super) fn worktrees_alone(&self) -> impl Iterator<Item = &ConversationWorktree> + '_ {
-        let shown = self
-            .rows()
-            .iter()
-            .filter_map(|row| self.worktree_of(row))
-            .map(|worktree| worktree.path.as_path())
-            .collect::<Vec<_>>();
-        self.worktrees()
-            .iter()
-            .filter(move |worktree| !shown.contains(&worktree.path.as_path()))
-    }
-
     /// What the conversation worked on, as the page of the automation run
     /// it was says it, or `None` while that is not read, or while what its
     /// transcript names is not settled as pull requests or as nothing.
@@ -607,10 +617,9 @@ impl State {
         if unsettled && list.issues.is_empty() {
             return None;
         }
-        let items = self
-            .listed_work()
-            .iter()
-            .filter_map(|work| run_work_item(list, self.held_at, work))
+        let items = Listed::all(list)
+            .into_iter()
+            .filter_map(|listed| run_work_item(list, self.held_at, &listed.work(list)))
             .collect();
         Some(crate::automation_ui::RunWork {
             items,
@@ -647,20 +656,12 @@ impl State {
     /// How many rows the Work section lists: every pull request the
     /// conversation worked on and every edited worktree none of them shows.
     pub(crate) fn work_count(&self) -> usize {
-        self.work_count
-    }
-
-    fn count_work(&self) -> usize {
-        self.rows()
-            .iter()
-            .filter(|row| row.relation.worked_on())
-            .count()
-            + self.worktrees_alone().count()
+        self.order.len()
     }
 
     /// Whether the Work section lists anything.
     pub(super) fn lists_work(&self) -> bool {
-        self.work_count > 0
+        !self.order.is_empty()
     }
 }
 
