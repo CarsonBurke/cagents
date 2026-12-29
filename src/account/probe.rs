@@ -75,6 +75,11 @@ pub fn confirms_login(identity: Option<&Identity>, status: UsageStatus) -> bool 
 }
 /// How long the reader's shell is given to say what `PATH` it sets up.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the service may take to say whose credentials a disputed login
+/// has: one version read and one request, each with its own shorter limit.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
+/// What that leaves of a forced check's deadline to publish its reading.
+const PUBLISH_GRACE: Duration = Duration::from_secs(1);
 /// How long a CLI is given to exit after its input closes.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// How much longer than its usage a probe waits for the CLI's list of
@@ -400,11 +405,46 @@ async fn run_reading(
     ) {
         let other = second_login(&account, &program, search_path.as_deref(), &home).await;
         let reported = identity.clone();
-        identity.disputed_by =
-            tokio::task::spawn_blocking(move || dispute(other, &cache, &key, &reported, now_ms()))
-                .await
-                .ok()
-                .flatten();
+        let (disputed_by, ask) = {
+            let (cache, key) = (cache.clone(), key.clone());
+            tokio::task::spawn_blocking(move || {
+                let now = now_ms();
+                let disputed = dispute(other.clone(), &cache, &key, &reported, now);
+                let ask = disputed
+                    .clone()
+                    .or_else(|| overdue(&other, cache.settled(&key)?, &reported, now));
+                (disputed, ask)
+            })
+            .await
+            .unwrap_or_default()
+        };
+        identity.disputed_by = disputed_by;
+        if let Some(other) = ask {
+            // Leave a forced check the time to publish what it already read.
+            let limit = Instant::now() + VERIFY_TIMEOUT;
+            let limit = force_deadline
+                .and_then(|deadline| deadline.checked_sub(PUBLISH_GRACE))
+                .map_or(limit, |deadline| limit.min(deadline));
+            let confirmed = tokio::time::timeout_at(limit, async {
+                reset_transport::Client::load(&account, &program, search_path.as_deref())
+                    .await
+                    .ok()?
+                    .belongs_to(identity)
+                    .await
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(confirmed) = confirmed {
+                identity.disputed_by = (!confirmed).then(|| other.clone());
+                let reported = identity.clone();
+                // Unrecorded, the next check asks again.
+                let _ = tokio::task::spawn_blocking(move || {
+                    record_answer(&cache, &key, &reported, other, confirmed, now_ms())
+                })
+                .await;
+            }
+        }
     }
     #[cfg(feature = "host")]
     if background
@@ -2521,6 +2561,68 @@ fn dispute(
             tracing::debug!(%error, "cannot record how the login's records were settled");
             super::claude::settle_dispute(reported, other, None, None, now).0
         })
+}
+
+/// The login `other` names, where `settled` covers its disagreement with
+/// `reported` but was last known to be right too long before `now`.
+fn overdue(
+    other: &super::claude::RecordedLogin,
+    settled: super::cache::Settled,
+    reported: &Identity,
+    now: u64,
+) -> Option<String> {
+    use super::{cache::Settled, claude};
+    let claude::RecordedLogin::Login(other) = other else {
+        return None;
+    };
+    let Settled::Reported {
+        reported: settled_reported,
+        other: settled_other,
+        checked_at,
+    } = settled
+    else {
+        return None;
+    };
+    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    let covered = same(&settled_other, other)
+        && reported
+            .email
+            .as_deref()
+            .is_some_and(|email| same(&settled_reported, email));
+    let recent = checked_at <= now.saturating_add(super::schedule::CLOCK_SLACK)
+        && now.saturating_sub(checked_at) <= claude::SETTLED_FOR;
+    (covered && !recent).then(|| other.clone())
+}
+
+/// Records what the service said of `reported`, which the record naming
+/// `other` disagrees with: settled where it `confirmed` that login, and
+/// otherwise not. A sign-in that finished meanwhile stays on record, for the
+/// check that follows it to settle whatever disagreement it left.
+fn record_answer(
+    cache: &Cache,
+    key: &str,
+    reported: &Identity,
+    other: String,
+    confirmed: bool,
+    now: u64,
+) {
+    use super::cache::Settled;
+    let Some(email) = reported.email.as_deref() else {
+        return;
+    };
+    let written = cache.settle_with(key, |settled, _| {
+        let settle = (!matches!(settled, Some(Settled::SignedIn { .. }))).then(|| {
+            confirmed.then(|| Settled::Reported {
+                reported: email.trim().to_owned(),
+                other,
+                checked_at: now,
+            })
+        });
+        ((), settle)
+    });
+    if let Err(error) = written {
+        tracing::debug!(%error, "cannot record how the login's records were settled");
+    }
 }
 
 async fn read_claude_observations(

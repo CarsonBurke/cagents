@@ -694,9 +694,19 @@ pub enum Settled {
     /// favour (see [`super::claude::SIGN_IN_SETTLES_FOR`]).
     SignedIn { at: u64 },
     /// The CLI's record, naming `reported`, was written by a sign-in after
-    /// the other record, naming `other`: the disagreement between exactly
-    /// these two is settled, and any other is shown again.
-    Reported { reported: String, other: String },
+    /// the other record, naming `other`, or the service confirmed it: the
+    /// disagreement between exactly these two is settled, and any other is
+    /// shown again. `checked_at`, in Unix milliseconds, is when that was
+    /// known: the credentials both records describe can change while neither
+    /// names another login, so the service is asked again once it is old (see
+    /// [`super::claude::SETTLED_FOR`]).
+    Reported {
+        reported: String,
+        other: String,
+        /// Zero in a settlement recorded before this was kept.
+        #[serde(default)]
+        checked_at: u64,
+    },
 }
 
 fn readable_settlements<'de, D: serde::Deserializer<'de>>(
@@ -2356,6 +2366,7 @@ mod tests {
         let settled = Settled::Reported {
             reported: "me@example.com".into(),
             other: "other@example.com".into(),
+            checked_at: 6,
         };
         cache.settle("system", Some(settled.clone())).unwrap();
         cache
@@ -2387,10 +2398,21 @@ mod tests {
         let mut document: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         document["settled"]["system"] = serde_json::json!({"state": "from_a_later_build"});
+        // One from before its check was dated reads as checked long ago.
+        document["settled"]["undated"] =
+            serde_json::json!({"state": "reported", "reported": "a", "other": "b"});
         std::fs::write(&path, document.to_string()).unwrap();
         assert_eq!(cache.load(10).len(), 1);
         assert_eq!(cache.settled("system"), None);
         assert_eq!(cache.settled("work"), Some(Settled::SignedIn { at: 5 }));
+        assert_eq!(
+            cache.settled("undated"),
+            Some(Settled::Reported {
+                reported: "a".into(),
+                other: "b".into(),
+                checked_at: 0,
+            })
+        );
     }
 
     /// The settlement and the identity last cached are read, and the new
