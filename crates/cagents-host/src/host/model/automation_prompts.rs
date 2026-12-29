@@ -764,17 +764,6 @@ impl Registry {
             .collect()
     }
 
-    /// Keeps that the person wrote in `session` after the prompts seen there.
-    pub(crate) fn wrote_after_prompts(&self, session: TerminalId) -> Result<(), String> {
-        self.db
-            .execute(
-                "UPDATE automation_prompts_sent SET written = 1 WHERE session = ?1 AND written = 0",
-                [session.to_string()],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
-    }
-
     /// Forgets that prompt `request_id` of `session` waited for an automation.
     pub(crate) fn forget_sent_prompt(
         &self,

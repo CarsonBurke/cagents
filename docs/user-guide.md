@@ -2104,7 +2104,8 @@ how to judge without the session's task, which it is no longer sent.
 
 Each run is given the requests that wait: what each asks, its answers, and which chat
 asks it, by its ID, title, agent, folder and permission mode, and by its device if that
-is a linked one. It isn't given what was said there, so it doesn't know what you ruled
+is a linked one. It is also told whether the folder is a worktree or the project's main
+checkout. It isn't given what was said there, so it doesn't know what you ruled
 out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s prompt
 tells it when to; say so in your own if you want that. The command doesn't work in
 Codex's **Read only** mode. A request that Codex marks as one a person has to decide is
@@ -2258,8 +2259,9 @@ turn it on, edit it, run it or remove it like any automation you wrote. Both run
 Codex, which has to be installed and signed in.
 
 - **Permission reviewer** answers permission prompts for you, in every project. It
-  blocks what's plainly harmful and leaves questions, forms and plans to you. It runs
-  on Codex with full access; edit it to choose another permission mode.
+  blocks what's plainly harmful and leaves questions, forms and plans to you, as well
+  as resetting a project's main checkout and a linked device's scripts, which it can't
+  read. It runs on Codex with full access; edit it to choose another permission mode.
 - **Merged worktree check** tells you whether a merged worktree is safe to delete, or
   still has uncommitted changes, commits the pull request doesn't have, or ignored
   files worth keeping, such as `.env`. It runs read-only on Codex, in any project in

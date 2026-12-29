@@ -113,6 +113,7 @@ fn described(request: &chat::Request) -> PromptContext {
         request: request.clone(),
         provider: crate::agent::Provider::Claude,
         directory: "/there".into(),
+        worktree: None,
         permission_mode: None,
         title: None,
     }

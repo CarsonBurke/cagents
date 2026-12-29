@@ -2848,9 +2848,25 @@ mod tests {
             request: request.clone(),
             provider: crate::agent::Provider::Claude,
             directory: "/work/parser".into(),
+            worktree: None,
             permission_mode: Some("default".into()),
             title: Some("Fix the parser".into()),
         };
+        // Said beside the rest, which reads the same without it.
+        let told = PromptContext {
+            worktree: Some(true),
+            ..context.clone()
+        };
+        let mut sent = serde_json::to_value(&told).unwrap();
+        assert_eq!(
+            serde_json::from_value::<PromptContext>(sent.clone()).unwrap(),
+            told
+        );
+        sent.as_object_mut().unwrap().remove("worktree").unwrap();
+        assert_eq!(
+            serde_json::from_value::<PromptContext>(sent).unwrap(),
+            context
+        );
         let requests = vec![
             Request::SetAllowed {
                 peer: id(4),

@@ -65,6 +65,7 @@ fn asked(request: chat::Request) -> (TerminalId, PromptContext) {
         request,
         provider: Provider::Codex,
         directory: "/work/tree".into(),
+        worktree: None,
         permission_mode: None,
         title: Some("Fix login".into()),
     };
@@ -387,6 +388,24 @@ Actions:
 - `deny`: Deny"#
         )
     );
+    // Whose uncommitted work is in the folder is said where it is known.
+    for (worktree, folder) in [
+        (true, "(a worktree apart from the project's main checkout)"),
+        (
+            false,
+            "(the project's main checkout, where uncommitted work may be the person's)",
+        ),
+    ] {
+        let context = PromptContext {
+            worktree: Some(worktree),
+            ..context.clone()
+        };
+        let told = input(&[(session, context)]);
+        assert!(
+            told.contains(&format!("\nFolder: /work/tree {folder}\n")),
+            "{told}"
+        );
+    }
     let there = PromptContext {
         device: Some("laptop".into()),
         ..context
@@ -396,7 +415,7 @@ Actions:
     let there = input(&[(session, there)]);
     assert!(
         there.contains(&format!(
-            "\nID: laptop:{session}\nDevice: laptop (the folder is there, not on this computer)\n"
+            "\nID: laptop:{session}\nDevice: laptop (its folder and files are there, out of your reach; a file at the same path on this computer is a different one)\n"
         )),
         "{there}"
     );

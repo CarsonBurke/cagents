@@ -9,6 +9,7 @@ use crate::{
     chat,
     host::{agent_execution, state::SharedHost},
     model::TerminalId,
+    project_location::in_linked_worktree,
 };
 
 /// Why a prompt an automation granted is left for the person.
@@ -74,6 +75,7 @@ pub(super) fn context(
         device: None,
         request: shared::without_secrets(request),
         provider: launch.provider,
+        worktree: in_linked_worktree(&launch.recipe.working_directory),
         directory: launch.recipe.working_directory,
         permission_mode,
         title,

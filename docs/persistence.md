@@ -829,8 +829,9 @@ stores, so an old copy can never feed a later upgrade or seed.
     the next update they choose it again.
   - `automation_prompts_sent` keeps the permission prompts that wait for an
     automation or that one is deciding, and in `written` whether the person
-    wrote in the session since they were first seen. No row means that none was
-    seen, or by a daemon that doesn't know the table. A row stays until the
+    wrote in the session while they waited. A look at them adds a row, and so
+    does the person writing before one. No row means that neither happened, or
+    in a daemon that doesn't know the table. A row stays until the
     prompt is decided, or was gone for five minutes, or for a day where its
     session isn't open. A daemon that doesn't know the table doesn't note what
     the person writes. So if they write in an older one while such a prompt

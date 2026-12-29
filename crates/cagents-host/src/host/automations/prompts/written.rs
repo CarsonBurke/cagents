@@ -4,8 +4,9 @@
 //!
 //! The count goes on from the first look that saw the prompt, however long it
 //! waits its turn, however many runs fail on it and whichever computer decides
-//! it. The store keeps those prompts and which the person wrote after, so a
-//! restart forgets neither.
+//! it. One the person writes under before any look saw it, as while the computer
+//! that decides it is away, counts as written after too. The store keeps those
+//! prompts and which the person wrote after, so a restart forgets neither.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,14 +23,17 @@ use super::{
 use crate::{
     chat,
     host::{
-        agent_execution,
-        model::automation_prompts::{SentPrompt, SettledRequest},
+        agent_execution, device_trust,
+        model::{
+            Registry as Store,
+            automation_prompts::{SentPrompt, SettledRequest},
+        },
         state::{ClientId, SharedHost},
     },
     model::TerminalId,
 };
 
-/// No count of what was written: the person wrote before a restart.
+/// No count of what was written: the person wrote after the prompt.
 const UNSEEN: u64 = u64::MAX;
 
 /// How often it is looked whether the prompts still wait.
@@ -46,18 +50,29 @@ const GONE_FOR_MS: u64 = 5 * 60 * 1000;
 #[derive(Default)]
 pub(in crate::host) struct Written {
     times: Mutex<BTreeMap<TerminalId, u64>>,
-    /// `None` until read from the store. Locked before the registry, and never
-    /// by whoever holds that.
-    sent: Mutex<Option<BTreeMap<TerminalId, Vec<Sent>>>>,
+    /// Locked before the registry, and never by whoever holds that.
+    sent: Mutex<Prompts>,
     /// When it was last looked whether they still wait.
     looked_ms: AtomicU64,
+}
+
+/// The prompts counted for.
+#[derive(Default)]
+struct Prompts {
+    sessions: BTreeMap<TerminalId, Vec<Sent>>,
+    /// Whether those the store keeps are among them.
+    read: bool,
 }
 
 /// A prompt an automation decides or is about to.
 struct Sent {
     prompt: SentPrompt,
-    /// How often the person had written in its session as it was first seen.
+    /// How often the person had written in its session as it was first seen,
+    /// [`UNSEEN`] once they wrote after.
     count: u64,
+    /// Whether the store has it as it is here. It holds until the daemon
+    /// restarts either way, and what could not be kept is tried again.
+    kept: bool,
     /// Since when no session shows it, if none does.
     gone_ms: Option<u64>,
 }
@@ -71,55 +86,71 @@ impl Sent {
             None => self.prompt.request_id == shown.id,
         }
     }
+
+    /// Notes that the person wrote after it.
+    fn wrote_after(&mut self) {
+        self.kept &= self.prompt.written;
+        self.prompt.written = true;
+        self.count = UNSEEN;
+    }
+
+    fn keep(&mut self, store: &Store) -> Result<(), String> {
+        if !self.kept {
+            store.keep_sent_prompt(&self.prompt)?;
+            self.kept = true;
+        }
+        Ok(())
+    }
 }
 
 type Registry = agent_execution::SharedRegistry;
 
 impl Written {
-    fn sent(&self) -> MutexGuard<'_, Option<BTreeMap<TerminalId, Vec<Sent>>>> {
+    fn sent(&self) -> MutexGuard<'_, Prompts> {
         self.sent.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Notes that the person writes in `session`, before the session knows.
+    /// Every prompt it shows then was there before what they write, whether or
+    /// not one who may decide it has looked yet.
     pub(in crate::host) fn note(&self, host: &SharedHost, session: TerminalId) {
+        let registry = agent_execution::registry(host);
+        // Read before `sent` is locked.
+        let mut shown = shown(host, session);
+        if !shown.is_empty() && !may_be_decided(registry.as_ref().ok()) {
+            shown.clear();
+        }
+        let mut sent = self.sent();
         *self
             .times
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(session)
             .or_default() += 1;
-        // It holds until the daemon restarts, kept or not.
-        if let Err(error) = self.keep_noted(host, session) {
-            tracing::warn!(%error, %session, "cannot keep that the person wrote while a prompt waited for an automation");
-        }
-    }
-
-    /// Has the store keep that the person wrote after the prompts seen in
-    /// `session`, if any were.
-    fn keep_noted(&self, host: &SharedHost, session: TerminalId) -> Result<(), String> {
-        let mut sent = self.sent();
-        let none = |sent: &BTreeMap<_, Vec<Sent>>| {
-            let mut sent = sent.get(&session).into_iter().flatten();
-            sent.all(|sent| sent.prompt.written)
-        };
-        if sent.as_ref().is_some_and(none) {
-            return Ok(());
-        }
-        let registry = agent_execution::registry(host)?;
-        // Reading them the first time keeps it too.
-        let sent = self.read(&mut sent, &registry)?;
-        let sent = sent.get_mut(&session).into_iter().flatten();
-        let unmarked: Vec<_> = sent.filter(|sent| !sent.prompt.written).collect();
-        if !unmarked.is_empty() {
-            registry
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .wrote_after_prompts(session)?;
-            for sent in unmarked {
-                sent.prompt.written = true;
+        let read = registry.and_then(|registry| {
+            self.read(&mut sent, &registry)?;
+            Ok(registry)
+        });
+        for request in shown {
+            let prompts = sent.sessions.entry(session).or_default();
+            if !prompts.iter().any(|sent| sent.may_be(&request)) {
+                let now = chat::now_ms().unwrap_or_default();
+                push(prompts, session, &request, UNSEEN, now);
             }
         }
-        Ok(())
+        let prompts = sent.sessions.get_mut(&session);
+        let prompts = prompts.map(Vec::as_mut_slice).unwrap_or_default();
+        prompts.iter_mut().for_each(Sent::wrote_after);
+        let kept = read.and_then(|registry| {
+            if prompts.iter().all(|sent| sent.kept) {
+                return Ok(());
+            }
+            let store = registry.lock().unwrap_or_else(PoisonError::into_inner);
+            prompts.iter_mut().try_for_each(|sent| sent.keep(&store))
+        });
+        if let Err(error) = kept {
+            tracing::warn!(%error, %session, "cannot keep that the person wrote while a prompt waited for an automation");
+        }
     }
 
     /// How often the person has written in `session`.
@@ -146,12 +177,14 @@ impl Written {
         before: &BTreeMap<TerminalId, u64>,
         now: u64,
     ) -> Result<(), String> {
-        self.forget_gone(host, registry, now)?;
+        let mut seen = Ok(());
+        // One that can't be kept doesn't stop the others from being counted.
         for (session, request) in prompts {
             let before = before.get(&session).copied().unwrap_or_default();
-            self.counted(registry, session, request, before, now)?;
+            let counted = self.counted(registry, session, request, before, now);
+            seen = seen.and(counted.map(drop));
         }
-        Ok(())
+        seen.and(self.forget_gone(host, registry, now))
     }
 
     /// How often the person had written in `session` when `request`, which an
@@ -176,39 +209,25 @@ impl Written {
         now: u64,
     ) -> Result<u64, String> {
         let mut sent = self.sent();
-        let sent = self.read(&mut sent, registry)?;
-        let sent = sent.entry(session).or_default();
-        if let Some(sent) = sent.iter().find(|sent| sent.may_be(request)) {
-            return Ok(sent.count);
+        self.read(&mut sent, registry)?;
+        let prompts = sent.sessions.entry(session).or_default();
+        let known = prompts.iter().position(|sent| sent.may_be(request));
+        let at = known.unwrap_or_else(|| push(prompts, session, request, before, now));
+        let sent = &mut prompts[at];
+        // One that comes now waits for `sent`, and marks it.
+        if known.is_none() && self.so_far(session) != before {
+            sent.wrote_after();
         }
-        let prompt = SentPrompt {
-            session,
-            request_id: request.id.clone(),
-            request: Some(SettledRequest::of(request)),
-            at_ms: now,
-            // One that comes now waits for `sent`, and marks it.
-            written: self.so_far(session) != before,
-        };
-        registry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keep_sent_prompt(&prompt)?;
-        // Another request had this ID.
-        sent.retain(|sent| sent.prompt.request_id != prompt.request_id);
-        sent.push(Sent {
-            prompt,
-            count: before,
-            gone_ms: None,
-        });
-        Ok(before)
+        sent.keep(&registry.lock().unwrap_or_else(PoisonError::into_inner))?;
+        Ok(sent.count)
     }
 
     /// Stops counting for prompt `key`: it was decided, or the person asked
     /// for it to be decided anew.
     pub(super) fn forget(&self, registry: &Registry, (session, request_id): &Key) {
         let mut sent = self.sent();
-        if let Some(sent) = sent.as_mut().and_then(|sent| sent.get_mut(session)) {
-            sent.retain(|sent| sent.prompt.request_id != *request_id);
+        if let Some(prompts) = sent.sessions.get_mut(session) {
+            prompts.retain(|sent| sent.prompt.request_id != *request_id);
         }
         let registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
         // One that stays only has a yes to it left for the person.
@@ -217,33 +236,39 @@ impl Written {
         }
     }
 
-    /// The prompts counted for, from the store the first time.
-    fn read<'a>(
-        &self,
-        sent: &'a mut Option<BTreeMap<TerminalId, Vec<Sent>>>,
-        registry: &Registry,
-    ) -> Result<&'a mut BTreeMap<TerminalId, Vec<Sent>>, String> {
-        if sent.is_none() {
-            let registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut read = BTreeMap::<TerminalId, Vec<Sent>>::new();
-            for mut prompt in registry.sent_prompts()? {
-                // What was written since this daemon started is counted, so it
-                // had been written there not once as it did.
-                if !prompt.written && self.so_far(prompt.session) > 0 {
-                    registry.wrote_after_prompts(prompt.session)?;
-                    prompt.written = true;
-                }
-                let count = if prompt.written { UNSEEN } else { 0 };
-                let session = prompt.session;
-                read.entry(session).or_default().push(Sent {
-                    prompt,
-                    count,
-                    gone_ms: None,
-                });
-            }
-            *sent = Some(read);
+    /// Adds the prompts the store keeps to those in memory, the first time.
+    fn read(&self, sent: &mut Prompts, registry: &Registry) -> Result<(), String> {
+        if sent.read {
+            return Ok(());
         }
-        Ok(sent.as_mut().expect("read above"))
+        let store = registry.lock().unwrap_or_else(PoisonError::into_inner);
+        for prompt in store.sent_prompts()? {
+            let session = prompt.session;
+            let prompts = sent.sessions.entry(session).or_default();
+            // The person wrote after each that is here before the store was
+            // read, so what is kept of it says no more.
+            if prompts
+                .iter()
+                .any(|sent| sent.prompt.request_id == prompt.request_id)
+            {
+                continue;
+            }
+            let written = prompt.written;
+            let mut sent = Sent {
+                prompt,
+                count: 0,
+                kept: true,
+                gone_ms: None,
+            };
+            // What was written since this daemon started is counted, so it had
+            // been written there not once as it did.
+            if written || self.so_far(session) > 0 {
+                sent.wrote_after();
+            }
+            prompts.push(sent);
+        }
+        sent.read = true;
+        Ok(())
     }
 
     /// Forgets the prompts no session has shown for a while: the person or the
@@ -255,10 +280,15 @@ impl Written {
         now: u64,
     ) -> Result<(), String> {
         let looked = self.looked_ms.load(Ordering::Relaxed);
-        if now.saturating_sub(looked) < LOOK_EVERY_MS
-            || self.read(&mut self.sent(), registry)?.is_empty()
-        {
+        if now.saturating_sub(looked) < LOOK_EVERY_MS {
             return Ok(());
+        }
+        {
+            let mut sent = self.sent();
+            self.read(&mut sent, registry)?;
+            if sent.sessions.is_empty() {
+                return Ok(());
+            }
         }
         self.looked_ms.store(now, Ordering::Relaxed);
         // Before what waits, so that a session opening meanwhile has a while.
@@ -275,17 +305,19 @@ impl Written {
             .map(|(session, _, requests)| (session, requests))
             .collect();
         let mut sent = self.sent();
-        let sent = self.read(&mut sent, registry)?;
-        let registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = registry.lock().unwrap_or_else(PoisonError::into_inner);
         let mut failed = None;
-        for (session, sent) in sent.iter_mut() {
+        for (session, prompts) in &mut sent.sessions {
             let keep_for = if open.contains(session) {
                 GONE_FOR_MS
             } else {
                 SETTLED_RETENTION_MS
             };
             let shown = waiting.get(session).map_or(&[][..], Vec::as_slice);
-            sent.retain_mut(|sent| {
+            prompts.retain_mut(|sent| {
+                if let Err(error) = sent.keep(&store) {
+                    failed = Some(error);
+                }
                 if shown.iter().any(|shown| sent.may_be(shown)) {
                     sent.gone_ms = None;
                     return true;
@@ -294,13 +326,13 @@ impl Written {
                 if now.saturating_sub(gone_ms) < keep_for {
                     return true;
                 }
-                let forgotten = registry.forget_sent_prompt(*session, &sent.prompt.request_id);
+                let forgotten = store.forget_sent_prompt(*session, &sent.prompt.request_id);
                 let kept = forgotten.is_err();
                 failed = forgotten.err().or(failed.take());
                 kept
             });
         }
-        sent.retain(|_, sent| !sent.is_empty());
+        sent.sessions.retain(|_, prompts| !prompts.is_empty());
         failed.map_or(Ok(()), Err)
     }
 
@@ -308,9 +340,55 @@ impl Written {
     #[cfg(test)]
     pub(super) fn restart(&self) {
         self.times.lock().unwrap().clear();
-        *self.sent() = None;
+        *self.sent() = Prompts::default();
         self.looked_ms.store(0, Ordering::Relaxed);
     }
+}
+
+/// Counts for `request` from `count` on, and gives its place in `prompts`.
+fn push(
+    prompts: &mut Vec<Sent>,
+    session: TerminalId,
+    request: &chat::Request,
+    count: u64,
+    now: u64,
+) -> usize {
+    // Another request had this ID.
+    prompts.retain(|sent| sent.prompt.request_id != request.id);
+    prompts.push(Sent {
+        prompt: SentPrompt {
+            session,
+            request_id: request.id.clone(),
+            request: Some(SettledRequest::of(request)),
+            at_ms: now,
+            written: false,
+        },
+        count,
+        kept: false,
+        gone_ms: None,
+    });
+    prompts.len() - 1
+}
+
+/// The prompts `session` waits on now, which someone may answer.
+fn shown(host: &SharedHost, session: TerminalId) -> Vec<chat::Request> {
+    let handle = {
+        let state = host.lock().unwrap_or_else(PoisonError::into_inner);
+        state.chats.get(&session).map(|record| record.handle())
+    };
+    let handle = handle.filter(answerable);
+    handle.map_or_else(Vec::new, |handle| handle.requests())
+}
+
+/// Whether an automation here or on a linked computer may decide a prompt.
+/// Where that can't be told, one may.
+fn may_be_decided(registry: Option<&Registry>) -> bool {
+    let here = registry.map(|registry| {
+        let store = registry.lock().unwrap_or_else(PoisonError::into_inner);
+        store.prompt_answerers()
+    });
+    !matches!(here, Some(Ok(answerers)) if answerers.is_empty())
+        || device_trust::prompts_decided_elsewhere().unwrap_or(true)
 }
 
 /// Whether the person who gives a session `command` tells its agent something.
