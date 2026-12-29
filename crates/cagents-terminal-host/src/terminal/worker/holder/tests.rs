@@ -64,6 +64,7 @@ fn failed_adoption_commit_acknowledgement_keeps_unconsumed_replay() {
         pin: reaped_child_pin(),
         exit: Some(0),
         exited_survivors: Vec::new(),
+        failed_start: false,
         private_tmp: None,
         temp_cleanup: None,
         activity: None,
@@ -650,6 +651,7 @@ fn anonymous_malformed_pin_refusal_never_releases_the_original() {
                 adopts_orphans: false,
                 report_token: None,
                 exited_survivors: Vec::new(),
+                failed_start: false,
             },
             &[master.as_fd()]
                 .into_iter()
@@ -2063,7 +2065,7 @@ fn forced_pre_grant_holder_kill_removes_report_socket() {
 }
 
 #[test]
-fn only_a_pinned_job_that_a_close_left_blocks_exited_confirmation() {
+fn only_an_awaited_job_outside_the_session_blocks_exited_confirmation() {
     struct JobGuard(Child);
     impl Drop for JobGuard {
         fn drop(&mut self) {
@@ -2111,11 +2113,11 @@ fn only_a_pinned_job_that_a_close_left_blocks_exited_confirmation() {
     held.child
         .record_pinned_family(vec![member.try_clone().unwrap()]);
 
-    assert!(held.child.has_live_pinned_family());
+    assert!(!held.child.pinned_family_snapshot().is_empty());
     super::super::confirm_exited_family(&held.child, Instant::now() + Duration::from_secs(5))
         .expect("a job that left the session is not what the terminal waits for");
 
-    held.child.record_left_by_close(vec![member]);
+    held.child.record_awaited_jobs(vec![member]);
     assert!(
         super::super::confirm_exited_family(
             &held.child,
@@ -2127,7 +2129,7 @@ fn only_a_pinned_job_that_a_close_left_blocks_exited_confirmation() {
 
     job.0.kill().unwrap();
     job.0.wait().unwrap();
-    assert!(!held.child.has_live_pinned_family());
+    assert!(held.child.pinned_family_snapshot().is_empty());
     super::super::confirm_exited_family(&held.child, Instant::now() + Duration::from_secs(5))
         .unwrap();
 }
@@ -2340,6 +2342,7 @@ fn protective_replay_clears_sticky_flag_keeps_d2_budget_and_clears_on_second_com
         pin: reaped_child_pin(),
         exit: Some(0),
         exited_survivors: Vec::new(),
+        failed_start: false,
         private_tmp: None,
         temp_cleanup: None,
         activity: None,
@@ -2401,6 +2404,7 @@ fn history_fallback_replay_keeps_pending_until_live_writes_advance_history() {
         pin: reaped_child_pin(),
         exit: Some(0),
         exited_survivors: Vec::new(),
+        failed_start: false,
         private_tmp: None,
         temp_cleanup: None,
         activity: None,
@@ -2703,6 +2707,7 @@ fn attach_without_macos_history_flag_omits_history_fd_and_invalidates() {
         None,
         &mut None,
         &directory,
+        false,
         false,
         Some(&history),
         None,
