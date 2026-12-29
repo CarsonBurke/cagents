@@ -302,12 +302,12 @@ def code(root):
     worktree = require_fixture_home(
         "fixture project", Path(root) / "home/projects/acme-api/.worktrees/feat-webhook-retries")
     source = worktree / "src/api.rs"
-    message = project["feat-webhook-retries"].title
-    if git(worktree, "log", "-1", "--format=%s") != message:
+    planned = project["feat-webhook-retries"]
+    if git(worktree, "log", "-1", "--format=%s") != planned.title:
         write(source, (DATA / "api-committed.rs").read_text())
         git(worktree, "add", "--", "src/api.rs")
-        git(worktree, "commit", "--quiet", "--message", message,
-            at=int(time.time()) - project["feat-webhook-retries"].age)
+        git(worktree, "commit", "--quiet", "--message", planned.title, "--message", planned.about,
+            at=int(time.time()) - planned.age)
     write(source, (DATA / "api-working.rs").read_text())
 
 
@@ -329,7 +329,8 @@ def board(root):
                 note = worktree / "docs" / "changes" / f"{slug.partition('-')[2]}.md"
                 write(note, f"# {planned.title}\n")
                 git(worktree, "add", "--", str(note.relative_to(worktree)))
-                git(worktree, "commit", "--quiet", "--message", planned.title, at=at)
+                git(worktree, "commit", "--quiet", "--message", planned.title, "--message", planned.about,
+                    at=at)
             # Uncommitted files count by their own times, and so do the
             # untracked directories that hold them.
             for entry in git(worktree, "status", "--porcelain", "-z", "--untracked-files=all").split("\0"):
@@ -344,7 +345,8 @@ def board(root):
                 merged = planned.pull_request.merged
                 updated = stamp(at)
                 seeds.append({
-                    "id": f"PR_{project}{number}", "number": number, "title": planned.title, "body": "",
+                    "id": f"PR_{project}{number}", "number": number, "title": planned.title,
+                    "body": planned.about,
                     "state": "MERGED" if merged else "OPEN", "isDraft": planned.pull_request.draft,
                     "headRefName": slug,
                     "headRefOid": git(worktree, "rev-parse", "HEAD"), "baseRefName": "main",

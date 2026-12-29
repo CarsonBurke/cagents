@@ -39,6 +39,7 @@ class PullRequest:
 @dataclasses.dataclass(frozen=True)
 class Worktree:
     title: str  # Its commit's subject and its pull request's title, so its card's.
+    about: str  # What it does, in a sentence: the commit's and the pull request's text.
     age: int  # Seconds since its last change.
     dirty: bool = False
     pull_request: PullRequest | None = None
@@ -97,17 +98,26 @@ WEBSITE = {
     "acme-api": Project(
         owner="acmecorp",
         worktrees={
-            "fix-token-refresh-race": Worktree("Fix the token refresh race", HOUR + 10 * MINUTE),
+            "fix-token-refresh-race": Worktree("Fix the token refresh race",
+                                               "One request refreshes the token while the others wait for it.",
+                                               HOUR + 10 * MINUTE),
             # website-scene.py gives this one its src/api.rs, for the editor
             # and the review.
-            "feat-webhook-retries": Worktree("Announce placed orders to webhook endpoints", 2 * HOUR + 40 * MINUTE,
-                                             dirty=True),
-            "feat-audit-export": Worktree("Stream the audit log as CSV", 2 * HOUR + 10 * MINUTE),
-            "feat-rate-limits": Worktree("Rate-limit the public API per token", 20 * HOUR,
-                                         pull_request=PullRequest(142, approved=True)),
-            "feat-search-facets": Worktree("Facet search results by status and owner", DAY + 6 * HOUR, dirty=True,
-                                           pull_request=PullRequest(139, draft=True)),
-            "feat-bulk-import": Worktree("Import customers from a spreadsheet", 9 * DAY),
+            "feat-webhook-retries": Worktree("Announce placed orders to webhook endpoints",
+                                             "Each endpoint is tried up to five times, waiting longer each time.",
+                                             2 * HOUR + 40 * MINUTE, dirty=True),
+            "feat-audit-export": Worktree("Stream the audit log as CSV",
+                                          "A year of entries downloads without being held in memory.",
+                                          2 * HOUR + 10 * MINUTE),
+            "feat-rate-limits": Worktree("Rate-limit the public API per token",
+                                         "Each token gets 600 requests a minute, counted in Redis.",
+                                         20 * HOUR, pull_request=PullRequest(142, approved=True)),
+            "feat-search-facets": Worktree("Facet search results by status and owner",
+                                           "One query returns the counts beside the results.",
+                                           DAY + 6 * HOUR, dirty=True, pull_request=PullRequest(139, draft=True)),
+            "feat-bulk-import": Worktree("Import customers from a spreadsheet",
+                                         "Rows that can't be read are listed for the person to fix.",
+                                         9 * DAY),
         },
         channels=(
             one_chat("Rate-limit the public API", "feat-rate-limits", "claude",
@@ -138,10 +148,15 @@ WEBSITE = {
     "web-dashboard": Project(
         owner="northwind-ui",
         worktrees={
-            "feat-chart-dark-mode": Worktree("Add dark mode to the dashboard's header", 5 * HOUR),
-            "feat-saved-filters": Worktree("Save a table's filters as a view", 2 * DAY, dirty=True,
-                                           pull_request=PullRequest(203, draft=True)),
-            "fix-table-columns": Worktree("Remember the table's column widths", 10 * DAY),
+            "feat-chart-dark-mode": Worktree("Add dark mode to the dashboard's header",
+                                             "The header follows the theme the charts already use.",
+                                             5 * HOUR),
+            "feat-saved-filters": Worktree("Save a table's filters as a view",
+                                           "A view keeps the filters, the sort and the columns under a name.",
+                                           2 * DAY, dirty=True, pull_request=PullRequest(203, draft=True)),
+            "fix-table-columns": Worktree("Remember the table's column widths",
+                                          "Widths are kept for each person and table.",
+                                          10 * DAY),
         },
         channels=(
             Channel("Saved views for tables", "feat-saved-filters", (
@@ -165,9 +180,12 @@ WEBSITE = {
     "ml-pipeline": Project(
         owner="kestrel-ml",
         worktrees={
-            "feat-held-out-split": Worktree("Hold out a stratified evaluation split", 3 * DAY,
-                                            pull_request=PullRequest(51)),
-            "perf-tokenizer": Worktree("Cache tokenized shards between runs", DAY + 2 * HOUR),
+            "feat-held-out-split": Worktree("Hold out a stratified evaluation split",
+                                            "A fixed tenth of each class is kept out of training.",
+                                            3 * DAY, pull_request=PullRequest(51)),
+            "perf-tokenizer": Worktree("Cache tokenized shards between runs",
+                                       "A second run prepares its data in 40 seconds instead of 11 minutes.",
+                                       DAY + 2 * HOUR),
         },
         channels=(
             one_chat("Hold out an evaluation split", "feat-held-out-split", "claude",
@@ -189,9 +207,12 @@ WEBSITE = {
     "billing-service": Project(
         owner="ledgerline",
         worktrees={
-            "feat-invoice-pdf": Worktree("Render invoices as PDF", HOUR + 30 * MINUTE, dirty=True),
-            "fix-card-retries": Worktree("Retry declined cards with backoff", 2 * DAY,
-                                         pull_request=PullRequest(88, approved=True)),
+            "feat-invoice-pdf": Worktree("Render invoices as PDF",
+                                         "The PDF has the same totals and tax lines as the page.",
+                                         HOUR + 30 * MINUTE, dirty=True),
+            "fix-card-retries": Worktree("Retry declined cards with backoff",
+                                         "Soft declines are tried again after 1, 6 and 24 hours.",
+                                         2 * DAY, pull_request=PullRequest(88, approved=True)),
         },
         channels=(
             one_chat("Retry declined card payments", "fix-card-retries", "codex",
@@ -209,10 +230,12 @@ WEBSITE = {
     "mobile-app": Project(
         owner="northwind-ui",
         worktrees={
-            "feat-system-theme": Worktree("Follow the system theme on iOS and Android", 6 * HOUR,
-                                          pull_request=PullRequest(64)),
-            "fix-upload-retry": Worktree("Offer a retry when an upload fails", DAY + 4 * HOUR,
-                                         pull_request=PullRequest(61, merged=True)),
+            "feat-system-theme": Worktree("Follow the system theme on iOS and Android",
+                                          "The app changes with the phone, without a restart.",
+                                          6 * HOUR, pull_request=PullRequest(64)),
+            "fix-upload-retry": Worktree("Offer a retry when an upload fails",
+                                         "The photo stays on the phone until it has arrived.",
+                                         DAY + 4 * HOUR, pull_request=PullRequest(61, merged=True)),
         },
         channels=(
             one_chat("Match the phone's light or dark theme", "feat-system-theme", "claude",
@@ -226,7 +249,9 @@ WEBSITE = {
     ),
     "infra": Project(
         worktrees={
-            "chore-staging-certs": Worktree("Renew the staging certificates by DNS", 21 * DAY),
+            "chore-staging-certs": Worktree("Renew the staging certificates by DNS",
+                                            "Renewal no longer needs a port open to the internet.",
+                                            21 * DAY),
         },
         past=(
             Past("Check the backups by restoring one", "claude", 14,
@@ -235,7 +260,9 @@ WEBSITE = {
     ),
     "search-indexer": Project(
         worktrees={
-            "fix-accent-folding": Worktree("Match names without their accents", 4 * HOUR),
+            "fix-accent-folding": Worktree("Match names without their accents",
+                                           "Queries are folded as the documents are, so Zoe finds Zoë.",
+                                           4 * HOUR),
         },
         channels=(
             one_chat("Find out why search ignores accents", "fix-accent-folding", "claude",
@@ -245,7 +272,9 @@ WEBSITE = {
     ),
     "docs-site": Project(
         worktrees={
-            "docs-webhook-signatures": Worktree("Explain how webhooks are signed", 3 * DAY + 4 * HOUR),
+            "docs-webhook-signatures": Worktree("Explain how webhooks are signed",
+                                                "Shows how to check a signature in Python, Go and TypeScript.",
+                                                3 * DAY + 4 * HOUR),
         },
         channels=(
             one_chat("Document webhook signatures", "docs-webhook-signatures", "claude",
