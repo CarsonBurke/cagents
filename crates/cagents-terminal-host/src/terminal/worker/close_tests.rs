@@ -584,14 +584,15 @@ fn ordinary_shutdown_stops_a_hup_ignoring_background_job_after_its_shell_exits()
     );
 }
 
-#[test]
-fn ordinary_shutdown_leaves_a_process_that_left_the_session_holding_the_pty() {
-    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
-    // setsid -f forks into a new session and is reparented, keeping the PTY
-    // as its stdio. It is not a job of this terminal: cleanup must neither
-    // signal it nor wait on it to confirm the terminal's own family.
+/// Starts a process that leaves the shell's session, with `redirections` for
+/// its stdio, and returns it once the shell is idle again.
+///
+/// `setsid -f` forks into a new session and is reparented. It is not a job of
+/// this terminal: cleanup must neither signal it nor wait on it to confirm the
+/// terminal's own family.
+fn process_outside_the_session(shell: &CloseSafetyShell, redirections: &str) -> ShutdownJob {
     #[cfg(target_os = "linux")]
-    let command = b"setsid -f sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60'; printf 'READY_%s\\n' FORKED\n";
+    let command = "setsid -f sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60'";
     #[cfg(target_os = "macos")]
     let command = {
         fs::write(
@@ -609,11 +610,19 @@ os.execl("/bin/sleep", "sleep", "60")
 "#,
         )
         .unwrap();
-        b"/usr/bin/python3 setsid.py; printf 'READY_%s\\n' FORKED\n"
+        "/usr/bin/python3 setsid.py"
     };
-    let outside = shutdown_job(&shell, command, Some("sleep"));
+    let line = format!("{command} {redirections}; printf 'READY_%s\\n' FORKED\n");
+    let outside = shutdown_job(shell, line.as_bytes(), Some("sleep"));
     // Until the process that forked it exits, it is that job's child.
     shell.wait_for_text("READY_FORKED");
+    outside
+}
+
+#[test]
+fn ordinary_shutdown_leaves_a_process_that_left_the_session_holding_the_pty() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    let outside = process_outside_the_session(&shell, "");
     let started = Instant::now();
     let outcome = shell.terminal.shutdown();
     let elapsed = started.elapsed();
@@ -625,6 +634,25 @@ os.execl("/bin/sleep", "sleep", "60")
     assert!(
         !outside.0.wait_for_exit(Duration::ZERO).unwrap(),
         "ordinary shutdown must not stop a process outside the terminal's family"
+    );
+}
+
+/// The holder reports what outlives the root together with its exit, so a
+/// natural end always knows about this process, while a shutdown may not yet.
+#[test]
+fn a_terminal_completes_while_a_process_that_left_its_session_runs_on() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    let outside = process_outside_the_session(&shell, "</dev/null >/dev/null 2>&1");
+    shell.terminal.input(b"exit 3\n").unwrap();
+    let events = shell.terminal.events();
+    shell.wait_for("the terminal to report its own end", || {
+        events
+            .try_iter()
+            .any(|event| matches!(event, TerminalEvent::Completed { exit_code: 3, .. }))
+    });
+    assert!(
+        !outside.0.wait_for_exit(Duration::ZERO).unwrap(),
+        "a terminal's end must not stop a process outside its family"
     );
 }
 

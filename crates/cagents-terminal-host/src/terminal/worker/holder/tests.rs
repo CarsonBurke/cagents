@@ -2063,7 +2063,7 @@ fn forced_pre_grant_holder_kill_removes_report_socket() {
 }
 
 #[test]
-fn held_child_live_pinned_family_blocks_exited_confirmation_until_job_ends() {
+fn only_a_pinned_job_that_a_close_left_blocks_exited_confirmation() {
     struct JobGuard(Child);
     impl Drop for JobGuard {
         fn drop(&mut self) {
@@ -2102,22 +2102,27 @@ fn held_child_live_pinned_family_blocks_exited_confirmation_until_job_ends() {
     let pid = job.0.id() as libc::pid_t;
     let process = registry::Process::read(pid).unwrap();
     let pin = PinnedProcess::open(job.0.id()).unwrap();
+    let member = super::super::close_processes::PinnedMember {
+        pid,
+        group: pid,
+        start: process.start,
+        pidfd: pin,
+    };
     held.child
-        .record_pinned_family(vec![super::super::close_processes::PinnedMember {
-            pid,
-            group: pid,
-            start: process.start,
-            pidfd: pin,
-        }]);
+        .record_pinned_family(vec![member.try_clone().unwrap()]);
 
     assert!(held.child.has_live_pinned_family());
+    super::super::confirm_exited_family(&held.child, Instant::now() + Duration::from_secs(5))
+        .expect("a job that left the session is not what the terminal waits for");
+
+    held.child.record_left_by_close(vec![member]);
     assert!(
         super::super::confirm_exited_family(
             &held.child,
             Instant::now() + Duration::from_millis(80)
         )
         .is_err(),
-        "live pinned reparented job must keep exited-family confirmation pending"
+        "what a confirmed close couldn't stop must keep the cleanup pending"
     );
 
     job.0.kill().unwrap();
