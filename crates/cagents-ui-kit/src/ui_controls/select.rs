@@ -57,6 +57,8 @@ const MENU_CHECK_GAP: f32 = space::S;
 const PROVIDER_ICON_SIZE: f32 = design::LEADING_ICON_SIZE as f32;
 /// What an option's icon takes before its words.
 const PROVIDER_ICON_ROOM: f32 = PROVIDER_ICON_SIZE + space::S;
+/// The least between an option and the name of whose it is.
+const PROVIDER_NAME_GAP: f32 = space::L;
 
 /// A single-choice select control styled in the shell's design system.
 pub struct Select<'a, S, Message>
@@ -151,7 +153,8 @@ where
     }
 
     /// Whose each option is, in their order: its icon goes before the option,
-    /// and assistive technology reads its name there.
+    /// and assistive technology reads its name there. The menu names each at
+    /// the first of its options, so options of one provider belong together.
     pub fn providers(mut self, providers: Vec<Provider>) -> Self {
         debug_assert_eq!(providers.len(), self.options.len());
         self.providers = providers;
@@ -166,6 +169,16 @@ where
             None => option.into(),
         })
     }
+}
+
+/// The provider named at the option at `index`: whose it is, where the one
+/// before is another's.
+fn named_provider(providers: &[Provider], index: usize) -> Option<Provider> {
+    let provider = *providers.get(index)?;
+    let before = index
+        .checked_sub(1)
+        .and_then(|before| providers.get(before));
+    (before != Some(&provider)).then_some(provider)
 }
 
 /// Draws `provider`'s icon at `x`, centred on `y`.
@@ -214,6 +227,10 @@ pub(crate) struct State {
     /// The placeholder's width, while it shows.
     placeholder_width: f32,
     max_option_width: f32,
+    /// Whose the options are, and the width of the name the menu ends each
+    /// row with, or zero for one that has none.
+    providers: Vec<Provider>,
+    provider_widths: Vec<f32>,
     text_size: f32,
     /// The typography the widths were measured in.
     typography: u64,
@@ -239,8 +256,25 @@ impl State {
         self.measured_widths = measure(true);
         self.regular_widths = measure(false);
         self.max_option_width = self.measured_widths.iter().copied().fold(0.0, f32::max);
+        self.provider_widths = (0..self.providers.len())
+            .map(|index| {
+                named_provider(&self.providers, index).map_or(0.0, |provider| {
+                    measure_label(provider.label(), text_size, false)
+                })
+            })
+            .collect();
         self.text_size = text_size;
         self.typography = typography;
+    }
+
+    /// The widest row of the menu, from its option to what follows it.
+    fn max_row_width(&self) -> f32 {
+        self.measured_widths
+            .iter()
+            .zip(&self.provider_widths)
+            .filter(|(_, provider)| **provider > 0.0)
+            .map(|(option, provider)| option + PROVIDER_NAME_GAP + provider)
+            .fold(self.max_option_width, f32::max)
     }
 
     /// Whether the widths were measured for options now set at `text_size`.
@@ -266,6 +300,8 @@ impl Default for State {
             regular_widths: Vec::new(),
             placeholder_width: 0.0,
             max_option_width: 0.0,
+            providers: Vec::new(),
+            provider_widths: Vec::new(),
             text_size: 0.0,
             typography: design::typography_epoch(),
             menu: Rectangle::default(),
@@ -391,7 +427,8 @@ where
             .source
             .iter()
             .map(String::as_str)
-            .ne(self.options.iter().map(AsRef::as_ref));
+            .ne(self.options.iter().map(AsRef::as_ref))
+            || state.providers != self.providers;
         let metrics_changed = !state.measured_at(self.text_size);
         if options_changed || state.selected != self.selected || metrics_changed {
             // An option whose words changed is still the one at its place, as
@@ -403,6 +440,7 @@ where
                     .iter()
                     .map(|item| item.as_ref().to_owned())
                     .collect();
+                state.providers.clone_from(&self.providers);
                 state.measure(self.text_size);
             }
             state.selected = self.selected;
@@ -432,6 +470,7 @@ where
                 .iter()
                 .map(|item| item.as_ref().to_owned())
                 .collect();
+            state.providers.clone_from(&self.providers);
             state.measure(self.text_size);
         }
         state.placeholder_width = self
@@ -785,7 +824,7 @@ where
                 } else {
                     PROVIDER_ICON_ROOM
                 }
-                + state.max_option_width
+                + state.max_row_width()
                 + MENU_CHECK_GAP
                 + MENU_CHECK_SIZE
                 + scrollbar_reserve,
@@ -910,6 +949,26 @@ impl<S: AsRef<str>, Message> MenuOverlay<'_, S, Message> {
             return 0.0;
         }
         count as f32 * MENU_ROW_HEIGHT + (count - 1) as f32 * MENU_ROW_GAP
+    }
+
+    /// `content` as a row draws it, in bold where it is the chosen option.
+    fn label(&self, content: &str, chosen: bool) -> Text {
+        Text {
+            content: content.to_owned(),
+            bounds: Size::new(f32::INFINITY, design::line_body()),
+            size: Pixels(self.text_size),
+            line_height: text::LineHeight::Absolute(Pixels(design::line_body())),
+            font: if chosen {
+                design::heading_font()
+            } else {
+                cosmic::font::default()
+            },
+            align_x: text::Alignment::Left,
+            align_y: alignment::Vertical::Center,
+            shaping: text::Shaping::Advanced,
+            wrapping: text::Wrapping::None,
+            ellipsize: text::Ellipsize::None,
+        }
     }
 
     fn is_scrollable(&self, inner_height: f32) -> bool {
@@ -1268,7 +1327,32 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     draw_provider(renderer, *provider, text_x, row.center_y(), on, inner);
                     text_x += PROVIDER_ICON_ROOM;
                 }
-                let text_width = (check_x - MENU_CHECK_GAP - text_x).max(0.0);
+                let mut text_width = (check_x - MENU_CHECK_GAP - text_x).max(0.0);
+                if let Some(provider) = named_provider(self.providers, index) {
+                    let width = self
+                        .state
+                        .provider_widths
+                        .get(index)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let name_x = (check_x - MENU_CHECK_GAP - width).max(text_x);
+                    let slot = Rectangle {
+                        x: name_x,
+                        width: text_x + text_width - name_x,
+                        ..row
+                    };
+                    if let Some(slot) = slot.intersection(&inner) {
+                        super::fade_text::fill_faded(
+                            renderer,
+                            self.label(provider.label(), false),
+                            Point::new(name_x, row.center_y()),
+                            design::muted_color(theme),
+                            slot,
+                            width,
+                        );
+                    }
+                    text_width = (name_x - PROVIDER_NAME_GAP - text_x).max(0.0);
+                }
                 let widths = if is_selected {
                     &self.state.measured_widths
                 } else {
@@ -1284,22 +1368,7 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                 };
                 super::fade_text::fill_faded(
                     renderer,
-                    Text {
-                        content: option.as_ref().to_owned(),
-                        bounds: Size::new(f32::INFINITY, design::line_body()),
-                        size: Pixels(self.text_size),
-                        line_height: text::LineHeight::Absolute(Pixels(design::line_body())),
-                        font: if is_selected {
-                            design::heading_font()
-                        } else {
-                            cosmic::font::default()
-                        },
-                        align_x: text::Alignment::Left,
-                        align_y: alignment::Vertical::Center,
-                        shaping: text::Shaping::Advanced,
-                        wrapping: text::Wrapping::None,
-                        ellipsize: text::Ellipsize::None,
-                    },
+                    self.label(option.as_ref(), is_selected),
                     Point::new(text_x, row.center_y()),
                     on,
                     slot,
@@ -1497,6 +1566,63 @@ mod tests {
                 Some(format!("{}, Auto", Provider::Codex.label()))
             )
         );
+    }
+
+    /// Two providers' first options can be worded alike, so the menu says
+    /// whose each is and makes room for it.
+    #[test]
+    fn a_menu_names_each_provider_once() {
+        let providers = [Provider::Claude, Provider::Claude, Provider::Codex];
+        let named: Vec<_> = (0..4)
+            .map(|index| named_provider(&providers, index))
+            .collect();
+        assert_eq!(
+            named,
+            [Some(Provider::Claude), None, Some(Provider::Codex), None]
+        );
+
+        let renderer = headless_renderer();
+        let menu_width = |providers: Vec<Provider>| {
+            let mut element: Element<'_, usize> =
+                select(&["Auto", "Work", "Auto"][..], Some(0), |index| index)
+                    .providers(providers)
+                    .into();
+            let mut tree = Tree::new(element.as_widget());
+            let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            let state = tree.state.downcast_mut::<State>();
+            state.open(3, Some(0));
+            let named = state
+                .provider_widths
+                .iter()
+                .map(|width| *width > 0.0)
+                .collect::<Vec<_>>();
+            let mut overlay = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .expect("the menu is open");
+            let width = overlay
+                .as_overlay_mut()
+                .layout(&renderer, viewport.size())
+                .size()
+                .width;
+            (named, width)
+        };
+        let (named, width) = menu_width(providers.to_vec());
+        assert_eq!(named, [true, false, true]);
+        let auto = measure_label("Auto", design::text_body(), true);
+        let codex = measure_label(Provider::Codex.label(), design::text_body(), false);
+        assert!(width >= PROVIDER_ICON_ROOM + auto + PROVIDER_NAME_GAP + codex);
     }
 
     /// A figure in an option moves while the menu is open.

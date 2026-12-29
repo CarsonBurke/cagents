@@ -273,7 +273,7 @@ pub(in crate::control) fn typeable(
 }
 
 /// What a listing calls `account`: its label or email as it reads, marked
-/// as the provider's system login where it is one, or else its ID, which is
+/// as the provider's own login where it is one, or else its ID, which is
 /// then all that names it. Two of one provider's accounts called alike
 /// among `accounts` show the first eight characters of the ID's last
 /// component beside the name. `--ids` gives the whole ID.
@@ -281,9 +281,9 @@ pub(in crate::control) fn called(account: &AccountInfo, accounts: &[AccountInfo]
     let base = |account: &AccountInfo| {
         let system = account.id.as_str().ends_with("/system");
         match (super::display_name(account), system) {
-            (Some(name), true) => format!("{name} (system login)"),
+            (Some(name), true) => format!("{name} (own login)"),
             (Some(name), false) => name,
-            (None, true) => "system login".into(),
+            (None, true) => "own login".into(),
             (None, false) => account.id.to_string(),
         }
     };
@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(ambiguous.kind, "ambiguous_account");
         assert_eq!(
             ambiguous.message,
-            "\"shared\" names more than one account. Name one of these:\n  codex  shared@example.invalid (system login)  as codex/shared\n  claude  shared@example.invalid  as claude/shared"
+            "\"shared\" names more than one account. Name one of these:\n  codex  shared@example.invalid (own login)  as codex/shared\n  claude  shared@example.invalid  as claude/shared"
         );
         assert!(!ambiguous.message.contains("d67d88ca"), "no UUIDs");
         let details = ambiguous.details.unwrap();
@@ -372,7 +372,7 @@ mod tests {
         assert!(
             unknown
                 .message
-                .starts_with("No account is called \"plan9\" among claude accounts (an archived account goes by its ID). Name one of these:\n  claude  me@example.invalid (system login)  as me\n"),
+                .starts_with("No account is called \"plan9\" among claude accounts (an archived account goes by its ID). Name one of these:\n  claude  me@example.invalid (own login)  as me\n"),
             "{}",
             unknown.message
         );
@@ -483,12 +483,12 @@ mod tests {
         let mut accounts = accounts();
         assert_eq!(
             called(&accounts[0], &accounts),
-            "me@example.invalid (system login)"
+            "me@example.invalid (own login)"
         );
         // Another provider's account of the same name is told apart by its
         // provider, which a row shows beside it.
         assert_eq!(called(&accounts[2], &accounts), "shared@example.invalid");
-        assert_eq!(called(&accounts[4], &accounts), "system login");
+        assert_eq!(called(&accounts[4], &accounts), "own login");
         accounts.push(named(
             "claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11",
             Provider::Claude,

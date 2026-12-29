@@ -9,7 +9,7 @@ pub(super) fn automatic_row<'a>(provider: Provider, chosen: bool) -> Element<'a,
             } else {
                 crate::ui_controls::Choice::Off
             },
-            format!("Choose the {} account automatically", provider.label()),
+            format!("Auto for {}", provider.label()),
             Some(Message::AccountUi(Action::SetAutomatic(provider))),
         ),
         "cagents picks the account for each new chat by what every account has left",

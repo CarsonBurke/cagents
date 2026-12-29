@@ -798,7 +798,7 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("work (shown)"), "{shown}");
-        assert!(!shown.contains("system login (shown)"), "{shown}");
+        assert!(!shown.contains("own login (shown)"), "{shown}");
 
         // When the filtered account had no recorded use in the period, the
         // heading still names it and the unfiltered table stays clear.

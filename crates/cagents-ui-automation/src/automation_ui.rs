@@ -153,6 +153,9 @@ pub struct TargetChoice {
     /// project's own choice, or else the application default. It is what an
     /// automation was saved with before anyone had to choose one for it.
     pub defaults: BTreeMap<Provider, AccountId>,
+    /// The providers whose account in `defaults` the project chose, which its
+    /// runs then stay on.
+    pub own: BTreeSet<Provider>,
     /// The accounts that a run here may leave although its automation names
     /// them, where nobody chose them for it.
     pub may_leave: Arc<[AccountId]>,
@@ -171,6 +174,9 @@ pub struct AccountChoice {
     pub label: String,
     pub provider: Provider,
     pub id: AccountId,
+    /// Whether the person chose it for new chats, which work that names no
+    /// account then starts on.
+    pub new_chats: bool,
 }
 
 pub use crate::launch_form::{ModelChoice, ModelSource, Models};
@@ -1008,7 +1014,7 @@ impl Draft {
         if self.target.is_none() && !self.project_agnostic {
             self.target = Some(self.targets.len());
             // A project's directories all start work on its own accounts.
-            let (project, defaults, may_leave) = self
+            let (project, defaults, own, may_leave) = self
                 .targets
                 .iter()
                 .find(|entry| entry.target.repository == definition.agent.target.repository)
@@ -1022,6 +1028,7 @@ impl Draft {
                         (
                             format!("{} (no longer listed)", folder_name(checkout)),
                             BTreeMap::new(),
+                            BTreeSet::new(),
                             Arc::default(),
                         )
                     },
@@ -1029,6 +1036,7 @@ impl Draft {
                         (
                             entry.project.clone(),
                             entry.defaults.clone(),
+                            entry.own.clone(),
                             Arc::clone(&entry.may_leave),
                         )
                     },
@@ -1065,6 +1073,7 @@ impl Draft {
                 label,
                 target: definition.agent.target.clone(),
                 defaults,
+                own,
                 may_leave,
             });
         }
@@ -1719,6 +1728,64 @@ impl Draft {
             .get(&provider(self.provider))
     }
 
+    /// Which account its runs use under Auto: the project's, or else the one
+    /// chosen for new chats while that has usage. Nothing where that can't be
+    /// said yet.
+    fn auto_account(&self) -> Option<String> {
+        let agent = provider(self.provider);
+        // It signs in by itself, so it has no accounts to tell apart.
+        if agent == Provider::Omp {
+            return None;
+        }
+        let target = self.working_target().map(|index| &self.targets[index]);
+        if target.is_none() && !self.has_own_folder() {
+            return None;
+        }
+        if let Some(target) = target {
+            // Unknown for a project that isn't open, which may have its own.
+            let id = target.defaults.get(&agent)?;
+            if target.own.contains(&agent) {
+                let account = self.accounts.iter().find(|account| account.id == *id)?;
+                return Some(format!(
+                    "Runs use {}, this project’s account.",
+                    account.label
+                ));
+            }
+        }
+        let accounts: Vec<_> = self
+            .accounts
+            .iter()
+            .filter(|account| account.provider == agent)
+            .collect();
+        match accounts.as_slice() {
+            [] => None,
+            [only] => Some(format!("Runs use {}.", only.label)),
+            several => Some(match several.iter().find(|account| account.new_chats) {
+                Some(first) => format!(
+                    "Runs use {}, or another account while it’s out of usage.",
+                    first.label
+                ),
+                None => "Each run uses whichever account has the most usage to spare.".into(),
+            }),
+        }
+    }
+
+    /// Whether its runs would use another account than the one it was opened
+    /// with, whose models may take other efforts. A project's checkouts all
+    /// use the same ones.
+    fn moved_account(&self) -> bool {
+        let project = |target: Option<usize>| {
+            target
+                .and_then(|index| self.targets.get(index))
+                .map(|target| &target.target.repository)
+        };
+        self.baseline.as_ref().is_some_and(|baseline| {
+            baseline.account != self.account
+                || self.account == DraftAccount::Auto
+                    && project(baseline.target) != project(self.working_target())
+        })
+    }
+
     /// The models its runs can choose from: those of the account it names, or
     /// of its target's own under Auto.
     fn models<'a>(&self, models: &'a Models) -> &'a [crate::chat::Model] {
@@ -1871,7 +1938,8 @@ impl Draft {
         models: &Models,
         commands: &[commands::Summary],
     ) -> Result<Definition, String> {
-        self.launch.check(self.models(models))?;
+        self.launch
+            .check(self.models(models), self.moved_account())?;
         let when = match self.trigger {
             PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },

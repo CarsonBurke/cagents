@@ -1,6 +1,6 @@
 use super::*;
 use crate::commands::RoutingReason;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 fn definition(name: &str) -> Definition {
     Definition {
@@ -396,7 +396,7 @@ fn routing_names_the_account_and_why_it_was_chosen() {
     let other: AccountId = format!("claude/{}", Uuid::from_u128(9)).parse().unwrap();
     let label = account_label(&[], &other);
     assert!(!label.contains(&Uuid::from_u128(9).to_string()), "{label}");
-    assert_eq!(account_label(&[], &account), "Codex signed-in account");
+    assert_eq!(account_label(&[], &account), "Codex's own login");
 }
 
 /// #3424: iced's own responsive wrapper offers nothing to assistive
@@ -610,6 +610,81 @@ fn a_command_form_asks_for_the_models_of_each_agent() {
     assert_eq!(selected, 1);
     let kept = draft.definition(&state.models).unwrap();
     assert_eq!(kept.variants, saved.definition.variants);
+}
+
+/// A form opened on a command that runs Claude's `listed` model, which offers
+/// only the medium effort, at `effort`.
+fn editing_effort(model: Option<&str>, effort: Option<&str>) -> State {
+    let mut state = State::default();
+    let listed = crate::chat::Model {
+        id: "listed".into(),
+        label: "Listed".into(),
+        reasoning: vec!["medium".into()],
+    };
+    state.set_models(Models {
+        latest: BTreeMap::from([(Provider::Claude, vec![listed])]),
+        accounts: BTreeMap::new(),
+    });
+    let mut saved = command("Review", 3);
+    saved.definition.variants[0].model = model.map(Into::into);
+    saved.definition.variants[0].reasoning_effort = effort.map(Into::into);
+    open(&mut state, saved);
+    state.update(Action::Edit);
+    state
+}
+
+fn drafted_effort(state: &State) -> Result<Option<String>, String> {
+    let draft = state.draft.as_ref().unwrap();
+    draft
+        .definition(&state.models)
+        .map(|definition| definition.variants[0].reasoning_effort.clone())
+}
+
+#[test]
+fn a_command_asks_for_the_id_of_another_model() {
+    let mut state = editing_effort(None, None);
+    state.update(Action::VariantModel(0, ModelChoice::Custom));
+    let error = drafted_effort(&state).unwrap_err();
+    assert!(error.contains("Enter the model’s ID"), "{error}");
+    state.update(Action::VariantModelId(0, "future".into()));
+    assert_eq!(drafted_effort(&state), Ok(None));
+}
+
+/// A command saved with an effort its model no longer lists can still be
+/// changed otherwise, until the agent runs on another account.
+#[test]
+fn a_command_keeps_its_saved_effort_on_the_same_accounts() {
+    let mut state = editing_effort(Some("listed"), Some("low"));
+    type_name(&mut state, "Renamed");
+    state.update(Action::VariantModel(
+        0,
+        ModelChoice::Listed("listed".into()),
+    ));
+    assert_eq!(drafted_effort(&state), Ok(Some("low".into())));
+
+    state.update(Action::VariantEffort(0, Some("max".into())));
+    let error = drafted_effort(&state).unwrap_err();
+    assert!(error.contains("Listed doesn’t offer Max"), "{error}");
+    state.update(Action::VariantEffort(0, Some("low".into())));
+
+    // An account of another provider changes nothing for this one.
+    let account = |provider| crate::account::Account::system(provider).id();
+    state.update(Action::Automatic(false));
+    state.update(Action::PinAccount(account(Provider::Codex), true));
+    assert_eq!(drafted_effort(&state), Ok(Some("low".into())));
+    state.update(Action::PinAccount(account(Provider::Claude), true));
+    let error = drafted_effort(&state).unwrap_err();
+    assert!(error.contains("Listed doesn’t offer Low"), "{error}");
+    // Nor do two of its accounts leave it where it was.
+    let second = "claude/6f0a5e54-6b0c-4a5c-9a7e-0f8f2f1f7a11";
+    state.update(Action::PinAccount(second.parse().unwrap(), true));
+    assert!(drafted_effort(&state).is_err());
+    state.update(Action::Automatic(true));
+    assert_eq!(drafted_effort(&state), Ok(Some("low".into())));
+
+    let mut state = editing_effort(None, Some("high"));
+    state.update(Action::VariantModel(0, ModelChoice::Default));
+    assert_eq!(drafted_effort(&state), Ok(Some("high".into())));
 }
 
 #[test]

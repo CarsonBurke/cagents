@@ -568,10 +568,7 @@ mod tests {
             diagnostics: vec![],
         };
         let info = human(&report, false, None, None, None);
-        assert!(
-            info.contains("\nclaude  team plan (system login)\n"),
-            "{info}"
-        );
+        assert!(info.contains("\nclaude  team plan (own login)\n"), "{info}");
         assert!(info.contains("\nclaude  me@example.invalid\n"), "{info}");
         assert!(
             info.contains("\nclaude  claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11\n"),
@@ -588,7 +585,7 @@ mod tests {
         assert_eq!(rows.len(), 6, "{}", list.human);
         assert!(rows[5].ends_with("such as --account me"), "{}", list.human);
         assert!(
-            rows[1].contains("  team plan (system login)  "),
+            rows[1].contains("  team plan (own login)  "),
             "{}",
             list.human
         );

@@ -325,22 +325,30 @@ impl ModelSelection {
 
     /// Refuses a typed model left empty, and an effort the listed model does
     /// not offer, by name. A typed model's efforts are the provider's to
-    /// check, and what was saved before stays as it is.
-    pub fn check(&self, models: &[Model]) -> Result<(), String> {
+    /// check, and what was saved before stays as it is on the account it was
+    /// saved for. On another, `moved`, an effort it doesn't offer would run as
+    /// a lower one or be refused, by its provider.
+    pub fn check(&self, models: &[Model], moved: bool) -> Result<(), String> {
         if self.custom && self.model.trim().is_empty() {
             return Err("Enter the model’s ID, or choose a model from the list".into());
         }
-        if self
+        let as_saved = self
             .kept
             .as_ref()
-            .is_some_and(|(model, effort)| *model == self.model && *effort == self.effort)
-        {
+            .is_some_and(|(model, effort)| *model == self.model && *effort == self.effort);
+        if as_saved && !moved {
             return Ok(());
         }
         match (self.listed(models), &self.effort) {
             (Some(model), Some(effort)) if !model.reasoning.contains(effort) => Err(format!(
-                "{} does not offer the {effort} reasoning effort; choose one it lists",
-                model.label
+                "{} doesn’t offer {} effort. Choose {}Default.",
+                model.label,
+                effort_label(effort),
+                if model.reasoning.is_empty() {
+                    ""
+                } else {
+                    "another, or "
+                }
             )),
             _ => Ok(()),
         }

@@ -382,6 +382,10 @@ fn render(
 
 fn short_account_name(name: &str) -> String {
     let trimmed = name.trim();
+    // The daemon's word for the provider's own login, which the report keeps.
+    if trimmed == "system login" {
+        return "own login".into();
+    }
     trimmed
         .split_once('@')
         .map_or(trimmed, |(local, _)| local)
@@ -444,6 +448,12 @@ mod tests {
             ],
             diagnostics: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_providers_own_login_goes_by_that_name() {
+        assert_eq!(short_account_name("system login"), "own login");
+        assert_eq!(short_account_name("me@example.invalid"), "me");
     }
 
     #[test]

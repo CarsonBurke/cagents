@@ -361,6 +361,23 @@ impl Draft {
         pinned.next().filter(|_| pinned.next().is_none())
     }
 
+    /// Whether an agent of `provider` may run on other accounts than when the
+    /// form was opened. One left without any runs on none.
+    fn moved_account(&self, provider: Provider) -> bool {
+        let allowed = |automatic: bool, pinned: &[AccountId]| {
+            (!automatic).then(|| {
+                pinned
+                    .iter()
+                    .filter(|account| provider_of(account) == Some(provider))
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+            })
+        };
+        let now = allowed(self.automatic, &self.pinned);
+        now.as_ref().is_none_or(|accounts| !accounts.is_empty())
+            && now != allowed(self.baseline.automatic, &self.baseline.pinned)
+    }
+
     /// The definition as entered, checked as far as this window can; the
     /// daemon checks it all again when saving.
     fn definition(&self, models: &Models) -> Result<Definition, String> {
@@ -374,9 +391,10 @@ impl Draft {
         let mut variants = Vec::with_capacity(self.variants.len());
         for variant in &self.variants {
             let provider = variant.provider();
-            variant
-                .launch
-                .check(models.of(provider, self.account(provider)))?;
+            variant.launch.check(
+                models.of(provider, self.account(provider)),
+                self.moved_account(provider),
+            )?;
             variants.push(Variant {
                 provider,
                 model: variant.launch.model(),
@@ -1160,7 +1178,9 @@ pub fn account_label<'a>(
     }
     let (_, key) = id.as_str().split_once('/').unwrap_or_default();
     match (provider_of(id), key) {
-        (Some(provider), "system") => format!("{} signed-in account", provider.label()),
+        (Some(provider), "system") => {
+            format!("{}'s own login", crate::account::probe::cli_name(provider))
+        }
         (Some(provider), _) => format!("another {} account", provider.label()),
         (None, _) => "another account".into(),
     }
