@@ -1317,6 +1317,9 @@ struct StartupError {
     refused: Option<cagents::upgrade::RefusedUpdate>,
     /// The update is being set aside, after which cagents opens.
     opening: bool,
+    /// The person closed this window, so an answer already on its way must
+    /// not open cagents.
+    closing: bool,
     /// Why the last press could not even start the launcher, shown in place
     /// of a dialog that silently did nothing.
     retry_failure: Option<String>,
@@ -1389,6 +1392,7 @@ impl cosmic::Application for StartupError {
                 trouble,
                 refused,
                 opening: false,
+                closing: false,
                 retry_failure: None,
             },
             cosmic::app::Task::none(),
@@ -1409,7 +1413,11 @@ impl cosmic::Application for StartupError {
 
     fn update(&mut self, message: StartupErrorMessage) -> cosmic::app::Task<StartupErrorMessage> {
         match message {
-            StartupErrorMessage::Close => iced::exit().map(cosmic::Action::App),
+            StartupErrorMessage::Close => {
+                self.closing = true;
+                iced::exit().map(cosmic::Action::App)
+            }
+            _ if self.closing => cosmic::app::Task::none(),
             // One more press while it was on its way.
             StartupErrorMessage::Retry if self.opening => cosmic::app::Task::none(),
             StartupErrorMessage::Retry => {
@@ -1417,6 +1425,7 @@ impl cosmic::Application for StartupError {
                     return self.open(Ok(()));
                 };
                 self.opening = true;
+                self.retry_failure = None;
                 // This looks at every running program, and may wait for some
                 // to end.
                 iced::Task::perform(
