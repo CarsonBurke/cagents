@@ -229,8 +229,7 @@ fn a_project_that_is_not_found_is_the_persons_to_choose() {
 #[test]
 fn one_that_answers_permission_prompts_says_that_it_does() {
     let answers = |trigger| {
-        let mode = crate::automations::prompts::read_only_mode(crate::agent::Provider::Claude);
-        let bots = file(&[json!({"triggers": [trigger], "permission_mode": mode})]);
+        let bots = file(&[json!({"triggers": [trigger]})]);
         let shown = texts(&ImportReview::new(bots, web(), &[]), 900.0);
         shown.iter().any(|drawn| drawn == "Answers for you")
     };

@@ -188,6 +188,19 @@ pub(crate) struct Settled {
     pub(crate) at_ms: u64,
 }
 
+/// A prompt an automation was sent and hasn't decided.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SentPrompt {
+    pub(crate) session: TerminalId,
+    pub(crate) request_id: String,
+    /// `None` where it can't be read.
+    pub(crate) request: Option<SettledRequest>,
+    /// When it was first sent.
+    pub(crate) at_ms: u64,
+    /// Whether the person wrote in the session since.
+    pub(crate) written: bool,
+}
+
 /// What tells a settled prompt from another its provider gives the same ID.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -647,6 +660,87 @@ impl Registry {
                 at_ms,
             },
         )
+    }
+
+    /// Keeps `prompt`, in place of what had its ID before.
+    pub(crate) fn keep_sent_prompt(&self, prompt: &SentPrompt) -> Result<(), String> {
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO automation_prompts_sent
+                     (session, request_id, at_ms, written, record)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    prompt.session.to_string(),
+                    prompt.request_id,
+                    prompt.at_ms as i64,
+                    prompt.written,
+                    encode(&prompt.request)?
+                ],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Every prompt kept with [`Self::keep_sent_prompt`].
+    pub(crate) fn sent_prompts(&self) -> Result<Vec<SentPrompt>, String> {
+        let rows: Vec<(String, String, i64, bool, String)> = self
+            .db
+            .prepare_cached(
+                "SELECT session, request_id, at_ms, written, record FROM automation_prompts_sent",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| error.to_string())?;
+        rows.into_iter()
+            .map(|(session, request_id, at_ms, written, record)| {
+                Ok(SentPrompt {
+                    session: session
+                        .parse()
+                        .map_err(|_| "The session of a prompt sent is malformed".to_owned())?,
+                    request_id,
+                    request: serde_json::from_str(&record).unwrap_or_default(),
+                    at_ms: u64::try_from(at_ms).unwrap_or_default(),
+                    written,
+                })
+            })
+            .collect()
+    }
+
+    /// Keeps that the person wrote in `session` after the prompts sent there.
+    pub(crate) fn wrote_after_prompts(&self, session: TerminalId) -> Result<(), String> {
+        self.db
+            .execute(
+                "UPDATE automation_prompts_sent SET written = 1 WHERE session = ?1 AND written = 0",
+                [session.to_string()],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Forgets that prompt `request_id` of `session` was sent.
+    pub(crate) fn forget_sent_prompt(
+        &self,
+        session: TerminalId,
+        request_id: &str,
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                "DELETE FROM automation_prompts_sent WHERE session = ?1 AND request_id = ?2",
+                params![session.to_string(), request_id],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     /// The settled entry for `(session, request_id)` within `retention_ms` of

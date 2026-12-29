@@ -82,9 +82,9 @@ pub(super) struct Turn {
     /// Each prompt with how the reply names it, as it was when the turn
     /// started.
     pub(super) prompts: Vec<(String, Key, chat::Request)>,
-    /// How often the person had written in each of their sessions then. A
-    /// linked device keeps that itself for its own.
-    pub(super) written: BTreeMap<TerminalId, u64>,
+    /// How often the person had written in each one's session as it was first
+    /// sent to an automation. A linked device keeps that itself for its own.
+    pub(super) written: BTreeMap<Key, u64>,
 }
 
 /// Whether an automation may still answer a prompt it was asked about.

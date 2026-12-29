@@ -2076,9 +2076,8 @@ Agents can't use these commands to list or answer requests.
 An automation can start when an agent asks for permission instead of on a
 schedule: choose **When an agent asks for permission** as its **Trigger**, and
 **Every project** or one of them under **Projects**. Its runs then answer the
-permission prompts and questions your chats stop on there. What to allow, refuse or
-leave for you is up to the bot's own prompt, which you write; a new one starts with
-nothing but what you put there. Whatever it says, cagents lets an automation only pick
+permission prompts and questions your chats stop on there. Its prompt, which you write,
+says what to allow, refuse or leave for you. Whatever it says, cagents lets an automation only pick
 one of the answers a prompt offers, never one that lasts beyond the agent's current
 turn, and never lets it type a secret.
 
@@ -2097,8 +2096,9 @@ to change or delete as you like.
 Each run is given the requests that wait: what each asks, its answers, and which chat
 asks it, by its ID, title, agent, folder and permission mode, and by its device if that
 is a linked one. It isn't given what was
-said there, so it doesn't know what you ruled out in that chat. Its agent can look
-with `cagents transcript ID`, which the **Permission reviewer**'s prompt tells it. A
+said there, so it doesn't know what you ruled out unless it looks with `cagents
+transcript ID`. The **Permission reviewer**'s prompt tells it when to; say so in your
+own if you want that. The command doesn't work in Codex's **Read only** mode. A
 request that Codex marks as one a person has to decide is always left for you, as is a
 Codex request of a kind cagents doesn't know. One that offers no way to allow it
 without lasting past the turn, such as a file change that also asks for a folder, it
@@ -2106,7 +2106,9 @@ can refuse or leave for you.
 
 Its agent runs in the permission mode you choose, as any automation's does. In a mode
 that asks, a request of its own waits for you, and the ones after it wait too; it is
-never given its own requests, or those of agents it started. These automations have
+never given its own requests, or those of agents it started. A linked computer's
+automation isn't given the requests of agents that a chat on that computer started
+here either; they are left for you. These automations have
 no shell precheck.
 When more than one is on, a chat's prompts go to one for its own project
 before one for every project.
@@ -2119,8 +2121,8 @@ answering. It turns off only when you close the last open project, and moves to 
 next project you open, still off until you turn it on.
 
 You can answer a prompt at any time; if you answer first, the automation's answer is
-dropped. If you write in the chat while it is deciding and it would have allowed the
-request, the request is left for you. A prompt has no time limit: when many arrive at once, they wait their turn.
+dropped. If you write in the chat after it was first given a request and it would have
+allowed that, the request is left for you, also after cagents restarted. A prompt has no time limit: when many arrive at once, they wait their turn.
 One is left for you when the automation can't tell what you'd want, when it asks
 about more than a run can read, such as a very large patch, when it has no way to
 refuse only that request, when it was already waiting as you turned the automation
@@ -2249,7 +2251,8 @@ turn it on, edit it, run it or remove it like any automation you wrote.
 
 - **Permission reviewer** answers permission prompts in every project: it refuses
   what is plainly harmful, such as deleting your home folder or sending secrets out,
-  allows the rest, and leaves a prompt for you when it can't tell. It runs on Codex
+  allows the rest, and leaves a prompt for you when it can't tell, as it does
+  questions, forms and plans. It runs on Codex
   with full access, so that it never stops to ask; edit it to choose another
   permission mode.
 - **Merged worktree check** runs when the pull request of one of your worktrees

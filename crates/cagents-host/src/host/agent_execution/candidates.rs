@@ -374,7 +374,7 @@ pub(in crate::host) fn deliver_author(
     drop(store);
     if let Some((session, who)) = wrote {
         if who == Who::Person {
-            host.services().written().note(session);
+            host.services().written().note(host, session);
         }
         crate::host::unfinished::wrote(host, session, who, stops);
     }

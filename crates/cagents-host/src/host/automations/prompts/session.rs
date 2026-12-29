@@ -3,66 +3,16 @@
 //! answer. It doesn't matter here which automation decides, or how it came to
 //! its answer.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Mutex, MutexGuard, PoisonError},
-};
-
 use super::{ANSWER_DELIVERY_MS, By, failed, keep_settled, ledger::Key, superseded, withdrawn};
 use crate::{
     automations::prompts::{self as shared, Decision, Outcome},
     chat,
-    host::{
-        agent_execution,
-        state::{ClientId, SharedHost},
-    },
+    host::{agent_execution, state::SharedHost},
     model::TerminalId,
 };
 
 /// Why a prompt an automation granted is left for the person.
 pub(super) const WROTE: &str = "You wrote in the session while it was deciding";
-
-/// How often the person wrote in each session, or took back what they wrote,
-/// since the daemon started. It keeps none of their words. A yes decided
-/// before they did stays theirs to give: they may have written not to.
-#[derive(Default)]
-pub(in crate::host) struct Written(Mutex<BTreeMap<TerminalId, u64>>);
-
-impl Written {
-    fn times(&self) -> MutexGuard<'_, BTreeMap<TerminalId, u64>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Notes that the person writes in `session`, before the session knows.
-    pub(in crate::host) fn note(&self, session: TerminalId) {
-        *self.times().entry(session).or_default() += 1;
-    }
-
-    /// How often they did, read before an automation is told of a prompt.
-    pub(in crate::host) fn so_far(&self, session: TerminalId) -> u64 {
-        self.times().get(&session).copied().unwrap_or_default()
-    }
-}
-
-/// Notes that `client` is about to give `session` the `command`, if that is
-/// the person writing there.
-pub(in crate::host) fn person_writes(
-    host: &SharedHost,
-    client: ClientId,
-    session: TerminalId,
-    command: &chat::Command,
-) {
-    if matches!(
-        command,
-        chat::Command::Prompt { .. }
-            | chat::Command::Slash { .. }
-            | chat::Command::SendQueuedNow
-            | chat::Command::RemoveQueued { .. }
-    ) && host.client_standing().standing(client) == (None, false)
-    {
-        host.services().written().note(session);
-    }
-}
 
 /// Whether a session can be waiting on prompts someone may answer.
 pub(super) fn answerable(handle: &chat::runtime::Handle) -> bool {
@@ -240,7 +190,7 @@ impl Kept {
 ///   session. `still_on` says so, asked here right before the send. An answer
 ///   it stops is withdrawn.
 /// - For a yes, the person wrote nothing in the session since they had
-///   `written` so often, when the automation was told of the prompt.
+///   `written` so often, when an automation was first told of the prompt.
 ///   Otherwise the prompt is left for them.
 ///
 /// No lock is held over the send, so a switch acknowledged before that check

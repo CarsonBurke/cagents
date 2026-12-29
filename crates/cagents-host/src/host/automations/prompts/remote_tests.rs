@@ -12,7 +12,7 @@ use crate::{
         agent_execution::tests::{
             automation_fixture, eventually, fixture, fixture_after_a_restart, isolated,
         },
-        automations::prompts::{Handle, Inner, session::WROTE},
+        automations::prompts::{Handle, Inner, person_writes, session::WROTE},
         sandbox_approvals::{SandboxApprovals, SandboxRequest},
     },
 };
@@ -276,7 +276,7 @@ impl Device {
             attachments: Vec::new(),
             mode: chat::PromptMode::Steer,
         };
-        session::person_writes(&self.host, PERSON, session, &command);
+        person_writes(&self.host, PERSON, session, &command);
     }
 
     fn notes(&self, session: TerminalId) -> Vec<String> {
@@ -644,7 +644,35 @@ fn a_yes_decided_before_the_person_wrote_is_left_for_them() {
     assert_eq!(device.answer(&refusal).outcome, Outcome::Denied);
 }
 
-/// It can't tell what the person wrote before it restarted.
+/// A run that failed is followed by another look, also after a restart.
+#[test]
+fn a_yes_on_a_later_look_counts_what_the_person_wrote_since_the_first() {
+    if isolated(&format!(
+        "{MODULE}::a_yes_on_a_later_look_counts_what_the_person_wrote_since_the_first"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, session) = Device::asking();
+    let other = device.ask("ASK_PERMISSION other");
+    device.decide(session, yes());
+    device.decide(other, yes());
+    device.write(session, "Don't run anything yet");
+    let again = device.answer(&device.decide(session, yes()));
+    assert_eq!(
+        (again.outcome, again.reason.as_str()),
+        (Outcome::Deferred, WROTE)
+    );
+    device.write(other, "Nor this");
+    device.host.services().prompt_offers().looks().clear();
+    device.host.services().written().restart();
+    let restarted = device.answer(&device.decide(other, yes()));
+    assert_eq!(restarted.reason, WROTE);
+    assert_eq!(device.decisions(), "");
+}
+
+/// Nothing was written meanwhile, so it is decided again.
 #[test]
 fn a_yes_the_device_restarted_under_is_decided_on_a_new_look() {
     if isolated(&format!(
@@ -659,6 +687,7 @@ fn a_yes_the_device_restarted_under_is_decided_on_a_new_look() {
     // What a restart loses.
     let offers = device.host.services().prompt_offers();
     offers.looks().clear();
+    device.host.services().written().restart();
     assert_eq!(device.serve(Request::Answer(approval)), Reply::DecideAgain);
     let again = device.decide(session, yes());
     assert_eq!(device.answer(&again).outcome, Outcome::Approved);
@@ -1167,4 +1196,51 @@ fn a_restarted_device_still_knows_whom_it_let_answer() {
     next.connect();
     let session = next.ask("ASK_PERMISSION after the restart");
     assert_eq!(next.offered(), [session]);
+}
+
+/// The bot that would decide them may be what started the agent, and is there.
+#[test]
+fn the_prompts_of_an_agent_a_linked_computer_started_stay_the_persons() {
+    if isolated(&format!(
+        "{MODULE}::the_prompts_of_an_agent_a_linked_computer_started_stay_the_persons"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, session) = Device::asking();
+    let theirs = device.ask("ASK_PERMISSION theirs");
+    let linked = Lineage(TerminalId::new());
+    {
+        let registry = device.registry();
+        let registry = registry.lock().unwrap();
+        let mut agent = registry.agent_for_session(theirs).unwrap().unwrap();
+        agent.origin = crate::agent_execution::Origin::Child { parent: linked };
+        let changed = registry.fixture_connection().execute(
+            "UPDATE agents SET origin=?2, record=?3 WHERE id=?1",
+            rusqlite::params![
+                agent.id.to_string(),
+                serde_json::to_string(&agent.origin).unwrap(),
+                serde_json::to_string(&agent).unwrap()
+            ],
+        );
+        assert_eq!(changed.unwrap(), 1);
+    }
+    assert_eq!(
+        device.offered(),
+        [session, theirs]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    let noted = device.registry().lock().unwrap().note_peer_lineage(
+        device.laptop,
+        Lineage(TerminalId::new()),
+        linked,
+        1,
+    );
+    noted.unwrap();
+    assert_eq!(device.offered(), [session]);
+    assert_eq!(device.sessions().len(), 2, "both still wait");
 }

@@ -2977,7 +2977,7 @@ impl Registry {
     /// unseen to the end of the instructions of those made before, once, for
     /// the person to read and delete. Each goes on as it was, on or off.
     ///
-    /// A built-in nobody edited has its own in its newer default. One that
+    /// One whose default brings its own rules takes those instead. One that
     /// follows a saved command has no instructions of its own to add to.
     pub(crate) fn add_former_prompt_rules(&mut self, now_ms: u64) -> Result<(), String> {
         use crate::automations::prompts::{FORMER_RULES, FORMER_RULES_KEY};
@@ -3003,7 +3003,9 @@ impl Registry {
             let definition = &mut automation.definition;
             if !definition.has_permission_prompt()
                 || definition.command.is_some()
-                || crate::automations::builtin::unedited(definition)
+                || crate::automations::builtin::brings_rules(definition)
+                // Shared from an install that added them.
+                || definition.prompt.contains(FORMER_RULES)
             {
                 continue;
             }

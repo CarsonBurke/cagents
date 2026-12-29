@@ -128,6 +128,30 @@ fn a_reviewer_never_turned_on_stays_off() {
     assert!(!kept.legacy.enabled);
 }
 
+/// The built-in may do more than the reviewer before it could, so one that isn't
+/// as it came is left for the person to turn on.
+#[test]
+fn only_a_reviewer_as_it_came_is_carried_over_on() {
+    for (config, on) in [
+        (
+            r#"{"enabled":true,"provider":"Codex","ttl_ms":1800000}"#,
+            true,
+        ),
+        (
+            r#"{"enabled":true,"provider":"Codex","ttl_ms":60000}"#,
+            true,
+        ),
+        (
+            r#"{"enabled":true,"provider":"Claude","ttl_ms":1800000}"#,
+            false,
+        ),
+        (r#"{"enabled":true,"ttl_ms":1800000}"#, false),
+    ] {
+        let kept = read_legacy_from(&legacy_file(config), 0).unwrap();
+        assert_eq!(kept.legacy.enabled, on, "{config}");
+    }
+}
+
 #[test]
 fn a_file_that_is_not_the_reviewers_is_not_read() {
     let db = Connection::open_in_memory().unwrap();
@@ -186,6 +210,13 @@ fn a_reviewer_that_was_on_is_added_on_once_and_its_file_kept_for_a_downgrade() {
         Some((PERMISSION_REVIEWER_ID, true)),
         "on before, on after"
     );
+    // It had nothing else a person could change but its reuse time.
+    let mut taken = reviewer(&host).definition;
+    taken.agent.account = None;
+    let target = taken.agent.target.clone();
+    let latest = builtin::default(PERMISSION_REVIEWER, target).unwrap();
+    assert_eq!(taken.prompt, latest.prompt);
+    assert_eq!(taken.agent, latest.agent, "with full access");
     assert!(legacy.exists(), "an older release finds it as it left it");
 
     // Seeding again, even once the file says off, changes nothing.

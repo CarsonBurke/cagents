@@ -395,9 +395,29 @@ Actions:
     // computer's.
     let there = input(&[(session, there)]);
     assert!(
-        there.contains(&format!("\nID: laptop:{session}\nDevice: laptop\n")),
+        there.contains(&format!(
+            "\nID: laptop:{session}\nDevice: laptop (the folder is there, not on this computer)\n"
+        )),
         "{there}"
     );
+}
+
+/// Text that shows as nothing, or in another order, can't tell the bot less than
+/// it says.
+#[test]
+fn what_a_request_hides_is_written_out() {
+    let hidden = "a\u{202e}b\u{200b}c";
+    let mut request = question();
+    request.title = hidden.into();
+    request.actions[0].label = hidden.into();
+    request.actions[0].description = hidden.into();
+    request.fields[0].label = hidden.into();
+    request.fields[0].description = hidden.into();
+    request.fields[0].choices[0].label = hidden.into();
+    let (session, context) = asked(request);
+    let prompt = input(&[(session, context)]);
+    assert!(!prompt.contains(['\u{202e}', '\u{200b}']), "{prompt}");
+    assert_eq!(prompt.matches(r"a\u{202e}b\u{200b}c").count(), 6);
 }
 
 /// Whatever a session holds, no line of it can start a session, a prompt or an

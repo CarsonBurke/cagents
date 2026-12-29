@@ -1703,7 +1703,7 @@ fn leave_as(
     torture_fault::hit_if(created, torture_fault::MAILBOX_AFTER_COMMIT_BEFORE_DELIVER);
     if let Some((chat, who)) = wrote {
         if who == Who::Person {
-            host.services().written().note(chat);
+            host.services().written().note(host, chat);
         }
         crate::host::unfinished::wrote(host, chat, who, stops);
     }

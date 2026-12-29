@@ -18,7 +18,8 @@ mod devices;
 mod ledger;
 pub(in crate::host) mod remote;
 mod session;
-pub(in crate::host) use session::{Written, person_writes};
+mod written;
+pub(in crate::host) use written::{Written, person_writes, tells};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -662,6 +663,9 @@ impl Handle {
                 .filter(|(to, _, _)| *to == owner)
                 .map(|(_, session, request)| (*session, request.clone()));
             let given = work.ledger.take_back(owner, waiting, now);
+            for key in &given {
+                host.services().written().forget(&registry, key);
+            }
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -882,21 +886,28 @@ impl Handle {
         let described: Vec<(Key, shared::PromptContext)> = due
             .into_iter()
             .filter_map(|(key, request)| {
-                turn.written.insert(key.0, written.so_far(key.0));
+                // Before anything is read, so that what is written meanwhile
+                // counts.
+                let count = match written.sending(host, registry, key.0, &request, now) {
+                    Ok(count) => count,
+                    Err(error) => return Some(Err(error)),
+                };
                 let context = context(host, key.0, &request);
                 if context.is_none() && work.ledger.settle(&key, &request, now) {
                     warn_keep_settled(registry, &[(key.clone(), request.clone())], now);
                 }
-                Some((key, request, context?))
+                Some(Ok((key, request, count, context?)))
             })
             .enumerate()
-            .map(|(index, (key, request, mut context))| {
+            .map(|(index, prompt)| {
+                let (key, request, count, mut context) = prompt?;
                 context.reference = format!("P{}", index + 1);
+                turn.written.insert(key.clone(), count);
                 turn.prompts
                     .push((context.reference.clone(), key.clone(), request));
-                (key, context)
+                Ok((key, context))
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         if described.is_empty() {
             return Ok(None);
         }
@@ -1007,7 +1018,7 @@ impl Handle {
             };
             answers.push(PendingAnswer {
                 kept,
-                written: turn.written.get(&key.0).copied().unwrap_or_default(),
+                written: turn.written.get(key).copied().unwrap_or_default(),
                 answer: resolution.answer,
                 decision,
                 revision: answerer.revision,
@@ -1058,6 +1069,7 @@ impl Handle {
         } = pending;
         let automation = By::decided(&decision).automation;
         let expected = kept.expected().clone();
+        let key = kept.key().clone();
         let still_on = |key: &Key| {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let lineage = registry
@@ -1074,6 +1086,7 @@ impl Handle {
         };
         let (decision, left) =
             session::give(host, kept, still_on, written, answer, decision, &name);
+        host.services().written().forget(registry, &key);
         if left {
             self.work().undecided.push((expected, decision.clone()));
         }
@@ -1369,7 +1382,7 @@ fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Resu
         let places = Places::new(&registry_guard, &answerers)?;
         let lineages = registry_guard.session_lineages(live.iter().map(|(session, _)| *session))?;
         for (session, directory) in live {
-            if answers_prompts(&registry_guard, session, &own)? {
+            if started(&registry_guard, session, &own)? == Started::Answering {
                 continue;
             }
             let Some(answerer) = route(&answerers, places.project(&directory).as_deref()) else {
@@ -1645,26 +1658,40 @@ fn withdrawn(key: &Key, request: &chat::Request, by: By, now: u64) -> Decision {
     )
 }
 
-/// Whether an automation answering prompts runs `session`, or started it
-/// through agents of its own: such prompts are never sent to one, which would
-/// have it answer itself.
-fn answers_prompts(
+/// Who started a session, as far as answering its prompts goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Started {
+    /// An automation answering prompts runs it, or started it through agents of
+    /// its own. Its prompts are never sent to one, which would have it answer
+    /// itself.
+    Answering,
+    /// A session on a linked computer did, itself or through agents here. That
+    /// may be the automation that answers prompts there, which only that
+    /// computer knows.
+    Elsewhere,
+    Otherwise,
+}
+
+fn started(
     registry: &crate::host::model::Registry,
     session: TerminalId,
     own: &[Uuid],
-) -> Result<bool, String> {
+) -> Result<Started, String> {
     let mut agent = registry.agent_for_session(session)?;
     let mut seen = BTreeSet::new();
     while let Some(started) = agent {
         match started.origin {
-            Origin::Automation { id } => return Ok(own.contains(&id)),
+            Origin::Automation { id } if own.contains(&id) => return Ok(Started::Answering),
             Origin::Child { parent } if seen.insert(parent.0) => {
                 agent = registry.agent_of_lineage(parent)?;
+                if agent.is_none() && registry.peer_of(parent)?.is_some() {
+                    return Ok(Started::Elsewhere);
+                }
             }
             _ => break,
         }
     }
-    Ok(false)
+    Ok(Started::Otherwise)
 }
 
 /// The project a session's directory is in, read only when an automation
@@ -1708,7 +1735,7 @@ fn scan(
     let places = Places::new(&registry, answerers)?;
     let (mut pending, mut withheld) = (Vec::new(), Vec::new());
     for (session, directory, requests) in waiting {
-        if answers_prompts(&registry, session, &own)? {
+        if started(&registry, session, &own)? == Started::Answering {
             continue;
         }
         let Some(answerer) = route(answerers, places.project(&directory).as_deref()) else {
@@ -1734,8 +1761,8 @@ mod tests {
     use super::{
         super::service::{Moved, Moves},
         Answerer, By, Decision, Inner, Key, Outcome, PROGRESS_SAMPLE, SETTLED_RETENTION_MS,
-        STALLED_AFTER, TerminalId, Turn, Watch, Work, agent_execution, answer_waiting, chat,
-        context, failed, now, scan,
+        STALLED_AFTER, Started, TerminalId, Turn, Watch, Work, agent_execution, answer_waiting,
+        chat, context, failed, now, scan,
         session::WROTE,
         shared,
     };
@@ -2253,10 +2280,11 @@ mod tests {
                 reference: "P1".into(),
                 ..context(&self.host, key.0, &request).unwrap()
             };
-            let written = self.host.services().written().so_far(key.0);
+            let written = self.host.services().written();
+            let written = written.sending(&self.host, &self.registry, key.0, &request, 0);
             let turn = Turn {
                 firing: Uuid::new_v4(),
-                written: [(key.0, written)].into(),
+                written: [(key.clone(), written.unwrap())].into(),
                 prompts: vec![("P1".into(), key, request)],
             };
             self.answering.work().ledger.begin(owner, turn.clone(), 0);
@@ -2417,6 +2445,116 @@ mod tests {
         }
     }
 
+    /// Whatever became of the run it was first sent to, also where the daemon
+    /// restarted under it.
+    #[test]
+    fn a_yes_of_a_later_run_counts_what_the_person_wrote_since_the_first() {
+        for (writes, restarts, outcome) in [
+            (true, false, Outcome::Deferred),
+            (true, true, Outcome::Deferred),
+            (false, true, Outcome::Approved),
+        ] {
+            let deciding = Deciding::new();
+            let (host, session) = (&deciding.host, deciding.key.0);
+            host.services()
+                .set_execution_registry(Some(Arc::clone(&deciding.registry)));
+            let written = host.services().written();
+            let send = || {
+                let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
+                written.sending(host, &deciding.registry, session, &request, 0)
+            };
+            // Before it was sent says nothing of it.
+            written.note(host, session);
+            let first = send().unwrap();
+            assert_eq!(first, 1);
+            if writes {
+                written.note(host, session);
+                assert_eq!(send().unwrap(), first);
+            }
+            if restarts {
+                written.restart();
+            }
+            deciding.run("allow", || {});
+            assert_eq!(deciding.recorded()[0].outcome, outcome);
+            // Asked for anew, it starts over.
+            let sent = || deciding.registry.lock().unwrap().sent_prompts().unwrap();
+            assert_eq!(sent(), []);
+            host.services().set_execution_registry(None);
+            deciding.close();
+        }
+    }
+
+    /// What was written while a restarted daemon had not read the store yet
+    /// counts too.
+    #[test]
+    fn a_prompt_sent_before_a_restart_counts_what_is_written_right_after_it() {
+        let deciding = Deciding::new();
+        let (host, session) = (&deciding.host, deciding.key.0);
+        let written = host.services().written();
+        let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
+        written
+            .sending(host, &deciding.registry, session, &request, 0)
+            .unwrap();
+        written.restart();
+        // No registry is open for it yet.
+        written.note(host, session);
+        deciding.run("allow", || {});
+        assert_eq!(deciding.recorded()[0].reason, WROTE);
+        deciding.close();
+    }
+
+    /// One no session shows any more is forgotten after a day, and one that
+    /// waits longer isn't.
+    #[test]
+    fn a_prompt_sent_is_remembered_while_it_waits() {
+        let deciding = Deciding::new();
+        let (host, session) = (&deciding.host, deciding.key.0);
+        let written = host.services().written();
+        let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
+        let send = |request: &chat::Request, now| {
+            written.sending(host, &deciding.registry, session, request, now)
+        };
+        send(&request, 0).unwrap();
+        send(&prompt_request("gone", "Gone"), 0).unwrap();
+        written.note(host, session);
+        assert_eq!(send(&request, 2 * SETTLED_RETENTION_MS).unwrap(), 0);
+        let kept = deciding.registry.lock().unwrap().sent_prompts().unwrap();
+        let [kept] = <[_; 1]>::try_from(kept).unwrap();
+        assert_eq!(kept.request_id, request.id);
+        deciding.close();
+    }
+
+    #[test]
+    fn whatever_tells_the_agent_something_is_writing_to_it() {
+        let answer = |values: &[&str]| chat::Command::Answer {
+            request_id: "r1".into(),
+            action: "deny".into(),
+            answers: vec![chat::Answer {
+                field: chat::DENIAL_NOTE.into(),
+                values: values.iter().map(|value| (*value).to_owned()).collect(),
+            }],
+        };
+        for (command, tells) in [
+            (typed("Wait"), true),
+            (chat::Command::StartQueued { id: "q".into() }, true),
+            (chat::Command::RemoveQueued { id: "q".into() }, true),
+            (
+                chat::Command::RevisePlan {
+                    request_id: "p".into(),
+                    text: "Leave main alone".into(),
+                    attachments: Vec::new(),
+                },
+                true,
+            ),
+            (answer(&["Don't push"]), true),
+            (answer(&[" "]), false),
+            (answer(&[]), false),
+            (chat::Command::Interrupt, false),
+        ] {
+            assert_eq!(super::tells(&command), tells, "{command:?}");
+        }
+    }
+
     #[test]
     fn a_session_that_closed_has_no_prompt_to_describe() {
         let host = crate::host::service::test_host();
@@ -2514,7 +2652,7 @@ mod tests {
         let began = Began::new();
         let (own, child, other) = (TerminalId::new(), TerminalId::new(), TerminalId::new());
         began.runs_in(began.agent, own);
-        let started = |parent: TerminalId, key: &str, session| {
+        let start = |parent: TerminalId, key: &str, session| {
             let registry = &began.registry;
             let spec = registry.lock().unwrap().agent(began.agent).unwrap().spec;
             let request = Submit {
@@ -2532,15 +2670,33 @@ mod tests {
                 .submit_agent(&origin, &request, 130);
             began.runs_in(accepted.unwrap().agent.id, session);
         };
-        started(own, "child", child);
-        started(TerminalId::new(), "other", other);
+        start(own, "child", child);
+        start(TerminalId::new(), "other", other);
+        // One a linked computer's session started, and one that one did.
+        let (linked, theirs, grandchild) =
+            (TerminalId::new(), TerminalId::new(), TerminalId::new());
+        let peer = Uuid::new_v4();
+        let noted = began.registry.lock().unwrap().note_peer_lineage(
+            peer,
+            Lineage(TerminalId::new()),
+            Lineage(linked),
+            130,
+        );
+        noted.unwrap();
+        start(linked, "theirs", theirs);
+        start(theirs, "grandchild", grandchild);
         let registry = began.registry.lock().unwrap();
-        let answers =
-            |session, own: &[Uuid]| super::answers_prompts(&registry, session, own).unwrap();
+        let started = |session, own: &[Uuid]| super::started(&registry, session, own).unwrap();
         let reviewers = [began.answerer.id];
-        for (session, is_its_own) in [(own, true), (child, true), (other, false)] {
-            assert_eq!(answers(session, &reviewers), is_its_own);
-            assert!(!answers(session, &[]), "another bot's prompts are asked");
+        for (session, by, by_another_bot) in [
+            (own, Started::Answering, Started::Otherwise),
+            (child, Started::Answering, Started::Otherwise),
+            (other, Started::Otherwise, Started::Otherwise),
+            (theirs, Started::Elsewhere, Started::Elsewhere),
+            (grandchild, Started::Elsewhere, Started::Elsewhere),
+        ] {
+            assert_eq!(started(session, &reviewers), by);
+            assert_eq!(started(session, &[]), by_another_bot);
         }
     }
 

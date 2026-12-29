@@ -6,7 +6,7 @@
 //!
 //! The Permission reviewer was its own feature before it was a built-in: what
 //! it kept in its own file is carried over once, when its built-in is added,
-//! so it stays on if it was on, and keeps its history, its reuse time and the
+//! so it stays on if it was on and as it came, and keeps its history, its reuse time and the
 //! sessions it was turned off for. The file stays where it is, so a downgrade
 //! finds the reviewer as it left it.
 
@@ -207,7 +207,11 @@ fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<Kept, String> {
         .map_err(sql)?
         .and_then(|record| serde_json::from_str(&record).ok());
     let config = config.unwrap_or_default();
-    let enabled = config["enabled"].as_bool().unwrap_or(false);
+    // The built-in runs with full access. It takes over only a reviewer that
+    // was as it came; the reuse time says nothing of what one may do. Another
+    // provider was never offered.
+    let as_it_came = config["provider"] == "Codex";
+    let enabled = as_it_came && config["enabled"].as_bool().unwrap_or(false);
     // Its reuse time was 1 minute to 24 hours, in milliseconds.
     let reuse_minutes = config["ttl_ms"]
         .as_u64()

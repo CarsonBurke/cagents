@@ -1,7 +1,10 @@
 //! Host chat command execution, resume preparation, queue pagination, and actor update processing.
 
 use super::*;
-use crate::host::{automations::prompts::person_writes, torture_fault, unfinished};
+use crate::host::{
+    automations::prompts::{person_writes, tells},
+    torture_fault, unfinished,
+};
 
 mod attachment;
 mod starting;
@@ -500,6 +503,9 @@ pub(in crate::host) fn answer_pending(
         return Err(pending_refusal(chat::runtime::Rejection::Refused(
             chat::ANSWER_NOT_PLAIN.into(),
         )));
+    }
+    if tells(&answer) {
+        host.services().written().note(host, chat_id);
     }
     let pending = chat::PendingAnswer {
         expected,

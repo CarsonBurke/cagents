@@ -6,7 +6,7 @@
 //! prompts no automation here covers, and holds a decision to what one here is
 //! held to: the prompt must still wait, unchanged, in a session answering isn't
 //! turned off for; the answer must be one an automation may give; and a yes
-//! needs the person to have written nothing there since the look.
+//! needs the person to have written nothing there since the first look.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -20,9 +20,9 @@ use std::{
 use uuid::Uuid;
 
 use super::{
-    By, IDLE_RECHECK, Kept, Key, Places, RESTORED_RETENTION_MS, SETTLED_RETENTION_MS,
-    agent_execution, answers_prompts, chat, context, decision, failed, keep_settled, ledger, route,
-    session, shared, waiting_prompts,
+    By, IDLE_RECHECK, Kept, Key, Places, RESTORED_RETENTION_MS, SETTLED_RETENTION_MS, Started,
+    agent_execution, chat, context, decision, failed, keep_settled, ledger, route, session, shared,
+    started, waiting_prompts,
 };
 use crate::{
     automations::prompts::{
@@ -59,7 +59,8 @@ const PACE: Duration = Duration::from_secs(1);
 
 struct Looked {
     id: Uuid,
-    /// How often the person had written in its session just before.
+    /// How often the person had written in its session just before an
+    /// automation was first told of it, on this look or an earlier one.
     written: u64,
 }
 
@@ -391,7 +392,11 @@ impl<'a> Asker<'a> {
             return Ok(Reply::Gone);
         };
         // Before anything is read, so that what is written meanwhile counts.
-        let written = self.host.services().written().so_far(key.0);
+        let now = super::now().map_err(internal)?;
+        let written = self.host.services().written();
+        let written = written
+            .sending(self.host, registry, key.0, &request, now)
+            .map_err(internal)?;
         let Some(context) = context(self.host, key.0, &request) else {
             return Ok(Reply::Gone);
         };
@@ -525,6 +530,7 @@ impl<'a> Asker<'a> {
             ruling,
             &self.name,
         );
+        self.host.services().written().forget(registry, &key);
         if refused {
             session::say(self.host, expected, &ruling, &self.name);
         }
@@ -723,15 +729,18 @@ impl Sessions {
         })
     }
 
-    /// Whether answering is turned off for `session`. `None` when its prompts
-    /// are an automation's here, or it is one's own.
+    /// Whether the prompts of `session` are the person's: answering is turned
+    /// off for it, or a linked computer's session started it, which may be the
+    /// very automation they would go to. `None` when they are an automation's
+    /// here, or it is one's own.
     fn off(
         &self,
         registry: &crate::host::model::Registry,
         session: TerminalId,
         directory: &std::path::Path,
     ) -> Result<Option<bool>, String> {
-        if answers_prompts(registry, session, &self.own)?
+        let started = started(registry, session, &self.own)?;
+        if started == Started::Answering
             || route(&self.answerers, self.places.project(directory).as_deref()).is_some()
         {
             return Ok(None);
@@ -740,7 +749,9 @@ impl Sessions {
             .session_lineage(session)?
             .map_or(session, |lineage| lineage.0);
         Ok(Some(
-            self.opt_outs.contains(&session) || self.opt_outs.contains(&lineage),
+            started == Started::Elsewhere
+                || self.opt_outs.contains(&session)
+                || self.opt_outs.contains(&lineage),
         ))
     }
 }

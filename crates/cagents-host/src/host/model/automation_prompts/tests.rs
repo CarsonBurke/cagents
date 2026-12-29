@@ -444,6 +444,11 @@ fn a_bot_gets_the_rules_it_had_unseen_once() {
         builtin::default_at(PERMISSION_REVIEWER, 2, target.clone()).unwrap(),
     );
 
+    // Shared from an install that added them already.
+    let mut shared = answers("Shared");
+    shared.prompt = format!("Refuse every push\n\n{FORMER_RULES}");
+    let shared = add(&mut registry, shared);
+
     registry.add_former_prompt_rules(200).unwrap();
     for (before, enabled) in [(&on, true), (&off, false)] {
         let after = registry.automation(before.id).unwrap();
@@ -458,7 +463,7 @@ fn a_bot_gets_the_rules_it_had_unseen_once() {
         // Its next run starts a chat that is told them.
         assert!(after.execution_revision > before.execution_revision);
     }
-    for untouched in [scheduled, builtin] {
+    for untouched in [scheduled, builtin, shared] {
         assert_eq!(registry.automation(untouched.id).unwrap(), untouched);
     }
 
