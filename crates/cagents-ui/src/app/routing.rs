@@ -325,14 +325,19 @@ pub(super) fn changes_attention_scope(message: &Message) -> bool {
     )
 }
 
-/// Timers that exist only to repaint elapsed time or schedules.
+/// Messages that exist only to have the window drawn again: timers for elapsed
+/// time and schedules, and what a transcript's own view found out.
 /// Their handlers change nothing a workspace projection reads, except that
 /// a loop mark that came due projects the channel rows itself.
 pub(super) fn repaint_tick(message: &Message) -> bool {
     matches!(
         message,
         Message::ChatUi(
-            chat_ui::Action::Tick | chat_ui::Action::RelabelTimes | chat_ui::Action::SchedulesDue,
+            chat_ui::Action::Tick
+                | chat_ui::Action::RelabelTimes
+                | chat_ui::Action::SchedulesDue
+                | chat_ui::Action::EditsKnown(_)
+                | chat_ui::Action::TaskStopsKnown(_),
         )
     )
 }
@@ -367,6 +372,24 @@ pub(super) fn background_poll(message: &Message) -> bool {
             | Message::ChatActivity(_)
             // Relabels chats' links, which every update ends by doing.
             | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
+            // Writes the pull requests remembered to label them from, and
+            // the check that a copy button shows for a moment.
+            | Message::PullRequestUi(
+                pull_request_ui::Action::SaveMemory
+                    | pull_request_ui::Action::MemorySaved(_)
+                    | pull_request_ui::Action::CopySettled { .. }
+            )
+            // A worktree's stashes and the discards it can undo, which only
+            // its Changes panel lists.
+            | Message::Sidebar(SidebarAction::StashesRead { .. })
+            | Message::KeptDiscardsRead { .. }
+            // Whether the person is at this window, and where a device's
+            // notices appear, which decide only who is told of news.
+            | Message::NotificationUi(
+                notification_ui::Action::Attended(_)
+                    | notification_ui::Action::Used
+                    | notification_ui::Action::DeviceNoticesAppear(_)
+            )
             // A project's folder is still missing, which only decides when to
             // look for it again. One that is back is read.
             | Message::RefreshUi(refresh_ui::Action::RootChecked { present: false, .. })

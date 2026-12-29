@@ -3251,6 +3251,13 @@ impl Cagents {
                 // held for its channel or project start.
                 Task::batch([task, self.release_admitted_first_sends()])
             }
+            Message::PullRequestUi(pull_request_ui::Action::Conversation(watch)) => {
+                let (task, changed) = self.conversation_watched(watch);
+                if !changed && !self.update_tail_may_close_or_commit() {
+                    projection = Projection::Unchanged;
+                }
+                task
+            }
             Message::PullRequestUi(action) => self.handle_pull_request_ui(action),
             Message::ChatActivity(read) => self.chat_activity_read(read),
             Message::PullRequestCheckoutReady {
@@ -3777,52 +3784,28 @@ impl Cagents {
                 request,
                 result,
             } => {
-                let read = key.clone();
-                let answered = result.is_ok();
-                let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
-                let loaded = self.source_control_loaded(key, request, result);
-                if loaded.is_break() {
-                    self.drop_unread_review(&read);
-                }
-                let loaded = handled!(loaded);
-                let found = if answered {
-                    self.find_lost_discards(&read)
-                } else {
-                    Task::none()
-                };
-                let (stashes, kept) = if changed {
-                    (self.load_stashes(&read), self.find_kept_discards(&read))
-                } else {
-                    (Task::none(), Task::none())
-                };
-                let reviewed = self.review_read_changes(&read);
-                Task::batch([loaded, found, stashes, kept, reviewed])
+                let (task, reach) = handled!(self.take_source_read(
+                    source_control_ui::SourceReader::Panel,
+                    key,
+                    request,
+                    result,
+                ));
+                projection = reach;
+                task
             }
             Message::SecondarySourceControlLoaded {
                 key,
                 request,
                 result,
             } => {
-                let read = key.clone();
-                let answered = result.is_ok();
-                let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
-                let loaded = self.secondary_source_control_loaded(key, request, result);
-                if loaded.is_break() {
-                    self.drop_unread_review(&read);
-                }
-                let loaded = handled!(loaded);
-                let found = if answered {
-                    self.find_lost_discards(&read)
-                } else {
-                    Task::none()
-                };
-                let (stashes, kept) = if changed {
-                    (self.load_stashes(&read), self.find_kept_discards(&read))
-                } else {
-                    (Task::none(), Task::none())
-                };
-                let reviewed = self.review_read_changes(&read);
-                Task::batch([loaded, found, stashes, kept, reviewed])
+                let (task, reach) = handled!(self.take_source_read(
+                    source_control_ui::SourceReader::Beside,
+                    key,
+                    request,
+                    result,
+                ));
+                projection = reach;
+                task
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,
@@ -4167,6 +4150,9 @@ impl Cagents {
                 self.reconcile_notice_popup(),
                 projection_stage!("transcript_probes", self.terminal_transcript_probes()),
             ]),
+            Projection::SourceControl => {
+                Task::batch([self.reconcile_notice_popup(), self.project_source_control()])
+            }
             // Panning and resizing the workspace move no label, selected
             // worktree or repository binding. A frame can end an animation
             // that releases a pane, so its worktree protection is kept.
@@ -4189,7 +4175,12 @@ impl Cagents {
                     self.shared_views.structural_tail_count += 1;
                 }
                 let notices = projection_stage!("notice_popup", self.reconcile_notice_popup());
-                Task::batch([notices, self.project_workspace(reconcile_row_selection)])
+                #[cfg(any(test, feature = "development"))]
+                let projected =
+                    self.project_fully(oracle_message.as_deref(), reconcile_row_selection);
+                #[cfg(not(any(test, feature = "development")))]
+                let projected = self.project_workspace(reconcile_row_selection);
+                Task::batch([notices, projected])
             }
         };
         #[cfg(any(test, feature = "development"))]

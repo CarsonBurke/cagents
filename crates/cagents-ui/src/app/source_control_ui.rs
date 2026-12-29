@@ -198,7 +198,67 @@ pub(super) fn checkout_moved(
     digest.is_none() || shown.and_then(SourceControlModel::source_digest) != digest
 }
 
+/// Whose read of a worktree's changes arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceReader {
+    /// The panel's own, of the worktree it is bound to.
+    Panel,
+    /// One for an inspector or a diff open on another worktree beside it.
+    Beside,
+}
+
 impl Cagents {
+    /// Takes in a read of a worktree's changes, then what waits for one:
+    /// discards lost or kept, stashes, and changes someone asked to open
+    /// before they were read. Also answers what the read projects.
+    pub(super) fn take_source_read(
+        &mut self,
+        reader: SourceReader,
+        key: ActiveWorktreeKey,
+        request: u64,
+        result: Result<SourceControlRead, String>,
+    ) -> ControlFlow<Task<Message>, (Task<Message>, Projection)> {
+        let read = key.clone();
+        let answered = result.is_ok();
+        let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
+        let rows = sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
+        let opens = self.pull_request_inspector.awaited_review() == Some(&read);
+        let loaded = match reader {
+            SourceReader::Panel => self.source_control_loaded(key, request, result),
+            SourceReader::Beside => self.secondary_source_control_loaded(key, request, result),
+        };
+        if loaded.is_break() {
+            self.drop_unread_review(&read);
+        }
+        let loaded = loaded?;
+        let found = if answered {
+            self.find_lost_discards(&read)
+        } else {
+            Task::none()
+        };
+        let (stashes, kept) = if changed {
+            (self.load_stashes(&read), self.find_kept_discards(&read))
+        } else {
+            (Task::none(), Task::none())
+        };
+        let reviewed = self.review_read_changes(&read);
+        // Only the panel reads its rows. The rest of the workspace follows
+        // when the worktree's own row changed, when a pane may have opened,
+        // or when the end of this update may close one or commit a setting.
+        let projection = if !opens
+            && rows == sidebar::SharedRevisioned::revision(&self.sidebar_model.projects)
+            && !self.update_tail_may_close_or_commit()
+        {
+            Projection::SourceControl
+        } else {
+            Projection::Full
+        };
+        ControlFlow::Continue((
+            Task::batch([loaded, found, stashes, kept, reviewed]),
+            projection,
+        ))
+    }
+
     pub(super) fn source_control_loaded(
         &mut self,
         key: ActiveWorktreeKey,
@@ -2074,6 +2134,61 @@ mod tests {
         )));
         drop(app.rebind_source_control());
         assert!(!source(&app).history_requested());
+    }
+
+    /// Only the panel reads what a read of it found, so the workspace is
+    /// projected again only when the worktree's own row changed. Whatever the
+    /// new rows still have to load is asked for either way.
+    #[test]
+    fn a_read_projects_the_workspace_only_when_the_worktrees_row_changed() {
+        use super::super::terminal_output_tests::projections;
+
+        // Or the check's own projection would ask for the history first.
+        super::super::projection_oracle::disable_settling();
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().expect("fixture has a focused card");
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        app.open_pane_inspector_now(card);
+        drop(app.project_workspace(false));
+        let key = app.sidebar_state.active_worktree().cloned().expect("bound");
+        let read = |app: &mut Cagents, snapshot: &RepositorySnapshot| {
+            let before = projections();
+            drop(app.update(Message::SourceControlLoaded {
+                key: key.clone(),
+                request: app.refresh_ui.source_generation,
+                result: Ok(source_control_read(
+                    key.clone(),
+                    None,
+                    snapshot.clone(),
+                    None,
+                    FileTree::Deferred,
+                )),
+            }));
+            projections() - before
+        };
+        let mut found = sidebar::test_support::snapshot();
+        assert_eq!(read(&mut app, &found), 1, "the row had no counts yet");
+
+        found.status.entries.truncate(1);
+        assert_eq!(read(&mut app, &found), 0);
+        assert_eq!(
+            source(&app)
+                .source_snapshot()
+                .map(|snapshot| snapshot.status.entries.len()),
+            Some(1)
+        );
+
+        app.sidebar_state.apply(&SidebarAction::SetChangesTab {
+            key: key.clone(),
+            tab: sidebar::ChangesTab::History,
+        });
+        assert!(!source(&app).history_requested());
+        assert_eq!(read(&mut app, &found), 0);
+        assert!(source(&app).history_requested());
+
+        found.status.dirty.unstaged += 1;
+        assert_eq!(read(&mut app, &found), 1);
     }
 
     /// An unchanged answer stands as is for Changes. For Files it rebuilds

@@ -3202,3 +3202,21 @@ fn a_device_window_opens_its_devices_notices_and_keeps_its_settings_here() {
     assert_eq!(app.notification_ui.session_activation, None);
     assert!(app.status.is_some(), "a click that opens nothing says so");
 }
+
+/// Where a device's notices appear is said in Settings alone.
+#[test]
+fn learning_where_a_devices_notices_appear_projects_nothing() {
+    use crate::app::terminal_output_tests::projections;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.notification_ui.device_desktop = Some(device_desktop::DeviceDesktop::idle_for_test());
+    let before = projections();
+    let place = device_desktop::Place::Off;
+    drop(
+        app.update(Message::NotificationUi(Action::DeviceNoticesAppear(
+            place.clone(),
+        ))),
+    );
+    let desktop = app.notification_ui.device_desktop.as_ref().unwrap();
+    assert_eq!(desktop.place, Some(place));
+    assert_eq!(projections(), before);
+}

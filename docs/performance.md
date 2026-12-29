@@ -328,7 +328,12 @@ counts the harness's wait before the executable replaces it, so compare later
 launches. `ui-trace latency first conversations shown MS`, `channel shown MS`
 and `comparison shown MS` run from asking for a view to the first frame where
 nothing in the visible panes is still loading; opening another view first
-starts the time over. `palette shown MS` runs to the palette's first frame.
+starts the time over. Beneath each of the three, `ui-trace   +MS STEP ...` lines
+list what the UI thread did meanwhile, in the order it began: the updates with
+the projection each ran, the tree diffs, layouts and other phases, and a `frame`
+line, with its work, for every frame presented. Calls of one name in a row share
+a line. Read it for what a view waited for, which the five-second totals can't
+tell. `palette shown MS` runs to the palette's first frame.
 `changes shown MS` runs from choosing a worktree whose Changes the window
 doesn't hold to the first frame that lists them, and `file shown MS` from
 choosing a file in a panel to the first frame with its text. Neither starts
@@ -678,7 +683,9 @@ stale declaration and state found stale before an update, with the update
 before it. Each check keeps what its full projection repaired and runs the
 tasks it returned, so such a session behaves as though every update
 projected everything: it cannot show a stale title or sidebar, and only its
-log shows whether a declaration was wrong. The check adds full projections
+log shows whether a declaration was wrong. It also logs what the full
+projection of every other update changed, which finds the messages that
+project everything for nothing. The check adds full projections
 to narrower updates, so the timing tests turn it off and native measurements
 run without the variable.
 

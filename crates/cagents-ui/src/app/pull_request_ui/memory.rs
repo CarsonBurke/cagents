@@ -1571,6 +1571,18 @@ mod tests {
         assert!(memory.unsaved.is_empty());
     }
 
+    /// How a save went decides only what is saved next.
+    #[test]
+    fn the_end_of_a_save_projects_nothing() {
+        use crate::app::terminal_output_tests::projections;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let before = projections();
+        for saved in [failure(false), failure(true)] {
+            drop(app.update(Message::PullRequestUi(Action::MemorySaved(saved))));
+        }
+        assert_eq!(projections(), before);
+    }
+
     /// A chat labels from the inspector's list once it names anything, and
     /// otherwise never trades what it took for an older or emptier list.
     #[test]

@@ -2595,6 +2595,30 @@ fn losing_the_connection_of_a_stopping_chat_changes_its_row() {
     assert_eq!(projections(), before + 1);
 }
 
+/// Looking at a chat with news saves its read mark. The answer that this
+/// worked, or didn't, projects nothing.
+#[test]
+fn a_read_mark_that_was_not_saved_says_so_in_its_chat_alone() {
+    use crate::app::terminal_output_tests::projections;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    drop(app.project_workspace(false));
+    let before = projections();
+    for (result, report, says) in [
+        (Err("the daemon went away".to_owned()), false, None),
+        (Ok(()), true, None),
+        (
+            Err("the daemon went away".to_owned()),
+            true,
+            Some("the daemon went away"),
+        ),
+    ] {
+        let answer = Action::UpdatesAcknowledged(target, result, report);
+        drop(app.update(Message::ChatUi(answer)));
+        assert_eq!(chat_runtime(&app, card).error.as_deref(), says);
+    }
+    assert_eq!(projections(), before);
+}
+
 /// The switcher settles its preview after the update has projected.
 #[test]
 fn putting_back_the_preview_of_a_starting_chat_changes_its_row() {

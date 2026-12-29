@@ -19,7 +19,9 @@
 //! target instead. Such a session keeps what each check's full projection
 //! repaired and runs the tasks it returned, so it behaves as though every
 //! update projected everything, and shows no stale state a wrong
-//! declaration leaves: the log is the evidence. It adds full projections to
+//! declaration leaves: the log is the evidence. It also logs what each full
+//! projection an update asked for changed, or that it changed nothing, which
+//! finds the messages that could declare less. It adds full projections to
 //! narrower updates, so optimized timing workloads run without it, and the
 //! measurements that run with debug assertions turn it off with [`disable`].
 
@@ -149,6 +151,34 @@ fn report(report: &str) {
     tracing::error!(target: "cagents::projection_oracle", "{report}");
 }
 
+/// Passes the name of every part of a [`Snapshot`] to the macro `$with`.
+macro_rules! snapshot_parts {
+    ($with:ident) => {
+        $with!(
+            sidebar_model,
+            sidebar_state,
+            channel_failures,
+            card_chrome,
+            card_indices,
+            terminal_ordinals,
+            terminal_next_ordinals,
+            pane_titles,
+            window_title,
+            pane_inspectors,
+            pull_request_inspectors,
+            transcript_probes,
+            automation_reads,
+            worktree_owners,
+            protections,
+            terminal_directories,
+            terminal_finds,
+            source_reads,
+            palette,
+            candidate_halts,
+        )
+    };
+}
+
 /// Everything the full projection writes, as comparable values.
 #[derive(Debug, PartialEq)]
 pub(super) struct Snapshot {
@@ -257,7 +287,7 @@ impl Snapshot {
                 differences.push(format!("{part}:\n{}", first_difference(narrow, full)));
             }
         };
-        macro_rules! parts {
+        macro_rules! compare_parts {
             ($($field:ident),* $(,)?) => {
                 $(compare(
                     stringify!($field),
@@ -267,29 +297,22 @@ impl Snapshot {
                 );)*
             };
         }
-        parts!(
-            sidebar_model,
-            sidebar_state,
-            channel_failures,
-            card_chrome,
-            card_indices,
-            terminal_ordinals,
-            terminal_next_ordinals,
-            pane_titles,
-            window_title,
-            pane_inspectors,
-            pull_request_inspectors,
-            transcript_probes,
-            automation_reads,
-            worktree_owners,
-            protections,
-            terminal_directories,
-            terminal_finds,
-            source_reads,
-            palette,
-            candidate_halts,
-        );
+        snapshot_parts!(compare_parts);
         differences
+    }
+
+    /// The names of the parts that differ from `other`'s.
+    fn changed_parts(&self, other: &Self) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        macro_rules! name_changed {
+            ($($field:ident),* $(,)?) => {
+                $(if self.$field != other.$field {
+                    changed.push(stringify!($field));
+                })*
+            };
+        }
+        snapshot_parts!(name_changed);
+        changed
     }
 }
 
@@ -462,6 +485,9 @@ impl Cagents {
                             | workspace_widget::GlobalShortcut::QuickChat
                     )
                     | Message::QuickChat(_)
+                    | Message::PullRequestUi(pull_request_ui::Action::Conversation(_))
+                    | Message::SourceControlLoaded { .. }
+                    | Message::SecondarySourceControlLoaded { .. }
                     | Message::ResumeConversation(
                         resume_ui::Action::Query(_)
                             | resume_ui::Action::Reach(_)
@@ -489,6 +515,31 @@ impl Cagents {
                             }
                     )
             )
+    }
+
+    /// The full projection an update asked for. A development build that runs
+    /// this check logs what it changed.
+    pub(super) fn project_fully(
+        &mut self,
+        message: Option<&str>,
+        reconcile_row_selection: bool,
+    ) -> Task<Message> {
+        let Some(message) = message.filter(|_| cfg!(not(test))) else {
+            return self.project_workspace(reconcile_row_selection);
+        };
+        let before = Snapshot::capture(self);
+        let task = self.project_workspace(reconcile_row_selection);
+        let changed = before.changed_parts(&Snapshot::capture(self));
+        tracing::info!(
+            target: "cagents::projection_oracle",
+            "the full projection of {message} changed {}",
+            if changed.is_empty() {
+                "nothing".to_owned()
+            } else {
+                changed.join(", ")
+            }
+        );
+        task
     }
 
     /// After an outermost update whose projection was narrower than `Full`,
@@ -658,6 +709,24 @@ mod tests {
         drop(app.project_workspace(true));
         assert_eq!(app.workspace.focused(), Some(first));
         (app, first, second, channel)
+    }
+
+    #[test]
+    fn a_projection_that_changed_nothing_is_told_from_one_that_did() {
+        let (mut app, first, _, _) = two_worktree_app();
+        let before = Snapshot::capture(&app);
+        drop(app.project_workspace(false));
+        assert_eq!(
+            before.changed_parts(&Snapshot::capture(&app)),
+            Vec::<&str>::new()
+        );
+        app.chrome_ui
+            .user_titles
+            .insert(first, "Release build".into());
+        drop(app.project_workspace(false));
+        let changed = before.changed_parts(&Snapshot::capture(&app));
+        assert!(changed.contains(&"card_chrome"), "{changed:?}");
+        assert!(!changed.contains(&"source_reads"), "{changed:?}");
     }
 
     /// Ctrl+Tab moves the focus as it is pressed, and everything that shows
