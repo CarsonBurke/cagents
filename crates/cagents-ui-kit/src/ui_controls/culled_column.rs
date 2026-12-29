@@ -18,15 +18,13 @@
 //!   screen moves, the column notes how far the row at the top of the
 //!   viewport moved, after a new window, a width change or rows added above,
 //!   and [`keep_in_place`] around the scrollable scrolls by as much before
-//!   the next frame is drawn. Wrap every scrollable that holds a culled column
-//!   with it.
+//!   the next frame is drawn. When a new sort takes that row away from the
+//!   others in view, those stay instead. Wrap every scrollable that holds a
+//!   culled column with it.
 //! - Give the column a scrollable of its own, with only padding beneath it. It
 //!   takes a view that shows its last row for the scrollable's end, so with
 //!   other content there, scrolling up would be undone, and a change to the
 //!   list would bring back a view that had gone past it.
-//! - The view goes with the row at its top even when that row is the one that
-//!   moved, as a new sort can make it, so hold rows in their places while the
-//!   user is among them.
 //! - Row widget state is kept per key, as in a keyed list, so hover, focus
 //!   and open tooltips stay with their row when the mounted window moves.
 //! - When the viewport moves past what is mounted, the column asks for a new
@@ -139,14 +137,17 @@ struct State {
     typography: u64,
     /// The gap between rows, as the last layout placed them.
     spacing: f32,
+    /// Every row's key as of the last layout, in order.
+    keys: Vec<u64>,
     /// The keys whose trees are `tree.children`, in order.
     mounted: Vec<u64>,
     /// Where the last layout put each mounted row: its top and bottom.
     placed: Vec<(f32, f32)>,
     /// The row the user is reading, by key, and how far the viewport's top
     /// is below that row's top. It changes only when the viewport moves for
-    /// another reason than following it, such as the wheel or the thumb, so
-    /// a filter that hides the row and is then cleared returns to it.
+    /// another reason than following it, such as the wheel or the thumb, or
+    /// a new sort takes the row away from the others in view, so a filter
+    /// that hides the row and is then cleared returns to it.
     reading: std::cell::Cell<Option<(u64, f32)>>,
     /// Where, from the column's top, the viewport's top must be for the row
     /// being read to stay where it was drawn, when a layout since
@@ -205,6 +206,43 @@ impl State {
             .map(|(key, (placed, _))| (*key, top - placed))
     }
 
+    /// Takes the column's `keys`. When a new sort takes the row being read
+    /// away from the others in view, returns one of those to keep in place
+    /// instead: its key, and how far the viewport's top is below its top. The
+    /// user then reads on from whichever row that leaves at the top.
+    fn list(&mut self, keys: &[u64]) -> Option<(u64, f32)> {
+        if self.keys == keys {
+            return None;
+        }
+        let before = std::mem::replace(&mut self.keys, keys.to_vec());
+        let ((reading, _), (top, shown)) = self.reading.get().zip(self.viewport.get())?;
+        let moves = moves(&before, keys);
+        let moved = |key: &u64| moves.get(key).copied().unwrap_or(Some(0));
+        // What comes in beneath a row that kept its place, such as a heading,
+        // is to show there.
+        let by = moved(&reading).filter(|by| *by != 0)?;
+        // The rows in view that are still listed, by how far each moved.
+        let seen: Vec<(isize, (u64, f32))> = self
+            .mounted
+            .iter()
+            .zip(&self.placed)
+            .filter(|(_, (placed, bottom))| *bottom > top && *placed < top + shown)
+            .filter_map(|(key, (placed, _))| Some((moved(key)?, (*key, top - placed))))
+            .collect();
+        // How many of them stay in view if it goes `by` rows along.
+        let kept = |by: isize| {
+            let places = seen.iter().zip(0..).map(|((moved, _), at)| at + moved - by);
+            let view = 0..seen.len() as isize;
+            places.filter(|place| view.contains(place)).count()
+        };
+        // On a tie, the one nearest the top of the view.
+        let (most, row) = *seen.iter().rev().max_by_key(|(by, _)| kept(*by))?;
+        (kept(most) > kept(by)).then(|| {
+            self.reading.set(None);
+            row
+        })
+    }
+
     fn height(&self, key: u64, estimate: f32) -> f32 {
         self.heights.get(&key).copied().unwrap_or(estimate)
     }
@@ -248,6 +286,24 @@ impl State {
             self.measured = self.heights.values().sum();
         }
     }
+}
+
+/// How far each row of `before` moved in `now`, among the rows listed in both,
+/// or None for one no longer listed. Rows that didn't move are left out where
+/// the two lists begin alike and end alike, which is nearly all of a long one.
+fn moves(before: &[u64], now: &[u64]) -> HashMap<u64, Option<isize>> {
+    let same = |(one, other): &(&u64, &u64)| one == other;
+    let start = before.iter().zip(now).take_while(same).count();
+    let (before, now) = (&before[start..], &now[start..]);
+    let ends = before.iter().rev().zip(now.iter().rev());
+    let end = ends.take_while(same).count();
+    let (before, now) = (&before[..before.len() - end], &now[..now.len() - end]);
+    let listed: HashSet<u64> = before.iter().copied().collect();
+    let still = now.iter().copied().filter(|key| listed.contains(key));
+    let places: HashMap<u64, isize> = still.zip(0..).collect();
+    let mut was = 0..;
+    let mut moved = |key: &u64| Some(places.get(key)? - was.next()?);
+    before.iter().map(|key| (*key, moved(key))).collect()
 }
 
 /// The visible part of `bounds` within `viewport`, from the top of `bounds`.
@@ -386,17 +442,18 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
         // The row the user is reading stays put however the rows above it
         // change. While a filter hides it, nothing is followed and the
         // scrollable keeps its offset, as it would without culling.
-        let anchor = state.reading.get().and_then(|(key, offset)| {
+        let in_place = state.list(&self.keys).or(state.reading.get());
+        let anchor = in_place.and_then(|(key, offset)| {
             let index = self.keys.iter().position(|row| *row == key)?;
             Some((index, offset))
         });
-        // No further than the view can scroll: a row being read with too
-        // little after it to reach the top stays as far up as it can, and
-        // asks for nothing more until the user moves.
+        // Only where the view can scroll to: a row being read with too little
+        // after it to reach the top, say, stays as far up as it can, and asks
+        // for nothing more until the user moves.
         let past_view = state.beneath - state.screen.get();
         let target = |tops: &[f32]| {
             let end = (tops[tops.len() - 1] - self.spacing + past_view).max(0.0);
-            anchor.map(|(index, offset)| (tops[index] + offset).min(end))
+            anchor.map(|(index, offset)| (tops[index] + offset).clamp(0.0, end))
         };
         let typography = crate::design::typography_epoch();
         if (state.width - width).abs() > 0.5 || state.typography != typography {
@@ -478,8 +535,9 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
             );
         }
         state.spacing = self.spacing;
-        // A viewport that moved past the rows built could not say which row
-        // it shows until now.
+        // A viewport that moved past the rows built, or that stayed with the
+        // others when a new sort moved the row being read, could not say
+        // which row it shows until now.
         if state.reading.get().is_none()
             && let Some((top, _)) = state.viewport.get().filter(|(top, _)| *top > 0.0)
         {
@@ -709,7 +767,8 @@ impl<'a, Message: 'a> From<CulledColumn<'a, Message>> for Element<'a, Message, T
 
 /// Wraps the scrollable around a [`culled_column`], and scrolls it to follow
 /// the row at the top of its viewport whenever a layout moves that row, so
-/// rows measured or added above it never move what is on screen.
+/// rows measured or added above it never move what is on screen. When a new
+/// sort takes that row away from the others in view, it follows those.
 ///
 /// While the scrollbar's thumb is dragged, the pointer decides the position,
 /// so the scrollable is left where it is and the row is not followed. It
@@ -1477,6 +1536,16 @@ mod tests {
                 .parse()
                 .unwrap()
         }
+
+        /// The row the viewport's top is in, and where it is on screen.
+        fn at_top(&self) -> (u64, f32) {
+            self.1
+                .iter()
+                .map(|(name, top)| (Self::key(name), top - self.0))
+                .filter(|(key, top)| top + uneven(*key as usize) > 0.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap()
+        }
     }
 
     /// A lane as Work builds one: the column of uneven rows with `keys`, in
@@ -1510,6 +1579,124 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// A lane of rows 0 to 2,999, scrolled far down.
+    fn far_down<'a>(renderer: &mut Renderer) -> UserInterface<'a, (), Theme, Renderer> {
+        let all = lane((0..3000).collect());
+        let mut ui = UserInterface::build(all, SCREEN, Cache::new(), renderer);
+        settle(&mut ui, renderer, mouse::Cursor::Unavailable);
+        ui.operate(
+            renderer,
+            &mut operation::scrollable::scroll_to(
+                Id::new("lane"),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(1500.0 * (ROW + SPACING)),
+                },
+            ),
+        );
+        settle(&mut ui, renderer, mouse::Cursor::Unavailable);
+        ui
+    }
+
+    /// The lane `ui` shows, listing `keys` instead.
+    fn list<'a>(
+        ui: UserInterface<'a, (), Theme, Renderer>,
+        keys: Vec<u64>,
+        renderer: &mut Renderer,
+    ) -> UserInterface<'a, (), Theme, Renderer> {
+        let mut ui = UserInterface::build(lane(keys), SCREEN, ui.into_cache(), renderer);
+        settle(&mut ui, renderer, mouse::Cursor::Unavailable);
+        ui
+    }
+
+    /// The rows 0 to 2,999 with those `moved` at `place` instead.
+    fn sorted(moved: Range<u64>, place: u64) -> Vec<u64> {
+        let rest: Vec<u64> = (0..3000).filter(|key| !moved.contains(key)).collect();
+        let (above, beneath) = rest.split_at(place as usize);
+        [above, &moved.collect::<Vec<_>>(), beneath].concat()
+    }
+
+    /// Asserts that `row`, on screen at `was`, is still there in `ui`.
+    fn assert_still(
+        ui: &mut UserInterface<'_, (), Theme, Renderer>,
+        renderer: &Renderer,
+        (row, was): (u64, f32),
+        when: &str,
+    ) {
+        let is = Positions::of(ui, renderer).on_screen(&format!("row-{row}"));
+        // The scrollable draws at a whole-pixel offset.
+        assert!(
+            is.is_some_and(|is| (is - was).abs() <= 0.5),
+            "row-{row} was at {was}, is at {is:?} {when}"
+        );
+    }
+
+    #[test]
+    fn a_new_sort_that_moves_the_row_at_the_top_leaves_the_rest_in_place() {
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        // To the front of the list, a little way up and down, and far down it.
+        for by in [-1500, -3, 2, 1000] {
+            let mut ui = far_down(&mut renderer);
+            let before = Positions::of(&mut ui, &renderer);
+            let (key, _) = before.at_top();
+            let mut keys = sorted(key..key + 1, key.saturating_add_signed(by));
+            ui = list(ui, keys.clone(), &mut renderer);
+            // The rows it passed close by move to make room for it.
+            for still in [key + 4, key + 5] {
+                let was = before.on_screen(&format!("row-{still}")).unwrap();
+                let when = format!("with row-{key} moved {by}");
+                assert_still(&mut ui, &renderer, (still, was), &when);
+            }
+            // What then comes in beneath the row now at the top shows there.
+            let top = Positions::of(&mut ui, &renderer).at_top();
+            let place = keys.iter().position(|key| *key == top.0).unwrap();
+            keys.insert(place + 1, 3000);
+            ui = list(ui, keys, &mut renderer);
+            let when = format!("with a row added beneath it, once row-{key} moved {by}");
+            assert_still(&mut ui, &renderer, top, &when);
+        }
+    }
+
+    #[test]
+    fn a_new_sort_that_moves_another_row_leaves_the_one_at_the_top_in_place() {
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let mut ui = far_down(&mut renderer);
+        let top = Positions::of(&mut ui, &renderer).at_top();
+        let (key, _) = top;
+        // From below and from above to just beneath it, as beneath a heading,
+        // and from among those in view to the front of the list.
+        for (moved, place) in [
+            (key + 1000..key + 1003, key + 1),
+            (key - 500..key - 499, key),
+            (key + 2..key + 3, 0),
+        ] {
+            let when = format!("with rows {moved:?} moved to {place}");
+            ui = list(ui, sorted(moved, place), &mut renderer);
+            assert_still(&mut ui, &renderer, top, &when);
+            ui = list(ui, (0..3000).collect(), &mut renderer);
+            assert_still(&mut ui, &renderer, top, &format!("{when} and back"));
+        }
+    }
+
+    #[test]
+    fn clearing_a_filter_that_listed_the_row_being_read_first_returns_to_it() {
+        let mut harness = Harness::new(column_of(3000, Rc::default(), uneven));
+        let top = harness.follow(2000.0);
+        // The view's top is in the gap above the row, where the start of a
+        // list has none.
+        let key = harness.row_at(top) + 1;
+        let top = harness.follow(harness.top_of(key).unwrap() - SPACING / 2.0);
+        let show = |harness: &mut Harness<'_>, keys: Range<u64>| {
+            harness.element = keyed(keys.collect(), Rc::default(), uneven, []);
+            harness.tree.diff(harness.element.as_widget_mut());
+            harness.relayout();
+            harness.take_follow()
+        };
+        let first = show(&mut harness, key..3000).unwrap();
+        harness.scroll_to(first.max(0.0));
+        assert_eq!(show(&mut harness, 0..3000), Some(top));
     }
 
     #[test]
@@ -1575,44 +1762,16 @@ mod tests {
     /// where it was whenever it is listed.
     fn filter_far_down(filters: &[&dyn Fn(u64, u64) -> bool]) {
         let mut renderer = super::super::accessibility_probe::headless_renderer();
-        let all: Vec<u64> = (0..3000).collect();
-        let mut ui = UserInterface::build(lane(all.clone()), SCREEN, Cache::new(), &mut renderer);
-        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
-        ui.operate(
-            &renderer,
-            &mut operation::scrollable::scroll_to(
-                Id::new("lane"),
-                AbsoluteOffset {
-                    x: None,
-                    y: Some(1500.0 * (ROW + SPACING)),
-                },
-            ),
-        );
-        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
-        // The row the viewport's top is in.
-        let before = Positions::of(&mut ui, &renderer);
-        let (key, was) = before
-            .1
-            .iter()
-            .map(|(name, top)| (Positions::key(name), top - before.0))
-            .filter(|(key, top)| top + uneven(*key as usize) > 0.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap();
-        let row = format!("row-{key}");
+        let mut ui = far_down(&mut renderer);
+        let top = Positions::of(&mut ui, &renderer).at_top();
+        let (key, _) = top;
         let everything: &dyn Fn(u64, u64) -> bool = &|_, _| true;
         for filter in filters.iter().chain([&everything]) {
-            let keys: Vec<u64> = all.iter().copied().filter(|k| filter(*k, key)).collect();
+            let keys: Vec<u64> = (0..3000).filter(|k| filter(*k, key)).collect();
             let listed = keys.contains(&key);
-            let cache = ui.into_cache();
-            ui = UserInterface::build(lane(keys), SCREEN, cache, &mut renderer);
-            settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+            ui = list(ui, keys, &mut renderer);
             if listed {
-                let is = Positions::of(&mut ui, &renderer).on_screen(&row);
-                // The scrollable draws at a whole-pixel offset.
-                assert!(
-                    is.is_some_and(|is| (is - was).abs() <= 0.5),
-                    "{row} was at {was}, is at {is:?}"
-                );
+                assert_still(&mut ui, &renderer, top, "with a filter");
             }
         }
     }
@@ -1644,37 +1803,11 @@ mod tests {
     #[test]
     fn a_filter_that_leaves_the_row_being_read_last_settles_at_the_end() {
         let mut renderer = super::super::accessibility_probe::headless_renderer();
-        let mut ui = UserInterface::build(
-            lane((0..3000).collect()),
-            SCREEN,
-            Cache::new(),
-            &mut renderer,
-        );
-        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
-        ui.operate(
-            &renderer,
-            &mut operation::scrollable::scroll_to(
-                Id::new("lane"),
-                AbsoluteOffset {
-                    x: None,
-                    y: Some(1500.0 * (ROW + SPACING)),
-                },
-            ),
-        );
-        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
-        let before = Positions::of(&mut ui, &renderer);
-        let (key, _) = before
-            .1
-            .iter()
-            .map(|(name, top)| (Positions::key(name), top - before.0))
-            .filter(|(key, top)| top + uneven(*key as usize) > 0.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap();
+        let mut ui = far_down(&mut renderer);
+        let (key, _) = Positions::of(&mut ui, &renderer).at_top();
         // The row being read is now the last listed, with nothing after it
         // to bring it back to the top of the view.
-        let cache = ui.into_cache();
-        ui = UserInterface::build(lane((0..=key).collect()), SCREEN, cache, &mut renderer);
-        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        let mut ui = list(ui, (0..=key).collect(), &mut renderer);
         let redraw = Event::Window(window::Event::RedrawRequested(
             cosmic::iced::time::Instant::now(),
         ));
