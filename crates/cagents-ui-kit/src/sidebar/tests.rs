@@ -26376,7 +26376,7 @@ fn the_list_is_exported_as_its_filter_shows_it_and_a_file_can_always_be_imported
             "The bots couldn't be read",
         ),
     ] {
-        assert_eq!(nothing_to_export(&list), reason);
+        assert_eq!(bots::nothing_to_export(&list), reason);
     }
 
     let (model, mut state) = bot_mode(vec![bot(41, "Triage"), bot(42, "Tests")], loaded());
