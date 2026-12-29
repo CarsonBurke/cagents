@@ -1553,9 +1553,13 @@ impl Draft {
 
     /// What becomes of its runs while one waits for an answer.
     fn while_asking(&self) -> &'static str {
+        Meanwhile::said(self.trigger_kinds().map(Meanwhile::of))
+    }
+
+    /// The kind of each trigger that starts its runs.
+    fn trigger_kinds(&self) -> impl Iterator<Item = usize> {
         let others = self.extra_triggers.iter().map(triggers::kind);
-        let kinds = std::iter::once(self.trigger).chain(others);
-        Meanwhile::said(kinds.map(Meanwhile::of))
+        std::iter::once(self.trigger).chain(others)
     }
 
     /// Whether a worktree's pull request merging starts its runs.
@@ -1578,10 +1582,11 @@ impl Draft {
         self.trigger == SHELL_COMMAND_TRIGGER
     }
 
-    /// Whether its runs may follow a saved command. Only scheduled and
-    /// PR-merged automations accept a saved command.
+    /// Whether its runs may follow a saved command, as the daemon has it: one
+    /// that a schedule or a merge starts, whatever else does.
     fn takes_command(&self) -> bool {
-        (self.trigger == 0 || self.runs_on_merges())
+        self.trigger_kinds()
+            .any(|kind| kind == 0 || kind == PULL_REQUEST_MERGED)
             && !self.answers_any_prompts()
             && !self.takes_items()
     }

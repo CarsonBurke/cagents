@@ -9433,6 +9433,51 @@ fn an_automation_can_follow_a_saved_command() {
     assert_eq!(state.draft.as_ref().unwrap().command_input, "");
 }
 
+/// A schedule or a merge may be any of its triggers.
+#[test]
+fn a_rename_keeps_the_saved_command_whichever_trigger_allows_it() {
+    let scope = PromptScope::Everywhere;
+    let schedule = automation().definition.when;
+    for allows in [schedule, When::PullRequestMerged { scope }] {
+        let mut definition = automation().definition;
+        definition.when = When::External { label: None };
+        definition.bot.extra_triggers = vec![allows];
+        definition.settle_triggers(None);
+        definition.prompt = "Tidy up".into();
+        definition.command = Some(crate::automations::CommandChoice {
+            id: Uuid::from_u128(1),
+            name: "Weekly tidy".into(),
+            revision: Some(3),
+            input: None,
+            question: None,
+        });
+        definition.validate().unwrap();
+        let (mut state, _) = editing(None, None);
+        let saved = state.selected.as_mut().unwrap();
+        definition.agent = saved.definition.agent.clone();
+        saved.definition = definition.clone();
+        state.draft = None;
+        state.update(Action::Edit);
+        state.update(Action::Field(Field::Name, "Tidier".into()));
+        let Some(Effect::Request {
+            request: Request::Edit {
+                definition: sent, ..
+            },
+            ..
+        }) = state.update(Action::Save)
+        else {
+            panic!("{:?}", state.error);
+        };
+        assert_eq!(sent.name, "Tidier");
+        assert_eq!(sent.when, definition.when);
+        assert_eq!(sent.bot, definition.bot);
+        assert_eq!(
+            sent.command.map(|command| command.id),
+            Some(Uuid::from_u128(1))
+        );
+    }
+}
+
 /// What was answered to one question is no answer to the next one: the form
 /// asks again rather than show it under a label it was never typed for.
 #[test]
