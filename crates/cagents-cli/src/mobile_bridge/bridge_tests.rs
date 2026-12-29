@@ -1113,7 +1113,7 @@ fn a_message_resolves_as_the_desktop_composer_resolves_it() {
     };
     assert_eq!(
         refusal(&snapshot, with_photo).message,
-        "Send photos and files with a message, not a command."
+        "Commands can't take photos or files. Remove them to send."
     );
     // Sent outright mid-turn, a command would only be refused on arrival.
     assert_eq!(

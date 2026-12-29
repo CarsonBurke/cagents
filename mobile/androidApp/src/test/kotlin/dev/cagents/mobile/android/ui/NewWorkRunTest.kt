@@ -298,6 +298,37 @@ class NewWorkRunTest {
         app.cancel()
     }
 
+    @Test
+    fun aFailedStartOffersNoCommandsUntilItsMessageIsEdited() = runTest {
+        val ended = app()
+        val run = ended.sheet("a")
+        fun suggests(of: NewWorkRun = run) = of.suggests(of.progress.value)
+        type(run, "/init")
+        assertTrue(suggests())
+        run.start(request.copy(prompt = "/init"), "Claude Code")
+        asks(1)
+        assertFalse(suggests())
+        asked[0].second.completeExceptionally(RequestFailed(RemoteError(ErrorCode.BadRequest, "Not now.")))
+        while (run.progress.value.busy) settle()
+        assertEquals("Not now.", run.progress.value.error)
+        assertTrue(run.writable(run.progress.value))
+        assertFalse(suggests())
+        type(run, "/in")
+        assertTrue(suggests())
+        type(run, "/init")
+        ended.cancel()
+        advanceUntilIdle()
+
+        // Back after the app was ended, the error shows again.
+        val app = app()
+        val next = app.sheet("b")
+        assertEquals("Not now.", next.progress.value.error)
+        assertFalse(suggests(next))
+        type(next, "/")
+        assertTrue(suggests(next))
+        app.cancel()
+    }
+
     /** Adds a photo to [run]'s message that is read once the answer is completed. */
     private fun TestScope.reading(run: NewWorkRun): CompletableDeferred<ImageAttachment> {
         val read = CompletableDeferred<ImageAttachment>()
