@@ -65,6 +65,7 @@ from typing import NamedTuple
 WORKFLOWS = {
     ".github/workflows/rust-compile.yml": "Rust compile",
     ".github/workflows/rust.yml": "Rust",
+    ".github/workflows/rust-macos.yml": "Rust for a Mac",
     ".github/workflows/script-contracts.yml": "Script contracts",
     ".github/workflows/script-contracts-daily.yml": "Daily script contracts",
     ".github/workflows/mobile.yml": "Mobile app",
@@ -77,7 +78,7 @@ RUST, COMPILES = ".github/workflows/rust.yml", ".github/workflows/rust-compile.y
 MACOS = ".github/workflows/macos.yml"
 SCRIPTS = ".github/workflows/script-contracts.yml"
 # How the titles of runs by hand start that test only a part, and so are no daily run and never clear one.
-PARTIAL = {MACOS: "macOS behavior [narrow:", ".github/workflows/script-contracts-daily.yml": "Script suites: "}
+PARTIAL = {MACOS: "macOS behavior [narrow:"}
 # What a job of theirs is called before its lane.
 LANE_JOBS = {RUST: "Rust ", COMPILES: "Compile "}
 # What starts the runs on main that count, where that isn't a push alone. The

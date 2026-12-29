@@ -48,6 +48,8 @@ env:
 jobs:
   update-proof:
     name: Update proof on Apple Silicon
+    # Nothing runs on a branch.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-15
     timeout-minutes: 210
     steps:

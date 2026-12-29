@@ -54,7 +54,8 @@ jobs:
 
   build:
     name: Build website
-    if: github.event_name != 'release'
+    # Nothing runs on a branch, nor on a release's tag.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:

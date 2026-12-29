@@ -492,7 +492,7 @@ class RehearseFeedGithubAndWorkflowTests(unittest.TestCase):
         self.assertIn("- name: Upload Apple Silicon canary part", text)
         self.assertIn("name: canaries", text)
         self.assertIn("canaries.json", text)
-        self.assertIn("if: always()", text)
+        self.assertIn("    if: always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))\n", text)
         self.assertNotIn("secrets.", text)
         self.assertNotIn("contents: write", text)
         self.assertNotIn("actions: write", text)

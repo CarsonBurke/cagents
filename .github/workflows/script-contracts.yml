@@ -7,11 +7,6 @@ on:
     branches:
       - main
   workflow_call:
-    inputs:
-      suites:
-        description: Only these suites, with commas between their names
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -58,8 +53,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SINCE: ${{ github.event_name == 'push' && '--since-passed' || '' }}
-          SUITES: ${{ inputs.suites }}
-        run: python3 -I -B scripts/script-contracts plan --outputs ${SINCE:+"$SINCE"} ${SUITES:+--suites "$SUITES"} >> "$GITHUB_OUTPUT"
+        run: python3 -I -B scripts/script-contracts plan --outputs ${SINCE:+"$SINCE"} >> "$GITHUB_OUTPUT"
 
       - name: Refuse missing, symlinked or unlisted suites and bad shell syntax
         run: python3 -I -B scripts/script-contracts verify

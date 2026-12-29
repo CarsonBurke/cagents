@@ -6,7 +6,7 @@ run-name: >-
 
 # Runs on a Mac what the main build sentinel can only type-check: file watching,
 # the Trash, volumes, ports, processes, finding tools and opening the window.
-# Once a night on main, or by hand. It holds no secret and publishes nothing.
+# Once a night on main, or by hand there or at a release tag. It holds no secret and publishes nothing.
 on:
   schedule:
     - cron: "41 9 * * *"
@@ -50,6 +50,8 @@ env:
 jobs:
   behavior:
     name: Behavior on Apple Silicon
+    # Nothing runs on a branch.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-15
     timeout-minutes: 225
     steps:
