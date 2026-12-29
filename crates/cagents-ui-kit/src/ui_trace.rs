@@ -9,7 +9,8 @@
 //! an event, by the code that invalidated the layout. Each window also gives the work and pacing of the frames the
 //! shell presented, from the vendored runtime's frame hook. It also logs each
 //! call over [`SLOW`] as it returns and each frame over `SLOW_FRAME` with what
-//! filled it, and, through [`latency_to_next_frame`], how long an input took to reach the screen. Times are
+//! filled it, and, through [`latency_to_next_frame`], how long an input took to reach the screen. For a view
+//! that takes several frames to show, [`opening`] lists all that ran until it did. Times are
 //! wall-clock time on the UI thread. A nested `update` counts towards the
 //! outermost one. Overlays lay out and draw outside the root, as do the
 //! libcosmic chrome and the renderer, so they are not counted. Without the
@@ -31,6 +32,9 @@ const SLOW: Duration = Duration::from_millis(50);
 #[cfg(any(test, feature = "development"))]
 const SLOW_FRAME: Duration = Duration::from_millis(100);
 const WINDOW: Duration = Duration::from_secs(5);
+/// How many steps a view's opening lists.
+#[cfg(any(test, feature = "development"))]
+const TIMELINE_STEPS: usize = 400;
 /// How much of a message's `Debug` output is formatted to name it.
 const LABEL_BYTES: usize = 96;
 
@@ -190,6 +194,10 @@ pub fn projection(kind: &'static str) -> Scope {
         return Scope(None);
     }
     let label = UPDATE_LABEL.with_borrow(|message| format!("{kind} {message}"));
+    #[cfg(any(test, feature = "development"))]
+    if kind != "Postlude" {
+        UPDATE_PROJECTION.set(kind);
+    }
     Scope(Some(Entry::new(Phase::Projection, label.into(), false)))
 }
 
@@ -236,9 +244,15 @@ thread_local! {
     static UPDATE_DEPTH: Cell<usize> = const { Cell::new(0) };
     /// The outermost update's message, which names its projection.
     static UPDATE_LABEL: RefCell<Box<str>> = RefCell::new(Box::from(""));
+    /// The projection the outermost update last ran, until it returns.
+    #[cfg(any(test, feature = "development"))]
+    static UPDATE_PROJECTION: Cell<&'static str> = const { Cell::new("") };
     static RECORDER: RefCell<Recorder> = RefCell::new(Recorder::new());
     /// The view that is opening, and when that began.
     static OPENING: Cell<Option<(&'static str, Instant)>> = const { Cell::new(None) };
+    /// What ran since that view began to open.
+    #[cfg(any(test, feature = "development"))]
+    static TIMELINE: RefCell<Option<Timeline>> = const { RefCell::new(None) };
     /// What was [`asked`] for and has yet to arrive, and since when.
     static ASKED: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(Vec::new()) };
     /// Moments waiting for the next presented frame, by what they began.
@@ -321,10 +335,14 @@ fn process_started() -> Instant {
 
 /// Begins timing a view that opens before all it shows has been read, such as
 /// a conversation or a comparison. The time runs to the first frame drawn
-/// after [`opened`]. Opening another view starts over.
+/// after [`opened`], and is logged with what the thread did meanwhile. Opening
+/// another view starts over.
 pub fn opening(label: &'static str) {
     if enabled() {
-        OPENING.set(Some((label, Instant::now())));
+        let now = Instant::now();
+        OPENING.set(Some((label, now)));
+        #[cfg(any(test, feature = "development"))]
+        TIMELINE.set(Some(Timeline::new(now)));
     }
 }
 
@@ -396,6 +414,68 @@ impl fmt::Display for Stat {
             self.count,
             self.max.as_secs_f64() * 1e3
         )
+    }
+}
+
+/// What the UI thread did since a view began to open, in order. The totals of
+/// a [`WINDOW`] say what cost the most, but not what the view waited for.
+#[cfg(any(test, feature = "development"))]
+struct Timeline {
+    since: Instant,
+    steps: Vec<Step>,
+    /// How many came after the first [`TIMELINE_STEPS`].
+    left_out: usize,
+}
+
+/// A call, or a run of calls of one name.
+#[cfg(any(test, feature = "development"))]
+struct Step {
+    at: Duration,
+    name: String,
+    calls: Stat,
+}
+
+#[cfg(any(test, feature = "development"))]
+impl Timeline {
+    fn new(since: Instant) -> Self {
+        Self {
+            since,
+            steps: Vec::new(),
+            left_out: 0,
+        }
+    }
+
+    fn add(&mut self, started: Instant, name: String, elapsed: Duration) {
+        if let Some(step) = self.steps.last_mut().filter(|step| step.name == name) {
+            step.calls.add(elapsed);
+        } else if self.steps.len() < TIMELINE_STEPS {
+            let mut calls = Stat::default();
+            calls.add(elapsed);
+            self.steps.push(Step {
+                at: started.saturating_duration_since(self.since),
+                name,
+                calls,
+            });
+        } else {
+            self.left_out += 1;
+        }
+    }
+
+    /// A line for each step, by when it began: a call returns after those
+    /// made within it.
+    fn lines(mut self) -> Vec<String> {
+        self.steps.sort_by_key(|step| step.at);
+        let mut lines: Vec<_> = self
+            .steps
+            .iter()
+            .map(|Step { at, name, calls }| {
+                format!("ui-trace   +{:.1} {name} {calls}", at.as_secs_f64() * 1e3)
+            })
+            .collect();
+        if self.left_out > 0 {
+            lines.push(format!("ui-trace   and {} more", self.left_out));
+        }
+        lines
     }
 }
 
@@ -555,6 +635,15 @@ fn frame(frame: cosmic::iced::runtime::frame::Frame) {
             elapsed.as_secs_f64() * 1e3
         );
     }
+    let opened = TIMELINE.with_borrow_mut(|timeline| {
+        if let Some(timeline) = timeline {
+            timeline.add(frame.presented_at, "frame".to_owned(), frame.work);
+        }
+        timeline.take_if(|_| OPENING.get().is_none())
+    });
+    for line in opened.into_iter().flat_map(Timeline::lines) {
+        write_line(line);
+    }
     let slow =
         FILLED.with_borrow_mut(|filled| filled.finish(frame.work, frame.interval, thread_use()));
     if let Some(line) = slow {
@@ -652,6 +741,8 @@ impl Recorder {
     }
 
     fn record(&mut self, entry: Entry, elapsed: Duration) {
+        #[cfg(any(test, feature = "development"))]
+        let started = entry.started;
         let Entry {
             phase,
             label,
@@ -667,7 +758,23 @@ impl Recorder {
         if total {
             self.phases.entry(phase).or_default().add(elapsed);
             #[cfg(any(test, feature = "development"))]
-            FILLED.with_borrow_mut(|filled| filled.add(phase, elapsed));
+            {
+                FILLED.with_borrow_mut(|filled| filled.add(phase, elapsed));
+                let projection = match phase {
+                    Phase::Update => UPDATE_PROJECTION.take(),
+                    _ => "",
+                };
+                TIMELINE.with_borrow_mut(|timeline| {
+                    if let Some(timeline) = timeline {
+                        let name = [format!("{phase:?}").as_str(), projection, &label]
+                            .into_iter()
+                            .filter(|part| !part.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        timeline.add(started, name, elapsed);
+                    }
+                });
+            }
         }
         if !label.is_empty() {
             self.labels.entry((phase, label)).or_default().add(elapsed);
@@ -1091,6 +1198,39 @@ mod tests {
             "ui-trace frame 350.0 ms in 900.0 ms cpu 250.0 ms queued 60.0 ms disk faults 3 | \
              Layout 310.0 ms n=2 max 160.0 ms | Update 20.0 ms n=1 max 20.0 ms | other 20.0 ms"
         );
+    }
+
+    #[test]
+    fn a_view_that_opens_lists_what_ran_meanwhile_in_order() {
+        let ms = Duration::from_millis;
+        let since = Instant::now();
+        let mut timeline = Timeline::new(since);
+        // The update that opened the view began a little before it.
+        timeline.add(since - ms(1), "Update Full Open".into(), ms(9));
+        let mut ran = |at, name: &str, took| timeline.add(since + ms(at), name.into(), ms(took));
+        ran(10, "Update Unchanged Parsed", 1);
+        ran(12, "Update Unchanged Parsed", 3);
+        // A call returns after those within it.
+        ran(21, "Layout", 4);
+        ran(20, "Diff", 6);
+        ran(30, "frame", 25);
+        assert_eq!(
+            timeline.lines(),
+            [
+                "ui-trace   +0.0 Update Full Open 9.0 ms n=1 max 9.0 ms",
+                "ui-trace   +10.0 Update Unchanged Parsed 4.0 ms n=2 max 3.0 ms",
+                "ui-trace   +20.0 Diff 6.0 ms n=1 max 6.0 ms",
+                "ui-trace   +21.0 Layout 4.0 ms n=1 max 4.0 ms",
+                "ui-trace   +30.0 frame 25.0 ms n=1 max 25.0 ms",
+            ]
+        );
+        let mut timeline = Timeline::new(since);
+        for step in 0..TIMELINE_STEPS + 2 {
+            timeline.add(since, format!("Event {step}"), ms(1));
+        }
+        let lines = timeline.lines();
+        assert_eq!(lines.len(), TIMELINE_STEPS + 1);
+        assert_eq!(lines.last().unwrap(), "ui-trace   and 2 more");
     }
 
     #[test]
