@@ -3284,6 +3284,8 @@ exec /usr/bin/python3 "$root/fake-acp-agent.py" "$@"
 "#,
     );
     std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Chat prefers this name, and would take an installed one from `PATH`.
+    std::os::unix::fs::symlink(&provider, root.join("muse-upstream")).unwrap();
     let host = completion_wake_host();
     let connect = |session, intent, client| {
         let (stream, peer) = UnixStream::pair().unwrap();
