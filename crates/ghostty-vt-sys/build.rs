@@ -391,7 +391,7 @@ fn archive(archives: &Path, name: &str, hash: &str) -> PathBuf {
                 "--location",
                 "--silent",
             ])
-            .args(["--show-error", "--retry", "3", "--output"])
+            .args(["--show-error", "--retry", "7", "--output"])
             .arg(partial.path())
             .arg(format!("{RELEASES}/{}/{name}", release.version)),
         &format!("download {name}"),

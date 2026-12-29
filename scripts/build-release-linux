@@ -230,7 +230,7 @@ cp -- "$ROOT_DIR/packaging/appimage/prepare-runtime" "$WORK/prepare-appimage-run
 # Copy only DNS configuration, never host HOME, Git configuration or credentials.
 cat /etc/resolv.conf > "$WORK/resolv.conf"
 if [[ ! -f $CACHE/ubuntu-base.tar.gz ]]; then
-    curl --disable --proto '=https' --tlsv1.2 --fail --location "$BASE_URL" --output "$WORK/ubuntu-base.tar.gz"
+    curl --disable --proto '=https' --tlsv1.2 --fail --location --retry 7 "$BASE_URL" --output "$WORK/ubuntu-base.tar.gz"
     printf '%s  %s\n' "$BASE_SHA256" "$WORK/ubuntu-base.tar.gz" | sha256sum --check --strict
     mv -- "$WORK/ubuntu-base.tar.gz" "$CACHE/ubuntu-base.tar.gz"
 fi

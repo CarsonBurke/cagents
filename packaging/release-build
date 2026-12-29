@@ -85,15 +85,15 @@ if [[ ${1:-} == --provision ]]; then
         # no mutable rustup bootstrap or host toolchain is involved.
         for component in rustc cargo rust-std; do
             archive="$component-1.93.0-x86_64-unknown-linux-gnu.tar.xz"
-            curl --proto '=https' --tlsv1.2 --fail --location \
+            curl --proto '=https' --tlsv1.2 --fail --location --retry 7 \
                 "https://static.rust-lang.org/dist/$archive" --output "/tmp/$archive"
-            curl --proto '=https' --tlsv1.2 --fail --location \
+            curl --proto '=https' --tlsv1.2 --fail --location --retry 7 \
                 "https://static.rust-lang.org/dist/$archive.sha256" --output "/tmp/$archive.sha256"
             (cd /tmp && sha256sum --check --strict "$archive.sha256")
             tar -xJf "/tmp/$archive" -C /tmp --no-same-owner
             "/tmp/${archive%.tar.xz}/install.sh" --prefix=/opt/rust --disable-ldconfig
         done
-        curl --proto '=https' --tlsv1.2 --fail --location \
+        curl --proto '=https' --tlsv1.2 --fail --location --retry 7 \
             https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz \
             --output /tmp/zig.tar.xz
         printf '%s  %s\n' 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a /tmp/zig.tar.xz \
@@ -104,7 +104,7 @@ if [[ ${1:-} == --provision ]]; then
         [[ $(/opt/rust/bin/cargo --version) == 'cargo 1.93.0 '* ]]
         [[ $(/opt/zig/zig version) == 0.17.1 ]]
         # Jammy's Git 2.34 lacks NUL-delimited worktree discovery (requires 2.36).
-        curl --proto '=https' --tlsv1.2 --fail --location \
+        curl --proto '=https' --tlsv1.2 --fail --location --retry 7 \
             https://www.kernel.org/pub/software/scm/git/git-2.55.0.tar.xz \
             --output /tmp/git.tar.xz
         printf '%s  %s\n' 457fdb04dc8728e007d4688695e6912e6f680727920f2a40bf11eacc17505357 /tmp/git.tar.xz \

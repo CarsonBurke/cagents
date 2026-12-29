@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import unittest
 import unittest.mock
+import urllib.error
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -144,6 +145,36 @@ class CefDist(unittest.TestCase):
         destination = self.cef.directory(self.root)
         self.assertFalse(destination.exists())
         self.assertEqual([path.name for path in destination.parent.iterdir()], [])
+
+    def test_a_download_the_server_refuses_for_a_moment_is_tried_again(self):
+        def answers(*errors):
+            left = list(errors)
+
+            def urlopen(url, timeout):
+                if left:
+                    raise left.pop(0)
+                return io.BytesIO(b"cef")
+
+            waited = []
+            with unittest.mock.patch.object(self.cef.urllib.request, "urlopen", urlopen), \
+                    unittest.mock.patch.object(self.cef.time, "sleep", waited.append):
+                try:
+                    path, digest = self.cef.download("cef.tar.bz2", self.directory)
+                except OSError as error:
+                    return error, waited
+            self.assertEqual(path.read_bytes(), b"cef")
+            self.assertEqual(digest, hashlib.sha256(b"cef").hexdigest())
+            return None, waited
+
+        def status(code):
+            return urllib.error.HTTPError("https://cef.example", code, "refused", {}, None)
+
+        reset = urllib.error.URLError(ConnectionResetError())
+        self.assertEqual(answers(status(502), reset, TimeoutError()), (None, [1, 2, 4]))
+        gone = status(404)
+        self.assertEqual(answers(gone), (gone, []))
+        busy = [status(503) for _ in range(8)]
+        self.assertEqual(answers(*busy), (busy[-1], [1, 2, 4, 8, 16, 32, 64]))
 
     def test_a_digest_other_than_the_pinned_one_is_refused(self):
         self.cef.SHA256 = {"linux64": "0" * 64}

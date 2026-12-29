@@ -61,7 +61,7 @@ jobs:
           cd "$archives"
           while read -r _ name; do
             version=${name#libghostty-vt-} version=${version%.tar.gz} version=${version%-deps}
-            curl --proto '=https' -fsSL --retry 3 "https://release.files.ghostty.org/libghostty-vt/$version/$name" -o "$name"
+            curl --proto '=https' -fsSL --retry 7 "https://release.files.ghostty.org/libghostty-vt/$version/$name" -o "$name"
           done < SHA256SUMS
           sha256sum --check --strict SHA256SUMS
           printf '%s\n' "GHOSTTY_VT_ARCHIVE_DIR=$archives" >> "$GITHUB_ENV"
@@ -83,7 +83,7 @@ jobs:
           verified() { echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $archive" | sha256sum --check --strict; }
           if ! [ -f "$archive" ] || ! verified; then
             mkdir -p target
-            curl --proto '=https' -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$archive"
+            curl --proto '=https' -fsSL --retry 7 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$archive"
             verified
           fi
           tar -xJf "$archive" -C "$RUNNER_TEMP"

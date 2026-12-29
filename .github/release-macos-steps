@@ -68,7 +68,7 @@ install_toolchains() {
         mkdir -p "$RUNNER_TEMP/ghostty-vt-cache" "$RUNNER_TEMP/sherpa-onnx-cache"
         zig_name="zig-aarch64-macos-$ZIG_VERSION"
         archive="$RUNNER_TEMP/$zig_name.tar.xz"
-        curl --disable --proto '=https' --tlsv1.2 --fail --location \
+        curl --disable --proto '=https' --tlsv1.2 --fail --location --retry 7 \
             "https://ziglang.org/download/$ZIG_VERSION/$zig_name.tar.xz" --output "$archive"
         printf '%s  %s\n' "$ZIG_SHA256" "$archive" | shasum -a 256 --check --strict
         tar -xJf "$archive" -C "$RUNNER_TEMP"
@@ -81,7 +81,7 @@ install_toolchains() {
         fi
         sccache_name="sccache-v$SCCACHE_VERSION-aarch64-apple-darwin"
         sccache_archive="$RUNNER_TEMP/$sccache_name.tar.gz"
-        curl --disable --proto '=https' --tlsv1.2 --fail --location \
+        curl --disable --proto '=https' --tlsv1.2 --fail --location --retry 7 \
             "https://github.com/mozilla/sccache/releases/download/v$SCCACHE_VERSION/$sccache_name.tar.gz" \
             --output "$sccache_archive"
         printf '%s  %s\n' "$SCCACHE_SHA256" "$sccache_archive" | shasum -a 256 --check --strict

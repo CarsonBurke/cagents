@@ -44,7 +44,7 @@ if [ ! -d "$DESTINATION/$STEM/lib" ]; then
     WORK=$(mktemp -d "$1/.fetch.XXXXXX")
     trap 'rm -rf -- "$WORK"' EXIT
     trap 'exit 1' HUP INT TERM
-    curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+    curl --proto '=https' --tlsv1.2 --fail --location --retry 7 --silent --show-error \
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/$RELEASE/$STEM.tar.bz2" \
         --output "$WORK/archive.tar.bz2" \
         || fail "could not download $STEM"
