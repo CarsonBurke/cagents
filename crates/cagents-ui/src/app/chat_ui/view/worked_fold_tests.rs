@@ -481,7 +481,7 @@ fn the_line_counts_the_time_worked_and_not_the_wait_between() {
     assert_eq!(first_line(&items), "Worked for 1m 20s · Ran 3 commands");
     // One queued before the agent's last words were done waited on them.
     items[4].started_at = Some(50_000);
-    assert_eq!(first_line(&items), "Worked for 3m · Ran 3 commands");
+    assert_eq!(first_line(&items), "Worked for 3m 0s · Ran 3 commands");
 }
 
 #[test]
@@ -497,8 +497,9 @@ fn work_read_back_from_history_says_how_long_it_took() {
     // A saved record has the one time, when it was written.
     let mut items = resumed();
     for item in &mut items {
-        item.started_at = None;
+        item.at = item.started_at.take();
     }
+    items[3].at = Some(60_000);
     assert_eq!(first_line(&items), "Worked for 1m 20s · Ran 3 commands");
     // Without the time the agent stopped, its wait can't be told from its
     // work, so the line gives none.
