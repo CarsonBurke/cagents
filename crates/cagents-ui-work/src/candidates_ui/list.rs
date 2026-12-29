@@ -90,7 +90,13 @@ fn figure_width() -> f32 {
     7.0 * design::text_caption() / design::TEXT_CAPTION
 }
 
-/// How much room `lines` take, one after another.
+/// How much taller a row may get once it says why its worktree couldn't be
+/// deleted: most reasons fit on three lines, even in a narrow list.
+pub(super) fn failure_growth() -> f32 {
+    2.0 * design::line_caption()
+}
+
+/// How much room `lines` take, one after another, where no row has grown.
 pub(super) fn height_of(lines: &[Line]) -> f32 {
     let row = row_height(design::typography());
     let tall: f32 = lines
@@ -564,7 +570,8 @@ impl<'a> View<'a> {
             })
             .spacing(LINE_GAP)
             .estimate(row_height(design::typography()))
-            .keep_built(stop.map(|line| state.keys[line])),
+            .keep_built(stop.map(|line| state.keys[line]))
+            .note_places(&state.row_places),
             option_id(LIST_ID),
             "Candidates",
         );

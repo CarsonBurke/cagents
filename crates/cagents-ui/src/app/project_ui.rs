@@ -154,6 +154,9 @@ pub struct State {
     /// Deletions the user has confirmed, by worktree, until each resolves. A
     /// failed one stays so its row can say why and offer to run it again.
     deletions: HashMap<WorktreeId, Deletion>,
+    /// The last deletion to fail with its row in Candidates in view, and what
+    /// a notice would have said of it.
+    said_by_row: Option<(WorktreeId, String)>,
     held_worktree_deletions: HashMap<WorktreeId, HeldDeletion>,
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<WorktreeId, String>,
     /// What the daemon says deleting each worktree would lose.
@@ -465,6 +468,14 @@ impl State {
                     review: failure.reconfirm,
                 },
             })
+    }
+
+    /// What a screen reader is told of the deletion that last failed with its
+    /// row in Candidates saying so, until it is tried again or dismissed.
+    pub(super) fn failure_said(&self) -> Option<String> {
+        let (id, words) = self.said_by_row.as_ref()?;
+        self.deletions.get(id)?.failure.as_ref()?;
+        Some(words.clone())
     }
 
     /// What the daemon said deleting `worktree` would lose.
@@ -3538,12 +3549,15 @@ impl Cagents {
         let saved = failure.reason.contains(SNAPSHOT_REFS);
         let row_says_so = self.refresh_ui.watching()
             && self.work_pane_visible()
-            && self.candidates_ui.shows_worktree(&target.path);
+            && self.candidates_ui.shows_failed_deletion(&target.path);
+        let notice = deletion_notice(target, failure);
+        self.project_ui.said_by_row = None;
         if row_says_so && !saved {
+            self.project_ui.said_by_row = target.worktree.map(|id| (id, notice.message));
             return;
         }
         self.status = Some(worktree_deletion::with_retrieval(
-            deletion_notice(target, failure),
+            notice,
             &worktree_restore::saved(&self.project_ui.saved_work),
         ));
     }

@@ -13,7 +13,7 @@ mod corner_actions;
 pub use corner_actions::{Fade, Resting, corner_actions};
 mod culled_column;
 mod decorative;
-pub use culled_column::{CulledColumn, culled_column, keep_in_place};
+pub use culled_column::{CulledColumn, RowPlaces, culled_column, keep_in_place};
 pub use decorative::decorative;
 mod display;
 mod editable;

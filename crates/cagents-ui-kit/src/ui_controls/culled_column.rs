@@ -38,6 +38,7 @@
 //! accessibility tree and from pointer and keyboard operations until they come
 //! near the viewport.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -59,6 +60,9 @@ const DRIFT: f32 = 0.02;
 /// finds its next stop mounted.
 const FOCUS_NEIGHBOURS: usize = 2;
 
+/// Where each built row is, by key: its top and bottom, from the column's top.
+pub type RowPlaces = RefCell<HashMap<u64, (f32, f32)>>;
+
 /// A culled vertical list of `keys.len()` rows; `build(index)` makes the row
 /// at `index`, and is called only for rows near the viewport.
 pub fn culled_column<'a, Message: 'a>(
@@ -71,6 +75,7 @@ pub fn culled_column<'a, Message: 'a>(
         spacing: 0.0,
         estimate: 48.0,
         kept: Vec::new(),
+        places: None,
         mounted: Vec::new(),
     }
 }
@@ -82,11 +87,12 @@ pub struct CulledColumn<'a, Message> {
     estimate: f32,
     /// Keys whose rows stay built wherever the viewport is.
     kept: Vec<u64>,
+    places: Option<&'a RowPlaces>,
     /// The rows built in the last layout, by index, in order.
     mounted: Vec<(usize, Element<'a, Message, Theme, Renderer>)>,
 }
 
-impl<Message> CulledColumn<'_, Message> {
+impl<'a, Message> CulledColumn<'a, Message> {
     /// The gap between rows.
     pub fn spacing(mut self, spacing: f32) -> Self {
         self.spacing = spacing;
@@ -103,6 +109,13 @@ impl<Message> CulledColumn<'_, Message> {
     /// a row whose menu is open, so its overlay and state outlive scrolling.
     pub fn keep_built(mut self, keys: impl IntoIterator<Item = u64>) -> Self {
         self.kept.extend(keys);
+        self
+    }
+
+    /// Notes in `places` where each layout puts the rows it builds, for a
+    /// caller who needs to know which of them are in view.
+    pub fn note_places(mut self, places: &'a RowPlaces) -> Self {
+        self.places = Some(places);
         self
     }
 }
@@ -450,6 +463,13 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
             .zip(&nodes)
             .map(|(index, node)| (tops[*index], tops[*index] + node.size().height))
             .collect();
+        if let Some(places) = self.places {
+            places.replace(
+                (state.mounted.iter().copied())
+                    .zip(state.placed.iter().copied())
+                    .collect(),
+            );
+        }
         state.spacing = self.spacing;
         // A viewport that moved past the rows built could not say which row
         // it shows until now.

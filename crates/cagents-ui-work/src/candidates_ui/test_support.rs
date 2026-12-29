@@ -2,13 +2,19 @@
 
 use std::sync::Arc;
 
-use super::{Action, Effect, Listed, State};
+use cosmic::iced::{
+    Size,
+    advanced::{layout, widget::Tree},
+};
+
+use super::{Action, Effect, Folders, Listed, State};
 use crate::{
     candidates::Candidate,
     work::{
         Activity, ActivitySource, Board, Column, Comparison, Forge, Head, Item, ItemKey, Project,
         PullRequest, PullRequestState, Worktree,
     },
+    work_ui,
 };
 
 pub const NOW: u64 = 1_800_000_000_000;
@@ -108,6 +114,15 @@ pub fn read(state: &mut State, answer: Result<Vec<Candidate>, String>) {
 
 /// Draws the list in a view this tall, scrolled this far down.
 pub fn scrolled(state: &State, down: f32, view: f32) {
+    let health = crate::daemon_health::State::Responsive;
+    let work = work_ui::State::default();
+    let mut list = state.view(&work, Folders::default(), false, &health);
+    let mut tree = Tree::new(list.as_widget());
+    list.as_widget_mut().layout(
+        &mut tree,
+        &crate::ui_controls::accessibility_probe::headless_renderer(),
+        &layout::Limits::new(Size::ZERO, Size::new(900.0, 700.0)),
+    );
     state.scroll.set((down, view));
 }
 
