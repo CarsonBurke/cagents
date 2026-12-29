@@ -250,6 +250,28 @@ class RepositoryManifest(unittest.TestCase):
                                     or condition in ("github.event_name == 'push'", "github.event_name == 'release'"),
                                     f"{job.partition(':')[0]} would run on a branch: {condition}")
 
+    def test_a_run_on_main_builds_no_commit_of_a_branch(self):
+        """An input could name one, and later builds start from what a run on main leaves."""
+        refusals = {
+            ("release.yml", "commit"): 'scripts/release-actions require-qualifiable "$COMMIT"\n',
+            ("release-macos.yml", "commit"): '"repos/$GITHUB_REPOSITORY/compare/$COMMIT...$GITHUB_SHA"',
+            ("macos-update-proof.yml", "from_tag"): 'git merge-base --is-ancestor "refs/tags/$FROM_TAG" HEAD',
+        }
+        # What these name is published already, or is no revision.
+        others = {("release-canary.yml", "version"), ("release-canary.yml", "from_version"), ("release-canary.yml", "wait_minutes"),
+                  ("release-macos.yml", "qualification"), ("release.yml", "verify_macos"), ("release.yml", "automatic"),
+                  ("release-signing-key.yml", "command"),
+                  *(("release-status.yml", name) for name in ("withdraw", "reason", "platform", "restore", "latest", "sha256")),
+                  *(("macos.yml", name) for name in ("step", "suite", "filter")),
+                  *(("macos-update-proof.yml", name) for name in ("profile", "cargo_profile"))}
+        found = set()
+        for path in (ROOT / ".github/workflows").glob("*.yml"):
+            inputs = re.search(r"^  workflow_dispatch:\n    inputs:\n((?:(?:      .*|    #.*)?\n)*)", path.read_text(), re.MULTILINE)
+            found |= {(path.name, name) for name in re.findall(r"^      (\w+):", inputs[1] if inputs else "", re.MULTILINE)}
+        self.assertEqual(found, set(refusals) | others, "a new input that names a commit must refuse one that is not on main")
+        for (name, _), refusal in refusals.items():
+            self.assertEqual((ROOT / ".github/workflows" / name).read_text().count(refusal), 1, name)
+
     def test_no_workflow_has_a_colon_that_ends_its_value_early(self):
         # GitHub refuses the whole file for one, and says so only in a run of it.
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):

@@ -99,10 +99,13 @@ jobs:
           FROM_TAG: ${{ inputs.from_tag }}
           CAGENTS_CARGO_PROFILE: ${{ inputs.cargo_profile }}
         run: |
-          git rev-parse --verify "${FROM_TAG}^{commit}" >/dev/null
+          if [[ ! $FROM_TAG =~ ^v[0-9.]+$ ]] || ! git merge-base --is-ancestor "refs/tags/$FROM_TAG" HEAD; then
+            echo "::error::$FROM_TAG is no release tag that the tested revision comes after."
+            exit 1
+          fi
           old_src="$RUNNER_TEMP/src-old"
           mkdir -p "$old_src"
-          git archive "$FROM_TAG" | tar -xf - -C "$old_src"
+          git archive "refs/tags/$FROM_TAG" | tar -xf - -C "$old_src"
           (
             cd "$old_src"
             scripts/package-macos --no-smoke --output "$RUNNER_TEMP/pkg-old"
