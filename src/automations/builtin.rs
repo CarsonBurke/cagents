@@ -106,11 +106,9 @@ pub fn name(key: &str) -> Option<&'static str> {
 pub fn description(key: &str) -> Option<&'static str> {
     match key {
         PERMISSION_REVIEWER => Some(
-            "Answers the permission prompts your sessions stop on. It refuses what is plainly harmful, such as deleting your home folder or sending secrets out, allows the rest, and leaves a prompt for you when it can't tell, as it does questions and plans. You can answer any prompt first. It runs on Codex, which has to be installed and signed in, with full access; edit it to change that.",
+            "Answers permission prompts for you. It blocks what's plainly harmful and leaves questions to you.",
         ),
-        MERGED_WORKTREES => Some(
-            "When the pull request of one of your worktrees merges, a small agent checks the worktree and tells you whether you can delete it without losing uncommitted changes, unmerged commits or ignored files worth keeping. It runs read-only and changes nothing; its answer is in Run history. Edit it to act after a merge, such as tidying up. To be told only that a merged worktree still has files of yours, turn on Tell me when a merged worktree still has my files in Settings instead. It runs on Codex, so Codex has to be installed and signed in.",
-        ),
+        MERGED_WORKTREES => Some("Tells you whether a merged worktree is safe to delete."),
         _ => None,
     }
 }
