@@ -1703,7 +1703,14 @@ fn leave_as(
     torture_fault::hit_if(created, torture_fault::MAILBOX_AFTER_COMMIT_BEFORE_DELIVER);
     if let Some((chat, who)) = wrote {
         if who == Who::Person {
-            host.services().written().note(host, chat);
+            let written = host.services().written();
+            written.note(host, chat);
+            // One named by its full ID can be an older session of the same
+            // conversation, which is the one that gets the message.
+            let named = recipient.as_ref().map(|member| member.session.id);
+            if let Some(named) = named.filter(|named| *named != chat) {
+                written.note(host, named);
+            }
         }
         crate::host::unfinished::wrote(host, chat, who, stops);
     }

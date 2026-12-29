@@ -9,8 +9,10 @@ use crate::{
     chat,
     host::{agent_execution, state::SharedHost},
     model::TerminalId,
-    project_location::in_linked_worktree,
+    project_location::{in_linked_worktree, main_checkout_around},
 };
+use shared::RunsIn;
+use std::path::{Path, PathBuf};
 
 /// Why a prompt an automation granted is left for the person.
 pub(super) const WROTE: &str = "You wrote in the session while this waited";
@@ -70,15 +72,75 @@ pub(super) fn context(
         let title = snapshot.title.clone().or_else(opening);
         (snapshot.permission_mode, title)
     });
+    let directory = launch.recipe.working_directory;
+    let runs_in = match shared::runs_in(request, launch.provider, &directory) {
+        Some(RunsIn::Folder(folder)) => Some(folder),
+        Some(RunsIn::Unknown(_)) | None => None,
+    };
+    let command = request.subject.as_ref().map(|asked| asked.literal.as_str());
     Some(shared::PromptContext {
         device: None,
         request: shared::without_secrets(request),
         provider: launch.provider,
-        worktree: in_linked_worktree(&launch.recipe.working_directory),
-        directory: launch.recipe.working_directory,
+        worktree: in_linked_worktree(&directory),
+        runs_in_worktree: runs_in
+            .as_deref()
+            .filter(|folder| **folder != directory)
+            .and_then(in_linked_worktree),
+        names_main: command.map_or_else(Vec::new, |command| {
+            names_main(
+                command,
+                runs_in.as_deref(),
+                crate::device::home().map(PathBuf::as_path),
+            )
+        }),
+        directory,
         permission_mode,
         title,
     })
+}
+
+/// The most words of a command looked at for the paths it names.
+const MOST_PATHS: usize = 64;
+
+/// The main checkouts `command` names a path in, as `git -C` or `cd` does,
+/// besides the one of the folder it `runs_in`. It is read as words, not as a
+/// shell would, so a path put together from variables or with a space in it is
+/// missed: what this finds is said, and what it doesn't is not vouched for.
+fn names_main(command: &str, runs_in: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
+    let own = runs_in.and_then(main_checkout_around);
+    let mut found: Vec<PathBuf> = Vec::new();
+    let paths = command
+        .split(|character: char| character.is_whitespace() || "'\"`=;|&<>(){},".contains(character))
+        .filter_map(|word| match word.strip_prefix('-') {
+            // As in `-C/repository`.
+            Some(option) => option.find('/').map(|at| &option[at..]),
+            None => Some(word),
+        })
+        .filter(|word| word.contains('/') || matches!(*word, "~" | ".."))
+        .take(MOST_PATHS);
+    for path in paths {
+        let from_home = ["~", "$HOME"].iter().find_map(|name| {
+            let rest = path.strip_prefix(name)?;
+            (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/'))
+        });
+        let path = match (from_home, home, runs_in) {
+            (Some(rest), Some(home), _) => home.join(rest),
+            (Some(_), None, _) => continue,
+            (None, _, Some(folder)) => folder.join(path),
+            (None, _, None) if path.starts_with('/') => path.into(),
+            (None, _, None) => continue,
+        };
+        // It may name what isn't there yet, or a pattern.
+        let there = path.ancestors().find(|path| path.exists());
+        if let Some(checkout) = there.and_then(main_checkout_around)
+            && Some(&checkout) != own.as_ref()
+            && !found.contains(&checkout)
+        {
+            found.push(checkout);
+        }
+    }
+    found
 }
 
 /// Whether `outcome` lets the agent go on with what it asked.
@@ -338,4 +400,65 @@ pub(super) fn give(
     };
     let left = refused && decision.outcome == Outcome::Failed;
     (decision, left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_command_that_names_a_main_checkout_is_told_apart() {
+        const NONE: [PathBuf; 0] = [];
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let main = home.join("shop");
+        let tree = main.join(".worktrees/cart");
+        let private = main.join(".git/worktrees/cart");
+        for folder in [
+            &private,
+            &tree.join("src"),
+            &main.join("src"),
+            &home.join("plain"),
+        ] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(private.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            tree.join(".git"),
+            format!("gitdir: {}\n", private.display()),
+        )
+        .unwrap();
+        let names = |command: &str, runs_in: Option<&Path>| {
+            let command = command.replace("MAIN", main.to_str().unwrap());
+            names_main(&command, runs_in, Some(&home))
+        };
+        for reaches in [
+            "git -C MAIN reset --hard",
+            "git -CMAIN reset --hard",
+            "cd MAIN/src && git clean -fd",
+            "cd 'MAIN'; git reset --hard",
+            "git --git-dir=MAIN/.git --work-tree=MAIN reset --hard",
+            "git -C ../.. reset --hard",
+            "git -C ~/shop reset --hard",
+            "git -C \"$HOME/shop\" reset --hard && git -C MAIN clean -fd",
+            "rm -rf MAIN/gone/*.log",
+        ] {
+            assert_eq!(names(reaches, Some(&tree)), [main.clone()], "{reaches}");
+        }
+        for stays in [
+            "git reset --hard origin/main",
+            "rm -rf src/gone ./src",
+            "git -C MAIN/.worktrees/cart reset --hard",
+            "ls ~/plain /usr/bin",
+        ] {
+            assert_eq!(names(stays, Some(&tree)), NONE, "{stays}");
+        }
+        // Where it runs is said already.
+        assert_eq!(names("cat MAIN/src/a", Some(&main)), NONE);
+        // From a folder that isn't known, only a full path says which.
+        assert_eq!(names("cd ../.. && cat src/a", None), NONE);
+        assert_eq!(names("git -C MAIN reset --hard", None), [main.clone()]);
+    }
 }

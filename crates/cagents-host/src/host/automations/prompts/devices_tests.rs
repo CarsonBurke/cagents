@@ -116,6 +116,8 @@ fn described(request: &chat::Request) -> PromptContext {
         provider: crate::agent::Provider::Claude,
         directory: "/there".into(),
         worktree: None,
+        runs_in_worktree: None,
+        names_main: Vec::new(),
         permission_mode: None,
         title: None,
     }

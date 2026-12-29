@@ -51,13 +51,26 @@ pub fn git_directories(checkout: &Path) -> Option<GitDirectories> {
 /// Whether `folder` lies in a linked worktree rather than in a repository's
 /// main checkout. `None` where it lies in no checkout, or that can't be told.
 pub fn in_linked_worktree(folder: &Path) -> Option<bool> {
+    checkout_around(folder).map(|(_, linked)| linked)
+}
+
+/// The main checkout `folder` lies in, unless it is in a linked worktree.
+pub fn main_checkout_around(folder: &Path) -> Option<PathBuf> {
+    checkout_around(folder).and_then(|(checkout, linked)| (!linked).then_some(checkout))
+}
+
+/// The checkout `folder` lies in, and whether that is a linked worktree.
+fn checkout_around(folder: &Path) -> Option<(PathBuf, bool)> {
     let folder = fs::canonicalize(folder).ok()?;
     // The nearest is the one Git works in, whether or not it can be read.
     let checkout = folder
         .ancestors()
         .find(|folder| fs::symlink_metadata(folder.join(".git")).is_ok())?;
     let directories = git_directories(checkout)?;
-    Some(directories.private != directories.common)
+    Some((
+        checkout.to_owned(),
+        directories.private != directories.common,
+    ))
 }
 
 /// The Git directory that the file `marker` names, as a linked worktree's
@@ -211,6 +224,7 @@ mod tests {
         let inside = root.join("repository/.worktrees/other/src");
         fs::create_dir_all(&inside).unwrap();
         assert_eq!(in_linked_worktree(&inside), Some(false));
+        assert_eq!(main_checkout_around(&inside), Some(root.join("repository")));
         fs::copy(linked.join(".git"), inside.join("../.git")).unwrap();
         assert_eq!(in_linked_worktree(&inside), None, "it can't be read");
         fs::write(
@@ -219,6 +233,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(in_linked_worktree(&inside), Some(true));
+        assert_eq!(main_checkout_around(&inside), None);
         assert_eq!(in_linked_worktree(&root.join("gone")), None);
 
         // Without `commondir`, the private directory is the common one.

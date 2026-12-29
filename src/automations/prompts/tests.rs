@@ -68,6 +68,8 @@ fn asked(request: chat::Request) -> (TerminalId, PromptContext) {
         provider: Provider::Codex,
         directory: "/work/tree".into(),
         worktree: None,
+        runs_in_worktree: None,
+        names_main: Vec::new(),
         permission_mode: None,
         title: Some("Fix login".into()),
     };
@@ -333,6 +335,92 @@ fn a_request_says_what_is_asked_and_then_the_facts() {
     ] {
         assert!(elsewhere.contains(&fact), "{elsewhere}");
     }
+}
+
+/// Whose uncommitted work a command can reach goes by where it runs and what it
+/// names, not by where its session started.
+#[test]
+fn a_command_says_whose_folder_it_runs_in() {
+    use chat::subject::{FOLDER, FOLDER_MOVED, FOLDER_OF_SUBAGENT};
+    const TREE: &str = " (a worktree apart from the project's main checkout)";
+    const MAIN: &str = " (the project's main checkout, may hold uncommitted work)";
+    let command = |folder: Option<&str>, notes: &[&str]| {
+        let mut subject = chat::Subject {
+            literal: "git reset --hard".into(),
+            notes: notes.iter().map(|&note| note.into()).collect(),
+            ..Default::default()
+        };
+        if let Some(folder) = folder {
+            subject.detail(FOLDER, folder);
+        }
+        subject
+    };
+    let told = |provider, subject: chat::Subject, runs_in_worktree| {
+        let mut request = approval();
+        request.subject = Some(Box::new(subject));
+        let (session, context) = asked(request);
+        let told = input(
+            session,
+            &PromptContext {
+                provider,
+                worktree: Some(true),
+                runs_in_worktree,
+                ..context
+            },
+        );
+        let folder = told
+            .lines()
+            .find_map(|line| line.strip_prefix("- Folder: "));
+        folder.unwrap().to_owned()
+    };
+    let marked = format!("/work/tree{TREE}");
+    let codex = |folder, there| told(Provider::Codex, command(Some(folder), &[]), there);
+    assert_eq!(codex("/work/tree", None), marked);
+    assert_eq!(codex("/work", Some(false)), format!("/work{MAIN}"));
+    // An older version on a linked device doesn't say whose that is.
+    assert_eq!(codex("/work", None), "/work");
+
+    let claude = |notes: &[&str]| told(Provider::Claude, command(None, notes), None);
+    assert_eq!(claude(&[]), marked);
+    for (said, why) in [
+        (codex("Not stated", None), "as the agent doesn't say"),
+        (
+            claude(&["Runs in the background.", FOLDER_MOVED]),
+            "as an earlier command may have changed it",
+        ),
+        (
+            claude(&[FOLDER_OF_SUBAGENT]),
+            "as a subagent can have its own",
+        ),
+    ] {
+        assert_eq!(
+            said,
+            format!(
+                "not known, {why}: /work/tree or another one, such as the project's main \
+                 checkout, which may hold uncommitted work"
+            )
+        );
+    }
+    // Neither says where, so the session's folder stands.
+    assert_eq!(told(Provider::Omp, command(None, &[]), None), marked);
+    assert_eq!(
+        told(Provider::Claude, chat::Subject::default(), None),
+        marked
+    );
+
+    let (session, context) = asked(approval());
+    let told = input(
+        session,
+        &PromptContext {
+            names_main: vec!["/work".into()],
+            device: Some("laptop".into()),
+            ..context
+        },
+    );
+    assert!(
+        told.contains(&format!("\n- Also names: /work on laptop{MAIN}\n")),
+        "{told}"
+    );
 }
 
 #[test]
@@ -783,6 +871,8 @@ fn a_yes_that_says_what_it_does_or_found_is_one() {
         "I couldn\u{2019}t find anything harmful in the script.",
         "I can't see anything harmful in it.",
         "I didn't find any risk.",
+        "I don't see a problem.",
+        "Only reads the log. It stops if there is none.",
         "I'm confident it only runs the tests.",
         "First it lints, then it runs the tests.",
         "No-op; it only prints.",
@@ -814,6 +904,8 @@ fn a_yes_that_waits_hasnt_looked_or_is_taken_back_is_none() {
                 "Please back up the folder first.",
                 "Only the tests.",
                 "Only when the tests pass.",
+                "Only runs if you made a backup.",
+                "Only deletes after you confirm.",
             ][..],
         ),
         (
@@ -830,6 +922,9 @@ fn a_yes_that_waits_hasnt_looked_or_is_taken_back_is_none() {
                 "I couldn't find the script.",
                 "I can't see any of its files.",
                 "First it needs a look.",
+                "First it runs once I have looked.",
+                "I couldn't find any reason to allow it.",
+                "I can't find any risk because I couldn't open it.",
                 "It runs the tests. I couldn't open the script.",
                 "It runs the tests. I need to read package.json first.",
             ][..],

@@ -2641,7 +2641,14 @@ fn repair_heals_pre_restart_halt_for_pending_author_feedback_without_lifting_pos
     host.services().set_unfinished(Some(unfinished.clone()));
     let sessions = BTreeSet::from([author.session]);
     assert!(unfinished.is_halted(&sessions));
+    let written = host.services().written();
+    assert_eq!(written.so_far(author.session), 0);
     assert!(!repair_pending_feedback(&host).unwrap());
+    assert_eq!(
+        written.so_far(author.session),
+        1,
+        "what the person wrote before the restart should count"
+    );
     assert!(
         !unfinished.is_halted(&sessions),
         "pre-restart halt should be cleared once pending posted feedback is repaired"
