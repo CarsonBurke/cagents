@@ -44,11 +44,7 @@ impl CloseSafetyShell {
         let cache_home = home.path().join(".cache");
         let data_home = home.path().join(".local/share");
         fs::create_dir_all(config_home.join("fish")).unwrap();
-        // A fresh HOME looks like fish's first run, which starts a detached
-        // man-page completion generator in the shell's session. That job is
-        // real work a checked close must protect, and on a loaded host it
-        // outlives any test deadline. Model an established user instead.
-        fs::create_dir_all(cache_home.join("fish/generated_completions")).unwrap();
+        crate::test_fixture::settle_fish(&cache_home).unwrap();
         fs::create_dir_all(&data_home).unwrap();
         fs::write(home.path().join(".inputrc"), "").unwrap();
         fs::write(home.path().join(".bashrc"), "set +H\nPS1='CLOSE_READY> '\n").unwrap();

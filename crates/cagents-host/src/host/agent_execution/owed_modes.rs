@@ -221,6 +221,9 @@ struct Process {
     /// The last mode it showed that nobody chose: the one it opened in, or a
     /// wider one it went to by itself. Another than that can be a choice.
     unchosen: Option<String>,
+    /// The mode it had as the person chose the one owed, where no look noted
+    /// one since. A narrower one than either is newer than that choice.
+    chosen_in: Option<String>,
 }
 
 impl Owed {
@@ -300,6 +303,7 @@ impl Process {
             told_in_turn: false,
             seen: None,
             unchosen: None,
+            chosen_in: None,
         }
     }
 
@@ -514,8 +518,16 @@ impl Held {
 
     /// The person chose `mode`, which counts from now on, and the process
     /// `instance` is about to be told, during `turn` if it runs one. It can
-    /// still report the one they chose before, if that comes `late`.
-    pub(super) fn choose(&self, mode: &str, instance: Uuid, turn: Option<u64>, late: Option<&str>) {
+    /// still report the one they chose before, if that comes `late`. It has
+    /// `shown` so far, where that is known.
+    pub(super) fn choose(
+        &self,
+        mode: &str,
+        instance: Uuid,
+        turn: Option<u64>,
+        late: Option<&str>,
+        shown: Option<&str>,
+    ) {
         let mut state = self.modes.state();
         // Only a turn that was not kept from beginning may go on.
         let turn = match state.owed.get(&self.conversation) {
@@ -538,6 +550,7 @@ impl Held {
             process: Some(Process {
                 turn,
                 earlier: Owed::overtaken(before, instance, late),
+                chosen_in: shown.map(str::to_owned),
                 told: now,
                 tried: now,
                 tries: 1,
@@ -1498,10 +1511,17 @@ impl OwedModes {
     /// Whether `process` changed to `mode` because someone chose it elsewhere,
     /// as in a terminal of the same conversation. That is newer than what is
     /// `owed`, so it counts instead. A process can go to a wider one by itself,
-    /// so that counts only once it had its time to take the one owed.
+    /// so that counts only once it had its time to take the one owed. Where no
+    /// look noted what it had before, only a narrower one counts, unless an
+    /// earlier choice can still have asked for that.
     fn chosen_elsewhere(process: &Process, owed: &str, mode: &str, shown: &Shown<'_>) -> bool {
-        let unchosen = process.unchosen.as_deref();
-        unchosen.is_some_and(|unchosen| !(shown.same)(unchosen, mode))
+        let Some(unchosen) = process.unchosen.as_deref() else {
+            let chosen_in = process.chosen_in.as_deref();
+            return chosen_in.is_some_and(|before| !(shown.same)(before, mode))
+                && (shown.within)(mode, owed)
+                && !process.reports_late(mode, shown.same);
+        };
+        !(shown.same)(unchosen, mode)
             && ((shown.within)(mode, owed)
                 || (!process.reports_late(mode, shown.same)
                     && process
@@ -2003,7 +2023,7 @@ mod tests {
     fn a_narrower_choice_counts_before_the_process_has_it() {
         let modes = Arc::new(OwedModes::default());
         let process = Uuid::new_v4();
-        hold(&modes).choose("plan", process, None, None);
+        hold(&modes).choose("plan", process, None, None, None);
         assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
         assert_eq!(
             begins(&modes, process, "acceptEdits").as_deref(),
@@ -2024,7 +2044,7 @@ mod tests {
     fn an_earlier_mode_shown_again_until_the_next_turn_leaves_the_choice() {
         let modes = Arc::new(OwedModes::default());
         let process = Uuid::new_v4();
-        hold(&modes).choose("plan", process, None, None);
+        hold(&modes).choose("plan", process, None, None, None);
         assert_eq!(settles(&modes, process, "acceptEdits", "plan"), None);
         assert_eq!(modes.get(CHAT).as_deref(), Some("plan"), "not in force yet");
         assert_eq!(begins(&modes, process, "plan"), None);
@@ -2091,7 +2111,7 @@ mod tests {
         let modes = Arc::new(OwedModes::default());
         let process = Uuid::new_v4();
         let sends = |turn, joins| sends(&modes, process, Some("acceptEdits"), turn, joins);
-        hold(&modes).choose("plan", process, Some(3), None);
+        hold(&modes).choose("plan", process, Some(3), None, None);
         assert_eq!(sends(Some(3), false), None);
         assert!(sends(Some(4), true).is_some(), "the next turn");
         assert!(sends(None, true).is_some(), "a steer that begins one");
@@ -2101,7 +2121,7 @@ mod tests {
         assert!(sends(Some(3), false).is_some());
         // Nor is a turn let on by another choice where none was to begin.
         modes.note(CHAT, Some("plan"));
-        hold(&modes).choose("manual", process, Some(5), None);
+        hold(&modes).choose("manual", process, Some(5), None, None);
         assert!(sends(Some(5), true).is_some());
     }
 
@@ -2109,7 +2129,7 @@ mod tests {
     fn a_wider_choice_counts_once_the_process_shows_it() {
         let modes = Arc::new(OwedModes::default());
         let process = Uuid::new_v4();
-        hold(&modes).choose("plan", process, None, None);
+        hold(&modes).choose("plan", process, None, None, None);
         hold(&modes).choose_wider("manual", process);
         assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
         assert!(
@@ -2152,7 +2172,7 @@ mod tests {
     fn a_refused_choice_stays_until_the_person_picks_what_the_process_has() {
         let modes = Arc::new(OwedModes::default());
         let process = Uuid::new_v4();
-        hold(&modes).choose("plan", process, None, None);
+        hold(&modes).choose("plan", process, None, None, None);
         hold(&modes).refused();
         assert!(begins(&modes, process, "manual").is_some());
         hold(&modes).has("manual", process, true, None);
@@ -2240,7 +2260,7 @@ mod tests {
         assert_eq!(modes.let_go(CHAT).as_deref(), Some("bypass"));
 
         // What the person chose stays, whatever the process answers.
-        hold(&modes).choose("plan", process, None, None);
+        hold(&modes).choose("plan", process, None, None, None);
         modes.asks_at_rest(CHAT, process, false);
         assert!(refuses(&modes, process, "plan").is_some());
     }
@@ -2343,7 +2363,7 @@ mod tests {
         )));
 
         // A narrower one the person chooses there counts instead.
-        hold(&modes).choose("plan", process, None, None);
+        hold(&modes).choose("plan", process, None, None, None);
         modes.asks_at_rest(CHAT, process, false);
         assert!(refuses(&modes, process, "plan").is_some());
         assert!(!modes.lets_go(CHAT, process, "acceptEdits", |asked| within(
@@ -2652,7 +2672,7 @@ mod tests {
         assert!(!modes.is_recorded(CHAT));
 
         // Told again once the person has the fork, it changes nothing.
-        hold(&modes).choose("acceptEdits", Uuid::new_v4(), None, None);
+        hold(&modes).choose("acceptEdits", Uuid::new_v4(), None, None, None);
         assert!(!modes.forked(&fork));
         assert_eq!(modes.kept(CHAT).as_deref(), Some("acceptEdits"));
 
@@ -3037,6 +3057,38 @@ mod tests {
         assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
     }
 
+    /// The process can take the mode and go on to a narrower one before anything
+    /// looks, as where its agent begins to plan.
+    #[test]
+    fn a_narrower_mode_counts_where_nothing_looked_since_the_choice() {
+        let chosen = |late| {
+            let modes = Arc::new(OwedModes::default());
+            let process = Uuid::new_v4();
+            hold(&modes).choose("acceptEdits", process, None, late, Some("bypass"));
+            (modes, process)
+        };
+        let (modes, process) = chosen(None);
+        assert_eq!(begins(&modes, process, "plan"), None);
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
+
+        // It has yet to take the mode.
+        let (modes, process) = chosen(None);
+        assert!(begins(&modes, process, "bypass").is_some());
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("acceptEdits"));
+
+        // An earlier choice arrives only now.
+        let (modes, process) = chosen(Some("plan"));
+        assert!(begins(&modes, process, "plan").is_some());
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("acceptEdits"));
+
+        // It went to a wider one by itself, however late that is seen.
+        let modes = Arc::new(OwedModes::default());
+        hold(&modes).choose("plan", process, None, None, Some("bypass"));
+        told_long_ago(&modes);
+        assert!(begins(&modes, process, "manual").is_some());
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
+    }
+
     /// Nothing asks for the one it was let go of again, so nothing but a choice
     /// has the process change to another.
     #[test]
@@ -3056,7 +3108,7 @@ mod tests {
     fn a_process_that_tells_no_mode_never_settles_what_is_owed() {
         let modes = Arc::new(OwedModes::default());
         let process = Uuid::new_v4();
-        hold(&modes).choose("plan", process, None, None);
+        hold(&modes).choose("plan", process, None, None, None);
         assert!(begins(&modes, process, "bypass").is_some());
         told_long_ago(&modes);
         let still = sends(&modes, process, None, None, false);
@@ -3070,7 +3122,7 @@ mod tests {
         let modes = Arc::new(OwedModes::default());
         let process = Uuid::new_v4();
         let unnamed = modes.hold("chat", Duration::ZERO).unwrap();
-        unnamed.choose("plan", process, None, None);
+        unnamed.choose("plan", process, None, None, None);
         drop(unnamed);
         modes.named(CHAT, "chat", process);
         assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
@@ -3102,7 +3154,7 @@ mod tests {
         let modes = Arc::new(OwedModes::default());
         let process = Uuid::new_v4();
         let look = |turn| modes.look(CHAT, process, turn, false);
-        hold(&modes).choose("plan", process, Some(1), None);
+        hold(&modes).choose("plan", process, Some(1), None, None);
         assert_eq!(look((1, true)), (Look::Follow, None), "its end is told");
         assert_eq!(modes.untaken(CHAT, process), None);
         // The turn's end can have changed what it answers.
@@ -3155,7 +3207,7 @@ mod tests {
         let modes = Arc::new(OwedModes::default());
         let process = Uuid::new_v4();
         // Refused, with the wider one still on its way.
-        hold(&modes).choose("plan", process, None, Some("bypass"));
+        hold(&modes).choose("plan", process, None, Some("bypass"), None);
         hold(&modes).refused();
         assert!(begins(&modes, process, "acceptEdits").is_some());
         assert!(begins(&modes, process, "bypass").is_some());

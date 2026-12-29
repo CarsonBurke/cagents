@@ -287,6 +287,7 @@ cli)
     # account, so `cagents ls` lists what each has left rather than a stale
     # or unknown allowance.
     python3 -I "$scene" homes "$fixture"
+    python3 -I "$scene" omp-record "$fixture"
     evidence cli --json account list --provider claude |
         jq -er '.data.accounts[].id' |
         while read -r account; do

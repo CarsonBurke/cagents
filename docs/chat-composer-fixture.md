@@ -396,14 +396,14 @@ To show a plan waiting for approval, write the plan's Markdown to
 `fixture-plan.md`. Every turn then plans the way Claude Code does: unless the
 session is already in plan mode, it calls `EnterPlanMode`, which Claude Code
 allows without asking, and reports plan mode. It writes the plan to the config
-directory's `plans/` with `Write`, then calls `ExitPlanMode` with an empty
-input, as the model often does, and asks for the answer only a person may give
-with the plan Claude Code read from that file. Approving it reports the mode
-the answer names, returns Claude Code's approval text with the plan, and
-starts on it. Keeping it planning returns the message as a refused tool
-result, rewrites the plan with what was asked for under `## Revised`, and
-proposes it again in the same turn; the turn's result lists each refused
-proposal in `permission_denials`.
+directory's `plans/`, in a file named after its heading, with `Write`, then
+calls `ExitPlanMode` with an empty input, as the model often does, and asks
+for the answer only a person may give with the plan Claude Code read from that
+file. Approving it reports the mode the answer names, returns Claude Code's
+approval text with the plan, and starts on it. Keeping it planning returns the
+message as a refused tool result, rewrites the plan with what was asked for
+under `## Revised`, and proposes it again in the same turn; the turn's result
+lists each refused proposal in `permission_denials`.
 
 For an agent that really does work, put an executable `fixture-work` in the
 config directory. Each turn is then that program's: it runs step by step in the

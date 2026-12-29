@@ -83,7 +83,7 @@
     "themes": ["dark"],
     "full": "full/cli.webp",
     "mobile": "cli-mobile",
-    "origin": [519, 91]
+    "origin": [479, 91]
   },
   "review-detail": {
     "alt": "The working-tree diff in src/api.rs adds an early return for an empty cart.",
