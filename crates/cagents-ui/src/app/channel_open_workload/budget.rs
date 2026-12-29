@@ -51,7 +51,7 @@ impl Budget {
 /// between runs. Raise one only in a change that says what the person gets for
 /// it; lower it when a change makes its scene cheaper, so that the gain stays.
 const BUDGETS: &[Budget] = &[
-    Budget::of("open a long chat for the first time", 344.5, 64.6),
+    Budget::of("open a long chat for the first time", 160.5, 44.0),
     Budget::of("switch between two long chats", 122.0, 98.5),
     Budget::of("a frame in which nothing changed", 3.6, 3.6),
     Budget::of("type a key, nothing else at work", 3.9, 3.6),
@@ -59,7 +59,7 @@ const BUDGETS: &[Budget] = &[
     Budget::of("one of three visible chats says more", 11.1, 4.9),
     Budget::of("a hidden chat says more", 4.0, 3.7),
     Budget::of("a hidden chat starts and stops working", 175.6, 50.2),
-    Budget::of("type a key while twenty chats answer", 30.2, 7.9),
+    Budget::of("type a key while twenty chats answer", 26.7, 10.0),
     Budget::of("an agent in another channel changes", 23.7, 20.0),
     Budget::of("the pointer moves down a sidebar row", 8.4, 4.7),
     Budget::of("scroll a long chat up and down again", 30.5, 15.0),
@@ -284,9 +284,9 @@ impl Window {
                 )
             });
             messages.extend(self.answer_shown());
-            let ready = chat_ui::parse_for_test(&self.app);
-            parsed += ready.len();
-            messages.extend(ready);
+            let (told, ready) = chat_ui::parse_for_test(&self.app);
+            parsed += ready;
+            messages.extend(told);
             if messages.is_empty() {
                 return parsed;
             }

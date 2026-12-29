@@ -1,13 +1,93 @@
 use super::*;
 use crate::app::chat_ui::test_support::{PlacedProse, Prose, operated, said};
 fn item(body: &str) -> Arc<chat::Item> {
-    Arc::new(said("message", chat::Role::Assistant, body))
+    named("message", body)
 }
-/// The one input `state` hands over, as a chat with one staged message does.
-fn settle_one(state: &mut State, target: Target, budget: Duration) -> Settled {
-    let mut settled = state.settle_staged(target, budget);
-    assert_eq!(settled.len(), 1, "one staged input is handed over");
-    settled.pop().unwrap()
+fn named(id: &str, body: &str) -> Arc<chat::Item> {
+    Arc::new(said(id, chat::Role::Assistant, body))
+}
+/// What the one input `state` hands over came to within `budget`, as for a
+/// chat with one staged message.
+fn settle_one(state: &mut State, budget: Duration) -> Option<Output> {
+    let mut finished = state.settle_staged(budget);
+    let claim = state.entries["message"].claim.get();
+    assert_eq!(claim, Claim::HandedOver, "the staged input is handed over");
+    assert!(finished.len() <= 1);
+    finished.pop()
+}
+/// Whether the next thing `arrivals` says to the window of the chat `target`
+/// comes at once.
+fn tells(
+    arrivals: &mut (impl iced::futures::Stream<Item = Message> + Unpin),
+    target: Target,
+) -> bool {
+    use iced::futures::{FutureExt, StreamExt};
+    match arrivals.next().now_or_never() {
+        Some(Some(Message::ChatUi(Action::MarkdownPrepared(told)))) => {
+            assert_eq!(told, target);
+            true
+        }
+        Some(_) => panic!("only finished parses are told of"),
+        None => false,
+    }
+}
+/// The parses `state` has once its window is told of any.
+fn told(executor: &tokio::runtime::Runtime, state: &State, target: Target) -> Vec<Output> {
+    use iced::futures::StreamExt;
+    let finished = state.finished.clone();
+    let message = executor.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            arrivals(&Arrivals { target, finished }).next(),
+        )
+        .await
+        .expect("the window is told")
+    });
+    assert!(matches!(
+        message,
+        Some(Message::ChatUi(Action::MarkdownPrepared(told))) if told == target
+    ));
+    state.take_finished()
+}
+/// A chat on `items`, each of them staged.
+fn staged(target: Target, items: &[Arc<chat::Item>]) -> State {
+    let mut state = State::default();
+    state.context(target, Some("session"), None, items);
+    state.set_provider(Provider::Claude);
+    for item in items {
+        state.stage(item, false, crate::settings::SyntaxTheme::Auto, |_, _| {
+            false
+        });
+    }
+    state
+}
+/// Parses the staged message `id` with one of `parsers`.
+fn parse(
+    state: &State,
+    id: &str,
+    parsers: &Arc<tokio::sync::Semaphore>,
+) -> (String, u64, Result<Prepared, String>) {
+    let entry = &state.entries[id];
+    let parser = parsers.clone().try_acquire_owned().expect("a free parser");
+    let result = execute(entry.shared.clone(), parser);
+    (id.into(), entry.run, result)
+}
+/// Accepts all that waits for the window, and says which messages that was.
+fn accept_waiting(state: &mut State, target: Target) -> Vec<String> {
+    let finished = state.take_finished();
+    let accepted = finished.into_iter().map(|output| {
+        state
+            .accept(target, &output.id, output.run, output.ready)
+            .expect("current run")
+            .discard();
+        output.id
+    });
+    accepted.collect()
+}
+/// Delivers what `run` of the message `id` came to, as its subscription does.
+fn arrive(runtime: &mut Runtime, id: &str, run: u64, output: Prepared) {
+    runtime.preparation.finished.add(id.into(), run, Ok(output));
+    runtime.install_prepared();
 }
 fn target() -> Target {
     Target {
@@ -292,7 +372,6 @@ fn the_tail_takes_a_free_parser_at_once_only_when_nobody_waits() {
 
 #[test]
 fn the_update_that_stages_a_streamed_publication_can_install_it() {
-    use iced::futures::StreamExt;
     let executor = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -306,16 +385,10 @@ fn the_update_that_stages_a_streamed_publication_can_install_it() {
     state.set_provider(Provider::Claude);
     // Without a rank the input is history and parses in its turn.
     state.stage(&first, true, theme, |_, _| false);
-    assert!(
-        state
-            .settle_staged(target, Duration::from_secs(10))
-            .is_empty()
-    );
+    assert!(state.settle_staged(Duration::from_secs(10)).is_empty());
     state.rank("message", TAIL);
-    let Settled::Ready(id, run, ready) = settle_one(&mut state, target, Duration::from_secs(10))
-    else {
-        panic!("a free parser prepares the tail within the budget");
-    };
+    let Output { id, run, ready, .. } = settle_one(&mut state, Duration::from_secs(10))
+        .expect("a free parser prepares the tail within the budget");
     assert_eq!(id, "message");
     assert!(
         state.subscriptions(target).is_empty(),
@@ -325,36 +398,20 @@ fn the_update_that_stages_a_streamed_publication_can_install_it() {
     assert!(Arc::ptr_eq(prepared.item(), &first));
     prepared.discard();
 
-    // A parse that outlasts the budget arrives through the task.
+    // The window is told of a parse that outlasts the budget.
     let second = item("The answer grows");
     state.stage(&second, true, theme, |_, _| true);
     let held = hold_retirement();
-    let Settled::Pending(task) = settle_one(&mut state, target, Duration::from_millis(1)) else {
-        panic!("the held reclaimer keeps the parse past the budget");
-    };
-    assert!(state.subscriptions(target).is_empty());
     assert!(
-        state
-            .settle_staged(target, Duration::from_millis(1))
-            .is_empty()
+        settle_one(&mut state, Duration::from_millis(1)).is_none(),
+        "the held reclaimer keeps the parse past the budget"
     );
+    assert!(state.subscriptions(target).is_empty());
+    assert!(state.settle_staged(Duration::from_millis(1)).is_empty());
     drop(held);
-    let message = executor.block_on(async {
-        iced::runtime::task::into_stream(task)
-            .expect("a pending parse")
-            .next()
-            .await
-    });
-    let Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
-        Action::MarkdownPrepared(delivered, id, delivered_run, ready),
-    )))) = message
-    else {
-        panic!("the task delivers the prepared publication");
-    };
-    assert_eq!((delivered, delivered_run), (target, job(&state).0));
-    let prepared = state
-        .accept(target, &id, delivered_run, ready)
-        .expect("current run");
+    let Output { id, run, ready, .. } = told(&executor, &state, target).remove(0);
+    assert_eq!(run, job(&state).0);
+    let prepared = state.accept(target, &id, run, ready).expect("current run");
     assert!(Arc::ptr_eq(prepared.item(), &second));
     prepared.discard();
 
@@ -365,11 +422,7 @@ fn the_update_that_stages_a_streamed_publication_can_install_it() {
     assert_eq!(state.subscriptions(target).len(), 1);
     let fourth = item("The answer grows again, and again");
     state.stage(&fourth, true, theme, |_, _| true);
-    assert!(
-        state
-            .settle_staged(target, Duration::from_secs(10))
-            .is_empty()
-    );
+    assert!(state.settle_staged(Duration::from_secs(10)).is_empty());
     assert_eq!(state.subscriptions(target).len(), 1);
     drop(state);
     retirement_barrier();
@@ -377,7 +430,6 @@ fn the_update_that_stages_a_streamed_publication_can_install_it() {
 
 #[test]
 fn an_update_does_not_wait_for_a_parse_its_last_one_says_will_outlast_the_budget() {
-    use iced::futures::StreamExt;
     let executor = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -391,10 +443,8 @@ fn an_update_does_not_wait_for_a_parse_its_last_one_says_will_outlast_the_budget
     state.set_provider(Provider::Claude);
     state.stage(&first, true, theme, |_, _| false);
     state.rank("message", TAIL);
-    let Settled::Ready(id, run, ready) = settle_one(&mut state, target, Duration::from_secs(10))
-    else {
-        panic!("a free parser prepares the tail within the budget");
-    };
+    let Output { id, run, ready, .. } = settle_one(&mut state, Duration::from_secs(10))
+        .expect("a free parser prepares the tail within the budget");
     state
         .accept(target, &id, run, ready)
         .expect("current run")
@@ -408,7 +458,7 @@ fn an_update_does_not_wait_for_a_parse_its_last_one_says_will_outlast_the_budget
     // As a long answer's parse comes to take longer than an update may
     // wait, the next update hands the growth to a parser without waiting:
     // waiting would hold it for the whole budget and the parse would still
-    // arrive through the task.
+    // arrive later.
     shared.parsed_in.store(
         Duration::from_secs(60).as_micros() as u64,
         Ordering::Relaxed,
@@ -419,9 +469,7 @@ fn an_update_does_not_wait_for_a_parse_its_last_one_says_will_outlast_the_budget
     // waited for it would wait out the whole budget.
     let held = shared.latest.lock().unwrap();
     let started = std::time::Instant::now();
-    let Settled::Pending(task) = settle_one(&mut state, target, Duration::from_secs(30)) else {
-        panic!("the update leaves a parse expected to outlast its budget to the task");
-    };
+    assert!(settle_one(&mut state, Duration::from_secs(30)).is_none());
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "the update did not wait for the parse"
@@ -431,18 +479,7 @@ fn an_update_does_not_wait_for_a_parse_its_last_one_says_will_outlast_the_budget
         state.subscriptions(target).is_empty(),
         "the handed-over run is not parsed again by a subscription"
     );
-    let message = executor.block_on(async {
-        iced::runtime::task::into_stream(task)
-            .expect("a pending parse")
-            .next()
-            .await
-    });
-    let Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
-        Action::MarkdownPrepared(_, id, run, ready),
-    )))) = message
-    else {
-        panic!("the task delivers the prepared publication");
-    };
+    let Output { id, run, ready, .. } = told(&executor, &state, target).remove(0);
     let prepared = state.accept(target, &id, run, ready).expect("current run");
     assert!(Arc::ptr_eq(prepared.item(), &second));
     prepared.discard();
@@ -464,11 +501,6 @@ fn an_update_installs_a_parse_it_did_not_wait_for_once_that_parse_has_finished()
     let _entered = executor.enter();
     let target = target();
     let theme = crate::settings::SyntaxTheme::Auto;
-    let named = |id: &str, body: &str| {
-        let mut item = (*item(body)).clone();
-        item.id = id.into();
-        Arc::new(item)
-    };
     let message = named("message", "The answer so far.");
     let earlier = named("earlier", "The step before it.");
     let mut state = State::default();
@@ -485,8 +517,8 @@ fn an_update_installs_a_parse_it_did_not_wait_for_once_that_parse_has_finished()
     state.rank("message", TAIL);
     state.rank("earlier", 6);
     // `earlier` last took longer than any budget, so the update does not
-    // wait for it. It is looked at only after the update has waited for the
-    // tail, which is held until `earlier`'s short parse has long finished.
+    // wait for it. It does wait for the tail, which is held until `earlier`'s
+    // short parse has long finished.
     state.entries["earlier"].shared.parsed_in.store(
         Duration::from_secs(60).as_micros() as u64,
         Ordering::Relaxed,
@@ -499,18 +531,15 @@ fn an_update_installs_a_parse_it_did_not_wait_for_once_that_parse_has_finished()
         std::thread::sleep(Duration::from_millis(300));
     });
     holding.recv().unwrap();
-    let settled = state.settle_staged(target, Duration::from_secs(10));
+    let settled = state.settle_staged(Duration::from_secs(10));
     holder.join().unwrap();
     let mut installed = Vec::new();
-    for settled in settled {
-        let Settled::Ready(id, run, ready) = settled else {
-            panic!("a finished parse is installed by the update that handed it over");
-        };
+    for Output { id, run, ready, .. } in settled {
         let prepared = state.accept(target, &id, run, ready).expect("current run");
         installed.push(prepared.item().id.clone());
         prepared.discard();
     }
-    assert_eq!(installed, ["message", "earlier"]);
+    assert_eq!(installed, ["earlier", "message"], "as they finished");
     drop(state);
     retirement_barrier();
 }
@@ -525,11 +554,6 @@ fn the_update_that_stages_a_step_installs_every_message_it_brought() {
     let _entered = executor.enter();
     let target = target();
     let theme = crate::settings::SyntaxTheme::Auto;
-    let named = |id: &str, body: &str| {
-        let mut item = (*item(body)).clone();
-        item.id = id.into();
-        Arc::new(item)
-    };
     // A step's message is no longer the newest row once its tool call
     // arrives in the same publication, so it is ranked behind the tail.
     let message = named("message", "## Step 3\n\nThe cache keeps its cursor.");
@@ -558,17 +582,15 @@ fn the_update_that_stages_a_step_installs_every_message_it_brought() {
     state.rank("long", 4);
     state.rank("earlier", 6);
     // `history` keeps no rank: it parses in its turn.
-    let settled = state.settle_staged(target, Duration::from_secs(10));
+    let settled = state.settle_staged(Duration::from_secs(10));
     let mut installed = Vec::new();
-    for settled in settled {
-        let Settled::Ready(id, run, ready) = settled else {
-            panic!("free parsers prepare both within the budget");
-        };
+    for Output { id, run, ready, .. } in settled {
         let prepared = state.accept(target, &id, run, ready).expect("current run");
         installed.push(prepared.item().id.clone());
         prepared.discard();
     }
-    assert_eq!(installed, ["message", "earlier"], "best rank first");
+    installed.sort_unstable();
+    assert_eq!(installed, ["earlier", "message"]);
     let subscriptions = state.subscriptions(target);
     assert_eq!(
         subscriptions.len(),
@@ -621,10 +643,8 @@ fn a_handover_the_chat_declines_parses_again_through_its_subscription() {
         false
     });
     state.rank("message", TAIL);
-    let Settled::Ready(id, run, ready) = settle_one(&mut state, target, Duration::from_secs(10))
-    else {
-        panic!("a free parser prepares the tail within the budget");
-    };
+    let Output { id, run, ready, .. } = settle_one(&mut state, Duration::from_secs(10))
+        .expect("a free parser prepares the tail within the budget");
     assert!(state.subscriptions(target).is_empty());
     // Only the handed-over run is released: a stale run or another
     // entry leaves it handed over.
@@ -639,9 +659,7 @@ fn a_handover_the_chat_declines_parses_again_through_its_subscription() {
         "the declined run is parsed again rather than left unprepared"
     );
     assert!(
-        state
-            .settle_staged(target, Duration::from_secs(10))
-            .is_empty(),
+        state.settle_staged(Duration::from_secs(10)).is_empty(),
         "a run its subscription has seen is not handed over again"
     );
     drop(state);
@@ -650,7 +668,6 @@ fn a_handover_the_chat_declines_parses_again_through_its_subscription() {
 
 #[test]
 fn pending_handoffs_reject_replaced_sources_and_contexts() {
-    use iced::futures::StreamExt;
     let executor = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -670,9 +687,10 @@ fn pending_handoffs_reject_replaced_sources_and_contexts() {
         let pool = shared.workers.clone();
         let capacity = pool.permits.available_permits();
         let held = hold_retirement();
-        let Settled::Pending(task) = settle_one(&mut state, target, Duration::ZERO) else {
-            panic!("the held reclaimer keeps the handoff pending");
-        };
+        assert!(
+            settle_one(&mut state, Duration::ZERO).is_none(),
+            "the held reclaimer keeps the handoff pending"
+        );
         assert_eq!(pool.permits.available_permits(), capacity - 1);
 
         let replacement = item("A rewritten answer belongs to the current context.");
@@ -692,22 +710,10 @@ fn pending_handoffs_reject_replaced_sources_and_contexts() {
         drop(shared);
         // Release before awaiting: execute must cross this same barrier.
         drop(held);
-        let message = executor.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                iced::runtime::task::into_stream(task).unwrap().next(),
-            )
-            .await
-            .expect("the cancelled handoff still delivers its outcome")
-        });
-        let Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
-            Action::MarkdownPrepared(delivered, id, delivered_run, ready),
-        )))) = message
-        else {
-            panic!("the task delivers the old handoff outcome");
-        };
-        assert_eq!((delivered, delivered_run), (target, old_run));
-        assert!(state.accept(target, &id, delivered_run, ready).is_none());
+        // The cancelled handoff still delivers its outcome.
+        let Output { id, run, ready, .. } = told(&executor, &state, target).remove(0);
+        assert_eq!(run, old_run);
+        assert!(state.accept(target, &id, run, ready).is_none());
         assert_eq!(job(&state).0, current_run);
         assert!(
             state.error().is_none(),
@@ -719,11 +725,8 @@ fn pending_handoffs_reject_replaced_sources_and_contexts() {
         assert_eq!(pool.permits.available_permits(), capacity);
 
         state.rank("message", TAIL);
-        let Settled::Ready(id, run, ready) =
-            settle_one(&mut state, target, Duration::from_secs(10))
-        else {
-            panic!("the replacement can use the released parser");
-        };
+        let Output { id, run, ready, .. } = settle_one(&mut state, Duration::from_secs(10))
+            .expect("the replacement can use the released parser");
         let prepared = state.accept(target, &id, run, ready).unwrap();
         assert!(Arc::ptr_eq(prepared.item(), &replacement));
         prepared.discard();
@@ -734,7 +737,7 @@ fn pending_handoffs_reject_replaced_sources_and_contexts() {
 }
 
 #[test]
-fn dropping_a_pending_handoff_task_retires_its_output_and_releases_its_parser() {
+fn a_handoff_the_window_never_takes_keeps_no_parser_and_retires_with_its_chat() {
     let executor = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -742,7 +745,7 @@ fn dropping_a_pending_handoff_task_retires_its_output_and_releases_its_parser() 
         .unwrap();
     let entered = executor.enter();
     let target = target();
-    let source = item("The abandoned task still owns an actual parser result.");
+    let source = item("The chat still owns an actual parser result.");
     let raw = Arc::downgrade(&source);
     let mut state = configured(target, &source);
     state.stage(&source, true, crate::settings::SyntaxTheme::Auto, |_, _| {
@@ -755,10 +758,10 @@ fn dropping_a_pending_handoff_task_retires_its_output_and_releases_its_parser() 
     let capacity = pool.permits.available_permits();
     drop(shared);
     let held = hold_retirement();
-    let Settled::Pending(task) = settle_one(&mut state, target, Duration::ZERO) else {
-        panic!("the held reclaimer keeps the handoff pending");
-    };
-    drop(task);
+    assert!(
+        settle_one(&mut state, Duration::ZERO).is_none(),
+        "the held reclaimer keeps the handoff pending"
+    );
     assert_eq!(pool.permits.available_permits(), capacity - 1);
     // Keep State alive until the worker has finished, so it produces a
     // successful result rather than merely observing cancellation.
@@ -768,8 +771,9 @@ fn dropping_a_pending_handoff_task_retires_its_output_and_releases_its_parser() 
     retirement_barrier();
     assert!(
         state.growing_canonical_for_test(&source).is_none(),
-        "an abandoned result was never accepted by the UI"
+        "the result was never accepted by the UI"
     );
+    assert!(state.finished.lock().holds(state.entries["message"].run));
     assert!(
         state.entries["message"]
             .shared
@@ -784,6 +788,153 @@ fn dropping_a_pending_handoff_task_retires_its_output_and_releases_its_parser() 
     retirement_barrier();
     assert!(raw.upgrade().is_none());
     assert!(lease.upgrade().is_none());
+}
+
+#[test]
+fn what_finishes_while_the_window_is_busy_is_told_of_once_and_taken_together() {
+    use iced::futures::FutureExt;
+    let target = target();
+    let ids = ["first", "second", "third"];
+    let mut state = staged(target, &ids.map(|id| named(id, "A finished message.")));
+    let finished = state.finished.clone();
+    let mut window = arrivals(&Arrivals { target, finished });
+    assert!(!tells(&mut window, target), "nothing has finished yet");
+    // One parser gets through all of them, as none is kept for the window.
+    let parsers = Arc::new(tokio::sync::Semaphore::new(1));
+    for id in ids {
+        let (id, run, result) = parse(&state, id, &parsers);
+        let added = state.finished.add_in_turn(id, run, result).now_or_never();
+        assert!(added.is_some(), "there is room for it");
+    }
+    assert!(tells(&mut window, target));
+    assert!(!tells(&mut window, target), "once for all three");
+    assert!(
+        state.subscriptions(target).is_empty(),
+        "what waits for the window is not parsed again"
+    );
+    assert_eq!(accept_waiting(&mut state, target), ids);
+    assert!(state.arrivals(target).is_none(), "nothing is left to come");
+    drop(state);
+    retirement_barrier();
+}
+
+#[test]
+fn a_chat_shown_again_is_told_of_what_finished_before_it_hid() {
+    let target = target();
+    let mut state = staged(target, &[item("Finished just before the chat hid.")]);
+    let parsers = Arc::new(tokio::sync::Semaphore::new(1));
+    let (id, run, result) = parse(&state, "message", &parsers);
+    state.finished.add(id, run, result);
+    let shown = Arrivals {
+        target,
+        finished: state.finished.clone(),
+    };
+    assert!(tells(&mut arrivals(&shown), target));
+    // Hiding ended that subscription, and the window never came.
+    assert!(state.arrivals(target).is_some());
+    assert!(tells(&mut arrivals(&shown), target));
+    assert!(state.subscriptions(target).is_empty());
+    assert_eq!(accept_waiting(&mut state, target), ["message"]);
+    drop(state);
+    retirement_barrier();
+}
+
+/// When a chat gets a new target, the subscription for it begins before the
+/// one for the old target ends.
+#[test]
+fn a_new_target_s_subscription_is_the_one_that_tells_the_window() {
+    let (old, new) = (target(), target());
+    let finished = Arc::new(Finished::default());
+    let subscribe = |target| {
+        arrivals(&Arrivals {
+            target,
+            finished: finished.clone(),
+        })
+    };
+    let mut ending = subscribe(old);
+    assert!(!tells(&mut ending, old), "nothing has finished yet");
+    let mut window = subscribe(new);
+    assert!(!tells(&mut window, new));
+    let cancelled = Err("Message loading was cancelled.".into());
+    finished.add("message".into(), 1, cancelled);
+    assert!(!tells(&mut ending, old), "no chat has that target");
+    assert!(tells(&mut window, new));
+}
+
+#[test]
+fn a_parse_there_is_no_room_for_keeps_its_parser_until_the_window_comes_or_the_chat_hides() {
+    use iced::futures::FutureExt;
+    let target = target();
+    let ids = ["first", "second", "third"];
+    let mut state = staged(
+        target,
+        &ids.map(|id| named(id, "More than half of the room.")),
+    );
+    for entry in state.entries.values() {
+        assert!(entry.shared.lease.resize(WAITING_BYTES / 2 + 1));
+    }
+    let finished = state.finished.clone();
+    let parsers = Arc::new(tokio::sync::Semaphore::new(2));
+    let add = |state: &State, id: &str| {
+        let (id, run, result) = parse(state, id, &parsers);
+        Box::pin(finished.add_in_turn(id, run, result))
+    };
+    assert!(add(&state, "first").now_or_never().is_some());
+    let mut second = add(&state, "second");
+    assert!(second.as_mut().now_or_never().is_none());
+    assert_eq!(parsers.available_permits(), 1);
+
+    assert_eq!(accept_waiting(&mut state, target), ["first"]);
+    assert!(
+        second.as_mut().now_or_never().is_some(),
+        "there is room now"
+    );
+    assert_eq!(parsers.available_permits(), 2);
+
+    let mut third = add(&state, "third");
+    assert!(third.as_mut().now_or_never().is_none());
+    // Hiding ends the subscription, which gives the parser to other chats.
+    drop(third);
+    assert_eq!(parsers.available_permits(), 2);
+    assert_eq!(
+        state.subscriptions(target).len(),
+        1,
+        "shown again, only what found no room is parsed anew"
+    );
+    assert_eq!(accept_waiting(&mut state, target), ["second"]);
+    drop(state);
+    retirement_barrier();
+}
+
+#[test]
+fn an_update_that_waits_for_its_own_parse_is_not_told_of_it() {
+    let finished = Finished::default();
+    let teller = finished.teller();
+    let tells = || finished.tell(&teller);
+    let add = |run| finished.add("message".into(), run, Err("It failed.".into()));
+    let runs = |outputs: Vec<Output>| outputs.iter().map(|it| it.run).collect::<Vec<_>>();
+    let long = Duration::from_secs(10);
+
+    let told = finished.hold_back();
+    add(1);
+    assert!(!tells(), "the update is there for it");
+    assert_eq!(runs(finished.take_with(&[1], long, told)), [1]);
+    assert!(!tells(), "and leaves nothing to tell of");
+
+    // What it does not wait for the window is told of.
+    let told = finished.hold_back();
+    assert!(runs(finished.take_with(&[2], Duration::ZERO, told)).is_empty());
+    add(2);
+    assert!(tells());
+
+    // Until the window comes, it need not be told of anything else.
+    let told = finished.hold_back();
+    assert_eq!(runs(finished.take_with(&[2], long, told)), [2]);
+    add(3);
+    assert!(!tells());
+    assert_eq!(runs(finished.take()), [3]);
+    add(4);
+    assert!(tells());
 }
 
 #[test]
@@ -1182,7 +1333,7 @@ fn literal_search_actual_worker_keeps_fields_and_refuses_same_id_rewrite_ready()
         panic!("literal Search payload")
     };
     assert_ne!(document.created_on, std::thread::current().id());
-    runtime.markdown_prepared(runtime.target, "message", run, ready(Ok(output)));
+    arrive(&mut runtime, "message", run, output);
     let accepted = runtime.prepared_literal(&source).unwrap();
     let literal_content::Content::Search(document) = accepted else {
         panic!("installed Search")
@@ -1235,7 +1386,7 @@ fn literal_search_actual_worker_keeps_fields_and_refuses_same_id_rewrite_ready()
     };
     handle.publish_snapshot_for_test(rewritten);
     runtime.refresh();
-    runtime.markdown_prepared(runtime.target, "message", old_run, ready(Ok(old)));
+    arrive(&mut runtime, "message", old_run, old);
     assert!(
         runtime
             .prepared_literal(&runtime.snapshot.items[0])
@@ -1258,7 +1409,7 @@ fn literal_search_actual_worker_keeps_fields_and_refuses_same_id_rewrite_ready()
 }
 
 #[test]
-fn literal_notice_preview_and_actual_ready_retire_spans_before_same_permit() {
+fn literal_notice_preview_and_actual_ready_retire_spans_off_the_ui() {
     for body in [
         "one\r\ntwo\r\nthree\r\n",
         "one\r\ntwo\r\nthree\r\nfour",
@@ -1312,11 +1463,12 @@ fn literal_notice_preview_and_actual_ready_retire_spans_before_same_permit() {
     let hold = hold_retirement();
     runtime.show(false);
     runtime.cool();
-    runtime.markdown_prepared(runtime.target, "message", run, ready(Ok(output)));
+    arrive(&mut runtime, "message", run, output);
     assert!(disposed.try_recv().is_err());
-    assert!(
-        slots.clone().try_acquire_owned().is_err(),
-        "stale literal output keeps the same output permit until actual destruction"
+    assert_eq!(
+        slots.available_permits(),
+        1,
+        "an output the window refuses keeps no parser"
     );
     drop(hold);
     let worker = retirement_barrier();
@@ -1324,7 +1476,6 @@ fn literal_notice_preview_and_actual_ready_retire_spans_before_same_permit() {
         disposed.recv_timeout(Duration::from_secs(5)).unwrap().0,
         worker
     );
-    assert!(slots.try_acquire_owned().is_ok());
 }
 
 /// Claude Code names a command run without a description by the command
@@ -1429,7 +1580,7 @@ fn managed_image_actual_worker_uses_receipt_label_and_preserves_diagnostics() {
             panic!("actual worker produced an image payload")
         };
         assert_ne!(document.created_on, std::thread::current().id());
-        runtime.markdown_prepared(runtime.target, "message", run, ready(Ok(output)));
+        arrive(&mut runtime, "message", run, output);
         let source = runtime.snapshot.items[0].clone();
         let prepared = runtime
             .prepared_literal(&source)
@@ -1496,7 +1647,7 @@ fn literal_image_worker_native_fields_keep_catalog_and_shared_remote_uri() {
     let output = std::thread::spawn(move || execute(shared, permit()).unwrap())
         .join()
         .unwrap();
-    runtime.markdown_prepared(runtime.target, "message", run, ready(Ok(output)));
+    arrive(&mut runtime, "message", run, output);
     let source = runtime.snapshot.items[0].clone();
     let cached = &runtime.cache["message"];
     let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
@@ -1672,7 +1823,7 @@ fn literal_user_source_uses_actual_worker_payload_and_refuses_rewrite_until_curr
         output.prompt.as_ref().unwrap().created_on,
         std::thread::current().id()
     );
-    runtime.markdown_prepared(runtime.target, "message", run, ready(Ok(output)));
+    arrive(&mut runtime, "message", run, output);
     let accepted = runtime
         .prepared_prompt(&source)
         .expect("actual worker accepted literal source");
@@ -1932,7 +2083,7 @@ fn unpolled_transcript_subscription_retires_final_request_and_canonical_before_l
     output.discard();
     let subscription = stream(&Job {
         target: target(),
-        id: Some("message".into()),
+        input: Some(("message".into(), state.finished.clone())),
         run,
         shared: shared.clone(),
     });
@@ -1976,7 +2127,7 @@ fn unpolled_local_subscription_retires_actual_source_before_its_surviving_lease(
     let lease = Arc::downgrade(&entry.shared.lease);
     let subscription = stream(&Job {
         target,
-        id: None,
+        input: None,
         run: entry.run,
         shared: entry.shared.clone(),
     });
@@ -2306,10 +2457,9 @@ fn a_message_prepared_under_older_labels_is_relabelled_on_arrival() {
     };
     let permits = Arc::new(tokio::sync::Semaphore::new(1));
     let permit = iced::futures::executor::block_on(permits.acquire_owned()).unwrap();
-    let ready = Ready::new(execute(shared, permit));
+    let output = execute(shared, permit).unwrap();
     runtime.set_pull_request_labels(Arc::new(pull_request_links::fixture::fixture()));
-    let target = runtime.target;
-    runtime.markdown_prepared(target, "named", run, ready);
+    arrive(&mut runtime, "named", run, output);
     drain_fixture(&mut runtime);
     retirement_barrier();
     assert_labelled_edit(&runtime);
@@ -3470,7 +3620,7 @@ fn large_coordination_runtime_admits_worker_and_retires_real_graphs() {
         assert!(prepared.contents().next().unwrap().items().len() > 4);
         let (sent, disposed) = std::sync::mpsc::channel();
         prepared.watch_disposal(sent);
-        runtime.markdown_prepared(runtime.target, "message", run, ready(Ok(output)));
+        arrive(&mut runtime, "message", run, output);
         let cached = &runtime.cache["message"];
         let coordinated = cached.coordination.as_ref().unwrap();
         assert!(coordinated.is_card());
@@ -3606,7 +3756,9 @@ fn more_than_128_mixed_sources_settle_from_the_same_snapshot_without_retry() {
         let output = std::thread::spawn(move || execute(shared, permit()).unwrap())
             .join()
             .unwrap();
-        drop(app.handle_chat_ui(Action::MarkdownPrepared(target, id, run, ready(Ok(output)))));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.preparation.finished.add(id, run, Ok(output));
+        drop(app.handle_chat_ui(Action::MarkdownPrepared(target)));
     }
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(!runtime.preparation.waiting());
@@ -3724,7 +3876,7 @@ fn deferred_history_replacement_and_selected_child_reject_old_queued_output() {
         }
         handle.replace_snapshot_for_test(snapshot);
         runtime.refresh();
-        runtime.markdown_prepared(runtime.target, "old-159", run, ready(Ok(old_output)));
+        arrive(&mut runtime, "old-159", run, old_output);
         assert!(
             runtime.presentation_cache()["old-159"]
                 .coordination
@@ -3738,7 +3890,7 @@ fn deferred_history_replacement_and_selected_child_reject_old_queued_output() {
         let output = std::thread::spawn(move || execute(shared, permit()).unwrap())
             .join()
             .unwrap();
-        runtime.markdown_prepared(runtime.target, "old-159", run, ready(Ok(output)));
+        arrive(&mut runtime, "old-159", run, output);
         assert!(
             !runtime.preparation.waiting(),
             "old deferred cursor is not carried into a new source context"

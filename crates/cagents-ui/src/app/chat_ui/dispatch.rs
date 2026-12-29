@@ -939,9 +939,9 @@ impl Cagents {
                     }
                 }
             }
-            Action::MarkdownPrepared(target, id, run, ready) => {
+            Action::MarkdownPrepared(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.markdown_prepared(target, &id, run, ready);
+                    runtime.install_prepared();
                 }
                 return self.resume_current_find(target, true);
             }

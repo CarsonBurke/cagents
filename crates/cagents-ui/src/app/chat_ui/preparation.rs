@@ -12,6 +12,9 @@ const QUEUED_ITEMS: usize = 128;
 /// finished message the chat hydrates, would hold the update for the whole
 /// budget and still arrive later.
 const SETTLED_BYTES: usize = 16 * 1024;
+/// How much source one chat's finished parses may hold while they wait for
+/// the window; see [`Finished::add_in_turn`].
+const WAITING_BYTES: usize = 1024 * 1024;
 // Bytes leased across the application, bounded by QUEUED_BYTES.
 application_atomic!(fn reserved() -> AtomicUsize);
 static ATTEMPT: AtomicU64 = AtomicU64::new(1);
@@ -332,6 +335,7 @@ enum Claim {
 pub(super) struct State {
     context: Option<(Target, Option<String>, Option<String>)>,
     entries: HashMap<String, Entry>,
+    finished: Arc<Finished>,
     local: Option<(Target, Entry)>,
     local_error: Option<(std::sync::Weak<prompt::LocalSource>, String)>,
     errors: HashMap<String, (std::sync::Weak<chat::Item>, String)>,
@@ -785,6 +789,7 @@ impl State {
             entry.shared.cancel();
             retire_shared(entry.shared);
         }
+        drop(self.finished.take());
         self.errors.clear();
         self.local_error = None;
         self.context = None;
@@ -1184,15 +1189,17 @@ impl State {
     /// adds a message and then a tool call leaves the message behind the
     /// newest row before it is ever parsed. A parse usually takes well under
     /// a millisecond, far less than the frame between them. A parse that
-    /// outlasts the budget keeps going and arrives as an ordinary
-    /// `MarkdownPrepared`.
+    /// outlasts the budget keeps going, and the window is told of it as of
+    /// any other.
     ///
     /// Only ranked inputs no subscription has seen yet are taken, best rank
     /// first, and only while a parser is free with nobody queued for it, so
     /// nothing waiting is overtaken. Besides the growing answer, whose
     /// parse picks up where its last one ended, only sources up to
     /// [`SETTLED_BYTES`] are waited for; larger ones parse in their turn.
-    pub(super) fn settle_staged(&mut self, target: Target, budget: Duration) -> Vec<Settled> {
+    ///
+    /// Returns what has finished, for the caller to install.
+    pub(super) fn settle_staged(&mut self, budget: Duration) -> Vec<Output> {
         // Outside the application's executor (as in most tests) the
         // subscriptions parse them.
         let Ok(executor) = tokio::runtime::Handle::try_current() else {
@@ -1215,18 +1222,24 @@ impl State {
             .map(|(id, entry)| (entry.shared.priority.load(Ordering::Relaxed), id, entry))
             .collect();
         staged.sort_unstable_by(|(a, a_id, _), (b, b_id, _)| a.cmp(b).then_with(|| a_id.cmp(b_id)));
-        let mut handed = Vec::new();
+        let told = self.finished.hold_back();
+        let mut awaited = Vec::new();
         for (rank, id, entry) in staged {
             let Some(permit) = entry.shared.workers.try_acquire_free(rank == TAIL) else {
                 break;
             };
             entry.claim.set(Claim::HandedOver);
-            // Read before the parse can record this run's own time.
-            let expected = Duration::from_micros(entry.shared.parsed_in.load(Ordering::Relaxed));
-            let handoff = Arc::new(Handoff::default());
+            // Read before the parse can record this run's own time. A parse
+            // that took longer than the budget last time takes longer still
+            // now: waiting for it would hold the update for the whole budget
+            // and still leave it to arrive on its own.
+            if Duration::from_micros(entry.shared.parsed_in.load(Ordering::Relaxed)) <= budget {
+                awaited.push(entry.run);
+            }
             executor.spawn_blocking({
-                let handoff = handoff.clone();
+                let finished = self.finished.clone();
                 let shared = entry.shared.clone();
+                let (id, run) = (id.clone(), entry.run);
                 move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         execute(shared, permit)
@@ -1234,38 +1247,16 @@ impl State {
                     .unwrap_or_else(|_| {
                         Err("A message could not be loaded. Retry loading it.".into())
                     });
-                    handoff.fill(result);
+                    finished.add(id, run, result);
                 }
             });
-            handed.push((id.clone(), entry.run, handoff, expected));
         }
-        let deadline = std::time::Instant::now() + budget;
-        handed
-            .into_iter()
-            .map(|(id, run, handoff, expected)| {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                // A parse that took longer than what is left last time takes
-                // longer still now: waiting for it would hold the update for
-                // the whole budget and still leave it to arrive on its own.
-                // One that has already finished is still installed now.
-                match handoff.wait(if expected > left {
-                    Duration::ZERO
-                } else {
-                    left
-                }) {
-                    Some(result) => Settled::Ready(id, run, Ready::new(result)),
-                    None => Settled::Pending(cosmic::task::future(async move {
-                        let result = handoff.arrival().await;
-                        action(Action::MarkdownPrepared(
-                            target,
-                            id,
-                            run,
-                            Ready::new(result),
-                        ))
-                    })),
-                }
-            })
-            .collect()
+        self.finished.take_with(&awaited, budget, told)
+    }
+
+    /// The parses that finished since the window last took them.
+    pub(super) fn take_finished(&self) -> Vec<Output> {
+        self.finished.take()
     }
 
     /// The handed-over parse of `run` was not accepted, so the run parses
@@ -1279,17 +1270,34 @@ impl State {
         }
     }
 
+    /// Tells the window of finished parses, while there are any to come.
+    pub(super) fn arrivals(&self, target: Target) -> Option<Subscription<Message>> {
+        let expected = self.entries.values().any(|entry| entry.running)
+            || !self.finished.lock().outputs.is_empty();
+        expected.then(|| {
+            let finished = self.finished.clone();
+            Subscription::run_with(Arrivals { target, finished }, arrivals)
+        })
+    }
+
     pub(super) fn subscriptions(&self, target: Target) -> Vec<Subscription<Message>> {
+        // A chat hidden before the window took a finished parse still has it
+        // on its return, and needs no second one.
+        let finished = self.finished.lock();
         let mut subscriptions: Vec<_> = self
             .entries
             .iter()
-            .filter(|(_, entry)| entry.running && entry.claim.get() != Claim::HandedOver)
+            .filter(|(_, entry)| {
+                entry.running
+                    && entry.claim.get() != Claim::HandedOver
+                    && !finished.holds(entry.run)
+            })
             .map(|(id, entry)| {
                 entry.claim.set(Claim::Subscribed);
                 Subscription::run_with(
                     Job {
                         target,
-                        id: Some(id.clone()),
+                        input: Some((id.clone(), self.finished.clone())),
                         run: entry.run,
                         shared: entry.shared.clone(),
                     },
@@ -1297,6 +1305,7 @@ impl State {
                 )
             })
             .collect();
+        drop(finished);
         if let Some((current, entry)) = &self.local
             && *current == target
             && entry.running
@@ -1304,7 +1313,7 @@ impl State {
             subscriptions.push(Subscription::run_with(
                 Job {
                     target,
-                    id: None,
+                    input: None,
                     run: entry.run,
                     shared: entry.shared.clone(),
                 },
@@ -1393,9 +1402,10 @@ pub(super) struct Prepared {
     // Retain the source lease through queued output as well as execution.
     // Evicting State cannot make the global counter forget this input owner.
     _owner: Arc<Shared>,
-    // Hold admission through UI consumption: completed outputs cannot build
-    // an unbounded queue while a busy UI has not handled their messages yet.
-    _permit: Permit,
+    // Hold admission until there is room among what waits for the window, or
+    // through UI consumption for a prompt just sent: completed outputs cannot
+    // build an unbounded queue while a busy UI has yet to take them.
+    permit: Option<Permit>,
 }
 impl Prepared {
     pub(super) fn install_local(mut self, presentation: &mut prompt::LocalPresentation) {
@@ -1431,7 +1441,7 @@ impl Prepared {
             },
             _prepared_tools: self.prepared_tools,
             _owner: self._owner,
-            _permit: self._permit,
+            _permit: self.permit,
         });
     }
     pub(super) fn install(self, cached: &mut CachedItem, managed: bool, expanded: bool) {
@@ -1518,7 +1528,7 @@ impl Prepared {
             _local: None,
             _prepared_tools: previous_tools,
             _owner: self._owner,
-            _permit: self._permit,
+            _permit: self.permit,
         };
         cached.token = ChangeToken::of(
             &self
@@ -1539,9 +1549,9 @@ impl Prepared {
     }
 }
 
-/// A single background reclaimer drops only Send data. Installed output
-/// retirement retains one of its application's parser/output permits; detached
-/// canonical owners retain their existing source/item admission until dropped.
+/// A single background reclaimer drops only Send data. An output that still
+/// has its parser's permit keeps it through retirement; detached canonical
+/// owners retain their existing source/item admission until dropped.
 /// Reader Rc state and renderer trees never leave the event thread.
 struct Retired {
     _parsed: Parsed,
@@ -1555,7 +1565,7 @@ struct Retired {
     _prepared_tools: Option<Arc<tool_text::PreparedSources>>,
     _owner: Arc<Shared>,
     // Declared last so retirement completes before the next parser is admitted.
-    _permit: Permit,
+    _permit: Option<Permit>,
 }
 #[allow(dead_code)] // Fields deliberately retain owned allocations until background drop.
 pub(super) struct Presentation {
@@ -1838,58 +1848,188 @@ impl Drop for ReplySlot {
         }
     }
 }
-/// What `State::settle_staged` did with one staged input it handed over.
-pub(super) enum Settled {
-    /// Parsed within the budget, to accept now.
-    Ready(String, u64, Ready),
-    /// Still parsing; the task delivers it.
-    Pending(Task<Message>),
+/// One chat's finished parses, waiting for the window to install them.
+///
+/// The messages a chat opens on parse far faster than the window draws. The
+/// window is told once, and all that finished by the time it comes shares
+/// that update and its frame.
+#[derive(Default)]
+struct Finished {
+    waiting: Mutex<Waiting>,
+    /// Wakes an update that waits for what it handed over.
+    added: std::sync::Condvar,
+    /// Wakes the parses that wait for room.
+    taken: tokio::sync::Notify,
+}
+#[derive(Default)]
+struct Waiting {
+    outputs: Vec<Output>,
+    /// How much source they hold.
+    bytes: usize,
+    /// The window was told and has yet to come, or an update waits here.
+    told: bool,
+    /// Wakes the subscription that tells the window, the one begun last. When
+    /// the chat gets a new target, the one for the old target still runs as
+    /// the new one begins, and nobody would hear what it says.
+    teller: Arc<tokio::sync::Notify>,
+}
+/// What parsing one transcript input came to.
+pub(super) struct Output {
+    pub(super) id: String,
+    pub(super) run: u64,
+    pub(super) ready: Ready,
+    bytes: usize,
+}
+impl Output {
+    /// Also returns the parser, which need not wait for the window.
+    fn new(id: String, run: u64, mut result: Result<Prepared, String>) -> (Self, Option<Permit>) {
+        let (bytes, parser) = match &mut result {
+            Ok(prepared) => (prepared._owner.lease.bytes(), prepared.permit.take()),
+            Err(_) => (0, None),
+        };
+        let ready = Ready::new(result);
+        (
+            Self {
+                id,
+                run,
+                ready,
+                bytes,
+            },
+            parser,
+        )
+    }
+}
+impl Waiting {
+    fn holds(&self, run: u64) -> bool {
+        self.outputs.iter().any(|output| output.run == run)
+    }
+    fn has_room(&self, bytes: usize) -> bool {
+        self.outputs.is_empty() || self.bytes.saturating_add(bytes) <= WAITING_BYTES
+    }
+    fn take(&mut self) -> Vec<Output> {
+        self.bytes = 0;
+        std::mem::take(&mut self.outputs)
+    }
+}
+impl Finished {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Adds what an update's own parse of `run` came to. There are never more
+    /// of these than parsers, and each such update takes all that waits.
+    fn add(&self, id: String, run: u64, result: Result<Prepared, String>) {
+        let (output, parser) = Output::new(id, run, result);
+        self.push(self.lock(), output, parser);
+    }
+    /// Adds what a subscription's parse of `run` came to, once the window has
+    /// left room for it. Only until then does it keep its parser: a window
+    /// that is busy for long can't have a chat's whole history parsed and
+    /// waiting, and a chat that hides ends its subscriptions, so it keeps no
+    /// parser from the others.
+    async fn add_in_turn(&self, id: String, run: u64, result: Result<Prepared, String>) {
+        let (output, parser) = Output::new(id, run, result);
+        loop {
+            let taken = self.taken.notified();
+            {
+                let waiting = self.lock();
+                if waiting.has_room(output.bytes) {
+                    return self.push(waiting, output, parser);
+                }
+            }
+            taken.await;
+        }
+    }
+    /// Adds `output`, and `parser` may go on to the next input.
+    fn push(
+        &self,
+        mut waiting: std::sync::MutexGuard<'_, Waiting>,
+        output: Output,
+        parser: Option<Permit>,
+    ) {
+        waiting.bytes = waiting.bytes.saturating_add(output.bytes);
+        waiting.outputs.push(output);
+        let teller = waiting.teller.clone();
+        drop(waiting);
+        drop(parser);
+        self.added.notify_all();
+        teller.notify_one();
+    }
+    /// Begins a subscription that tells the window, in place of the last,
+    /// which may have told of parses the window never heard of.
+    fn teller(&self) -> Arc<tokio::sync::Notify> {
+        let teller = Arc::default();
+        let mut waiting = self.lock();
+        waiting.told = false;
+        waiting.teller = Arc::clone(&teller);
+        teller
+    }
+    /// Whether `teller` is to tell the window now: once for all that waits.
+    fn tell(&self, teller: &Arc<tokio::sync::Notify>) -> bool {
+        let mut waiting = self.lock();
+        Arc::ptr_eq(&waiting.teller, teller)
+            && !waiting.outputs.is_empty()
+            && !std::mem::replace(&mut waiting.told, true)
+    }
+    /// All that waits, for the window that was told of it.
+    fn take(&self) -> Vec<Output> {
+        let mut waiting = self.lock();
+        waiting.told = false;
+        self.emptied(waiting)
+    }
+    /// Has the window told of nothing until [`Self::take_with`], as it is here
+    /// itself. Returns whether it was told before.
+    fn hold_back(&self) -> bool {
+        std::mem::replace(&mut self.lock().told, true)
+    }
+    /// All that waits, once it holds what `runs` come to or `budget` is over.
+    /// `told` is what [`Self::hold_back`] returned.
+    fn take_with(&self, runs: &[u64], budget: Duration, told: bool) -> Vec<Output> {
+        let (mut waiting, _) = self
+            .added
+            .wait_timeout_while(self.lock(), budget, |waiting| {
+                !runs.iter().all(|run| waiting.holds(*run))
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        waiting.told = told;
+        self.emptied(waiting)
+    }
+    fn emptied(&self, mut waiting: std::sync::MutexGuard<'_, Waiting>) -> Vec<Output> {
+        let outputs = waiting.take();
+        drop(waiting);
+        self.taken.notify_waiters();
+        outputs
+    }
 }
 
-/// A parse handed over outside a subscription: the update that started it
-/// waits a little for the result, and otherwise a task does.
-#[derive(Default)]
-struct Handoff {
-    result: Mutex<Option<Result<Prepared, String>>>,
-    filled: std::sync::Condvar,
-    arrived: tokio::sync::Notify,
+struct Arrivals {
+    target: Target,
+    finished: Arc<Finished>,
 }
-impl Handoff {
-    fn fill(&self, result: Result<Prepared, String>) {
-        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-        self.filled.notify_all();
-        // Stores a permit when nobody waits yet, so a task that starts
-        // waiting after the parse finished still wakes.
-        self.arrived.notify_one();
+impl PartialEq for Arrivals {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target
     }
-    fn wait(&self, budget: Duration) -> Option<Result<Prepared, String>> {
-        let result = self.result.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut result, _) = self
-            .filled
-            .wait_timeout_while(result, budget, |result| result.is_none())
-            .unwrap_or_else(|e| e.into_inner());
-        result.take()
+}
+impl Eq for Arrivals {}
+impl std::hash::Hash for Arrivals {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::any::TypeId::of::<Self>().hash(state);
+        self.target.hash(state);
     }
-    async fn arrival(&self) -> Result<Prepared, String> {
-        loop {
-            if let Some(result) = self.result.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                return result;
+}
+fn arrivals(source: &Arrivals) -> Pin<Box<dyn iced::futures::Stream<Item = Message> + Send>> {
+    let target = source.target;
+    let state = (source.finished.clone(), source.finished.teller());
+    Box::pin(iced::futures::stream::unfold(
+        state,
+        move |(finished, teller)| async move {
+            while !finished.tell(&teller) {
+                teller.notified().await;
             }
-            self.arrived.notified().await;
-        }
-    }
-}
-impl Drop for Handoff {
-    fn drop(&mut self) {
-        if let Some(Ok(prepared)) = self
-            .result
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-        {
-            prepared.discard();
-        }
-    }
+            let told = action(Action::MarkdownPrepared(target));
+            Some((told, (finished, teller)))
+        },
+    ))
 }
 #[derive(Clone)]
 pub struct Ready(Arc<ReplySlot>);
@@ -1907,13 +2047,20 @@ impl std::fmt::Debug for Ready {
 #[derive(Clone)]
 struct Job {
     target: Target,
-    id: Option<String>,
+    /// Which transcript input this parses and where that goes, or none for
+    /// the prompt just sent.
+    input: Option<(String, Arc<Finished>)>,
     run: u64,
     shared: Arc<Shared>,
 }
+impl Job {
+    fn id(&self) -> Option<&str> {
+        self.input.as_ref().map(|(id, _)| id.as_str())
+    }
+}
 impl PartialEq for Job {
     fn eq(&self, other: &Self) -> bool {
-        self.target == other.target && self.id == other.id && self.run == other.run
+        self.target == other.target && self.id() == other.id() && self.run == other.run
     }
 }
 impl Eq for Job {}
@@ -1921,7 +2068,7 @@ impl std::hash::Hash for Job {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::any::TypeId::of::<Self>().hash(state);
         self.target.hash(state);
-        self.id.hash(state);
+        self.id().hash(state);
         self.run.hash(state);
     }
 }
@@ -1972,7 +2119,8 @@ struct Ticket {
 /// Where a staged input's waiter is, so ranking it again finds it.
 #[derive(Default)]
 pub(super) struct Place(Mutex<std::sync::Weak<Ticket>>);
-/// A parser's permit. Held through UI consumption of what it prepared.
+/// A parser's permit. Held while it parses, and while there is no room for
+/// what it parsed; see [`Finished::add_in_turn`].
 pub(super) struct Permit {
     tail: Option<Arc<Pool>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -2042,8 +2190,8 @@ impl Pool {
     }
     /// Two parsers. Ranking, not parallelism, is what shows the reader's rows
     /// sooner: more parsers only finish off-screen history sooner, while each
-    /// holds its message's working set and installs more outputs before one
-    /// frame (`frame_cost::measurements::a_cold_open_parses_what_is_read_first`).
+    /// holds its message's working set
+    /// (`frame_cost::measurements::a_cold_open_parses_what_is_read_first`).
     const PARSERS: usize = 2;
 
     fn sized() -> Self {
@@ -2238,14 +2386,25 @@ fn workers() -> Arc<Pool> {
     application_shared!(Pool, Pool::sized())
 }
 fn stream(job: &Job) -> Pin<Box<dyn iced::futures::Stream<Item = Message> + Send>> {
+    use iced::futures::StreamExt as _;
     let job = job.clone();
-    Box::pin(iced::futures::stream::once(async move {
-        let result = run(job.shared).await;
-        action(match job.id {
-            Some(id) => Action::MarkdownPrepared(job.target, id, job.run, Ready::new(result)),
-            None => Action::LocalPromptPrepared(job.target, job.run, Ready::new(result)),
+    Box::pin(
+        iced::futures::stream::once(async move {
+            let result = run(job.shared).await;
+            match job.input {
+                Some((id, finished)) => {
+                    finished.add_in_turn(id, job.run, result).await;
+                    None
+                }
+                None => Some(action(Action::LocalPromptPrepared(
+                    job.target,
+                    job.run,
+                    Ready::new(result),
+                ))),
+            }
         })
-    }))
+        .filter_map(std::future::ready),
+    )
 }
 async fn run(shared: Arc<Shared>) -> Result<Prepared, String> {
     let permit = shared
@@ -2288,7 +2447,7 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
             #[cfg(test)]
             syntax_work: (0, 0),
             _owner: shared,
-            _permit: permit,
+            permit: Some(permit),
         });
     }
     let item = request.input.transcript().expect("transcript dispatch");
@@ -2475,7 +2634,7 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
         #[cfg(test)]
         syntax_work: _syntax_work.counts(),
         _owner: shared,
-        _permit: permit,
+        permit: Some(permit),
     })
 }
 
@@ -2525,9 +2684,10 @@ pub(super) fn drain_fixture_within(runtime: &mut Runtime, limit: usize) {
             return;
         };
         let permit = iced::futures::executor::block_on(permits.clone().acquire_owned())
-            .expect("fixture retirement releases the same real admission");
-        let ready = Ready::new(execute(shared, permit));
-        runtime.markdown_prepared(runtime.target, &id, run, ready);
+            .expect("a finished parse releases its admission");
+        let result = execute(shared, permit);
+        runtime.preparation.finished.add(id, run, result);
+        runtime.install_prepared();
     }
     panic!("fixture preparation did not quiesce");
 }
@@ -2542,46 +2702,39 @@ impl State {
     }
 }
 
-/// Parses the messages the application's parsers would take next among those
-/// `runtimes` wait for, one for each parser, for the caller to install.
-#[cfg(all(test, feature = "measurements"))]
-pub(super) fn parse_next_for_test<'a>(
-    runtimes: impl Iterator<Item = &'a Runtime>,
-) -> Vec<(Target, String, u64, Ready)> {
-    let mut waiting = runtimes
-        .flat_map(|runtime| {
-            let target = runtime.target;
-            runtime
-                .preparation
-                .entries
-                .iter()
-                .filter(|(_, entry)| entry.running)
-                .map(move |(id, entry)| {
-                    let rank = entry.shared.priority.load(Ordering::Relaxed);
-                    (rank, target, id, entry)
-                })
-        })
+/// Parses the messages `runtime` waits for, as many as there is room for, as
+/// the application's parsers do while the window draws a frame. Returns how
+/// many it parsed, which the window has yet to be told of.
+#[cfg(test)]
+pub(super) fn parse_staged_for_test(runtime: &Runtime) -> usize {
+    let State {
+        entries, finished, ..
+    } = &runtime.preparation;
+    let mut staged = entries
+        .iter()
+        .filter(|(_, entry)| entry.running)
+        .map(|(id, entry)| (entry.shared.priority.load(Ordering::Relaxed), id, entry))
         .collect::<Vec<_>>();
-    waiting
-        .sort_unstable_by(|(a, _, a_id, _), (b, _, b_id, _)| a.cmp(b).then_with(|| a_id.cmp(b_id)));
-    waiting.truncate(Pool::PARSERS);
-    waiting
-        .into_iter()
-        .map(|(_, target, id, entry)| {
-            let permit = Arc::new(tokio::sync::Semaphore::new(1))
-                .try_acquire_owned()
-                .expect("a new semaphore has its permit");
-            let ready = Ready::new(execute(entry.shared.clone(), permit));
-            (target, id.clone(), entry.run, ready)
-        })
-        .collect()
+    staged.sort_unstable_by(|(a, a_id, _), (b, b_id, _)| a.cmp(b).then_with(|| a_id.cmp(b_id)));
+    let mut parsed = 0;
+    for (_, id, entry) in staged {
+        if !finished.lock().has_room(entry.shared.lease.bytes()) {
+            break;
+        }
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("a new semaphore has its permit");
+        let result = execute(entry.shared.clone(), permit);
+        finished.add(id.clone(), entry.run, result);
+        parsed += 1;
+    }
+    parsed
 }
 
 /// Drive the production parser admission as the application's subscriptions
 /// do: every running entry starts at once, in the order the subscriptions
 /// list them. Results are installed on this thread in UI updates: each takes
-/// every result that arrived since the last, then `frame` draws, as the
-/// event loop handles all queued messages before a redraw.
+/// all that finished by the time it comes, then `frame` draws.
 #[cfg(all(test, feature = "measurements"))]
 pub(super) fn drain_concurrently<T>(
     owner: &mut T,
@@ -2593,7 +2746,12 @@ pub(super) fn drain_concurrently<T>(
         .build()
         .expect("a runtime");
     let start = std::time::Instant::now();
-    let (sent, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let finished = runtime(owner).preparation.finished.clone();
+    let target = runtime(owner).target;
+    let mut arriving = arrivals(&Arrivals {
+        target,
+        finished: finished.clone(),
+    });
     let mut started = std::collections::HashSet::new();
     let mut drained = Drained::default();
     let mut pending = 0usize;
@@ -2604,34 +2762,31 @@ pub(super) fn drain_concurrently<T>(
             .iter()
             .filter(|(_, entry)| entry.running)
         {
-            if started.insert((id.clone(), entry.run)) {
-                let (id, generation, shared) = (id.clone(), entry.run, entry.shared.clone());
-                let sent = sent.clone();
+            if started.insert(entry.run) {
                 pending += 1;
-                executor.spawn(async move {
-                    let _ = sent.send((id, generation, run(shared).await));
-                });
+                executor.spawn(iced::futures::StreamExt::count(stream(&Job {
+                    target,
+                    input: Some((id.clone(), finished.clone())),
+                    run: entry.run,
+                    shared: entry.shared.clone(),
+                })));
             }
         }
         if pending == 0 {
             return drained;
         }
-        // One UI update: everything that finished since the last one, as the
-        // event loop handles every queued message before it draws.
-        let first = executor.block_on(arrivals.recv()).expect("a parser result");
-        let mut batch = vec![first];
-        while let Ok(next) = arrivals.try_recv() {
-            batch.push(next);
-        }
-        pending -= batch.len();
+        executor.block_on(iced::futures::StreamExt::next(&mut arriving));
         let clock = std::time::Instant::now();
+        let batch = finished.take();
         let count = batch.len();
-        for (id, generation, result) in batch {
-            let runtime = runtime(owner);
-            runtime.markdown_prepared(runtime.target, &id, generation, Ready::new(result));
-            drained.installed.push((id, start.elapsed()));
-        }
+        pending -= count;
+        let ids: Vec<_> = batch.iter().map(|output| output.id.clone()).collect();
+        runtime(owner).install(batch);
         let installing = clock.elapsed();
+        let installed = start.elapsed();
+        drained
+            .installed
+            .extend(ids.into_iter().map(|id| (id, installed)));
         let clock = std::time::Instant::now();
         frame(owner);
         let framing = clock.elapsed();

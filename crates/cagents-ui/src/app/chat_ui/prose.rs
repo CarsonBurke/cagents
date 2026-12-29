@@ -2235,30 +2235,30 @@ mod tests {
             .build()
             .unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let subscriptions = runtime.preparation.subscriptions(target);
+        let arrivals = runtime.preparation.arrivals(target).expect("a parse");
+        let mut parses = runtime.preparation.subscriptions(target);
+        assert_eq!(parses.len(), 1);
         app.cards
             .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
-        let mut completed = 0;
-        for subscription in subscriptions {
-            for recipe in iced::advanced::subscription::into_recipes(subscription) {
-                let message = executor.block_on(async {
-                    let mut stream = recipe.stream(iced::futures::stream::empty().boxed());
-                    tokio::time::timeout(Duration::from_secs(10), stream.next())
-                        .await
-                        .unwrap()
-                        .unwrap()
-                });
-                assert!(
-                    matches!(message, Message::ChatUi(Action::MarkdownPrepared(..))),
-                    "actual admitted parser subscription completion"
-                );
-                if let Message::ChatUi(action) = message {
-                    drop(app.handle_chat_ui(action));
-                }
-                completed += 1;
-            }
-        }
-        assert_eq!(completed, 1);
+        let next = |subscription| {
+            let recipe = iced::advanced::subscription::into_recipes(subscription)
+                .pop()
+                .expect("a subscription");
+            executor.block_on(async {
+                let mut stream = recipe.stream(iced::futures::stream::empty().boxed());
+                tokio::time::timeout(Duration::from_secs(10), stream.next())
+                    .await
+                    .unwrap()
+            })
+        };
+        assert!(
+            next(parses.remove(0)).is_none(),
+            "an admitted parse leaves its message for the window to fetch"
+        );
+        let Some(Message::ChatUi(told @ Action::MarkdownPrepared(_))) = next(arrivals) else {
+            panic!("the window is told of the finished parse");
+        };
+        drop(app.handle_chat_ui(told));
         assert!(!app.chat_runtime_mut(target).unwrap().cache["recursive-small-quotes"].placeholder);
         drop(find_navigation::find_for_test(
             &mut app,

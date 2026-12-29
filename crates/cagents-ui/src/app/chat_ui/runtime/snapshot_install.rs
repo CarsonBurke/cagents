@@ -21,8 +21,8 @@ impl Runtime {
     }
 
     /// [`Self::refresh`] unless the client's publication is the one already
-    /// installed. Opening a chat installs a message at a time, over a hundred
-    /// for a long one, and each would otherwise look through the whole window
+    /// installed. The messages of a long chat that opens finish parsing over
+    /// many updates, and each would otherwise look through the whole window
     /// and copy the session to find that nothing had been published.
     pub(super) fn refresh_if_published(&mut self) {
         if !self.shows_publication() {

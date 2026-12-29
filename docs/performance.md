@@ -1096,8 +1096,8 @@ publications clone that graph once on the parser worker; the unchanged
 inline/code text backing is shared. This removes recursive factory clones
 during view rebuilding. Final raw graph disposal runs on the persistent
 reclaimer even when retained widgets outlive the cache. Raw graphs in rejected
-output are dropped inside the existing retirement batch before its admission
-permit and FIFO barrier. Coordination recognition and all rich prompt, brief
+output are dropped inside the existing retirement batch before its FIFO
+barrier. Coordination recognition and all rich prompt, brief
 and result parts use the same provider-aware admitted parser worker; the UI
 detects preparation candidates from bounded item metadata. Exact-source
 disclosure changes reuse those parts and their palettes. Canonical coordination
@@ -1128,6 +1128,13 @@ pressure; commands of at most 2,048 bytes can be excluded using the
 recognizer's existing program-name predicate. Full rich coordination parts are
 still reparsed on changed publications; off-thread ownership does not make this
 cost incremental.
+
+A finished parse waits for the window and gives its parser to the next input.
+The window is told once and installs all that waits in one update, so a chat
+with hundreds of messages to parse opens in a few frames rather than one for
+every two messages. At most 1 MiB of source waits for each chat, or one larger
+message. A parse that finds no room keeps its parser until the window comes or
+the chat hides.
 
 ## Memory beside other apps
 

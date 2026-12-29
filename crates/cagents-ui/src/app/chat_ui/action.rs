@@ -449,7 +449,8 @@ pub enum Action {
         chat::TextCopySource,
         Option<logical_prose::PrefixScan>,
     ),
-    MarkdownPrepared(Target, String, u64, preparation::Ready),
+    /// Messages of the chat finished parsing and wait to be installed.
+    MarkdownPrepared(Target),
     LocalPromptPrepared(Target, u64, preparation::Ready),
     RetryMarkdown(Target),
     OpenUrl(String),

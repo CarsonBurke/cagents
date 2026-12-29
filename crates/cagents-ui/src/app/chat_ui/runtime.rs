@@ -5531,22 +5531,15 @@ impl Runtime {
     /// each streamed chunk costs one frame rather than two. Waiting for the
     /// parse, rather than drawing the old text meanwhile, costs the UI
     /// thread less than that frame would.
-    pub(in crate::app) fn settle_streaming_answer(&mut self) -> Task<Message> {
+    pub(in crate::app) fn settle_streaming_answer(&mut self) {
         /// Streamed publications parse in under a millisecond at the 95th
         /// percentile, and a frame of the transcript costs about 3 ms.
         const BUDGET: Duration = Duration::from_millis(2);
         // Only a chat on screen parses, as only it has subscriptions.
-        if !self.presents() || !self.visible.load(Ordering::Relaxed) {
-            return Task::none();
+        if self.presents() && self.visible.load(Ordering::Relaxed) {
+            let finished = self.preparation.settle_staged(BUDGET);
+            self.install(finished);
         }
-        let settled = self.preparation.settle_staged(self.target, BUDGET);
-        Task::batch(settled.into_iter().map(|settled| match settled {
-            preparation::Settled::Ready(id, run, ready) => {
-                self.markdown_prepared(self.target, &id, run, ready);
-                Task::none()
-            }
-            preparation::Settled::Pending(task) => task,
-        }))
     }
 
     /// Draws an opened step in the colours a worker read, wherever the step is
@@ -5598,103 +5591,109 @@ impl Runtime {
         }
     }
 
-    pub(in crate::app) fn markdown_prepared(
-        &mut self,
-        target: Target,
-        id: &str,
-        run: u64,
-        ready: preparation::Ready,
-    ) {
+    /// Installs the messages that finished parsing since the window last came
+    /// for them, all in this update.
+    pub(in crate::app) fn install_prepared(&mut self) {
+        let finished = self.preparation.take_finished();
+        self.install(finished);
+    }
+
+    pub(super) fn install(&mut self, finished: Vec<preparation::Output>) {
+        if finished.is_empty() {
+            return;
+        }
         if !self.presents() {
-            self.preparation.unclaim(id, run);
+            for output in finished {
+                self.preparation.unclaim(&output.id, output.run);
+            }
             return;
         }
         // Observe any replacement already published by the client before
         // validating the worker lineage; provider and UI events may interleave.
         self.refresh_if_published();
-        let Some(prepared) = self.preparation.accept(target, id, run, ready) else {
-            return;
-        };
-        let managed = self.preparation.contains(id);
-        let expanded =
-            self.row_expanded(prepared.item()) || self.shows_folded_report(prepared.item());
-        if self
-            .presentation_cache()
-            .get(id)
-            .is_some_and(|cached| cached.diagnostic)
-            || (!expanded
-                && matches!(
-                    &prepared.item().content,
-                    ItemContent::Delivery {
-                        kind: chat::DeliveryKind::Report,
-                        ..
-                    }
-                ))
-        {
-            // Disclosure/source may change while a worker is running. Retire
-            // its owned output through the existing queue, never resurrect a
-            // closed report or overwrite an exact diagnostic placeholder.
-            prepared.discard();
-            if self.selected_subagent.is_none() {
-                let mut dirty = self.dirty_transcript_items.borrow_mut();
-                let mut matched = false;
-                for (index, item) in self.snapshot.items.iter().enumerate() {
-                    if row_cache_key(&self.parent_cache_keys, item) == id {
-                        dirty.mark_item(index);
-                        matched = true;
-                    }
-                }
-                if !matched {
-                    dirty.mark_all();
-                }
-            }
-            self.resume_preparation();
-            return;
-        }
-        let labels = self.pull_request_labels.clone();
-        if self.selected_subagent.is_none() {
+        let is_parent = self.selected_subagent.is_none();
+        if is_parent {
             self.ensure_cache_synced();
         }
-        let Some(cached) = self.presentation_cache_mut().get_mut(id) else {
-            prepared.discard();
-            if self.selected_subagent.is_none() {
-                self.mark_cache_synced();
+        let labels = self.pull_request_labels.clone();
+        // The rows that are to be drawn anew.
+        let mut changed = HashSet::new();
+        let (mut installed, mut relabelled, mut regroup) = (false, false, false);
+        for preparation::Output { id, run, ready, .. } in finished {
+            let Some(prepared) = self.preparation.accept(self.target, &id, run, ready) else {
+                continue;
+            };
+            let Some(cached) = self.presentation_cache().get(&id) else {
+                prepared.discard();
+                continue;
+            };
+            let managed = self.preparation.contains(&id);
+            let expanded =
+                self.row_expanded(prepared.item()) || self.shows_folded_report(prepared.item());
+            if cached.diagnostic
+                || (!expanded
+                    && matches!(
+                        &prepared.item().content,
+                        ItemContent::Delivery {
+                            kind: chat::DeliveryKind::Report,
+                            ..
+                        }
+                    ))
+            {
+                // Disclosure/source may change while a worker is running. Retire
+                // its owned output through the existing queue, never resurrect a
+                // closed report or overwrite an exact diagnostic placeholder.
+                prepared.discard();
+                changed.insert(id);
+                continue;
             }
-            return;
-        };
-        let regroup = cached.coordination.is_some() || prepared.is_coordination();
-        let parsed_with = prepared.labels().clone();
-        prepared.install(cached, managed, expanded);
-        // The labels changed while it was being prepared.
-        let stale = !Arc::ptr_eq(&parsed_with, &labels)
-            && cached
-                .pull_request_links
-                .iter()
-                .any(|key| !parsed_with.reads_alike(&labels, key));
-        if stale && cached.relabel() {
-            self.preparation.forget(id);
-            if self.visible.load(Ordering::Relaxed) && self.selected_subagent.is_none() {
-                self.mark_cache_synced();
+            let cached = self
+                .presentation_cache_mut()
+                .get_mut(&id)
+                .expect("the cached message");
+            regroup |= cached.coordination.is_some() || prepared.is_coordination();
+            let parsed_with = prepared.labels().clone();
+            prepared.install(cached, managed, expanded);
+            installed = true;
+            // The labels changed while it was being prepared.
+            let stale = !Arc::ptr_eq(&parsed_with, &labels)
+                && cached
+                    .pull_request_links
+                    .iter()
+                    .any(|key| !parsed_with.reads_alike(&labels, key));
+            if stale && cached.relabel() {
+                self.preparation.forget(&id);
+                relabelled = true;
             }
-            self.prepare_again();
+            changed.insert(id);
         }
-        if self.selected_subagent.is_none() {
+        if changed.is_empty() {
+            return;
+        }
+        if is_parent {
             let mut dirty = self.dirty_transcript_items.borrow_mut();
-            let mut matched = false;
+            let mut found = HashSet::new();
             for (index, item) in self.snapshot.items.iter().enumerate() {
-                if row_cache_key(&self.parent_cache_keys, item) == id {
+                let key = row_cache_key(&self.parent_cache_keys, item);
+                if changed.contains(key) {
                     dirty.mark_item(index);
-                    matched = true;
+                    found.insert(key);
                 }
             }
-            if !matched {
+            if found.len() < changed.len() {
                 dirty.mark_all();
             }
             drop(dirty);
             self.mark_cache_synced();
         }
+        if relabelled {
+            self.prepare_again();
+        }
         self.resume_preparation();
-        if regroup && self.selected_subagent.is_none() {
+        if !installed {
+            return;
+        }
+        if regroup && is_parent {
             self.regroup();
         }
         self.presentation_revision = self.presentation_revision.wrapping_add(1);
