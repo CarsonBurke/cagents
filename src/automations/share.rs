@@ -315,6 +315,8 @@ pub fn gather<'a>(
 
 /// The identity of each remote of the Git repository at `repository` that has
 /// one, the preferred first.
+// As `crate::repository` is, which this library's own CLI tests leave out.
+#[cfg(any(feature = "ui", feature = "host", not(test)))]
 pub fn remotes_of(repository: &Path) -> Vec<String> {
     let mut remotes = crate::repository::RepositoryService::system("git")
         .remotes(repository, &crate::process::CancellationToken::new())
