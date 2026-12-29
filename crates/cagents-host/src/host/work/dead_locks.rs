@@ -32,6 +32,7 @@ use crate::{
     fs_safety::{self, FileRevision, Root},
     git_lock,
     host::try_out,
+    instance::{OwnedLock, owned_file_lock},
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     project_location,
 };
@@ -116,7 +117,7 @@ struct Computer<'a> {
     free_space: fn(&Path) -> io::Result<u64>,
     clocks: &'a dyn Fn() -> io::Result<Clocks>,
     #[cfg(test)]
-    before_verify: Option<&'a dyn Fn(&Path)>,
+    before_verify: Option<&'a dyn Fn(&Path, &fs::File)>,
 }
 
 impl<'a> Computer<'a> {
@@ -1133,8 +1134,8 @@ fn works_elsewhere(directory: &Path, common: &Path) -> bool {
 struct VerifiedLock {
     parent: Root,
     name: OsString,
-    /// Held open so the exclusive `flock` stays held until after `unlink_within`.
-    _file: fs::File,
+    /// Held until after `unlink_within`.
+    _lock: OwnedLock,
 }
 
 /// Verifies every safety invariant on `candidate` right before removal (or
@@ -1161,15 +1162,12 @@ fn verify_candidate(computer: &Computer<'_>, candidate: &Candidate) -> io::Resul
     // Two daemons can find the same lock. Whoever removes it holds this for
     // as long as its name is checked and removed, so the other never removes
     // the lock that a Git command makes under that name right afterwards.
-    // SAFETY: the descriptor is open for the whole call.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let lock = owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB)?;
     #[cfg(test)]
     if let Some(hook) = computer.before_verify {
-        hook(&candidate.path);
+        hook(&candidate.path, &lock);
     }
-    let opened = FileRevision::of(&file)?;
+    let opened = FileRevision::of(&lock)?;
     let named = fs_safety::metadata_beneath(&parent, Path::new(&name)).map_err(io::Error::other)?;
     if opened != candidate.revision
         || opened != FileRevision::from_metadata(&named)
@@ -1182,7 +1180,7 @@ fn verify_candidate(computer: &Computer<'_>, candidate: &Candidate) -> io::Resul
     Ok(VerifiedLock {
         parent,
         name,
-        _file: file,
+        _lock: lock,
     })
 }
 

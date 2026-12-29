@@ -331,6 +331,26 @@ fn pending(computer: &Computer<'_>, fixture: &Fixture) -> PendingMaintenance {
     step.maintenance.expect("a repack comes first")
 }
 
+/// A process that another thread is starting has a copy of every open file
+/// until it runs its own program, which may be after a look at a lock is over.
+#[test]
+fn a_look_lets_go_of_a_lock_that_a_starting_process_has_a_copy_of() {
+    let fixture = Fixture::new();
+    let lock = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
+    let copies = std::cell::RefCell::new(Vec::new());
+    let copy = |_: &Path, file: &fs::File| {
+        copies.borrow_mut().push(file.try_clone().unwrap());
+    };
+    let mut computer = fixture.computer(SystemTime::now() + Duration::from_secs(3600));
+    computer.before_verify = Some(&copy);
+
+    let pending = pending(&computer, &fixture);
+    assert_eq!(copies.borrow().len(), 1);
+    let outcome = remove_packed(&computer, &pending);
+    assert_eq!(outcome, MaintenanceOutcome::Removed);
+    assert!(!lock.exists());
+}
+
 #[test]
 fn maintenance_lock_stays_while_packing_and_if_pack_fails_or_lock_changes() {
     let fixture = Fixture::new();
@@ -894,7 +914,7 @@ fn lock_replaced_right_before_unlink_is_preserved() {
     let fixture = Fixture::new();
     let lock = fixture.lock(fixture.common.join("config.lock"));
     let started = SystemTime::now() + Duration::from_secs(3600);
-    let swap = |path: &Path| {
+    let swap = |path: &Path, _: &fs::File| {
         let replacement = path.with_extension("lock.replacement");
         fs::write(&replacement, "fresh-writer").unwrap();
         fs::rename(&replacement, path).unwrap();
