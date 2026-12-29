@@ -282,3 +282,12 @@ dropped the selection. Coverage: `ui_controls::editable::tests` in
 leave alone an Enter that was held or that ends a composition, as the message
 box does before Enter sends what is queued. Coverage: `request_keys::tests` in
 `crates/cagents-ui`. Remove this when upstream passes both.
+
+## An `Svg` of a fixed size isn't measured
+
+`Svg::layout` doesn't ask the renderer for the image's own size when both its
+width and height are fixed. Upstream it always does, and the answer goes unused.
+Measuring parses an image the renderer doesn't hold, and iced_wgpu lets go of
+those it didn't draw, so the icons of controls that only show under the pointer
+were parsed again at every layout. Coverage: `ui_controls::icon::tests` in
+`crates/cagents-ui-kit`. Remove this when upstream skips it.

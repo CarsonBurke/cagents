@@ -375,6 +375,57 @@ mod tests {
         );
     }
 
+    /// Measuring an SVG parses it, and the renderer forgets one that wasn't
+    /// drawn, so a hidden button's icon would be parsed again at every layout.
+    #[test]
+    fn an_icon_of_a_given_size_is_laid_out_without_being_measured() {
+        use cosmic::iced::advanced::{
+            Renderer, Widget, image, layout, renderer, svg, widget::Tree,
+        };
+        use cosmic::iced::{Background, Rectangle, Size, Transformation, widget::svg::Svg};
+
+        struct Unmeasured;
+
+        impl Renderer for Unmeasured {
+            fn start_layer(&mut self, _: Rectangle) {}
+            fn end_layer(&mut self) {}
+            fn start_transformation(&mut self, _: Transformation) {}
+            fn end_transformation(&mut self) {}
+            fn fill_quad(&mut self, _: renderer::Quad, _: impl Into<Background>) {}
+            fn reset(&mut self, _: Rectangle) {}
+            fn allocate_image(
+                &mut self,
+                _: &image::Handle,
+                _: impl FnOnce(Result<image::Allocation, image::Error>) + Send + 'static,
+            ) {
+            }
+        }
+
+        impl svg::Renderer for Unmeasured {
+            fn measure_svg(&self, _: &svg::Handle) -> Size<u32> {
+                panic!("an icon was measured");
+            }
+            fn draw_svg(&mut self, _: svg::Svg, _: Rectangle, _: Rectangle) {}
+        }
+
+        let mut icon = Svg::<cosmic::Theme>::new(svg::Handle::from_memory(Icon::Agent.svg()))
+            .width(16)
+            .height(16);
+        let mut laid_out = |limits| {
+            Widget::<(), _, _>::layout(&mut icon, &mut Tree::empty(), &Unmeasured, &limits).size()
+        };
+
+        assert_eq!(
+            laid_out(layout::Limits::new(Size::ZERO, Size::new(100.0, 100.0))),
+            Size::new(16.0, 16.0)
+        );
+        assert_eq!(
+            laid_out(layout::Limits::new(Size::ZERO, Size::new(100.0, 10.0))),
+            Size::new(16.0, 10.0),
+            "a row too low for it still cuts it"
+        );
+    }
+
     /// How far ink must stay from each edge of the 16-unit box.
     const MARGIN: f32 = 0.75;
 
