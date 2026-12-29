@@ -268,7 +268,7 @@ pub enum AutomationCommand {
         after_help = "Only for one that answers every project's. Shows the devices if you name none. What already waits on a device you add stays yours to answer."
     )]
     Devices {
-        /// The stable resource ID.
+        /// The ID that `cagents bot list` shows.
         id: Uuid,
         /// Answer exactly these linked devices, by the names `cagents device list` gives.
         /// With --every, those it was stopped on that it answers again.

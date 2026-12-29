@@ -147,7 +147,7 @@ impl Guardrail {
             ),
             Self::LinkedAnswerers => (
                 "Only the person chooses which computers' bots answer permission prompts",
-                "Ask the person to change it in cagents, or to stop one with `cagents device answering --stop COMPUTER`.",
+                "Ask the person to choose with `cagents bot devices`, or to stop one with `cagents device answering --stop COMPUTER`, in a terminal outside cagents.",
             ),
         };
         format!("{what}. {instead}")

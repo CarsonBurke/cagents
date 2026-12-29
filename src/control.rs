@@ -75,6 +75,9 @@ pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long past an outside answer's expiry its sender waits for the
 /// daemon's reply: longer than a session waits to confirm a command.
 const ANSWER_CONFIRMATION: Duration = Duration::from_secs(15);
+/// A stop waits for an answer that is just being given, and an update meanwhile
+/// has the next daemon wait once more.
+const ANSWERERS_TIMEOUT: Duration = Duration::from_secs(25);
 /// A complete paged inventory shares this budget, even while every page advances.
 const TERMINAL_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -4166,8 +4169,7 @@ impl ControlClient {
         request: crate::automations::prompts::remote::Answering,
     ) -> Result<Option<Vec<crate::automations::prompts::remote::Answerer>>, ControlError> {
         let request = crate::terminal_ipc::named::DeviceAnswerers(request);
-        // A stop waits for an answer that is just being given.
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + ANSWERERS_TIMEOUT;
         let reply = self.request_named_until(request, deadline)?;
         Ok(reply.map(|crate::terminal_ipc::named::DeviceAnswerersReply(reply)| reply))
     }

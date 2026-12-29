@@ -159,6 +159,7 @@ pub(super) fn prompt_devices(
             agent_execution::terminals::{Guardrail, admit_person_only, admit_person_or_full},
             automations::prompts::{device_connections, devices_changed},
             device_trust::chosen,
+            model::automation_prompts::Bot,
         },
     };
     let PromptDevices(request) = payload::<PromptDevices>(frame)?;
@@ -184,13 +185,21 @@ pub(super) fn prompt_devices(
     let _shared = gate.shared();
     super::super::ensure_control_open(host)?;
     let failed = |error| ProtocolError::new(ProtocolErrorCode::Internal, error, false);
-    let deciders = || {
-        crate::host::agent_execution::registry(host)
-            .and_then(|registry| {
-                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-                registry.prompt_deciders()
-            })
-            .map_err(failed)
+    let registry = crate::host::agent_execution::registry(host).map_err(failed)?;
+    let registry = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let invalid = |why: &str| ProtocolError::new(ProtocolErrorCode::InvalidRequest, why, false);
+    let must_answer = |automation| {
+        let registry = registry();
+        let deciders = registry.prompt_deciders().map_err(failed)?;
+        if deciders.iter().any(|to| to.automation == automation) {
+            return Ok(());
+        }
+        registry
+            .automation(automation)
+            .map_err(|why| invalid(&why))?;
+        Err(invalid(
+            "Only a bot that answers the permission prompts of every project can answer those on other devices",
+        ))
     };
     let connected = |mut devices: Devices| {
         let mut connections = device_connections(host);
@@ -200,35 +209,43 @@ pub(super) fn prompt_devices(
         Reply::Devices(devices)
     };
     let answer = match request {
-        Request::Read { automation } => connected(chosen::prompt_devices(automation)?),
+        Request::Read { automation } => {
+            must_answer(automation)?;
+            connected(chosen::prompt_devices(automation)?)
+        }
         Request::Choose {
             automation,
             every,
             devices,
+            again,
         } => {
-            let answers = deciders()?.iter().any(|to| to.automation == automation);
-            if !answers && (every || !devices.is_empty()) {
-                return Err(ProtocolError::new(
-                    ProtocolErrorCode::InvalidRequest,
-                    "Only a bot that answers the permission prompts of every project can answer those on other devices",
-                    false,
-                ));
-            }
-            let chosen = chosen::choose_prompt_devices(automation, every, &devices)?;
+            must_answer(automation)?;
+            let chosen = chosen::choose_prompt_devices(automation, every, &devices, &again)?;
             devices_changed(host);
             connected(chosen)
         }
         Request::Linked { device } => {
-            let every = chosen::answering_every_device(deciders()?)?;
-            let covered = if confirmed {
+            let (deciders, mut on) = {
+                let registry = registry();
+                let deciders = registry.prompt_deciders();
+                let on = registry.prompt_answerers();
+                (deciders.map_err(failed)?, on.map_err(failed)?)
+            };
+            let every = chosen::answering_every_device(deciders)?;
+            let mut covered = if confirmed {
                 let covered = chosen::cover_device(&device, &every)?;
                 devices_changed(host);
                 covered
             } else {
                 every
             };
+            // As the one that decides is picked: the one here longest.
+            on.sort_by_key(|on| (on.created_ms, on.id));
+            let place = |bot: &Bot| on.iter().position(|on| on.id == bot.automation);
+            covered.sort_by_key(|bot| place(bot).unwrap_or(usize::MAX));
             Reply::Linked(Linked {
-                automations: covered.into_iter().map(|decider| decider.name).collect(),
+                paused: covered.first().is_some_and(|bot| place(bot).is_none()),
+                automations: covered.into_iter().map(|bot| bot.name).collect(),
                 confirmed,
             })
         }

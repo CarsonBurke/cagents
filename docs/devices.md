@@ -703,10 +703,12 @@ cagents bot devices BOT --every         # all of them, and any you link later
 cagents bot devices BOT --none
 ```
 
-Only you can choose, in a system terminal or cagents itself. An agent is refused,
-whatever its approvals. If an agent links a device, or you link it in a shell
-inside cagents, a bot that answers every device doesn't answer that one until you
-choose it.
+`BOT` is the ID that `cagents bot list` shows.
+
+Only you can choose, in a terminal outside cagents. An agent is refused, whatever
+its approvals. If an agent links a device, or you link it in a shell inside
+cagents, a bot that answers every device doesn't answer that one until you choose
+it.
 
 For each prompt, the device sends this computer the request and which chat asks
 it: its title, agent, folder and permission mode. The bot decides it here, with
@@ -727,7 +729,8 @@ an update.
 A person at the device can [stop this computer](#stopping-a-computer-on-the-device)
 answering there. It is then shown here as stopped on the device, and `--every`
 passes over it. Naming that device chooses it again: along with the others the
-bot answers, or after `--every`.
+bot answers, or after `--every`. Unlinking a device, or linking it again, starts
+fresh and forgets that it was stopped.
 
 ### Stopping a computer on the device
 

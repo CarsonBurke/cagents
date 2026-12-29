@@ -4,6 +4,7 @@
 use super::*;
 use cagents::{
     automations::prompts::devices::{Device, Devices, Linked, Reply, Request as Ask, Standing},
+    chat::permission_mode,
     device_trust::RelayState,
 };
 
@@ -26,6 +27,15 @@ pub(super) fn execute(
     client
         .authenticate(context.authority.clone())
         .map_err(protocol_error)?;
+    let shown = client
+        .automation_with_visibility(context.authority.clone(), Request::Show { id })
+        .map_err(protocol_error)?;
+    let Response::Automation(bot) = shown else {
+        return Err(AppError::new(
+            "protocol",
+            "The daemon did not return the bot",
+        ));
+    };
     let mut ask = |request| match client.prompt_devices(request).map_err(protocol_error)? {
         Some(Reply::Devices(devices)) => Ok(devices),
         Some(Reply::Linked(_)) => Err(AppError::new(
@@ -37,45 +47,63 @@ pub(super) fn execute(
             "The running daemon is too old to answer the prompts of other devices. Restart cagents to update it.",
         )),
     };
-    let choose = |every, devices| Ask::Choose {
+    let choosing = |every, devices, again| Ask::Choose {
         automation: id,
         every,
         devices,
+        again,
     };
     let devices = match choice {
         Choice::Read => ask(Ask::Read { automation: id })?,
-        Choice::None => ask(choose(false, Vec::new()))?,
-        Choice::These(devices) => ask(choose(false, devices))?,
+        Choice::None => ask(choosing(false, Vec::new(), Vec::new()))?,
+        Choice::These(named) => ask(choosing(false, named.clone(), named))?,
         Choice::Every(again) => {
             let linked = ask(Ask::Read { automation: id })?;
-            ask(choose(true, every(&linked, again)))?
+            // The daemon leaves out one that is stopped, also just now.
+            let linked = linked.devices.into_iter().map(|device| device.device);
+            ask(choosing(true, linked.collect(), again))?
         }
     };
-    let human = human(&devices);
+    let paused = !bot.enabled || bot.blocked.is_some();
+    let agent = &bot.definition.agent;
+    let mode = agent.permission_mode.as_deref();
+    let access = mode.map(|mode| permission_mode::spec_label(agent.provider, mode));
+    let human = format!(
+        "{}\n{}",
+        decides(&bot.definition.name, paused, access),
+        human(&devices)
+    );
     Ok(CommandOutput {
         command: "automation.devices",
-        data: json!({ "automation": id, "every": devices.every, "devices": devices.devices }),
+        data: json!({
+            "automation": id,
+            "name": bot.definition.name,
+            "paused": paused,
+            "permission_mode": mode,
+            "every": devices.every,
+            "devices": devices.devices,
+        }),
         human,
     })
 }
 
-/// The devices that answering every one takes in now. One where a person
-/// stopped it stays stopped unless it is named in `again`.
-fn every(linked: &Devices, again: Vec<String>) -> Vec<String> {
-    linked
-        .devices
-        .iter()
-        .filter(|device| device.standing != Standing::Stopped)
-        .map(|device| device.device.clone())
-        .filter(|device| !again.contains(device))
-        .chain(again.iter().cloned())
-        .collect()
+/// What choosing a device for the bot `name` agrees to.
+fn decides(name: &str, paused: bool, access: Option<&str>) -> String {
+    let name = cagents::hidden_text::shown_line(name);
+    let access = access.map_or_else(|| "its agent's default".into(), super::super::format::plain);
+    if paused {
+        format!(
+            "{name} is paused. Once on, it decides on this computer, with permissions: {access}"
+        )
+    } else {
+        format!("{name} decides on this computer, with permissions: {access}")
+    }
 }
 
 fn human(devices: &Devices) -> String {
     let mut lines = Vec::new();
     if devices.every {
-        lines.push("Answers every device you link.".to_owned());
+        lines.push("It answers every device you link.".to_owned());
     }
     for device in &devices.devices {
         lines.push(format!(
@@ -123,37 +151,41 @@ fn standing(device: &Device) -> String {
 }
 
 /// Tells the daemon that `device` was linked, and says what that means for the
-/// automations that answer every device. Empty where there are none.
-pub(in crate::control) fn linked(client: &mut ControlClient, device: &str) -> String {
+/// automations that answer every device, as data and as text. Neither where
+/// there are none.
+pub(in crate::control) fn linked(client: &mut ControlClient, device: &str) -> (Value, String) {
     let linked = client.prompt_devices(Ask::Linked {
         device: device.into(),
     });
     match linked {
-        Ok(Some(Reply::Linked(linked))) => says(&linked, device),
+        Ok(Some(Reply::Linked(linked))) => (json!(linked), says(&linked, device)),
         // One too old to answer other devices has nothing to say.
-        Ok(_) => String::new(),
-        Err(error) => format!(
-            "\nA bot that answers every device doesn't answer {device} yet ({error}). Choose {device} under Devices on the bot."
+        Ok(_) => (Value::Null, String::new()),
+        Err(error) => (
+            json!({ "error": error.to_string() }),
+            format!(
+                "\nA bot that answers every device can't decide {device}'s permission prompts yet ({error}). Choose {device} with `cagents bot devices`, in a terminal outside cagents."
+            ),
         ),
     }
 }
 
 fn says(linked: &Linked, device: &str) -> String {
-    if linked.automations.is_empty() {
+    // The one that decides, or would if it were on.
+    let Some(name) = linked.automations.first() else {
         return String::new();
-    }
-    let names: Vec<_> = linked
-        .automations
-        .iter()
-        .map(|name| cagents::hidden_text::shown_line(name).into_owned())
-        .collect();
-    let names = names.join(", ");
-    if linked.confirmed {
-        format!("\nIts permission prompts now go to {names}.")
-    } else {
+    };
+    let name = cagents::hidden_text::shown_line(name);
+    if !linked.confirmed {
         format!(
-            "\nIts permission prompts don't go to {names} until you choose {device} under Devices on the bot."
+            "\n{name} can't decide its permission prompts until you choose {device} with `cagents bot devices`, in a terminal outside cagents."
         )
+    } else if linked.paused {
+        format!(
+            "\n{name} is paused. Once on, it may decide {device}'s permission prompts on this computer."
+        )
+    } else {
+        format!("\n{name} may now decide its permission prompts on this computer.")
     }
 }
 
@@ -170,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn answering_every_device_leaves_one_stopped_there_stopped() {
+    fn the_devices_say_how_each_stands() {
         let mut old = device("old", Standing::Telling);
         old.connection = Some(RelayState::NeedsUpdate);
         let linked = Devices {
@@ -182,35 +214,48 @@ mod tests {
                 old,
             ],
         };
-        assert_eq!(every(&linked, Vec::new()), ["laptop", "new", "old"]);
-        let again = every(&linked, vec!["media-box".into()]);
-        assert_eq!(again, ["laptop", "new", "old", "media-box"]);
         assert_eq!(
             human(&linked),
-            "Answers every device you link.\n\
+            "It answers every device you link.\n\
              laptop: chosen\n\
              media-box: stopped on the device\n\
              new: waiting for you to choose it\n\
              old: chosen, not told yet, needs a cagents update there\n\
              hint: `--every NAME` chooses one it was stopped on again"
         );
+        assert_eq!(
+            decides("Reviewer", false, Some("Full access")),
+            "Reviewer decides on this computer, with permissions: Full access"
+        );
+        assert_eq!(
+            decides("Reviewer", true, None),
+            "Reviewer is paused. Once on, it decides on this computer, with permissions: its agent's default"
+        );
     }
 
     #[test]
-    fn linking_says_whether_the_bots_answer_the_device() {
-        let linked = |confirmed| Linked {
-            automations: vec!["Permission reviewer".into()],
-            confirmed,
+    fn linking_names_only_the_bot_that_decides() {
+        let said = |automations: &[&str], confirmed, paused| {
+            let linked = Linked {
+                automations: automations.iter().map(|&name| name.into()).collect(),
+                confirmed,
+                paused,
+            };
+            says(&linked, "laptop")
         };
+        let two = ["Reviewer", "Other"];
         assert_eq!(
-            says(&linked(true), "laptop"),
-            "\nIts permission prompts now go to Permission reviewer."
+            said(&two, true, false),
+            "\nReviewer may now decide its permission prompts on this computer."
         );
-        assert!(says(&linked(false), "laptop").contains("until you choose laptop"));
-        let none = Linked {
-            automations: Vec::new(),
-            confirmed: true,
-        };
-        assert_eq!(says(&none, "laptop"), "");
+        assert_eq!(
+            said(&two, false, false),
+            "\nReviewer can't decide its permission prompts until you choose laptop with `cagents bot devices`, in a terminal outside cagents."
+        );
+        assert_eq!(
+            said(&two, true, true),
+            "\nReviewer is paused. Once on, it may decide laptop's permission prompts on this computer."
+        );
+        assert_eq!(said(&[], true, false), "");
     }
 }

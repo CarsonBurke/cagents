@@ -746,13 +746,15 @@ fn a_device_that_cannot_start_holds_no_place_before_another() {
     assert!(desk.watch(&mut unread, None, 0).is_ok());
     let begun = desk.begin(&here.owner, &here.host, &here.registry, &mut unread, 0);
     assert!(begun.is_ok() && desk.ledger.turn(here.by.id).is_none());
-    assert!(
-        !here
-            .owner
-            .0
-            .devices
-            .another_waits(here.by.id, "workstation")
-    );
+    let devices = &here.owner.0.devices;
+    assert!(!devices.another_waits(here.by.id, "workstation"));
+
+    // Nor one whose run is refused, as after an edit it hasn't heard of.
+    let mut desk = Desk::new(DEVICE.into(), here.by.clone());
+    desk.by.execution_revision += 1;
+    assert_eq!(here.begin(&mut desk, &mut device), None);
+    assert!(desk.ledger.due(0).is_empty(), "it was tried");
+    assert!(!devices.another_waits(here.by.id, "workstation"));
 }
 
 /// Neither a restart nor another edit of the automation gives a device more.
@@ -884,7 +886,7 @@ impl Linked {
     /// The person chooses the device for the bot, or no longer does.
     fn choose(&self, chosen: bool) {
         let devices: &[String] = if chosen { &[DEVICE.into()] } else { &[] };
-        chosen::choose_prompt_devices(self.here.by.id, false, devices).unwrap();
+        chosen::choose_prompt_devices(self.here.by.id, false, &[], devices).unwrap();
         self.here.owner.0.devices.changed();
         self.look();
     }
@@ -1082,4 +1084,70 @@ fn a_device_that_ended_a_choice_isnt_told_it_again() {
     assert_eq!(this.there().told.len(), 1, "it was told nothing more");
     this.until(|this| this.followed() == 0, "still followed");
     this.here.owner.0.devices.close();
+}
+
+#[test]
+fn a_person_is_told_which_bots_decide_and_which_cannot() {
+    use crate::{
+        automations::{
+            PromptScope, When,
+            prompts::devices::{Reply, Request},
+        },
+        terminal_ipc::named::{PromptDevices, PromptDevicesReply},
+    };
+
+    let name = format!("{MODULE}::a_person_is_told_which_bots_decide_and_which_cannot");
+    if isolated(&name).is_some() {
+        return;
+    }
+    let (host, submit, _) = fixture();
+    let _broker = crate::host::automations::start(&host).unwrap();
+    let here = Linked::new(host, submit).here;
+    let ask = |request| {
+        let reply = crate::host::client::ask_fixture(&here.host, 72, PromptDevices(request));
+        reply.map(|PromptDevicesReply(reply)| reply)
+    };
+    let choose = |automation, every| Request::Choose {
+        automation,
+        every,
+        devices: Vec::new(),
+        again: Vec::new(),
+    };
+
+    let mut definition = {
+        let registry = here.registry.lock().unwrap();
+        registry.automation(here.by.id).unwrap().definition
+    };
+    definition.when = When::PermissionPrompt {
+        scope: PromptScope::Project,
+    };
+    let narrow = crate::host::automations::service::create(&here.host, definition).unwrap();
+    for (automation, why) in [
+        (Uuid::from_u128(9), crate::automations::NOT_FOUND),
+        (narrow.id, "of every project"),
+    ] {
+        for request in [Request::Read { automation }, choose(automation, false)] {
+            let error = ask(request).unwrap_err();
+            assert!(error.message.contains(why), "{}", error.message);
+        }
+    }
+
+    ask(choose(here.by.id, true)).unwrap();
+    let linked = || {
+        let device = DEVICE.into();
+        let Ok(Reply::Linked(linked)) = ask(Request::Linked { device }) else {
+            panic!("it wasn't told of the link");
+        };
+        assert!(linked.confirmed);
+        assert_eq!(linked.automations.len(), 1);
+        linked.paused
+    };
+    assert!(!linked());
+    let now = super::super::now().unwrap();
+    let mut registry = here.registry.lock().unwrap();
+    registry
+        .set_event_automation_enabled(here.by.id, here.by.revision, false, true, now)
+        .unwrap();
+    drop(registry);
+    assert!(linked());
 }

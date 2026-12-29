@@ -159,6 +159,7 @@ impl Offers {
     /// the one before. One that takes longer than `within` has expired by then,
     /// and its session refuses it.
     fn until_handed_over(&self, peer: Uuid, within: Duration) {
+        let end = Instant::now() + within;
         if let Some(early) =
             (self.started.get()).and_then(|started| within.checked_sub(started.elapsed()))
         {
@@ -166,7 +167,8 @@ impl Offers {
         }
         let handing = self.handing.lock().unwrap_or_else(|p| p.into_inner());
         let busy = |handing: &mut BTreeMap<Uuid, usize>| handing.contains_key(&peer);
-        drop(self.handed.wait_timeout_while(handing, within, busy));
+        let left = end.saturating_duration_since(Instant::now());
+        drop(self.handed.wait_timeout_while(handing, left, busy));
     }
 
     /// Keeps what an earlier daemon settled from being forgotten before every
