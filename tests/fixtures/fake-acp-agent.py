@@ -303,12 +303,30 @@ MUSE_LEVELS = {
 # Muse names a new session with two random words before it is asked anything.
 MUSE_NAMES = ["cyan-wezen", "quiet-heron", "weathered-planetesimal"]
 # The agent's own commands, then the skills it can be asked for, which ACP
-# lists alike: Antigravity 1.5.30 lists its commands first, Muse 1.4.24 marks
-# those taking an argument with an input hint.
-COMMANDS = [
-    {"name": "compact", "description": "Summarize the conversation to free context"},
-    {"name": "review", "description": "Review the current changes",
-     "input": {"hint": "what to review"}},
+# lists alike: Antigravity lists its commands first, Muse 1.4.24 marks those
+# taking an argument with an input hint. Antigravity's are 1.6.4's.
+OWN_COMMANDS = {
+    "agy": [
+        {"name": "goal", "description": "Run until the specified goal is completely finished."},
+        {"name": "compact", "description": "Summarize the conversation to free context"},
+        {"name": "schedule",
+         "description": "Run an instruction on a recurring schedule or as a one-time timer."},
+        {"name": "browser", "description": "Invoke a browser agent for web tasks."},
+        {"name": "plan", "description": "Plan carefully before executing a task."},
+        {"name": "grill-me", "description": "Interview me to align on a plan."},
+        {"name": "teamwork",
+         "description": "Invoke a team of agents to autonomously tackle large projects."},
+        {"name": "boost",
+         "description": "Invoke the Boost multi-agent orchestrator for complex tasks."},
+        {"name": "usage", "description": "Show session token usage and account quota"},
+    ],
+    "muse": [
+        {"name": "compact", "description": "Summarize the conversation to free context"},
+        {"name": "review", "description": "Review the current changes",
+         "input": {"hint": "what to review"}},
+    ],
+}
+COMMANDS = OWN_COMMANDS["muse" if SHAPE == "muse" else "agy"] + [
     {"name": "commits", "description": "Create Conventional Commit commit(s) from all current changes."},
     {"name": "solve-task", "description": "Solve a discrete ticket."},
     {"name": "writing-copy", "description": "Use when writing prose that people will read."},

@@ -55,6 +55,27 @@ fn discover_draft_skills(launch: chat::Launch, refresh: bool) -> Option<Vec<chat
     }
 }
 
+/// The commands a conversation launched as `launch` could begin with, or
+/// `None` where its device gave no answer. It blocks.
+fn discover_draft_commands(launch: &chat::Launch) -> Option<Vec<chat::SlashCommand>> {
+    use chat::draft_commands::{Place, Store};
+    let Some(place) = Place::of(launch) else {
+        return Some(Vec::new());
+    };
+    if !crate::device::is_remote() {
+        return Some(Store::installation()?.offered(&place));
+    }
+    // Every draft asks as the window opens, most of them the same.
+    static ASKED: SharedReads<Place, Option<Vec<chat::SlashCommand>>> = SharedReads::new();
+    let question = place.clone();
+    ASKED.ask(question, || {
+        crate::device_service::draft_commands(place).unwrap_or_else(|error| {
+            tracing::warn!(%error, "the device's chat commands could not be read");
+            None
+        })
+    })
+}
+
 /// The model and effort `defaults` start `provider` on, unless a launch in
 /// this window has refused that model since.
 fn remembered_model<'a>(
@@ -825,6 +846,7 @@ impl Cagents {
         let mut snapshot = draft_snapshot(provider, models, model.clone(), reasoning.clone());
         if moved.is_none() {
             snapshot.skills.clone_from(&runtime.snapshot.skills);
+            snapshot.commands.clone_from(&runtime.snapshot.commands);
             snapshot
                 .permission_mode
                 .clone_from(&runtime.snapshot.permission_mode);
@@ -3198,6 +3220,7 @@ impl Cagents {
             self.load_draft_permission(target),
             self.load_configured_model(target),
             self.load_draft_skills(target),
+            self.load_draft_commands(target),
             self.load_draft_models(target, false),
         ])
     }
@@ -3457,6 +3480,26 @@ impl Cagents {
                 .ok()
                 .flatten();
             Message::ChatUi(Action::DraftSkills(target, launch, skills))
+        })
+    }
+
+    /// Reads what the draft's provider last listed as its commands, as
+    /// [`Self::load_draft_skills`] reads its skills.
+    fn load_draft_commands(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_card_runtime_mut(target) else {
+            return Task::none();
+        };
+        if !runtime.is_draft() {
+            return Task::none();
+        }
+        let launch = runtime.session.launch.clone();
+        cosmic::task::future(async move {
+            let source = launch.clone();
+            let commands = tokio::task::spawn_blocking(move || discover_draft_commands(&source))
+                .await
+                .ok()
+                .flatten();
+            Message::ChatUi(Action::DraftCommands(target, launch, commands))
         })
     }
 

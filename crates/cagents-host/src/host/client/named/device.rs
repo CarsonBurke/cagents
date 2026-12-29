@@ -382,6 +382,26 @@ pub(super) fn receive_terminal_file(
     reply::<TerminalFilePart>(frame, proof, staged, Vec::new())
 }
 
+pub(super) fn draft_commands(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::chat::draft_commands::{Request, Store};
+    let Request(place) = payload::<Request>(frame)?;
+    // It says no more of this computer than where its folders are.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::DeviceOperation {
+            operation: device_service::Operation::Home,
+        },
+    )?;
+    let offered = Store::installation().map_or_else(Vec::new, |store| store.offered(&place));
+    reply::<Request>(frame, proof, offered, Vec::new())
+}
+
 pub(super) fn read_stored_image(
     host: &SharedHost,
     client_id: ClientId,

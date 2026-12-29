@@ -829,7 +829,7 @@ impl Codex {
                         step.events
                             .push(Event::ProviderTitleCleared { id: id.into() });
                     }
-                    let commands = self.direct_input.then(goal::listed);
+                    let commands = self.direct_input.then(chat::draft_commands::codex_goal);
                     step.events
                         .push(Event::Commands(commands.into_iter().collect()));
                     self.model_events(&mut step);

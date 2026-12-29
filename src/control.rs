@@ -4277,6 +4277,18 @@ impl ControlClient {
         self.request_named(request)
     }
 
+    /// The commands a new chat at `place` offers before it starts, or `None`
+    /// from a daemon that predates the question.
+    pub fn draft_commands(
+        &mut self,
+        place: crate::chat::draft_commands::Place,
+    ) -> Result<Option<Vec<crate::chat::SlashCommand>>, ControlError> {
+        self.request_named_until(
+            crate::chat::draft_commands::Request(place),
+            Instant::now() + DEVICE_OPERATION_DEADLINE,
+        )
+    }
+
     /// A part of the device's stored image, or why its store has none;
     /// `None` from a daemon that predates the question.
     pub fn read_image_asset(

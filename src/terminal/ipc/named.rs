@@ -6746,6 +6746,63 @@ mod tests {
     }
 
     #[test]
+    fn device_draft_commands_frames_match_the_recording() {
+        use crate::chat::draft_commands::{Place, Request};
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/device.draft_commands.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 332;
+        let request = Request(Place {
+            provider: crate::agent::Provider::Antigravity,
+            account: "/home/a/.gemini/antigravity-cli".into(),
+            folder: "/work".into(),
+        });
+        let response: <Request as Operation>::Reply = vec![crate::chat::SlashCommand {
+            name: "teamwork".into(),
+            description: "Invoke a team".into(),
+        }];
+        for (name, envelope) in [
+            (
+                "request",
+                NamedEnvelope::new(version, 41, proof.clone(), feature, &request).unwrap(),
+            ),
+            (
+                "response",
+                NamedEnvelope::new(version, 41, proof.clone(), feature, &response).unwrap(),
+            ),
+        ] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
+            let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
+            else {
+                panic!("expected a named frame");
+            };
+            assert_eq!(decoded.capability(), Some(feature));
+            if name == "request" {
+                assert_eq!(decoded.decode_payload::<Request>().unwrap(), request);
+            } else {
+                assert_eq!(
+                    decoded
+                        .decode_payload::<<Request as Operation>::Reply>()
+                        .unwrap(),
+                    response
+                );
+            }
+        }
+    }
+
+    #[test]
     fn device_stored_image_frames_match_the_recording() {
         use crate::chat::attachment_assets::{ReadError, ReadErrorKind};
         use crate::device_service::stored_image::Request;

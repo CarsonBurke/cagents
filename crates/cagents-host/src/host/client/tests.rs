@@ -7149,6 +7149,29 @@ fn device_terminal_recovery_returns_none_for_verified_closed_receipt_on_automati
 }
 
 #[test]
+fn a_device_says_what_a_new_chat_there_offers() {
+    use crate::{chat::draft_commands::Place, control::ControlClient};
+
+    let (_proof, host) = panic_test_host("device-draft-commands");
+    let (client, peer) = UnixStream::pair().unwrap();
+    let daemon = thread::spawn(move || serve(peer, 1, host));
+    let mut client = ControlClient::from_stream(client).unwrap();
+    // No chat has run there, so it offers the provider's own.
+    let offered = client
+        .draft_commands(Place {
+            provider: crate::agent::Provider::Antigravity,
+            account: "/nowhere/account".into(),
+            folder: "/nowhere/project".into(),
+        })
+        .unwrap()
+        .expect("the daemon knows the question");
+    assert!(offered.iter().any(|command| command.name == "teamwork"));
+    assert!(offered.iter().all(|command| command.name != "compact"));
+    drop(client);
+    daemon.join().unwrap();
+}
+
+#[test]
 fn a_device_reads_its_stored_image_in_parts_and_says_which_refusal_kept_one() {
     use crate::{
         chat::attachment_assets::ReadErrorKind,

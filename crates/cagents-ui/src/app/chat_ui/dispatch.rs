@@ -1031,7 +1031,21 @@ impl Cagents {
                     && draft_choice::same_launch(&runtime.session.launch, &launch)
                     && let Some(skills) = skills
                 {
-                    Arc::make_mut(&mut runtime.snapshot).skills = skills;
+                    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+                    snapshot.skills = skills;
+                    leave_commands_to_skills(snapshot);
+                    runtime.completion.restart(true);
+                }
+            }
+            Action::DraftCommands(target, launch, commands) => {
+                if let Some(runtime) = self.chat_card_runtime_mut(target)
+                    && runtime.is_draft()
+                    && draft_choice::same_launch(&runtime.session.launch, &launch)
+                    && let Some(commands) = commands
+                {
+                    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+                    snapshot.commands = commands;
+                    leave_commands_to_skills(snapshot);
                     runtime.completion.restart(true);
                 }
             }
@@ -5486,4 +5500,18 @@ fn colour_detail(
         .unwrap_or_else(|_| Arc::from([]));
         Message::ChatUi(Action::DetailColoured(target, key, coloured))
     })
+}
+
+/// Lists a draft's skill once where its provider last listed a command by the
+/// same name, since the skill is there to be run now.
+fn leave_commands_to_skills(snapshot: &mut Snapshot) {
+    let skills = &snapshot.skills;
+    snapshot.commands.retain(|command| {
+        !skills.iter().any(|skill| {
+            skill
+                .invocation
+                .strip_prefix(chat::compose::COMMAND_SIGIL)
+                .is_some_and(|name| command.named(name))
+        })
+    });
 }

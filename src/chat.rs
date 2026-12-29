@@ -77,6 +77,7 @@ pub const NATIVE_HOLDER_START_IO_TIMEOUT: std::time::Duration = std::time::Durat
 ))]
 pub mod client;
 mod continuity;
+pub mod draft_commands;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod skills;
 #[allow(unused_imports)]

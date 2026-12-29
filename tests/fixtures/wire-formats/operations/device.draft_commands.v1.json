@@ -1,0 +1,71 @@
+{
+  "client": {
+    "Container": "cagents::chat::draft_commands::Request"
+  },
+  "server": {
+    "Seq": {
+      "Container": "cagents::chat::SlashCommand"
+    }
+  },
+  "containers": {
+    "cagents::agent::Provider": {
+      "Enum": [
+        [
+          "Omp",
+          "Unit"
+        ],
+        [
+          "Claude",
+          "Unit"
+        ],
+        [
+          "Codex",
+          "Unit"
+        ],
+        [
+          "Antigravity",
+          "Unit"
+        ],
+        [
+          "Muse",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::SlashCommand": {
+      "Struct": [
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::draft_commands::Place": {
+      "Struct": [
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "account",
+          "Str"
+        ],
+        [
+          "folder",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::draft_commands::Request": {
+      "Newtype": {
+        "Container": "cagents::chat::draft_commands::Place"
+      }
+    }
+  }
+}

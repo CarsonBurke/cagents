@@ -47,6 +47,7 @@ pub use delivery::{
 mod actor;
 mod execution;
 mod handle;
+mod listed_commands;
 mod local_handle;
 mod process;
 pub(super) use execution::STDERR_KEPT;
@@ -1495,6 +1496,7 @@ struct Actor {
     /// The fork last published with [`Update::ForkMade`].
     published_fork: Option<super::ForkMade>,
     published_error: Option<String>,
+    listed_commands: listed_commands::ListedCommands,
     last_present: Instant,
     /// Whether [`READ_ON_SLICE`] ended before the pages did, so that the next
     /// pass comes at once.

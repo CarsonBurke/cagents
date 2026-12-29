@@ -105,7 +105,6 @@ pub(super) fn data_root(launch: &LaunchRecipe, home: &Path) -> Option<PathBuf> {
     storage_root(launch, home, "XDG_DATA_HOME")
 }
 
-#[cfg(any(feature = "ui", feature = "host"))]
 pub(super) fn config_root(launch: &LaunchRecipe, home: &Path) -> Option<PathBuf> {
     storage_root(launch, home, "XDG_CONFIG_HOME")
 }
