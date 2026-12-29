@@ -372,6 +372,9 @@ internal class NewWorkRun(
     /** The choice whose list is open in the sheet's place: across a rotation, but not the app being ended. */
     var picking by mutableStateOf<Picking?>(null)
 
+    /** The message as it stood when a start last failed. */
+    private var failedWith by mutableStateOf<String?>(null)
+
     private val _progress = MutableStateFlow(
         StartProgress(
             // Ended mid-start, the app never heard how it went.
@@ -408,6 +411,7 @@ internal class NewWorkRun(
         if (finished?.sent(text, kept.images, kept.files.map(drafts::outgoing)) == true) {
             sent()
         } else {
+            if (_progress.value.error != null) failedWith = text
             input = TextFieldValue(text, TextRange(text.length))
             attached.restore(kept)
         }
@@ -420,6 +424,13 @@ internal class NewWorkRun(
 
     /** Whether the message can change: it is fixed only once the agent may have been asked for with it. */
     fun writable(at: StartProgress): Boolean = !at.busy && (!at.memory.agentUnsure || lacksPrompt(at))
+
+    /**
+     * Whether commands and skills are offered as the message is written. Not
+     * for one that just failed to start a chat, until it is edited: on a small
+     * phone they would cover why, and Try again.
+     */
+    fun suggests(at: StartProgress): Boolean = writable(at) && (at.error == null || prompt != failedWith)
 
     /**
      * Whether the message waits for its photos and files to be removed, being
@@ -499,6 +510,7 @@ internal class NewWorkRun(
     private suspend fun failed(error: String) {
         // Kept first: once the sheet can close, nothing of it is written after it is forgotten.
         keep(starter.memory, error)
+        failedWith = prompt
         _progress.value = StartProgress(error = error, memory = starter.memory)
     }
 
@@ -883,8 +895,9 @@ internal fun NewWorkSheet(
     val lacksPrompt = run.lacksPrompt(progress)
     val writable = run.writable(progress)
     val loadedCommand = run.waitsForFiles(progress, catalog, runsCommands)
-    val offered = remember(prompt, catalog, runsCommands, writable) {
-        if (writable) suggestions(prompt, catalog, controls = null, commands = runsCommands) else emptyList()
+    val suggests = run.suggests(progress)
+    val offered = remember(prompt, catalog, runsCommands, suggests) {
+        if (suggests) suggestions(prompt, catalog, controls = null, commands = runsCommands) else emptyList()
     }
     // What the message opened with where it was chosen may not be here. The list is a guess, so that only says so.
     val listed = remember(catalog, runsCommands) { suggestions("/", catalog, controls = null, commands = runsCommands) }

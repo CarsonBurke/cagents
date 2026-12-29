@@ -2061,7 +2061,7 @@ pub(super) fn submission(
                         "Manage permissions from the chat's settings or on the computer."
                     }
                     Unsendable::CommandWithAttachments | Unsendable::CompactWithAttachments => {
-                        "Send photos and files with a message, not a command."
+                        "Commands can't take photos or files. Remove them to send."
                     }
                 },
             )
