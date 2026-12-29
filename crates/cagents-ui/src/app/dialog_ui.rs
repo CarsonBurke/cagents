@@ -2,7 +2,8 @@ use super::*;
 
 pub(crate) use crate::dialog_ui::{
     MAX_HEIGHT, closing_actions, confirmation_actions, confirmation_actions_beside,
-    scrolled_region, scrolling_surface_with_actions, scrolling_with_actions, surface,
+    scrolled_region, scrolling_surface_with_actions, scrolling_with_actions,
+    scrolling_with_actions_at_bottom, surface,
 };
 
 pub(crate) use crate::question::{

@@ -85,7 +85,16 @@ pub fn control_bounds<Message>(
     element: Element<'_, Message>,
     width: f32,
 ) -> Vec<(String, cosmic::iced::Rectangle)> {
-    named_controls(element, width)
+    control_bounds_in(element, tall(width))
+}
+
+/// [`control_bounds`] in a window of `size`, whose height can be too short
+/// for the view.
+pub fn control_bounds_in<Message>(
+    element: Element<'_, Message>,
+    size: Size,
+) -> Vec<(String, Rectangle)> {
+    named_controls(element, size)
         .into_iter()
         .map(|control| (control.name, control.bounds))
         .collect()
@@ -135,6 +144,11 @@ pub fn press_field_end<'a, Message: 'a>(
     messages
 }
 
+/// A pane `width` wide with room for any view's height.
+fn tall(width: f32) -> Size {
+    Size::new(width, 2000.0)
+}
+
 struct NamedControl {
     name: String,
     bounds: Rectangle,
@@ -142,14 +156,14 @@ struct NamedControl {
     field: bool,
 }
 
-fn named_controls<Message>(mut element: Element<'_, Message>, width: f32) -> Vec<NamedControl> {
+fn named_controls<Message>(mut element: Element<'_, Message>, size: Size) -> Vec<NamedControl> {
     use iced_accessibility::accesskit::Role;
     let renderer = headless_renderer();
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(width, 2000.0)),
+        &layout::Limits::new(Size::ZERO, size),
     );
     let nodes =
         element
@@ -205,8 +219,8 @@ pub fn assert_controls_whole_at<'a, Message: 'a>(
     widths: &[f32],
 ) -> Vec<String> {
     for width in widths {
-        let whole = named_controls(view(*width), wide);
-        let laid = named_controls(view(*width), *width);
+        let whole = named_controls(view(*width), tall(wide));
+        let laid = named_controls(view(*width), tall(*width));
         for (index, NamedControl { name, bounds, .. }) in laid.iter().enumerate() {
             for other in &laid[index + 1..] {
                 let overlap = bounds
@@ -242,7 +256,7 @@ pub fn assert_controls_whole_at<'a, Message: 'a>(
             );
         }
     }
-    names_of(&named_controls(view(wide), wide))
+    names_of(&named_controls(view(wide), tall(wide)))
 }
 
 fn names_of(controls: &[NamedControl]) -> Vec<String> {

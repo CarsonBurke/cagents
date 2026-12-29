@@ -23,6 +23,10 @@ const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
 /// can't take the window yet.
 const WAKING_TRIES: u8 = 3;
 
+/// The window's size as it opens, and the least it can be given.
+const SIZE: iced::Size = iced::Size::new(640.0, 340.0);
+const SMALLEST: iced::Size = iced::Size::new(480.0, 300.0);
+
 /// What a look found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
@@ -117,6 +121,9 @@ struct Reconnect {
     cancel: Cancel,
     /// Closing waits for the update to be cancelled.
     closing: bool,
+    /// Asked to close while that would lose how it ends; the next close
+    /// leaves.
+    asked_to_leave: bool,
     /// The window is closed, so an answer still on its way means nothing.
     left: bool,
     /// Let go with the screen: the process can outlast it by as long as a
@@ -262,10 +269,10 @@ impl Reconnect {
         self.committed() || matches!(self.phase, Phase::Checking)
     }
 
-    /// Closing cancels an update first, so it waits for one that can't be
-    /// cancelled. One that is only watched goes on without this screen, as
+    /// Whether closing loses nothing. It cancels an update first where it
+    /// still can. One that is only watched goes on without this screen, as
     /// does a cancellation, which can take a while, when closed again.
-    fn can_close(&self) -> bool {
+    fn closes_at_once(&self) -> bool {
         !self.opening_here
             && (!self.updating()
                 || matches!(
@@ -274,28 +281,40 @@ impl Reconnect {
                 ))
     }
 
-    /// Why the window can't close yet, where it can't. A close asked of the
-    /// title bar or the desktop has no disabled button to show it.
-    fn stays_open(&self) -> Option<String> {
-        if self.can_close() {
+    /// What the window waits for, where closing would lose how that ends. It
+    /// can take hours if the device or the command hangs, so a second close
+    /// leaves, and once asked to close this says so. Neither the device's
+    /// update nor the command that opens this computer's window ends with
+    /// this one.
+    fn waits_for(&self) -> Option<String> {
+        if self.closes_at_once() {
             return None;
         }
-        Some(match &self.phase {
-            _ if self.opening_here => {
-                "Opening on this computer… This window closes once it has opened.".into()
-            }
-            phase => format!(
-                "{} is finishing the {}. This window can close when it's done.",
-                self.request.device,
-                match phase {
-                    Phase::Needs {
-                        need: Need::Install,
-                        ..
-                    } => "installation",
-                    _ => "update",
-                }
+        // The card says how the update is going, which this can't know better
+        // once the link is lost.
+        let (wait, then) = match &self.phase {
+            _ if self.opening_here => (
+                "Opening on this computer…",
+                "This window closes once it has opened.",
             ),
-        })
+            Phase::Needs {
+                need: Need::Install,
+                ..
+            } => (
+                "Waiting for the installation to end.",
+                "This window will show how it went.",
+            ),
+            _ => (
+                "Waiting for the update to end.",
+                "This window will show how it went.",
+            ),
+        };
+        let then = if self.asked_to_leave {
+            "Close again to leave without stopping it."
+        } else {
+            then
+        };
+        Some(format!("{wait} {then}"))
     }
 
     /// Closes the window, which ends the process once a check or a connection
@@ -357,6 +376,7 @@ impl cosmic::Application for Reconnect {
             unrelated: false,
             cancel: Cancel::default(),
             closing: false,
+            asked_to_leave: false,
             left: false,
             _held: held,
             opening_here: false,
@@ -508,7 +528,7 @@ impl cosmic::Application for Reconnect {
             }
             ReconnectMessage::UpdateCommitted => {
                 self.cancel.withdraw();
-                self.closing = false;
+                self.asked_to_leave = std::mem::take(&mut self.closing);
                 Task::none()
             }
             ReconnectMessage::UpdateCancelled(message) => {
@@ -547,6 +567,7 @@ impl cosmic::Application for Reconnect {
                     return Task::none();
                 }
                 self.opening_here = true;
+                self.asked_to_leave = false;
                 self.notice = None;
                 let Request { device, slot, .. } = self.request.clone();
                 cosmic::task::future(async move {
@@ -556,12 +577,16 @@ impl cosmic::Application for Reconnect {
                     ReconnectMessage::OpenedHere(result)
                 })
             }
-            ReconnectMessage::Close if !self.can_close() => Task::none(),
+            ReconnectMessage::Close if !self.closes_at_once() && !self.asked_to_leave => {
+                self.asked_to_leave = true;
+                Task::none()
+            }
             ReconnectMessage::CopyCommand(command) => {
                 iced::clipboard::write(command).map(cosmic::Action::App)
             }
             ReconnectMessage::Close
-                if self.updating()
+                if self.closes_at_once()
+                    && self.updating()
                     && !self.closing
                     && self.cancel.stage() != CancelStage::Watching =>
             {
@@ -612,6 +637,10 @@ impl cosmic::Application for Reconnect {
         };
         let mut rows: Vec<Element<'_, ReconnectMessage>> = Vec::new();
         let mut retry = false;
+        let mut notice = self
+            .notice
+            .as_ref()
+            .map(|notice| design::caption(notice.clone()).into());
         match &self.phase {
             Phase::Checking => {
                 rows.push(waiting(format!("Checking {device}…")));
@@ -666,6 +695,9 @@ impl cosmic::Application for Reconnect {
                 // device or this computer, and then tried again.
                 retry = blocked.is_some() || !need.sendable();
                 rows.push(design::title(self.failed_title()).into());
+                // Above the card, which fills the smallest window: an error
+                // below it would take scrolling to find.
+                rows.extend(notice.take());
                 rows.push(strip(
                     device,
                     need,
@@ -677,11 +709,15 @@ impl cosmic::Application for Reconnect {
                 ));
             }
         }
-        // In place of the note on what runs there: the window has no room for
-        // both above its buttons.
-        if let Some(why) = self.stays_open() {
-            rows.push(design::caption(why).into());
-        } else if hosts_work {
+        rows.extend(notice);
+        if matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })
+            && let Some(tried) = self.tried_again()
+        {
+            rows.push(design::caption(tried).into());
+        }
+        let waits_for = self.waits_for();
+        // What the window waits for matters more, and leaves little room.
+        if hosts_work && waits_for.is_none() {
             // Linux ends them soon after the last sign-out, unless told to let
             // the account's programs run on.
             rows.push(
@@ -690,14 +726,6 @@ impl cosmic::Application for Reconnect {
                 ))
                 .into(),
             );
-        }
-        if matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })
-            && let Some(tried) = self.tried_again()
-        {
-            rows.push(design::caption(tried).into());
-        }
-        if let Some(notice) = &self.notice {
-            rows.push(design::caption(notice.clone()).into());
         }
         let mut actions: Vec<Element<'_, ReconnectMessage>> = Vec::new();
         if retry {
@@ -715,16 +743,25 @@ impl cosmic::Application for Reconnect {
         );
         actions.push(
             crate::ui_controls::button::secondary("Close")
-                .on_press_maybe(self.can_close().then_some(ReconnectMessage::Close))
+                .on_press(ReconnectMessage::Close)
                 .into(),
         );
-        rows.push(iced::widget::Space::new().height(Length::Fill).into());
-        rows.push(widget::row::with_children(actions).spacing(space::S).into());
-        widget::container(widget::column::with_children(rows).spacing(space::L))
-            .padding(space::XL)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        // The window is small and a failure reports what the device or the
+        // command said, so the text scrolls and the buttons stay in reach.
+        let footer = widget::column::with_capacity(2)
+            .push_maybe(waits_for.map(design::caption))
+            .push(widget::row::with_children(actions).spacing(space::S))
+            .spacing(space::M);
+        widget::container(super::dialog_ui::scrolling_with_actions_at_bottom(
+            widget::column::with_children(rows).spacing(space::L),
+            footer,
+            Padding::ZERO.bottom(space::M),
+            design::base,
+        ))
+        .padding(space::XL)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 }
 
@@ -753,8 +790,8 @@ pub fn run_device_reconnect(request: Request) -> Result<(), Box<dyn std::error::
     iced::daemon(
         move || {
             let (window, open) = window::open(window::Settings {
-                size: iced::Size::new(640.0, 340.0),
-                min_size: Some(iced::Size::new(480.0, 300.0)),
+                size: SIZE,
+                min_size: Some(SMALLEST),
                 exit_on_close_request: false,
                 icon: Some(application_window_icon()),
                 // It stands in for the window it reopens, under the same
@@ -815,6 +852,7 @@ mod tests {
             unrelated: false,
             cancel: Cancel::default(),
             closing: false,
+            asked_to_leave: false,
             left: false,
             _held: None,
             opening_here: false,
@@ -1125,13 +1163,13 @@ mod tests {
         drop(screen.update(ReconnectMessage::StartUpdate));
         assert_eq!(screen.retries, 0);
         assert!(matches!(screen.phase, Phase::Needs { status: None, .. }));
-        assert!(!screen.can_close());
+        assert!(!screen.closes_at_once());
 
         drop(screen.update(ReconnectMessage::OpenedHere(Err(
             "Local launch refused".into(),
         ))));
         assert_eq!(screen.notice.as_deref(), Some("Local launch refused"));
-        assert!(screen.can_close());
+        assert!(screen.closes_at_once());
         assert!(!screen.busy());
         drop(screen.update(ReconnectMessage::OpenHere));
         assert!(screen.opening_here);
@@ -1212,26 +1250,26 @@ mod tests {
             }
         ));
         assert_eq!(screen.notice.as_deref(), Some("Update cancelled."));
-        assert!(screen.can_close());
+        assert!(screen.closes_at_once());
     }
 
     /// Close works for as long as Cancel does, and cancels first.
     #[test]
     fn closing_cancels_the_update_until_the_device_takes_over() {
         let mut screen = updating(Cancel::of(None));
-        assert!(screen.can_close());
+        assert!(screen.closes_at_once());
         let _ = screen.update(ReconnectMessage::Close);
         assert!(screen.closing);
         assert_eq!(screen.cancel.stage(), CancelStage::Asked);
         // Pressed again, it would leave at once: the CLI cancels without it.
-        assert!(screen.can_close());
+        assert!(screen.closes_at_once());
         // The device took over first: the screen stays to say how that ends.
         let _ = screen.update(ReconnectMessage::UpdateCommitted);
         assert_eq!(screen.cancel.stage(), CancelStage::TooLate);
         assert!(!screen.closing);
-        assert!(!screen.can_close());
-        let _ = screen.update(ReconnectMessage::Close);
+        assert!(!screen.closes_at_once());
         assert!(screen.updating());
+        assert!(!screen.left);
         let _ = screen.update(ReconnectMessage::UpdateFinished(Ok(Success {
             unchanged: false,
             note: None,
@@ -1239,7 +1277,7 @@ mod tests {
         assert!(matches!(screen.phase, Phase::Connecting));
 
         // One this screen only watches goes on without it.
-        assert!(updating(Cancel::default()).can_close());
+        assert!(updating(Cancel::default()).closes_at_once());
     }
 
     /// The Close button, the title bar's X, and a close libcosmic hears of.
@@ -1267,7 +1305,7 @@ mod tests {
                 screen(Phase::Failed("could not connect".into())),
                 updating(Cancel::default()),
             ] {
-                assert_eq!(screen.stays_open(), None);
+                assert_eq!(screen.waits_for(), None);
                 assert_eq!(close(&mut screen).units(), 1);
                 assert!(screen.left);
                 // The device answers after the window closed.
@@ -1298,33 +1336,119 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_close_stays_and_says_why_once_leaving_would_lose_the_result() {
-        for close in closes() {
-            let mut taken_over = updating(Cancel::of(None));
-            let _ = taken_over.update(ReconnectMessage::UpdateCommitted);
-            assert_eq!(close(&mut taken_over).units(), 0);
-            assert!(!taken_over.left);
-            assert_eq!(
-                taken_over.stays_open().as_deref(),
-                Some("build-host is finishing the update. This window can close when it's done.")
-            );
-            let _ = taken_over.update(ReconnectMessage::UpdateFinished(Err(Failure {
-                error: "The update failed".into(),
-                report: None,
-                unsettled: None,
-            })));
-            assert_eq!(taken_over.stays_open(), None);
+    fn taken_over() -> Reconnect {
+        let mut screen = updating(Cancel::of(None));
+        let _ = screen.update(ReconnectMessage::UpdateCommitted);
+        screen
+    }
 
-            let mut opening = screen(Phase::Failed("could not connect".into()));
-            opening.opening_here = true;
-            assert_eq!(close(&mut opening).units(), 0);
-            assert!(!opening.left);
-            assert!(
-                opening
-                    .stays_open()
-                    .is_some_and(|why| why.starts_with("Opening on this computer"))
-            );
+    fn opening_here() -> Reconnect {
+        let mut screen = screen(Phase::Failed("could not connect".into()));
+        let _unpolled = screen.update(ReconnectMessage::OpenHere);
+        screen
+    }
+
+    /// Leaving would lose how it ends, so the first close only says so.
+    #[test]
+    fn every_close_waits_once_for_what_it_cannot_stop_and_then_leaves() {
+        for close in closes() {
+            for (busy, wait, then) in [
+                (
+                    taken_over as fn() -> Reconnect,
+                    "Waiting for the update to end.",
+                    "This window will show how it went.",
+                ),
+                (
+                    opening_here,
+                    "Opening on this computer…",
+                    "This window closes once it has opened.",
+                ),
+            ] {
+                let mut screen = busy();
+                assert_eq!(screen.waits_for(), Some(format!("{wait} {then}")));
+                assert_eq!(close(&mut screen).units(), 0);
+                assert!(!screen.left);
+                assert_eq!(
+                    screen.waits_for(),
+                    Some(format!("{wait} Close again to leave without stopping it."))
+                );
+                assert_eq!(close(&mut screen).units(), 1);
+                assert!(screen.left);
+            }
+        }
+    }
+
+    /// One who stays after the first close sees the result.
+    #[test]
+    fn a_failure_after_the_first_close_shows_and_the_next_wait_starts_afresh() {
+        let mut screen = taken_over();
+        let _ = screen.update(ReconnectMessage::Close);
+        let _ = screen.update(ReconnectMessage::UpdateFinished(Err(Failure {
+            error: "The update failed".into(),
+            report: None,
+            unsettled: None,
+        })));
+        assert!(!screen.left);
+        assert_eq!(screen.waits_for(), None);
+        let _unpolled = screen.update(ReconnectMessage::OpenHere);
+        assert_eq!(screen.update(ReconnectMessage::Close).units(), 0);
+        let _ = screen.update(ReconnectMessage::OpenedHere(
+            Err("No window opened.".into()),
+        ));
+        assert!(!screen.left);
+        assert_eq!(screen.notice.as_deref(), Some("No window opened."));
+    }
+
+    /// One already asked to close, when the update could still be cancelled,
+    /// needs asking only once more.
+    #[test]
+    fn a_close_that_came_too_late_to_cancel_counts_as_the_first() {
+        let mut screen = updating(Cancel::of(None));
+        let _ = screen.update(ReconnectMessage::Close);
+        let _ = screen.update(ReconnectMessage::UpdateCommitted);
+        assert!(!screen.left);
+        assert!(
+            screen
+                .waits_for()
+                .is_some_and(|text| text.ends_with("Close again to leave without stopping it."))
+        );
+        assert_eq!(screen.update(ReconnectMessage::Close).units(), 1);
+        assert!(screen.left);
+    }
+
+    /// However long the text above them, at the window's own size and its
+    /// smallest.
+    #[test]
+    fn the_buttons_stay_whole_at_the_bottom() {
+        let mut long = screen(Phase::Needs {
+            need: Need::Update(Some(3)),
+            blocked: None,
+            status: None,
+        });
+        long.notice = Some("Could not open cagents on this computer. ".repeat(20));
+        long.retries = 2;
+        long.last_retry = Some(std::time::UNIX_EPOCH);
+        let mut waiting = taken_over();
+        let _ = waiting.update(ReconnectMessage::Close);
+        let failed = screen(Phase::Failed("could not connect".into()));
+        for size in [SIZE, SMALLEST] {
+            // Less the title bar.
+            let size = iced::Size::new(size.width, size.height - 48.0);
+            for screen in [&failed, &waiting, &long] {
+                let controls =
+                    crate::ui_controls::accessibility_probe::control_bounds_in(screen.view(), size);
+                for name in ["Open this window on this computer instead", "Close"] {
+                    let bounds = controls
+                        .iter()
+                        .find_map(|(control, bounds)| (control == name).then_some(bounds))
+                        .expect("the button is there");
+                    assert!(bounds.height >= 24.0, "{name} is cut to {bounds:?}");
+                    assert!(
+                        (bounds.y + bounds.height - (size.height - space::XL)).abs() < 0.5,
+                        "{name} is at {bounds:?} of {size:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -1345,7 +1469,7 @@ mod tests {
                 before: None,
             }),
         })));
-        assert!(screen.can_close());
+        assert!(screen.closes_at_once());
         assert!(!screen.busy());
         let _ = screen.update(ReconnectMessage::StartUpdate);
         assert!(screen.updating());
