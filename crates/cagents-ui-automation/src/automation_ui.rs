@@ -1741,13 +1741,16 @@ impl Draft {
         if target.is_none() && !self.has_own_folder() {
             return None;
         }
-        if let Some(target) = target.filter(|target| target.own.contains(&agent)) {
+        if let Some(target) = target {
+            // Unknown for a project that isn't open, which may have its own.
             let id = target.defaults.get(&agent)?;
-            let account = self.accounts.iter().find(|account| account.id == *id)?;
-            return Some(format!(
-                "Runs use {}, this project’s account.",
-                account.label
-            ));
+            if target.own.contains(&agent) {
+                let account = self.accounts.iter().find(|account| account.id == *id)?;
+                return Some(format!(
+                    "Runs use {}, this project’s account.",
+                    account.label
+                ));
+            }
         }
         let accounts: Vec<_> = self
             .accounts
@@ -1768,11 +1771,18 @@ impl Draft {
     }
 
     /// Whether its runs would use another account than the one it was opened
-    /// with, whose models may take other efforts.
+    /// with, whose models may take other efforts. A project's checkouts all
+    /// use the same ones.
     fn moved_account(&self) -> bool {
+        let project = |target: Option<usize>| {
+            target
+                .and_then(|index| self.targets.get(index))
+                .map(|target| &target.target.repository)
+        };
         self.baseline.as_ref().is_some_and(|baseline| {
             baseline.account != self.account
-                || self.account == DraftAccount::Auto && baseline.target != self.working_target()
+                || self.account == DraftAccount::Auto
+                    && project(baseline.target) != project(self.working_target())
         })
     }
 

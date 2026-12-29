@@ -351,14 +351,31 @@ impl Draft {
 
     /// The account every run on `provider` uses, when only one may.
     fn account(&self, provider: Provider) -> Option<&AccountId> {
-        only_account(self.automatic, &self.pinned, provider)
+        if self.automatic {
+            return None;
+        }
+        let mut pinned = self
+            .pinned
+            .iter()
+            .filter(|account| provider_of(account) == Some(provider));
+        pinned.next().filter(|_| pinned.next().is_none())
     }
 
-    /// Whether an agent of `provider` would run on another account than when
-    /// the form was opened.
+    /// Whether an agent of `provider` may run on other accounts than when the
+    /// form was opened. One left without any runs on none.
     fn moved_account(&self, provider: Provider) -> bool {
-        let opened = &self.baseline;
-        self.account(provider) != only_account(opened.automatic, &opened.pinned, provider)
+        let allowed = |automatic: bool, pinned: &[AccountId]| {
+            (!automatic).then(|| {
+                pinned
+                    .iter()
+                    .filter(|account| provider_of(account) == Some(provider))
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+            })
+        };
+        let now = allowed(self.automatic, &self.pinned);
+        now.as_ref().is_none_or(|accounts| !accounts.is_empty())
+            && now != allowed(self.baseline.automatic, &self.baseline.pinned)
     }
 
     /// The definition as entered, checked as far as this window can; the
@@ -1148,18 +1165,6 @@ pub fn routing_line(decision: &RoutingDecision, account: &str) -> String {
         line.push_str(model);
     }
     format!("{line} — {}", decision.reason.describe())
-}
-
-/// The one account of `provider` among those a command is limited to. `None`
-/// where cagents chooses among several.
-fn only_account(automatic: bool, pinned: &[AccountId], provider: Provider) -> Option<&AccountId> {
-    if automatic {
-        return None;
-    }
-    let mut pinned = pinned
-        .iter()
-        .filter(|account| provider_of(account) == Some(provider));
-    pinned.next().filter(|_| pinned.next().is_none())
 }
 
 /// An account as the reader named it. One this window does not list is named

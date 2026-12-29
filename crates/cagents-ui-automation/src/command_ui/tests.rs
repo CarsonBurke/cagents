@@ -664,7 +664,7 @@ fn a_command_keeps_its_saved_effort_on_the_same_accounts() {
 
     state.update(Action::VariantEffort(0, Some("max".into())));
     let error = drafted_effort(&state).unwrap_err();
-    assert!(error.contains("Listed does not offer the max"), "{error}");
+    assert!(error.contains("Listed doesn’t offer Max"), "{error}");
     state.update(Action::VariantEffort(0, Some("low".into())));
 
     // An account of another provider changes nothing for this one.
@@ -674,7 +674,11 @@ fn a_command_keeps_its_saved_effort_on_the_same_accounts() {
     assert_eq!(drafted_effort(&state), Ok(Some("low".into())));
     state.update(Action::PinAccount(account(Provider::Claude), true));
     let error = drafted_effort(&state).unwrap_err();
-    assert!(error.contains("Listed does not offer the low"), "{error}");
+    assert!(error.contains("Listed doesn’t offer Low"), "{error}");
+    // Nor do two of its accounts leave it where it was.
+    let second = "claude/6f0a5e54-6b0c-4a5c-9a7e-0f8f2f1f7a11";
+    state.update(Action::PinAccount(second.parse().unwrap(), true));
+    assert!(drafted_effort(&state).is_err());
     state.update(Action::Automatic(true));
     assert_eq!(drafted_effort(&state), Ok(Some("low".into())));
 

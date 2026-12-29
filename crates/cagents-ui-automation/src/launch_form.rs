@@ -341,8 +341,14 @@ impl ModelSelection {
         }
         match (self.listed(models), &self.effort) {
             (Some(model), Some(effort)) if !model.reasoning.contains(effort) => Err(format!(
-                "{} does not offer the {effort} reasoning effort; choose one it lists",
-                model.label
+                "{} doesn’t offer {} effort. Choose {}Default.",
+                model.label,
+                effort_label(effort),
+                if model.reasoning.is_empty() {
+                    ""
+                } else {
+                    "another, or "
+                }
             )),
             _ => Ok(()),
         }

@@ -3860,7 +3860,10 @@ fn an_effort_the_listed_model_does_not_offer_is_refused_by_name() {
     // Another effort the model lacks is refused.
     state.update(Action::Effort(Some("max".into())));
     let error = saved_effort(&state).unwrap_err();
-    assert!(error.contains("SOL does not offer the max"), "{error}");
+    assert!(
+        error.contains("SOL doesn’t offer Max effort. Choose another, or Default."),
+        "{error}"
+    );
     // A model the provider has not listed cannot be checked here.
     let (state, _) = editing(Some("unlisted"), Some("low"));
     assert_eq!(saved_effort(&state), Ok(Some("low".into())));
@@ -3911,7 +3914,7 @@ fn an_effort_kept_from_another_account_is_checked_on_the_new_one() {
     for account in [DraftAccount::Listed(1), DraftAccount::Auto] {
         state.update(Action::Agent(codex, account));
         let error = saved_effort(&state).unwrap_err();
-        assert!(error.contains("SOL does not offer the low"), "{error}");
+        assert!(error.contains("SOL doesn’t offer Low"), "{error}");
         // Its own account again keeps it.
         state.update(Action::Agent(codex, DraftAccount::Listed(0)));
         assert_eq!(saved_effort(&state), Ok(Some("low".into())));
@@ -3920,6 +3923,37 @@ fn an_effort_kept_from_another_account_is_checked_on_the_new_one() {
     state.update(Action::Agent(codex, DraftAccount::Listed(1)));
     state.update(Action::Effort(Some("medium".into())));
     assert_eq!(saved_effort(&state), Ok(Some("medium".into())));
+}
+
+/// A project's worktrees all use its accounts, so another of them is no other
+/// account. Another project may be.
+#[test]
+fn another_worktree_of_the_project_keeps_the_saved_effort() {
+    let (mut state, existing) = editing(Some("sol"), Some("xhigh"));
+    let mut selected = existing;
+    selected.definition.agent.account = None;
+    selected.definition.agent.model = Some("plain".into());
+    state.selected = Some(selected);
+    let mut targets = state.targets.clone();
+    let mut worktree = targets[0].clone();
+    worktree.target.directory.push("worktree");
+    let mut elsewhere = targets[0].clone();
+    elsewhere.target.repository.push("elsewhere");
+    elsewhere.target.directory.push("elsewhere");
+    targets.extend([worktree, elsewhere]);
+    state.set_choices(targets, state.accounts.clone(), models());
+    state.draft = None;
+    state.update(Action::Edit);
+    assert_eq!(saved_effort(&state), Ok(Some("xhigh".into())));
+    state.update(Action::Target(1));
+    assert_eq!(saved_effort(&state), Ok(Some("xhigh".into())));
+    state.update(Action::Target(2));
+    assert_eq!(
+        saved_effort(&state),
+        Err("PLAIN doesn’t offer Extra high effort. Choose Default.".into())
+    );
+    state.update(Action::Effort(None));
+    assert_eq!(saved_effort(&state), Ok(None));
 }
 
 /// Under Auto the form says which account a run uses: the project's, or the
@@ -3938,6 +3972,12 @@ fn auto_says_which_account_runs_use() {
     let mut targets = state.targets.clone();
     let mut accounts = state.accounts.clone();
     accounts[0].label = "Work".into();
+    assert_eq!(
+        says(&mut state, targets.clone(), accounts.clone()),
+        None,
+        "a project that isn't open may have an account of its own"
+    );
+    targets[0].defaults = BTreeMap::from([(Provider::Codex, accounts[0].id.clone())]);
     assert_eq!(
         says(&mut state, targets.clone(), accounts.clone()).as_deref(),
         Some("Runs use Work.")
