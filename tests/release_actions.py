@@ -594,7 +594,7 @@ printf '%s\\n' "$answer"
 
     def test_each_part_is_asked_of_both_images_and_again_only_when_no_mac_came(self):
         macos = jobs(macos_workflow())
-        self.assertEqual([name for name in macos if name != "workflow_dispatch"], ["ui", "ui-again", "core", "core-again", "outcome"])
+        self.assertEqual([name for name in macos if name != "workflow_dispatch"], ["ui", "ui-again", "core", "core-again"])
         self.assertIn("runner: [macos-15, macos-26]", macos["ui"])
         for shard in ("ui", "core"):
             for name, title in ((shard, f"{shard} on"), (f"{shard}-again", f"{shard} again on")):
@@ -602,8 +602,7 @@ printf '%s\\n' "$answer"
                     # The claim finds both jobs by these names.
                     self.assertIn(f"    name: {title} ${{{{ matrix.runner }}}}\n", macos[name])
                     self.assertIn(f"    env:\n      SHARD: {shard}\n      NAME: {title}\n", macos[name])
-                    # GitHub fails a run for a job it had no machine for.
-                    self.assertIn("    runs-on: ${{ matrix.runner }}\n    continue-on-error: true\n", macos[name])
+                    self.assertIn("    runs-on: ${{ matrix.runner }}\n", macos[name])
                     if name != "ui":
                         self.assertIn("    strategy: *images\n", macos[name])
                         self.assertIn("    outputs: *made\n    steps: *build\n", macos[name])
@@ -837,35 +836,6 @@ printf '%s\\n' "$answer"
                 else:
                     self.assertTrue(result.stdout.startswith("::warning::GitHub had no Mac to give"), result.stdout)
                     self.assertIn(f"gh workflow run release.yml -R CarsonBurke/cagents --ref main -f commit={self.COMMIT}", result.stdout)
-                # The run itself says the same.
-                for answers in ([{"jobs": listed}], ["fails", {"jobs": listed}]):
-                    result, _ = self.run_script([str(ROOT / "scripts/release-actions"), "macos-outcome", "9"], *answers, GH_TOKEN="fixture")
-                    self.assertEqual((result.returncode, f"build failed ({failed})" in result.stderr),
-                                     (1, True) if failed else (0, False), result.stderr)
-        self.assertEqual(self.run_script([str(ROOT / "scripts/release-actions"), "macos-outcome", "9"], "fails",
-                                         GH_TOKEN="fixture")[0].returncode, 1)
-        for failed, status in (("false", 0), ("true", 1)):
-            (self.root / "scripts").mkdir(exist_ok=True)
-            (self.root / "scripts/release-actions").write_text("#!/bin/sh\n")
-            (self.root / "scripts/release-actions").chmod(0o755)
-            step = f"cd '{self.root}'\n" + workflow_step("Look at what the jobs did")
-            result, _ = self.run_script(["bash", "-e", "-c", step], FAILED=failed)
-            self.assertEqual(result.returncode, status, result.stderr)
-        # The last job had no Mac. It is told apart from those, and counts when none of them shows a failure.
-        last = {"name": "Fail if a job that had a Mac failed", "steps": work, "html_url": "https://github.com/the-last-job"}
-        for listed, said in (([left | {"conclusion": "failure"}, last | {"conclusion": "failure"}], "build failed (ui on macos-15): "),
-                             ([never, last | {"conclusion": "failure"}], "no job that had a Mac shows a failure: https://github.com/the-last-job"),
-                             ([never, last | {"conclusion": "cancelled"}], "no job that had a Mac shows a failure: https://github.com/the-last-job"),
-                             ([never, last | {"conclusion": "success"}], None), ([never, last | {"conclusion": "skipped"}], None)):
-            with self.subTest(listed=listed):
-                result, outputs = self.await_bundle(self.build("completed"), gone, {"jobs": listed})
-                self.assertEqual((result.returncode, outputs), (1 if said else 0, {}), result.stderr)
-                self.assertIn(said or "", result.stderr)
-        self.assertIn(f"    name: {last['name']}\n", macos_workflow())
-        outcome = jobs(macos_workflow())["outcome"]
-        self.assertIn("    needs: [ui, ui-again, core, core-again]\n    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}\n", outcome)
-        self.assertIn("          FAILED: ${{ contains(needs.*.outputs.failed, 'true') }}\n", outcome)
-        self.assertNotIn("continue-on-error", outcome)
         # Not knowing why is no reason to pass.
         self.assertEqual(self.await_bundle(self.build("completed"), gone, "fails")[0].returncode, 1)
 
