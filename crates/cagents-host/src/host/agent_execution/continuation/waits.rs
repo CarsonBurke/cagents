@@ -2174,6 +2174,8 @@ pub(in crate::host) struct ChoosingMode {
     confirmed: Option<owed_modes::Confirmed>,
     /// That, where its process has yet to show it, which it still can.
     late: Option<String>,
+    /// The mode its process has so far, where that is known.
+    shown: Option<String>,
     /// What it takes the place of, where the conversation waits.
     kept: Option<(Option<String>, bool)>,
     /// The agent whose conversation it is, and what it takes the place of
@@ -2285,6 +2287,7 @@ pub(in crate::host) fn choosing_mode(
         chosen,
         confirmed,
         late,
+        shown,
         held,
         kept: None,
         agent: None,
@@ -2320,9 +2323,11 @@ impl ChoosingMode {
                 let outlasts = place.outlasts(&self.mode);
                 self.held.has(&self.mode, place.instance, outlasts, late);
             }
-            Counts::Now => self
-                .held
-                .choose(&self.mode, place.instance, self.turn, late),
+            Counts::Now => {
+                let shown = self.shown.as_deref();
+                self.held
+                    .choose(&self.mode, place.instance, self.turn, late, shown);
+            }
             Counts::OnceShown => self.held.choose_wider(&self.mode, place.instance),
         }
     }
