@@ -232,6 +232,13 @@ fn the_format_stays_as_it_is() {
     let shared = Shared::new(&definition, Some(web()));
     assert_eq!(serde_json::to_value(&shared).unwrap(), file);
     assert_eq!(serde_json::from_value::<Shared>(file).unwrap(), shared);
+
+    let providers = Provider::ALL.map(|provider| {
+        definition.agent.provider = provider;
+        let file = serde_json::to_value(Shared::new(&definition, None)).unwrap();
+        file["provider"].as_str().unwrap().to_owned()
+    });
+    assert_eq!(providers, ["omp", "claude", "codex", "agy", "muse"]);
 }
 
 #[test]
@@ -348,7 +355,7 @@ fn what_a_file_says_that_this_version_does_not_know_is_refused() {
     assert!(read(&file(|_| {})).is_ok());
     assert_eq!(
         read(b"{\"name\": \"Daily review\"}").unwrap_err(),
-        "This isn't a file of exported automations"
+        "cagents didn't export this file"
     );
     // Told apart before anything else, which a newer version may write anew.
     assert_eq!(
@@ -418,7 +425,7 @@ fn a_hostile_file_is_refused_in_one_short_plain_line() {
     plain(&read(&vec![b'['; 100_000]).unwrap_err());
     assert_eq!(
         read(&vec![b' '; MAX_FILE_BYTES + 1]).unwrap_err(),
-        "A file of automations is at most 4 MiB"
+        "The file is larger than 4 MiB"
     );
     let refused = [
         file(|file| file["automations"] = json!([])),

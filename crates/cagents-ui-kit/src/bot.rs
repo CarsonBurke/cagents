@@ -17,6 +17,8 @@ pub enum BotAction {
     Pause,
     Edit,
     Duplicate,
+    /// Writes it to a file to give to someone.
+    Export,
     Remove,
 }
 
@@ -29,6 +31,7 @@ impl BotAction {
             Self::Pause => "Pause",
             Self::Edit => "Edit",
             Self::Duplicate => "Duplicate",
+            Self::Export => "Export…",
             Self::Remove => "Remove…",
         }
     }
@@ -40,6 +43,7 @@ impl BotAction {
             Self::Pause => Icon::Pause,
             Self::Edit => Icon::Edit,
             Self::Duplicate => Icon::Copy,
+            Self::Export => Icon::Export,
             Self::Remove => Icon::Delete,
         }
     }
@@ -147,6 +151,7 @@ impl Offers {
                 turn,
                 (BotAction::Edit, true),
                 (BotAction::Duplicate, true),
+                (BotAction::Export, true),
                 (BotAction::Remove, self.held.is_none()),
             ])
     }

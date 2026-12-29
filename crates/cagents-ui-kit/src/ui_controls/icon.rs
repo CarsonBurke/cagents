@@ -98,6 +98,7 @@ icons! {
     ExpandDown => "expand-down",
     ExpandUp => "expand-up",
     Experiment => "experiment",
+    Export => "export",
     Fetch => "fetch",
     Files => "files",
     Filter => "filter",

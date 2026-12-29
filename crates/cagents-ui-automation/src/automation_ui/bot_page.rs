@@ -3,7 +3,7 @@
 //! [`State::facts`] with [`facts_card`].
 
 use super::*;
-use crate::settings_widgets::{card, field, list_card, titled};
+use crate::settings_widgets::{Setting, card, field, list_card, titled};
 use cosmic::iced::widget::text::Wrapping;
 
 /// Something to know of a bot: a row of its card.
@@ -21,7 +21,11 @@ pub struct Fact {
 }
 
 impl Fact {
-    fn new(name: &'static str, value: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub(super) fn new(
+        name: &'static str,
+        value: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
         Self {
             name,
             value: value.into(),
@@ -32,8 +36,14 @@ impl Fact {
         }
     }
 
-    fn written(mut self) -> Self {
+    pub(super) fn written(mut self) -> Self {
         self.written = true;
+        self
+    }
+
+    /// Puts the icon of `provider` before the value.
+    pub(super) fn by(mut self, provider: Provider) -> Self {
+        self.provider = Some(provider);
         self
     }
 
@@ -53,28 +63,7 @@ pub fn facts_card<'a, Message: Clone + 'static>(
         .into_iter()
         .map(|fact| {
             let controls = controls(&fact);
-            // A command can go on without a place to break, and nothing of it
-            // may run past the edge.
-            let value = crate::design::body(fact.value).wrapping(Wrapping::WordOrGlyph);
-            let value: Element<'a, Message> = if fact.written {
-                value.width(Length::Fill).into()
-            } else {
-                value.into()
-            };
-            let value = match fact.provider {
-                Some(provider) => beside_provider(provider, value),
-                None => value,
-            };
-            let value = if controls.is_empty() {
-                value
-            } else {
-                widget::row::with_children(std::iter::once(value).chain(controls))
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center)
-                    .into()
-            };
-            let row = field(fact.name, fact.detail, value);
-            if fact.written { row.stacked() } else { row }
+            fact_row(fact, controls)
         })
         .collect();
     crate::settings_widgets::group("", "", rows)
@@ -82,9 +71,103 @@ pub fn facts_card<'a, Message: Clone + 'static>(
         .unwrap_or_else(|| widget::Space::new().into())
 }
 
+/// `fact` as a row of a card, ending in `controls`.
+pub(super) fn fact_row<'a, Message: Clone + 'static>(
+    fact: Fact,
+    controls: Vec<Element<'a, Message>>,
+) -> Setting<'a, Message> {
+    row_of(
+        fact.name,
+        fact.value.into(),
+        fact.detail.into(),
+        fact.written,
+        fact.provider,
+        controls,
+    )
+}
+
+/// `fact` as a row of a card, for a page that keeps what it says.
+pub(super) fn kept_fact_row<Message: Clone + 'static>(fact: &Fact) -> Setting<'_, Message> {
+    row_of(
+        fact.name,
+        fact.value.as_str().into(),
+        fact.detail.as_str().into(),
+        fact.written,
+        fact.provider,
+        Vec::new(),
+    )
+}
+
+fn row_of<'a, Message: Clone + 'static>(
+    name: &'static str,
+    value: Cow<'a, str>,
+    detail: Cow<'a, str>,
+    written: bool,
+    provider: Option<Provider>,
+    controls: Vec<Element<'a, Message>>,
+) -> Setting<'a, Message> {
+    // A command can go on without a place to break, and nothing of it may run
+    // past the edge.
+    let value = crate::design::body(value).wrapping(Wrapping::WordOrGlyph);
+    let value: Element<'a, Message> = if written {
+        value.width(Length::Fill).into()
+    } else {
+        value.into()
+    };
+    let value = match provider {
+        Some(provider) => beside_provider(provider, value),
+        None => value,
+    };
+    let value = if controls.is_empty() {
+        value
+    } else {
+        widget::row::with_children(std::iter::once(value).chain(controls))
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .into()
+    };
+    let row = field(name, detail, value);
+    if written { row.stacked() } else { row }
+}
+
+/// The command `definition` runs before each run, all of it.
+pub(super) fn first_runs_fact(definition: &Definition) -> Option<Fact> {
+    let precheck = definition.precheck.as_ref()?;
+    Some(
+        Fact::new(
+            "First runs",
+            command_in_full(&precheck.command),
+            format!("For up to {}", lasting(precheck.timeout_seconds)),
+        )
+        .written(),
+    )
+}
+
+/// What the agent of `definition` may do, and what becomes of a run that asks.
+pub(super) fn permissions_fact(definition: &Definition) -> Fact {
+    let provider = definition.agent.provider;
+    let mode = definition.agent.permission_mode.as_deref();
+    Fact::new(
+        "Permissions",
+        crate::hidden_text::shown_line(permission_label(provider, mode)),
+        if definition.when.answers_prompts() {
+            "It can read files but change nothing.".to_owned()
+        } else {
+            permission_effect(
+                provider,
+                mode,
+                while_asking(
+                    definition.when.stewards(),
+                    matches!(definition.when, When::PullRequestMerged { .. }),
+                ),
+            )
+        },
+    )
+}
+
 /// What starts runs, for where a person agrees to it: with all of a command,
 /// and what another program's trigger is called.
-fn trigger_fact(
+pub(super) fn trigger_fact(
     name: &'static str,
     when: &When,
     zone: Option<&jiff::tz::TimeZone>,
@@ -180,16 +263,7 @@ impl State {
                 },
             ));
         }
-        if let Some(precheck) = &definition.precheck {
-            facts.push(
-                Fact::new(
-                    "First runs",
-                    command_in_full(&precheck.command),
-                    format!("For up to {}", lasting(precheck.timeout_seconds)),
-                )
-                .written(),
-            );
-        }
+        facts.extend(first_runs_fact(definition));
         if let Some(command) = &definition.command {
             facts.push(Fact::new(
                 "Command",
@@ -262,11 +336,7 @@ impl State {
                     account.label.as_str()
                 })
         });
-        let mode = agent.permission_mode.as_deref();
-        let mut facts = vec![Fact {
-            provider: Some(agent.provider),
-            ..Fact::new("Account", account, "")
-        }];
+        let mut facts = vec![Fact::new("Account", account, "").by(agent.provider)];
         // Its own defaults go without saying.
         facts.extend(
             agent
@@ -280,22 +350,7 @@ impl State {
                 .as_deref()
                 .map(|effort| Fact::new("Effort", crate::launch_form::effort_label(effort), "")),
         );
-        facts.push(Fact::new(
-            "Permissions",
-            permission_label(agent.provider, mode),
-            if definition.when.answers_prompts() {
-                "It can read files but change nothing.".to_owned()
-            } else {
-                permission_effect(
-                    agent.provider,
-                    mode,
-                    while_asking(
-                        definition.when.stewards(),
-                        matches!(definition.when, When::PullRequestMerged { .. }),
-                    ),
-                )
-            },
-        ));
+        facts.push(permissions_fact(definition));
         facts
     }
 
@@ -674,7 +729,7 @@ fn first_run(when: &When) -> &'static str {
 
 /// Whether anything a person agrees to in `definition` holds characters that
 /// don't show, which are written out then.
-fn hides_text(definition: &Definition) -> bool {
+pub(super) fn hides_text(definition: &Definition) -> bool {
     let hides = |command: &str| crate::hidden_text::reveal_command(command).is_some();
     crate::hidden_text::reveal(&definition.prompt).is_some()
         || definition

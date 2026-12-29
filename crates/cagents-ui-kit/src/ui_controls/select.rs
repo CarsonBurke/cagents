@@ -71,6 +71,8 @@ where
     selected: Option<usize>,
     on_select: Box<dyn Fn(usize) -> Message + 'static>,
     placeholder: Option<Cow<'a, str>>,
+    /// The placeholder asks for a choice that something waits for.
+    asks: bool,
     width: Length,
     text_size: f32,
     quiet: bool,
@@ -95,6 +97,7 @@ where
         selected,
         on_select: Box::new(on_select),
         placeholder: None,
+        asks: false,
         width: Length::Shrink,
         text_size: design::text_body(),
         quiet: false,
@@ -114,6 +117,13 @@ where
     pub fn placeholder(mut self, placeholder: impl Into<Cow<'a, str>>) -> Self {
         self.placeholder = Some(placeholder.into());
         self
+    }
+
+    /// Asks for a choice something waits for: `request`, as clear to read as a
+    /// choice made, where a [`Self::placeholder`] is faint.
+    pub fn asks(mut self, request: impl Into<Cow<'a, str>>) -> Self {
+        self.asks = true;
+        self.placeholder(request)
     }
 
     pub fn id(mut self, id: Id) -> Self {
@@ -700,7 +710,7 @@ where
             let text_width = (chevron_x - TRIGGER_CHEVRON_GAP - text_x).max(0.0);
             let text_color = if disabled {
                 design::disabled_color(theme)
-            } else if is_placeholder {
+            } else if is_placeholder && !self.asks {
                 design::field_placeholder_color(theme)
             } else {
                 on

@@ -26275,6 +26275,7 @@ fn a_bots_menu_groups_what_its_row_offers() {
             "-",
             "Pin",
             "Duplicate",
+            "Export…",
             "-",
             "Remove…"
         ]
@@ -26337,6 +26338,58 @@ fn bot_mode_presses(steps: [(&SidebarModel, &str); 2], state: &SidebarState) -> 
         cache = ui.into_cache();
     }
     messages
+}
+
+#[test]
+fn the_list_is_exported_as_its_filter_shows_it_and_a_file_can_always_be_imported() {
+    let loaded = || BotList {
+        loaded: true,
+        ..BotList::default()
+    };
+    let bot = |id, name: &str| SidebarBot {
+        id: uuid::Uuid::from_u128(id),
+        name: name.into(),
+        enabled: true,
+        ..SidebarBot::default()
+    };
+    let (none, state) = bot_mode(Vec::new(), loaded());
+    let press = |model, state: &SidebarState, name| {
+        bot_mode_presses([(model, name), (model, name)], state)
+            .into_iter()
+            .map(|sent| match sent {
+                SidebarAction::Bots(action) => action,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(press(&none, &state, "Import bots"), [BotsAction::Import]);
+    assert_eq!(press(&none, &state, "Export all bots"), []);
+    // It isn't said that there are none before that is known.
+    for (list, reason) in [
+        (loaded(), "There are no bots to export"),
+        (BotList::default(), "The bots are still being read"),
+        (
+            BotList {
+                failure: Some("Not connected".into()),
+                ..BotList::default()
+            },
+            "The bots couldn't be read",
+        ),
+    ] {
+        assert_eq!(bots::nothing_to_export(&list), reason);
+    }
+
+    let (model, mut state) = bot_mode(vec![bot(41, "Triage"), bot(42, "Tests")], loaded());
+    assert_eq!(
+        press(&model, &state, "Export all bots"),
+        [BotsAction::Export(None)]
+    );
+    state.apply(&SidebarAction::Bots(BotsAction::ToggleSearch));
+    state.apply(&SidebarAction::BotSearchChanged("tri".into()));
+    assert_eq!(
+        press(&model, &state, "Export the bot shown"),
+        [BotsAction::Export(Some(vec![uuid::Uuid::from_u128(41)]))]
+    );
 }
 
 #[test]

@@ -35,6 +35,7 @@ mod bot_page;
 mod draft_view;
 mod duplicate;
 mod formatting;
+pub mod import_review;
 mod more_menu;
 mod page;
 mod rows;
@@ -207,6 +208,13 @@ pub enum Action {
     /// Reads the list again, which couldn't be read.
     ReadList,
     New,
+    /// Writes this one to a file the person picks.
+    Export(Uuid),
+    /// Has the person pick a file of bots to import, once they have said what
+    /// becomes of what they haven't saved.
+    PickImport,
+    /// What is done on the page of a file being imported.
+    Import(import_review::Message),
     Select(Uuid),
     /// Opens a pending automation proposal in the shared approval modal.
     SelectProposal(Uuid),
@@ -379,6 +387,8 @@ pub enum Effect {
     EnterMenu(widget::Id),
     /// Puts the keyboard back on what opened the menu just closed.
     ReturnFocus(widget::Id),
+    /// Asks for the file to import; see [`Action::PickImport`].
+    PickImport,
 }
 
 /// Run history can reopen a retained chat or a live terminal.
@@ -2048,6 +2058,8 @@ pub struct State {
     /// long ones cut short.
     instructions_open: Option<Uuid>,
     draft: Option<Draft>,
+    /// The file being imported, over whatever else is open.
+    import: Option<import_review::ImportReview>,
     /// What was written when the window last went, until its form opens.
     unsent: Vec<crate::automations::UnsentAutomation>,
     /// What it showed in the window's last process, until it shows that.
@@ -2282,7 +2294,7 @@ impl State {
     /// The bot whose page, form or run the pane shows, by name; one being made
     /// is called what its form is until it is saved.
     pub fn shown_bot(&self) -> Option<&str> {
-        if self.shows_commands() {
+        if self.shows_commands() || self.reviews_import() {
             return None;
         }
         if self
@@ -2308,6 +2320,8 @@ impl State {
     pub fn title(&self) -> &str {
         if self.shows_commands() {
             "Commands"
+        } else if self.reviews_import() {
+            "Import bots"
         } else if let Some(bot) = self.shown_bot() {
             bot
         } else if self.draft.is_some() || self.selected.is_some() || self.opening().is_some() {
@@ -2581,6 +2595,57 @@ impl State {
     pub fn read_failures(&self) -> u32 {
         self.read_failures
     }
+    /// Shows what a file holds, for the person to say what to import. One
+    /// being imported stays.
+    /// `taken` are the names of the bots there are.
+    pub fn review_import(
+        &mut self,
+        found: Vec<import_review::Found>,
+        places: Vec<import_review::Place>,
+        taken: &[String],
+    ) {
+        if self.importing() {
+            return;
+        }
+        self.leave_commands();
+        self.import = Some(import_review::ImportReview::new(found, places, taken));
+    }
+
+    pub fn update_import(
+        &mut self,
+        message: import_review::Message,
+    ) -> Option<import_review::Step> {
+        self.import.as_mut()?.update(message)
+    }
+
+    /// Leaves the file being reviewed, unless its bots are being added.
+    pub fn close_import(&mut self) {
+        if !self.importing() {
+            self.import = None;
+        }
+    }
+
+    /// Leaves the file being reviewed if nothing was chosen there, and says
+    /// whether it is out of the way.
+    pub fn import_makes_way(&mut self) -> bool {
+        if self.import.as_ref().is_some_and(|import| !import.touched()) {
+            self.close_import();
+        }
+        !self.reviews_import()
+    }
+
+    /// Whether the page of a file's bots shows, over whatever else is open.
+    pub fn reviews_import(&self) -> bool {
+        self.import.is_some()
+    }
+
+    /// Whether bots of a file are being added.
+    pub fn importing(&self) -> bool {
+        self.import
+            .as_ref()
+            .is_some_and(import_review::ImportReview::importing)
+    }
+
     pub fn has_draft(&self) -> bool {
         self.draft.is_some()
     }
@@ -2623,6 +2688,10 @@ impl State {
             .as_ref()
             .map(|confirmation| (confirmation.generation, Question::RemoveAutomation))
     }
+    /// Which question of unsaved changes is open, each having its own number.
+    pub fn draft_question(&self) -> Option<u64> {
+        self.discard_draft.as_ref().map(|held| held.generation)
+    }
     pub fn draft_dialog_open(&self) -> bool {
         self.discard_draft.is_some()
     }
@@ -2633,19 +2702,34 @@ impl State {
     }
     pub fn draft_dialog(&self) -> Option<Element<'_, Action>> {
         let generation = self.discard_draft.as_ref()?.generation;
+        let (title, lost, keep, discard) = if self.reviews_import() {
+            (
+                "Leave this import?",
+                "What you chose for its bots will be lost.",
+                "Keep reviewing",
+                "Leave",
+            )
+        } else {
+            (
+                "Discard your changes to this bot?",
+                "Your unsaved changes will be lost.",
+                "Keep editing",
+                "Discard changes",
+            )
+        };
         Some(crate::question::confirmation_surface(
             crate::question::Question::DiscardAutomationDraft,
             widget::column::with_children(vec![
-                crate::design::title("Discard your changes to this bot?").into(),
-                crate::design::body("Your unsaved changes will be lost.").into(),
+                crate::design::title(title).into(),
+                crate::design::body(lost).into(),
             ])
             .spacing(space::M),
             widget::row::with_children(vec![
-                crate::ui_controls::button::secondary("Keep editing")
+                crate::ui_controls::button::secondary(keep)
                     .id(draft_dialog_keep_id())
                     .on_press(Action::KeepDraft(generation))
                     .into(),
-                crate::ui_controls::button::destructive("Discard changes")
+                crate::ui_controls::button::destructive(discard)
                     .id(draft_dialog_discard_id())
                     .on_press(Action::DiscardDraft(generation))
                     .into(),
@@ -3856,6 +3940,23 @@ impl State {
             self.returning = None;
             self.menu_open = None;
         }
+        // Whatever else the person turns to takes the place of a file they
+        // haven't imported, once they agree to lose what they chose there.
+        // Reading again, or picking another file, leaves it for now.
+        if self.reviews_import()
+            && self.discard_draft.is_none()
+            && !action.background()
+            && !matches!(action, Action::Refresh)
+        {
+            let touched = self.import.as_ref().is_some_and(|import| import.touched());
+            if touched && !self.importing() {
+                self.hold_back(action);
+                return None;
+            }
+            if !matches!(action, Action::PickImport) {
+                self.close_import();
+            }
+        }
         // The open automation's runs are the last of its reads, whether it
         // was opened, refreshed or polled.
         let completes_detail = matches!(
@@ -3951,6 +4052,16 @@ impl State {
             self.rest();
         }
         effect
+    }
+
+    /// Asks whether to lose what isn't saved, and does `action` once told to.
+    fn hold_back(&mut self, action: Action) {
+        self.discard_generation = self.discard_generation.wrapping_add(1);
+        self.discard_draft = Some(HeldBack {
+            generation: self.discard_generation,
+            action,
+            asks: None,
+        });
     }
 
     /// Reads, once the open automation's own reads are done, why the system
@@ -4193,6 +4304,13 @@ impl State {
         if self.discard_draft.is_some() && !action.background() && !action.answers_draft_dialog() {
             return None;
         }
+        if matches!(action, Action::PickImport) {
+            if self.draft_dirty() {
+                self.hold_back(action);
+                return None;
+            }
+            return Some(Effect::PickImport);
+        }
         // The sidebar shows the list, whatever the pane is on.
         if matches!(action, Action::More | Action::ReadList) {
             if self
@@ -4227,7 +4345,12 @@ impl State {
             }
             let held = self.discard_draft.take().expect("checked draft intent");
             if matches!(action, Action::DiscardDraft(_)) {
-                self.draft = None;
+                // A form beneath the import is asked about in its turn.
+                if self.reviews_import() {
+                    self.import = None;
+                } else {
+                    self.draft = None;
+                }
                 let effect = self.apply(held.action);
                 if let Some((id, asks)) = held.asks {
                     self.do_once_read(id, asks.action, asks.seen);
@@ -5039,12 +5162,7 @@ impl State {
                 | Action::RestoreDefault
         ) && self.draft_dirty()
         {
-            self.discard_generation = self.discard_generation.wrapping_add(1);
-            self.discard_draft = Some(HeldBack {
-                generation: self.discard_generation,
-                action,
-                asks: None,
-            });
+            self.hold_back(action);
             return None;
         }
         // Reading more context or moving an editor cursor is not an
@@ -5677,6 +5795,9 @@ impl State {
         let busy = self
             .pending
             .is_some_and(|(_, pending)| !pending.background_read());
+        if let Some(import) = &self.import {
+            return import.view().map(Action::Import);
+        }
         if let Some(confirmation) = &self.confirmation {
             let name = crate::hidden_text::shown_line(&confirmation.automation.definition.name);
             let progress = self.header_progress(busy).map(progress_indicator);

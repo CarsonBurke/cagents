@@ -31,6 +31,7 @@ impl OnPage for BotAction {
             Self::Pause => automation.enabled.then_some(Action::Pause(automation.id)),
             Self::Edit => Some(Action::Edit),
             Self::Duplicate => Some(Action::Duplicate),
+            Self::Export => Some(Action::Export(automation.id)),
             Self::Remove => held_reason(blocked, active, None)
                 .is_none()
                 .then_some(Action::Remove),
@@ -289,6 +290,7 @@ mod tests {
             BotAction::Pause,
             BotAction::Edit,
             BotAction::Duplicate,
+            BotAction::Export,
             BotAction::Remove,
         ];
         let prompts = When::PermissionPrompt {
@@ -311,7 +313,7 @@ mod tests {
                 automation.active_firing = active.then(Uuid::new_v4);
                 automation.blocked = blocked.then(|| "Its run may still go on".into());
                 let offered: Vec<_> = Offers::of(&automation.summary(None)).listed().collect();
-                assert_eq!(offered.len(), 5, "{offered:?}");
+                assert_eq!(offered.len(), 6, "{offered:?}");
                 for action in actions {
                     let listed = offered.iter().find(|(listed, _)| *listed == action);
                     let page = action.on_page(&automation).is_some();

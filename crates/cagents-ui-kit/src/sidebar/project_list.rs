@@ -328,8 +328,14 @@ pub(super) fn view_inner<'a>(
 
     if state.nav.bot_mode {
         content = content.push(
-            widget::container(bots::bot_mode_header(&state.nav, compact, modal_open))
-                .padding([0.0, space::XS]),
+            widget::container(bots::bot_mode_header(
+                &model.bots,
+                &model.bot_list,
+                &state.nav,
+                compact,
+                modal_open,
+            ))
+            .padding([0.0, space::XS]),
         );
         if !compact && state.nav.bot_search_open {
             content = content.push(

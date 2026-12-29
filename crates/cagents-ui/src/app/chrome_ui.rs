@@ -3291,6 +3291,9 @@ impl Cagents {
         if matches!(kind, Some(CardKind::Repository(_))) {
             return crate::ui_controls::ceditor_icon();
         }
+        if matches!(kind, Some(CardKind::Automations)) && self.automation_ui.reviews_import() {
+            return Icon::Download.handle();
+        }
         self.card_provider(id)
             .map_or_else(generic, crate::ui_controls::provider_icon)
     }

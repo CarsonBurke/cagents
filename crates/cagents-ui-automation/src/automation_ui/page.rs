@@ -11,16 +11,16 @@ const CHIP: f32 = 24.0;
 
 /// The narrowest a name may become beside its buttons before they move
 /// beneath it.
-const NAME_MIN_WIDTH: f32 = 160.0;
+pub(super) const NAME_MIN_WIDTH: f32 = 160.0;
 
 /// Centres `content` in the pane, no wider than a page grows, inside the
 /// gutters `width` leaves room for, and clear of what is above and beneath it.
-pub(super) fn column<'a>(
-    content: impl Into<Element<'a, Action>>,
+pub(super) fn column<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
     width: f32,
     top: f32,
     bottom: f32,
-) -> widget::Container<'a, Action, cosmic::Theme> {
+) -> widget::Container<'a, Message, cosmic::Theme> {
     let gutter = if width < COMPACT_HEADER_WIDTH {
         space::M
     } else {

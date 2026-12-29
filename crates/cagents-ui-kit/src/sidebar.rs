@@ -394,6 +394,10 @@ pub enum BotsAction {
     Open(BotsPage),
     /// Shows or hides the filter, which clears it.
     ToggleSearch,
+    /// Adds the bots of a file the person picks.
+    Import,
+    /// Writes these to a file the person picks, or every bot there is.
+    Export(Option<Vec<uuid::Uuid>>),
 }
 
 impl SidebarBot {

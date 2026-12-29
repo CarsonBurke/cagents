@@ -4,6 +4,7 @@ mod automation_approval;
 mod automation_pane;
 mod automation_ui;
 mod bot_chat;
+mod bot_file;
 mod bot_inspector;
 mod branch_ui;
 #[cfg(target_os = "linux")]

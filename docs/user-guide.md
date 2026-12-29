@@ -1743,6 +1743,19 @@ A paused automation's page shows what it will do and with which settings, and
 the **⋯** menu beside them. **Duplicate** opens the new bot form filled in from this
 one, under a name of its own, and makes nothing until you save.
 
+To give bots to someone, press **Export** at the top of the bot list and choose a
+file. It writes every bot, or only those shown while you search, up to 100 in a file.
+**Export…** in a bot's menu writes that one. The file names your projects and their
+Git remotes, and has the instructions and commands as you wrote them, so read it
+before you share it.
+
+**Import** beside it reads such a file and shows, for each bot in it, what starts it,
+every command it would run, what its agent may do, and the project it goes in. Clear
+the ones you don't want, and choose a project where none of yours matches. They are
+added paused; read what each would run before you enable it, above all if someone
+else wrote the file. [Share automations as a
+file](#share-automations-as-a-file) says how projects and saved commands are matched.
+
 Right-click a bot in the sidebar for the same actions, and to pin it. **Enable**
 and **Run now** there, and **Paused** at the end of its row, start it at once if
 you enabled it before and it hasn't been changed since. Otherwise its page opens,

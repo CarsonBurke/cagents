@@ -408,6 +408,7 @@ impl Cagents {
         if self
             .card_state(focused)
             .is_some_and(|card| card.kind == CardKind::Automations)
+            && !self.automation_ui.reviews_import()
         {
             return self.automation_ui.selected_automation().map(|a| a.id);
         }
@@ -666,6 +667,9 @@ impl Cagents {
             Action::OpenEditor { id } => {
                 if let Some(cached) = self.bot_inspector.cache.get(&id).cloned() {
                     let open = self.open_utility_card(CardKind::Automations);
+                    if self.import_is_in_the_way() {
+                        return open;
+                    }
                     self.refresh_automation_labels();
                     self.refresh_automation_choices();
                     if !self.automation_ui.edit_automation(cached) {
