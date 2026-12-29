@@ -392,6 +392,9 @@ fn a_provider_inherits_nothing_from_its_holder() {
         &fixture.source,
         "/usr/bin/env",
         &[
+            // Given a home, the test binary makes none, whose lock it would
+            // hold open.
+            &format!("HOME={}", root.display()),
             &format!("{READY}={}", ready.display()),
             executable.to_str().unwrap(),
             "--exact",
