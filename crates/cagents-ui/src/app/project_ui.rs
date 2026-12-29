@@ -1891,7 +1891,7 @@ impl Cagents {
                     let stopped =
                         (given_up.map(Failure::reconfirm)).or_else(|| stopped.map(Failure::retry));
                     if let Some(failure) = stopped {
-                        self.status = Some(deletion_notice(&target, &failure));
+                        self.say_deletion_stopped(&target, &failure);
                         self.project_ui.batch.finish(&target, Err(&failure));
                         if let Some(id) = target.worktree
                             && let Some(deletion) = self.project_ui.deletions.get_mut(&id)
@@ -2488,7 +2488,7 @@ impl Cagents {
                 }
                 if let Some(blocker) = self.worktree_deletion_blocker(&target) {
                     let failure = Failure::retry(blocker);
-                    self.status = Some(deletion_notice(&target, &failure));
+                    self.say_deletion_stopped(&target, &failure);
                     if let Some(deletion) = self.project_ui.deletions.get_mut(&id) {
                         deletion.failure = Some(failure);
                     }
@@ -2521,10 +2521,7 @@ impl Cagents {
                         self.project_ui.batch.finish(&target, Err(&failure));
                         // Where its work went is told whatever else is.
                         if !batched || failure.reason.contains(SNAPSHOT_REFS) {
-                            self.status = Some(worktree_deletion::with_retrieval(
-                                deletion_notice(&target, &failure),
-                                &worktree_restore::saved(&self.project_ui.saved_work),
-                            ));
+                            self.say_deletion_stopped(&target, &failure);
                         }
                         if let Some(deletion) = target
                             .worktree
@@ -3146,16 +3143,16 @@ impl Cagents {
                             .map(Failure::retry)
                     })
             };
-            let deletion = self.project_ui.deletions.get_mut(&id).unwrap();
             if let Some(failure) = refusal {
-                self.status = Some(deletion_notice(&held.target, &failure));
+                self.say_deletion_stopped(&held.target, &failure);
                 (self.project_ui.batch).finish(&held.target, Err(&failure));
+                let deletion = self.project_ui.deletions.get_mut(&id).unwrap();
                 deletion.failure = Some(failure);
                 self.sync_worktree_operation_rows();
                 tasks.push(self.settle_worktree_batch());
                 continue;
             }
-            deletion.started_at = Instant::now();
+            self.project_ui.deletions.get_mut(&id).unwrap().started_at = Instant::now();
             tasks.push(self.run_worktree_deletion(held.target, held.capture));
         }
         Task::batch(tasks)
@@ -3532,6 +3529,23 @@ impl Cagents {
         for id in gone {
             self.resolve_notice(NoticeKey::WorktreeDelete(id));
         }
+    }
+
+    /// Tells the person that deleting `target` stopped on `failure`, unless
+    /// its row in Candidates, which says so, is before them. Where unsaved
+    /// work went is always told here too, for the row forgets it.
+    fn say_deletion_stopped(&mut self, target: &Target, failure: &Failure) {
+        let saved = failure.reason.contains(SNAPSHOT_REFS);
+        let row_says_so = self.refresh_ui.watching()
+            && self.work_pane_visible()
+            && self.candidates_ui.shows_worktree(&target.path);
+        if row_says_so && !saved {
+            return;
+        }
+        self.status = Some(worktree_deletion::with_retrieval(
+            deletion_notice(target, failure),
+            &worktree_restore::saved(&self.project_ui.saved_work),
+        ));
     }
 
     fn worktree_deletion_blocker(&self, target: &Target) -> Option<String> {

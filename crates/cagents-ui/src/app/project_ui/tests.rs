@@ -4497,6 +4497,44 @@ fn a_refusal_that_names_saved_work_outlives_the_next_try() {
     );
 }
 
+/// Why a deletion stopped is said once: by the worktree's row where Candidates
+/// has it in view, and by a notice where nobody sees that. Where unsaved work
+/// went is always a notice.
+#[test]
+fn a_failed_deletion_is_told_by_its_row_where_that_shows() {
+    use crate::candidates_ui::test_support as list;
+    let repository = PathBuf::from("/repo");
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        repository.join("worktrees/feature"),
+        Some("feature".into()),
+    );
+    let primary =
+        SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), Some("main".into()));
+    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+    drop(app.open_candidates(None));
+    app.workspace.resize_viewport(1_200.0);
+    app.refresh_ui.focused = true;
+    assert!(app.work_pane_visible());
+    let mut item = list::branch("atlas", "feature", "Keep the zoom", 1);
+    item.worktree.as_mut().unwrap().path = linked.path.clone();
+    app.candidates_ui = list::viewing(list::board(&["atlas"], vec![item]), Vec::new());
+
+    let target = app.project_target(project, Some(linked.id)).unwrap();
+    let mut told = |view: f32, focused: bool, reason: &str| {
+        list::scrolled(&app.candidates_ui, 0.0, view);
+        app.refresh_ui.focused = focused;
+        app.status = None;
+        app.say_deletion_stopped(&target, &Failure::retry(reason));
+        app.status.is_some()
+    };
+    assert!(!told(700.0, true, "fatal: cannot remove"));
+    assert!(told(0.0, true, "fatal: cannot remove"), "out of view");
+    assert!(told(700.0, false, "fatal: cannot remove"), "nobody looks");
+    let saved = "It changed. The unsaved work is saved in refs/cagents/snapshots/1-ab.";
+    assert!(told(700.0, true, saved));
+}
+
 /// A failed deletion the user decides to live with is put away from its
 /// row: the worktree stays, and its row stops asking. One still under
 /// way is not the row's to dismiss.

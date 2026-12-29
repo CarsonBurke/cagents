@@ -5127,6 +5127,106 @@ fn menu(state: &State, folders: Folders<'_>) -> Vec<Vec<String>> {
     view.offered(&state.rows[0])
 }
 
+/// A line stands between two groups of a row's menu, and nowhere else.
+#[test]
+fn a_rows_menu_sets_its_groups_apart() {
+    use cosmic::widget::menu;
+    let entries = |item: &Item| {
+        let state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+        let health = crate::daemon_health::State::Responsive;
+        let view = list::View {
+            state: &state,
+            work: &work_ui::State::default(),
+            folders: Folders::default(),
+            modal_open: false,
+            daemon_health: &health,
+        };
+        let steward = menu::items(
+            &HashMap::new(),
+            vec![menu::Item::Button("Steward", None, Nothing)],
+        );
+        let choices = menu(&state, Folders::default());
+        let bare = view.row_menu(&state.rows[0], item, Vec::new()).len();
+        let stewarded = view.row_menu(&state.rows[0], item, steward).len();
+        (choices.len(), choices.concat().len(), bare, stewarded)
+    };
+    let mut item = branch("atlas", "a", "First", 1);
+    let (groups, choices, bare, stewarded) = entries(&item);
+    assert_eq!(groups, 3, "the worktree, what is copied, and deleting it");
+    assert_eq!(bare, choices + 2);
+    assert_eq!(stewarded, choices + 1 + 3);
+    item.worktree = None;
+    let (groups, choices, bare, stewarded) = entries(&item);
+    assert_eq!((groups, choices, bare), (1, 1, 1));
+    assert_eq!(stewarded, 3);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Nothing;
+
+impl cosmic::widget::menu::Action for Nothing {
+    type Message = Action;
+
+    fn message(&self) -> Action {
+        Action::Refresh
+    }
+}
+
+/// Why a worktree is still there is read to its end, on as many lines as that
+/// takes, while the other rows stay as they are.
+#[test]
+fn a_row_grows_with_why_its_worktree_was_kept() {
+    let items = vec![
+        branch("atlas", "a", "First", 1),
+        branch("atlas", "b", "Second", 2),
+    ];
+    let path = items[1].worktree.as_ref().expect("a worktree").path.clone();
+    let mut state = viewing(board(&["atlas"], items), Vec::new());
+    let heights = |state: &State| -> Vec<f64> {
+        (accessible_nodes(state).iter())
+            .filter(|node| node.node().role() == Role::ListBoxOption)
+            .map(|node| node.node().bounds().expect("it is laid out").height())
+            .collect()
+    };
+    let even = heights(&state);
+    assert_eq!(even.len(), 2);
+    assert!((even[0] - even[1]).abs() < 0.5, "{even:?}");
+    let mut failed = |reason: String| {
+        let failure = RowDeletion::Failed {
+            reason: reason.into(),
+            can_keep: true,
+            review: true,
+        };
+        state.set_deletions(HashMap::from([(path.clone(), failure)]));
+        heights(&state)
+    };
+    let short = failed("Git is busy.".into());
+    assert!((short[1] - even[1]).abs() < 0.5, "{short:?}");
+    let long = failed("What’s in the worktree changed after you confirmed. ".repeat(8));
+    assert!((long[0] - even[0]).abs() < 0.5, "{long:?}");
+    assert!(long[1] > even[1] + 20.0, "{long:?}");
+}
+
+/// A row is before the person where the list has it in view.
+#[test]
+fn the_list_shows_a_worktree_whose_row_is_in_view() {
+    let items = (1..=9)
+        .map(|n| branch("atlas", &format!("b{n}"), &format!("Branch {n}"), n))
+        .collect();
+    let mut state = viewing(board(&["atlas"], items), Vec::new());
+    let (first, last) = (Path::new("/trees/atlas-b1"), Path::new("/trees/atlas-b9"));
+    let three = list::height_of(&[Line::Row(0), Line::Row(1), Line::Row(2)]);
+    test_support::scrolled(&state, 0.0, three);
+    assert!(state.shows_worktree(first) && !state.shows_worktree(last));
+    assert!(!state.shows_worktree(Path::new("/trees/elsewhere")));
+    let all = list::height_of(&state.lines);
+    test_support::scrolled(&state, all - three, three);
+    assert!(!state.shows_worktree(first) && state.shows_worktree(last));
+    state.update(Action::Query("Branch 1".to_owned()));
+    test_support::scrolled(&state, 0.0, three);
+    assert!(state.shows_worktree(first) && !state.shows_worktree(last));
+}
+
 fn agent(id: u128, provider: Option<Provider>, title: Option<&str>) -> work::Session {
     work::Session {
         id: session(id),
@@ -5199,12 +5299,13 @@ fn a_rows_menu_offers_the_places_its_work_has() {
     let mut state = one(&filed);
     let path = filed.worktree.as_ref().expect("a worktree").path.clone();
     state.set_deletions(HashMap::from([(path, RowDeletion::Deleting)]));
-    assert_eq!(menu(&state, folders), [["Copy branch name", "Copy path"]]);
+    assert_eq!(menu(&state, folders), [["Copy branch name"]]);
     let card = CardRef::of(&filed);
     for command in [
         RowCommand::OpenWorktree,
         RowCommand::OpenEditor("zed".to_owned()),
         RowCommand::Reveal,
+        RowCommand::CopyPath,
         RowCommand::DeleteWorktree,
     ] {
         let answered = state.update(Action::OnRow(card.clone(), command));
