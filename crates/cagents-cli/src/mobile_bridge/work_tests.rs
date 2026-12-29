@@ -2322,9 +2322,7 @@ fn an_automatic_start_offers_a_model_only_another_account_lists() {
 #[test]
 fn a_new_chat_s_commands_are_those_the_desktop_offers() {
     let mut computer = Computer::new();
-    let skill = |name: &str, description: &str| {
-        json!({"name": name, "description": description, "invocation": format!("/{name}")})
-    };
+    let skill = |name: &str, description: &str| json!({"name": name, "description": description, "invocation": format!("/{name}")});
     computer.commands = serde_json::from_value(json!({
         "commands": [
             {"name": "goal", "description": "Set a goal"},

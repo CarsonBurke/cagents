@@ -68,7 +68,9 @@ use cagents::{
         introductions,
     },
     model::{HostSessionProof, TerminalId},
-    terminal::ipc::capabilities::Capability::{DeviceDraftCommands, PullRequestMerge, StewardQueue},
+    terminal::ipc::capabilities::Capability::{
+        DeviceDraftCommands, PullRequestMerge, StewardQueue,
+    },
 };
 
 /// How many reads of what can start one phone may have under way at once.
