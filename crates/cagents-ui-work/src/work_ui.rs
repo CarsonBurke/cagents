@@ -157,10 +157,11 @@ pub enum Effect {
         project: PathBuf,
         path: PathBuf,
     },
-    /// Ask the person to confirm deleting this worktree.
-    DeleteWorktree {
+    /// Do with this worktree what its row in the sidebar offers.
+    OnWorktree {
         project: PathBuf,
         path: PathBuf,
+        command: crate::sidebar::ProjectCommand,
     },
     OpenPullRequest {
         project: PathBuf,
@@ -778,6 +779,17 @@ impl State {
             .as_ref()
             .filter(|pull_request| pull_request.state == PullRequestState::Open)?;
         self.sent_back.get(&item.project)?.get(&pull_request.number)
+    }
+
+    /// Each session on a card by the name it goes by, the most urgent first.
+    pub(crate) fn named_sessions<'a>(
+        &self,
+        item: &'a Item,
+    ) -> Vec<(&'a crate::work::Session, String)> {
+        let names = self.untitled_session_names(item);
+        (urgent_sessions(item).into_iter())
+            .map(|session| (session, name_of(&names, session).to_owned()))
+            .collect()
     }
 
     /// Each session on a card and what it is doing, a line each: the most

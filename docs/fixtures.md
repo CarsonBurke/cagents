@@ -474,7 +474,7 @@ makes fourteen under the fixture's `projects/`, each with the remote
 `https://github.com/octo-org/NAME` and a worktree on a pushed branch, and
 turns the [forge](#an-offline-github) on with an open pull request, the
 viewer's, for every other one. It prints the projects' paths as JSON; open
-each, and Candidates fills its Pull requests and Branches tabs. Running it
+each, and Candidates fills its **Open** and **Branches** lists. Running it
 again keeps the projects and rewrites their seeds, keeping any other
 repository's.
 

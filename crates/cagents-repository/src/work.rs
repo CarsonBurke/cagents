@@ -674,6 +674,23 @@ impl<S> Item<S> {
                 .is_some_and(|comparison| comparison.ahead > 0)
                 || self.dirty.as_ref().is_some_and(|dirty| dirty.paths > 0))
     }
+
+    /// Whether something was left in the project's own checkout that is
+    /// [no work](Self::is_candidate) by itself, which its owner may have
+    /// forgotten: changes nobody committed, or commits on the default branch
+    /// that its remote lacks.
+    pub fn is_left_in_main_checkout(&self, project: &Project) -> bool
+    where
+        S: WorkSession,
+    {
+        let on_default =
+            (self.branch.as_deref()).is_some_and(|branch| project.is_default_branch(branch));
+        self.worktree.as_ref().is_some_and(|tree| tree.primary)
+            && !self.is_candidate(project)
+            && (self.dirty.as_ref().is_some_and(|dirty| dirty.paths > 0)
+                || on_default
+                    && (self.comparison.as_ref()).is_some_and(|comparison| comparison.ahead > 0))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

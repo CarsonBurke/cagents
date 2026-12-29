@@ -25494,7 +25494,9 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
     let work_names = |app: &Cagents| {
         let daemon = crate::daemon_health::State::default();
         accessible_nodes(
-            &mut app.candidates_ui.view(&app.work_ui, false, &daemon),
+            &mut app
+                .candidates_ui
+                .view(&app.work_ui, Default::default(), false, &daemon),
             &renderer,
             iced::Size::new(900.0, 600.0),
         )

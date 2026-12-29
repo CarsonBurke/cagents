@@ -41416,7 +41416,7 @@ pub(super) fn assert_chat_copy_task_has_no_effects(task: Task<Message>, reason: 
 }
 
 // Apply the same guard as the windowing shell when inspecting a text write.
-pub(super) fn clipboard_text(
+pub(in crate::app) fn clipboard_text(
     effect: iced::runtime::Action<cosmic::Action<Message>>,
 ) -> Option<String> {
     use iced::runtime::{Action, clipboard};

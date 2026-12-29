@@ -53,7 +53,7 @@ use crate::{
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
-    sidebar::{RowDeletion, SidebarProject},
+    sidebar::{ProjectCommand, RowDeletion, SidebarEditor, SidebarProject},
     steward_ui,
     ui_controls::{Icon, listbox::option_id},
     work::{Board, Forge, WorkSession as _},
@@ -475,33 +475,40 @@ impl Action {
 
 /// What a row's menu offers besides stewarding: the places its work is in, and
 /// deleting its worktree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowCommand {
-    OpenChat,
+    /// Go to this chat or terminal in its worktree.
+    OpenSession(TerminalId),
     OpenWorktree,
+    /// Open its worktree in the editor of this id.
+    OpenEditor(String),
+    /// Show its worktree in the file manager.
+    Reveal,
     OpenOnGitHub,
     OpenLinearIssue,
     CopyBranch,
+    CopyPath,
     DeleteWorktree,
 }
 
 impl RowCommand {
-    const ALL: [Self; 6] = [
-        Self::OpenChat,
-        Self::OpenWorktree,
-        Self::OpenOnGitHub,
-        Self::OpenLinearIssue,
-        Self::CopyBranch,
-        Self::DeleteWorktree,
-    ];
-
     /// What it does for `item`, or nothing where that has no such place.
-    fn effect(self, item: &crate::work::Item) -> Option<work_ui::Effect> {
+    fn effect(&self, item: &crate::work::Item) -> Option<work_ui::Effect> {
         use work_ui::Effect;
+        let on_worktree = |command| {
+            Some(Effect::OnWorktree {
+                project: item.project.clone(),
+                path: item.worktree.as_ref()?.path.clone(),
+                command,
+            })
+        };
         match self {
-            Self::OpenChat => {
-                rows::agent_to_open(item).map(|session| Effect::FocusSession(session.id))
-            }
+            Self::OpenSession(session) => (item.sessions.iter())
+                .any(|known| known.id == *session)
+                .then_some(Effect::FocusSession(*session)),
+            Self::OpenEditor(editor) => on_worktree(ProjectCommand::OpenEditor(editor.clone())),
+            Self::Reveal => on_worktree(ProjectCommand::Reveal),
+            Self::CopyPath => on_worktree(ProjectCommand::CopyPath),
             Self::OpenWorktree => Some(Effect::OpenWorktree {
                 project: item.project.clone(),
                 path: item.worktree.as_ref()?.path.clone(),
@@ -511,14 +518,20 @@ impl RowCommand {
             )),
             Self::OpenLinearIssue => Some(Effect::OpenUrl(item.linear.as_ref()?.url.clone()?)),
             Self::CopyBranch => Some(Effect::Copy(work_ui::copy_branch(item)?.clone())),
-            Self::DeleteWorktree => (item.worktree.as_ref())
-                .filter(|_| rows::has_linked_worktree(item))
-                .map(|worktree| Effect::DeleteWorktree {
-                    project: item.project.clone(),
-                    path: worktree.path.clone(),
-                }),
+            Self::DeleteWorktree => {
+                on_worktree(ProjectCommand::Delete).filter(|_| rows::has_linked_worktree(item))
+            }
         }
     }
+}
+
+/// What the window can do with the folder of a row's worktree.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Folders<'a> {
+    /// The editors installed, which can each open it.
+    pub editors: &'a [SidebarEditor],
+    /// The device whose projects the window shows, if not this computer's.
+    pub device: Option<&'a str>,
 }
 
 /// What only the application can do for this view.
@@ -957,15 +970,18 @@ impl State {
 
     /// Where `command` leads from a row, or `None` where its work has no such
     /// place, or is losing it. A worktree isn't deleted from under its agent.
-    fn row_effect(&self, row: &Row, command: RowCommand) -> Option<work_ui::Effect> {
+    fn row_effect(&self, row: &Row, command: &RowCommand) -> Option<work_ui::Effect> {
         if matches!(
             command,
-            RowCommand::OpenWorktree | RowCommand::DeleteWorktree
+            RowCommand::OpenWorktree
+                | RowCommand::OpenEditor(_)
+                | RowCommand::Reveal
+                | RowCommand::DeleteWorktree
         ) && self.deletes_worktree(row)
         {
             return None;
         }
-        if command == RowCommand::DeleteWorktree && row.worked_on {
+        if *command == RowCommand::DeleteWorktree && row.worked_on {
             return None;
         }
         command.effect(self.item(row)?)
@@ -1931,7 +1947,7 @@ impl State {
             }
             Action::OnRow(card, command) => (self.rows.iter())
                 .find(|row| row.card == card)
-                .and_then(|row| self.row_effect(row, command))
+                .and_then(|row| self.row_effect(row, &command))
                 .map(Effect::Board)
                 .into_iter()
                 .collect(),
@@ -3080,6 +3096,7 @@ impl State {
     pub fn view<'a>(
         &'a self,
         work: &'a work_ui::State,
+        folders: Folders<'a>,
         modal_open: bool,
         daemon_health: &'a crate::daemon_health::State,
     ) -> Element<'a, Action> {
@@ -3103,6 +3120,7 @@ impl State {
         list::View {
             state: self,
             work,
+            folders,
             modal_open,
             daemon_health,
         }

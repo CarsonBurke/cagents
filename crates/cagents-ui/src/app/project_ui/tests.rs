@@ -6583,16 +6583,18 @@ fn deleting_many_worktrees_leaves_out_those_with_work_only_they_have() {
     assert!(app.candidates_selection_ui.dialog.is_some());
 }
 
-/// A row's menu asks about its one worktree as the sidebar does, with what
-/// deleting it would lose for the person to weigh.
+/// A row's menu does with its one worktree what the sidebar does: it asks about
+/// deleting it, with what that would lose for the person to weigh.
 #[test]
-fn a_rows_menu_asks_about_deleting_its_worktree() {
+fn a_rows_menu_does_with_its_worktree_what_the_sidebar_does() {
+    use cosmic::iced::futures::{FutureExt, StreamExt};
     let (mut app, _directory, _, worktrees) = two_worktrees();
     let project = app.sidebar_model.projects[0].repository.clone();
     let mut ask = |path: &Path| {
-        drop(app.work_effect(crate::work_ui::Effect::DeleteWorktree {
+        drop(app.work_effect(crate::work_ui::Effect::OnWorktree {
             project: project.clone(),
             path: path.to_owned(),
+            command: crate::sidebar::ProjectCommand::Delete,
         }));
         (app.project_ui.dialog.take()).map(|dialog| (dialog.target.worktree, dialog.cause))
     };
@@ -6603,6 +6605,20 @@ fn a_rows_menu_asks_about_deleting_its_worktree() {
     assert_eq!(ask(Path::new("/elsewhere/third")), None);
     let said = &app.status.as_ref().expect("a notice").message;
     assert_eq!(said, "This window doesn't list /elsewhere/third.");
+    let path = worktrees[1].path.clone();
+    let copying = app.work_effect(crate::work_ui::Effect::OnWorktree {
+        project,
+        path: path.clone(),
+        command: crate::sidebar::ProjectCommand::CopyPath,
+    });
+    let mut effects = iced::runtime::task::into_stream(copying).expect("something is copied");
+    let mut copied = None;
+    while copied.is_none()
+        && let Some(Some(effect)) = effects.next().now_or_never()
+    {
+        copied = crate::app::chat_ui::tests::clipboard_text(effect);
+    }
+    assert_eq!(copied, Some(path.display().to_string()));
 }
 
 /// One review that doesn't come keeps only its own worktree, once the person

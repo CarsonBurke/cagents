@@ -12,8 +12,8 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 // crate's root, as they did when they lived in `cagents-ui-kit`.
 use cagents::*;
 use cagents_ui_kit::{
-    code_fence, design, diff_view, interaction, live_read, pull_request_observations, sidebar,
-    steward_ui, text_selection, ui_controls,
+    code_fence, design, diff_view, external_editor, interaction, live_read,
+    pull_request_observations, sidebar, steward_ui, text_selection, ui_controls,
 };
 
 pub mod candidates_ui;

@@ -69,7 +69,11 @@ impl Cagents {
                     .map(|project| project.id);
                 self.open_project_worktree(project, path)
             }
-            Effect::DeleteWorktree { project, path } => {
+            Effect::OnWorktree {
+                project,
+                path,
+                command,
+            } => {
                 let listed = (self.sidebar_model.projects.iter())
                     .find(|candidate| candidate.repository == project)
                     .and_then(|project| {
@@ -84,10 +88,10 @@ impl Cagents {
                     ));
                     return Task::none();
                 };
-                self.dispatch(Message::ProjectUi(super::project_ui::Action::Command {
+                self.dispatch(Message::Sidebar(SidebarAction::ProjectCommand {
                     project_id,
                     worktree_id: Some(worktree),
-                    command: crate::sidebar::ProjectCommand::Delete,
+                    command,
                 }))
             }
             Effect::OpenPullRequest {

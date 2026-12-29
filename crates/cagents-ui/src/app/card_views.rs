@@ -758,6 +758,10 @@ impl Cagents {
                 .candidates_ui
                 .view(
                     &self.work_ui,
+                    crate::candidates_ui::Folders {
+                        editors: &self.sidebar_model.external_editors,
+                        device: self.sidebar_model.device.as_deref(),
+                    },
                     self.modal_is_open(),
                     &self.daemon_health_ui.health,
                 )

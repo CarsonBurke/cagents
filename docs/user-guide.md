@@ -726,9 +726,10 @@ the reason and **Try again**. While GitHub limits how often it may be asked,
 reading goes on by itself once it allows it.
 
 **Needs your review** means GitHub currently asks for your review, and **Review
-re-requested** that it asked you before as well. Candidates says above its list
-which projects have such requests, and a worktree in the sidebar shows a speech
-bubble for one while nothing more pressing goes on there.
+re-requested** that it asked you before as well. A button above the list in
+Candidates says how many such requests there are, and where they are in several
+projects, its menu names each. A worktree in the sidebar shows a speech bubble
+for one while nothing more pressing goes on there.
 
 ### Read the changes
 
@@ -1111,7 +1112,9 @@ Inspector → Mentioned pull requests** is on.
 
 Candidates is one list of the work there is to go through: your open pull
 requests, drafts too, and every branch with commits of its own or uncommitted
-changes, in every open project. It opens on the pull requests, or on
+changes, in every open project. What you left in a project's main checkout is
+listed too: changes nobody committed, or commits on its default branch that
+aren't pushed. Candidates opens on the pull requests, or on
 the branches of a project that has no pull request. **Branches** above the list
 shows only those that have no pull request yet, and **Open** only open pull
 requests and what an agent is on or stopped on; press the one that is on for
@@ -1151,9 +1154,11 @@ To have an automation look after work, press `S` on its row, or right-click it;
 `S` again takes it back while it still waits. The row then says where it is in
 the [steward queue](#automations-that-work-through-the-steward-queue).
 
-Right-click a row, or press `Shift+F10` on it, to open its agent's chat, its worktree, its pull
-request on GitHub or its Linear issue, to copy the name of its branch, or to
-[delete its worktree](#removing-a-worktree).
+Right-click a row, or press `Shift+F10` on it, to open its agent's chat, its
+pull request on GitHub or its Linear issue. Where several chats or terminals run
+in one worktree, the menu names each. It also opens the worktree in cagents, in
+an editor you have installed or in the file manager, copies the branch's name or
+the worktree's path, and [deletes the worktree](#removing-a-worktree).
 
 A **dot** beside a title marks work you haven't opened since it last changed.
 To clear it without opening the work, select it and press **Mark as read**. Rows
