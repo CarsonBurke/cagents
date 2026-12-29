@@ -1834,7 +1834,7 @@ mod tests {
         assert_eq!(
             detail_human(&test_detail(routed.clone(), Some(result)), 120_000),
             format!(
-                "00000000-0000-0000-0000-000000000001\tFinished\tNightly review\n{facts}\nRan on claude/system, the default account for its project.\nAll checks passed"
+                "00000000-0000-0000-0000-000000000001\tFinished\tNightly review\n{facts}\nRan on claude/system, the account new chats in its project use.\nAll checks passed"
             )
         );
         let asking = Uuid::from_u128(4);

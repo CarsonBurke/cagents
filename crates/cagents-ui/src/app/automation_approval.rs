@@ -749,7 +749,7 @@ fn command_settings(
     accounts: &[crate::automation_ui::AccountChoice],
 ) -> [(&'static str, String); 4] {
     let account_label = match &definition.accounts {
-        crate::commands::Accounts::Auto => "Automatic".to_owned(),
+        crate::commands::Accounts::Auto => crate::automation_ui::AUTO.to_owned(),
         crate::commands::Accounts::Pinned(ids) if ids.is_empty() => "No pinned accounts".to_owned(),
         crate::commands::Accounts::Pinned(ids) => ids
             .iter()
@@ -3785,7 +3785,7 @@ pub(super) mod tests {
         ] {
             assert!(summary.contains(expected), "{expected} in {summary}");
         }
-        assert!(summary.contains("Accounts: Automatic\n"), "{summary}");
+        assert!(summary.contains("Accounts: Auto\n"), "{summary}");
 
         // The other way round, what goes is said too.
         let after = std::mem::replace(&mut proposal.definition, former);

@@ -216,21 +216,46 @@ pub const DEFAULT: &str = "Default";
 
 /// The model and reasoning effort chosen for one provider. The model is the
 /// provider's default while empty.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ModelSelection {
     pub model: String,
     /// Whether the model is typed rather than chosen from the catalog.
     pub custom: bool,
     pub effort: Option<String>,
+    /// The model and effort it was opened with, which its provider may list
+    /// otherwise by now.
+    kept: Option<(String, Option<String>)>,
 }
+
+/// What it was opened with isn't part of what is chosen.
+impl PartialEq for ModelSelection {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.model, self.custom, &self.effort) == (&other.model, other.custom, &other.effort)
+    }
+}
+
+impl Eq for ModelSelection {}
 
 impl ModelSelection {
     /// A saved choice, reopened as it was saved.
     pub fn saved(model: Option<&str>, effort: Option<&str>) -> Self {
+        let model = model.unwrap_or_default().to_owned();
+        let effort = effort.map(str::to_owned);
         Self {
-            model: model.unwrap_or_default().to_owned(),
+            kept: Some((model.clone(), effort.clone())),
+            model,
             custom: false,
-            effort: effort.map(str::to_owned),
+            effort,
+        }
+    }
+
+    /// A choice as it was last left unsaved, in the form of this one.
+    pub fn resumed(self, model: String, custom: bool, effort: Option<String>) -> Self {
+        Self {
+            model,
+            custom,
+            effort,
+            kept: self.kept,
         }
     }
 
@@ -263,6 +288,15 @@ impl ModelSelection {
     }
 
     pub fn choose(&mut self, choice: ModelChoice, models: &[Model]) {
+        let same = !self.custom
+            && match &choice {
+                ModelChoice::Default => self.model.trim().is_empty(),
+                ModelChoice::Listed(id) => self.model.trim() == id,
+                ModelChoice::Custom => false,
+            };
+        if same {
+            return;
+        }
         match choice {
             ModelChoice::Default => {
                 self.model.clear();
@@ -289,9 +323,20 @@ impl ModelSelection {
         }
     }
 
-    /// Refuses an effort the listed model does not offer, by name. A typed
-    /// model's efforts are the provider's to check.
+    /// Refuses a typed model left empty, and an effort the listed model does
+    /// not offer, by name. A typed model's efforts are the provider's to
+    /// check, and what was saved before stays as it is.
     pub fn check(&self, models: &[Model]) -> Result<(), String> {
+        if self.custom && self.model.trim().is_empty() {
+            return Err("Enter the model’s ID, or choose a model from the list".into());
+        }
+        if self
+            .kept
+            .as_ref()
+            .is_some_and(|(model, effort)| *model == self.model && *effort == self.effort)
+        {
+            return Ok(());
+        }
         match (self.listed(models), &self.effort) {
             (Some(model), Some(effort)) if !model.reasoning.contains(effort) => Err(format!(
                 "{} does not offer the {effort} reasoning effort; choose one it lists",

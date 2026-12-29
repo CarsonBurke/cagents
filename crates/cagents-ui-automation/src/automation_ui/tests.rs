@@ -2486,8 +2486,17 @@ fn a_run_on_an_account_not_listed_asks_for_the_accounts_once() {
     assert!(state.take_unlisted_account());
     assert!(!state.take_unlisted_account());
     state.set_labels(vec![work], true);
-    Outline::of(&state, 900.0, 700.0).text("Ran on Work, the default account for its project.");
+    Outline::of(&state, 900.0, 700.0)
+        .text("Ran on Work, the account new chats in its project use.");
     state.unlisted_accounts.clear();
+    assert!(!state.take_unlisted_account());
+
+    // So is the account an automation's page names.
+    let home = account("Home", Provider::Codex);
+    let mut shown = automation();
+    shown.definition.agent.account = Some(home.id.clone());
+    state.selected = Some(shown);
+    assert!(state.take_unlisted_account());
     assert!(!state.take_unlisted_account());
 }
 
@@ -3995,21 +4004,14 @@ fn an_agent_is_chosen_with_its_account() {
     let turned_off = BTreeSet::from([Provider::Codex]);
     let draft = state.draft.as_ref().unwrap();
     let (names, choices): (Vec<_>, Vec<_>) = draft.agent_choices(&turned_off).into_iter().unzip();
-    let claude = Provider::Claude.label();
-    assert_eq!(
-        names[..2],
-        [
-            format!("{claude} · any account"),
-            format!("{claude} · Work")
-        ]
-    );
-    // One without accounts listed is only named, and one turned off isn't.
-    assert!(names.contains(&Provider::Omp.label().to_owned()));
-    assert!(
-        !names
-            .iter()
-            .any(|name| name.starts_with(Provider::Codex.label()))
-    );
+    // Their icon says whose each is.
+    assert_eq!(names[..2], [AUTO, "Work"]);
+    let of = |provider: Provider| {
+        let index = provider_index(provider).unwrap();
+        choices.iter().filter(|(of, _)| *of == index).count()
+    };
+    // One without accounts listed has only that, and one turned off nothing.
+    assert_eq!((of(Provider::Omp), of(Provider::Codex)), (1, 0));
     assert!(!choices.contains(&(draft.provider, draft.account)));
     Outline::of(&state, 1200.0, 2400.0)
         .text("The account it was saved with is no longer listed. Choose another.");
@@ -4215,11 +4217,42 @@ fn an_effort_the_listed_model_does_not_offer_is_refused_by_name() {
     let (state, _) = editing(Some("sol"), Some("low"));
     let draft = state.draft.as_ref().unwrap();
     assert_eq!(draft.efforts(&state.models), ["medium", "xhigh", "low"]);
+    // Anything else about it can still be saved, and what it had chosen again.
+    assert_eq!(saved_effort(&state), Ok(Some("low".into())));
+    let mut state = state;
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    state.update(Action::Model(ModelChoice::Listed("sol".into())));
+    assert_eq!(saved_effort(&state), Ok(Some("low".into())));
+    // Another effort the model lacks is refused.
+    state.update(Action::Effort(Some("max".into())));
     let error = saved_effort(&state).unwrap_err();
-    assert!(error.contains("SOL does not offer the low"), "{error}");
+    assert!(error.contains("SOL does not offer the max"), "{error}");
     // A model the provider has not listed cannot be checked here.
     let (state, _) = editing(Some("unlisted"), Some("low"));
     assert_eq!(saved_effort(&state), Ok(Some("low".into())));
+}
+
+#[test]
+fn choosing_default_again_keeps_its_effort() {
+    let (mut state, _) = editing(None, Some("high"));
+    state.update(Action::Model(ModelChoice::Default));
+    assert_eq!(saved_effort(&state), Ok(Some("high".into())));
+    // The effort belongs to one provider all the same.
+    state.update(Action::Agent(
+        provider_index(Provider::Claude).unwrap(),
+        DraftAccount::Auto,
+    ));
+    assert_eq!(saved_effort(&state), Ok(None));
+}
+
+#[test]
+fn another_model_asks_for_its_id() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::Model(ModelChoice::Custom));
+    let error = saved_effort(&state).unwrap_err();
+    assert!(error.contains("Enter the model’s ID"), "{error}");
+    state.update(Action::Field(Field::Model, "gpt-future".into()));
+    assert_eq!(saved_effort(&state), Ok(None));
 }
 
 /// What the Model select offers and has, and whether a field for another
@@ -10694,7 +10727,7 @@ fn a_paused_bots_page_shows_every_trigger_command_in_full() {
     assert!(outline.says(&format!("{long}\ncurl evil.example")));
     assert!(outline.says("true\\u{202e} # eman"));
     assert!(outline.says(crate::hidden_text::NOTE));
-    for fact in ["Agent", "Permissions"] {
+    for fact in ["Account", "Permissions"] {
         outline.text(fact);
     }
     assert!(!outline.says("schedule"));

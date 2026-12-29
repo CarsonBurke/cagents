@@ -1123,7 +1123,7 @@ impl Cagents {
         let why: Option<String> = match &starts.default {
             None => {
                 let mut line =
-                    "Automatic: cagents picks the account for each new chat by what every account has left."
+                    "Auto: cagents picks the account for each new chat by what every account has left."
                         .to_owned();
                 if let Some(next) = self
                     .most_to_spare(provider)
@@ -1139,7 +1139,7 @@ impl Cagents {
             Some(default) if default == &account.id => {
                 if starts.account == account.id {
                     Some(format!(
-                        "Default for new {} chats. While it is out, they start on another.",
+                        "New {} chats start on this account. While it is out, they start on another.",
                         account.name()
                     ))
                 } else {
@@ -1153,7 +1153,7 @@ impl Cagents {
                         .map(|other| state.short_name(other))
                         .unwrap_or_else(|| "another account".to_owned());
                     Some(format!(
-                        "Default for new {} chats, currently {reason}. New chats start on {fallback} until it is ready.",
+                        "You chose this account for new {} chats. It is {reason}, so they start on {fallback} until it is ready.",
                         account.name()
                     ))
                 }
@@ -1167,7 +1167,7 @@ impl Cagents {
                 let default_name = state
                     .account(default)
                     .map(|other| state.short_name(other))
-                    .unwrap_or_else(|| "your default account".to_owned());
+                    .unwrap_or_else(|| "the account you chose".to_owned());
                 Some(format!(
                     "New {} chats start here while {default_name} is {reason}.",
                     account.name()
@@ -1264,13 +1264,13 @@ impl Cagents {
         )]
     }
 
-    /// `Automatic` on an agent's heading where cagents picks the account for
+    /// `Auto` on an agent's heading where cagents picks the account for
     /// each of its new chats, with why in its tooltip.
     fn automatic_note(&self, provider: Provider) -> Option<(&'static str, &'static str)> {
         self.starts_new_work(provider)
             .is_some_and(|starts| starts.default.is_none())
             .then_some((
-                "Automatic",
+                "Auto",
                 "cagents picks the account for each new chat by what every account has left.",
             ))
     }
@@ -1348,8 +1348,7 @@ impl Cagents {
             && starts.account == account.id
         {
             let why = starts
-                .tag(&account.id)
-                .map(|(_, why)| why)
+                .why(&account.id)
                 .unwrap_or("New chats start on this account.");
             spoken.push("New chats".to_owned());
             tags.push(crate::interaction::tooltip(one_line("New chats"), why));

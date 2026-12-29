@@ -399,7 +399,7 @@ impl Draft {
         let accounts = if self.automatic {
             Accounts::Auto
         } else if self.pinned.is_empty() {
-            return Err("Choose at least one account, or let it choose automatically".into());
+            return Err("Choose at least one account, or choose Auto".into());
         } else {
             Accounts::Pinned(self.pinned.clone())
         };
@@ -1157,7 +1157,6 @@ pub fn routing_line(decision: &RoutingDecision, account: &str) -> String {
     format!("{line} — {}", decision.reason.describe())
 }
 
-/// The provider `id` signs in to, which its first part names.
 /// An account as the reader named it. One this window does not list is named
 /// by its provider alone: its ID is the installation's, not the reader's.
 pub fn account_label<'a>(
@@ -1581,7 +1580,7 @@ impl State {
         }
         let accounts: Element<'_, Action> = match &definition.accounts {
             Accounts::Auto => widget::column::with_children(vec![
-                crate::design::body("Automatic").into(),
+                crate::design::body(crate::automation_ui::AUTO).into(),
                 crate::design::caption(
                     "Each run uses whichever allowed account has the most usage to spare.",
                 )
@@ -1986,7 +1985,7 @@ impl State {
             .push(crate::design::caption("Accounts"))
             .push(
                 crate::ui_controls::field::select(
-                    vec!["Automatic", "Only the accounts I choose"],
+                    vec![crate::automation_ui::AUTO, "Only the accounts I choose"],
                     Some(usize::from(!draft.automatic)),
                     |choice| Action::Automatic(choice == 0),
                 )

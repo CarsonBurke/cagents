@@ -152,7 +152,7 @@ with the reset attempt. A provider can take a few minutes to show a refill it
 has confirmed; the result then says so, with the command that reads the account
 again. The reset you used is no longer listed until the provider reports one
 again. An agent with **Full approvals** can also link, restore, archive and
-remove accounts and change the default, as you can from a system terminal; one
+remove accounts and choose the one new chats use, as you can from a system terminal; one
 whose approvals are limited can't.
 
 Each attempt has an idempotency key. If the result is uncertain, cagents reads
@@ -184,7 +184,7 @@ refreshing credentials. Normal sign-in remains the provider CLI's responsibility
 ## Choosing defaults from the CLI
 
 `cagents account default claude plan1` makes the Claude account called
-`plan1@example.com` (or labelled `plan1`) the default. It accepts any name
+`plan1@example.com` (or labelled `plan1`) the one new Claude Code chats use. It accepts any name
 `cagents account list` shows, the part of an email before `@`, or a stable ID
 such as `claude/system`, looked up among that provider's accounts on the
 selected daemon. A name matching more than one account is refused with the
@@ -195,10 +195,10 @@ the client never supplies an account home or replaces the account registry.
 The daemon checks the current registry revision and refuses removed, archived,
 wrong-provider and known conflicting accounts. A concurrent edit requires a
 fresh explicit command; the CLI does not retry a failed preference write.
-Agent-authenticated callers cannot change defaults. Omp chooses its own accounts
+Agent-authenticated callers cannot change this choice. Omp chooses its own accounts
 and accepts only `automatic`. Existing chats keep their recorded account.
 
-New installations use **Automatic** for each provider. Add each subscription
+New installations use **Auto** for each provider. Add each subscription
 once with its provider's browser or device-code sign-in. Thereafter the CLI
 uses its saved login and refreshes its own tokens. The Claude reset adapter
 described above is the only direct credential reader; cagents does not copy
@@ -218,7 +218,7 @@ handoff; after it finishes, cagents verifies the account before accepting its
 new identity. This explicit re-login intent belongs to the window that started
 it; reopening a window does not authorize an unexpected change of identity.
 
-Automatic routes each new chat by capacity when it starts. New native
+Auto routes each new chat by capacity when it starts. New native
 chats, unpinned CLI agent launches and commands ask the daemon, which counts
 every chat it hosts and every launch it has just routed. Among the
 provider's accounts with a recent successful quota report, it treats an account
@@ -288,11 +288,11 @@ on the eligible account with the most reported allowance left.
 
 Selecting an account in a chat pins that chat, even if it was already
 using that account. Selecting an account for a project keeps the project's work
-on it. A provider's default is where new work starts first. While it is
+on it. The account you choose for a provider's new chats is where new work starts first. While it is
 exhausted or signed out, chats, agents, commands and shell terminals
-start on another account, and on the default again once it has usage. The
+start on another account, and on that one again once it has usage. The
 Accounts pane and the status bar show which account they start on meanwhile. An
-automation goes by the same choice unless you name an account in it. Choose **Automatic** in Settings →
+automation goes by the same choice unless you name an account in it. Choose **Auto** in Settings →
 Accounts to have cagents compare every account for each new chat; clear
 a project choice to inherit the provider's. Existing saved chats retain
 their previous account. A new agent that still waits for a free slot starts on
@@ -300,12 +300,12 @@ the account its project has by then, unless an account was named for it or
 cagents can't confirm that it keeps its permission mode there. An agent of your
 own that names no mode, with no default set, takes the new account's own.
 
-On **Automatic**, an account that may bill each use comes after every account on a plan
+On **Auto**, an account that may bill each use comes after every account on a plan
 with room. Before new work starts on such an account, cagents reads every plan whose
 usage it doesn't currently know, for at most 12 seconds. Where that fails it goes by the
 last reading, and it tries a plan it never read before an account that may bill. If no
 plan has room and the provider's own login is such an account, new work starts there
-rather than wait. If that login, or the account you made the default, was never set up
+rather than wait. If that login, or the account you chose for new chats, was never set up
 or is signed out, new work starts on an account you added that may bill. If it has only
 used up its limits, new work waits for the reset instead of going to an added account
 that runs on an API key or a cloud provider, unless you choose that account. Before
@@ -317,16 +317,16 @@ Codex account whose work another provider takes, and one whose settings send its
 requests to a gateway or another address, or send other credentials with them, where
 cagents can't tell who pays. A Claude account signed in through the Claude Console is
 billed for each use too, but Claude Code doesn't tell cagents that apart from a plan it
-couldn't read, so it ranks as a plan. Choose a default account if you have such a
-sign-in.
+couldn't read, so it ranks as a plan. If you have such a sign-in, choose the account
+new chats use yourself.
 
 While the account of a Claude or Codex chat is exhausted or signed out, its
 next message moves it to another, unless that account was chosen for the chat
 or its project. The composer's footer names the account in use. The same
 goes for a chat an agent starts, where naming an account chooses it. A
-chat saved before cagents recorded that choice may move if Automatic chose its
-account or it is on the provider's default. One you resume from a provider's own
-history may move while the provider is on Automatic.
+chat saved before cagents recorded that choice may move if Auto chose its
+account or it is on the one you chose for new chats. One you resume from a provider's own
+history may move while the provider is on Auto.
 
 When the account runs out during a turn, the chat does not wait for that
 message. It moves to an account with usage left and is asked once to finish the
@@ -802,8 +802,8 @@ paste-code flow locally and over SSH. A shell where you run `agy` on its own
 uses the system sign-in. Antigravity's XDG configuration, including plugin
 secrets under `~/.config/antigravity` by default, is shared across its homes.
 
-A project account choice applies to new Antigravity chats. To set the device's
-default, run `cagents account default agy agy/ACCOUNT-ID`. Saved chats retain
+A project account choice applies to new Antigravity chats. To choose the
+account all other new ones on this device use, run `cagents account default agy agy/ACCOUNT-ID`. Saved chats retain
 the home they started with. A saved launch without an account home uses the
 system sign-in. While a saved chat's account is exhausted or signed out, unless
 the chat or its project is pinned to it, Send keeps the unsent message in place
@@ -894,7 +894,7 @@ The path belongs to the selected device. Quote `~/...` for remote homes so
 your local shell does not expand it. The daemon validates that the directory
 belongs to its user and reserves it against conflicting live activity. This
 registers the existing home without copying files, modifying configuration,
-changing defaults or replacing another account. Omp manages its own logins.
+changing which account new chats use or replacing another account. Omp manages its own logins.
 Hosted agent credentials cannot authorize account lifecycle changes.
 
 The result reports **registered**. Authentication and execution readiness are
@@ -955,8 +955,8 @@ cagents account archive codex/00000000-0000-4000-8000-000000000001 --move-to cod
 ```
 
 Archive signs out the managed Claude or Codex home through its provider CLI,
-keeps its history on disk, and removes it from account routing. Defaults that
-pointed to the archived account inherit ordinary routing again.
+keeps its history on disk, and removes it from account routing. New chats that
+used the archived account go back to ordinary routing.
 
 With `--move-to`, the daemon copies the transcripts to an active account of the
 same provider before signing out. Close hosted sessions on that account too.
