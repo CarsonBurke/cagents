@@ -178,7 +178,7 @@ pub(super) fn plan_clearing(
     let plan = host
         .services()
         .work()
-        .ok_or_else(|| invalid("The Work board is unavailable".into()))?
+        .ok_or_else(|| invalid("The list of branches and pull requests is unavailable".into()))?
         .clearing_plan(host, &request)
         .map_err(invalid)?;
     reply::<crate::work::PlanClearing>(frame, proof, plan, Vec::new())
@@ -213,7 +213,7 @@ pub(super) fn removal_blocker(
     let blocker = host
         .services()
         .work()
-        .ok_or_else(|| invalid("The Work board is unavailable".into()))?
+        .ok_or_else(|| invalid("The list of branches and pull requests is unavailable".into()))?
         .removal_blocker_for(host, &request, caller)
         .map_err(invalid)?;
     reply::<crate::work::RemovalBlocker>(frame, proof, blocker, Vec::new())
@@ -245,7 +245,7 @@ pub(super) fn fetch(
         |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
     host.services()
         .work()
-        .ok_or_else(|| invalid("The Work board is unavailable".into()))?
+        .ok_or_else(|| invalid("The list of branches and pull requests is unavailable".into()))?
         .fetch_scope(host, &scope)
         .map_err(invalid)?;
     reply::<WorkFetch>(frame, proof, (), Vec::new())

@@ -9699,7 +9699,6 @@ fn listed_candidate() -> (Cagents, CardId, Target, crate::model::TerminalId) {
     use crate::{candidates as wire, candidates_ui as ui, work_ui as board};
     let (mut app, card, target) = live_app(Some("limited"));
     let session = chat_runtime(&app, card).session.id;
-    app.settings.candidates_enabled = true;
     app.settings.candidates_pull_request_filter = crate::settings::PullRequestFilter::Any;
     drop(app.open_candidates(None));
     let generation = app.work_ui.watch_generation();
@@ -41417,7 +41416,7 @@ pub(super) fn assert_chat_copy_task_has_no_effects(task: Task<Message>, reason: 
 }
 
 // Apply the same guard as the windowing shell when inspecting a text write.
-pub(super) fn clipboard_text(
+pub(in crate::app) fn clipboard_text(
     effect: iced::runtime::Action<cosmic::Action<Message>>,
 ) -> Option<String> {
     use iced::runtime::{Action, clipboard};

@@ -27,9 +27,9 @@ agents has:
 - branches nobody has touched for weeks, `--leftovers` in each project (40);
 - more filed branches, `--more` in each project (none), for a list at the
   scale of someone who files all their agents' work;
-- what is no candidate: a merged and a closed pull request's worktrees,
-  uncommitted changes in atlas's main checkout, and a detached checkout with
-  a commit of its own.
+- uncommitted changes in atlas's main checkout;
+- what is no candidate: a merged and a closed pull request's worktrees, and a
+  detached checkout with a commit of its own.
 
 It prints the projects' paths and the candidates filed as JSON, for a steps
 file to open the projects with `cagents project open`;
@@ -448,9 +448,8 @@ def prepare(project, titles, leftovers):
     for index, title in enumerate(old[:leftovers]):
         branch(project, f"old/{slug(title)}", [title], NOW - (14 + index * 105 // leftovers) * DAY)
     if name == "atlas":
-        # No candidates: the main checkout's own unsaved changes, and a commit
-        # no branch holds.
         change(project, ["src/core.rs"], NOW - HOUR)
+        # No candidate: a commit no branch holds.
         detached = project / ".worktrees" / "bisect-labels"
         git(project, "worktree", "add", "--quiet", "--detach", str(detached), "main")
         commit(detached, {"src/bisect.rs": lines("BISECT", 4)}, "Try halving the label pass", NOW - 5 * HOUR)

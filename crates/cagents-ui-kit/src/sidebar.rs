@@ -264,8 +264,8 @@ impl SidebarMode {
 }
 
 /// Coarse filters which can be combined with the free-text query. A view
-/// saved by a build that had a pull request filter restores as `All`; its
-/// list now lives in the Worktrees pane (see `known_or_default`).
+/// saved by a build that had a pull request filter restores as `All`
+/// (see `known_or_default`).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -1928,21 +1928,6 @@ impl SidebarProject {
         }
     }
 
-    /// Whether every pull request the project shows, in its list and on its
-    /// worktrees, is stamped with `holds`.
-    pub fn pull_requests_held_as(&self, holds: crate::ui_controls::Holds) -> bool {
-        self.pull_request_holds == holds
-            && self
-                .display_pull_requests()
-                .iter()
-                .all(|row| row.held_as(holds, holds, holds))
-            && self
-                .worktrees
-                .iter()
-                .filter_map(SidebarWorktree::pull_request)
-                .all(|row| row.held_as(holds, holds, holds))
-    }
-
     /// Stamps every pull request the project shows, in its list and on its
     /// worktrees, with what its last read of GitHub still vouches for, so a
     /// state shows only while the chat's links to the same pull request show
@@ -2074,21 +2059,14 @@ impl SidebarProject {
     /// How many of the pull requests it lists wait for the user's review;
     /// none when it lists none, since nothing would lead the user to them.
     pub fn reviews_requested(&self) -> usize {
-        if !self.lists_pull_requests() {
-            return 0;
-        }
-        self.display_pull_requests()
-            .iter()
-            .filter(|pr| pr.review_requested())
-            .count()
+        self.reviews_to_give().count()
     }
 
-    /// The pull requests GitHub last said wait for the user's review, however
-    /// long ago that was; none when it lists none.
-    pub fn last_reviews_requested(&self) -> impl Iterator<Item = &SidebarPullRequest> {
+    /// The pull requests [`Self::reviews_requested`] counts.
+    pub fn reviews_to_give(&self) -> impl Iterator<Item = &SidebarPullRequest> {
         self.display_pull_requests()
             .iter()
-            .filter(|pr| self.lists_pull_requests() && pr.needs_review && !pr.is_terminal())
+            .filter(|pr| self.lists_pull_requests() && pr.review_requested())
     }
 
     pub fn display_pull_requests(&self) -> &[SidebarPullRequest] {
@@ -2109,9 +2087,8 @@ impl SidebarProject {
         self.github_ready = false;
     }
 
-    /// Whether a query, folded by [`fold_query`], finds this row as the
-    /// sidebar search does.
-    pub fn matches(&self, folded_query: &str) -> bool {
+    /// Whether a folded query finds this row.
+    pub(crate) fn matches(&self, folded_query: &str) -> bool {
         self.search_rank(folded_query).is_some()
     }
 
@@ -2501,9 +2478,8 @@ impl SidebarWorktree {
         self.refresh_status_chrome();
     }
 
-    /// Whether a query, folded by [`fold_query`], finds this row as the
-    /// sidebar search does.
-    pub fn matches(&self, folded_query: &str) -> bool {
+    /// Whether a folded query finds this row.
+    pub(crate) fn matches(&self, folded_query: &str) -> bool {
         self.search_rank(folded_query).is_some()
     }
 
@@ -5001,8 +4977,6 @@ pub enum SidebarAction {
     },
     OpenSettings,
     OpenAutomations,
-    /// Opens the window's Work board.
-    OpenWork,
 
     OpenCommit {
         key: ActiveWorktreeKey,

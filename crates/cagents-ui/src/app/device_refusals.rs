@@ -231,7 +231,6 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::TogglePinBot { .. }
         | A::NewBot
         | A::AddBuiltinBot(_)
-        | A::OpenWork
         | A::NextDecision
         | A::NextFailed
         | A::SetWorktreePanel { .. }

@@ -296,12 +296,9 @@ fn a_turn_off_screen_changes_what_is_said_of_the_wait() {
         app::{chat_ui::Action, projection_oracle::disable_settling},
         candidates_ui::Halt,
         chat::{Snapshot, client::Wake},
-        work_ui::Layout,
     };
     for turn_ran in [false, true] {
         let (mut app, [card], [chat]) = app_with(["chat"]);
-        app.settings.candidates_enabled = true;
-        drop(app.update_work_ui(crate::work_ui::Action::Layout(Layout::Candidates)));
         let snapshot = Snapshot {
             session_id: Some("chat".into()),
             ready: true,

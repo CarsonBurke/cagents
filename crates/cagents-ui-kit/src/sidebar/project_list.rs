@@ -1064,9 +1064,9 @@ pub(super) fn utilities<'a>(
     .on_press_maybe(gated(SidebarAction::ToggleProjects, modal_open))
     .id(Id::new("command.toggle-projects"))
     .into();
-    let [settings, work] = utility_controls(modal_open, Some(shortcuts));
+    let settings = settings_control(modal_open, Some(shortcuts));
     if compact {
-        let children: Vec<Element<'a, SidebarAction>> = vec![toggle, settings, work];
+        let children: Vec<Element<'a, SidebarAction>> = vec![toggle, settings];
         let rail = widget::column::with_children(children)
             .align_x(Alignment::Center)
             .spacing(space::XS)
@@ -1098,15 +1098,15 @@ pub(super) fn utilities<'a>(
             .width(Length::Fill)
             .into()
     };
-    // Three controls and the gaps about them, past the window's own.
-    let beside = 3.0 * design::PRIMARY_CONTROL_SIZE + 4.0 * space::XXS + 2.0 * space::XS;
+    // Two controls and the gaps about them, past the window's own.
+    let beside = 2.0 * design::PRIMARY_CONTROL_SIZE + 3.0 * space::XXS + 2.0 * space::XS;
     if let Some(controls) = controls
         && width < controls.width + beside
     {
         return window_gestures(
             widget::column::with_children(vec![
                 row(vec![fill(), toggle]).into(),
-                row(vec![settings, work]).into(),
+                row(vec![settings]).into(),
             ])
             .width(Length::Fill),
         );
@@ -1119,14 +1119,14 @@ pub(super) fn utilities<'a>(
     });
     window_gestures(row(leading
         .into_iter()
-        .chain([settings, work, fill(), toggle])
+        .chain([settings, fill(), toggle])
         .collect()))
 }
 
-fn utility_controls<'a>(
+fn settings_control<'a>(
     modal_open: bool,
     shortcuts: Option<&crate::settings::KeyboardShortcuts>,
-) -> [Element<'a, SidebarAction>; 2] {
+) -> Element<'a, SidebarAction> {
     let label = shortcuts.map_or_else(
         || crate::interaction::TipBody::from("Settings"),
         |shortcuts| {
@@ -1138,39 +1138,19 @@ fn utility_controls<'a>(
             .into()
         },
     );
-    let settings: Element<'a, SidebarAction> =
-        crate::ui_controls::icon_button(Icon::Settings, label)
-            .on_press_maybe(gated(SidebarAction::OpenSettings, modal_open))
-            .id(stable_id("settings"))
-            .into();
-    let work = crate::ui_controls::icon_button(
-        Icon::Board,
-        crate::interaction::RichTip::new("Work board")
-            .note("Every worktree and branch in progress"),
-    )
-    .on_press_maybe(gated(SidebarAction::OpenWork, modal_open))
-    .id(stable_id("work"))
-    .into();
-    [settings, work]
+    crate::ui_controls::icon_button(Icon::Settings, label)
+        .on_press_maybe(gated(SidebarAction::OpenSettings, modal_open))
+        .id(stable_id("settings"))
+        .into()
 }
 
-// The standalone editor still mounts its utility controls below its file pane.
-pub(super) fn footer<'a>(compact: bool, modal_open: bool) -> Element<'a, SidebarAction> {
-    let [settings, work] = utility_controls(modal_open, None);
-    if compact {
-        widget::column::with_children(vec![work, settings])
-            .align_x(Alignment::Center)
-            .spacing(space::XS)
-            .padding(space::XS)
-            .width(Length::Fill)
-            .into()
-    } else {
-        widget::row::with_children(vec![work, settings])
-            .align_y(Alignment::Center)
-            .padding(space::XS)
-            .width(Length::Fill)
-            .into()
-    }
+// The standalone editor still mounts it below its file pane.
+pub(super) fn footer<'a>(modal_open: bool) -> Element<'a, SidebarAction> {
+    widget::row::with_children(vec![settings_control(modal_open, None)])
+        .align_y(Alignment::Center)
+        .padding(space::XS)
+        .width(Length::Fill)
+        .into()
 }
 
 /// The project filter input.

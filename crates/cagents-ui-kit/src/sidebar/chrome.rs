@@ -1426,11 +1426,6 @@ pub fn workspace_rows<'a>(
     destinations
 }
 
-/// A search query in the form row matchers compare it in.
-pub fn fold_query(query: &str) -> Box<str> {
-    fold(query.trim())
-}
-
 /// Case-folds a filter key. Entities store the result so the free-text filter
 /// never folds a candidate while rendering.
 pub(super) fn fold(value: &str) -> Box<str> {

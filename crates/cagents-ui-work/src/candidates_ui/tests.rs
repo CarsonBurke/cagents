@@ -503,7 +503,7 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     assert_eq!(shown(&state).len(), 6);
 
     state.show_board(Some(&Arc::new(with_a_pull_request())));
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
     assert_eq!(shown(&state), ["Keep labels upright"]);
 
@@ -535,7 +535,7 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     assert_eq!(shown(&state), ["Third"]);
     // The window hands over what the settings keep after every change.
     state.set_pull_request_filter(PullRequestFilter::With);
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(shown(&state), ["Third"]);
     state.update(Action::Query(String::new()));
 
@@ -544,7 +544,7 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     state.update(Action::PullRequests(PullRequestFilter::With));
     assert!(says(&state, "No open pull requests in atlas"));
     state.show_board(Some(&Arc::new(two_projects())));
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
 
     // GitHub may still have some.
@@ -651,6 +651,7 @@ fn a_board_with_the_same_work_leaves_the_rows_alone() {
 #[test]
 fn rows_hold_their_places_until_the_person_comes_back() {
     let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::Pointed(true));
     state.update(Action::Step(ListStep::Next));
     state.update(Action::Step(ListStep::Next));
     assert_eq!(current(&state).as_deref(), Some("Second"));
@@ -684,10 +685,10 @@ fn rows_hold_their_places_until_the_person_comes_back() {
 
     // Left with some selected, they are found as they were.
     state.update(Action::ToggleCurrent);
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(shown(&state)[..3], ["# atlas", "First", "Fourth"]);
     state.update(Action::ClearSelection);
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(shown(&state)[..3], ["# atlas", "Fourth", "First"]);
 }
 
@@ -702,7 +703,7 @@ fn accessible_nodes_with(
     work: &work_ui::State,
 ) -> Vec<iced_accessibility::A11yNode> {
     let health = crate::daemon_health::State::Responsive;
-    nodes_of(state.view(work, false, &health))
+    nodes_of(state.view(work, Folders::default(), false, &health))
 }
 
 fn nodes_of<Message>(mut element: Element<'_, Message>) -> Vec<iced_accessibility::A11yNode> {
@@ -2211,16 +2212,6 @@ fn the_pull_request_filter_is_remembered() {
 }
 
 #[test]
-fn a_worktree_links_to_its_open_candidate_over_a_closed_one() {
-    let mut old = candidate(1, "Old", 100);
-    old.state = CandidateState::Discarded;
-    let mut new = candidate(2, "New", 50);
-    new.worktree = old.worktree.clone();
-    let linked = by_worktree(&[old.clone(), new]);
-    assert_eq!(linked[&old.worktree].title, "New");
-}
-
-#[test]
 fn an_answer_for_a_page_since_left_never_lands_on_another() {
     let first = candidate(1, "First", 100);
     let second = candidate(2, "Second", 200);
@@ -2906,7 +2897,12 @@ fn send_review_button_counts_saved_drafts_and_open_editor_without_double_countin
         state.update(Action::Page(page::Action::Tab(tab)));
         let work = work_ui::State::default();
         crate::ui_controls::accessibility_probe::control_bounds(
-            state.view(&work, false, &crate::daemon_health::State::Responsive),
+            state.view(
+                &work,
+                Folders::default(),
+                false,
+                &crate::daemon_health::State::Responsive,
+            ),
             900.0,
         )
         .into_iter()
@@ -3265,7 +3261,12 @@ fn a_review_that_failed_says_so_on_every_tab() {
         state.update(Action::Page(page::Action::Tab(tab)));
         let work = work_ui::State::default();
         let controls = crate::ui_controls::accessibility_probe::control_bounds(
-            state.view(&work, false, &crate::daemon_health::State::Responsive),
+            state.view(
+                &work,
+                Folders::default(),
+                false,
+                &crate::daemon_health::State::Responsive,
+            ),
             900.0,
         );
         for name in ["Try again", "Send to a new chat", "Dismiss this error"] {
@@ -3771,20 +3772,88 @@ fn keys_wait_for_the_list() {
     assert_eq!(press(&mut state, "Down", Modifiers::empty()).len(), 1);
 }
 
-/// Reading down the list with the wheel keeps the rows where they are, as
-/// anything else done there does.
+/// Rows stay under the pointer while it is over the list. Without it, what
+/// an agent is at now goes first at once, whatever the person did here before,
+/// and the keyboard stays on its row.
 #[test]
-fn scrolling_holds_the_rows() {
+fn rows_hold_their_places_under_the_pointer_only() {
+    let listing = |first: u64, second: u64| {
+        let items = vec![
+            branch("atlas", "a", "First", first),
+            branch("atlas", "b", "Second", second),
+        ];
+        Arc::new(board(&["atlas"], items))
+    };
+    let mut state = viewing(Board::clone(&listing(1, 2)), Vec::new());
+    state.update(Action::Step(ListStep::Next));
+    assert_eq!(current(&state).as_deref(), Some("First"));
+    state.update(Action::Pointed(true));
+    state.show_board(Some(&listing(2, 1)));
+    assert_eq!(shown(&state), ["First", "Second"]);
+
+    // A board that brings nothing new is the moment to sort them.
+    state.update(Action::Pointed(false));
+    state.show_board(Some(&listing(2, 1)));
+    assert_eq!(shown(&state), ["Second", "First"]);
+    assert_eq!(current(&state).as_deref(), Some("First"));
+    state.show_board(Some(&listing(1, 2)));
+    assert_eq!(shown(&state), ["First", "Second"]);
+
+    // A pointer that was there when the list went away may be anywhere.
+    state.update(Action::Pointed(true));
+    state.shown_again();
+    state.show_board(Some(&listing(2, 1)));
+    assert_eq!(shown(&state), ["Second", "First"]);
+}
+
+/// A list of branches stays one when the first of them gets a pull request,
+/// which would else take every other row away while it is read.
+#[test]
+fn a_first_pull_request_leaves_the_branches_listed() {
     let mut state = viewing(two_projects(), Vec::new());
-    let long_ago = Instant::now().checked_sub(SETTLED * 2);
-    state.touched = long_ago;
-    assert!(!state.holds(Instant::now()));
-    state.update(Action::Tick);
-    assert!(!state.holds(Instant::now()), "nobody did anything");
-    state.scrolled.set(true);
-    state.update(Action::Tick);
-    assert!(state.holds(Instant::now()));
-    assert!(!state.scrolled.get());
+    state.set_pull_request_filter(PullRequestFilter::With);
+    assert_eq!(
+        state.filter.pull_requests,
+        PullRequestFilter::Without,
+        "there is no pull request"
+    );
+    let mut changed = two_projects();
+    changed.items[0].pull_request = Some(pull_request(48, "Keep labels upright"));
+    state.show_board(Some(&Arc::new(changed)));
+    assert_eq!(state.filter.pull_requests, PullRequestFilter::Without);
+    state.shown_again();
+    assert_eq!(state.filter.pull_requests, PullRequestFilter::With);
+}
+
+/// A dismissed branch still has its changes to read, though its agent is
+/// there; one that has none opens the agent's chat.
+#[test]
+fn a_finished_branch_opens_what_there_is_of_it() {
+    for (ahead, chat) in [(2, false), (0, true)] {
+        let mut item = branch("atlas", "idea", "idea", 1);
+        item.comparison.as_mut().unwrap().ahead = ahead;
+        item.dirty = Some(work::Dirty::default());
+        item.sessions = vec![work::Session {
+            id: session(7),
+            provider: Some(Provider::Claude),
+            title: None,
+            state: ActivityState::Idle,
+            background: None,
+            standing: None,
+        }];
+        let mut dismissed = candidate(1, "Idea", NOW);
+        dismissed.project = "/atlas/.git".into();
+        dismissed.branch = "idea".into();
+        dismissed.state = CandidateState::Discarded;
+        let mut state = viewing(board(&["atlas"], vec![item.clone()]), vec![dismissed]);
+        assert!(!state.rows[0].is_work());
+        let opens = state.update(Action::Click(CardRef::of(&item)));
+        assert_eq!(
+            matches!(opens.last(), Some(Effect::OpenChat(_))),
+            chat,
+            "{ahead} ahead: {opens:?}"
+        );
+    }
 }
 
 /// A comment makes its pull request the latest touched. The list keeps its
@@ -3801,14 +3870,13 @@ fn reading_what_was_opened_holds_the_rows() {
     };
     let mut state = viewing(Board::clone(&listing(1, 2)), Vec::new());
     state.go_on_from(state.shown[1].clone());
-    state.touched = None;
     state.show_board(Some(&listing(2, 1)));
     assert_eq!(shown(&state), ["First", "Second"]);
-    state.shown_again(false);
+    state.shown_again();
     assert_eq!(shown(&state), ["First", "Second"]);
 
     state.done_reading();
-    state.shown_again(false);
+    state.shown_again();
     assert_eq!(shown(&state), ["Second", "First"]);
 }
 
@@ -3882,6 +3950,7 @@ fn header_controls(state: &State) -> Vec<String> {
     let view = list::View {
         state,
         work: &work,
+        folders: Folders::default(),
         modal_open: false,
         daemon_health: &crate::daemon_health::State::Responsive,
     };
@@ -3939,6 +4008,7 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
     let view = list::View {
         state: &state,
         work: &work,
+        folders: Folders::default(),
         modal_open: false,
         daemon_health: &crate::daemon_health::State::Responsive,
     };
@@ -3947,9 +4017,6 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
     for expected in [
         "Filter 4 candidates",
         "Choose project",
-        "Board",
-        "Worktrees",
-        "Candidates",
         "Only what an agent is on, 1 candidate",
         "Only branches without a pull request, 3 candidates",
         "Open pull requests and agents at work, 1 candidate",
@@ -3969,6 +4036,7 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
     let view = list::View {
         state: &state,
         work: &work,
+        folders: Folders::default(),
         modal_open: false,
         daemon_health: &crate::daemon_health::State::Responsive,
     };
@@ -4010,6 +4078,7 @@ fn the_list_leads_to_the_pull_requests_that_wait_for_a_review() {
     let view = list::View {
         state: &state,
         work: &work,
+        folders: Folders::default(),
         modal_open: false,
         daemon_health: &crate::daemon_health::State::Responsive,
     };
@@ -4163,7 +4232,7 @@ fn an_agent_is_listed_where_there_is_no_work_yet() {
         let opens = state.update(Action::OpenCurrent);
         assert!(matches!(opens[..], [Effect::OpenChat(chat)] if chat == session(7)));
         let card = state.rows[0].card.clone();
-        let opens = state.update(Action::OnRow(card, RowCommand::OpenChat));
+        let opens = state.update(Action::OnRow(card, RowCommand::OpenSession(session(7))));
         assert!(matches!(
             opens[..],
             [Effect::Board(work_ui::Effect::FocusSession(chat))] if chat == session(7)
@@ -4264,7 +4333,12 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
     let page_controls = |state: &State| {
         let work = work_ui::State::default();
         crate::ui_controls::accessibility_probe::control_bounds(
-            state.view(&work, false, &crate::daemon_health::State::Responsive),
+            state.view(
+                &work,
+                Folders::default(),
+                false,
+                &crate::daemon_health::State::Responsive,
+            ),
             900.0,
         )
         .into_iter()
@@ -4737,7 +4811,7 @@ fn page_stale_notice_offers_try_again_and_defers_during_daemon_outage() {
     let controls = |state: &State, health: &crate::daemon_health::State| {
         let work = work_ui::State::default();
         crate::ui_controls::accessibility_probe::control_bounds(
-            state.view(&work, false, health),
+            state.view(&work, Folders::default(), false, health),
             900.0,
         )
         .into_iter()
@@ -5040,6 +5114,30 @@ fn s_marks_for_stewarding_and_takes_the_mark_back() {
     assert_eq!(asked(&mut state), None);
 }
 
+/// What a row's own menu offers, a list for each group.
+fn menu(state: &State, folders: Folders<'_>) -> Vec<Vec<String>> {
+    let health = crate::daemon_health::State::Responsive;
+    let view = list::View {
+        state,
+        work: &work_ui::State::default(),
+        folders,
+        modal_open: false,
+        daemon_health: &health,
+    };
+    view.offered(&state.rows[0])
+}
+
+fn agent(id: u128, provider: Option<Provider>, title: Option<&str>) -> work::Session {
+    work::Session {
+        id: session(id),
+        provider,
+        title: title.map(str::to_owned),
+        state: ActivityState::Idle,
+        background: None,
+        standing: None,
+    }
+}
+
 /// A row's menu leads where its work is, and only there.
 #[test]
 fn a_rows_menu_offers_the_places_its_work_has() {
@@ -5047,21 +5145,79 @@ fn a_rows_menu_offers_the_places_its_work_has() {
     let mut reviewed = branch("atlas", "b", "Second", 2);
     reviewed.pull_request = Some(pull_request(48, "Keep labels upright"));
     reviewed.worktree = None;
-    let offered = |item: &Item| {
-        RowCommand::ALL
-            .into_iter()
-            .filter(|command| command.effect(item).is_some())
-            .collect::<Vec<_>>()
+    let editors = ["Zed", "Code"].map(|name| crate::sidebar::SidebarEditor {
+        id: name.to_lowercase(),
+        name: name.to_owned(),
+        icon: String::new(),
+    });
+    let folders = Folders {
+        editors: &editors,
+        device: None,
     };
+    let one = |item: &Item| viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    let of = |item: &Item| menu(&one(item), folders);
     assert_eq!(
-        offered(&filed),
-        [RowCommand::OpenWorktree, RowCommand::CopyBranch]
+        of(&filed),
+        [
+            vec![
+                "Open worktree",
+                "Open in Zed",
+                "Open in Code",
+                "Show in file manager"
+            ],
+            vec!["Copy branch name", "Copy path"],
+            vec!["Delete worktree…"],
+        ]
     );
     assert_eq!(
-        offered(&reviewed),
-        [RowCommand::OpenOnGitHub, RowCommand::CopyBranch]
+        of(&reviewed),
+        [vec!["Open on GitHub"], vec!["Copy branch name"]]
     );
+    // Another device's folders open in cagents' own browser.
+    let device = Folders {
+        editors: &[],
+        device: Some("workshop"),
+    };
+    let there = menu(&one(&filed), device);
+    assert_eq!(there[0], ["Open worktree", "Browse files on workshop"]);
+    // The main checkout is the repository itself.
+    let mut primary = filed.clone();
+    primary.worktree.as_mut().expect("a worktree").primary = true;
+    assert!(
+        !of(&primary)
+            .concat()
+            .contains(&"Delete worktree…".to_owned())
+    );
+    // Nor is a worktree deleted from under its agent.
+    let mut busy = filed.clone();
+    busy.sessions = vec![agent(7, Some(Provider::Claude), None)];
+    busy.sessions[0].state = ActivityState::Working;
+    let of_busy = of(&busy);
+    assert_eq!(of_busy[0], ["Open chat"]);
+    assert!(!of_busy.concat().contains(&"Delete worktree…".to_owned()));
+    // Nobody is led into a folder that is going, nor deletes it twice.
+    let mut state = one(&filed);
+    let path = filed.worktree.as_ref().expect("a worktree").path.clone();
+    state.set_deletions(HashMap::from([(path, RowDeletion::Deleting)]));
+    assert_eq!(menu(&state, folders), [["Copy branch name", "Copy path"]]);
+    let card = CardRef::of(&filed);
+    for command in [
+        RowCommand::OpenWorktree,
+        RowCommand::OpenEditor("zed".to_owned()),
+        RowCommand::Reveal,
+        RowCommand::DeleteWorktree,
+    ] {
+        let answered = state.update(Action::OnRow(card.clone(), command));
+        assert!(answered.is_empty(), "{answered:?}");
+    }
+}
 
+/// What is chosen in a row's menu is done with the worktree of its work.
+#[test]
+fn a_rows_menu_acts_on_the_worktree_of_its_work() {
+    use crate::sidebar::ProjectCommand;
+    let filed = branch("atlas", "a", "First", 1);
+    let worktree = filed.worktree.as_ref().expect("a worktree");
     let mut state = viewing(board(&["atlas"], vec![filed.clone()]), Vec::new());
     let mut choose = |command| {
         let card = CardRef::of(&filed);
@@ -5071,15 +5227,129 @@ fn a_rows_menu_offers_the_places_its_work_has() {
     let [Effect::Board(work_ui::Effect::OpenWorktree { project, path })] = &opened[..] else {
         panic!("{opened:?}");
     };
-    let worktree = filed.worktree.as_ref().expect("a worktree");
     assert_eq!((project, path), (&filed.project, &worktree.path));
     assert!(choose(RowCommand::OpenOnGitHub).is_empty());
-    // Nobody is led into a folder that is going.
-    let deleting = HashMap::from([(worktree.path.clone(), RowDeletion::Deleting)]);
-    state.set_deletions(deleting);
-    let card = CardRef::of(&filed);
-    let opened = state.update(Action::OnRow(card, RowCommand::OpenWorktree));
-    assert!(opened.is_empty(), "{opened:?}");
+    for (chosen, done) in [
+        (RowCommand::DeleteWorktree, ProjectCommand::Delete),
+        (RowCommand::Reveal, ProjectCommand::Reveal),
+        (RowCommand::CopyPath, ProjectCommand::CopyPath),
+        (
+            RowCommand::OpenEditor("zed".to_owned()),
+            ProjectCommand::OpenEditor("zed".to_owned()),
+        ),
+    ] {
+        let effects = choose(chosen);
+        let [
+            Effect::Board(work_ui::Effect::OnWorktree {
+                project,
+                path,
+                command,
+            }),
+        ] = &effects[..]
+        else {
+            panic!("{effects:?}");
+        };
+        assert_eq!((project, path), (&filed.project, &worktree.path));
+        assert_eq!(command, &done);
+    }
+}
+
+/// Where several sessions share a worktree, its row's menu leads to each by
+/// name, terminals too, the one that needs the person first.
+#[test]
+fn a_rows_menu_names_each_of_several_sessions() {
+    let mut shared = branch("atlas", "a", "First", 1);
+    shared.sessions = vec![
+        agent(1, None, None),
+        agent(2, Some(Provider::Codex), Some("Round the seams")),
+        agent(3, Some(Provider::Claude), None),
+    ];
+    shared.sessions[2].state = ActivityState::Question;
+    let mut state = viewing(board(&["atlas"], vec![shared.clone()]), Vec::new());
+    assert_eq!(
+        menu(&state, Folders::default())[0],
+        ["Claude Code", "Terminal", "Round the seams"]
+    );
+    let mut choose = |id| {
+        let command = RowCommand::OpenSession(session(id));
+        state.update(Action::OnRow(CardRef::of(&shared), command))
+    };
+    let opened = choose(1);
+    assert!(
+        matches!(&opened[..], [Effect::Board(work_ui::Effect::FocusSession(id))] if *id == session(1)),
+        "{opened:?}"
+    );
+    // One that ended while the menu was open.
+    assert!(choose(9).is_empty());
+
+    shared.sessions.truncate(1);
+    let state = viewing(board(&["atlas"], vec![shared]), Vec::new());
+    assert_eq!(menu(&state, Folders::default())[0], ["Open terminal"]);
+}
+
+/// What was left in a project's own checkout is listed under its branch, with
+/// how much there is, and isn't offered for stewarding or deleting.
+#[test]
+fn what_was_left_in_the_main_checkout_is_listed() {
+    let changes = |paths| {
+        Some(work::Dirty {
+            paths,
+            ..work::Dirty::default()
+        })
+    };
+    let mut main = branch("atlas", "main", "Its first commit", 1);
+    main.worktree.as_mut().expect("a worktree").primary = true;
+    main.sessions = vec![agent(1, Some(Provider::Claude), Some("Look around"))];
+    let ahead = |item: &mut Item, ahead| {
+        item.comparison.as_mut().expect("compared").ahead = ahead;
+    };
+    ahead(&mut main, 0);
+    main.dirty = changes(0);
+    let of = |item: &Item| viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    assert!(of(&main).rows.is_empty(), "a clean main checkout");
+
+    main.dirty = changes(3);
+    let mut state = of(&main);
+    assert_eq!(state.rows[0].title, "main");
+    assert!(state.rows[0].is_work());
+    assert_eq!(state.rows[0].size.files, 3);
+    assert!(state.item_to_steward(&state.rows[0]).is_none());
+    state.set_steward(Some(Arc::new(steward::Queue {
+        entries: Vec::new(),
+    })));
+    assert_eq!(
+        menu(&state, Folders::default()).concat(),
+        [
+            "Open chat",
+            "Open worktree",
+            "Show in file manager",
+            "Copy branch name",
+            "Copy path"
+        ]
+    );
+    assert_eq!(rows::left_on_default_branch(&main), "3 uncommitted changes");
+    ahead(&mut main, 2);
+    assert_eq!(
+        rows::left_on_default_branch(&main),
+        "2 commits ahead of origin/main, 3 uncommitted changes"
+    );
+    main.dirty = changes(0);
+    assert_eq!(of(&main).rows.len(), 1, "commits nobody pushed");
+
+    // On a branch that was merged, what isn't committed is what is left.
+    let mut merged = branch("atlas", "fix/a", "Fix", 1);
+    merged.worktree.as_mut().expect("a worktree").primary = true;
+    let mut pull_request = pull_request(48, "Keep labels upright");
+    pull_request.state = work::PullRequestState::Merged;
+    merged.pull_request = Some(pull_request);
+    merged.dirty = changes(0);
+    assert!(of(&merged).rows.is_empty());
+    merged.dirty = changes(1);
+    assert!(of(&merged).rows[0].is_work());
+    assert_eq!(
+        rows::earlier_pull_request(&merged).as_deref(),
+        Some("Merged as #48, but for 1 uncommitted change")
+    );
 }
 
 /// How far a branch has gone from its base is on its row. A pull request says
@@ -5105,7 +5375,8 @@ fn a_branchs_row_says_how_far_it_is_from_its_base() {
     assert!(both.contains("3 commits ahead of main, 1 behind"), "{both}");
     assert!(from_base(1, 0).contains("1 commit ahead of main"));
     assert!(from_base(0, 2).contains("2 commits behind main"));
-    assert!(!from_base(0, 0).contains("main"));
+    let level = from_base(0, 0);
+    assert!(!level.contains("main") && level.contains("1 uncommitted change"));
     item.pull_request = Some(pull_request(48, "Keep labels upright"));
     assert!(!name(&item).contains("ahead of"));
 }
@@ -5203,7 +5474,7 @@ fn a_failed_change_of_the_queue_is_said_where_it_was_asked() {
         let error = "It is running.".into();
         Action::Answer(visit, page::Action::StewardFailed { what, error })
     };
-    assert!(failed().is_reply() && failed().answers_change());
+    assert!(failed().is_reply());
     assert!(state.update(failed()).is_empty());
     state.update(Action::Back);
     assert!(matches!(
