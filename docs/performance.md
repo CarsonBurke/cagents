@@ -835,7 +835,8 @@ recorded in `crates/cagents-ui/src/app/channel_open_workload/budget.rs`, so one
 build of the branch gives the answer.
 
 Run it for a change to an update, a view, layout, drawing or the workspace
-projection. It leaves out what the application hands to workers, presenting to
+projection. It leaves out what the application hands to workers, what an update
+returns to be done after it, such as moving the keyboard focus, presenting to
 the compositor, and any wait for a lock or the disk, so a native session still
 has to show how the window feels. It needs a Linux hardware counter, which the
 build host has and most virtual machines don't.

@@ -58,12 +58,12 @@ const BUDGETS: &[Budget] = &[
     Budget::of("save a message being written", 11.2, 10.0),
     Budget::of("one of three visible chats says more", 23.7, 11.3),
     Budget::of("a hidden chat says more", 10.3, 10.0),
-    Budget::of("a hidden chat stops or starts working", 94.0, 50.0),
+    Budget::of("a hidden chat starts and stops working", 188.0, 50.0),
     Budget::of("type a key while twenty chats answer", 49.3, 14.2),
     Budget::of("an agent in another channel changes", 31.0, 21.0),
     Budget::of("the pointer moves down a sidebar row", 21.1, 11.0),
     Budget::of("the wheel turns a notch in a long chat", 32.2, 21.4),
-    Budget::of("a chat starts or stops beside scheduled ones", 108.5, 63.5),
+    Budget::of("a chat starts and stops beside scheduled ones", 217.0, 63.5),
     Budget::of("open the resume picker on 2,000 chats", 29_450.0, 6_660.0),
     Budget::of("type a key in the resume picker", 5_863.0, 2_916.0),
     Budget::of("type a key in a new chat", 16.0, 15.7),
@@ -215,9 +215,9 @@ impl Window {
         })
     }
 
-    /// Whether the window has a control whose name starts with `name`. Asking
+    /// Where the window has the controls whose names start with `name`. Asking
     /// costs a scene nothing.
-    fn has(&mut self, name: &str) -> bool {
+    fn places(&mut self, name: &str) -> Vec<iced::Rectangle> {
         let mut ui = laid_out(&self.app, self.cache.take(), &mut self.renderer);
         // Which is when a dialog is laid out.
         drop(ui.update(
@@ -228,14 +228,22 @@ impl Window {
             &mut Vec::new(),
         ));
         let controls = ui.a11y_nodes(self.pointer);
-        let has = controls
+        let places = controls
             .root()
             .iter()
             .chain(controls.children())
-            .filter_map(|control| control.node().label())
-            .any(|label| label.starts_with(name));
+            .map(|control| control.node())
+            .filter(|control| control.label().is_some_and(|label| label.starts_with(name)))
+            .filter_map(|control| control.bounds())
+            .map(|place| {
+                iced::Rectangle::new(
+                    iced::Point::new(place.x0 as f32, place.y0 as f32),
+                    iced::Size::new((place.x1 - place.x0) as f32, (place.y1 - place.y0) as f32),
+                )
+            })
+            .collect();
         self.cache = Some(ui.into_cache());
-        has
+        places
     }
 
     /// Answers each chat on screen that asked its daemon what it missed: with
@@ -346,7 +354,7 @@ impl Window {
         let (longest, _, longest_max) = median(|cost| cost.longest);
         let millions = |count: u64| count as f64 / 1e6;
         eprintln!(
-            "{name:<44} whole {:>8.1} ({:.1} to {:.1})  longest {:>8.1} (to {:.1})",
+            "{name:<45} whole {:>8.1} ({:.1} to {:.1})  longest {:>8.1} (to {:.1})",
             millions(whole),
             millions(whole_min),
             millions(whole_max),
@@ -382,14 +390,33 @@ impl Answering {
         Message::ChatUi(chat_ui::Action::Wake(self.target, wake))
     }
 
-    /// Fails where the window left out what was published, which would make a
-    /// scene cheap for doing nothing.
+    /// Fails where the window left out what the connection holds, which would
+    /// make a scene cheap for doing nothing.
     fn assert_arrived(&self, window: &Window) {
         assert!(
             chat_ui::has_latest_answer_for_test(&window.app, self.target.card, &self.handle),
-            "the published words reached the window: {}",
+            "the window has the chat's latest answer: {}",
             chat_ui::opening_for_test(&window.app, self.target.card)
         );
+    }
+
+    /// The chat takes a turn, from its start to its end. The connection begins
+    /// idle.
+    fn take_turn(&self, window: &mut Window) {
+        for state in [ActivityState::Working, ActivityState::Idle] {
+            assert!(self.handle.observe_activity_for_test(state));
+            window.update(self.wake(chat::client::Wake::Activity));
+            window.settle();
+            assert_eq!(
+                window
+                    .app
+                    .sidebar_state
+                    .card_activity(self.target.card)
+                    .map(|activity| activity.state),
+                Some(state),
+                "the sidebar knows what the chat does"
+            );
+        }
     }
 }
 
@@ -474,18 +501,20 @@ fn the_window_stays_within_its_budget() {
     let mut results = Vec::new();
 
     // The chat of each channel after the first, which holds several.
-    let chat_of = |channel: usize| chats[SIDE_BY_SIDE - 1 + channel].target.card;
+    let chat_of = |channel: usize| &chats[SIDE_BY_SIDE - 1 + channel];
     // Each round opens a channel no round before it did.
     results.push(window.scene(
         "open a long chat for the first time",
         |_, _| {},
         |window, round| {
             let parsed = window.open(channels[1 + round]);
-            assert!(chat_ui::shown_for_test(&window.app, chat_of(1 + round)));
+            let chat = chat_of(1 + round);
+            assert!(chat_ui::shown_for_test(&window.app, chat.target.card));
+            chat.assert_arrived(window);
             assert!(
                 parsed > 0,
                 "a chat opened for the first time is parsed: {}",
-                chat_ui::opening_for_test(&window.app, chat_of(1 + round))
+                chat_ui::opening_for_test(&window.app, chat.target.card)
             );
         },
     ));
@@ -494,7 +523,9 @@ fn the_window_stays_within_its_budget() {
         |_, _| {},
         |window, round| {
             window.open(channels[1 + round % 2]);
-            assert!(chat_ui::shown_for_test(&window.app, chat_of(1 + round % 2)));
+            let chat = chat_of(1 + round % 2);
+            assert!(chat_ui::shown_for_test(&window.app, chat.target.card));
+            chat.assert_arrived(window);
         },
     ));
 
@@ -568,20 +599,9 @@ fn the_window_stays_within_its_budget() {
         },
     ));
     results.push(window.scene(
-        "a hidden chat stops or starts working",
+        "a hidden chat starts and stops working",
         |_, _| {},
-        |window, round| {
-            let chat = &chats[SIDE_BY_SIDE];
-            // The connection begins idle.
-            let state = if round % 2 == 0 {
-                ActivityState::Working
-            } else {
-                ActivityState::Idle
-            };
-            assert!(chat.handle.observe_activity_for_test(state));
-            window.update(chat.wake(chat::client::Wake::Activity));
-            window.settle();
-        },
+        |window, _| chats[SIDE_BY_SIDE].take_turn(window),
     ));
     results.push(window.scene(
         "type a key while twenty chats answer",
@@ -641,10 +661,11 @@ fn the_window_stays_within_its_budget() {
             position,
         }));
     };
+    let channel_rows = window.places("Open channel");
     results.push(window.scene(
         "the pointer moves down a sidebar row",
         |_, _| {},
-        |window, round| moved(window, iced::Point::new(120.0, 300.0 + 32.0 * round as f32)),
+        |window, round| moved(window, channel_rows[round].center()),
     ));
     results.push(window.scene(
         "the wheel turns a notch in a long chat",
@@ -719,19 +740,11 @@ fn the_window_stays_within_its_budget() {
     }
     window.settle();
     results.push(window.scene(
-        "a chat starts or stops beside scheduled ones",
+        "a chat starts and stops beside scheduled ones",
         |_, _| {},
-        |window, round| {
+        |window, _| {
             // One no scene before had start.
-            let chat = &chats[SIDE_BY_SIDE + 1];
-            let state = if round % 2 == 0 {
-                ActivityState::Working
-            } else {
-                ActivityState::Idle
-            };
-            assert!(chat.handle.observe_activity_for_test(state));
-            window.update(chat.wake(chat::client::Wake::Activity));
-            window.settle();
+            chats[SIDE_BY_SIDE + 1].take_turn(window);
             assert!(
                 rows.iter()
                     .all(|row| window.app.sidebar_state.row_schedule(*row).is_some()),
@@ -866,7 +879,7 @@ fn the_window_stays_within_its_budget() {
         },
     ));
     assert!(
-        window.has("Resume Check the build"),
+        !window.places("Resume Check the build").is_empty(),
         "the picker is drawn over the window"
     );
     // The key leaves most of the chats, as one of the first letters does.
