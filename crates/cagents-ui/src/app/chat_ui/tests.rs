@@ -9163,9 +9163,59 @@ fn an_account_has_a_draft_s_skills_only_where_its_home_shares_them() {
         let draft = SkilledDraft {
             text: "/review the layout".into(),
             skills: chat::skills::discover(&launch("shown")),
+            shown: launch("shown"),
             launches: [(account.clone(), launch(name))].into(),
         };
         assert_eq!(draft.keeps_its_skills_on(&account), same, "{name}");
+    }
+}
+
+/// A plugin's skill is only known from the provider's list. An account whose
+/// list lacks it doesn't have it; one that has none for this folder may. A
+/// skill on disk is missing wherever it isn't found, list or no list.
+#[test]
+fn an_account_without_a_list_for_the_folder_may_have_a_plugin_s_skill() {
+    use super::account_routing::SkilledDraft;
+    use chat::draft_commands::Offered;
+
+    let (app, card, _) = draft_app_for(Provider::Claude);
+    let skill = |name: &str| chat::Skill {
+        name: name.into(),
+        description: format!("Does {name}"),
+        invocation: format!("/{name}"),
+    };
+    let offered = |skills: &[&str], here| Offered {
+        skills: skills.iter().map(|name| skill(name)).collect(),
+        here,
+        ..Offered::default()
+    };
+    let shown = offered(&["docs:match"], true);
+    let draft = |text: &str| SkilledDraft {
+        text: text.into(),
+        skills: shown.clone().skills_with(vec![skill("review")]),
+        shown: chat_runtime(&app, card).session.launch.clone(),
+        launches: BTreeMap::new(),
+    };
+    for (text, there, found, goes) in [
+        ("/docs:match x", offered(&[], false), &[][..], true),
+        ("/docs:match x", offered(&[], true), &[], false),
+        ("/docs:match x", offered(&["docs:match"], true), &[], true),
+        ("/review x", offered(&[], false), &[], false),
+        ("/review x", offered(&[], false), &["review"], true),
+        ("/docs:match and /review", offered(&[], false), &[], false),
+        (
+            "/docs:match and /review",
+            offered(&[], false),
+            &["review"],
+            true,
+        ),
+    ] {
+        let found = found.iter().map(|name| skill(name)).collect();
+        assert_eq!(
+            draft(text).keeps_its_skills_among(&shown, there.clone(), found),
+            goes,
+            "{text} among {there:?}"
+        );
     }
 }
 
@@ -17229,6 +17279,7 @@ fn a_draft_starts_with_a_listed_skill_and_its_attachments() {
             description: "Match it".into(),
             invocation: "/docs:match".into(),
         }],
+        here: true,
     };
     let _ = app.update(Message::ChatUi(Action::DraftCommands(
         target,

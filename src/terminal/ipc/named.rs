@@ -6751,7 +6751,7 @@ mod tests {
         use crate::chat::draft_commands::{Place, Request};
 
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/wire-formats/capabilities/device.draft_commands.v1.json"
+            "../../../tests/fixtures/wire-formats/capabilities/device.draft_commands.v2.json"
         ))
         .unwrap();
         let proof = HostSessionProof {
@@ -6778,6 +6778,7 @@ mod tests {
                 description: "Match it".into(),
                 invocation: "/docs:match".into(),
             }],
+            here: true,
         };
         for (name, envelope) in [
             (
