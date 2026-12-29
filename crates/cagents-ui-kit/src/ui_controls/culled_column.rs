@@ -20,6 +20,13 @@
 //!   and [`keep_in_place`] around the scrollable scrolls by as much before
 //!   the next frame is drawn. Wrap every scrollable that holds a culled column
 //!   with it.
+//! - Give the column a scrollable of its own, with only padding beneath it. It
+//!   takes a view that shows its last row for the scrollable's end, so with
+//!   other content there, scrolling up would be undone, and a change to the
+//!   list would bring back a view that had gone past it.
+//! - The view goes with the row at its top even when that row is the one that
+//!   moved, as a new sort can make it, so hold rows in their places while the
+//!   user is among them.
 //! - Row widget state is kept per key, as in a keyed list, so hover, focus
 //!   and open tooltips stay with their row when the mounted window moves.
 //! - When the viewport moves past what is mounted, the column asks for a new
