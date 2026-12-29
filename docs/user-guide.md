@@ -1420,7 +1420,8 @@ The board follows your commits, staging and branches by itself, and reads GitHub
 every 30 seconds while you look at Candidates, otherwise every 10 minutes. In a project on
 a network drive, a change can take up to two minutes to show. An edit you haven't staged
 in a worktree nobody has worked in lately may show only once you open Candidates
-again. `cagents work --fresh` looks at once.
+again. The longer nothing had happened there, the longer that can take, up to 12 hours.
+`cagents work --fresh` looks at once.
 
 A card shows the Linear ticket its worktree is
 [linked to](#link-a-ticket-to-a-worktree). Otherwise a branch such as

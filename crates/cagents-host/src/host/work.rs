@@ -84,7 +84,8 @@ const IDLE_POLL: Duration = Duration::from_secs(120);
 /// (RFC 9111, 4.2.2): the longer nothing has, the less likely it just did. A
 /// status visits every file, and a project can keep a thousand checkouts
 /// nobody has touched in weeks. What Git writes in one arrives as an event
-/// whatever its age, and so do edits once a session runs there.
+/// whatever its age, and so do edits once a session runs there, within the
+/// watch budget.
 const STALE_FRACTION: u32 = 20;
 /// The youngest status read again for someone who looks. A project whose
 /// bookkeeping cannot be watched reads every worktree at this cadence all the
@@ -314,9 +315,10 @@ struct Tracked {
     /// A request asked for this scan and waits on it.
     urgent: bool,
     last_scan: Option<Instant>,
-    /// When someone last came to look at the board, until every worktree
-    /// that was stale then has been read.
-    looked_at: Option<Instant>,
+    /// When someone last came to look at the board, by the time [since
+    /// boot](since_boot), until every worktree that was stale then has been
+    /// read.
+    looked_at: Option<Duration>,
     /// When a scan that re-read every worktree last finished. Most scans
     /// read only what an event moved, so a recent one is not a fresh board.
     last_full_scan: Option<Instant>,
@@ -869,7 +871,7 @@ impl Shared {
     /// stale, as someone comes to look at the board, and says whether a scan
     /// is wanted for it now. Cards that stay in view are not read again on a
     /// timer; a project whose bookkeeping is not watched is polled anyway.
-    fn read_stale(&mut self, now: Instant) -> bool {
+    fn read_stale(&mut self, now: Duration) -> bool {
         for tracked in self.projects.values_mut() {
             tracked.looked_at = Some(now);
         }
@@ -911,10 +913,8 @@ impl Shared {
     /// been read since, up to [`STALE_READS`]. Those something happened in
     /// last come first: they are the likeliest to have moved and to be looked
     /// at.
-    fn stale(&self, tracked: &Tracked, looked_at: Instant) -> BTreeSet<WorktreeId> {
-        let (Some(_), Some(local), Some(last)) =
-            (&tracked.unwatched, &tracked.local, tracked.last_scan)
-        else {
+    fn stale(&self, tracked: &Tracked, looked_at: Duration) -> BTreeSet<WorktreeId> {
+        let (Some(_), Some(local)) = (&tracked.unwatched, &tracked.local) else {
             return BTreeSet::new();
         };
         let now = now_unix_ms();
@@ -924,8 +924,7 @@ impl Shared {
             .filter(|worktree| tracked.files_unwatched(worktree))
             .map(|worktree| (self.quiet(worktree, now), worktree))
             .filter(|(quiet, worktree)| {
-                looked_at.saturating_duration_since(worktree.status_read_at.unwrap_or(last))
-                    >= stale_after(*quiet)
+                looked_at.saturating_sub(worktree.status_asked_at) >= stale_after(*quiet)
             })
             .map(|(quiet, worktree)| (quiet, worktree.id))
             .collect::<Vec<_>>();
@@ -1366,6 +1365,12 @@ impl StalePreference {
 
 fn now_unix_ms() -> u64 {
     crate::chat::now_ms().unwrap_or_default()
+}
+
+/// The time since boot, which counts sleep as an age or a day's wait has to.
+/// None passed where it can't be read.
+fn since_boot() -> Duration {
+    crate::process::clock::since_boot().unwrap_or_default()
 }
 
 /// The longest a rate limit may pause a project's polls. GitHub's primary
@@ -2152,7 +2157,7 @@ impl Handle {
             let mut shared = self.shared();
             shared.set_watching(true);
             shared.retry_failed_polls();
-            shared.read_stale(Instant::now())
+            shared.read_stale(since_boot())
         };
         if stale {
             self.0.scanner.notify();

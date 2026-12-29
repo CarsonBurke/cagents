@@ -11,7 +11,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -29,6 +29,7 @@ use crate::{
 use super::{
     census::{Census, Divergence, RefTip},
     own::{self, OwnCommits},
+    since_boot,
 };
 
 /// Dirty paths whose modification time is read per scan. A worktree with more
@@ -59,6 +60,10 @@ pub(super) struct Worktree {
     /// When `dirty` was last read from Git, so a poll can re-read only the
     /// worktrees that are due.
     pub status_read_at: Option<Instant>,
+    /// When its status was last asked for, whether or not Git could say, by
+    /// the time [since boot](since_boot): what it says gets older while the
+    /// computer sleeps too.
+    pub status_asked_at: Duration,
 }
 
 impl Worktree {
@@ -387,6 +392,10 @@ fn scan_with<E: ProcessExecutor>(
             link: None,
             error: None,
             status_read_at: None,
+            status_asked_at: match old {
+                Some(old) if !reread => old.status_asked_at,
+                _ => since_boot(),
+            },
         };
         if !listed && let Some(old) = old {
             // The list was not read again: the head and branch last read
@@ -997,7 +1006,7 @@ mod tests {
     use super::*;
     use crate::host::work::census::MOST_COUNTED_TOGETHER;
     use crate::repository::{CommandSpec, ProcessFailure, ProcessOutput, SystemProcessExecutor};
-    use std::{sync::Mutex, time::Duration};
+    use std::sync::Mutex;
 
     struct Fixture {
         _directory: tempfile::TempDir,
@@ -2149,18 +2158,22 @@ mod tests {
         assert_eq!(second.listed_at, first.listed_at);
         assert!(Arc::ptr_eq(&second.records, &first.records));
         assert!(Arc::ptr_eq(&second.tips, &first.tips));
-        // Each worktree remembers when its status was last read, which the
-        // board's polls are scheduled from.
+        // Each worktree remembers when its status was last read, by the clock
+        // the board's polls are scheduled from and by the one that goes on
+        // while the computer sleeps.
         let read_at = |local: &Local, path: &Path| {
-            local
+            let worktree = local
                 .worktrees
                 .iter()
                 .find(|worktree| worktree.path == path)
-                .unwrap()
-                .status_read_at
-                .unwrap()
+                .unwrap();
+            (worktree.status_read_at.unwrap(), worktree.status_asked_at)
         };
-        assert!(read_at(&second, &fixture.root) > read_at(&first, &fixture.root));
+        let read_again = |before: &Local, after: &Local, path: &Path| {
+            let (before, after) = (read_at(before, path), read_at(after, path));
+            after.0 > before.0 && after.1 > before.1
+        };
+        assert!(read_again(&first, &second, &fixture.root));
         assert_eq!(
             read_at(&second, &fixture.linked),
             read_at(&first, &fixture.linked),
@@ -2191,7 +2204,7 @@ mod tests {
             &BTreeSet::new(),
         );
         assert_eq!(dirty(&third, &fixture.linked), 0);
-        assert!(read_at(&third, &fixture.linked) > read_at(&second, &fixture.linked));
+        assert!(read_again(&second, &third, &fixture.linked));
 
         // A shared ref change re-reads the worktree whose head it moved and
         // carries the others forward.
@@ -2757,6 +2770,14 @@ mod tests {
         let failed = run(&fixture, Some(&first), &only_linked);
         assert!(failed.plan_error.is_some());
         assert_eq!(failed.plan_retry, BTreeSet::from([linked]));
+        // Nothing was read, and still it isn't asked for again at once.
+        let status = |local: &Local| {
+            let mut worktrees = local.worktrees.iter();
+            let worktree = worktrees.find(|worktree| worktree.id == linked).unwrap();
+            (worktree.status_read_at.is_some(), worktree.status_asked_at)
+        };
+        assert!(status(&first).0 && !status(&failed).0);
+        assert!(status(&failed).1 > status(&first).1);
 
         // While the checkout stays unreadable, unrelated scans retry it alone
         // rather than rebuilding every retained census each time.

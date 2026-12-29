@@ -27,6 +27,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use super::since_boot;
 use crate::{
     fs_safety::{self, FileRevision, Root},
     git_lock,
@@ -226,12 +227,6 @@ impl Packed {
             .and_then(|attempt| PACKED_FOR.checked_sub(attempt.at.elapsed().ok()?))
             .map_or(AGAIN, |left| left.max(AGAIN))
     }
-}
-
-/// The time since boot, which counts sleep as a day's wait has to. None passed
-/// where it can't be read, and nothing is looked at then.
-fn since_boot() -> Duration {
-    crate::process::clock::since_boot().unwrap_or_default()
 }
 
 /// When the computer started, by what its clock says now.
