@@ -15,7 +15,7 @@ use crate::core::renderer;
 use crate::core::text;
 use crate::core::theme::{self, Base};
 use crate::core::time::Instant;
-use crate::frame_pacing::Cause;
+use crate::frame_pacing::{Cause, FramePacing, Start};
 use crate::core::{
     Color, Element, InputMethod, Padding, Point, Rectangle, Size, Text, Vector,
 };
@@ -81,7 +81,7 @@ where
             surface_size.height,
         );
         let renderer = compositor.create_renderer();
-        let frame_pacing = crate::frame_pacing::FramePacing::new(&window);
+        let frame_pacing = FramePacing::new(&window, compositor);
 
         self.aliases.retain(|w, i| *w != window.id() && *i != id);
         let _ = self.aliases.insert(window.id(), id);
@@ -116,7 +116,7 @@ where
                 prev_dnd_destination_rectangles_count: 0,
                 viewport_version: 0,
                 redraw_requested: false,
-                input_pending: false,
+                pending: Cause::Content,
                 replies: None,
                 awaits_reply: false,
                 pointer_buttons: 0,
@@ -227,7 +227,7 @@ where
 {
     /// How every-frame animations wait for the display. Declared before
     /// `raw` so that a display link is invalidated while its view exists.
-    frame_pacing: crate::frame_pacing::FramePacing,
+    frame_pacing: FramePacing,
     pub raw: Arc<dyn winit::window::Window>,
     #[cfg(wayland_platform)]
     pub(crate) keyboard_layout: Option<winit_wayland::KeyboardLayout>,
@@ -273,16 +273,16 @@ where
     #[cfg(target_os = "macos")]
     option_is_alt: bool,
     pub(crate) redraw_requested: bool,
-    /// Whether the window received input that has not been handled yet, so
-    /// that a frame requested meanwhile shows input.
-    input_pending: bool,
+    /// The input the window received that has not been handled yet, which a
+    /// frame requested meanwhile shows; `Content` without any.
+    pending: Cause,
     /// Until when, and for how many more frames, a frame asked for may show
     /// the answer to handled input.
     replies: Option<(Instant, u8)>,
     /// Whether the input not yet handled may be answered later, as a key is
     /// by a terminal's echo.
     awaits_reply: bool,
-    /// How many pointer buttons are held, so that a drag counts as input.
+    /// How many pointer buttons are held, so that a drag counts as motion.
     pointer_buttons: u8,
     pub resize_enabled: bool,
     /// Whether the platform reports that the window can be seen, and whether
@@ -334,6 +334,7 @@ where
             size.width,
             size.height,
         ));
+        self.frame_pacing = FramePacing::new(&self.raw, compositor);
         self.needs_draw = true;
     }
 
@@ -380,10 +381,9 @@ where
         self.request_frame();
     }
 
-    /// Requests a frame. Where the display paces the window's frames, it
-    /// starts at once if it is the first since the display's last refresh,
-    /// or the first for input; otherwise at the next refresh. See
-    /// `frame_pacing`.
+    /// Requests a frame. It starts at once if it is the first since the
+    /// display's last refresh, or the first for input; otherwise at the next
+    /// refresh. See `frame_pacing`.
     pub fn request_frame(&mut self) {
         let _ = self.ask_for_frame(self.cause());
     }
@@ -397,16 +397,13 @@ where
             .is_some_and(|(until, _)| Instant::now() < until)
         {
             Cause::Answer
-        } else if self.input_pending {
-            Cause::Input
         } else {
-            Cause::Content
+            self.pending
         }
     }
 
-    /// Requests a frame for `cause`, and returns whether the platform was
-    /// asked for it at once. Otherwise it is due at the display's next
-    /// refresh.
+    /// Requests a frame for `cause`, and returns whether it starts at once.
+    /// Otherwise it is due at the display's next refresh.
     fn ask_for_frame(&mut self, cause: Cause) -> bool {
         if self.visibility.skips_frames() {
             self.needs_draw = true;
@@ -417,8 +414,9 @@ where
             Instant::now(),
             cause,
         ) {
-            None => true,
-            Some(due) => {
+            Start::Now => true,
+            Start::Held => false,
+            Start::At(due) => {
                 self.frame_at =
                     Some(self.frame_at.map_or(due, |at| at.min(due)));
                 false
@@ -426,16 +424,16 @@ where
         }
     }
 
-    /// Notes a window event. Input the user waits to see answered, such as
-    /// a key, a click, a scroll, a drag or a resize, makes a frame asked for
-    /// until it has been handled a frame for input. Hovering, moving the
-    /// window and focus changes are not: their frames keep the display's pace.
-    /// A key, IME text or a click may also be answered later; a scroll, drag
-    /// or resize is answered in its own frame. Releasing a key is not input.
+    /// Notes a window event, so that a frame asked for until it has been
+    /// handled counts as one for it: for input, such as a key or a click, or
+    /// for motion, such as a scroll, a drag or a resize. Hovering, moving the
+    /// window and focus changes are neither: their frames keep the display's
+    /// pace. A key, IME text or a click may also be answered later; motion is
+    /// answered in its own frame. Releasing a key is not input.
     pub fn note_event(&mut self, event: &winit::event::WindowEvent) {
         use winit::event::{ElementState, WindowEvent};
 
-        let input = match event {
+        let cause = match event {
             WindowEvent::PointerButton { state, .. } => {
                 self.pointer_buttons = match state {
                     ElementState::Pressed => {
@@ -446,7 +444,7 @@ where
                         self.pointer_buttons.saturating_sub(1)
                     }
                 };
-                true
+                Cause::Input
             }
             // A mouse leaving the window mid-drag still holds its button,
             // but a touch that leaves has been cancelled.
@@ -456,31 +454,35 @@ where
                 ..
             } => {
                 self.pointer_buttons = 0;
-                false
+                Cause::Content
             }
             // A key's release rarely changes what is shown.
-            WindowEvent::KeyboardInput { event, .. } => {
-                let pressed = event.state == ElementState::Pressed;
-                self.awaits_reply |= pressed;
-                pressed
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Released =>
+            {
+                Cause::Content
             }
-            WindowEvent::Ime(_) => {
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => {
                 self.awaits_reply = true;
-                true
+                Cause::Input
             }
+            WindowEvent::DragDropped { .. }
+            | WindowEvent::DoubleTapGesture { .. } => Cause::Input,
             WindowEvent::PointerMoved { .. }
-            | WindowEvent::DragMoved { .. } => self.pointer_buttons > 0,
+            | WindowEvent::DragMoved { .. }
+                if self.pointer_buttons > 0 =>
+            {
+                Cause::Motion
+            }
             WindowEvent::MouseWheel { .. }
             | WindowEvent::PinchGesture { .. }
             | WindowEvent::PanGesture { .. }
             | WindowEvent::RotationGesture { .. }
-            | WindowEvent::DoubleTapGesture { .. }
-            | WindowEvent::DragDropped { .. }
             | WindowEvent::SurfaceResized(_)
-            | WindowEvent::ScaleFactorChanged { .. } => true,
-            _ => false,
+            | WindowEvent::ScaleFactorChanged { .. } => Cause::Motion,
+            _ => Cause::Content,
         };
-        self.input_pending |= input;
+        self.pending = self.pending.max(cause);
     }
 
     /// Notes that the window's input has been handled, and any frame it
@@ -491,9 +493,8 @@ where
     /// after it for an answer that arrives later, such as a terminal's echo
     /// of a key.
     pub fn input_handled(&mut self) {
-        if std::mem::take(&mut self.input_pending)
-            && std::mem::take(&mut self.awaits_reply)
-        {
+        self.pending = Cause::Content;
+        if std::mem::take(&mut self.awaits_reply) {
             self.replies = Some((Instant::now() + INPUT_REPLY_WAIT, 2));
         }
     }
@@ -562,7 +563,9 @@ where
         self.frame_at = None;
         // An animation's frame, or one the grid held, leaves the answer its
         // frame; any other frame asked for meanwhile may show it.
-        if self.frame_pacing.frame_started(Instant::now()) >= Cause::Input {
+        if self.frame_pacing.frame_started(self.raw.as_ref(), Instant::now())
+            > Cause::Content
+        {
             self.replies = self.replies.and_then(|(until, frames)| {
                 Some((until, frames.checked_sub(1).filter(|&left| left > 0)?))
             });

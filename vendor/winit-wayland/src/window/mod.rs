@@ -35,6 +35,7 @@ use crate::{HasXdgSurfaceHandle, WindowAttributesWayland, XdgSurfaceHandle, outp
 
 pub(crate) mod state;
 
+use state::FrameCallbackState;
 pub use state::WindowState;
 
 /// The Wayland window.
@@ -191,6 +192,7 @@ impl Window {
 
         let window_requests = WindowRequests {
             redraw_requested: AtomicBool::new(true),
+            redraw_ahead: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         };
         let window_requests = Arc::new(window_requests);
@@ -260,6 +262,19 @@ impl Window {
     #[inline]
     pub(crate) fn keyboard_layout(&self) -> Option<crate::KeyboardLayout> {
         self.window_state.lock().unwrap().keyboard_layout.clone()
+    }
+
+    pub(crate) fn awaits_frame_callback(&self) -> bool {
+        self.window_state.lock().unwrap().frame_callback_state() == FrameCallbackState::Requested
+    }
+
+    pub(crate) fn request_redraw_ahead(&self) {
+        // The redraw may have been requested already and be waiting for the callback, in which case
+        // nothing else wakes the loop before that arrives.
+        self.window_requests.redraw_requested.store(true, Ordering::Relaxed);
+        if !self.window_requests.redraw_ahead.swap(true, Ordering::Relaxed) {
+            self.event_loop_awakener.ping();
+        }
     }
 
     #[inline]
@@ -691,6 +706,9 @@ pub struct WindowRequests {
 
     /// Redraw Requested.
     pub redraw_requested: AtomicBool,
+
+    /// The requested redraw does not wait for the frame callback.
+    pub redraw_ahead: AtomicBool,
 }
 
 impl WindowRequests {
@@ -700,5 +718,9 @@ impl WindowRequests {
 
     pub fn take_redraw_requested(&self) -> bool {
         self.redraw_requested.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn take_redraw_ahead(&self) -> bool {
+        self.redraw_ahead.swap(false, Ordering::Relaxed)
     }
 }

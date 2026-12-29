@@ -117,6 +117,17 @@ pub trait WindowExtWayland {
     fn xdg_surface_handle<'a>(&'a self) -> Option<&dyn HasXdgSurfaceHandle>;
 
     fn window_state(&self) -> Option<WindowState>;
+
+    /// Whether the compositor has yet to ask for another frame since the last one presented,
+    /// so that a requested redraw waits.
+    fn awaits_frame_callback(&self) -> bool;
+
+    /// Requests a redraw that does not wait for the compositor to ask for a frame.
+    ///
+    /// The compositor shows the last frame it was given, so this one takes the place of the
+    /// one it has not shown yet, if it arrives in time. Drawing more of them than the display
+    /// can show wastes them, which is for the caller to avoid.
+    fn request_redraw_ahead(&self);
 }
 
 impl WindowExtWayland for dyn CoreWindow + '_ {
@@ -136,6 +147,16 @@ impl WindowExtWayland for dyn CoreWindow + '_ {
 
     fn window_state(&self) -> Option<WindowState> {
         self.cast_ref::<Window>()?.xdg_window_state()
+    }
+
+    fn awaits_frame_callback(&self) -> bool {
+        self.cast_ref::<Window>().is_some_and(Window::awaits_frame_callback)
+    }
+
+    fn request_redraw_ahead(&self) {
+        if let Some(window) = self.cast_ref::<Window>() {
+            window.request_redraw_ahead();
+        }
     }
 }
 

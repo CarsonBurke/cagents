@@ -2,7 +2,7 @@ use std::num::{NonZeroIsize, NonZeroU32};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use iced_winit::frame_pacing::{Cause, Pacer, paces_redraw_requests};
+use iced_winit::frame_pacing::{Cause, Pacer, PlatformPacer, paces_redraw_requests};
 use iced_winit::winit::raw_window_handle::{
     AndroidNdkWindowHandle, AppKitWindowHandle, DrmWindowHandle, RawWindowHandle,
     WaylandWindowHandle, WebCanvasWindowHandle, Win32WindowHandle, XcbWindowHandle,
@@ -283,4 +283,58 @@ fn a_pacer_looks_up_the_refresh_interval_until_the_display_changes() {
         pacer.request(start + MS(2), Cause::Content, hz_60),
         Some(start + HZ_60)
     );
+}
+
+// While a spinner turns, a Wayland compositor nearly always has a frame it has
+// yet to show, and winit holds every redraw until it has. A key's frame then
+// started at the next refresh and was shown at the one after.
+#[test]
+fn a_key_goes_ahead_of_the_redraws_a_platform_holds() {
+    let mut pacer = PlatformPacer::default();
+
+    // The platform holds nothing before the first frame.
+    assert!(pacer.request(false, Cause::Content));
+    assert_eq!(pacer.frame_started(false), Cause::Content);
+
+    // The spinner's next frame waits, and the key's does not.
+    assert!(!pacer.request(true, Cause::Content));
+    assert!(pacer.request(true, Cause::Input));
+    assert_eq!(pacer.frame_started(true), Cause::Input);
+}
+
+// Frames that go ahead are drawn on top of the platform's own, so there are as
+// many in a refresh as where the shell paces frames itself.
+#[test]
+fn a_key_and_its_answer_go_ahead_once_per_refresh() {
+    let mut pacer = PlatformPacer::default();
+    assert!(pacer.request(false, Cause::Content));
+    pacer.frame_started(false);
+
+    for cause in [Cause::Input, Cause::Answer] {
+        assert!(pacer.request(true, cause));
+        assert_eq!(pacer.frame_started(true), cause);
+    }
+    for cause in [Cause::Answer, Cause::Input, Cause::Content] {
+        assert!(!pacer.request(true, cause), "{cause:?}");
+    }
+
+    // The platform's next frame shows what waited. It was not asked for by a
+    // key's answer, which still has a frame of its own.
+    assert_eq!(pacer.frame_started(false), Cause::Content);
+    assert!(pacer.request(true, Cause::Answer));
+    pacer.frame_started(true);
+    assert!(!pacer.request(true, Cause::Input));
+    assert!(pacer.request(true, Cause::Answer));
+}
+
+// A scroll or a drag reports about as often as the display refreshes, so going
+// ahead would draw every refresh twice.
+#[test]
+fn a_scroll_waits_for_the_platform() {
+    let mut pacer = PlatformPacer::default();
+    assert!(pacer.request(false, Cause::Motion));
+    assert_eq!(pacer.frame_started(false), Cause::Motion);
+
+    assert!(!pacer.request(true, Cause::Motion));
+    assert!(pacer.request(true, Cause::Input));
 }

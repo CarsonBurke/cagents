@@ -13,7 +13,8 @@
 //!
 //! - Wayland's frame callbacks and the web's animation frames already hold a
 //!   redraw until the display can show it, so there the redraw is asked for
-//!   at once.
+//!   at once. On Wayland, a [`PlatformPacer`] has a frame for a key or a
+//!   click go ahead of the callback.
 //! - Everywhere else, including macOS, X11 and Windows, a [`Pacer`] admits
 //!   at most one frame per display refresh, one more for input and one more
 //!   again for its answer, on a grid of the display's refresh intervals.
@@ -27,6 +28,8 @@
 //! about 68 a second, while frames on a grid of the display's interval
 //! present 60 times a second, evenly spaced.
 
+use crate::graphics::Compositor;
+
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use std::sync::Arc;
@@ -39,49 +42,85 @@ const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_micros(16_667);
 pub(crate) enum FramePacing {
     /// The windowing system holds a redraw request until the display can
     /// show the frame.
-    Platform,
+    Platform {
+        pacer: PlatformPacer,
+        /// Whether a frame may go ahead of the ones held.
+        goes_ahead: bool,
+    },
     /// Frames keep a grid of the display's refresh intervals.
     Paced(Pacer),
 }
 
+/// When a frame that was asked for starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// At once.
+    Now,
+    /// When the platform, which was asked for it, can show it.
+    Held,
+    /// At this time, when the caller must ask the platform for it.
+    At(Instant),
+}
+
 impl FramePacing {
-    /// The pacing for a window.
-    pub(crate) fn new(window: &Arc<dyn winit::window::Window>) -> Self {
+    /// The pacing for a window whose frames `compositor` presents.
+    pub(crate) fn new(
+        window: &Arc<dyn winit::window::Window>,
+        compositor: &impl Compositor,
+    ) -> Self {
         match window.window_handle() {
             Ok(handle) if !paces_redraw_requests(handle.as_raw()) => {
                 Self::Paced(Pacer::default())
             }
-            _ => Self::Platform,
+            _ => Self::Platform {
+                pacer: PlatformPacer::default(),
+                goes_ahead: presents_at_once(compositor),
+            },
         }
     }
 
-    /// Asks for a frame at `now` for `cause`. Returns `None` when the
-    /// platform was asked for the redraw at once, otherwise when the frame
-    /// is due, where the caller must ask for it.
+    /// Asks for a frame at `now` for `cause`, and returns when it starts.
     pub(crate) fn request_frame(
         &mut self,
         window: &dyn winit::window::Window,
         now: Instant,
         cause: Cause,
-    ) -> Option<Instant> {
-        let due = match self {
-            Self::Platform => None,
-            Self::Paced(pacer) => {
-                pacer.request(now, cause, || refresh_interval(window))
+    ) -> Start {
+        match self {
+            Self::Platform { pacer, goes_ahead } => {
+                let held = *goes_ahead && holds_redraws(window);
+                let starts = pacer.request(held, cause);
+                if held && starts {
+                    redraw_ahead(window);
+                } else {
+                    window.request_redraw();
+                }
+                if starts { Start::Now } else { Start::Held }
             }
-        };
-        if due.is_none() {
-            window.request_redraw();
+            Self::Paced(pacer) => {
+                match pacer.request(now, cause, || refresh_interval(window)) {
+                    None => {
+                        window.request_redraw();
+                        Start::Now
+                    }
+                    Some(due) => Start::At(due),
+                }
+            }
         }
-        due
     }
 
-    /// Notes that a frame started at `now`, and returns why it was asked
-    /// for: as far as the platform paces frames, for content. It satisfies
-    /// every frame asked for until then, including one still due.
-    pub(crate) fn frame_started(&mut self, now: Instant) -> Cause {
+    /// Notes that a frame of `window` started at `now`, and returns why it
+    /// was asked for. It satisfies every frame asked for until then,
+    /// including one still due.
+    pub(crate) fn frame_started(
+        &mut self,
+        window: &dyn winit::window::Window,
+        now: Instant,
+    ) -> Cause {
         match self {
-            Self::Platform => Cause::Content,
+            Self::Platform { pacer, goes_ahead } => {
+                pacer.frame_started(*goes_ahead && holds_redraws(window))
+            }
             Self::Paced(pacer) => pacer.frame_started(now),
         }
     }
@@ -102,8 +141,11 @@ pub enum Cause {
     /// An animation, a timed redraw or new content.
     #[default]
     Content,
-    /// Input the user waits to see answered, such as a key, a click, a
-    /// scroll or a drag.
+    /// Input that goes on for many frames, each showing how far it has come:
+    /// a scroll, a drag, a gesture or a resize.
+    Motion,
+    /// Input the user waits to see answered: a key, IME text, a click or a
+    /// drop.
     Input,
     /// Shortly after a key, IME text or a click: input or its answer, which
     /// may come after the input's own frame has drawn. A terminal's echo of
@@ -118,9 +160,58 @@ impl Cause {
     fn extra_frames(self) -> u8 {
         match self {
             Self::Content => 0,
-            Self::Input => 1,
+            Self::Motion | Self::Input => 1,
             Self::Answer => 2,
         }
+    }
+}
+
+/// Lets a frame for a key, IME text or a click, and one more for its answer,
+/// go ahead of the redraws the platform holds until the display's next
+/// refresh.
+///
+/// A Wayland compositor calls back once it has shown the last frame it was
+/// given, and winit holds a redraw until then. While a spinner turns there is
+/// nearly always a frame yet to be shown, so a key's own started at the next
+/// refresh and was shown at the one after. The compositor shows the last frame
+/// it has, so one that starts at once takes that frame's place.
+///
+/// As many go ahead in a refresh as a [`Pacer`] admits on top of its paced
+/// frame. A scroll, a drag or a resize waits, unlike there: its events come
+/// about as often as the display refreshes, so every refresh would draw a
+/// second frame, at an uneven pace, to show a position a few milliseconds
+/// newer.
+#[derive(Debug, Default)]
+pub struct PlatformPacer {
+    /// The frames that started since the platform last asked for one.
+    refresh: Refresh,
+    /// Why the frame asked for since the last one started is wanted.
+    requested: Cause,
+}
+
+impl PlatformPacer {
+    /// Asks for a frame for `cause`, and returns whether it starts at once,
+    /// though the platform holds redraws if `held`. Otherwise it starts when
+    /// the platform lets one.
+    pub fn request(&mut self, held: bool, cause: Cause) -> bool {
+        let starts =
+            !held || cause >= Cause::Input && self.refresh.admits(cause);
+        if starts {
+            self.requested = self.requested.max(cause);
+        }
+        starts
+    }
+
+    /// Notes that a frame started, ahead of the platform's if it still holds
+    /// redraws, and returns why it was asked for. It satisfies every frame
+    /// asked for until then.
+    pub fn frame_started(&mut self, held: bool) -> Cause {
+        let cause = std::mem::take(&mut self.requested);
+        if !held {
+            self.refresh = Refresh::default();
+        }
+        self.refresh.count(cause);
+        cause
     }
 }
 
@@ -265,6 +356,42 @@ pub fn paces_redraw_requests(handle: RawWindowHandle) -> bool {
             | RawWindowHandle::WebCanvas(_)
             | RawWindowHandle::WebOffscreenCanvas(_)
     )
+}
+
+/// Whether a frame can be presented without waiting for the display to show
+/// the last one, so that one that goes ahead doesn't hold up the application.
+///
+/// Vulkan has a present mode for that on every Wayland compositor. OpenGL waits
+/// in `eglSwapBuffers`, and drawing in software may wait for a buffer.
+fn presents_at_once(compositor: &impl Compositor) -> bool {
+    compositor.information().backend == "Vulkan"
+}
+
+/// Whether the platform now holds the redraws `window` asks for.
+fn holds_redraws(window: &dyn winit::window::Window) -> bool {
+    #[cfg(wayland_platform)]
+    {
+        use winit_wayland::WindowExtWayland;
+
+        window.awaits_frame_callback()
+    }
+    #[cfg(not(wayland_platform))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+/// Asks for a redraw of `window` that starts though its platform holds them.
+fn redraw_ahead(window: &dyn winit::window::Window) {
+    #[cfg(wayland_platform)]
+    {
+        use winit_wayland::WindowExtWayland;
+
+        window.request_redraw_ahead();
+    }
+    #[cfg(not(wayland_platform))]
+    window.request_redraw();
 }
 
 /// The refresh interval of the display the window is on.

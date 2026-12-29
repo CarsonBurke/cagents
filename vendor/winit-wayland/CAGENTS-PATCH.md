@@ -29,7 +29,13 @@ of such a program.
 A window opened both maximized and full screen asks for both, so that it is
 maximized again once it leaves full screen.
 
+`WindowExtWayland::request_redraw_ahead` requests a redraw that does not wait for
+the outstanding frame callback, and `awaits_frame_callback` says whether there is
+one. The callback stays outstanding, so other redraws keep the compositor's pace.
+iced-winit uses it for keys and clicks (`frame_pacing`).
+
 Cargo.toml expands the upstream workspace metadata/dependencies. Shared dpi,
 winit-core and winit-common stay on the original pinned COSMIC dependency graph.
 Remove this override when the pinned upstream includes equivalent cleanup,
-backpressure handling, lazy decoration setup and a way to hand it a connection.
+backpressure handling, lazy decoration setup, redraws that go ahead and a way to
+hand it a connection.
