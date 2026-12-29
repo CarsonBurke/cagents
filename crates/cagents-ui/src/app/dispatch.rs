@@ -4253,6 +4253,7 @@ impl Cagents {
         let sign_in_return = self.settle_sign_in_return();
         let settled_sign_ins = self.tidy_settled_sign_ins();
         projection_stage!("automation_accounts", self.sync_automation_accounts());
+        let form_models = projection_stage!("form_models", self.sync_form_models());
         let installs = projection_stage!("installs", self.sync_installs());
         let start_page = projection_stage!("start_page", self.sync_start_page());
         let device_trust =
@@ -4279,6 +4280,7 @@ impl Cagents {
             settled_sign_ins,
             saved_views,
             arrived,
+            form_models,
             installs,
             start_page,
             device_trust,

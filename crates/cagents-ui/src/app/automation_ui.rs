@@ -787,6 +787,31 @@ impl Cagents {
         }
     }
 
+    /// Offers an open bot or command form the models known now, at the end of
+    /// an update that may have opened it or learned of others, and asks for
+    /// those it hasn't asked for, as a chat's model picker does.
+    pub(super) fn sync_form_models(&mut self) -> Task<Message> {
+        let mut unread = self.commands.pane.models_to_read();
+        unread.extend(self.automation_ui.models_to_read());
+        let version = self.account_ui.catalog_version();
+        if self.form_models != version && self.utility_card(&CardKind::Automations).is_some() {
+            self.form_models = version;
+            let models = self.automation_models();
+            self.automation_ui.set_models(models.clone());
+            self.commands.pane.set_models(models);
+        }
+        let reads: Vec<_> = unread
+            .into_iter()
+            .map(|(provider, account)| {
+                let account = account
+                    .and_then(|id| self.known_account(&id))
+                    .unwrap_or_else(|| self.default_account(provider));
+                self.read_account_models(account)
+            })
+            .collect();
+        Task::batch(reads)
+    }
+
     /// Everything a draft about to open copies its choices from.
     pub(super) fn refresh_automation_choices(&mut self) {
         let mut targets = Vec::new();

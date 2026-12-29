@@ -3347,7 +3347,7 @@ fn the_models_offered_are_the_accounts_own() {
     let offered = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
         let models = draft.models(&state.models);
-        (models.len(), draft.custom(&state.models))
+        (models.len(), draft.launch.listed(models).is_none())
     };
     assert_eq!(offered(&state), (3, false), "its own list isn't known");
 
@@ -3826,7 +3826,7 @@ fn efforts_follow_the_models_the_composer_lists() {
     assert_eq!(saved_effort(&state), Ok(Some("high".into())));
     // Its field stays while the ID is cleared for another.
     state.update(Action::Field(Field::Model, String::new()));
-    assert!(state.draft.as_ref().unwrap().custom(&state.models));
+    assert!(state.draft.as_ref().unwrap().launch.custom);
     // Model IDs and efforts belong to the provider they were chosen for.
     state.update(Action::Agent(
         provider_index(Provider::Claude).unwrap(),
@@ -3846,8 +3846,102 @@ fn an_effort_the_listed_model_does_not_offer_is_refused_by_name() {
     assert!(error.contains("SOL does not offer the low"), "{error}");
     // A model the provider has not listed cannot be checked here.
     let (state, _) = editing(Some("unlisted"), Some("low"));
-    assert!(state.draft.as_ref().unwrap().custom(&state.models));
     assert_eq!(saved_effort(&state), Ok(Some("low".into())));
+}
+
+/// What the Model select offers and has, and whether a field for another
+/// shows.
+fn model_row(state: &State) -> (Vec<String>, String, bool) {
+    let draft = state.draft.as_ref().unwrap();
+    let (labels, choices, selected) = draft
+        .launch
+        .model_options(draft.models(&state.models), |id| {
+            state.models.label(provider(draft.provider), id)
+        });
+    assert_eq!(labels.len(), choices.len());
+    let chosen = labels[selected].clone();
+    let typed = Outline::of(state, 900.0, 2400.0).says("Model ID");
+    (labels, chosen, typed)
+}
+
+/// Without a list, the model and effort it has are still chosen in a select,
+/// and stay as they are when the list arrives.
+#[test]
+fn the_model_is_a_select_before_its_list_is_known() {
+    let (mut state, existing) = editing(Some("luna"), Some("high"));
+    state.set_models(Models::default());
+    let (offered, chosen, typed) = model_row(&state);
+    assert_eq!(offered, ["Default", "luna", "Another model…"]);
+    assert_eq!((chosen.as_str(), typed), ("luna", false));
+    let effort = Outline::of(&state, 900.0, 2400.0);
+    assert!(effort.says("Reasoning effort"));
+    // Choosing the one it has again loses nothing.
+    state.update(Action::Model(ModelChoice::Listed("luna".into())));
+    assert_eq!(saved_effort(&state), Ok(Some("high".into())));
+
+    state.set_models(models());
+    let (offered, chosen, typed) = model_row(&state);
+    assert_eq!(
+        offered,
+        ["Default", "LUNA", "SOL", "PLAIN", "Another model…"]
+    );
+    assert_eq!((chosen.as_str(), typed), ("LUNA", false));
+    let draft = state.draft.as_ref().unwrap();
+    let kept = draft.definition(&state.models, &[]).unwrap();
+    assert!(kept.saved_as(&existing.definition));
+
+    state.update(Action::Model(ModelChoice::Custom));
+    let (_, chosen, typed) = model_row(&state);
+    assert_eq!((chosen.as_str(), typed), ("Another model…", true));
+
+    // One on the default has only that and a typed one until then.
+    let (mut state, _) = editing(None, None);
+    state.set_models(Models::default());
+    let (offered, chosen, typed) = model_row(&state);
+    assert_eq!(offered, ["Default", "Another model…"]);
+    assert_eq!((chosen.as_str(), typed), ("Default", false));
+}
+
+/// One its account doesn't list goes by the name another list has for it,
+/// and is typed only once that is asked for.
+#[test]
+fn a_model_that_is_not_listed_stays_chosen_by_name() {
+    let (mut state, _) = editing(Some("gpt-old"), Some("high"));
+    let (_, chosen, typed) = model_row(&state);
+    assert_eq!((chosen.as_str(), typed), ("gpt-old", false));
+    let mut known = models();
+    known.accounts.insert(
+        "codex/6f0a5e54-6b0c-4a5c-9a7e-0f8f2f1f7a11"
+            .parse()
+            .unwrap(),
+        vec![Model {
+            id: "gpt-old".into(),
+            label: "GPT Old".into(),
+            reasoning: Vec::new(),
+        }],
+    );
+    state.set_models(known);
+    assert_eq!(model_row(&state).1, "GPT Old");
+    assert_eq!(saved_effort(&state), Ok(Some("high".into())));
+}
+
+/// A form asks for its models once as it opens, and again for each other
+/// agent or account chosen in it.
+#[test]
+fn a_form_asks_for_the_models_it_offers() {
+    let (mut state, existing) = editing(None, None);
+    let account = existing.definition.agent.account.clone();
+    assert_eq!(state.models_to_read(), Some((Provider::Codex, account)));
+    assert_eq!(state.models_to_read(), None);
+    state.update(Action::Agent(
+        provider_index(Provider::Claude).unwrap(),
+        DraftAccount::Auto,
+    ));
+    assert_eq!(state.models_to_read(), Some((Provider::Claude, None)));
+    state.draft = None;
+    assert_eq!(state.models_to_read(), None);
+    state.update(Action::Edit);
+    assert!(state.models_to_read().is_some(), "opened again");
 }
 
 fn account(label: &str, provider: Provider) -> AccountChoice {
@@ -8297,17 +8391,32 @@ fn the_place_chosen_sets_scope_project_and_folder_together() {
         .into_iter()
         .zip(watching(PromptScope::Everywhere))
     {
-        // Begun on a schedule in a project, it watches every project from a
-        // folder of its own, not from that one.
+        // Begun on a schedule in a project, it watches that one.
         let scheduled = placed(automation().definition.when, Some(atlas.clone()));
         let mut state = editing_placed(&scheduled);
         state.update(Action::Trigger(index));
         assert_eq!(names(&state), ["Every project", "atlas", "notes"]);
         let every = Some(PromptScope::Everywhere);
-        assert_eq!(place_of(&state), (every, true, String::new()));
-        state.update(Action::Place(Place::Project(2)));
         let one = Some(PromptScope::Project);
+        assert_eq!(place_of(&state), (one, false, "/atlas".into()));
+        state.update(Action::Place(Place::Project(2)));
         assert_eq!(place_of(&state), (one, false, "/notes".into()));
+        // It goes back to a schedule in the project it watched.
+        state.update(Action::Trigger(0));
+        assert_eq!(place_of(&state), (None, false, "/notes".into()));
+        state.update(Action::Trigger(index));
+        assert_eq!(place_of(&state), (one, false, "/notes".into()));
+        // One without a project watches every one, and one that watched
+        // every one still does once it is only looked at another way.
+        state.update(Action::Trigger(0));
+        state.update(Action::Place(Place::OwnFolder));
+        state.update(Action::Trigger(index));
+        assert_eq!(place_of(&state), (every, true, String::new()));
+        let saved = placed(when.clone(), Some(atlas.clone()));
+        let mut state = editing_placed(&saved);
+        state.update(Action::Trigger(0));
+        state.update(Action::Trigger(index));
+        assert_eq!(place_of(&state), (every, false, "/atlas".into()));
 
         // One saved in a checkout keeps it, and says so where its agent can
         // change files there.
@@ -8365,6 +8474,13 @@ fn edited(before: &Automation, edit: Option<Request>, enabled: bool) -> Automati
     saved
 }
 
+/// Changes what its runs are told, which pauses one that is on.
+fn rewrite(state: &mut State) {
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Insert('x'),
+    )));
+}
+
 fn read(automation: &Automation) -> Result<Response, String> {
     Ok(Response::Automation(Box::new(automation.clone())))
 }
@@ -8377,7 +8493,7 @@ fn saving_an_edit_to_one_that_is_on_leaves_it_on() {
     let mut state = editing_placed(&before);
     state.update(Action::Place(Place::Project(2)));
     state.update(Action::Place(Place::KeptCheckout));
-    state.update(Action::Field(Field::Name, "Renamed".into()));
+    rewrite(&mut state);
     assert_eq!(
         sent(state.update(Action::Save)),
         Some(turn_on(&before, false)),
@@ -8403,8 +8519,8 @@ fn an_edit_that_pauses_nothing_enables_nothing() {
     let before = reviewer(true);
     let mut state = editing_placed(&before);
     state.update(Action::Field(Field::Name, "Renamed".into()));
-    state.update(Action::Save);
-    let edit = answer(&mut state, refusal(crate::automations::CONFIRM_ENABLING));
+    // It keeps the folder it was agreed to with, whatever is there now.
+    let edit = sent(state.update(Action::Save));
     let saved = edited(&before, edit, true);
     assert!(matches!(
         answer(&mut state, read(&saved)),
@@ -8416,7 +8532,7 @@ fn an_edit_that_pauses_nothing_enables_nothing() {
 fn an_edit_saved_from_a_paused_one_stays_paused_unless_asked() {
     let before = reviewer(false);
     let mut state = editing_placed(&before);
-    state.update(Action::Field(Field::Name, "Renamed".into()));
+    rewrite(&mut state);
     let edit = sent(state.update(Action::Save));
     let saved = edited(&before, edit, false);
     assert!(matches!(
@@ -8426,7 +8542,7 @@ fn an_edit_saved_from_a_paused_one_stays_paused_unless_asked() {
     assert_eq!(state.notice.as_deref(), Some(SAVED_PAUSED));
 
     let mut state = editing_placed(&before);
-    state.update(Action::Field(Field::Name, "Renamed".into()));
+    rewrite(&mut state);
     assert_eq!(
         sent(state.update(Action::SaveAndEnable)),
         Some(turn_on(&before, false))
@@ -8448,7 +8564,7 @@ fn an_edit_saved_from_a_paused_one_stays_paused_unless_asked() {
 fn one_paused_while_it_was_edited_stays_paused() {
     let before = reviewer(true);
     let mut state = editing_placed(&before);
-    state.update(Action::Field(Field::Name, "Renamed".into()));
+    rewrite(&mut state);
     state.update(Action::Save);
     // The revision asked about is out of date, as saving it finds too.
     answer(&mut state, refusal("The automation changed"));
@@ -8472,7 +8588,7 @@ fn one_paused_while_it_was_edited_stays_paused() {
 fn another_folder_is_told_before_an_edit_turns_it_on() {
     let before = reviewer(true);
     let mut state = editing_placed(&before);
-    state.update(Action::Field(Field::Name, "Renamed".into()));
+    rewrite(&mut state);
     state.update(Action::Save);
     let doubt = StartProblem::FolderDifferent;
     assert_eq!(answer(&mut state, refusal(doubt.why_paused())), None);
@@ -8489,7 +8605,7 @@ fn another_folder_is_told_before_an_edit_turns_it_on() {
 fn one_saved_but_not_turned_on_says_so_and_why() {
     let before = reviewer(true);
     let mut state = editing_placed(&before);
-    state.update(Action::Field(Field::Name, "Renamed".into()));
+    rewrite(&mut state);
     state.update(Action::Save);
     let edit = answer(&mut state, refusal(crate::automations::CONFIRM_ENABLING));
     let paused = edited(&before, edit, false);
@@ -8501,6 +8617,43 @@ fn one_saved_but_not_turned_on_says_so_and_why() {
         Some("Saved, but it’s paused.\nThe account is signed out")
     );
     assert!(state.changed, "its runs are read next");
+}
+
+/// What the daemon couldn't tell about its folder isn't taken for a yes: the
+/// edit is saved, and it stays paused.
+#[test]
+fn one_whose_folder_could_not_be_checked_is_saved_and_not_turned_on() {
+    let before = reviewer(true);
+    let mut state = editing_placed(&before);
+    rewrite(&mut state);
+    state.update(Action::Save);
+    let edit = answer(&mut state, refusal("Connection lost"));
+    let paused = edited(&before, edit, false);
+    let next = answer(&mut state, read(&paused));
+    assert!(matches!(next, Some(Request::History { .. })), "{next:?}");
+    assert_eq!(
+        state.error.as_deref(),
+        Some("Saved, but it’s paused.\nIts folder couldn’t be checked first: Connection lost")
+    );
+
+    // The daemon says no more than that of a mode the edit may have mended.
+    let mut before = placed(
+        automation().definition.when,
+        Some(atlas_and_notes()[0].target.clone()),
+    );
+    before.definition.agent.permission_mode = Some("no such mode".into());
+    let why = before.definition.startable().unwrap_err();
+    let mut state = editing_placed(&before);
+    state.update(Action::Permission(0));
+    assert_eq!(
+        sent(state.update(Action::Save)),
+        Some(turn_on(&before, false))
+    );
+    let edit = answer(&mut state, refusal(&why));
+    let paused = edited(&before, edit, false);
+    answer(&mut state, read(&paused));
+    let error = state.error.as_deref().unwrap();
+    assert!(error.starts_with(SAVED_STILL_PAUSED) && error.ends_with("choose Enable."));
 }
 
 #[test]
@@ -8603,6 +8756,119 @@ fn a_saved_command_is_read_in_the_form_before_it_is_enabled() {
         panic!("it is turned on");
     };
     assert_eq!(shown_command, Some(8), "what the form showed");
+}
+
+fn look_into(revision: u64) -> commands::Command {
+    commands::Command {
+        id: Uuid::from_u128(5),
+        revision,
+        definition: commands::Definition {
+            name: "Look into".into(),
+            description: String::new(),
+            accepts: Accepts::Nothing,
+            prompt: format!("Look into revision {revision}"),
+            input_label: None,
+            variants: Vec::new(),
+            accounts: Default::default(),
+            session: Default::default(),
+        },
+        created_by: commands::CreatedBy::User,
+    }
+}
+
+/// One that is on and runs a saved command, open in the form that knows the
+/// command is at `revision`.
+fn editing_a_command(revision: u64) -> (State, Automation) {
+    let mut before = placed(
+        automation().definition.when,
+        Some(atlas_and_notes()[0].target.clone()),
+    );
+    before.definition.command = running(revision);
+    let mut state = editing_placed(&before);
+    state.set_commands(&[commands::Summary {
+        id: Uuid::from_u128(5),
+        revision,
+        name: "Look into".into(),
+        description: String::new(),
+        accepts: Accepts::Nothing,
+        input_label: None,
+        providers: vec![Provider::Claude],
+        created_by: commands::CreatedBy::User,
+        updated_at: 0,
+        last_run_at: None,
+    }]);
+    state.command_to_read().unwrap();
+    (state, before)
+}
+
+fn command_read(state: &mut State, result: Result<commands::Command, String>) {
+    state.update(Action::CommandRead {
+        id: Uuid::from_u128(5),
+        result: Arc::new(result),
+    });
+}
+
+/// A command changed while the edit was being saved is not agreed to unread:
+/// the daemon is told of the text the form showed at the press.
+#[test]
+fn a_command_changed_during_the_save_is_not_agreed_to() {
+    let (mut state, before) = editing_a_command(7);
+    command_read(&mut state, Ok(look_into(7)));
+    state.update(Action::Place(Place::Project(2)));
+    let edit = sent(state.update(Action::Save));
+    command_read(&mut state, Ok(look_into(8)));
+    let paused = edited(&before, edit, false);
+    let Some(Request::SetEnabled {
+        confirmed: true,
+        shown_command,
+        ..
+    }) = answer(&mut state, read(&paused))
+    else {
+        panic!("it goes on");
+    };
+    assert_eq!(shown_command, Some(7));
+
+    // Nor is one first read after it.
+    let (mut state, before) = editing_a_command(7);
+    command_read(&mut state, Err("Connection lost".into()));
+    state.update(Action::Place(Place::Project(2)));
+    let edit = sent(state.update(Action::Save));
+    command_read(&mut state, Ok(look_into(7)));
+    let paused = edited(&before, edit, false);
+    assert!(matches!(
+        answer(&mut state, read(&paused)),
+        Some(Request::History { .. })
+    ));
+    assert_eq!(
+        state.error.as_deref(),
+        Some("Saved, but it’s paused.\nConnection lost")
+    );
+}
+
+/// One that is on can only stay on if its command's text could be read, so
+/// the form says before saving that it will pause.
+#[test]
+fn an_unread_command_says_that_saving_pauses_it() {
+    const PAUSES: &str = "Saving pauses it, because what its command says couldn’t be shown.";
+    let says = |state: &State| Outline::of(state, 900.0, 2400.0).says(PAUSES);
+    let (mut state, _) = editing_a_command(7);
+    state.update(Action::Place(Place::Project(2)));
+    assert!(!says(&state), "it is still being read");
+    command_read(&mut state, Err("Connection lost".into()));
+    assert!(says(&state));
+    state.update(Action::Place(Place::Project(0)));
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    assert!(!says(&state), "a name pauses nothing");
+    state.update(Action::Place(Place::Project(2)));
+    command_read(&mut state, Ok(look_into(7)));
+    assert!(!says(&state));
+
+    // Nor can it be shown while the commands aren't known.
+    let (mut state, _) = editing_a_command(7);
+    state.draft.as_mut().unwrap().command_read = None;
+    state.set_commands(&[]);
+    state.update(Action::Place(Place::Project(2)));
+    assert!(says(&state));
 }
 
 /// What else starts it shows, though the form can't change it.

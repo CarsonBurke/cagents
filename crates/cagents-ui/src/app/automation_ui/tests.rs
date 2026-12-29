@@ -111,6 +111,46 @@ fn open_automations() -> Cagents {
     app
 }
 
+/// A form reads the models of the account its bot would run on as it opens,
+/// without a chat having been opened, and offers them once they arrive.
+#[test]
+fn an_open_form_reads_and_takes_the_models_it_offers() {
+    let mut app = open_automations();
+    let directory = tempfile::tempdir().unwrap();
+    app.account_ui.cache = Some(crate::account::cache::Cache::at(directory.path()));
+    app.account_ui.models_reading.clear();
+    drop(app.update(Message::AutomationUi(Action::New)));
+    assert!(app.automation_ui.has_draft());
+    let reading = app.account_ui.models_reading.clone();
+    let account = reading.first().expect("its models are read").clone();
+    let provider = app.known_account(&account).unwrap().provider;
+    let listed = |app: &Cagents| app.automation_ui.models_for_test().of(provider, None).len();
+    assert_eq!(listed(&app), 0);
+
+    let catalog = crate::account::cache::CatalogObservation {
+        probed: true,
+        ..crate::account::cache::Catalog {
+            models: vec![crate::chat::Model {
+                id: "new".into(),
+                label: "New".into(),
+                reasoning: Vec::new(),
+            }],
+            observed_at: crate::chat::now_ms().unwrap(),
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        }
+        .into()
+    };
+    drop(app.update(Message::AccountUi(
+        crate::app::account_ui::Action::ModelsRead(account, provider, Some(catalog)),
+    )));
+    assert!(app.automation_ui.has_draft());
+    assert_eq!(listed(&app), 1);
+    // It isn't asked for again with everything else done in the form.
+    drop(app.update(Message::AutomationUi(Action::Precheck(true))));
+    assert!(app.account_ui.models_reading.is_empty());
+}
+
 fn observe(app: &mut Cagents, notice: &Notice) {
     drop(
         app.update_notifications(NotificationAction::Snapshot(Snapshot {

@@ -585,6 +585,33 @@ fn permissions_are_chosen_by_name_and_a_saved_one_is_kept() {
     );
 }
 
+/// Each agent's models are asked for as it is added, once; and one chosen
+/// before they are known stays chosen.
+#[test]
+fn a_command_form_asks_for_the_models_of_each_agent() {
+    let mut state = State::default();
+    let mut saved = command("Review PR", 3);
+    saved.definition.variants[0].model = Some("some-model".into());
+    saved.definition.variants[0].reasoning_effort = Some("high".into());
+    open(&mut state, saved.clone());
+    assert!(state.models_to_read().is_empty(), "no form is open");
+    state.update(Action::Edit);
+    let first = state.models_to_read();
+    assert_eq!(first, [(saved.definition.variants[0].provider, None)]);
+    assert!(state.models_to_read().is_empty());
+    state.update(Action::AddVariant);
+    assert_eq!(state.models_to_read().len(), 1);
+    state.update(Action::RemoveVariant(1));
+
+    let draft = state.draft.as_ref().unwrap();
+    let launch = &draft.variants[0].launch;
+    let (offered, _, selected) = launch.model_options(&[], |id| id.into());
+    assert_eq!(offered, ["Default", "some-model", "Another model…"]);
+    assert_eq!(selected, 1);
+    let kept = draft.definition(&state.models).unwrap();
+    assert_eq!(kept.variants, saved.definition.variants);
+}
+
 #[test]
 fn a_past_run_says_what_it_ran_on_and_opens_its_agent() {
     let subject = crate::commands::Subject {

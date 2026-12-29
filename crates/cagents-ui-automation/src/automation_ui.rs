@@ -71,10 +71,10 @@ const SAVED_PAUSED: &str = "Saved. It’s paused until you enable it.";
 /// Leads why a new automation's save failed when it couldn't be read either.
 const SAVE_UNKNOWN: &str =
     "Couldn’t tell whether this bot was saved. What you wrote is still here.";
-/// Leads the refusal to turn an automation on again once its folder was
-/// confirmed, until it is on.
 /// Heads why a saved automation couldn't be turned on.
 const SAVED_STILL_PAUSED: &str = "Saved, but it’s paused.";
+/// Leads the refusal to turn an automation on again once its folder was
+/// confirmed, until it is on.
 const FOLDER_STILL_PAUSED: &str = "Folder confirmed, but it's still paused.";
 /// How many of an automation's newest lifecycle receipts are read to find
 /// why it was paused: enough to reach past the edits made since.
@@ -172,7 +172,7 @@ pub struct AccountChoice {
     pub id: AccountId,
 }
 
-pub use crate::launch_form::{ModelChoice, Models};
+pub use crate::launch_form::{ModelChoice, ModelSource, Models};
 use crate::launch_form::{ModelSelection, PROVIDERS as AUTOMATION_PROVIDERS};
 
 #[derive(Debug, Clone, Copy)]
@@ -767,14 +767,19 @@ pub struct Draft {
     blocked: bool,
     /// Whether the person asked to have it on once it is saved.
     enables: bool,
+    /// The revision of its saved command the form showed as Save was pressed,
+    /// or why it showed none. Turning it on agrees to that one alone.
+    agreed_command: Result<Option<u64>, String>,
     /// The revision whose folder the daemon has looked at since Save was
-    /// pressed, or the person has agreed to.
-    folder_checked: Option<u64>,
+    /// pressed, or the person has agreed to; and why, if it couldn't.
+    folder_look: Option<(u64, Result<(), String>)>,
     /// The doubt about that folder the form tells of, which saving again
     /// agrees to.
     folder_doubt: Option<StartProblem>,
     /// What the saved command its runs follow says, once read.
     command_read: Option<CommandRead>,
+    /// Whose models were last asked for; see [`State::models_to_read`].
+    models_asked: Option<ModelSource>,
     /// What was sent to be saved since then, whose replies may have been lost.
     sent: Vec<Definition>,
     /// Why its last save was refused, while the automation is read again.
@@ -809,6 +814,9 @@ pub struct Draft {
     /// Whether that was picked for it here or before, rather than only saved
     /// with it; see [`Definition::account_chosen`].
     account_chosen: bool,
+    /// Where it ran when its trigger was last changed from one that watches
+    /// projects, so that changing it back keeps what it watched.
+    left_watching: Option<Option<Place>>,
     /// The checkout of the project chosen, which stays while none is; see
     /// [`Draft::working_target`].
     target: Option<usize>,
@@ -874,9 +882,11 @@ impl Draft {
             enabled: false,
             blocked: false,
             enables: false,
-            folder_checked: None,
+            agreed_command: Ok(None),
+            folder_look: None,
             folder_doubt: None,
             command_read: None,
+            models_asked: None,
             sent: Vec::new(),
             refusal: None,
             replaces: false,
@@ -899,6 +909,7 @@ impl Draft {
             account: DraftAccount::Auto,
             unlisted_account: None,
             account_chosen: false,
+            left_watching: None,
             target: (!targets.is_empty()).then_some(0),
             project_agnostic: targets.is_empty(),
             kept_checkout: None,
@@ -1325,6 +1336,27 @@ impl Draft {
         }
     }
 
+    /// Starts it another way, in the project it has.
+    fn choose_trigger(&mut self, index: usize) {
+        let (watched, place) = (self.watches(), self.place());
+        self.trigger = index;
+        if watched == self.watches() {
+            return;
+        }
+        if watched {
+            if self.scope == PromptScope::Project {
+                self.project_agnostic = false;
+            }
+            self.left_watching = Some(self.place());
+        } else if self.left_watching.take() != Some(place) {
+            self.scope = if self.project_agnostic {
+                PromptScope::Everywhere
+            } else {
+                PromptScope::Project
+            };
+        }
+    }
+
     fn choose_place(&mut self, place: Place) {
         let watches = self.watches();
         match place {
@@ -1353,6 +1385,33 @@ impl Draft {
     /// on and stays so.
     fn turns_on(&self) -> bool {
         self.enables || self.enabled
+    }
+
+    /// What the daemon found of its folder at the revision it is based on.
+    fn folder_look(&self) -> Option<&Result<(), String>> {
+        let (_, base) = self.base?;
+        self.folder_look
+            .as_ref()
+            .filter(|(revision, _)| *revision == base)
+            .map(|(_, looked)| looked)
+    }
+
+    /// `definition` as the daemon settles it before saving.
+    fn settled(&self, mut definition: Definition) -> Definition {
+        definition.settle_account(self.saved.as_deref());
+        definition
+    }
+
+    /// Whether saving it pauses one that is on, since what its command says
+    /// couldn't be shown.
+    fn pauses_unread(&self, models: &Models, commands: &[commands::Summary]) -> bool {
+        self.enabled
+            && !self.reads_command()
+            && self.shown_command(commands).is_err()
+            && self.saved.as_ref().is_some_and(|saved| {
+                self.definition(models, commands)
+                    .is_ok_and(|edited| !self.settled(edited).same_execution_as(saved))
+            })
     }
 
     /// Whether saving may turn it on, which one already on needs no button
@@ -1635,12 +1694,16 @@ impl Draft {
     /// The models its runs can choose from: those of the account it names, or
     /// of its target's own under Auto.
     fn models<'a>(&self, models: &'a Models) -> &'a [crate::chat::Model] {
-        let account = match self.account {
+        models.of(provider(self.provider), self.models_account())
+    }
+
+    /// The account whose models those are, where that is known.
+    fn models_account(&self) -> Option<&AccountId> {
+        match self.account {
             DraftAccount::Listed(index) => self.accounts.get(index).map(|account| &account.id),
             DraftAccount::Auto => self.default_account(),
             DraftAccount::Gone => None,
-        };
-        models.of(provider(self.provider), account)
+        }
     }
 
     /// The agents offered with their accounts, by what each is called: any
@@ -1723,11 +1786,6 @@ impl Draft {
             interval_seconds,
             timeout_seconds,
         })
-    }
-
-    #[cfg(test)]
-    fn custom(&self, models: &Models) -> bool {
-        self.launch.is_custom(self.models(models))
     }
 
     #[cfg(test)]
@@ -2803,18 +2861,16 @@ impl State {
         let draft = self.draft.as_mut()?;
         match draft.definition(&self.models, &self.commands) {
             Ok(definition) => {
-                // As the daemon settles it before saving.
-                let mut sent = definition.clone();
-                sent.settle_account(draft.saved.as_deref());
+                let sent = draft.settled(definition.clone());
                 // Saving gives it whatever folder is now at its path, which
-                // turning it on would agree to unseen.
+                // turning it on would agree to unseen. An edit of how it
+                // looks leaves it the folder it has.
                 if let Some((id, revision)) = draft.base
                     && draft.turns_on()
-                    && draft.folder_checked != Some(revision)
-                    && draft
-                        .saved
-                        .as_ref()
-                        .is_some_and(|saved| saved.agent.target == sent.agent.target)
+                    && draft.folder_look().is_none()
+                    && draft.saved.as_ref().is_some_and(|saved| {
+                        saved.agent.target == sent.agent.target && !sent.only_looks_unlike(saved)
+                    })
                 {
                     let request = Request::SetEnabled {
                         id,
@@ -2847,8 +2903,8 @@ impl State {
     }
 
     /// The daemon looked at the folder of the automation being saved. A doubt
-    /// about it is told before anything is saved; whatever else it says is
-    /// about the definition being replaced.
+    /// about it is told before anything is saved. Where it couldn't tell, the
+    /// edit is saved and not turned on.
     fn save_checked(&mut self, result: &Result<Response, String>) -> Option<Effect> {
         let draft = self.draft.as_mut()?;
         let doubt = result
@@ -2875,7 +2931,26 @@ impl State {
             );
             return None;
         }
-        draft.folder_checked = draft.base.map(|(_, revision)| revision);
+        let looked = match result {
+            Err(refusal) if refusal.contains(crate::automations::CONFIRM_ENABLING) => Ok(()),
+            // That is about what the edit replaces, and may have put right.
+            _ if draft
+                .saved
+                .as_ref()
+                .is_some_and(|saved| saved.startable().is_err()) =>
+            {
+                Err(
+                    "Its folder couldn’t be checked first. If it’s the right one, choose Enable."
+                        .to_owned(),
+                )
+            }
+            Err(refusal) => Err(format!(
+                "Its folder couldn’t be checked first: {}",
+                crate::design::failure_cause(refusal)
+            )),
+            Ok(_) => Err("Its folder couldn’t be checked first.".to_owned()),
+        };
+        draft.folder_look = draft.base.map(|(_, revision)| (revision, looked));
         self.save()
     }
 
@@ -2883,7 +2958,8 @@ impl State {
     /// its runs do paused it, so it is turned on again at the revision saved.
     fn enable_saved(&mut self, draft: &Draft) -> Option<Effect> {
         let saved = self.selected.as_ref()?;
-        let shown_command = match draft.shown_command(&self.commands) {
+        let looked = draft.folder_look().cloned().unwrap_or(Ok(()));
+        let shown_command = match looked.and_then(|()| draft.agreed_command.clone()) {
             Ok(shown) => shown,
             Err(why) => {
                 self.set_error(format!("{SAVED_STILL_PAUSED}\n{why}"), true);
@@ -2903,6 +2979,24 @@ impl State {
             },
             request,
         )
+    }
+
+    /// What can be chosen in the open form, as it is known now.
+    pub fn set_models(&mut self, models: Models) {
+        self.models = models;
+    }
+
+    /// Whose models the open form offers, if they weren't asked for since it
+    /// opened or changed to them. No account means the one its provider's
+    /// work would start on.
+    pub fn models_to_read(&mut self) -> Option<ModelSource> {
+        let draft = self.draft.as_mut()?;
+        let source = (provider(draft.provider), draft.models_account().cloned());
+        if draft.models_asked.as_ref() == Some(&source) {
+            return None;
+        }
+        draft.models_asked = Some(source.clone());
+        Some(source)
     }
 
     /// The saved command whose text the open form is to show and hasn't
@@ -4944,7 +5038,7 @@ impl State {
             }
             Action::Trigger(index) if index < TRIGGERS.len() => {
                 if let Some(draft) = &mut self.draft {
-                    draft.trigger = index;
+                    draft.choose_trigger(index);
                     // An answering automation runs on a provider that can
                     // read only; the first that can replaces one that can't.
                     if draft.answers_prompts()
@@ -5020,12 +5114,13 @@ impl State {
             Action::Save | Action::SaveAndEnable => {
                 let draft = self.draft.as_mut()?;
                 draft.enables = matches!(action, Action::SaveAndEnable);
+                draft.agreed_command = draft.shown_command(&self.commands);
                 // Pressed again, it agrees to the folder it was told of.
-                draft.folder_checked = draft
+                draft.folder_look = draft
                     .folder_doubt
                     .take()
                     .and(draft.base)
-                    .map(|(_, revision)| revision);
+                    .map(|(_, revision)| (revision, Ok(())));
                 return self.save();
             }
             Action::ReadCommand => {
@@ -5501,6 +5596,14 @@ impl State {
             let content = [
                 self.edit_limit()
                     .map(|limit| crate::design::caption(limit).into()),
+                draft
+                    .pauses_unread(&self.models, &self.commands)
+                    .then(|| {
+                        crate::design::caption(
+                            "Saving pauses it, because what its command says couldn’t be shown.",
+                        )
+                        .into()
+                    }),
                 Some(draft.view(
                     &self.models,
                     &self.commands,
@@ -5787,6 +5890,11 @@ impl State {
     /// What a draft opened now could run in.
     pub fn targets_for_test(&self) -> &[TargetChoice] {
         &self.targets
+    }
+
+    /// What an open draft can choose its model from.
+    pub fn models_for_test(&self) -> &Models {
+        &self.models
     }
 
     /// The sequence of the request the daemon has yet to answer.
