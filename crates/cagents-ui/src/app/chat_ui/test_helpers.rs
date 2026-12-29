@@ -66,21 +66,27 @@ pub(in crate::app) fn open_long_chat_for_test(
     handle
 }
 
-/// Parses what the visible chats wait for first, as much as the application's
-/// workers parse at once beside the window's thread, and returns the messages
-/// that deliver it.
+/// Parses what the visible chats wait for, as the application's parsers do
+/// while the window draws. Returns the messages that tell the window, one for
+/// each chat, and how many were parsed.
 #[cfg(all(test, feature = "measurements"))]
-pub(in crate::app) fn parse_for_test(app: &Cagents) -> Vec<super::Message> {
-    let visible = app.cards.values().filter_map(|card| match card {
-        CardRuntime::Chat(runtime) if runtime.visible.load(Ordering::Relaxed) => Some(&**runtime),
-        _ => None,
-    });
-    preparation::parse_next_for_test(visible)
-        .into_iter()
-        .map(|(target, id, run, ready)| {
-            super::Message::ChatUi(Action::MarkdownPrepared(target, id, run, ready))
-        })
-        .collect()
+pub(in crate::app) fn parse_for_test(app: &Cagents) -> (Vec<super::Message>, usize) {
+    let mut told = Vec::new();
+    let mut parsed = 0;
+    for card in app.cards.values() {
+        if let CardRuntime::Chat(runtime) = card
+            && runtime.visible.load(Ordering::Relaxed)
+        {
+            let ready = preparation::parse_staged_for_test(runtime);
+            if ready > 0 {
+                told.push(super::Message::ChatUi(Action::MarkdownPrepared(
+                    runtime.target,
+                )));
+                parsed += ready;
+            }
+        }
+    }
+    (told, parsed)
 }
 
 /// What stands between the chat `card` and a parsed transcript, for a failure

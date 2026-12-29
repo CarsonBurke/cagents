@@ -5356,12 +5356,13 @@ fn drive_deep_find(append_target: bool) {
         while executor.block_on(async { tokio::time::Instant::now() }) < deadline {
             passes += 1;
             // Materialize the actual admitted parser subscriptions once per
-            // recipe, including their real spawn_blocking worker/results.
-            for subscription in app
-                .chat_runtime_mut(target)
-                .unwrap()
-                .preparation
+            // recipe, including their real spawn_blocking worker/results, and
+            // the one that tells of those results.
+            let preparation = &app.chat_runtime_mut(target).unwrap().preparation;
+            for subscription in preparation
                 .subscriptions(target)
+                .into_iter()
+                .chain(preparation.arrivals(target))
             {
                 for recipe in iced::advanced::subscription::into_recipes(subscription) {
                     let mut hash = iced::advanced::subscription::Hasher::default();

@@ -2254,6 +2254,32 @@ mod tests {
     }
 
     #[test]
+    fn messages_that_finished_parsing_are_installed_in_one_update() {
+        let (mut runtime, handle) = frame_cost::live_runtime(&seeded_turns(8));
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            for id in ["a-1", "a-4", "a-6"] {
+                let answer = snapshot.items.iter_mut().find(|item| item.id == id);
+                let answer = Arc::make_mut(answer.expect("the answer"));
+                if let ItemContent::Text { text, .. } = &mut answer.content {
+                    *text = format!("Another answer in {id}.");
+                }
+            }
+        });
+        let (rebuilds, hits) = draw(&runtime);
+        let revision = runtime.presentation_revision;
+
+        assert_eq!(preparation::parse_staged_for_test(&runtime), 3);
+        runtime.install_prepared();
+        assert_eq!(runtime.presentation_revision, revision + 1);
+        assert!(!runtime.cache.values().any(|cached| cached.preparing));
+        assert_eq!(
+            draw(&runtime),
+            (rebuilds + 3, hits),
+            "only the turns they are in are built again"
+        );
+    }
+
+    #[test]
     fn hearing_whether_messages_can_be_edited_draws_them_again() {
         let (runtime, handle) = frame_cost::live_runtime(&seeded_turns(8));
         assert!(!runtime.edits_messages());

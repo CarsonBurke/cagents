@@ -1762,6 +1762,7 @@ impl Cagents {
                 subscriptions.extend(Self::chat_image_subscriptions(runtime));
                 if runtime.visible.load(Ordering::Relaxed) {
                     subscriptions.extend(logical_prose::subscriptions(runtime));
+                    subscriptions.extend(runtime.preparation.arrivals(runtime.target));
                     subscriptions.extend(runtime.preparation.subscriptions(runtime.target));
                     subscriptions.extend(
                         runtime

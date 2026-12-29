@@ -396,7 +396,7 @@ impl Cagents {
                 }
                 let settle_part =
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake settle");
-                let settled = runtime.settle_streaming_answer();
+                runtime.settle_streaming_answer();
                 drop(settle_part);
                 // First hydration can load historical provider errors
                 // never classified in this window. Current Snapshot/
@@ -487,7 +487,6 @@ impl Cagents {
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake tasks");
                 Task::batch([
                     self.observe_update_resume_advance(target.card),
-                    settled,
                     save_accepted,
                     refresh_limits,
                     refresh_login,
