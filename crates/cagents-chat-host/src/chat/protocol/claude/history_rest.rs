@@ -271,6 +271,7 @@ impl Claude {
                 | Event::Exited { .. } => {}
                 Event::Subagent { ref id, .. }
                 | Event::SubagentItem { ref id, .. }
+                | Event::SubagentHistory { ref id, .. }
                 | Event::SubagentTextDelta { ref id, .. }
                 | Event::SubagentItemsRemoved { ref id, .. }
                 | Event::ToolSettlement {

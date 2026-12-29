@@ -191,7 +191,12 @@ impl Acp {
             for (id, content) in self.calls.stop_running() {
                 replay.absorb(Event::Item(tool_item(id, content)));
             }
-            let (items, opening_title, plan) = replay.finish();
+            let (mut items, opening_title, plan) = replay.finish();
+            // A replay says no times. Antigravity's own records say when the
+            // conversation was last at work, which is when its end came.
+            if let Some(last) = items.last_mut() {
+                last.at = self.subagents.last_active(self.session_id());
+            }
             if let Some(title) = opening_title {
                 step.events.push(Event::OpeningTitle(title));
             }

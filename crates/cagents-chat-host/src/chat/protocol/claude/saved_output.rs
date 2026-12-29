@@ -278,7 +278,7 @@ mod tests {
                     Event::Item(item) | Event::SubagentItem { item, .. } => {
                         std::slice::from_ref(item)
                     }
-                    Event::History { items, .. } => items,
+                    Event::History { items, .. } | Event::SubagentHistory { items, .. } => items,
                     _ => &[],
                 };
                 rows

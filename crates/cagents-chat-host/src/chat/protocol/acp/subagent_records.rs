@@ -8,7 +8,7 @@ use std::{
 use rusqlite::{Connection, OpenFlags, config::DbConfig, params};
 use serde::Deserialize;
 
-use super::super::protobuf::{field, fields};
+use super::super::protobuf::{field, fields, number};
 use crate::{agent::Provider, chat::ToolStatus, fs_safety, model::LaunchRecipe};
 
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
@@ -92,6 +92,20 @@ impl Records {
                 row.get(0)
             })
             .ok()
+    }
+
+    /// When the latest step of the conversation `id` ended, or began where
+    /// its end isn't recorded, in Unix milliseconds.
+    pub fn last_active(&self, id: &str) -> Option<u64> {
+        self.conversation(id)?
+            .query_row(
+                "SELECT metadata FROM steps
+                 WHERE rowid = (SELECT max(rowid) FROM steps) AND idx = rowid
+                 AND typeof(metadata) = 'blob' AND length(metadata) <= ?1",
+                params![MAX_STEP_BYTES],
+                |row| Ok(step_time(row.get_ref(0)?.as_blob()?)),
+            )
+            .ok()?
     }
 
     /// The `invoke_subagent` steps among the parent's next [`SCAN_STEPS`]
@@ -269,6 +283,18 @@ impl Records {
         connection.busy_timeout(Duration::ZERO).ok()?;
         Some(connection)
     }
+}
+
+/// When a step ended by its CortexStepMetadata, or was created: its fields 8
+/// and 1, each a google.protobuf.Timestamp.
+fn step_time(metadata: &[u8]) -> Option<u64> {
+    let time = field(metadata, 8).or_else(|| field(metadata, 1))?;
+    let seconds = number(time, 1)?;
+    // A whole second leaves its nanoseconds out.
+    let nanoseconds = number(time, 2).unwrap_or(0);
+    seconds
+        .checked_mul(1000)?
+        .checked_add(nanoseconds / 1_000_000)
 }
 
 /// The name an `invoke_subagent` step's payload carries.

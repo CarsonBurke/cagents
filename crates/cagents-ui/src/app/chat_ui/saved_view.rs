@@ -929,12 +929,17 @@ mod tests {
                 EmptyPage::OpeningSaved
             );
 
-            let handle = saved(&app, card, page("The shed is tidy."));
+            let mut kept = page("The shed is tidy.");
+            Arc::make_mut(&mut kept.items[1]).at =
+                Some(chat::now_ms().unwrap() - 5 * 24 * 60 * 60_000);
+            let handle = saved(&app, card, kept);
             answer(&mut app, view, Ok(handle));
             preparation::drain_fixture(chat_runtime_mut(&mut app, card));
             let runtime = chat_runtime(&app, card);
             assert!(runtime.disconnected);
             assert_eq!(runtime.snapshot.items.len(), 2);
+            let (last, _) = runtime.closing_caption().unwrap();
+            assert!(last.starts_with("Last active "), "{last}");
             // Reading says nothing about the chat itself.
             assert!(!runtime.snapshot.exited);
             assert_eq!(runtime.snapshot.read_only_reason, None);

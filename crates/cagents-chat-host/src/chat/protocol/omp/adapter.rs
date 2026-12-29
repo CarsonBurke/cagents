@@ -1277,12 +1277,12 @@ impl Adapter for Omp {
                             }
                             let key = self.messages.saved(message, &mut self.history_messages);
                             if is_exchange_message(message) {
-                                self.history_turn_error = AssistantError::new(message, &key);
+                                self.history_turn_error = AssistantError::saved(message, &key);
                             }
                             if let Some(saved) = &mut self.saved_outcome {
                                 saved.history_item(message, &key);
                             }
-                            let items = self.message_items(message, &key);
+                            let items = self.saved_items(message, &key);
                             self.observe_history_steps(&items);
                             if let Some(opening) = &mut self.history_opening {
                                 for item in &items {

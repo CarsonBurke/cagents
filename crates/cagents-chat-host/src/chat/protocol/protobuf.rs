@@ -51,6 +51,29 @@ pub(super) fn fields<'a>(
     Some(())
 }
 
+/// The value of the one varint field `number` in `message`, with the same
+/// bounds as [`field`].
+pub(super) fn number(mut message: &[u8], number: u64) -> Option<u64> {
+    let mut found = None;
+    while !message.is_empty() {
+        let tag = varint(&mut message)?;
+        let value = match tag & 7 {
+            0 => Some(varint(&mut message)?),
+            1 => take(&mut message, 8).map(|_| None)?,
+            2 => {
+                let len = usize::try_from(varint(&mut message)?).ok()?;
+                take(&mut message, len).map(|_| None)?
+            }
+            5 => take(&mut message, 4).map(|_| None)?,
+            _ => return None,
+        };
+        if tag >> 3 == number && found.replace(value?).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
 fn take<'a>(rest: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
     if rest.len() < len {
         return None;

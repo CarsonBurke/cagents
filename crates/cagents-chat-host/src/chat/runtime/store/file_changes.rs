@@ -437,28 +437,35 @@ impl Store {
         }
         Ok(())
     }
-    pub(super) fn index_child_event(&mut self, event: &Event) -> Result<(), StoreError> {
-        match event {
-            Event::SubagentItem { id, item } => {
-                self.child_files_seen = true;
-                let key = format!("c:{id}");
-                let old: Option<i64> = self
-                    .db
-                    .query_row(
-                        "SELECT ordinal FROM file_edits WHERE source=?1 AND item_id=?2 LIMIT 1",
-                        params![key, item.id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let ordinal = match old {
-                    Some(value) => value,
-                    None => {
-                        self.child_file_ordinal = self.child_file_ordinal.saturating_add(1);
-                        self.child_file_ordinal
-                    }
-                };
-                self.index_file_item(item, &key, ordinal, false, "", &[])?;
+    fn index_child_item(&mut self, id: &str, item: &Item) -> Result<(), StoreError> {
+        self.child_files_seen = true;
+        let key = format!("c:{id}");
+        let old: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT ordinal FROM file_edits WHERE source=?1 AND item_id=?2 LIMIT 1",
+                params![key, item.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let ordinal = match old {
+            Some(value) => value,
+            None => {
+                self.child_file_ordinal = self.child_file_ordinal.saturating_add(1);
+                self.child_file_ordinal
             }
+        };
+        self.index_file_item(item, &key, ordinal, false, "", &[])?;
+        Ok(())
+    }
+
+    pub(super) fn index_child_event(&mut self, event: &Event) -> Result<(), StoreError> {
+        if let Some((id, items)) = event.subagent_items() {
+            for item in items {
+                self.index_child_item(id, item)?;
+            }
+        }
+        match event {
             Event::SubagentMerged { from, into } => {
                 let old = format!("c:{from}");
                 let new = format!("c:{into}");
