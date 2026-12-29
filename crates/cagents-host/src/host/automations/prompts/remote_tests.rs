@@ -645,7 +645,8 @@ fn a_yes_decided_before_the_person_wrote_is_left_for_them() {
     assert_eq!(device.answer(&refusal).outcome, Outcome::Denied);
 }
 
-/// A run that failed is followed by another look, also after a restart.
+/// A run that failed or gave way is followed by another look, also after a
+/// restart.
 #[test]
 fn a_yes_on_a_later_look_counts_what_the_person_wrote_since_the_first() {
     if isolated(&format!(

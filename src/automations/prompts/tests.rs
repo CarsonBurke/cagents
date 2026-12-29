@@ -982,3 +982,38 @@ fn a_field_that_isnt_known_is_judged_where_it_is_shown() {
         assert_eq!(outcome(&part, "deny"), Outcome::Denied, "{part:?}");
     }
 }
+
+/// A client from before a decision could be a linked device's would look its
+/// session up among the ones here.
+#[test]
+fn a_client_that_cant_tell_whose_a_decision_is_gets_only_this_computers() {
+    use crate::automations::Response;
+    let decision = |device: Option<&str>| Decision {
+        id: Uuid::new_v4(),
+        device: device.map(Into::into),
+        session: TerminalId::new(),
+        request_id: "request".into(),
+        prompt: "Claude: Bash".into(),
+        outcome: Outcome::Approved,
+        action: None,
+        reason: String::new(),
+        at_ms: 1,
+        reviewer: None,
+        summary: "cargo test".into(),
+        automation: None,
+        firing: None,
+    };
+    let (mine, theirs) = (decision(None), decision(Some("laptop")));
+    let all = Response::PromptDecisions(vec![theirs, mine.clone()]);
+    let sent = postcard::to_allocvec(&all).unwrap();
+    assert_eq!(
+        sent,
+        postcard::to_allocvec(&Response::PromptDecisions(vec![mine.clone()])).unwrap()
+    );
+    assert_eq!(
+        postcard::from_bytes::<Response>(&sent).unwrap(),
+        Response::PromptDecisions(vec![mine])
+    );
+    let json = serde_json::to_string(&all).unwrap();
+    assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), all);
+}

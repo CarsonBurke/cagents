@@ -1577,3 +1577,46 @@ fn scoped_history_prune_work_does_not_grow_with_unrelated_inventory() {
         assert_eq!(history_count(&registry, automation), UNRELATED_FIRINGS);
     }
 }
+
+#[test]
+fn a_linked_computers_runs_push_out_no_others() {
+    let (mut registry, _directory, definition) = fixture();
+    let tx = registry.db.transaction().unwrap();
+    let automation =
+        create_automation_in(&tx, definition.clone(), 0, test_identity(), None).unwrap();
+    for index in 0..40_u64 {
+        let linked = index >= 10;
+        let firing = Firing {
+            id: Uuid::new_v4(),
+            automation: automation.id,
+            name: definition.name.clone(),
+            revision: 1,
+            trigger: crate::automations::Trigger::PermissionPrompts {
+                request: Uuid::new_v4(),
+                prompts: 1,
+            },
+            state: FiringState::Succeeded,
+            release_pending: false,
+            cancel_requested: false,
+            created_ms: index,
+            started_ms: Some(index),
+            finished_ms: Some(index),
+            agent: None,
+            run: None,
+            skip: None,
+            diagnostic: None,
+            skipped_occurrences: None,
+            account: None,
+            said: None,
+            stopped_by: None,
+            command: None,
+            agreed_command: None,
+            trigger_source: linked.then(|| "laptop".into()),
+        };
+        insert_firing(&tx, &firing, &occurrence_key(1, &firing.trigger)).unwrap();
+    }
+    tx.commit().unwrap();
+    history_prune_to(&mut registry, automation.id, 20, 1_000);
+    // All ten of this computer's own, and a fifth as many as may be kept.
+    assert_eq!(history_count(&registry, automation.id), 10 + 4);
+}

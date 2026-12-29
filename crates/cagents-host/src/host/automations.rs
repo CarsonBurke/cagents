@@ -28,12 +28,21 @@ pub(super) fn start(host: &super::state::SharedHost) -> Result<Broker, String> {
     Ok(broker)
 }
 
+/// Has the automations looked at again, as after a run started, ended or
+/// changed.
 pub(super) fn wake(host: &super::state::SharedHost) {
     if let Some(handle) = host.services().automations() {
         handle.wake();
     }
-    prompts::automations_changed(host);
+    prompts::runs_changed(host);
     merges::automations_changed(host);
+}
+
+/// As [`wake`], after an automation was added, edited, removed or switched on
+/// or off, which may change what linked devices are to be told.
+pub(super) fn changed(host: &super::state::SharedHost) {
+    prompts::automations_changed(host);
+    wake(host);
 }
 mod broker;
 pub(super) use broker::{Broker, Handle};

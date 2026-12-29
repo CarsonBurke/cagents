@@ -1537,6 +1537,7 @@ pub(super) fn wake_reply(host: &SharedHost, device: &str) {
 /// `device`, which keeps the mail it gets there for it, and makes the
 /// connection to the device again at once if it is down.
 pub(in crate::host) fn reached(host: &SharedHost, device: &str, lineage: Lineage) {
+    crate::host::automations::prompts::device_reached(host, device);
     let noted = super::registry(host)
         .map_err(|error| error.to_string())
         .and_then(|registry| {

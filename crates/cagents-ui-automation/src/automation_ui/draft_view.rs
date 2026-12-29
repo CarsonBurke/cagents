@@ -38,13 +38,17 @@ fn path_end(path: &str) -> &str {
 }
 
 /// One decision: what it did to what the prompt asked, then the session and
-/// its reason, opening the session it answered.
+/// its reason, opening the session it answered. One on a linked device names
+/// the device instead: its session is there, whatever ID it goes by.
 pub(super) fn decision_row<'a>(
     decision: &'a Decision,
     session: Option<String>,
     calendar: &Calendar,
 ) -> Element<'a, Action> {
-    let mut caption = session.unwrap_or_else(|| "A chat not open here".into());
+    let mut caption = match &decision.device {
+        Some(device) => format!("On {}", crate::hidden_text::shown_line(device)),
+        None => session.unwrap_or_else(|| "A chat not open here".into()),
+    };
     let reason = (!decision.reason.is_empty() && decision.outcome != Outcome::Superseded)
         .then_some(decision.reason.as_str());
     if let Some(reason) = reason {
@@ -69,7 +73,12 @@ pub(super) fn decision_row<'a>(
                 .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
         );
     }
-    let row = row.on_press(Action::OpenPromptSession(decision.session));
+    let row = if decision.device.is_some() {
+        row.as_text()
+    } else {
+        row.on_press(Action::OpenPromptSession(decision.session))
+            .into()
+    };
     let notes = notes.join("\n");
     match (reason, notes.is_empty()) {
         (Some(reason), false) => crate::interaction::tooltip(
@@ -78,7 +87,7 @@ pub(super) fn decision_row<'a>(
         ),
         (Some(tip), true) => crate::interaction::tooltip(row, tip.to_owned()),
         (None, false) => crate::interaction::tooltip(row, notes),
-        (None, true) => row.into(),
+        (None, true) => row,
     }
 }
 

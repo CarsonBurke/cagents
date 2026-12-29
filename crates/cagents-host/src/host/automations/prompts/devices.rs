@@ -23,15 +23,15 @@ use std::{
 use uuid::Uuid;
 
 use super::{
-    ACTIVE_RECHECK, By, Claim, Handle, Key, LOST, Ledger, Turn, UNREAD, agent_execution, cancel,
-    chat, failed, record, superseded, unanswered, withdrawn,
+    ACTIVE_RECHECK, By, Claim, Handle, Key, LOST, Ledger, Turn, UNREAD, agent_execution, chat,
+    failed, record, superseded, unanswered, withdrawn,
 };
 use crate::{
     agent_execution::State as RunState,
     automations::{
         FiringState, PromptScope,
         prompts::{
-            self as shared, Decision, MAX_REASON_BYTES, Outcome, PromptContext, Verdict,
+            self as shared, Decision, Outcome, PromptContext, Verdict,
             remote::{Answer, Answered, Decider, Named, Reply, Request, Waiting},
         },
     },
@@ -54,7 +54,17 @@ use crate::{
 
 /// How often what waits on a device is read again while a run decides some of
 /// it, to end one whose prompts were all answered there.
-const REFRESH: Duration = Duration::from_secs(10);
+const REFRESH: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// The least between two watches that a device answered at once, so that one
+/// that always has something new doesn't keep this computer busy.
+const BETWEEN_WATCHES: Duration = Duration::from_secs(1);
+/// How many runs may decide one device's prompts within [`BUDGET_WINDOW_MS`].
+/// Each is a chat of this computer's account.
+const RUN_BUDGET: usize = 30;
+const BUDGET_WINDOW_MS: u64 = 60 * 60 * 1000;
+/// How long a run may decide one device's prompts while another device's wait
+/// for the same automation.
+const SHARE_MS: u64 = 10 * 60 * 1000;
 /// How often what waited there is left for the person before a device that
 /// keeps offering more is tried again later.
 const ARM_ROUNDS: usize = 16;
@@ -62,6 +72,8 @@ const ARM_ROUNDS: usize = 16;
 const CANCEL_TRIES: usize = 20;
 const UNHEARD: &str =
     "The connection was lost as the answer was sent, so what became of it isn't known";
+const SPENT: &str = "Its prompts took 30 runs in an hour, the most allowed";
+const SLOW: &str = "Its run took over 10 minutes while another device's prompts waited";
 const MOVED: &str = "The session kept moving on while the automation was deciding";
 
 /// The devices whose prompts the automations here decide.
@@ -77,7 +89,21 @@ struct State {
     /// The automations that were on then.
     enabled: Vec<Active>,
     followers: BTreeMap<String, Follower>,
+    /// The last run of each automation that was ended because it stopped
+    /// responding.
+    stalled: BTreeMap<Uuid, Uuid>,
+    /// The devices with prompts that wait for a run of each automation, and
+    /// since when.
+    waiting: BTreeMap<Uuid, BTreeMap<String, u64>>,
+    /// Stands in for the way to a device, as a unit test's daemon reaches none
+    /// of the devices of whoever runs it.
+    #[cfg(test)]
+    dial: Option<Dial>,
 }
+
+/// Connects to a device, proved as this computer's or not.
+#[cfg(test)]
+type Dial = Arc<dyn Fn(&str, bool) -> Result<Connection, Failure> + Send + Sync>;
 
 /// An automation that is on, at the edit it decides at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,23 +162,25 @@ impl Devices {
             })
             .collect();
         let mut state = self.state();
-        if state.closed || (state.read && state.enabled == enabled) {
+        // One that ended had its reason, which the store or the registry says.
+        let ended = |follower: &Follower| follower.thread.is_finished();
+        let read = state.read && !state.followers.values().any(ended);
+        if state.closed || (read && state.enabled == enabled) {
+            return;
+        }
+        #[cfg(test)]
+        if state.dial.is_none() {
             return;
         }
         state.read = true;
         state.enabled = enabled;
-        // A unit test's daemon reaches none of the devices of whoever runs it.
-        let followed = if cfg!(test) {
-            Ok(Vec::new())
-        } else {
-            let deciders = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .prompt_deciders();
-            deciders.and_then(|deciders| {
-                chosen::followed_devices(&deciders).map_err(|error| error.message)
-            })
-        };
+        let deciders = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .prompt_deciders();
+        let followed = deciders.and_then(|deciders| {
+            chosen::followed_devices(&deciders).map_err(|error| error.message)
+        });
         let followed = followed.unwrap_or_else(|error| {
             // One of them may just have been stopped.
             tracing::warn!(%error, "cannot read which devices' prompts to answer; none are until it can");
@@ -161,6 +189,56 @@ impl Devices {
         });
         let follows = follows(followed, &state.enabled);
         state.reconcile(owner, follows);
+    }
+
+    /// A session here reached `device`: it is tried again now if it was down.
+    pub(super) fn reached(&self, device: &str) {
+        if let Some(follower) = self.state().followers.get(device) {
+            follower.control.retry();
+        }
+    }
+
+    /// The run `firing` of `automation` is being ended, as it stopped
+    /// responding. What it was to decide is tried again.
+    pub(super) fn stalled(&self, automation: Uuid, firing: Uuid) {
+        self.state().stalled.insert(automation, firing);
+    }
+
+    /// The run last given to [`Self::stalled`] couldn't be ended, or is the
+    /// person's.
+    pub(super) fn not_stalled(&self, automation: Uuid) {
+        self.state().stalled.remove(&automation);
+    }
+
+    /// Whether `firing` was the last such run of `automation`.
+    fn has_stalled(&self, automation: Uuid, firing: Uuid) -> bool {
+        self.state().stalled.get(&automation) == Some(&firing)
+    }
+
+    /// Notes that prompts on `device` wait for a run of `automation`, and
+    /// returns whether none on another device waited longer.
+    fn is_next(&self, automation: Uuid, device: &str, now: u64) -> bool {
+        let mut state = self.state();
+        let waiting = state.waiting.entry(automation).or_default();
+        waiting.entry(device.to_owned()).or_insert(now);
+        let next = waiting.iter().min_by_key(|(_, since)| **since);
+        next.is_some_and(|(next, _)| next == device)
+    }
+
+    /// Nothing on `device` waits for a run of `automation`, or can be decided
+    /// now.
+    fn waits_no_more(&self, automation: Uuid, device: &str) {
+        if let Some(waiting) = self.state().waiting.get_mut(&automation) {
+            waiting.remove(device);
+        }
+    }
+
+    /// Whether prompts on a device other than `device` wait for a run of
+    /// `automation`.
+    fn another_waits(&self, automation: Uuid, device: &str) -> bool {
+        let state = self.state();
+        let waiting = state.waiting.get(&automation);
+        waiting.is_some_and(|waiting| waiting.keys().any(|other| other != device))
     }
 
     /// How the connection to each device followed stands.
@@ -285,13 +363,16 @@ fn out_of_turn() -> End {
 /// Asks the device one thing, which may take as long as given.
 type Ask<'a> = dyn FnMut(Request, Duration) -> Result<Reply, Failure> + 'a;
 
-fn over(client: &mut ControlClient) -> impl FnMut(Request, Duration) -> Result<Reply, Failure> {
-    move |request, within| {
+/// Asks over a connection of its own.
+type Connection = Box<Ask<'static>>;
+
+fn over(mut client: ControlClient) -> Connection {
+    Box::new(move |request, within| {
         client
             .device_prompts(request, Instant::now() + within)
             .map_err(answered)?
             .ok_or(Failure::Unsupported)
-    }
+    })
 }
 
 /// Follows one device until stopped.
@@ -322,12 +403,21 @@ impl Watcher {
         loop {
             let mut reached = false;
             let ended = self.follow(desk.as_mut(), &mut backoff, &mut reached);
+            if let Some(by) = &self.following.by {
+                // One that is out of reach holds up no other.
+                self.owner.0.devices.waits_no_more(by.id, &device);
+            }
             let kicked = self.control.ended();
             if self.control.stopped() {
                 break;
             }
             let failure = match ended {
-                Ok(()) | Err(End::Done) => break,
+                Ok(()) | Err(End::Done) => {
+                    // What it is followed for changed, which is looked at next.
+                    self.owner.0.devices.changed();
+                    self.owner.wake();
+                    break;
+                }
                 Err(End::Stopped(automations)) => {
                     let Following {
                         device,
@@ -389,20 +479,25 @@ impl Watcher {
         }
     }
 
-    fn open(&self, backoff: &mut Backoff) -> Result<ControlClient, Failure> {
-        dial(&self.following.device, Instant::now() + REQUEST, |hangup| {
-            record_hangup(&self.control, backoff, hangup)
-        })
-    }
-
-    /// A connection the device knows is this computer's.
-    fn proved(&self, backoff: &mut Backoff) -> Result<ControlClient, Failure> {
-        let client = self.open(backoff)?;
+    /// Connects to the device; `proved` as this computer's.
+    fn connect(&self, backoff: &mut Backoff, proved: bool) -> Result<Connection, Failure> {
         let Following { device, link, .. } = &self.following;
-        let (client, _) = prove_by(client, Instant::now() + REQUEST, |nonce| {
-            chosen::sign_prompts(device, *link, nonce)
+        #[cfg(test)]
+        {
+            let dial = self.owner.0.devices.state().dial.clone();
+            if let Some(dial) = dial {
+                return dial(device, proved);
+            }
+        }
+        let mut client = dial(device, Instant::now() + REQUEST, |hangup| {
+            record_hangup(&self.control, backoff, hangup)
         })?;
-        Ok(client)
+        if proved {
+            (client, _) = prove_by(client, Instant::now() + REQUEST, |nonce| {
+                chosen::sign_prompts(device, *link, nonce)
+            })?;
+        }
+        Ok(over(client))
     }
 
     /// Tells the device who may answer, if it wasn't told, then has `desk`
@@ -419,20 +514,19 @@ impl Watcher {
         };
         if progress.told != self.following.deciders {
             // Left unproved: it is the person who says who may answer there.
-            let mut client = self.open(backoff)?;
-            self.tell(&mut over(&mut client))?;
+            let mut ask = self.connect(backoff, false)?;
+            self.tell(&mut *ask)?;
         }
         let Some(desk) = desk else {
             return Err(End::Done);
         };
-        let mut client = self.proved(backoff)?;
+        let mut ask = self.connect(backoff, true)?;
         *reached = true;
-        let mut ask = over(&mut client);
         if progress.armed.get(&desk.by.id) != Some(&desk.by.revision) {
-            desk.leave_what_waits(&mut ask)?;
+            desk.leave_what_waits(&mut *ask)?;
             chosen::armed_on_device(device, *link, desk.by.id, desk.by.revision)?;
         }
-        desk.serve(&self.owner, &self.control, &mut ask, backoff)
+        desk.serve(&self.owner, &self.control, &mut *ask, backoff)
     }
 
     /// Tells the device whom the person chose here. A choice someone ended
@@ -502,6 +596,9 @@ struct Desk {
     /// The look each prompt a run decides was described by.
     looks: BTreeMap<Key, Uuid>,
     untold: VecDeque<Untold>,
+    /// When the runs of the last [`BUDGET_WINDOW_MS`] started, but for those
+    /// that gave way; from the history at first.
+    runs: Option<VecDeque<u64>>,
 }
 
 impl Desk {
@@ -513,6 +610,7 @@ impl Desk {
             names: BTreeMap::new(),
             looks: BTreeMap::new(),
             untold: VecDeque::new(),
+            runs: None,
         }
     }
 
@@ -627,14 +725,16 @@ impl Desk {
                     return Ok(());
                 };
                 let registry = agent_execution::registry(&host).map_err(Failure::Failed)?;
-                self.follow_run(&host, &registry, now);
+                self.follow_run(owner, &host, &registry, now);
                 self.deliver(&registry, control, ask, now)?;
                 // What waited before this connection was made may be gone.
                 if read.is_some() {
                     self.begin(owner, &host, &registry, ask, now)?;
                 }
+                // One to be tried again soon is due before a watch would end.
+                let soon = now + crate::device_trust::RELAY_WATCH.as_millis() as u64;
                 self.ledger.turn(self.by.id).is_some()
-                    || self.ledger.due(now).contains_key(&self.by.id)
+                    || self.ledger.due(soon).contains_key(&self.by.id)
             };
             // One left for the person is told before a watch, which takes long.
             if !self.untold.is_empty() {
@@ -643,6 +743,12 @@ impl Desk {
             if waits && read.is_some_and(|read| read.elapsed() < REFRESH) {
                 control.rest(ACTIVE_RECHECK);
                 continue;
+            }
+            if let Some(early) = read.and_then(|read| BETWEEN_WATCHES.checked_sub(read.elapsed())) {
+                control.rest(early);
+                if control.stopped() {
+                    return Ok(());
+                }
             }
             seen = self.watch(ask, seen.filter(|_| !waits), now)?;
             read = Some(Instant::now());
@@ -695,9 +801,11 @@ impl Desk {
     }
 
     /// Takes what the run in flight decided once it ends, and ends it once
-    /// nothing it decides waits any more.
+    /// nothing it decides waits any more, one of this computer's own does, or
+    /// another device's do and it had its share.
     fn follow_run(
         &mut self,
+        handle: &Handle,
         host: &SharedHost,
         registry: &agent_execution::SharedRegistry,
         now: u64,
@@ -729,12 +837,31 @@ impl Desk {
         let by = self.by(Some(turn.firing), agent);
         let ended = run.as_ref().is_some_and(|run| run.state.is_terminal());
         if !ended && firing.state.is_active() {
-            if self.ledger.turn_is_live(owner) || !end_run(host, owner, turn.firing) {
+            // It is one person's bot: a device's run, however long, holds up
+            // none of the prompts here, and no other device's for long.
+            let live = self.ledger.turn_is_live(owner);
+            let to_mine = live && handle.work().ledger.due(now).contains_key(&owner);
+            let started = self.runs.as_ref().and_then(|runs| runs.back());
+            let to_another = live
+                && !to_mine
+                && started.is_some_and(|at| now.saturating_sub(*at) >= SHARE_MS)
+                && handle.0.devices.another_waits(owner, &self.device);
+            let gives_way = to_mine || to_another;
+            if (live && !gives_way) || !end_run(host, owner, turn.firing) {
                 return;
             }
             self.ledger.end_turn(owner);
+            if gives_way && let Some(runs) = &mut self.runs {
+                // Nothing came of it, so it isn't held against the device.
+                runs.pop_back();
+            }
             for (_, key, request) in &turn.prompts {
-                self.record(registry, superseded(key, request, by, now));
+                if to_another {
+                    // One that takes this long each time is the person's in the end.
+                    self.try_again(registry, key, request, SLOW, by, now);
+                } else if !to_mine || !self.ledger.give_back(key, request) {
+                    self.record(registry, superseded(key, request, by, now));
+                }
             }
             return;
         }
@@ -756,7 +883,7 @@ impl Desk {
         let again = match state {
             Some(state) => matches!(state, RunState::Failed | RunState::Interrupted),
             None => firing.state != FiringState::Cancelled,
-        };
+        } || handle.0.devices.has_stalled(owner, turn.firing);
         for (_, key, request) in &turn.prompts {
             if updating && self.ledger.give_back(key, request) {
                 // The update stopped it, which is no fault of the prompt's.
@@ -830,7 +957,7 @@ impl Desk {
                 Untold::Answer(pending) => pending,
             };
             // A switch acknowledged before this stops the answer.
-            if control.stopped() || !is_on(registry, &self.by) {
+            if control.stopped() || !is_on(registry, &self.by).map_err(Failure::Failed)? {
                 return Err(End::Done);
             }
             let answer = Request::Answer(Answer {
@@ -897,9 +1024,9 @@ impl Desk {
                 // A device that restarted since forgot what it applied, and
                 // finds only that the prompt is gone.
                 let unheard = before && outcome == Outcome::Superseded;
-                for text in action.iter_mut().chain([&mut reason]) {
-                    crate::agent_execution::truncate(text, MAX_REASON_BYTES);
-                }
+                // Written on the device, so shown as anything it says is.
+                action.iter_mut().for_each(shared::fit_reason);
+                shared::fit_reason(&mut reason);
                 let decision = if unheard {
                     unanswered(&key, &request, Outcome::Failed, UNHEARD, by, decision.at_ms)
                 } else {
@@ -926,8 +1053,9 @@ impl Desk {
         Ok(())
     }
 
-    /// Starts a run that decides what is due, once the automation is free and
-    /// none of this computer's own prompts wait for it.
+    /// Starts a run that decides what is due, once the automation is free,
+    /// none of this computer's own prompts wait for it and no other device's
+    /// waited longer.
     fn begin(
         &mut self,
         owner: &Handle,
@@ -939,12 +1067,36 @@ impl Desk {
         if self.ledger.turn(self.by.id).is_some() {
             return Ok(());
         }
+        let devices = &owner.0.devices;
         let Some(due) = self.ledger.due(now).remove(&self.by.id) else {
+            devices.waits_no_more(self.by.id, &self.device);
             return Ok(());
         };
+        if !devices.is_next(self.by.id, &self.device, now) {
+            return Ok(());
+        }
         // Before the looks, which can take long.
         let free = owner.when_free(host, registry, &self.by, now, |_| Ok(()));
         if !matches!(free, Ok(Some(()))) {
+            return Ok(());
+        }
+        let runs = match &mut self.runs {
+            Some(runs) => runs,
+            // The daemon, or the way to the device, may be new since.
+            runs => {
+                let since = now.saturating_sub(BUDGET_WINDOW_MS);
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                let read = registry.runs_for_device(&self.device, since);
+                runs.insert(read.map_err(Failure::Failed)?.into())
+            }
+        };
+        while (runs.front()).is_some_and(|at| now.saturating_sub(*at) >= BUDGET_WINDOW_MS) {
+            runs.pop_front();
+        }
+        if runs.len() >= RUN_BUDGET {
+            for (key, request) in &due {
+                self.leave(registry, key, request, SPENT, self.by(None, None), now);
+            }
             return Ok(());
         }
         let mut turn = Turn::default();
@@ -998,6 +1150,8 @@ impl Desk {
         match fired {
             Ok(Some(firing)) => {
                 turn.firing = firing;
+                self.runs.get_or_insert_default().push_back(now);
+                devices.waits_no_more(self.by.id, &self.device);
                 self.ledger.begin(self.by.id, turn, now);
             }
             // Something else took the automation meanwhile.
@@ -1055,16 +1209,15 @@ impl Desk {
 }
 
 /// Whether the automation is on, at the edit it decided at.
-fn is_on(registry: &agent_execution::SharedRegistry, by: &Active) -> bool {
-    registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .automation(by.id)
-        .is_ok_and(|automation| automation.enabled && automation.revision == by.revision)
+fn is_on(registry: &agent_execution::SharedRegistry, by: &Active) -> Result<bool, String> {
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let automation = registry.automation(by.id)?;
+    Ok(automation.enabled && automation.revision == by.revision)
 }
 
-/// Ends a run. False while the daemon admits no work, which this must not wait
-/// for: a shutdown may wait for this thread's connection.
+/// Ends a run; false if it has to be tried again. One whose chat isn't open yet
+/// can't be stopped, and nor can any while the daemon admits no work, which this
+/// must not wait for: a shutdown may wait for this thread's connection.
 fn end_run(host: &SharedHost, automation: Uuid, firing: Uuid) -> bool {
     let gate = Arc::clone(host.control_gate());
     let Some(_shared) = gate.try_shared() else {
@@ -1073,8 +1226,21 @@ fn end_run(host: &SharedHost, automation: Uuid, firing: Uuid) -> bool {
     if crate::host::client::ensure_control_open(host).is_err() {
         return false;
     }
-    cancel(host.services().automations().as_ref(), automation, firing);
-    true
+    let Some(broker) = host.services().automations() else {
+        return false;
+    };
+    let Err(error) = broker.cancel(automation, firing) else {
+        return true;
+    };
+    tracing::debug!(%error, %automation, "a run answering a device's prompts was not stopped");
+    let over = |registry: agent_execution::SharedRegistry| {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let firing = registry.automation_firing(firing)?;
+        Ok(!firing.state.is_active())
+    };
+    agent_execution::registry(host)
+        .and_then(over)
+        .unwrap_or(false)
 }
 
 impl Handle {
