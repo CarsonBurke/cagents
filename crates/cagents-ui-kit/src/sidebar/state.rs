@@ -3255,7 +3255,6 @@ impl SidebarState {
             | SidebarAction::CreatePullRequest { .. }
             | SidebarAction::OpenSettings
             | SidebarAction::Bots(_)
-            | SidebarAction::OpenWork
             | SidebarAction::NextDecision
             | SidebarAction::NextFailed
             | SidebarAction::Stage { .. }

@@ -414,7 +414,7 @@ where
 /// where it predates being asked.
 pub(in crate::app) fn show_work(context: &Context, asked: Asked) -> Result<Shown, String> {
     // With no daemon running there is no agent to ask either.
-    let mut client = context.connect_for(false, Purpose::Read, Activity::ViewWork)?;
+    let mut client = context.connect_for(false, Purpose::Read, Activity::ViewCandidates)?;
     Ok(client
         .work_show(context.authority(), asked, LOOKUP)
         .map_err(|error| error.to_string())?

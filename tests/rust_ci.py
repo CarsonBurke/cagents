@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 """Contracts for scripts/rust-ci and the workflow that runs it; nothing here compiles Rust."""
 import contextlib
-from datetime import datetime, timezone
 import hashlib
 import http.server
 import io
@@ -19,7 +18,6 @@ import time
 import tomllib
 import unittest
 from unittest import mock
-from urllib.parse import parse_qsl
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,11 +61,10 @@ class Planning(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", message)
 
-    def needed(self, event, lanes="", sha="", **environment):
-        return [lane for lane in ci.LANES if ci.needed(lane, event, lanes, sha, environment)]
-
     def test_a_commit_of_main_runs_every_lane(self):
-        self.assertEqual(self.needed("push"), list(ci.LANES))
+        for lane in ci.LANES:
+            with contextlib.redirect_stdout(io.StringIO()) as shown:
+                self.assertEqual((ci.main(["plan", lane, "--event", "push"]), shown.getvalue()), (0, "true\n"))
 
     def test_only_scripts_the_lane_is_known_to_use_stay_in_its_checkout(self):
         self.assertEqual(ci.hide_scripts(self.repo, "editor"), ["scripts/install-ceditor", "scripts/release"])
@@ -80,278 +77,11 @@ class Planning(unittest.TestCase):
         self.git("diff", "--exit-code")
         self.git("diff", "--cached", "--exit-code")
 
-    def dispatch(self, lanes="cli,editor", sha=SHA, ref="refs/heads/merge-train/1", at=SHA):
-        return self.needed("workflow_dispatch", lanes, sha, GITHUB_REF=ref, GITHUB_SHA=at)
-
-    def test_a_dispatch_runs_the_named_lanes_at_the_named_head_of_a_branch(self):
-        self.assertEqual(self.dispatch("editor, cli"), ["cli", "editor"])
-        self.assertEqual(self.dispatch("cli"), ["cli"])
-        self.assertEqual(self.dispatch("ui", ref="refs/heads/fix/a-pull-request"), ["ui"])
-        for refused in ({"lanes": "unknown"}, {"lanes": "cli,unknown"}, {"lanes": ""}, {"sha": "b" * 40}, {"sha": ""},
-                        {"sha": SHA[:12]}, {"ref": "refs/tags/merge-train/1"}):
-            with self.subTest(**refused), self.assertRaises(ci.Refused):
-                self.dispatch(**refused)
-
-    def test_the_plan_prints_only_its_answer(self):
-        for wanted, printed in ((True, "true\n"), (False, "false\n")):
-            with self.subTest(wanted=wanted), mock.patch.object(ci, "needed", return_value=wanted) as asked, \
-                    contextlib.redirect_stdout(io.StringIO()) as shown:
-                self.assertEqual(ci.main(["plan", "cli", "--event", "e", "--lanes", "l", "--sha", SHA]), 0)
-                self.assertEqual(shown.getvalue(), printed)
-                asked.assert_called_once_with("cli", "e", "l", SHA, os.environ)
-        with mock.patch.object(ci, "needed", side_effect=ci.Refused("no")), \
-                contextlib.redirect_stdout(io.StringIO()) as shown, contextlib.redirect_stderr(io.StringIO()):
-            self.assertNotEqual(ci.main(["plan", "cli", "--event", "e"]), 0)
-            self.assertEqual(shown.getvalue(), "")
-
     def test_any_other_event_is_refused(self):
-        for event in ("workflow_run", "pull_request", "pull_request_target"):
-            with self.subTest(event=event), self.assertRaises(ci.Refused):
-                self.needed(event)
-
-
-class Requests(unittest.TestCase):
-    """`request`, against a GitHub that has RUNS of any workflow and one open pull request."""
-    OLD = "b" * 40
-
-    def setUp(self):
-        self.runs, self.repository, self.workflow = [], "CarsonBurke/cagents", "rust.yml"
-        self.sent, self.asked, self.now = [], [], 1_800_000_000
-        self.head, self.refuse = SHA, lambda path: None
-
-    def run(self, result=None):
-        with mock.patch.object(ci, "LISTING", 0), mock.patch.object(ci.subprocess, "run", self.gh), mock.patch.object(ci.time, "sleep", self.sleep), \
-                mock.patch.object(ci.time, "time", lambda: self.now), mock.patch.object(ci.random, "sample", lambda all, _: list(all)):
-            return super().run(result)
-
-    def sleep(self, seconds):
-        self.now += seconds
-
-    def add(self, lanes, status="queued", conclusion=None, sha=SHA, branch="fix/it", event="workflow_dispatch",
-            age=600, did=(ci.PLAN_STEP, *ci.RUST_STEPS), title="Rust"):
-        """A run with a job for each of LANES, the first in STATUS and any others queued, AGE seconds old."""
-        created = datetime.fromtimestamp(self.now - age, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        run = {"id": len(self.runs) + 1, "event": event, "status": status, "head_sha": sha, "head_branch": branch,
-               "created_at": created, "html_url": f"https://runs/{len(self.runs) + 1}", "display_title": title}
-        run["jobs"] = [{"name": f"Rust {lane}", "status": status if lane == lanes[0] else "queued", "created_at": created,
-                        "conclusion": conclusion, "steps": [{"name": name, "conclusion": "success"} for name in did]}
-                       for lane in lanes]
-        self.runs.insert(0, run)
-        return run
-
-    def gh(self, command, **_):
-        path, _, query = command[-1].partition("?")
-        path = path.removeprefix("repos/CarsonBurke/cagents/")
-        asked = dict(parse_qsl(query))
-        self.asked.append(path)
-        if self.refuse(path):
-            return subprocess.CompletedProcess(command, 1, "{}", "gh: refused")
-        if command[1] == "workflow" or "POST" in command:
-            self.sent.append(command[1:])
-            return subprocess.CompletedProcess(command, 0, "https://new\nhint: advice\n", "")
-        if path == "pulls/7":
-            answer = {"head": {"ref": "fix/it", "repo": {"full_name": self.repository}}}
-        elif path.startswith("git/ref/heads/"):
-            answer = {"object": {"sha": self.head}}
-        elif path.endswith("/jobs"):
-            answer = {"jobs": next(run["jobs"] for run in self.runs if str(run["id"]) == path.split("/")[-2])}
-        else:
-            self.assertEqual(path, f"actions/workflows/{self.workflow}/runs")
-            asked.pop("per_page")
-            asked["head_branch"] = asked.pop("branch", None)
-            answer = {"workflow_runs": [run for run in self.runs if all(
-                run[name] == value for name, value in asked.items() if value)]}
-        return subprocess.CompletedProcess(command, 0, json.dumps(answer), "")
-
-    def request(self, *arguments):
-        """The lanes REQUEST dispatches, or None, and what it prints."""
-        self.sent.clear()
-        with contextlib.redirect_stdout(io.StringIO()) as shown, contextlib.redirect_stderr(shown):
-            self.status = ci.main(["request", *arguments])
-        lanes = [part.removeprefix("lanes=") for command in self.sent for part in command if part.startswith("lanes=")]
-        self.assertLessEqual(len(lanes), 1)
-        return (lanes or [None])[0], shown.getvalue()
-
-    def cancelled(self):
-        return [int(command[-1].split("/")[-2]) for command in self.sent if "POST" in command]
-
-    def test_a_request_dispatches_the_lanes_at_the_pull_requests_head(self):
-        self.assertEqual(self.request("7"), ("ui,host", f"ui,host at {SHA} (fix/it): https://new\n"))
-        self.assertEqual(self.sent, [["workflow", "run", "rust.yml", "-R", "CarsonBurke/cagents", "--ref", "fix/it",
-                                      "-f", "lanes=ui,host", "-f", f"sha={SHA}",
-                                      "-f", 'places={"ui": "place-1", "host": "place-2"}']])
-        self.assertEqual(self.request("merge-train/9", "--lanes", "cli,editor,ui")[0], "cli,editor,ui")
-        self.assertIn("merge-train/9", self.sent[0])
-
-    def test_a_branch_from_before_the_places_is_tested_without_one(self):
-        answer = self.gh
-
-        def gh(command, **options):
-            if any(part.startswith("places=") for part in command):
-                return subprocess.CompletedProcess(command, 1, "", 'could not create workflow dispatch event: HTTP 422: Unexpected inputs provided: ["places"]')
-            return answer(command, **options)
-        self.add(["ui"], "in_progress", sha=self.OLD, branch="fix/other", title='Rust in {"ui": "place-1"}')
-        with mock.patch.object(ci.subprocess, "run", gh), mock.patch.object(ci, "PLACES", ("place-1", "place-2")):
-            started, shown = self.request("7")
-        self.assertEqual((started, self.status, len(self.sent)), ("ui,host", 0, 1))
-        self.assertIn("fix/it has the workflow from before branches took turns; merge main into it\n", shown)
-        self.assertNotIn("starts after", shown)
-
-    def test_a_request_asks_github_about_the_branch_it_names_and_no_other(self):
-        asked = []
-        with mock.patch.object(ci.subprocess, "run", side_effect=lambda command, **_: (
-                asked.append(command[-1]), subprocess.CompletedProcess(command, 1, "", "Not Found"))[1]):
-            with self.assertRaises(ci.Refused):
-                ci.request(ROOT, "fix/it#7?", "ui")
-        self.assertEqual(asked, ["repos/CarsonBurke/cagents/git/ref/heads/fix/it%237%3F"])
-
-    def test_a_request_that_cannot_run_dispatches_nothing(self):
-        for repository, arguments in (("someone/cagents", ["7"]), (self.repository, ["7", "--lanes", "unknown"]),
-                                      (self.repository, ["7", "--lanes", ""])):
-            with self.subTest(repository=repository, arguments=arguments):
-                self.repository = repository
-                self.request(*arguments)
-                self.assertEqual((self.sent, self.status), ([], 2))
-
-    def test_a_lane_that_ran_at_the_head_or_is_going_to_is_not_started_again(self):
-        self.add(["cli"], "in_progress", event="push")
-        self.add(["host"], "completed", "failure")
-        self.add(["ui"], "completed", "success", sha=self.OLD)
-        started, shown = self.request("7", "--lanes", "cli,ui,host")
-        self.assertEqual(started, "ui")
-        self.assertIn(f"cli at {SHA} (fix/it): https://runs/1 is already running or queued\n", shown)
-        self.assertIn("https://runs/2 already ended in failure; to repeat it, gh run rerun 2 --failed", shown)
-        self.add(["ui"], "completed", "success")
-        self.assertEqual(self.request("7")[0], None)
-        self.assertEqual((self.sent, self.status), ([], 0))
-
-    def test_a_lane_that_was_cancelled_or_found_nothing_to_do_is_started(self):
-        self.add(["cli"], "completed", "success", did=(ci.PLAN_STEP,))
-        self.add(["ui"], "completed", "cancelled")
-        # Refused, as when the head moved before it started.
-        self.add(["host"], "completed", "failure", did=("Check out",))
-        self.assertEqual(self.request("7", "--lanes", "cli,ui,host")[0], "cli,ui,host")
-
-    def test_a_run_of_main_is_not_taken_for_one_at_the_commit_it_is_listed_at(self):
-        self.add(["ui", "host"], "completed", "success", event="workflow_run", branch="main")
-        self.assertEqual(self.request("7", "--lanes", "ui,host")[0], "ui,host")
-
-    def test_a_request_replaces_only_its_own_branchs_older_ones_that_have_not_started(self):
-        self.add(["ui"], sha=self.OLD)                           # replaced
-        self.add(["ui"], sha=self.OLD, branch="fix/other")       # another branch's
-        self.add(["ui", "cli"], sha=self.OLD)                    # asks for more than this one
-        self.add(["ui", "host"], "in_progress", sha=self.OLD)    # started
-        self.add(["ui"], sha=self.OLD, event="push")             # not a request
-        started, shown = self.request("7")
-        self.assertEqual((started, self.cancelled()), ("ui,host", [1]))
-        self.assertIn(f"cancelled https://runs/1, this branch's request at {self.OLD[:12]}", shown)
-
-    def test_a_request_that_could_not_replace_an_older_one_still_counts(self):
-        self.add(["ui"], sha=self.OLD)
-        self.refuse = lambda path: path.endswith("/cancel")
-        started, shown = self.request("7")
-        self.assertEqual((started, self.status), ("ui,host", 0))
-        self.assertIn("could not cancel https://runs/1", shown)
-
-    def test_a_request_ends_once_its_run_is_listed_so_that_the_next_one_finds_it(self):
-        answer, listed = self.gh, []
-
-        def gh(command, **options):
-            if command[1] == "workflow":
-                # GitHub lists a run some seconds after it starts.
-                listed.append((self.now + 5, [part.removeprefix("lanes=") for part in command if "lanes=" in part][0].split(",")))
-            for at, lanes in list(listed):
-                if self.now >= at:
-                    listed.remove((at, lanes))
-                    self.add(lanes, sha=self.head, age=5)["html_url"] = "https://new"
-            return answer(command, **options)
-        with mock.patch.object(ci, "LISTING", 30), mock.patch.object(ci.subprocess, "run", gh):
-            self.assertEqual([self.request("7")[0] for _ in range(2)], ["ui,host", None])
-            self.head = "c" * 40
-            self.assertEqual((self.request("7")[0], self.cancelled()), ("ui,host", [1]))
-            # One that is never listed ends all the same.
-            listed.clear()
-            self.head, begun = "d" * 40, self.now
-            with mock.patch.object(ci.subprocess, "run", answer):
-                self.assertEqual((self.request("7")[0], self.status), ("ui,host", 0))
-            self.assertEqual(self.now - begun, 30)
-
-    def test_a_branch_that_moves_meanwhile_has_its_new_head_tested(self):
-        self.add(["ui"])  # at the head this request started from
-        new = "c" * 40
-
-        def move(path):
-            if path == "actions/workflows/rust.yml/runs" and self.head != new:
-                self.head = new
-                # Another request for the new head came first.
-                self.add(["ui"], sha=new)
-        self.refuse = move
-        started, shown = self.request("7")
-        # The one for the old head is replaced, and not the newer one.
-        self.assertEqual((started, self.cancelled()), ("host", [1]))
-        self.assertIn(f"sha={new}", self.sent[0])
-        self.assertIn(f"ui at {new} (fix/it): https://runs/2 is already running or queued", shown)
-
-    def test_a_request_starts_when_github_does_not_say_what_ran(self):
-        self.refuse = lambda path: path == "actions/workflows/rust.yml/runs"
-        started, shown = self.request("7")
-        self.assertEqual((started, self.status), ("ui,host", 0))
-        self.assertIn("starting without another look at GitHub: gh: refused", shown)
-        self.assertIn('places={"ui": "place-1", "host": "place-2"}', self.sent[0])
-
-    def test_a_lane_takes_its_turn_where_the_fewest_branches_jobs_do(self):
-        def add(places, *state, branch="fix/other"):
-            return self.add(list(places), *state, sha=self.OLD, branch=branch, title=f"Rust in {json.dumps(places)}")
-        with mock.patch.object(ci, "PLACES", ("place-1", "place-2", "place-3")):
-            add({"ui": "place-1", "host": "place-1"}, "in_progress")
-            add({"ui": "place-2"}, "in_progress")
-            add({"host": "place-2"}, "pending")
-            add({"ui": "place-3"}, "completed", "success")
-            add({"cli": "place-9"}, "in_progress")         # from a branch that has more of them
-            for title in ("Rust", "Rust in {", 'Rust in {"ui": ["place-3"]}'):
-                self.add(["ui"], "in_progress", sha=self.OLD, branch="fix/other", title=title)
-            add({"cli": "place-3", "ui": "place-1"}, "in_progress")["jobs"][0]["status"] = "completed"
-            started, shown = self.request("7", "--lanes", "ui,host")
-            self.assertIn('places={"ui": "place-3", "host": "place-2"}', self.sent[0])
-            self.assertNotIn("ui starts after", shown)
-            self.assertIn("\nhost starts after 2 other jobs: branches take turns on 3 machines, so that main finds one\n", shown)
-            # What this request replaces is in nobody's way.
-            replaced = add({"ui": "place-3"}, "pending", branch="fix/it")
-            self.request("7", "--lanes", "ui")
-            self.assertIn('places={"ui": "place-3"}', self.sent[0])
-            self.assertEqual(self.cancelled(), [replaced["id"]])
-
-    def test_a_check_for_a_mac_takes_its_turn_where_the_fewest_others_do(self):
-        self.workflow = "rust-macos.yml"
-        ask = ci.MacosRequests(ROOT)
-        for busy, place in ([], "mac-1"), (["mac-1"], "mac-2"), (["mac-1", "mac-2", "mac-2"], "mac-1"):
-            with self.subTest(busy=busy):
-                self.runs.clear(), self.sent.clear()
-                self.add(["cli"], "completed", "success", title="Rust for a Mac in mac-1")
-                for taken in busy:
-                    self.add(["cli"], title=f"Rust for a Mac in {taken}")
-                ask.start("fix/it")
-                self.assertEqual(self.sent, [["workflow", "run", "rust-macos.yml", "-R", ci.REPOSITORY, "--ref", "fix/it",
-                                              "-f", f"place={place}"]])
-
-    def test_a_lane_is_judged_by_its_build_and_test_steps(self):
-        def job(conclusion, *ended, status="completed"):
-            return {"status": status, "conclusion": conclusion, "steps": [
-                {"name": name, "conclusion": end} for name, end in zip(("Set up job", "Build and lint", "Test"), ended)]}
-        for verdict, *said in (("passed", "success", "success", "success", "success"),
-                               ("failed", "failure", "success", "failure", "skipped"),
-                               ("failed", "failure", "success", "success", "failure"),
-                               (None, "success", "success", "skipped", "skipped"),    # nothing to do
-                               (None, "failure", "failure"),
-                               (None, "failure", "success", None, None),              # its machine was lost
-                               (None, "cancelled", "success", "cancelled", "skipped")):
-            with self.subTest(said=said):
-                self.assertEqual(ci.verdict_of(job(*said)), verdict)
-        self.assertEqual(ci.verdict_of(job(None, "success", status="in_progress")), "running")
-
-    def test_the_steps_a_request_judges_a_job_by_are_the_workflows(self):
-        for step in (ci.PLAN_STEP, *ci.RUST_STEPS):
-            self.assertIn(f"- name: {step}\n", WORKFLOW)
+        for event in ("workflow_dispatch", "workflow_run", "pull_request", "pull_request_target"):
+            with self.subTest(event=event), contextlib.redirect_stdout(io.StringIO()) as shown, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual((ci.main(["plan", "cli", "--event", event]), shown.getvalue()), (2, ""))
 
 
 class Running(unittest.TestCase):
@@ -944,12 +674,11 @@ class Verdicts(unittest.TestCase):
             {"test": "b::scope", "says": "scope isolation unqualified: no user scope"}])
         self.assertIn("- skipped `a::skipped`, which nothing else runs, so main's run fails: skipped: keyring", ci.summary(found))
 
-    def test_a_run_of_main_fails_on_a_skipped_check_and_a_dispatch_only_says_so(self):
+    def test_a_run_fails_on_a_skipped_check(self):
         skipped = {"result": "passed", "stopped": [], "skipped_tests": [{"test": "a::b", "says": "skipped: no keyring"}]}
-        for event, found, status in (("push", skipped, 1), ("workflow_dispatch", skipped, 0),
-                                     ("push", skipped | {"skipped_tests": []}, 0)):
-            with self.subTest(event=event, found=found), mock.patch.object(ci, "verdict", return_value=found), \
-                    mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME=event), \
+        for found, status in ((skipped, 1), (skipped | {"skipped_tests": []}, 0)):
+            with self.subTest(found=found), mock.patch.object(ci, "verdict", return_value=found), \
+                    mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out)), \
                     contextlib.redirect_stdout(io.StringIO()):
                 os.environ.pop("GITHUB_STEP_SUMMARY", None)
                 self.assertEqual(ci.main(["verdict", "cli"]), status)
@@ -1222,9 +951,10 @@ def step_script(name):
 
 
 class Workflow(unittest.TestCase):
-    def test_it_runs_for_main_and_dispatches_with_nothing_to_steal(self):
+    def test_it_runs_for_main_alone_with_nothing_to_steal(self):
         triggers = WORKFLOW[WORKFLOW.index("\non:"):WORKFLOW.index("\npermissions:")]
-        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["push", "workflow_dispatch"])
+        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["push"])
+        self.assertNotIn("inputs.", WORKFLOW)
         self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", WORKFLOW), ["  contents: read\n  # To start from what an earlier run of main built.\n  actions: read\n"])
         self.assertNotIn("secrets.", WORKFLOW)
         self.assertNotIn("actions/cache", WORKFLOW)
@@ -1256,9 +986,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("      TESTED: ${{ github.sha }}\n", WORKFLOW)
         self.assertEqual(re.findall(r"^\s*ref: (.+)$", WORKFLOW, re.MULTILINE), ["${{ env.TESTED }}"])
         self.assertIn('test "$(git rev-parse HEAD)" = "$TESTED"\n', steps()["Verify the source remains unchanged"])
-        [title] = re.findall(r"^run-name: >-\n((?:  .+\n)+)", WORKFLOW, re.MULTILINE)
-        self.assertEqual(" ".join(title.split()), "${{ github.event_name == 'push' && format('Rust at {0}', github.sha) "
-                                                  "|| inputs.places && format('Rust in {0}', inputs.places) || 'Rust' }}")
+        self.assertIn("\nrun-name: Rust at ${{ github.sha }}\n", WORKFLOW)
 
     def test_no_run_step_expands_what_a_caller_wrote(self):
         for step in steps().values():
@@ -1268,12 +996,7 @@ class Workflow(unittest.TestCase):
     def test_every_covered_lane_has_a_job(self):
         self.assertEqual(re.findall(r"^  (\w+):\n    name:", WORKFLOW, re.MULTILINE), ["lane"])
         self.assertIn("    strategy:\n      fail-fast: false\n      matrix:\n"
-                      f"        lane: [{', '.join(ci.LANES)}]\n"
-                      "        # A dispatch has", WORKFLOW)
-        dispatched = WORKFLOW[WORKFLOW.index("        exclude:\n"):WORKFLOW.index("    steps:\n")]
-        for lane in ci.LANES:
-            self.assertIn(f"          - lane: ${{{{ inputs.lanes && !contains(inputs.lanes, '{lane}') && '{lane}' || 'none' }}}}\n",
-                          dispatched)
+                      f"        lane: [{', '.join(ci.LANES)}]\n    steps:\n", WORKFLOW)
         self.assertIn("    name: Rust ${{ matrix.lane }}\n    runs-on: ", WORKFLOW)
 
     def test_the_host_lane_gets_the_zig_the_repository_pins(self):
@@ -1497,7 +1220,7 @@ class Workflow(unittest.TestCase):
             self.assertEqual(conditions.pop(name), [f"always() && {needed}"])
         self.assertIn("        id: verdict\n", steps()["Record the verdict"])
         self.assertEqual(conditions.pop("Keep the retried tests"),
-                         ["always() && steps.verdict.outputs.retried == 'true' && github.event_name == 'push' && !cancelled()"])
+                         ["always() && steps.verdict.outputs.retried == 'true' && !cancelled()"])
         for name in ("Install the fonts the UI's tests lay text out in", "Add swap for the UI build"):
             self.assertEqual(conditions.pop(name), [f"{needed} && matrix.lane == 'ui'"])
         for name in ("Install the CEF runtime libraries and headless compositor", "Prepare the pinned CEF distribution"):
@@ -1508,10 +1231,9 @@ class Workflow(unittest.TestCase):
             self.assertEqual(conditions.pop(name), [f"{needed} && matrix.lane == 'host'"])
         self.assertEqual(conditions.pop("Verify the source remains unchanged"), [f"{needed} && !cancelled()"])
         self.assertIn("        id: source\n", steps()["Verify the source remains unchanged"])
-        # Only main's own runs leave anything that another run builds on, and only
-        # of the sources their commit has.
+        # A run leaves only what it built of the sources its commit has.
         self.assertEqual([conditions.pop(name) for name in KEEPING],
-                         [["steps.build.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()"],
+                         [["steps.build.outcome != 'skipped' && steps.source.outcome == 'success' && !cancelled()"],
                           ["steps.keep.outcome == 'success' && !cancelled()"]])
         self.assertEqual({condition for found in conditions.values() for condition in found}, {needed})
         self.assertTrue(all(len(found) == 1 for found in conditions.values()), conditions)
@@ -1519,8 +1241,8 @@ class Workflow(unittest.TestCase):
     def test_the_plan_step_passes_on_the_answer_or_fails(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
             fake, output = Path(scratch, "python3"), Path(scratch, "output")
-            environment = {"PATH": f"{scratch}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output), "LANES": "cli; x",
-                           "GITHUB_EVENT_NAME": "workflow_dispatch", "SHA": SHA}
+            environment = {"PATH": f"{scratch}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output),
+                           "GITHUB_EVENT_NAME": "push"}
             for answer, status in (("true", 0), ("false", 0), ("", 2), ("true", 2), ("", 0), ("yes", 0), ("false x", 0)):
                 with self.subTest(answer=answer, status=status):
                     fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {scratch}/called\necho {answer}\nexit {status}\n')
@@ -1533,27 +1255,15 @@ class Workflow(unittest.TestCase):
                     self.assertEqual(result.returncode == 0, accepted, result.stderr)
                     self.assertEqual(output.read_text(), f"needed={answer}\n" if accepted else "")
                     self.assertEqual(Path(scratch, "called").read_text().splitlines(),
-                                     ["-I", "-B", "scripts/rust-ci", "plan", "cli", "--event", "workflow_dispatch",
-                                      "--lanes", "cli; x", "--sha", SHA])
-
-    def test_a_dispatch_is_planned_with_the_commit_and_lanes_its_caller_named(self):
-        self.assertIn("          LANES: ${{ inputs.lanes }}\n          SHA: ${{ inputs.sha }}\n",
-                      steps()["Decide whether the lane has to run"])
+                                     ["-I", "-B", "scripts/rust-ci", "plan", "cli", "--event", "push"])
 
     def test_landings_made_while_main_is_tested_share_the_next_run(self):
         # Two groups, so that one run of main compiles while the other tests.
         group = " ".join(re.search(r"^  group: >-\n((?:    .*\n)+)", WORKFLOW, re.MULTILINE)[1].split())
         even = " || ".join(f"endsWith(github.run_number, '{digit}')" for digit in "02468")
-        self.assertEqual(group, f"rust-${{{{ github.event_name == 'push' && (({even}) && 'main-even' || 'main-odd') || github.run_id }}}}")
+        self.assertEqual(group, f"rust-${{{{ ({even}) && 'main-even' || 'main-odd' }}}}")
         self.assertNotIn("cancel-in-progress", WORKFLOW)
-
-    def test_a_branchs_job_waits_for_its_place_and_mains_only_for_a_runner(self):
-        [group] = re.findall(r"^    concurrency:\n(?:      #.*\n)+((?:      \w.*\n)+)", WORKFLOW, re.MULTILINE)
-        # Without `max`, a job that waits would be cancelled by the next one.
-        self.assertEqual(group, "      group: rust-${{ fromJSON(inputs.places || '{}')[matrix.lane] || format('{0}-{1}', github.run_id, matrix.lane) }}\n"
-                                "      queue: max\n")
-        self.assertEqual(len(re.findall(r"^ *concurrency:", WORKFLOW, re.MULTILINE)), 2)
-        self.assertGreaterEqual(len(ci.PLACES), len(ci.LANES))
+        self.assertEqual(len(re.findall(r"^ *concurrency:", WORKFLOW, re.MULTILINE)), 1)
 
 
 class CompileWorkflow(unittest.TestCase):
@@ -1669,21 +1379,18 @@ class CompileWorkflow(unittest.TestCase):
 
 
 class MacosWorkflow(unittest.TestCase):
-    """What says before a landing whether a change compiles for a Mac."""
+    """What says whether main compiles for a Mac."""
 
-    def test_it_runs_for_main_and_on_request(self):
+    def test_it_runs_for_main_alone_in_a_queue_of_its_own(self):
         triggers = MACOS_WORKFLOW[MACOS_WORKFLOW.index("\non:"):MACOS_WORKFLOW.index("\npermissions:")]
-        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["push", "workflow_dispatch"])
+        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["push"])
         self.assertEqual(re.search(r"^  push:\n(?:    .*\n)+", MACOS_WORKFLOW, re.MULTILINE)[0],
                          re.search(r"^  push:\n(?:    .*\n)+", WORKFLOW, re.MULTILINE)[0])
-        self.assertIn("run-name: ${{ inputs.place && format('Rust for a Mac in {0}', inputs.place) || 'Rust for a Mac' }}\n", MACOS_WORKFLOW)
-        # A branch's newer head replaces its older one, and a started run of main ends.
-        self.assertIn("  group: rust-macos-${{ github.ref }}\n  cancel-in-progress: ${{ github.event_name != 'push' }}\n", MACOS_WORKFLOW)
-        self.assertIn("      group: rust-macos-${{ inputs.place || github.run_id }}\n      queue: max\n", MACOS_WORKFLOW)
-        # Together branches hold as many machines as before there was this one.
-        self.assertEqual(len({*ci.PLACES, *ci.MACOS_PLACES}), 12)
+        self.assertEqual(re.findall(r"^ *concurrency:\n(?:.*#.*\n)*(.+)\n", MACOS_WORKFLOW, re.MULTILINE), ["  group: rust-macos-main"])
+        self.assertNotIn("cancel-in-progress", MACOS_WORKFLOW)
+        self.assertNotRegex(MACOS_WORKFLOW, r"(?m)^    if:")
 
-    def test_a_branch_leaves_nothing_and_there_is_nothing_to_steal(self):
+    def test_there_is_nothing_to_steal(self):
         self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", MACOS_WORKFLOW), re.findall(
             r"permissions:\n((?:  +.+\n)+)", COMPILE_WORKFLOW))
         self.assertNotIn("secrets.", MACOS_WORKFLOW)
@@ -1693,7 +1400,7 @@ class MacosWorkflow(unittest.TestCase):
             self.assertIn(action, re.findall(r"uses: (\S+)", WORKFLOW))
         found = steps(MACOS_WORKFLOW)
         self.assertNotIn("${{", "".join(step.partition("        run: ")[2] for step in found.values()))
-        self.assertIn("github.event_name == 'push'", found[KEEPING[0]])
+        self.assertIn("if: steps.check.outcome != 'skipped' && steps.source.outcome == 'success' && !cancelled()\n", found[KEEPING[0]])
         self.assertIn("if: steps.keep.outcome == 'success' && !cancelled()\n", found[KEEPING[1]])
         self.assertIn(f"          name: {warm.artifact_name(ci.MACOS, warm.MACOS_WORKFLOW)}\n", found[KEEPING[1]])
         self.assertIn("scripts/rust-ci warm macos\n", found["Start from main's build output"])
@@ -1810,7 +1517,7 @@ class WarmStart(unittest.TestCase):
         root, _ = self.run_lane()
         self.assertEqual(self.stale(root, "lib", "src/lib.rs", "src/deep/b.rs"), ["src/lib.rs", "src/deep/b.rs"])
 
-    def test_main_starts_over_once_a_day_and_a_request_does_not(self):
+    def test_a_run_that_renews_starts_over_once_a_day_and_no_other_does(self):
         self.run_lane(["lib"])
         self.now += warm.CLEAN_HOURS * self.HOUR
         root, said = self.run_lane(renews=False)
@@ -2114,16 +1821,16 @@ class BuildMemoryWatch(unittest.TestCase):
             env = {**os.environ, "RUST_CI_OUT": str(out)}
             with subprocess.Popen([sys.executable, "-c", harness], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
                 try:
-                    deadline = ci.time.time() + 10
-                    while not ready.exists() and ci.time.time() < deadline:
+                    deadline = time.time() + 10
+                    while not ready.exists() and time.time() < deadline:
                         if proc.poll() is not None:
                             break
-                        ci.time.sleep(0.05)
+                        time.sleep(0.05)
                     self.assertTrue(ready.exists(), f"child build process did not start (rc={proc.poll()})")
                     while not (out / "build.log").exists() or not (out / "build.log").read_text():
-                        if ci.time.time() >= deadline:
+                        if time.time() >= deadline:
                             break
-                        ci.time.sleep(0.02)
+                        time.sleep(0.02)
                     proc.terminate()
                     stdout, stderr = proc.communicate(timeout=10)
                 finally:

@@ -1,0 +1,16 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::PromptDevices"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::PromptDevicesReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::PromptDevices": {
+      "Newtype": "Str"
+    },
+    "cagents::terminal::ipc::named::PromptDevicesReply": {
+      "Newtype": "Str"
+    }
+  }
+}

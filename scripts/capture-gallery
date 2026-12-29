@@ -55,7 +55,7 @@ Rounds:
   quick   Dark theme at 1500x900 across all primary surfaces: first-run,
           workspace/sidebar/channels/chats, tool cards, find, composer menus
           (model, permissions, account), command palette, new tab menu, resume
-          chat, terminal, editor, diff, worktrees, work board, accounts,
+          chat, terminal, editor, diff, candidates, accounts,
           settings, automations, statusbar menus, device window, PR list &
           review, and plan card & approval.
   full    Everything in quick plus light theme (1500x900), narrow layout
@@ -158,8 +158,7 @@ emit_shot_manifest() {
         "terminal-pane-dark-${width}.webp"
         "editor-pane-dark-${width}.webp"
         "diff-pane-dark-${width}.webp"
-        "worktrees-pane-dark-${width}.webp"
-        "workboard-lanes-dark-${width}.webp"
+        "candidates-list-dark-${width}.webp"
         "accounts-pane-dark-${width}.webp"
         "settings-pane-dark-${width}.webp"
         "automations-pane-dark-${width}.webp"
@@ -180,8 +179,7 @@ emit_shot_manifest() {
         "terminal-pane-light-${width}.webp"
         "editor-pane-light-${width}.webp"
         "diff-pane-light-${width}.webp"
-        "worktrees-pane-light-${width}.webp"
-        "workboard-lanes-light-${width}.webp"
+        "candidates-list-light-${width}.webp"
         "accounts-pane-light-${width}.webp"
         "settings-pane-light-${width}.webp"
         "automations-pane-light-${width}.webp"
@@ -190,7 +188,7 @@ emit_shot_manifest() {
         "plan-approval-light-${width}.webp"
         "workspace-narrow-dark-${narrow_width}.webp"
         "chat-narrow-dark-${narrow_width}.webp"
-        "workboard-narrow-dark-${narrow_width}.webp"
+        "candidates-narrow-dark-${narrow_width}.webp"
         "settings-narrow-dark-${narrow_width}.webp"
         "plan-narrow-dark-${narrow_width}.webp"
         "workspace-narrow-light-${narrow_width}.webp"
@@ -203,7 +201,7 @@ emit_shot_manifest() {
         "plan-hover-dark-${width}.webp"
         "accounts-disconnected-dark-${width}.webp"
         "pr-offline-dark-${width}.webp"
-        "workboard-ratelimit-dark-${width}.webp"
+        "candidates-ratelimit-dark-${width}.webp"
     )
     local shot
     for shot in "${quick_shots[@]}"; do
@@ -243,8 +241,7 @@ SURFACE_TITLES = {
     "terminal": "Terminal",
     "editor": "Editor",
     "diff": "Diff",
-    "worktrees": "Worktrees",
-    "workboard": "Work board",
+    "candidates": "Candidates",
     "accounts": "Accounts",
     "settings": "Settings",
     "automations": "Automations",
@@ -708,16 +705,10 @@ run_capture_local() {
         fi
         take_shot "diff-pane-${theme}-${width}"
 
-        # Worktrees pane
-        if palette_run 'Open worktrees' >/dev/null 2>&1; then
-            sleep 1
-            take_shot "worktrees-pane-${theme}-${width}"
-        fi
-
-        # Work board
-        if palette_run 'Open Work board' >/dev/null 2>&1; then
-            evidence drive wait 'In review' --timeout 20 >/dev/null 2>&1 || sleep 2
-            take_shot "workboard-lanes-${theme}-${width}"
+        # Candidates
+        if palette_run 'Candidates' >/dev/null 2>&1; then
+            evidence drive wait 'Branches' --timeout 20 >/dev/null 2>&1 || sleep 2
+            take_shot "candidates-list-${theme}-${width}"
         fi
 
         # Accounts pane
@@ -840,9 +831,9 @@ run_capture_local() {
                 sleep 1
             fi
             take_shot "chat-narrow-dark-${active_narrow_width}"
-            if palette_run 'Open Work board' >/dev/null 2>&1; then
+            if palette_run 'Candidates' >/dev/null 2>&1; then
                 sleep 1
-                take_shot "workboard-narrow-dark-${active_narrow_width}"
+                take_shot "candidates-narrow-dark-${active_narrow_width}"
             fi
             evidence drive key ctrl+comma >/dev/null 2>&1 || :
             sleep 1
@@ -971,7 +962,7 @@ run_capture_local() {
         fi
         evidence stop >/dev/null
 
-        # Work board GraphQL rate-limit error state
+        # Candidates' GraphQL rate-limit error state
         start_fresh_with_settings dark
         local projects_json project_path
         projects_json=$(evidence env /usr/bin/python3 -I "$tool_root/tests/fixtures/work-board-projects.py" 2>/dev/null) || projects_json=''
@@ -979,12 +970,12 @@ run_capture_local() {
             while IFS= read -r project_path; do
                 [ -z "$project_path" ] || evidence cli project open "$project_path" >/dev/null 2>&1 || :
             done < <(/usr/bin/python3 -I -c 'import json, sys; print("\n".join(json.load(sys.stdin).get("projects", [])))' <<<"$projects_json")
-            if palette_run 'Open Work board' >/dev/null 2>&1; then
-                evidence drive wait 'In review' --timeout 30 >/dev/null 2>&1 || sleep 3
+            if palette_run 'Candidates' >/dev/null 2>&1; then
+                evidence drive wait 'Branches' --timeout 30 >/dev/null 2>&1 || sleep 3
                 evidence env /usr/bin/python3 -I "$tool_root/tests/fixtures/work-board-projects.py" rate-limit >/dev/null 2>&1 || :
                 evidence cli work --all --fresh >/dev/null 2>&1 || :
                 sleep 3
-                take_shot "workboard-ratelimit-dark-${width}"
+                take_shot "candidates-ratelimit-dark-${width}"
             fi
         fi
         evidence stop >/dev/null

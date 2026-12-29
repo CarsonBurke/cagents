@@ -851,7 +851,6 @@ impl Cagents {
             SidebarAction::NewBot => self.open_new_bot(),
             SidebarAction::AddBuiltinBot(key) => self.add_builtin_bot(key),
             SidebarAction::Bots(action) => self.act_on_bots(action),
-            SidebarAction::OpenWork => self.open_work(false),
             SidebarAction::NextDecision => self.open_next_decision(),
             SidebarAction::NextFailed => self.open_next_failed(),
             // The handle clamps to its own rendered bounds, and the

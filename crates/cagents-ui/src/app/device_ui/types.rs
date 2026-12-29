@@ -84,7 +84,6 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::NewBot
         | SidebarAction::AddBuiltinBot(_)
         | SidebarAction::Bots(_)
-        | SidebarAction::OpenWork
         | SidebarAction::NextDecision
         | SidebarAction::NextFailed
         | SidebarAction::OpenRepositoryPicker

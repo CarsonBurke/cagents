@@ -7,11 +7,10 @@ use super::*;
 /// it was last filtered to and the switches of its panes that no settings page
 /// shows. Each window saves them for the next one to start from, so another
 /// window's copy says nothing about this one.
-const WINDOW_SETTINGS: [&str; 8] = [
+const WINDOW_SETTINGS: [&str; 7] = [
     "sidebar_width",
     "inspector_width",
     "inspector_fit",
-    "work_pull_request_filter",
     "candidates_pull_request_filter",
     "expand_description_sections",
     "editor_find_options",

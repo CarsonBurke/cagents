@@ -108,6 +108,97 @@ pub(super) fn prompts(
     reply_with(remote::serve(host, client_id, request)?)
 }
 
+/// Reads or chooses the linked devices whose prompts an automation here
+/// answers; see [`crate::automations::prompts::devices`].
+pub(super) fn prompt_devices(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::{
+        automations::prompts::devices::{Devices, Linked, Reply, Request},
+        host::{
+            agent_execution::terminals::{Guardrail, admit_person_only, admit_person_or_full},
+            automations::prompts::{device_connections, devices_changed},
+            device_trust::chosen,
+        },
+    };
+    let PromptDevices(request) = payload::<PromptDevices>(frame)?;
+    // The person's alone, whatever an agent's approvals are.
+    let person = || admit_person_only(host, client_id, Guardrail::LinkedAnswerers);
+    let confirmed = match &request {
+        Request::Read { .. } => {
+            admit_person_or_full(host, client_id)?;
+            false
+        }
+        Request::Choose { .. } => person().map(|()| true)?,
+        // An agent with Full approvals may link a device, though not give a bot
+        // its prompts.
+        Request::Linked { .. } => match person() {
+            Err(error) if error.code == ProtocolErrorCode::PermissionDenied => {
+                admit_person_or_full(host, client_id)?;
+                false
+            }
+            admitted => admitted.map(|()| true)?,
+        },
+    };
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    super::super::ensure_control_open(host)?;
+    let failed = |error| ProtocolError::new(ProtocolErrorCode::Internal, error, false);
+    let deciders = || {
+        crate::host::agent_execution::registry(host)
+            .and_then(|registry| {
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                registry.prompt_deciders()
+            })
+            .map_err(failed)
+    };
+    let connected = |mut devices: Devices| {
+        let mut connections = device_connections(host);
+        for device in &mut devices.devices {
+            device.connection = connections.remove(&device.device);
+        }
+        Reply::Devices(devices)
+    };
+    let answer = match request {
+        Request::Read { automation } => connected(chosen::prompt_devices(automation)?),
+        Request::Choose {
+            automation,
+            every,
+            devices,
+        } => {
+            let answers = deciders()?.iter().any(|to| to.automation == automation);
+            if !answers && (every || !devices.is_empty()) {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "Only a bot that answers the permission prompts of every project can answer those on other devices",
+                    false,
+                ));
+            }
+            let chosen = chosen::choose_prompt_devices(automation, every, &devices)?;
+            devices_changed(host);
+            connected(chosen)
+        }
+        Request::Linked { device } => {
+            let every = chosen::answering_every_device(deciders()?)?;
+            let covered = if confirmed {
+                let covered = chosen::cover_device(&device, &every)?;
+                devices_changed(host);
+                covered
+            } else {
+                every
+            };
+            Reply::Linked(Linked {
+                automations: covered.into_iter().map(|decider| decider.name).collect(),
+                confirmed,
+            })
+        }
+    };
+    reply::<PromptDevices>(frame, proof, PromptDevicesReply(answer), Vec::new())
+}
+
 pub(super) fn sessions(
     host: &SharedHost,
     client_id: ClientId,

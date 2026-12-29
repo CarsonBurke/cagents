@@ -22,18 +22,11 @@ A worktree made from a phone, or created or recreated in a device's window by a
 form without that section, gets the files but not the commands. Run them there
 with `cagents work setup run`.
 
-The Worktrees pane shows how it went on the worktree's row while that terminal is
-open. Choose it to go to the terminal.
-
-- **Setting up**: the commands are running, or about to.
-- **Setup finished**: all of them succeeded.
-- **Setup failed**: one of them failed, and those after it didn't run.
-- **Setup didn't start**: the terminal couldn't start, so none of them ran.
-- **Setup was interrupted**: the terminal was lost before they finished, such as
-  when the computer restarted.
-
-To run them after any of the last three, open a terminal in the worktree and
-enter `cagents work setup run .`
+That terminal shows how the commands go and, once they end, whether they
+succeeded. The first that fails stops those after it. If the terminal couldn't
+start, or was lost before they finished, such as when the computer restarted, it
+says so there. To run them then, open a terminal in the worktree and enter
+`cagents work setup run .`
 
 They run there once. Right before they do, cagents reads the setup file and its
 trust in the main checkout again. If either changed, or can't be read, nothing

@@ -16,6 +16,7 @@
 //! long as its decision takes: the person can answer it at any time, and an
 //! answer is taken only while that very prompt still waits.
 
+pub mod devices;
 pub mod remote;
 
 use serde::{Deserialize, Serialize};
@@ -186,8 +187,13 @@ impl Outcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Decision {
     pub id: Uuid,
+    /// The linked device the session is on, by the name it had here. `None`
+    /// for this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     /// The session whose prompt it was.
     pub session: TerminalId,
     pub request_id: String,
@@ -213,6 +219,46 @@ pub struct Decision {
     /// The run of the automation that decided it, when one started.
     #[serde(default)]
     pub firing: Option<Uuid>,
+}
+
+/// The layout the numbered protocol recorded, as [`BaselineStatus`] is.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Decision", rename = "Decision")]
+struct BaselineDecision {
+    id: Uuid,
+    #[serde(skip)]
+    device: Option<String>,
+    session: TerminalId,
+    request_id: String,
+    prompt: String,
+    outcome: Outcome,
+    action: Option<String>,
+    reason: String,
+    at_ms: u64,
+    reviewer: Option<AgentId>,
+    summary: String,
+    automation: Option<Uuid>,
+    firing: Option<Uuid>,
+}
+
+impl Serialize for Decision {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            Decision::serialize(self, serializer)
+        } else {
+            BaselineDecision::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Decision {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            Decision::deserialize(deserializer)
+        } else {
+            BaselineDecision::deserialize(deserializer)
+        }
+    }
 }
 
 impl Decision {
@@ -378,6 +424,9 @@ pub struct PromptContext {
     /// How the automation's reply names this prompt.
     #[serde(skip)]
     pub reference: String,
+    /// The linked device the session is on, as this computer names it.
+    #[serde(skip)]
+    pub device: Option<String>,
     pub request: chat::Request,
     pub provider: Provider,
     pub directory: std::path::PathBuf,
@@ -499,6 +548,13 @@ fn session_section(prompt: &PromptContext) -> String {
             .as_deref()
             .map_or_else(|| "(provider default)".into(), shown_line),
     );
+    if let Some(device) = &prompt.device {
+        let _ = writeln!(
+            text,
+            "Computer: {}. The session and its files are there, not on this computer.",
+            shown_line(device)
+        );
+    }
     if let Some(notice) = &prompt.off {
         text.push_str("Project: off in cagents, so a session started since then goes without the project's own rules as far as its provider can leave them out.");
         let notice = shown_line(&one_line(notice));

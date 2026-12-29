@@ -3,8 +3,9 @@ name: Release, Apple Silicon
 # Builds and packages the Apple Silicon release of a commit for a qualification
 # run of release.yml, which starts this and waits for the package. It is a run of
 # its own because GitHub fails every run with a job that it found no machine for,
-# as it does after about 15 minutes: often there is no Mac to give. That can fail
-# this run, and never the qualification, which looks at what the jobs did.
+# as it does after about 15 minutes: often there is no Mac to give. The jobs that
+# ask for one therefore fail no run (continue-on-error), and the last job fails this
+# one if a job that had a Mac failed.
 #
 # Both parts are asked of both images, and once more if neither has a Mac. The
 # first to come builds; the one that finishes the last part packages both. See
@@ -32,11 +33,14 @@ permissions:
 jobs:
   ui:
     name: ui on ${{ matrix.runner }}
+    # Nothing runs on a branch.
+    if: github.ref == 'refs/heads/main'
     strategy: &images
       fail-fast: false
       matrix:
         runner: [macos-15, macos-26]
     runs-on: ${{ matrix.runner }}
+    continue-on-error: true
     timeout-minutes: 240
     env:
       SHARD: ui
@@ -81,6 +85,25 @@ jobs:
           else
             echo 'claimed=true' >> "$GITHUB_OUTPUT"
           fi
+      # What a run on main leaves, later builds start from.
+      - name: Refuse a commit that is not on main
+        if: steps.claim.outputs.claimed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || { echo '::error::The commit has to be a full SHA.'; exit 1; }
+          for try in 1 2 3 4 5; do
+            relation=$(gh api "repos/$GITHUB_REPOSITORY/compare/$COMMIT...$GITHUB_SHA" --jq .status) && break
+            relation=unknown
+            sleep 5
+          done
+          case $relation in
+            ahead|identical) ;;
+            unknown) echo "::error::GitHub does not say whether $COMMIT is on main."; exit 1 ;;
+            *) echo "::error::$COMMIT is not on main."; exit 1 ;;
+          esac
       - name: Check out the release source
         if: steps.claim.outputs.claimed == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -111,9 +134,10 @@ jobs:
   ui-again:
     name: ui again on ${{ matrix.runner }}
     needs: [ui]
-    if: ${{ !cancelled() && needs.ui.outputs.artifact_id == '' && needs.ui.outputs.failed != 'true' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.ui.outputs.artifact_id == '' && needs.ui.outputs.failed != 'true' }}
     strategy: *images
     runs-on: ${{ matrix.runner }}
+    continue-on-error: true
     timeout-minutes: 240
     env:
       SHARD: ui
@@ -123,8 +147,10 @@ jobs:
 
   core:
     name: core on ${{ matrix.runner }}
+    if: github.ref == 'refs/heads/main'
     strategy: *images
     runs-on: ${{ matrix.runner }}
+    continue-on-error: true
     timeout-minutes: 240
     env:
       SHARD: core
@@ -135,12 +161,32 @@ jobs:
   core-again:
     name: core again on ${{ matrix.runner }}
     needs: [core]
-    if: ${{ !cancelled() && needs.core.outputs.artifact_id == '' && needs.core.outputs.failed != 'true' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.core.outputs.artifact_id == '' && needs.core.outputs.failed != 'true' }}
     strategy: *images
     runs-on: ${{ matrix.runner }}
+    continue-on-error: true
     timeout-minutes: 240
     env:
       SHARD: core
       NAME: core again on
     outputs: *made
     steps: *build
+
+  outcome:
+    name: Fail if a job that had a Mac failed
+    needs: [ui, ui-again, core, core-again]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the release scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Look at what the jobs did
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAILED: ${{ contains(needs.*.outputs.failed, 'true') }}
+        run: |
+          scripts/release-actions macos-outcome "$GITHUB_RUN_ID"
+          [[ $FAILED == false ]] || { echo '::error::A part of the Apple Silicon build failed.'; exit 1; }

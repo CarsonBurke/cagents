@@ -1,0 +1,482 @@
+//! Which devices' prompts the automations here answer; see
+//! [`crate::automations::prompts::devices`].
+//!
+//! Each link keeps what the person chose for its device and whom the device
+//! last confirmed it lets answer. The two differ while the device is still to
+//! be told. Linking a device again starts over with neither. So does a cagents
+//! from before this, which leaves both out when it next writes the store.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use uuid::Uuid;
+
+use super::*;
+use crate::automations::prompts::{
+    devices::{Device, Devices, Standing},
+    remote::MAX_DECIDERS,
+};
+
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Prompts {
+    /// The automations here the person chose this device for.
+    #[serde(default)]
+    chosen: BTreeSet<Uuid>,
+    /// Those someone stopped on the device since. Only naming the device again
+    /// allows them.
+    #[serde(default)]
+    stopped: BTreeSet<Uuid>,
+    /// Whom the device last confirmed it lets answer.
+    #[serde(default)]
+    told: Vec<Decider>,
+    /// The edit each automation last left what waited there for the person at,
+    /// as one just turned on does. At any other it does so first.
+    #[serde(default)]
+    armed: BTreeMap<Uuid, u64>,
+}
+
+impl Prompts {
+    pub(super) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn standing(&self, automation: Uuid, every: bool) -> Standing {
+        if self.stopped.contains(&automation) {
+            Standing::Stopped
+        } else if !self.chosen.contains(&automation) {
+            if every {
+                Standing::Unconfirmed
+            } else {
+                Standing::NotChosen
+            }
+        } else if self.told.iter().any(|told| told.automation == automation) {
+            Standing::Allowed
+        } else {
+            Standing::Telling
+        }
+    }
+
+    /// Those of `deciders` the device should let answer.
+    fn wanted(&self, deciders: &[Decider]) -> Vec<Decider> {
+        let wanted = deciders
+            .iter()
+            .filter(|decider| self.chosen.contains(&decider.automation));
+        wanted.cloned().collect()
+    }
+}
+
+/// One device whose prompts the automations here answer, or that is still to
+/// be told whom to give them to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::host) struct Followed {
+    pub(in crate::host) device: String,
+    pub(in crate::host) link: LinkId,
+    /// The peer this computer is on it.
+    pub(in crate::host) peer: Uuid,
+    /// Whom it is to let answer.
+    pub(in crate::host) deciders: Vec<Decider>,
+    /// Whether it confirmed exactly those.
+    pub(in crate::host) told: bool,
+}
+
+/// How far a device got with what the person chose for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::host) struct Progress {
+    /// Whom it last confirmed it lets answer.
+    pub(in crate::host) told: Vec<Decider>,
+    /// See [`Prompts::armed`].
+    pub(in crate::host) armed: BTreeMap<Uuid, u64>,
+}
+
+impl Store {
+    pub(super) fn prompt_devices(&self, automation: Uuid) -> Devices {
+        let every = self.every_device.contains(&automation);
+        let devices = self.links.iter().map(|link| Device {
+            device: link.device.clone(),
+            standing: link.prompts.standing(automation, every),
+            connection: None,
+        });
+        Devices {
+            every,
+            devices: devices.collect(),
+        }
+    }
+
+    pub(super) fn choose(
+        &mut self,
+        automation: Uuid,
+        every: bool,
+        devices: &[String],
+    ) -> Result<(), String> {
+        if let Some(unlinked) = devices.iter().find(|device| self.link(device).is_none()) {
+            return Err(crate::device_trust::unlinked(unlinked));
+        }
+        for link in &mut self.links {
+            let prompts = &mut link.prompts;
+            if devices.contains(&link.device) {
+                prompts.stopped.remove(&automation);
+                if prompts.chosen.len() >= MAX_DECIDERS && !prompts.chosen.contains(&automation) {
+                    return Err(format!(
+                        "At most {MAX_DECIDERS} bots can answer the prompts on {}",
+                        link.device
+                    ));
+                }
+                prompts.chosen.insert(automation);
+            } else {
+                prompts.chosen.remove(&automation);
+            }
+        }
+        if every {
+            self.every_device.insert(automation);
+        } else {
+            self.every_device.remove(&automation);
+        }
+        Ok(())
+    }
+
+    /// Gives `device`, which a person linked, to each of `deciders` that answers
+    /// every device, and returns those it did.
+    pub(super) fn cover(&mut self, device: &str, deciders: &[Decider]) -> Vec<Decider> {
+        let every = &self.every_device;
+        let Some(link) = self.links.iter_mut().find(|link| link.device == device) else {
+            return Vec::new();
+        };
+        let prompts = &mut link.prompts;
+        for decider in deciders {
+            if every.contains(&decider.automation)
+                && !prompts.stopped.contains(&decider.automation)
+                && prompts.chosen.len() < MAX_DECIDERS
+            {
+                prompts.chosen.insert(decider.automation);
+            }
+        }
+        let covers = |decider: &Decider| every.contains(&decider.automation);
+        let mut covered = prompts.wanted(deciders);
+        covered.retain(covers);
+        covered
+    }
+
+    /// Forgets what was chosen for any automation but `deciders`, the ones that
+    /// can answer other devices' prompts. One that can again later starts over.
+    fn keep_only(&mut self, deciders: &[Decider]) -> bool {
+        let is = |id: &Uuid| deciders.iter().any(|decider| decider.automation == *id);
+        let count = |store: &Self| {
+            let of = |link: &StoredLink| link.prompts.chosen.len() + link.prompts.stopped.len();
+            store.every_device.len() + store.links.iter().map(of).sum::<usize>()
+        };
+        let before = count(self);
+        self.every_device.retain(is);
+        for link in &mut self.links {
+            link.prompts.chosen.retain(is);
+            link.prompts.stopped.retain(is);
+            link.prompts.armed.retain(|id, _| is(id));
+        }
+        count(self) != before
+    }
+
+    fn follows(&self, deciders: &[Decider]) -> Vec<Followed> {
+        let follows = self.links.iter().filter_map(|link| {
+            let wanted = link.prompts.wanted(deciders);
+            let told = link.prompts.told == wanted;
+            (!told || !wanted.is_empty()).then(|| Followed {
+                device: link.device.clone(),
+                link: link.id(),
+                peer: link.peer,
+                deciders: wanted,
+                told,
+            })
+        });
+        follows.collect()
+    }
+
+    /// The prompts of the device linked as `link`, unless it was linked again.
+    fn prompts_of(&mut self, device: &str, link: LinkId) -> Option<&mut Prompts> {
+        let mut links = self.links.iter_mut();
+        links
+            .find(|stored| stored.device == device && stored.id() == link)
+            .map(|stored| &mut stored.prompts)
+    }
+
+    fn note_told(&mut self, device: &str, link: LinkId, deciders: Vec<Decider>) {
+        if let Some(prompts) = self.prompts_of(device, link) {
+            prompts.told = deciders;
+        }
+    }
+
+    /// The device no longer lets `automation` answer, though it said it would.
+    fn note_stopped(&mut self, device: &str, link: LinkId, automation: Uuid) {
+        if let Some(prompts) = self.prompts_of(device, link)
+            && let Some(at) = prompts
+                .told
+                .iter()
+                .position(|told| told.automation == automation)
+        {
+            prompts.told.remove(at);
+            if prompts.chosen.remove(&automation) {
+                prompts.stopped.insert(automation);
+            }
+        }
+    }
+}
+
+fn change<T>(apply: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, ProtocolError> {
+    let path = store_path().map_err(store_failed)?;
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut store = Store::load(&path).map_err(store_failed)?;
+    let changed = apply(&mut store).map_err(unavailable)?;
+    store.save(&path).map_err(store_failed)?;
+    Ok(changed)
+}
+
+fn stored() -> Result<Store, ProtocolError> {
+    let path = store_path().map_err(store_failed)?;
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    Store::load(&path).map_err(store_failed)
+}
+
+pub(in crate::host) fn prompt_devices(automation: Uuid) -> Result<Devices, ProtocolError> {
+    Ok(stored()?.prompt_devices(automation))
+}
+
+pub(in crate::host) fn choose_prompt_devices(
+    automation: Uuid,
+    every: bool,
+    devices: &[String],
+) -> Result<Devices, ProtocolError> {
+    change(|store| {
+        store.choose(automation, every, devices)?;
+        Ok(store.prompt_devices(automation))
+    })
+}
+
+/// Those of `deciders` that answer every device.
+pub(in crate::host) fn answering_every_device(
+    mut deciders: Vec<Decider>,
+) -> Result<Vec<Decider>, ProtocolError> {
+    let store = stored()?;
+    deciders.retain(|decider| store.every_device.contains(&decider.automation));
+    Ok(deciders)
+}
+
+pub(in crate::host) fn cover_device(
+    device: &str,
+    deciders: &[Decider],
+) -> Result<Vec<Decider>, ProtocolError> {
+    change(|store| Ok(store.cover(device, deciders)))
+}
+
+/// The devices to follow for `deciders`, all the automations here that can
+/// answer other devices' prompts.
+pub(in crate::host) fn followed_devices(
+    deciders: &[Decider],
+) -> Result<Vec<Followed>, ProtocolError> {
+    let mut store = stored()?;
+    if store.keep_only(deciders) {
+        return change(|store| {
+            store.keep_only(deciders);
+            Ok(store.follows(deciders))
+        });
+    }
+    Ok(store.follows(deciders))
+}
+
+pub(in crate::host) fn told_deciders(
+    device: &str,
+    link: LinkId,
+    deciders: Vec<Decider>,
+) -> Result<(), ProtocolError> {
+    change(|store| {
+        store.note_told(device, link, deciders);
+        Ok(())
+    })
+}
+
+/// How far `device`, linked as `link`, got; `None` once it is linked otherwise.
+pub(in crate::host) fn prompt_progress(
+    device: &str,
+    link: LinkId,
+) -> Result<Option<Progress>, ProtocolError> {
+    let mut store = stored()?;
+    Ok(store.prompts_of(device, link).map(|prompts| Progress {
+        told: prompts.told.clone(),
+        armed: prompts.armed.clone(),
+    }))
+}
+
+/// Keeps that `automation` left what waited on `device` for the person as it
+/// was turned on, or changed, to its edit `revision`.
+pub(in crate::host) fn armed_on_device(
+    device: &str,
+    link: LinkId,
+    automation: Uuid,
+    revision: u64,
+) -> Result<(), ProtocolError> {
+    change(|store| {
+        if let Some(prompts) = store.prompts_of(device, link) {
+            prompts.armed.insert(automation, revision);
+        }
+        Ok(())
+    })
+}
+
+pub(in crate::host) fn stopped_on_device(
+    device: &str,
+    link: LinkId,
+    automation: Uuid,
+) -> Result<(), ProtocolError> {
+    change(|store| {
+        store.note_stopped(device, link, automation);
+        Ok(())
+    })
+}
+
+/// The proof for `nonce` from `device`, by the link `expected` alone, that asks
+/// for its prompts: signed only while the person has it chosen for one.
+pub(in crate::host) fn sign_prompts(
+    device: &str,
+    expected: LinkId,
+    nonce: &[u8; SECRET_BYTES],
+) -> Result<SignedRelay, ProtocolError> {
+    let store = stored()?;
+    let link = store
+        .link(device)
+        .filter(|link| !link.prompts.chosen.is_empty())
+        .ok_or_else(|| denied(format!("No bot here may answer the prompts on {device}")))?;
+    link.sign(expected, nonce)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decider(id: u128) -> Decider {
+        Decider {
+            automation: Uuid::from_u128(id),
+            name: format!("Bot {id}"),
+        }
+    }
+
+    fn link(store: &mut Store, device: &str) -> LinkId {
+        let save = Request::SaveLink {
+            device: device.into(),
+            peer: Uuid::new_v4(),
+            key: LinkKey::generate().unwrap(),
+            agents_allowed: false,
+        };
+        store.apply(save).unwrap();
+        store.link(device).unwrap().id()
+    }
+
+    fn standing(store: &Store, device: &str) -> Standing {
+        let devices = store.prompt_devices(Uuid::from_u128(1)).devices;
+        let mut devices = devices.into_iter();
+        devices.find(|row| row.device == device).unwrap().standing
+    }
+
+    #[test]
+    fn a_device_is_followed_once_a_person_chose_it_and_told_when_that_changes() {
+        let (bot, mut store) = (decider(1), Store::default());
+        let laptop = link(&mut store, "laptop");
+        link(&mut store, "desktop");
+        let deciders = std::slice::from_ref(&bot);
+        assert_eq!(store.follows(deciders), []);
+        let unknown = store.choose(bot.automation, false, &["elsewhere".into()]);
+        assert!(unknown.is_err());
+
+        store
+            .choose(bot.automation, false, &["laptop".into()])
+            .unwrap();
+        assert_eq!(standing(&store, "laptop"), Standing::Telling);
+        assert_eq!(standing(&store, "desktop"), Standing::NotChosen);
+        let [followed] = &store.follows(deciders)[..] else {
+            panic!("only the laptop was chosen");
+        };
+        assert!(!followed.told);
+        store.note_told("laptop", laptop, followed.deciders.clone());
+        assert_eq!(standing(&store, "laptop"), Standing::Allowed);
+        assert!(store.follows(deciders)[0].told);
+
+        // It is told a new name, and that it was unchosen, until it said so.
+        let renamed = Decider {
+            name: "Renamed".into(),
+            ..bot.clone()
+        };
+        assert!(!store.follows(&[renamed])[0].told);
+        store.choose(bot.automation, false, &[]).unwrap();
+        let [followed] = &store.follows(deciders)[..] else {
+            panic!("the laptop wasn't told");
+        };
+        assert_eq!((followed.told, &followed.deciders[..]), (false, &[][..]));
+        store.note_told("laptop", laptop, Vec::new());
+        assert_eq!(store.follows(deciders), []);
+    }
+
+    #[test]
+    fn stopping_it_on_the_device_holds_until_the_device_is_chosen_again() {
+        let (bot, mut store) = (decider(1), Store::default());
+        let laptop = link(&mut store, "laptop");
+        let deciders = std::slice::from_ref(&bot);
+        store
+            .choose(bot.automation, true, &["laptop".into()])
+            .unwrap();
+        // Before the device confirmed it, nothing says that anyone stopped it.
+        store.note_stopped("laptop", laptop, bot.automation);
+        assert_eq!(standing(&store, "laptop"), Standing::Telling);
+        store.note_told("laptop", laptop, vec![bot.clone()]);
+        store.note_stopped("laptop", laptop, bot.automation);
+        assert_eq!(standing(&store, "laptop"), Standing::Stopped);
+        assert_eq!(store.follows(deciders), []);
+
+        // Every device doesn't turn it back on, whoever asks.
+        assert_eq!(store.cover("laptop", deciders), []);
+        store.choose(bot.automation, true, &[]).unwrap();
+        assert_eq!(standing(&store, "laptop"), Standing::Stopped);
+        store
+            .choose(bot.automation, true, &["laptop".into()])
+            .unwrap();
+        assert_eq!(standing(&store, "laptop"), Standing::Telling);
+    }
+
+    #[test]
+    fn every_device_takes_in_only_what_a_person_links() {
+        let (bot, other, mut store) = (decider(1), decider(2), Store::default());
+        store.choose(bot.automation, true, &[]).unwrap();
+        let deciders = [bot.clone(), other];
+        let first = link(&mut store, "laptop");
+        assert_eq!(standing(&store, "laptop"), Standing::Unconfirmed);
+        assert_eq!(store.follows(&deciders), []);
+        assert_eq!(store.cover("laptop", &deciders), [bot.clone()]);
+        store.note_told("laptop", first, vec![bot.clone()]);
+
+        // Linked again, by whoever, it starts over; and what was on its way for
+        // the earlier link changes nothing.
+        link(&mut store, "laptop");
+        assert_eq!(standing(&store, "laptop"), Standing::Unconfirmed);
+        store.note_told("laptop", first, vec![bot.clone()]);
+        assert_eq!(standing(&store, "laptop"), Standing::Unconfirmed);
+
+        // An automation that can no longer answer elsewhere starts over too.
+        store.cover("laptop", &deciders);
+        assert!(store.keep_only(&deciders[1..]));
+        let none = store.prompt_devices(bot.automation);
+        assert!(!none.every);
+        assert_eq!(standing(&store, "laptop"), Standing::NotChosen);
+        assert!(!store.keep_only(&deciders[1..]));
+    }
+
+    #[test]
+    fn a_link_without_prompts_is_stored_as_before() {
+        let mut store = Store::default();
+        link(&mut store, "laptop");
+        let text = serde_json::to_string(&store).unwrap();
+        assert!(
+            !text.contains("prompts") && !text.contains("every_device"),
+            "{text}"
+        );
+        store
+            .choose(Uuid::from_u128(1), true, &["laptop".into()])
+            .unwrap();
+        let text = serde_json::to_string(&store).unwrap();
+        let read: Store = serde_json::from_str(&text).unwrap();
+        assert_eq!(standing(&read, "laptop"), Standing::Telling);
+    }
+}

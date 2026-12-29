@@ -2920,7 +2920,6 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
             before: None,
         },
         SidebarAction::OpenRepositoryPicker,
-        SidebarAction::OpenWork,
         SidebarAction::NewChannel { project_id },
         SidebarAction::RenameChannel(channel),
         SidebarAction::MarkChannelRead(channel),

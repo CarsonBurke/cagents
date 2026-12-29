@@ -99,7 +99,7 @@ pub(super) fn manual_key_retired(
 }
 
 fn cleanup_clear(db: &Connection, firing: &Firing) -> Result<bool, String> {
-    let definition = read_definition(db, firing.automation, firing.revision)?;
+    let definition = firing_definition(db, firing)?;
     // These exact scheduler outcomes never acquire a precheck owner. This also
     // recognizes published legacy rows without inventing a filesystem ACK.
     if definition.precheck.is_none()

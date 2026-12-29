@@ -1040,7 +1040,6 @@ pub enum Message {
     /// `Live`) whose new reading is already stored in `device_ui.load`; wakes
     /// the view to rebuild without overwriting newer live readings.
     DeviceLoadTransition,
-    WorktreesUi(crate::worktrees_ui::Action),
     CandidatesUi(crate::candidates_ui::Action),
     /// Something done on the page of a branch opened from the candidates, or
     /// the answer to one of its reads. The number names the page.

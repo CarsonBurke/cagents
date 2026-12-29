@@ -39,7 +39,7 @@ pub mod window_scope;
 
 pub use cagents_ui_automation::{automation_ui, command_ui, launch_form};
 pub use cagents_ui_review::{github_markdown, pull_request_review};
-pub use cagents_ui_work::{candidates_ui, work_ui, worktrees_ui};
+pub use cagents_ui_work::{candidates_ui, work_ui};
 
 // The widgets and views live in cagents-ui-kit, so that editing the
 // application does not recompile them. They keep their paths here, as

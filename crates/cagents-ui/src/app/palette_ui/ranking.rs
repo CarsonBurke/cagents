@@ -278,7 +278,6 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
             "saved chats",
         ],
         Message::Sidebar(SidebarAction::MarkAllRead) => &["mark read", "clear unread"],
-        Message::Sidebar(SidebarAction::OpenWork) => &["board", "work", "branches"],
         Message::Sidebar(SidebarAction::NewWorktree { .. }) => {
             &["worktree", "create worktree", "new checkout", "new branch"]
         }
@@ -345,9 +344,17 @@ fn command_names(command: Command) -> &'static [&'static str] {
         Command::OpenSettings => &["settings", "preferences", "options", "configuration"],
         Command::CycleWorkspace(crate::workspace::FocusDirection::Right) => &["next workspace"],
         Command::CycleWorkspace(crate::workspace::FocusDirection::Left) => &["previous workspace"],
-        Command::OpenWorktrees => &["worktrees", "checkouts"],
         Command::ToggleCheckouts => &["checkouts", "show checkouts", "hide checkouts"],
-        Command::OpenCandidates => &["candidates"],
+        Command::OpenCandidates => &[
+            "candidates",
+            "work",
+            "work board",
+            "board",
+            "worktrees",
+            "checkouts",
+            "branches",
+            "pull requests",
+        ],
         Command::EndChat => &["stop agent", "kill", "quit chat", "terminate"],
         Command::ReopenPane => &["reopen", "undo close", "restore pane"],
         Command::NewTerminal => &["terminal", "shell", "console", "command line"],

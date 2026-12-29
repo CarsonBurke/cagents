@@ -223,10 +223,10 @@ pub(super) fn card_kind_labels(kind: Option<&CardKind>) -> CardLabels {
             unavailable: "Bots unavailable",
         },
         Some(CardKind::Work) => CardLabels {
-            type_label: "Work",
-            icon: Icon::Board,
-            starting: "Loading the Work board…",
-            unavailable: "Work board unavailable",
+            type_label: "Candidates",
+            icon: Icon::DraftPullRequest,
+            starting: "Loading candidates…",
+            unavailable: "Candidates unavailable",
         },
         None => CardLabels {
             type_label: "Pane",

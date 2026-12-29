@@ -11,7 +11,10 @@ use uuid::Uuid;
 use super::Registry;
 use crate::{
     agent_execution::{Agent, Origin},
-    automations::{Automation, PromptScope, When, builtin, prompts::Decision},
+    automations::{
+        Automation, PromptScope, When, builtin,
+        prompts::{Decision, remote::Decider},
+    },
     chat::{self, asked::Asked},
     model::TerminalId,
 };
@@ -376,6 +379,42 @@ impl Registry {
         prompt_answerers_in(&self.db)
     }
 
+    /// The automations that can answer linked devices' prompts, on or not:
+    /// those answering every project's.
+    pub(crate) fn prompt_deciders(&self) -> Result<Vec<Decider>, String> {
+        let records: Vec<String> = self
+            .db
+            .prepare_cached(
+                "SELECT record FROM automations
+                 WHERE deleted_ms IS NULL
+                   AND json_type(record, '$.definition.permission_prompt') IS NOT NULL
+                 ORDER BY id",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| error.to_string())?;
+        // One that can't be read is an error, not one that is gone: what was
+        // chosen for it would be forgotten.
+        let mut deciders = Vec::new();
+        for record in records {
+            let automation: Automation =
+                serde_json::from_str(&record).map_err(|error| error.to_string())?;
+            if let When::PermissionPrompt {
+                scope: PromptScope::Everywhere,
+            } = automation.definition.when
+            {
+                deciders.push(Decider {
+                    automation: automation.id,
+                    name: automation.definition.name,
+                });
+            }
+        }
+        Ok(deciders)
+    }
+
     /// Every automation, removed or not, that has ever answered prompts: their
     /// agents' sessions are instructions, not the person's work.
     pub(crate) fn prompt_answering_automations(&self) -> Result<Vec<Uuid>, String> {
@@ -512,9 +551,11 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())
     }
 
-    /// What automations here decided within `retention_ms` of `now_ms`, newest
-    /// first, without what a linked computer's did, and whether every matching row could be read: false when one kept
-    /// can't be parsed.
+    /// What automations here decided about the prompts here within
+    /// `retention_ms` of `now_ms`, newest first, and whether every such row
+    /// could be read: false when one kept can't be parsed. Neither what a
+    /// linked computer's decided is there nor what waited on a linked device,
+    /// whose session IDs are its own to say.
     pub(crate) fn recent_prompt_decisions(
         &self,
         now_ms: u64,
@@ -526,7 +567,9 @@ impl Registry {
             .prepare_cached(
                 "SELECT record FROM automation_prompt_decisions
                  WHERE at_ms > ?1
-                     AND NOT (json_valid(record) AND json_type(record, '$.linked') IS NOT NULL)
+                     AND NOT (json_valid(record)
+                         AND (json_type(record, '$.linked') IS NOT NULL
+                             OR json_type(record, '$.device') IS NOT NULL))
                  ORDER BY at_ms DESC, id DESC",
             )
             .and_then(|mut statement| {
@@ -545,6 +588,7 @@ impl Registry {
     }
 
     /// Newest first, at most [`crate::automations::prompts::MAX_HISTORY`].
+    /// `session` is one here, never one a linked device named.
     pub(crate) fn prompt_decisions(
         &self,
         automation: Option<Uuid>,
@@ -556,7 +600,8 @@ impl Registry {
             .db
             .prepare_cached(
                 "SELECT record FROM automation_prompt_decisions
-                 WHERE (?1 IS NULL OR automation = ?1) AND (?2 IS NULL OR session = ?2)
+                 WHERE (?1 IS NULL OR automation = ?1) AND (?2 IS NULL OR session = ?2
+                     AND NOT (json_valid(record) AND json_type(record, '$.device') IS NOT NULL))
                  ORDER BY at_ms DESC, id DESC LIMIT ?3",
             )
             .and_then(|mut statement| {

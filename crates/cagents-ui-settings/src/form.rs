@@ -102,9 +102,6 @@ pub enum SettingsField {
     TerminalTheme,
     TerminalMinimumContrast,
     WorkStaleAfterDays,
-    /// Whether the window offers candidates, as
-    /// `AppSettings::candidates_enabled` reads it.
-    CandidatesEnabled,
     /// Whether a focused terminal keeps the keys shells use, as
     /// `AppSettings::terminal_keeps_shell_keys` reads it.
     TerminalKeepsShellKeys,
@@ -335,8 +332,8 @@ impl SettingsField {
             })
     }
 
-    /// Newer actions listed right after an older one they belong with,
-    /// rather than at the end of the table.
+    /// Actions listed right after the one they belong with, rather than where
+    /// the stored order has them.
     const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 11] = [
         (
             Self::ShortcutReviewPreviousChange,
@@ -355,7 +352,7 @@ impl SettingsField {
         ),
         (Self::ShortcutNewThread, Self::ShortcutQuickChat),
         (Self::ShortcutCyclePaneWidth, Self::ShortcutFitPanes),
-        (Self::ShortcutOpenWorktrees, Self::ShortcutOpenCandidates),
+        (Self::ShortcutOpenCandidates, Self::ShortcutOpenWorktrees),
         (Self::ShortcutNewTerminal, Self::ShortcutNewEditor),
         (
             Self::ShortcutToggleInspector,
@@ -385,7 +382,6 @@ impl SettingsField {
             Self::TerminalTheme => "Color theme",
             Self::TerminalMinimumContrast => "Make faint text readable",
             Self::WorkStaleAfterDays => "Call work stale after",
-            Self::CandidatesEnabled => "Candidates",
             Self::TerminalKeepsShellKeys => "Terminals keep the keys shells use",
             Self::TerminalFontSize => "Font size",
             Self::TerminalFontFamily => "Font",
@@ -438,8 +434,8 @@ impl SettingsField {
             Self::ShortcutAssignSlot8 => "Put in workspace slot 8",
             Self::ShortcutAssignSlot9 => "Put in workspace slot 9",
             Self::ShortcutOpenSettings => "Open settings",
-            Self::ShortcutOpenWorktrees => "Open worktrees",
-            Self::ShortcutOpenCandidates => "Open candidates",
+            Self::ShortcutOpenWorktrees => "Candidates, second shortcut",
+            Self::ShortcutOpenCandidates => "Candidates",
             Self::ShortcutEndChat => "End chat",
             Self::ShortcutNextDecision => "Next agent to look at",
             Self::ShortcutPreviousDecision => "Previous agent to look at",
@@ -561,7 +557,6 @@ impl SettingsField {
             | Self::ConfirmMultilinePaste => SettingsCategory::Terminal,
             Self::ResumeSessionsAfterReboot | Self::Confirm(_) => SettingsCategory::General,
             Self::WorkStaleAfterDays
-            | Self::CandidatesEnabled
             | Self::ManagedWorktreeDirectory
             | Self::DeleteFinishedWorktrees
             | Self::WorktreeSort
@@ -917,7 +912,6 @@ pub struct SettingsDraft {
     pub(crate) trust_projects_in_chats: bool,
     pub(crate) check_for_updates: bool,
     pub(crate) early_updates: bool,
-    pub(crate) candidates_enabled: bool,
     pub(crate) terminal_keeps_shell_keys: bool,
     pub(crate) focus_follows_mouse: bool,
     pub(crate) link_open_destination: LinkOpenDestination,
@@ -973,17 +967,13 @@ impl SettingsDraft {
 
     /// Whether the pane lists the shortcut `field`: not one the window does
     /// not offer either, as `settings::offers_shortcut_action` decides from
-    /// the draft's experiments and candidates.
+    /// the draft's experiments.
     pub(crate) fn offers_shortcut(&self, field: SettingsField) -> bool {
         SettingsField::SHORTCUTS
             .iter()
             .position(|shortcut| *shortcut == field)
             .is_none_or(|index| {
-                settings::offers_shortcut_action(
-                    index,
-                    |experiment| self.experiment(experiment),
-                    self.candidates_enabled,
-                )
+                settings::offers_shortcut_action(index, |experiment| self.experiment(experiment))
             })
     }
 
@@ -1110,7 +1100,6 @@ impl SettingsDraft {
             trust_projects_in_chats: settings.trust_projects_in_chats,
             check_for_updates: settings.check_for_updates,
             early_updates: settings.early_updates,
-            candidates_enabled: settings.candidates_enabled,
             terminal_keeps_shell_keys: settings.terminal_keeps_shell_keys,
             editor_syntax_theme: settings.editor_syntax_theme,
             focus_follows_mouse: settings.focus_follows_mouse,
@@ -1244,7 +1233,6 @@ impl SettingsDraft {
             }
             SettingsField::CheckForUpdates => self.check_for_updates = value == "true",
             SettingsField::EarlyUpdates => self.early_updates = value == "true",
-            SettingsField::CandidatesEnabled => self.candidates_enabled = value == "true",
             SettingsField::TerminalKeepsShellKeys => {
                 self.terminal_keeps_shell_keys = value == "true"
             }
@@ -1790,10 +1778,6 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.early_updates = enabled)
             .map_err(|_| "Choose whether to get nightly versions.".to_owned()),
-        SettingsField::CandidatesEnabled => value
-            .parse::<bool>()
-            .map(|enabled| next.set_candidates_enabled(enabled))
-            .map_err(|_| "Choose whether to show candidates.".to_owned()),
         SettingsField::TerminalKeepsShellKeys => value
             .parse::<bool>()
             .map(|keeps| next.terminal_keeps_shell_keys = keeps)

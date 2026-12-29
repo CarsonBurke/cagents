@@ -4159,6 +4159,17 @@ impl ControlClient {
         Ok(reply.map(|crate::terminal_ipc::named::DevicePromptsReply(reply)| reply))
     }
 
+    /// Reads or chooses the linked devices whose prompts an automation here
+    /// answers; `None` from a daemon that predates it.
+    pub fn prompt_devices(
+        &mut self,
+        request: crate::automations::prompts::devices::Request,
+    ) -> Result<Option<crate::automations::prompts::devices::Reply>, ControlError> {
+        let request = crate::terminal_ipc::named::PromptDevices(request);
+        let reply = self.request_named(request)?;
+        Ok(reply.map(|crate::terminal_ipc::named::PromptDevicesReply(reply)| reply))
+    }
+
     /// Reads this daemon's current mail-relay state for each linked device
     /// whose agents are allowed, or `None` when the daemon predates the query.
     pub fn device_relay_statuses(

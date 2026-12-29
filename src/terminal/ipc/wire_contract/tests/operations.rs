@@ -80,6 +80,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         PhoneWatching,
         PrepareTerminalTranscript,
         PresentNotices,
+        PromptDevices,
         RecoverTerminal,
         RemoveAgentName,
         ReopenObservedProject,

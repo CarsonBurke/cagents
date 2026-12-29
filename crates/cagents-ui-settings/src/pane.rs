@@ -1369,7 +1369,7 @@ vec![settings_group("", "", fields),            settings_group(
                 settings_group(
                     "Work",
                     "",
-                    vec![
+                    std::iter::once(
                         match context.device.zip(context.device_stale_after_days) {
                             Some((device, days)) => stale_after.set_elsewhere(format!(
                                 "{days} {}. {}",
@@ -1378,14 +1378,7 @@ vec![settings_group("", "", fields),            settings_group(
                             )),
                             None => daemon_setting(stale_after, context.device),
                         },
-                        toggle(
-                            SettingsField::CandidatesEnabled,
-                            "Your open pull requests and unfinished branches, in one list.",
-                            draft.candidates_enabled,
-                        )
-                        .keywords("show candidates candidates_enabled draft review"),
-                    ]
-                    .into_iter()
+                    )
                     // Only Linux can say that no other program uses a folder.
                     .chain(cfg!(target_os = "linux").then(|| {
                         daemon_setting(
@@ -2982,6 +2975,8 @@ fn former_shortcut_words(field: SettingsField) -> &'static str {
         SettingsField::ShortcutOpenProject => "new project add project",
         SettingsField::ShortcutPreviousWorkspace => "previous workspace",
         SettingsField::ShortcutNextWorkspace => "next workspace",
+        SettingsField::ShortcutOpenCandidates => "open candidates",
+        SettingsField::ShortcutOpenWorktrees => "open worktrees",
         _ => "",
     }
 }
@@ -4142,32 +4137,31 @@ mod keyboard_table_tests {
         }
     }
 
-    /// Projects always offers the candidates toggle, on by default; Keyboard
-    /// lists their shortcut only while they are on, as the window offers it.
+    /// Candidates has two shortcuts, each a row whose keys can be changed or
+    /// removed, one under the other.
     #[test]
-    fn the_candidates_shortcut_waits_for_candidates() {
-        let mut settings = AppSettings::default();
-        for enabled in [true, false] {
-            settings.set_candidates_enabled(enabled);
-            let names = |category| {
-                announced_from(&settings, category, "", DictationSettings::default())
-                    .into_iter()
-                    .map(|control| control.name)
-                    .collect::<Vec<_>>()
-            };
-            let projects = names(SettingsCategory::Projects);
-            assert!(
-                projects.iter().any(|name| name.contains("Candidates")),
-                "{projects:#?}"
-            );
-            let keyboard = names(SettingsCategory::Keyboard);
-            assert_eq!(
-                keyboard.iter().any(|name| name.contains("Open candidates")),
-                enabled,
-                "candidates {enabled}: {keyboard:#?}"
-            );
-            assert!(keyboard.iter().any(|name| name.contains("Open worktrees")));
-        }
+    fn both_candidates_shortcuts_are_listed_together() {
+        let names = announced(SettingsCategory::Keyboard, "", DictationSettings::default())
+            .into_iter()
+            .map(|control| control.name)
+            .collect::<Vec<_>>();
+        let second = names
+            .iter()
+            .position(|name| name.contains("Candidates, second shortcut"))
+            .unwrap_or_else(|| panic!("{names:#?}"));
+        let first = names
+            .iter()
+            .position(|name| {
+                name.contains("Candidates") && !name.contains("Candidates, second shortcut")
+            })
+            .unwrap_or_else(|| panic!("{names:#?}"));
+        assert!(first < second, "{names:#?}");
+        let listed = SettingsField::shortcuts_in_display_order().collect::<Vec<_>>();
+        let at = listed
+            .iter()
+            .position(|field| *field == SettingsField::ShortcutOpenCandidates)
+            .unwrap();
+        assert_eq!(listed[at + 1], SettingsField::ShortcutOpenWorktrees);
     }
 
     /// Someone who knows a row by its older name still finds it.
@@ -4180,6 +4174,7 @@ mod keyboard_table_tests {
             ("Don't ask", "Choose chat permissions"),
             ("don’t ask", "Choose chat permissions"),
             ("dontAsk", "Choose chat permissions"),
+            ("open worktrees", "Candidates, second shortcut"),
         ] {
             let controls = announced(
                 SettingsCategory::Keyboard,
@@ -4371,7 +4366,6 @@ mod keyboard_table_tests {
             (SettingsCategory::Projects, "credit_cagents_in_commits", 1),
             (SettingsCategory::Projects, "send_problems_back", 1),
             // The window reads these itself.
-            (SettingsCategory::Projects, "candidates_enabled", 0),
             (SettingsCategory::Projects, "worktree_sort", 0),
         ] {
             let shown = |device| {
@@ -4582,7 +4576,6 @@ mod keyboard_table_tests {
                 SettingsField::CreditCagentsInCommits,
             ),
             ("Stale after (days)", SettingsField::WorkStaleAfterDays),
-            ("Show candidates", SettingsField::CandidatesEnabled),
             ("Confirmations", confirm(Confirmation::DeleteChannel)),
             (
                 "Confirm closing a working chat",

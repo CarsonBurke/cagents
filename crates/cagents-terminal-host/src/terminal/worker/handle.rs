@@ -1692,7 +1692,7 @@ impl TerminalHandle {
             .exited_within(Duration::ZERO)
             .map_err(|error| format!("observe child exit: {error}"))
             .and_then(|exited| {
-                if !exited || child.has_live_pinned_family() {
+                if !exited || child.awaits_left_by_close() {
                     Ok(SessionStatus::Live)
                 } else {
                     close_processes::session_status(child.pid(), child.reaper(), deadline)
@@ -1738,6 +1738,7 @@ impl TerminalHandle {
                     };
                     match family.left_running(Instant::now()) {
                         Ok(processes) if !processes.is_empty() => {
+                            child.record_left_by_close(family.pinned_jobs());
                             return TerminalCloseResult::Unconfirmed {
                                 reason: close_processes::left_reason(&processes),
                                 processes,

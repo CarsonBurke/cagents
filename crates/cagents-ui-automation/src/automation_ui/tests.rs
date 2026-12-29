@@ -9789,6 +9789,7 @@ fn reviewing(decisions: Vec<Decision>) -> State {
 
 fn decision(outcome: Outcome, summary: &str, reason: &str) -> Decision {
     Decision {
+        device: None,
         id: Uuid::new_v4(),
         session: crate::model::TerminalId::new(),
         request_id: "request".into(),

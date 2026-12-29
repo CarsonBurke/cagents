@@ -346,7 +346,7 @@ fn worktree_panel<'a>(
                 .height(Length::Fill)
                 .into(),
             crate::design::horizontal_rule(),
-            footer(false, modal_open),
+            footer(modal_open),
         ])
         .width(Length::Fill)
         .height(Length::Fill)

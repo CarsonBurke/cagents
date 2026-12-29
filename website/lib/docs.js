@@ -212,7 +212,7 @@ export const DOC_GROUPS = [
         title: "Work board",
         file: "user-guide.md",
         lead: true,
-        sections: ["Work board", "A chat's work"],
+        sections: ["Work board", "Candidates", "A chat's work"],
         summary: "Every branch, worktree and pull request in progress, and what each chat worked on.",
         search: {
           title: "Work board: branches and pull requests in progress",

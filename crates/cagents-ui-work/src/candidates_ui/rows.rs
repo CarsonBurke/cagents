@@ -37,6 +37,9 @@ pub struct Row {
     /// Whether other work in its project goes by the same words, so that
     /// only its branch tells it apart.
     pub namesake: bool,
+    /// Whether it is what was left on the branch that work lands on, in the
+    /// project's own checkout.
+    pub default_branch: bool,
     /// Whether it has an open pull request, rather than being only here.
     pub pull_request: bool,
     /// Whether there is nothing in it to go through, and it is listed only
@@ -177,9 +180,10 @@ pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>
             ItemKey::Worktree(_) => None,
         };
         carded.extend(filed);
-        let is_candidate = projects
-            .get(item.project.as_path())
-            .is_some_and(|project| item.is_candidate(project));
+        let project = projects.get(item.project.as_path());
+        let is_candidate = project.is_some_and(|project| {
+            item.is_candidate(project) || item.is_left_in_main_checkout(project)
+        });
         let filed_work = filed.map(|filed| &candidates[filed]);
         let no_work = !listed(item, is_candidate, filed_work);
         let dismissed = filed_work.is_some_and(|filed| filed.state == CandidateState::Discarded);
@@ -203,6 +207,21 @@ pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>
                 fold => fold,
             };
             row.size = Size::default();
+        } else if let Some(branch) = &item.branch
+            && !row.pull_request
+            && project.is_some_and(|project| {
+                project.is_default_branch(branch)
+                    // With no default branch known, the main checkout is on
+                    // what everything else started from.
+                    || project.base.is_none()
+                        && filed.is_none()
+                        && item.worktree.as_ref().is_some_and(|tree| tree.primary)
+            })
+        {
+            // What an agent there or its first commit is about isn't what the
+            // branch is.
+            row.default_branch = true;
+            row.title.clone_from(branch);
         }
         rows.push(row);
     }
@@ -286,25 +305,26 @@ pub fn has_linked_worktree(item: &Item) -> bool {
 pub fn finished_because(item: &Item) -> Option<String> {
     if let Some(pull_request) = &item.pull_request {
         let number = pull_request.number;
-        let uncommitted = item.dirty.as_ref().map_or(0, |dirty| dirty.paths);
         return match pull_request.state {
-            PullRequestState::Merged if uncommitted > 0 => Some(format!(
-                "Merged as #{number}, but for {}",
-                crate::ui_controls::uncommitted_label(u64::from(uncommitted), "")
-            )),
-            PullRequestState::Merged => Some(format!("Merged as #{number}")),
-            PullRequestState::Closed => Some(format!("Pull request #{number} was closed")),
+            PullRequestState::Merged => Some(match uncommitted(item) {
+                Some(uncommitted) => format!("Merged as #{number}, but for {uncommitted}"),
+                None => format!("Merged as #{number}"),
+            }),
+            PullRequestState::Closed => Some(match uncommitted(item) {
+                Some(uncommitted) => {
+                    format!("Pull request #{number} was closed, with {uncommitted} left")
+                }
+                None => format!("Pull request #{number} was closed"),
+            }),
             PullRequestState::Open => None,
         };
     }
-    let changeless = item
-        .comparison
-        .as_ref()
-        .is_some_and(|comparison| comparison.ahead == 0)
-        && item.dirty.as_ref().is_some_and(|dirty| dirty.paths == 0);
+    if let Some(uncommitted) = only_uncommitted(item) {
+        return Some(uncommitted);
+    }
     // An agent that is still there may yet begin.
     let agent = item.sessions.iter().any(|session| session.is_agent());
-    changeless.then(|| {
+    has_nothing_to_read(item).then(|| {
         if agent {
             "No changes yet"
         } else {
@@ -314,11 +334,45 @@ pub fn finished_because(item: &Item) -> Option<String> {
     })
 }
 
+/// What there is of a branch without commits of its own: its changes that
+/// nobody committed.
+pub fn only_uncommitted(item: &Item) -> Option<String> {
+    let commits = (item.comparison.as_ref()).is_some_and(|comparison| comparison.ahead > 0);
+    uncommitted(item).filter(|_| !commits)
+}
+
+/// What was left on the branch that work lands on: commits nobody pushed, and
+/// changes nobody committed.
+pub fn left_on_default_branch(item: &Item) -> String {
+    let commits = (item.comparison.as_ref())
+        .filter(|comparison| comparison.ahead > 0)
+        .and_then(crate::work_ui::ahead_and_behind);
+    (commits.into_iter().chain(uncommitted(item)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn uncommitted(item: &Item) -> Option<String> {
+    let paths = (item.dirty.as_ref()).map_or(0, |dirty| dirty.paths);
+    (paths > 0).then(|| crate::ui_controls::uncommitted_label(u64::from(paths), ""))
+}
+
+/// Whether `item` is a branch that differs in nothing from the one it left.
+pub fn has_nothing_to_read(item: &Item) -> bool {
+    item.pull_request.is_none()
+        && (item.comparison.as_ref()).is_some_and(|comparison| comparison.ahead == 0)
+        && item.dirty.as_ref().is_some_and(|dirty| dirty.paths == 0)
+}
+
 /// What GitHub says became of the pull request of a branch that is still work
 /// to go through. Nothing told that a merged one has the branch's last commit:
-/// it lacks it, or Git here doesn't have the one that was merged.
+/// it lacks it, or Git here doesn't have the one that was merged. One that has
+/// it leaves only what isn't committed.
 pub fn earlier_pull_request(item: &Item) -> Option<String> {
     let pull_request = item.pull_request.as_ref()?;
+    if pull_request.contains_local_head {
+        return finished_because(item);
+    }
     let number = pull_request.number;
     match pull_request.state {
         PullRequestState::Merged => Some(format!(
@@ -375,6 +429,7 @@ fn of_item(
         filed: filed.map(|(index, _)| index),
         title,
         namesake: false,
+        default_branch: false,
         pull_request,
         only_agent: false,
         fold: (item.column == Column::Stale).then_some(Fold::Old),
@@ -400,6 +455,7 @@ fn of_candidate(
         filed: Some(index),
         title: candidate.title.clone(),
         namesake: false,
+        default_branch: false,
         pull_request: false,
         only_agent: false,
         fold: (candidate.updated_ms < old_before).then_some(Fold::Old),
@@ -757,7 +813,8 @@ pub fn lines(listing: &Listing, unfolds: impl Fn(Fold) -> bool) -> Vec<Line> {
 }
 
 /// How many rows each of the header's choices would show, within the project
-/// chosen, before the others narrow them.
+/// chosen, before the others narrow them. A row that only holds its place, as
+/// one whose agent just ended its turn, counts to the choices made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     pub all: usize,
@@ -768,15 +825,18 @@ pub struct Counts {
 }
 
 impl Counts {
-    pub fn of(rows: &[Row], filter: &Filter) -> Self {
+    pub fn of(rows: &[Row], filter: &Filter, listing: &Listing) -> Self {
         let mut counts = Self::default();
-        for row in rows
-            .iter()
-            .filter(|row| row.fold.is_none() && filter.has_project(row))
-        {
+        let listed: HashSet<usize> = listing.recent().collect();
+        for (index, row) in rows.iter().enumerate() {
+            let held = listed.contains(&index);
+            if !filter.has_project(row) || !(row.fold.is_none() || held) {
+                continue;
+            }
             counts.all += 1;
-            counts.worked_on += usize::from(row.worked_on);
-            let of_kind = |kind| usize::from(is_of_kind(row, kind));
+            counts.worked_on += usize::from(row.worked_on || (held && filter.worked_on));
+            let of_kind =
+                |kind| usize::from(is_of_kind(row, kind) || (held && filter.pull_requests == kind));
             counts.local += of_kind(PullRequestFilter::Without);
             counts.open += of_kind(PullRequestFilter::With);
         }
@@ -876,6 +936,7 @@ mod tests {
         });
         let mut on_main = branch("atlas", "main", "On main", 1);
         on_main.worktree.as_mut().unwrap().primary = true;
+        on_main.comparison.as_mut().unwrap().ahead = 0;
         let mut remote = branch("atlas", "feat/remote", "Remote", 1);
         remote.worktree = None;
         remote.comparison = None;
@@ -975,7 +1036,7 @@ mod tests {
         );
         assert_eq!(branches.finds(&rows), 1);
         assert_eq!(
-            Counts::of(&rows, &branches),
+            Counts::of(&rows, &branches, &listing),
             Counts {
                 all: 1,
                 worked_on: 1,
@@ -1266,6 +1327,17 @@ mod tests {
         let now = rows(&ended, &[], &[]);
         let held = Listing::of(&now, &ended, &filter, Some(&standing));
         assert_eq!(listed(&now, &held).0, before);
+        assert_eq!(Counts::of(&now, &filter, &held).all, 3);
+        // It counts to the choices it stands under, and no others.
+        let open = Filter {
+            pull_requests: PullRequestFilter::With,
+            worked_on: true,
+            ..Filter::default()
+        };
+        let stood = Listing::of(&was, &at_work, &open, None).standing(&was);
+        let under_open = Listing::of(&now, &ended, &open, Some(&stood));
+        let counts = Counts::of(&now, &open, &under_open);
+        assert_eq!((counts.worked_on, counts.open), (1, 1));
         assert!(held.finished.is_empty());
         // And through the turns after it.
         let again = Listing::of(&now, &ended, &filter, Some(&held.standing(&now)));
@@ -1357,7 +1429,7 @@ mod tests {
         assert_eq!(local.finds(&rows), 0);
         assert_eq!(query("labels").finds(&rows), 1);
         assert_eq!(
-            Counts::of(&rows, &local),
+            Counts::of(&rows, &local, &Listing::of(&rows, &board, &local, None)),
             Counts {
                 all: 2,
                 worked_on: 1,

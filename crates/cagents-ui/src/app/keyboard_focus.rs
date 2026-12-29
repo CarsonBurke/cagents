@@ -1038,9 +1038,6 @@ impl Cagents {
         !crate::interaction::pointer_pressed_last()
             && self.candidates_row_for_keys(card).is_none()
             && match self.cards.get(&card) {
-                Some(CardRuntime::Work) => {
-                    !(self.candidates_enabled() && self.work_ui.shows_candidates())
-                }
                 // One of the candidates waits for its comment box.
                 // A branch of theirs is stepped from and scrolled.
                 Some(CardRuntime::PullRequests(pane)) => {
@@ -1997,7 +1994,6 @@ impl Cagents {
             && let Some(card) = self.workspace.focused()
             && !self.pane_content_inputs_blocked(card)
             && matches!(self.cards.get(&card), Some(CardRuntime::Work))
-            && self.work_ui.shows_candidates()
             && let Some(action) = self.candidates_ui.key(&event)
         {
             return (self.update_candidates_ui(action), Projection::Full);
