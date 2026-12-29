@@ -8,7 +8,7 @@
 //! the daemon then closes that connection.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
@@ -29,6 +29,8 @@ use crate::{
     },
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
+
+pub(in crate::host) mod chosen;
 
 /// Each peer capability begins with this, so it can never be mistaken for a
 /// session's own, which is a bare UUID.
@@ -597,6 +599,10 @@ struct Store {
     links: Vec<StoredLink>,
     #[serde(default)]
     peers: Vec<StoredPeer>,
+    /// The automations here that answer the prompts of every device a person
+    /// links.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    every_device: BTreeSet<uuid::Uuid>,
 }
 
 /// A device this computer linked to.
@@ -608,9 +614,29 @@ struct StoredLink {
     key: StoredKey,
     agents_allowed: bool,
     linked_at: u64,
+    /// Whose prompts are answered from here.
+    #[serde(default, skip_serializing_if = "chosen::Prompts::is_empty")]
+    prompts: chosen::Prompts,
 }
 
 impl StoredLink {
+    /// Signs `nonce` by the link `expected` alone.
+    fn sign(
+        &self,
+        expected: LinkId,
+        nonce: &[u8; SECRET_BYTES],
+    ) -> Result<SignedRelay, ProtocolError> {
+        let id = self.id();
+        if expected != id {
+            return Err(denied(format!("{} was linked again", self.device)));
+        }
+        Ok(SignedRelay {
+            link: id,
+            peer: self.peer,
+            proof: crate::device_trust::relay_proof(&self.key.0, nonce, self.peer),
+        })
+    }
+
     fn id(&self) -> LinkId {
         LinkId::of(self.peer, &self.key.0)
     }
@@ -738,6 +764,7 @@ impl Store {
                     key: StoredKey(key),
                     agents_allowed,
                     linked_at: now(),
+                    prompts: chosen::Prompts::default(),
                 });
                 self.links.sort_by(|a, b| a.device.cmp(&b.device));
                 (Reply::Saved { replaced }, true)
@@ -864,6 +891,7 @@ pub(in crate::host) fn process_with(
     }
     if relinked {
         super::agent_execution::mailbox::links_changed(host);
+        super::automations::prompts::devices_changed(host);
     }
     Ok(reply)
 }
@@ -1169,16 +1197,7 @@ pub(crate) fn sign_relay(
     let path = store_path().map_err(store_failed)?;
     let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
     let store = Store::load(&path).map_err(store_failed)?;
-    let link = store.allowed(device)?;
-    let id = link.id();
-    if expected != id {
-        return Err(denied(format!("{device} was linked again")));
-    }
-    Ok(SignedRelay {
-        link: id,
-        peer: link.peer,
-        proof: crate::device_trust::relay_proof(&link.key.0, nonce, link.peer),
-    })
+    store.allowed(device)?.sign(expected, nonce)
 }
 
 /// Each link that allows sessions here to use its device, by the device.

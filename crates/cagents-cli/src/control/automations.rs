@@ -600,9 +600,14 @@ fn decisions_human(decisions: &[cagents::automations::prompts::Decision]) -> Str
     decisions
         .iter()
         .map(|decision| {
+            // The session's ID means nothing here if it is on another device.
+            let place = decision.device.as_deref().map_or_else(
+                || decision.session.to_string(),
+                |device| format!("on {}", cagents::hidden_text::shown_line(device)),
+            );
             let mut line = format!(
                 "{} {} {}: {}",
-                decision.session,
+                place,
                 decision.outcome.label(),
                 hidden_text::shown_line(decision.asked()),
                 hidden_text::shown_line(&decision.reason)
@@ -730,7 +735,13 @@ fn status_human(entry: &cagents::automations::Summary, now_ms: u64) -> String {
             ));
         }
     }
-    parts.join(" · ")
+    cell(&parts.join(" · "))
+}
+
+/// `text` as one cell of a table, where a line break is a space and what else
+/// would hide in it is written out.
+fn cell(text: &str) -> String {
+    hidden_text::shown_line(&super::format::plain(text)).into_owned()
 }
 
 /// `entries`, then, where they fill the `page` that `again` asked for, how
@@ -816,7 +827,7 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                     cagents::hidden_text::shown_line(&run.name).into_owned(),
                     run.state_label().into(),
                     super::format::relative_time(run.created_ms, now_ms),
-                    detail,
+                    cell(&detail),
                 ]
             })
             .collect(),
@@ -850,10 +861,13 @@ fn trigger_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
             }
             _ => "Started by hand".into(),
         },
-        Trigger::PermissionPrompts { prompts, .. } => format!(
-            "{prompts} permission prompt{}",
-            if *prompts == 1 { "" } else { "s" }
-        ),
+        Trigger::PermissionPrompts { prompts, .. } => {
+            let plural = if *prompts == 1 { "" } else { "s" };
+            let place = firing.asked_by().map_or_else(String::new, |device| {
+                format!(" on {}", super::format::plain(device))
+            });
+            format!("{prompts} permission prompt{plural}{place}")
+        }
         Trigger::PullRequestMerged {
             repository, number, ..
         } => format!("{}#{number} merged", super::format::plain(repository)),
@@ -1475,6 +1489,7 @@ mod tests {
         use cagents::automations::prompts::{Decision, Outcome};
         let decision = Decision {
             id: Uuid::from_u128(1),
+            device: None,
             session: cagents::model::TerminalId::new(),
             request_id: "r1".into(),
             prompt: "Run\nthis".into(),
@@ -1490,6 +1505,7 @@ mod tests {
         let human = decisions_human(&[decision]);
         assert_eq!(human.lines().count(), 1, "{human}");
         assert!(!human.chars().any(hidden_text::is_hidden), "{human}");
+        assert_eq!(cell("two\nlines\u{202e}"), "two lines\\u{202e}");
         assert_eq!(recorded("two\nlines\u{1b}[2K"), "two\nlines\\u{1b}[2K");
     }
 

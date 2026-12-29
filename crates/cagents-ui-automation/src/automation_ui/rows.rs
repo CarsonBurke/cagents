@@ -395,6 +395,11 @@ pub(super) fn started_by(firing: &Firing) -> String {
         (Trigger::Manual { .. }, Some(source)) if !source.trim().is_empty() => {
             format!("Triggered ({})", crate::hidden_text::shown_line(source))
         }
+        (trigger @ Trigger::PermissionPrompts { .. }, Some(device)) => format!(
+            "{} on {}",
+            event_label(trigger),
+            crate::hidden_text::shown_line(device)
+        ),
         (trigger, _) => event_label(trigger),
     }
 }

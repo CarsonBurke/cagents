@@ -5,8 +5,8 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    Registry, agent_over_stored, automation_chat_detached, decode, keep_channel, open_launch,
-    read_automation, read_definition, read_firing, settle_item, steward_queue, still_current,
+    Registry, agent_over_stored, automation_chat_detached, decode, firing_definition, keep_channel,
+    open_launch, read_automation, read_firing, settle_item, steward_queue, still_current,
     work_target, write_automation, write_firing,
 };
 use crate::{
@@ -171,7 +171,7 @@ impl Registry {
         if !automation.holds(firing.id) || automation_chat_detached(&tx, id)? {
             return Ok(None);
         }
-        let definition = read_definition(&tx, automation.id, firing.revision)?;
+        let definition = firing_definition(&tx, &firing)?;
         // Where the work of its item is gone, starting it says so.
         let Ok(elsewhere) = steward_queue::work_of(&tx, &firing)?
             .as_ref()

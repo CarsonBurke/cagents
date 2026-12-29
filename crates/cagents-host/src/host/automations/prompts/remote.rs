@@ -411,7 +411,7 @@ impl<'a> Asker<'a> {
             }
             Err(Undescribed::MovedOn(error)) => {
                 tracing::debug!(%error, session = %key.0, "a prompt's session moved on");
-                self.leave_for_person(registry, &key, &request, Some(MOVED_ON))?;
+                self.leave(registry, &place.1, Some(MOVED_ON.into()))?;
                 return Ok(Reply::Gone);
             }
         };
@@ -419,7 +419,7 @@ impl<'a> Asker<'a> {
         let look = Look { id, context };
         if serde_json::to_vec(&look).map_err(internal)?.len() > self.look_bytes {
             let why = "It is too long to send to another computer";
-            self.leave_for_person(registry, &key, &request, Some(why))?;
+            self.leave(registry, &place.1, Some(why.into()))?;
             return Ok(Reply::Gone);
         }
         // Reading the session can take a while, and a stop meanwhile was
@@ -637,10 +637,18 @@ impl<'a> Asker<'a> {
         named: &Named,
         why: Option<String>,
     ) -> Result<Reply, ProtocolError> {
-        if let Some((key, request)) = self.offered(registry, named)? {
-            self.leave_for_person(registry, &key, &request, why.as_deref())?;
-        }
-        Ok(Reply::Left)
+        // As an answer is, so that one sent several times is recorded once, and
+        // one that finds the prompt answered isn't.
+        let offers = self.host.services().prompt_offers();
+        offers.one_at_a_time(named, || {
+            if !self.is_allowed()? {
+                return Ok(Reply::NotAllowed);
+            }
+            if let Some((key, request)) = self.offered(registry, named)? {
+                self.leave_for_person(registry, &key, &request, why.as_deref())?;
+            }
+            Ok(Reply::Left)
+        })
     }
 
     fn leave_for_person(
