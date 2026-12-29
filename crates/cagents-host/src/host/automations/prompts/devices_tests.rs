@@ -414,7 +414,7 @@ fn nothing_is_sent_once_it_is_off_here_or_stopped_there() {
     device.allowed = false;
     assert!(matches!(
         deciding.deliver(&mut device),
-        Err(End::Stopped { automation }) if automation == PERMISSION_REVIEWER_ID
+        Err(End::Stopped(automations)) if automations == [PERMISSION_REVIEWER_ID]
     ));
     assert!(device.answers.is_empty());
 }

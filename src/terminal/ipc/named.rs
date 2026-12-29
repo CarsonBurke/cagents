@@ -2799,7 +2799,7 @@ mod tests {
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
         // a field added later must be one an older peer can go without.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wire-formats/capabilities/device.prompts.v1.json");
+            .join("tests/fixtures/wire-formats/capabilities/device.prompts.v2.json");
         let id = uuid::Uuid::from_u128;
         let by = id(3);
         let request = crate::chat::Request {
@@ -2847,6 +2847,7 @@ mod tests {
                 deciders: vec![Decider {
                     automation: by,
                     name: "Permission reviewer".into(),
+                    choice: id(6),
                 }],
             },
             Request::Watch {
@@ -2883,6 +2884,7 @@ mod tests {
         });
         let replies = vec![
             Reply::Set,
+            Reply::Stopped(vec![by]),
             Reply::NotAllowed,
             waiting.clone(),
             Reply::Unchanged,

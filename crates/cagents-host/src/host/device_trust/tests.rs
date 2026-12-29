@@ -251,6 +251,7 @@ fn whom_a_person_let_answer_prompts_is_forgotten_rather_than_guessed() {
     let decider = Decider {
         automation: uuid::Uuid::from_u128(3),
         name: "Permission reviewer".into(),
+        choice: uuid::Uuid::from_u128(4),
     };
     let allow = || {
         let mut store = Store::load(&path).unwrap();

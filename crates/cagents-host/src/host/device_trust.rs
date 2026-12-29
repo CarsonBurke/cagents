@@ -38,6 +38,8 @@ const CAPABILITY_PREFIX: &str = "peer-";
 const MAX_LINKS: usize = 64;
 const MAX_PEERS: usize = 64;
 const MAX_LABEL_CHARS: usize = 64;
+/// How many ended choices of one linked computer are kept.
+const MAX_ENDED: usize = 64;
 /// What a linked computer is called where its link's label can't be read.
 const ANOTHER_COMPUTER: &str = "another computer";
 
@@ -654,6 +656,37 @@ struct StoredPeer {
     /// leaves it out when it next writes the store.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prompt_deciders: Vec<Decider>,
+    /// Those that no longer do, the latest last, each by the choice that ended.
+    /// Its computer may still ask for it, not knowing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prompt_deciders_ended: Vec<Decider>,
+}
+
+impl StoredPeer {
+    /// Those of `deciders` whose choice already ended here.
+    fn ended(&self, deciders: &[Decider]) -> Vec<uuid::Uuid> {
+        let ended = deciders
+            .iter()
+            .filter(|decider| holds(&self.prompt_deciders_ended, decider));
+        ended.map(|decider| decider.automation).collect()
+    }
+
+    /// Lets exactly `deciders` answer the prompts here, and keeps which choices
+    /// that ends.
+    fn let_answer(&mut self, deciders: Vec<Decider>) {
+        let mut before = std::mem::replace(&mut self.prompt_deciders, deciders);
+        before.retain(|decider| !holds(&self.prompt_deciders, decider));
+        self.prompt_deciders_ended.append(&mut before);
+        // The oldest are of requests long gone.
+        let over = self.prompt_deciders_ended.len().saturating_sub(MAX_ENDED);
+        self.prompt_deciders_ended.drain(..over);
+    }
+}
+
+/// Whether the choice `decider` stands for is one of `deciders`.
+fn holds(deciders: &[Decider], decider: &Decider) -> bool {
+    let mut deciders = deciders.iter();
+    deciders.any(|of| (of.automation, of.choice) == (decider.automation, decider.choice))
 }
 
 /// A key written as hexadecimal.
@@ -793,6 +826,12 @@ impl Store {
                     .filter(|character| !character.is_control())
                     .take(MAX_LABEL_CHARS)
                     .collect();
+                // Linking it again ends what was chosen before, for good.
+                let mut before = self.peers.iter_mut();
+                let ended = before.find(|stored| stored.peer == peer).map(|stored| {
+                    stored.let_answer(Vec::new());
+                    std::mem::take(&mut stored.prompt_deciders_ended)
+                });
                 self.peers.retain(|stored| stored.peer != peer);
                 if self.peers.len() >= MAX_PEERS {
                     return Err(format!(
@@ -805,6 +844,7 @@ impl Store {
                     key: StoredKey(key),
                     linked_at: now(),
                     prompt_deciders: Vec::new(),
+                    prompt_deciders_ended: ended.unwrap_or_default(),
                 });
                 (Reply::Registered, true)
             }
@@ -1124,6 +1164,19 @@ pub(in crate::host) fn prompts_decided_elsewhere() -> Result<bool, ProtocolError
         .any(|stored| !stored.prompt_deciders.is_empty()))
 }
 
+/// Those of `deciders` whose choice already ended here, so that only another
+/// lets them answer again.
+pub(in crate::host) fn ended_deciders(
+    peer: uuid::Uuid,
+    deciders: &[Decider],
+) -> Result<Vec<uuid::Uuid>, ProtocolError> {
+    let store = read()?;
+    Ok(store
+        .peer(peer)
+        .map(|stored| stored.ended(deciders))
+        .unwrap_or_default())
+}
+
 /// Records that `peer` may answer the prompts here with exactly `deciders`,
 /// as the person asked. Only a linked computer can be allowed; any other
 /// already may not.
@@ -1144,7 +1197,7 @@ pub(in crate::host) fn set_prompt_deciders(
     if stored.prompt_deciders == deciders {
         return Ok(());
     }
-    stored.prompt_deciders = deciders;
+    stored.let_answer(deciders);
     store.save(&path).map_err(store_failed)
 }
 
