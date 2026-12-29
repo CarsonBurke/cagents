@@ -13049,6 +13049,26 @@ fn a_mode_read_before_another_was_chosen_never_takes_its_place() {
     }
 }
 
+/// The process can take the mode a person chose here and go on to a narrower one
+/// before anything looks at it.
+#[test]
+fn a_narrower_mode_right_after_a_choice_is_not_undone() {
+    if isolated("host::agent_execution::continuation::tests::a_narrower_mode_right_after_a_choice_is_not_undone").is_some() {
+        return;
+    }
+    let chat = Limited::worked();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    changes_mode(&handle, "acceptEdits");
+    chat.choose_mode_unadmitted("manual");
+    changes_mode(&handle, "plan");
+    assert_eq!(owed_mode(&chat.host, id, &handle), None);
+    let name = place(&chat.host, id).unwrap().name;
+    let modes = chat.host.services().owed_modes();
+    assert_eq!(modes.kept(&name).as_deref(), Some("plan"));
+    assert_eq!(chat.modes_given(), ["acceptEdits", "manual", "plan"]);
+}
+
 /// The process changes to `mode` by itself, as from a terminal that shares it.
 fn changes_mode(process: &runtime::Handle, mode: &str) {
     process
