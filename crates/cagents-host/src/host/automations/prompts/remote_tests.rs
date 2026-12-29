@@ -1092,6 +1092,30 @@ fn a_stop_waits_for_an_answer_being_handed_over() {
     assert_eq!(offers.handing.lock().unwrap().len(), 1);
 }
 
+/// It doesn't know what the one before was still handing over.
+#[test]
+fn a_stop_in_a_new_daemon_waits_for_the_answers_of_the_one_before() {
+    let (within, peer) = (Duration::from_secs(1), Uuid::new_v4());
+    let waited = |started: Instant, stuck: bool| {
+        let offers = Offers::default();
+        offers.started.set(started).unwrap();
+        if stuck {
+            offers.handing.lock().unwrap().insert(peer, 1);
+        }
+        let asked = Instant::now();
+        offers.until_handed_over(peer, within);
+        asked.elapsed()
+    };
+    let now = Instant::now();
+    waited(now, false);
+    assert!(now.elapsed() >= within);
+    // One that has run for longer waits for nothing.
+    assert!(waited(now - within * 10, false) < within);
+    // One of its own that is stuck is waited for in the same time.
+    let both = waited(Instant::now(), true);
+    assert!(both >= within && both < within * 2, "{both:?}");
+}
+
 /// The person can stop it at any moment, and each part looks again before it
 /// tells the computer anything or answers for it.
 #[test]

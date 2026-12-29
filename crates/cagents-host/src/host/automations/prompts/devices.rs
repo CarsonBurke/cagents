@@ -858,7 +858,9 @@ impl Desk {
             for (_, key, request) in &turn.prompts {
                 if to_another {
                     // One that takes this long each time is the person's in the end.
-                    self.try_again(registry, key, request, SLOW, by, now);
+                    if !self.ledger.retry_unread(key, request, now) {
+                        self.leave(registry, key, request, SLOW, by, now);
+                    }
                 } else if !to_mine || !self.ledger.give_back(key, request) {
                     self.record(registry, superseded(key, request, by, now));
                 }
@@ -1131,6 +1133,7 @@ impl Desk {
             }
         }
         if contexts.is_empty() {
+            devices.waits_no_more(self.by.id, &self.device);
             return Ok(());
         }
         let count = u32::try_from(contexts.len()).unwrap_or(u32::MAX);
@@ -1159,6 +1162,7 @@ impl Desk {
             Err(_) if mailbox::defers_for_update(host) => {}
             Err(error) => {
                 tracing::warn!(%error, automation = %self.by.id, "an automation could not start answering a device's prompts");
+                devices.waits_no_more(self.by.id, &self.device);
                 for (_, key, request) in &turn.prompts {
                     self.try_again(registry, key, request, &error, self.by(None, None), now);
                 }

@@ -263,6 +263,24 @@ pub enum AutomationCommand {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Read or choose the linked devices whose permission prompts an automation answers.
+    #[command(
+        after_help = "Only for one that answers every project's. Shows the devices if you name none. What already waits on a device you add stays yours to answer."
+    )]
+    Devices {
+        /// The ID that `cagents bot list` shows.
+        id: Uuid,
+        /// Answer exactly these linked devices, by the names `cagents device list` gives.
+        /// With --every, those it was stopped on that it answers again.
+        #[arg(conflicts_with = "none")]
+        devices: Vec<String>,
+        /// Answer every linked device, and each you link later.
+        #[arg(long, conflicts_with = "none")]
+        every: bool,
+        /// Answer no other device.
+        #[arg(long)]
+        none: bool,
+    },
     /// List what automations decided about permission prompts, newest first.
     Decisions {
         /// Only show this automation's decisions.

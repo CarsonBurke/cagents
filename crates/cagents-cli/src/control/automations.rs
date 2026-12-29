@@ -9,6 +9,7 @@ use cagents::hidden_text;
 use std::borrow::Cow;
 use uuid::Uuid;
 
+pub(in crate::control) mod devices;
 mod facts;
 mod proposals;
 mod share;
@@ -47,6 +48,21 @@ pub(super) fn execute_with_context(
             request_id,
         } => {
             return execute_trigger(id, input, stdin, source, request_id, context);
+        }
+        AutomationCommand::Devices {
+            id,
+            devices: chosen,
+            every,
+            none,
+        } => {
+            use devices::Choice;
+            let choice = match (every, none, chosen) {
+                (true, _, again) => Choice::Every(again),
+                (_, true, _) => Choice::None,
+                (_, _, chosen) if chosen.is_empty() => Choice::Read,
+                (_, _, chosen) => Choice::These(chosen),
+            };
+            return devices::execute(id, choice, context);
         }
         command => command,
     };
@@ -1224,7 +1240,8 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
         | AutomationCommand::Import { .. } => {
             unreachable!("copying automations takes several requests")
         }
-        AutomationCommand::Proposals { .. }
+        AutomationCommand::Devices { .. }
+        | AutomationCommand::Proposals { .. }
         | AutomationCommand::Approve { .. }
         | AutomationCommand::Decline { .. } => {
             unreachable!("answering requests to schedule work has its own path")

@@ -11,7 +11,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -83,6 +83,9 @@ pub(in crate::host) struct Offers {
     handing: Mutex<BTreeMap<Uuid, usize>>,
     /// Told as one of them is.
     handed: Condvar,
+    /// When this daemon took over from the one before, whose answers it doesn't
+    /// count.
+    started: OnceLock<Instant>,
     /// Held while whom the person allows changes.
     setting: Mutex<()>,
     /// Whether what an earlier daemon settled was kept for this one.
@@ -104,6 +107,11 @@ impl Offers {
         if self.watching.load(Ordering::Acquire) > 0 {
             self.wake.notify();
         }
+    }
+
+    /// Notes that no earlier daemon serves any more.
+    pub(in crate::host) fn daemon_started(&self) {
+        let _ = self.started.set(Instant::now());
     }
 
     fn looks(&self) -> MutexGuard<'_, BTreeMap<(Uuid, Named), Looked>> {
@@ -147,12 +155,20 @@ impl Offers {
         }
     }
 
-    /// Waits until no answer of `peer` is being handed over. One that takes
-    /// longer than `within` has expired by then, and its session refuses it.
+    /// Waits until no answer of `peer` is being handed over, by this daemon or
+    /// the one before. One that takes longer than `within` has expired by then,
+    /// and its session refuses it.
     fn until_handed_over(&self, peer: Uuid, within: Duration) {
+        let end = Instant::now() + within;
+        if let Some(early) =
+            (self.started.get()).and_then(|started| within.checked_sub(started.elapsed()))
+        {
+            std::thread::sleep(early);
+        }
         let handing = self.handing.lock().unwrap_or_else(|p| p.into_inner());
         let busy = |handing: &mut BTreeMap<Uuid, usize>| handing.contains_key(&peer);
-        drop(self.handed.wait_timeout_while(handing, within, busy));
+        let left = end.saturating_duration_since(Instant::now());
+        drop(self.handed.wait_timeout_while(handing, left, busy));
     }
 
     /// Keeps what an earlier daemon settled from being forgotten before every

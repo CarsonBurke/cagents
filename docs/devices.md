@@ -655,7 +655,7 @@ relays mail, and the listing says to update it.
 | Command | What it does |
 | --- | --- |
 | `cagents device list` | Saved devices, whether each is linked, whether agents here may use it, and each mail relay's link state (`connected`, `connecting`, `backing off (<reason>)`, or `waiting for update`). |
-| `cagents device link NAME [--allow-agents]` | Links a saved device; with `--allow-agents`, also does what `allow-agents` does. Linking again replaces its key; the agents sessions here started on the device stay theirs. |
+| `cagents device link NAME [--allow-agents]` | Links a saved device; with `--allow-agents`, also does what `allow-agents` does. Linking again replaces its key; the agents sessions here started on the device stay theirs. If a bot here answers every device, it says whether that bot now [answers this one](#answering-a-devices-permission-prompts). |
 | `cagents device allow-agents NAME` | Lets sessions on this computer use a linked device and list the sessions running there, whose titles can quote a first prompt. |
 | `cagents device deny-agents NAME` | Stops them. Agents they already started there keep running. |
 | `cagents device unlink NAME` | Forgets the link here and on the device. |
@@ -689,6 +689,48 @@ with. When `unlink` reaches the device, the device
 closes that computer's connections at once, as it does when a device is linked
 again with a new key. Unlinking deletes the key here at once, so no connection
 can be proved again even when the device cannot be reached to forget it.
+
+## Answering a device's permission prompts
+
+A bot that answers permission prompts in every project, such as **Permission
+reviewer**, can also answer those waiting on linked devices. Until you choose a
+device for it, nothing about that device's prompts is sent here:
+
+```console
+cagents bot devices BOT                 # which it answers, and how each stands
+cagents bot devices BOT laptop desktop  # exactly these
+cagents bot devices BOT --every         # all of them, and any you link later
+cagents bot devices BOT --none
+```
+
+`BOT` is the ID that `cagents bot list` shows.
+
+Only you can choose, in a terminal outside cagents. An agent is refused, whatever
+its approvals. If an agent links a device, or you link it in a shell inside
+cagents, a bot that answers every device doesn't answer that one until you choose
+it.
+
+For each prompt, the device sends this computer the request and which chat asks
+it: its title, agent, folder and permission mode. The bot decides it here, with
+the permissions it has here. It answers with the same limits as at home: once,
+never for good, never with a secret, and never for something outside the sandbox.
+The device checks each answer itself. It applies one only to the prompt that was
+looked at, and only if that still waits. If you or a bot of the device's own
+answered first, that stands. What was already waiting when you chose the device
+stays yours to answer.
+
+A device's prompts are decided in a run and a chat of their own, never together
+with this computer's or another device's, and after the ones waiting here. If the
+connection drops, the prompt keeps waiting on the device, and an answer already
+on its way is applied at most once. The bot's history here names the device. Both
+computers need a cagents that knows this; one that is too old is shown as needing
+an update.
+
+A person at the device can [stop this computer](#stopping-a-computer-on-the-device)
+answering there. It is then shown here as stopped on the device, and `--every`
+passes over it. Naming that device chooses it again: along with the others the
+bot answers, or after `--every`. Unlinking a device, or linking it again, starts
+fresh and forgets that it was stopped.
 
 ### Stopping a computer on the device
 

@@ -5392,6 +5392,7 @@ mod tests {
                 automation,
                 every: true,
                 devices: vec!["laptop".into()],
+                again: Vec::new(),
             },
             Request::Linked {
                 device: "laptop".into(),
@@ -5416,6 +5417,7 @@ mod tests {
             Reply::Linked(Linked {
                 automations: vec!["Permission reviewer".into()],
                 confirmed: true,
+                paused: false,
             }),
         ];
         let proof = HostSessionProof {

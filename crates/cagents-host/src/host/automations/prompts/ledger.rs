@@ -55,7 +55,8 @@ struct Tracked {
     own_failures: usize,
     /// Whether a turn has worked since the last of them.
     others_decided: bool,
-    /// How often its session couldn't be read to begin one.
+    /// How often its session couldn't be read to begin one, or a linked
+    /// device's took too long.
     unread: usize,
 }
 
@@ -610,8 +611,9 @@ impl Ledger {
         true
     }
 
-    /// As [`Self::retry`], for a prompt whose session couldn't be read. False
-    /// too once it couldn't be after the longest wait: that rarely mends.
+    /// As [`Self::retry`], for a prompt whose session couldn't be read, or
+    /// whose run took too long. False too once that was so after the longest
+    /// wait: it rarely mends.
     pub(super) fn retry_unread(&mut self, key: &Key, request: &chat::Request, now_ms: u64) -> bool {
         if let Some(tracked) = self.prompts.get_mut(key) {
             tracked.unread += 1;
