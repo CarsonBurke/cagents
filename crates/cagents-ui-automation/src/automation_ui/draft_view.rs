@@ -91,6 +91,8 @@ pub(super) fn decision_row<'a>(
     }
 }
 
+const DROPS_DEVICES: &str = "Saving stops it answering your other devices.";
+
 impl Draft {
     /// Why it wasn't saved, for the place under the Save that was pressed.
     /// The form scrolls beneath it, so the reason is seen from anywhere in it.
@@ -162,6 +164,8 @@ impl Draft {
         };
         let detail = if self.drops_triggers() {
             "Saving removes its other triggers.".to_owned()
+        } else if self.drops_devices() && !self.answers_prompts() {
+            DROPS_DEVICES.to_owned()
         } else if self.runs_on_merges() {
             "Counts only pull requests from your worktrees.".to_owned()
         } else if self.is_external() {
@@ -619,13 +623,21 @@ impl Draft {
             && checkouts.len() > 1
             && (!self.only_answers_prompts()
                 || self.gone_checkout.is_some() && self.gone_checkout == self.target);
+        let drops_devices = self.answers_prompts() && self.drops_devices();
         let mut rows = vec![select_row(
             label,
-            if chooses_checkout { "" } else { effect },
+            if drops_devices {
+                DROPS_DEVICES
+            } else if chooses_checkout {
+                ""
+            } else {
+                effect
+            },
             names,
             chosen,
             move |choice| Action::Place(places[choice]),
         )];
+        rows.extend(self.devices_setting());
         if chooses_checkout {
             let labels = checkouts
                 .iter()

@@ -1,0 +1,521 @@
+//! Which linked devices' permission prompts a bot answers, as the Devices row
+//! of its form. The choice is kept beside the bot, not in it, so it is read
+//! and saved on its own; see [`crate::automations::prompts::devices`].
+
+use cosmic::iced::Task;
+
+use super::{
+    BTreeSet, Draft, Effect, PAGE, Pending, PromptScope, State, Uuid, When, formatting::button,
+};
+use crate::{
+    automations::{
+        UnsentDevices,
+        prompts::devices::{Device, Devices, Request, Standing},
+    },
+    device_trust::RelayState,
+    hidden_text::shown_line,
+    settings_widgets::{Setting, field},
+    ui_controls::{
+        Icon,
+        multi_select::{Chosen, MultiOption, MultiSelectAction, MultiSelectState, multi_select},
+    },
+};
+
+/// A computer whose prompts the bot may answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// This one, which it always does.
+    Here,
+    /// The linked device of this name.
+    Device(String),
+}
+
+pub type Action = MultiSelectAction<Place>;
+
+/// What an open form knows of the linked devices.
+#[derive(Default)]
+pub(super) struct FormDevices {
+    /// Whether they were asked for, since the list last opened.
+    asked: bool,
+    failure: Option<String>,
+    /// What was chosen in the form before the window went, until the devices
+    /// are read.
+    left: Option<UnsentDevices>,
+    row: Option<DevicesRow>,
+}
+
+impl FormDevices {
+    /// What was chosen and not saved.
+    pub(super) fn unsent(&self) -> Option<UnsentDevices> {
+        self.row
+            .as_ref()
+            .and_then(DevicesRow::choice)
+            .or_else(|| self.left.clone())
+    }
+
+    pub(super) fn put_back(&mut self, left: Option<UnsentDevices>) {
+        self.left = left;
+    }
+
+    fn read(&mut self, result: Result<Devices, String>) {
+        match (result, &mut self.row) {
+            (Ok(devices), Some(row)) => row.read(devices),
+            (Ok(devices), None) => {
+                let mut row = DevicesRow::new(devices);
+                if let Some(left) = self.left.take() {
+                    row.put_back(left);
+                }
+                self.row = Some(row);
+                self.failure = None;
+            }
+            // What was read before still shows.
+            (Err(_), Some(_)) => {}
+            (Err(error), None) => self.failure = Some(error),
+        }
+    }
+}
+
+/// Which devices an open form asks for; see [`State::devices_to_read`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevicesRead {
+    /// The form, for its [`super::Action::DevicesRead`].
+    pub form: Uuid,
+    /// The bot whose choice is to be read. A bot that can't have chosen any yet
+    /// needs only the devices linked here.
+    pub automation: Option<Uuid>,
+}
+
+/// The row, from when the form opened.
+struct DevicesRow {
+    /// The devices linked here, as last read.
+    devices: Devices,
+    chosen: Chosen<Place>,
+    /// Of those chosen, the devices the person ticked by hand. Only these
+    /// answer again where someone stopped the bot.
+    by_hand: BTreeSet<String>,
+    /// The devices there were as every device was chosen, but for any that
+    /// stopped the bot. One that an agent linked since is none of them.
+    covered: BTreeSet<String>,
+    list: MultiSelectState<Place>,
+}
+
+impl DevicesRow {
+    fn new(devices: Devices) -> Self {
+        Self {
+            chosen: chosen(&devices),
+            devices,
+            by_hand: BTreeSet::new(),
+            covered: BTreeSet::new(),
+            list: MultiSelectState::default(),
+        }
+    }
+
+    /// Takes in how the devices stand now. What the person chose since the form
+    /// opened stays, but for a device that stopped the bot meanwhile.
+    fn read(&mut self, devices: Devices) {
+        if self.choice().is_none() {
+            let list = std::mem::take(&mut self.list);
+            *self = Self {
+                list,
+                ..Self::new(devices)
+            };
+            return;
+        }
+        let known = std::mem::replace(&mut self.devices, devices).devices;
+        let had_stopped = |name: &str| {
+            let mut known = known.iter();
+            known.any(|device| device.device == name && device.standing == Standing::Stopped)
+        };
+        let stopped =
+            self.devices.devices.iter().filter(|device| {
+                device.standing == Standing::Stopped && !had_stopped(&device.device)
+            });
+        for Device { device, .. } in stopped {
+            self.by_hand.remove(device);
+            self.covered.remove(device);
+            if let Chosen::These(places) = &mut self.chosen {
+                places.retain(|place| *place != Place::Device(device.clone()));
+            }
+        }
+    }
+
+    /// Shows what was chosen in the form before the window went. A device that
+    /// is stopped now may have been stopped since, so it is to be ticked again.
+    fn put_back(&mut self, left: UnsentDevices) {
+        let linked = |name: &String| {
+            let mut devices = self.devices.devices.iter();
+            devices.any(|device| device.device == *name && device.standing != Standing::Stopped)
+        };
+        let kept = |names: Vec<String>| names.into_iter().filter(linked).collect::<BTreeSet<_>>();
+        let (devices, by_hand) = (kept(left.devices), kept(left.by_hand));
+        self.by_hand = by_hand;
+        if left.every {
+            self.chosen = Chosen::All;
+            self.covered = devices;
+        } else {
+            self.chosen = these(devices);
+        }
+    }
+
+    fn update<T: Send + 'static>(&mut self, action: Action) -> Task<T> {
+        let mut chosen = self.chosen.clone();
+        let (changed, task) = self.list.update(action, &mut chosen);
+        if changed {
+            self.choose(chosen);
+        }
+        task
+    }
+
+    fn choose(&mut self, chosen: Chosen<Place>) {
+        let before = self.picked();
+        self.chosen = chosen;
+        self.covered.clear();
+        if self.chosen == Chosen::All {
+            // One ticked just before stays so, also if it had stopped the bot.
+            let linked = self.devices.devices.iter();
+            let covered = linked.filter(|device| device.standing != Standing::Stopped);
+            self.covered
+                .extend(covered.map(|device| device.device.clone()));
+        } else {
+            let now = self.picked();
+            self.by_hand.retain(|device| now.contains(device));
+            self.by_hand.extend(now.difference(&before).cloned());
+        }
+    }
+
+    /// The devices picked one by one.
+    fn picked(&self) -> BTreeSet<String> {
+        match &self.chosen {
+            Chosen::All => BTreeSet::new(),
+            Chosen::These(places) => places
+                .iter()
+                .filter_map(|place| match place {
+                    Place::Here => None,
+                    Place::Device(device) => Some(device.clone()),
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether the bot answers `device` once this is saved.
+    fn answers(&self, device: &Device) -> bool {
+        match &self.chosen {
+            Chosen::All => {
+                answered(device)
+                    || self.covered.contains(&device.device)
+                    || self.by_hand.contains(&device.device)
+            }
+            Chosen::These(places) => places.contains(&Place::Device(device.device.clone())),
+        }
+    }
+
+    /// What is to be saved: `None` while it is as it was read.
+    fn choice(&self) -> Option<UnsentDevices> {
+        let every = self.chosen == Chosen::All;
+        let devices = || self.devices.devices.iter();
+        let differs = every != self.devices.every
+            || devices().any(|device| self.answers(device) != answered(device));
+        // One unlinked meanwhile is left out.
+        let names = |chosen: &dyn Fn(&Device) -> bool| {
+            let chosen = devices().filter(|device| chosen(device));
+            chosen.map(|device| device.device.clone()).collect()
+        };
+        differs.then(|| UnsentDevices {
+            every,
+            devices: names(&|device| self.answers(device)),
+            by_hand: names(&|device| self.by_hand.contains(&device.device)),
+        })
+    }
+
+    /// Whether the bot answers any other device as it is saved.
+    fn answers_elsewhere(&self) -> bool {
+        self.devices.every || self.devices.devices.iter().any(answered)
+    }
+
+    /// Why the bot doesn't answer `device`, where one could think it does: in
+    /// the list, and after the device's name.
+    fn lack(&self, device: &Device) -> Option<(&'static str, &'static str)> {
+        if self.answers(device) {
+            return (device.connection == Some(RelayState::NeedsUpdate))
+                .then_some(("Needs an update", "needs an update"));
+        }
+        if device.standing == Standing::Stopped {
+            Some(("Stopped there", "stopped this bot"))
+        } else {
+            (self.chosen == Chosen::All).then_some(("Not chosen yet", "isn’t chosen yet"))
+        }
+    }
+
+    /// Which devices aren't covered, for whoever doesn't open the list.
+    fn uncovered(&self) -> String {
+        let mut lacking = self
+            .devices
+            .devices
+            .iter()
+            .filter_map(|device| Some((device, self.lack(device)?.1)));
+        match (lacking.next(), lacking.count()) {
+            (None, _) => String::new(),
+            (Some((device, lack)), 0) => format!("{} {lack}", shown_line(&device.device)),
+            (Some(_), more) => format!("{} not covered", more + 1),
+        }
+    }
+
+    fn options(&self) -> Vec<MultiOption<Place>> {
+        let here = MultiOption::new(Place::Here, "This computer")
+            .icon(Icon::Display)
+            .fixed();
+        let devices = self.devices.devices.iter().map(|device| {
+            let place = Place::Device(device.device.clone());
+            let option =
+                MultiOption::new(place, shown_line(&device.device).into_owned()).icon(Icon::Server);
+            let note = match (self.lack(device), &device.connection) {
+                (Some((note, _)), _) => Some(note),
+                (None, Some(RelayState::NeedsUpdate)) => Some("Needs an update"),
+                (None, Some(RelayState::BackingOff { .. })) => Some("Can’t be reached"),
+                (None, _) => None,
+            };
+            match note {
+                Some(note) => option.note(note),
+                None => option,
+            }
+        });
+        std::iter::once(here).chain(devices).collect()
+    }
+
+    /// The row, unless no device is linked.
+    fn setting(&self) -> Option<Setting<'_, super::Action>> {
+        if self.devices.devices.is_empty() {
+            return None;
+        }
+        let control = multi_select("bot.devices", "Devices", self.options(), &self.chosen)
+            .every("Every device", Some(Icon::Grid))
+            .search("Find a device")
+            .footer(
+                "Requests from other devices are sent to this computer and decided here, with this bot’s permissions.",
+            )
+            .view(&self.list)
+            .map(super::Action::Devices);
+        Some(field("Devices", self.uncovered(), control))
+    }
+}
+
+/// Whether the bot answers `device` as it stands.
+fn answered(device: &Device) -> bool {
+    matches!(device.standing, Standing::Telling | Standing::Allowed)
+}
+
+/// What is chosen as `devices` stand.
+fn chosen(devices: &Devices) -> Chosen<Place> {
+    if devices.every {
+        return Chosen::All;
+    }
+    let answered = devices.devices.iter().filter(|device| answered(device));
+    these(answered.map(|device| device.device.clone()))
+}
+
+/// `devices`, beside this computer.
+fn these(devices: impl IntoIterator<Item = String>) -> Chosen<Place> {
+    let devices = devices.into_iter().map(Place::Device);
+    Chosen::These(std::iter::once(Place::Here).chain(devices).collect())
+}
+
+/// Whether `when` starts a bot for the prompts of every project, as only one
+/// that answers other devices' does.
+fn prompts_everywhere(when: &When) -> bool {
+    when.answers_prompts() && when.scope() == Some(PromptScope::Everywhere)
+}
+
+impl Draft {
+    /// Whether the form lets the person choose devices.
+    fn offers_devices(&self) -> bool {
+        self.answers_prompts() && self.scope == PromptScope::Everywhere
+    }
+
+    /// Whether the bot, as it was saved, can answer other devices.
+    fn could_answer_devices(&self) -> bool {
+        self.base.is_some()
+            && self
+                .saved
+                .as_ref()
+                .is_some_and(|saved| saved.all_triggers().any(prompts_everywhere))
+    }
+
+    /// Whether saving ends its answering other devices, because it no longer
+    /// answers every project.
+    pub(super) fn drops_devices(&self) -> bool {
+        !self.offers_devices()
+            && !self.extra_triggers.iter().any(prompts_everywhere)
+            && self.could_answer_devices()
+            && self
+                .devices
+                .row
+                .as_ref()
+                .is_some_and(DevicesRow::answers_elsewhere)
+    }
+
+    /// The devices chosen in the form, if saving is to change them.
+    pub(super) fn devices_choice(&self) -> Option<UnsentDevices> {
+        let row = self
+            .devices
+            .row
+            .as_ref()
+            .filter(|_| self.offers_devices())?;
+        row.choice()
+    }
+
+    /// Whether devices were chosen in the form that aren't saved.
+    pub(super) fn changes_devices(&self) -> bool {
+        self.offers_devices() && self.devices.unsent().is_some()
+    }
+
+    /// The devices whose prompts it answers, where it can and any is linked.
+    pub(super) fn devices_setting(&self) -> Option<Setting<'_, super::Action>> {
+        if !self.offers_devices() {
+            return None;
+        }
+        match (&self.devices.row, &self.devices.failure) {
+            (Some(row), _) => row.setting(),
+            (None, Some(failure)) => Some(
+                field(
+                    "Devices",
+                    "",
+                    button("Try again", super::Action::ReadDevices, true),
+                )
+                .error(Some(failure)),
+            ),
+            (None, None) => None,
+        }
+    }
+
+    /// Goes on from `before`, which was saved as this shows it, but for the
+    /// devices chosen in it.
+    fn go_on_from(&mut self, before: Self) {
+        self.folder_look = before
+            .folder_look()
+            .cloned()
+            .zip(self.base)
+            .map(|(looked, (_, revision))| (revision, looked));
+        self.new_id = before.new_id;
+        // An edit pauses one that is on, which is then turned on again.
+        self.enabled = before.enabled;
+        self.enables = before.enables;
+        self.agreed_command = before.agreed_command;
+        self.command_read = before.command_read;
+        self.models_asked = before.models_asked;
+        self.devices = before.devices;
+        self.devices.asked = false;
+    }
+}
+
+impl State {
+    /// The linked devices the open form is to show and hasn't asked for. The
+    /// answer is an [`Action::DevicesRead`](super::Action::DevicesRead).
+    pub fn devices_to_read(&mut self) -> Option<DevicesRead> {
+        if self.saving() {
+            return None;
+        }
+        let draft = self.draft.as_mut()?;
+        let chose = draft.could_answer_devices();
+        if draft.devices.asked || !(chose || draft.offers_devices()) {
+            return None;
+        }
+        draft.devices.asked = true;
+        Some(DevicesRead {
+            form: draft.new_id,
+            automation: draft.base.map(|(id, _)| id).filter(|_| chose),
+        })
+    }
+
+    pub(super) fn devices_read(&mut self, form: Uuid, result: Result<Devices, String>) {
+        if let Some(draft) = self.draft.as_mut().filter(|draft| draft.new_id == form) {
+            draft.devices.read(result);
+        }
+    }
+
+    pub(super) fn read_devices_again(&mut self) {
+        if let Some(draft) = &mut self.draft {
+            draft.devices.failure = None;
+            draft.devices.asked = false;
+        }
+    }
+
+    pub(super) fn act_on_devices(&mut self, action: Action) -> Option<Effect> {
+        if self.saving() {
+            return None;
+        }
+        let devices = &mut self.draft.as_mut()?.devices;
+        let row = devices.row.as_mut()?;
+        let (was_open, before) = (row.list.is_open(), row.chosen.clone());
+        let task = row.update(action);
+        // How each stands is read as the person comes to look.
+        devices.asked &= was_open || !row.list.is_open();
+        if row.chosen != before {
+            self.clear_error();
+        }
+        Some(Effect::Widget(task))
+    }
+
+    /// Saves the devices chosen in the form, once the bot is. The form stays
+    /// until that is done, and shows the bot as it was saved.
+    pub(super) fn choose_devices(&mut self) -> Option<Effect> {
+        let UnsentDevices {
+            every,
+            devices,
+            by_hand,
+        } = self.draft.as_ref()?.devices_choice()?;
+        let saved = self.selected.as_ref()?;
+        let automation = saved.id;
+        let mut form = self.draft_of(saved);
+        form.go_on_from(self.draft.take()?);
+        self.draft = Some(form);
+        self.sequence = self.sequence.wrapping_add(1);
+        self.pending = Some((self.sequence, Pending::ChooseDevices));
+        Some(Effect::ChooseDevices {
+            sequence: self.sequence,
+            request: Request::Choose {
+                automation,
+                every,
+                devices,
+                again: by_hand,
+            },
+        })
+    }
+
+    pub(super) fn devices_chosen(
+        &mut self,
+        sequence: u64,
+        result: Result<(), String>,
+    ) -> Option<Effect> {
+        if !matches!(self.pending, Some((expected, Pending::ChooseDevices)) if expected == sequence)
+        {
+            return None;
+        }
+        self.pending = None;
+        if let Err(why) = result {
+            let paused = self.selected.as_ref().is_some_and(|saved| !saved.enabled)
+                && self.draft.as_ref().is_some_and(Draft::turns_on);
+            let what = if paused {
+                "Saved, except for its devices. It’s paused until they are."
+            } else {
+                "Saved, except for its devices."
+            };
+            self.set_error(format!("{what}\n{why}"), true);
+            return None;
+        }
+        let form = self.draft.take();
+        self.saved(form).or_else(|| {
+            let id = self.selected.as_ref()?.id;
+            self.request(
+                Pending::History { append: false },
+                super::Request::History {
+                    id: Some(id),
+                    before: None,
+                    limit: PAGE,
+                },
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

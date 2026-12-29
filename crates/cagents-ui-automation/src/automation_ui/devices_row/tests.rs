@@ -1,0 +1,387 @@
+use std::sync::Arc;
+
+use super::{
+    super::{
+        Automation, Field, Response, Target,
+        tests::{editing_placed, placed},
+    },
+    *,
+};
+
+fn device(name: &str, standing: Standing) -> Device {
+    Device {
+        device: name.into(),
+        standing,
+        connection: None,
+    }
+}
+
+fn row(every: bool, devices: Vec<Device>) -> DevicesRow {
+    DevicesRow::new(Devices { every, devices })
+}
+
+fn picked(devices: &[&str]) -> Chosen<Place> {
+    these(devices.iter().map(|&device| device.to_owned()))
+}
+
+/// What `row` has to save: whether every device, which, and which by hand.
+fn choice(row: &DevicesRow) -> Option<(bool, String, String)> {
+    row.choice().map(|choice| {
+        (
+            choice.every,
+            choice.devices.join(" "),
+            choice.by_hand.join(" "),
+        )
+    })
+}
+
+fn saves(every: bool, devices: &str, by_hand: &str) -> Option<(bool, String, String)> {
+    Some((every, devices.into(), by_hand.into()))
+}
+
+#[test]
+fn it_shows_and_saves_what_was_chosen() {
+    let mut row = row(
+        false,
+        vec![
+            device("laptop", Standing::Allowed),
+            device("build-server", Standing::NotChosen),
+            device("office", Standing::Telling),
+        ],
+    );
+    assert_eq!(row.chosen, picked(&["laptop", "office"]));
+    assert_eq!(row.uncovered(), "");
+    // Nothing is saved for a form that was only looked at.
+    assert_eq!(choice(&row), None);
+    row.choose(picked(&["laptop", "build-server"]));
+    let some = saves(false, "laptop build-server", "build-server");
+    assert_eq!(choice(&row), some);
+    row.choose(picked(&[]));
+    assert_eq!(choice(&row), saves(false, "", ""));
+    // Ticked again, it is as it was.
+    row.choose(picked(&["laptop"]));
+    row.choose(picked(&["laptop", "office"]));
+    assert_eq!(choice(&row), None);
+    row.choose(picked(&[]));
+    row.choose(Chosen::All);
+    // None of them by hand: one that stops the bot meanwhile stays stopped.
+    let every = saves(true, "laptop build-server office", "");
+    assert_eq!(choice(&row), every);
+}
+
+/// A person at the device stopped it, which only ticking that device undoes.
+#[test]
+fn every_device_passes_over_one_that_stopped_the_bot() {
+    let stopped = || {
+        vec![
+            device("laptop", Standing::Allowed),
+            device("office", Standing::Stopped),
+        ]
+    };
+    let mut every = row(true, stopped());
+    assert_eq!(every.uncovered(), "office stopped this bot");
+    every.choose(picked(&["office"]));
+    assert_eq!(every.uncovered(), "");
+    every.choose(Chosen::All);
+    assert_eq!(every.uncovered(), "");
+    assert_eq!(choice(&every), saves(true, "laptop office", "office"));
+
+    let mut some = row(false, stopped());
+    assert_eq!(some.chosen, picked(&["laptop"]));
+    assert_eq!(some.uncovered(), "office stopped this bot");
+    some.choose(Chosen::All);
+    assert_eq!(some.uncovered(), "office stopped this bot");
+    assert_eq!(choice(&some), saves(true, "laptop", ""));
+    // Taken back before every device was chosen, it wasn't chosen.
+    some.choose(picked(&["office"]));
+    some.choose(picked(&[]));
+    some.choose(Chosen::All);
+    assert_eq!(choice(&some), saves(true, "laptop", ""));
+}
+
+/// Every device takes in one that an agent linked only once a person chose.
+#[test]
+fn one_an_agent_linked_waits_for_the_person() {
+    let linked = |standing| {
+        vec![
+            device("laptop", Standing::Allowed),
+            device("office", standing),
+        ]
+    };
+    let mut row = row(true, linked(Standing::Unconfirmed));
+    assert_eq!(row.uncovered(), "office isn’t chosen yet");
+    row.choose(picked(&[]));
+    row.choose(Chosen::All);
+    assert_eq!(row.uncovered(), "");
+    assert_eq!(choice(&row), saves(true, "laptop office", ""));
+
+    // Nor one linked after the person chose, while the form is still open.
+    let mut later = linked(Standing::Unconfirmed);
+    later.push(device("rented", Standing::Unconfirmed));
+    row.read(Devices {
+        every: true,
+        devices: later,
+    });
+    assert_eq!(row.uncovered(), "rented isn’t chosen yet");
+    assert_eq!(choice(&row), saves(true, "laptop office", ""));
+}
+
+#[test]
+fn what_is_not_covered_is_said_beside_the_name() {
+    let mut old = device("media-box", Standing::Telling);
+    old.connection = Some(RelayState::NeedsUpdate);
+    let mut away = device("travel", Standing::Allowed);
+    away.connection = Some(RelayState::BackingOff {
+        reason: "timed out".into(),
+    });
+    let mut row = row(true, vec![old, away]);
+    // One that is only away answers again by itself: the list says so.
+    assert_eq!(row.uncovered(), "media-box needs an update");
+    row.devices
+        .devices
+        .push(device("office", Standing::Stopped));
+    assert_eq!(row.uncovered(), "2 not covered");
+    // One that isn't to be answered lacks nothing.
+    row.choose(picked(&["travel"]));
+    assert_eq!(row.uncovered(), "office stopped this bot");
+}
+
+/// What the person chose stays as the devices are read again, but a device that
+/// stopped the bot meanwhile is to be ticked again, and one unlinked is gone.
+#[test]
+fn a_read_keeps_what_the_person_chose() {
+    let devices = |laptop, office| Devices {
+        every: false,
+        devices: vec![device("laptop", laptop), device("office", office)],
+    };
+    let not = Standing::NotChosen;
+    let mut row = DevicesRow::new(devices(not, not));
+    row.read(devices(Standing::Allowed, not));
+    assert_eq!(row.chosen, picked(&["laptop"]));
+    row.choose(picked(&["office"]));
+    row.read(devices(Standing::Allowed, not));
+    assert_eq!(choice(&row), saves(false, "office", "office"));
+    row.choose(picked(&["office", "laptop"]));
+    row.read(devices(Standing::Stopped, not));
+    assert_eq!(row.uncovered(), "laptop stopped this bot");
+    assert_eq!(choice(&row), saves(false, "office", "office"));
+    row.choose(picked(&["office", "laptop"]));
+    row.read(devices(Standing::Stopped, not));
+    assert_eq!(choice(&row), saves(false, "laptop office", "laptop office"));
+    row.read(Devices {
+        every: false,
+        devices: vec![device("laptop", not)],
+    });
+    assert_eq!(choice(&row), saves(false, "laptop", "laptop"));
+}
+
+fn saved_in(directory: &str) -> Target {
+    Target {
+        repository: directory.into(),
+        directory: directory.into(),
+        placement: None,
+    }
+}
+
+fn prompts(scope: PromptScope) -> When {
+    When::PermissionPrompt { scope }
+}
+
+/// The form of a bot that is on and answers every project, with laptop and
+/// office linked, of which it answers laptop.
+fn form() -> (State, Automation) {
+    let saved = placed(prompts(PromptScope::Everywhere), None);
+    let mut state = editing_placed(&saved);
+    let read = state.devices_to_read().expect("the form shows devices");
+    assert_eq!(read.automation, Some(saved.id));
+    assert_eq!(state.devices_to_read(), None, "they are asked for once");
+    answer(&mut state, read);
+    (state, saved)
+}
+
+fn answer(state: &mut State, read: DevicesRead) {
+    state.update(super::super::Action::DevicesRead {
+        form: read.form,
+        result: Arc::new(Ok(Devices {
+            every: false,
+            devices: vec![
+                device("laptop", Standing::Allowed),
+                device("office", Standing::NotChosen),
+            ],
+        })),
+    });
+}
+
+fn choose(state: &mut State, devices: &[&str]) {
+    let form = state.draft.as_mut().unwrap();
+    form.devices.row.as_mut().unwrap().choose(picked(devices));
+}
+
+/// Answers the request in flight with `automation`.
+fn received(state: &mut State, automation: &Automation) -> Option<Effect> {
+    let (sequence, _) = state.pending.expect("a request is in flight");
+    state.update(super::super::Action::Received {
+        sequence,
+        result: Arc::new(Ok(Response::Automation(Box::new(automation.clone())))),
+    })
+}
+
+fn chosen_reply(state: &mut State, result: Result<(), String>) -> Option<Effect> {
+    let (sequence, _) = state.pending.expect("the devices are being saved");
+    state.update(super::super::Action::DevicesChosen {
+        sequence,
+        result: Arc::new(result),
+    })
+}
+
+/// One press saves the bot, then its devices, and has it on again last, so
+/// that it is never on with devices the person took away.
+#[test]
+fn saving_chooses_the_devices_before_the_bot_is_on() {
+    let (mut state, mut saved) = form();
+    assert!(!state.draft_dirty());
+    choose(&mut state, &["office"]);
+    assert!(state.draft_dirty());
+    state.update(super::super::Action::Field(Field::Name, "Renamed".into()));
+    let Some(Effect::Request {
+        request: super::super::Request::Edit { definition, .. },
+        ..
+    }) = state.update(super::super::Action::Save)
+    else {
+        panic!("the bot is saved first: {:?}", state.error);
+    };
+    saved.definition = definition;
+    saved.revision += 1;
+    saved.enabled = false;
+    let choose_office = |automation| Request::Choose {
+        automation,
+        every: false,
+        devices: vec!["office".into()],
+        again: vec!["office".into()],
+    };
+    let Some(Effect::ChooseDevices { request, .. }) = received(&mut state, &saved) else {
+        panic!("then its devices");
+    };
+    assert_eq!(request, choose_office(saved.id));
+    assert!(state.save_blocker().is_some(), "the form waits for them");
+
+    // Refused, they are still there to be saved again.
+    assert!(chosen_reply(&mut state, Err("No answer".into())).is_none());
+    let error = state.error.clone().unwrap();
+    assert!(
+        error.contains("paused") && error.contains("No answer"),
+        "{error}"
+    );
+    assert!(state.draft_dirty());
+    // The bot is as it was saved now, so its folder is looked at first.
+    let Some(Effect::Request {
+        sequence,
+        request: super::super::Request::SetEnabled {
+            confirmed: false, ..
+        },
+    }) = state.update(super::super::Action::Save)
+    else {
+        panic!("its folder is checked: {:?}", state.error);
+    };
+    let checked = state.update(super::super::Action::Received {
+        sequence,
+        result: Arc::new(Err(crate::automations::CONFIRM_ENABLING.into())),
+    });
+    let Some(Effect::Request {
+        request: super::super::Request::Edit { revision, .. },
+        ..
+    }) = checked
+    else {
+        panic!("it is saved again: {:?}", state.error);
+    };
+    assert_eq!(revision, saved.revision);
+    saved.revision += 1;
+    let Some(Effect::ChooseDevices { request, .. }) = received(&mut state, &saved) else {
+        panic!("with its devices");
+    };
+    assert_eq!(request, choose_office(saved.id));
+    let Some(Effect::Request {
+        request:
+            super::super::Request::SetEnabled {
+                revision,
+                enabled: true,
+                confirmed: true,
+                ..
+            },
+        ..
+    }) = chosen_reply(&mut state, Ok(()))
+    else {
+        panic!("and is on again after that: {:?}", state.error);
+    };
+    assert_eq!(revision, saved.revision);
+    assert!(!state.has_draft());
+}
+
+#[test]
+fn devices_left_as_they_were_are_not_saved() {
+    let (mut state, mut saved) = form();
+    state.update(super::super::Action::Field(Field::Name, "Renamed".into()));
+    state.update(super::super::Action::Save);
+    saved.revision += 1;
+    let Some(Effect::Request {
+        request: super::super::Request::History { .. },
+        ..
+    }) = received(&mut state, &saved)
+    else {
+        panic!("the bot alone is saved");
+    };
+    assert!(!state.has_draft());
+}
+
+/// The devices show only where the bot answers every project, and the form says
+/// that it stops answering them before that is saved.
+#[test]
+fn only_a_bot_for_every_project_has_devices() {
+    let (mut state, _) = form();
+    let shows = |state: &State| state.draft.as_ref().unwrap().devices_setting().is_some();
+    let drops = |state: &State| state.draft.as_ref().unwrap().drops_devices();
+    assert!(shows(&state) && !drops(&state));
+    choose(&mut state, &["laptop", "office"]);
+    state.draft.as_mut().unwrap().scope = PromptScope::Project;
+    assert!(!shows(&state) && drops(&state));
+    assert_eq!(state.draft.as_ref().unwrap().devices_choice(), None);
+    state.draft.as_mut().unwrap().scope = PromptScope::Everywhere;
+    assert!(
+        shows(&state) && state.draft_dirty(),
+        "the ticks are still there"
+    );
+
+    // A new one has none to read, only what is linked.
+    let folder = saved_in("/atlas");
+    let saved = placed(prompts(PromptScope::Project), Some(folder));
+    let mut state = editing_placed(&saved);
+    assert_eq!(state.devices_to_read(), None);
+    state.draft.as_mut().unwrap().scope = PromptScope::Everywhere;
+    let read = state.devices_to_read().unwrap();
+    assert_eq!(read.automation, None);
+}
+
+/// The window can go before the form is saved. Its ticks come back with it, but
+/// not over a stop there has been since.
+#[test]
+fn ticks_are_kept_with_an_unsent_form() {
+    let (mut state, saved) = form();
+    choose(&mut state, &["laptop", "office"]);
+    let unsent = state.unsent();
+    let mut again = State {
+        selected: Some(saved),
+        ..State::default()
+    };
+    again.restore_unsent(unsent);
+    again.update(super::super::Action::Edit);
+    assert!(again.draft_dirty());
+    let read = again.devices_to_read().unwrap();
+    answer(&mut again, read);
+    let kept = again.draft.as_ref().unwrap().devices_choice().unwrap();
+    assert_eq!(kept.devices, ["laptop", "office"]);
+    assert_eq!(kept.by_hand, ["office"]);
+
+    let mut row = row(false, vec![device("office", Standing::Stopped)]);
+    row.put_back(kept);
+    assert_eq!(choice(&row), None);
+}

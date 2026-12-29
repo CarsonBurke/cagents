@@ -79,6 +79,49 @@ impl Connection {
         self.client.discard_found(self.authority.clone(), id, found)
     }
 
+    /// Reads or chooses the linked devices whose prompts an automation answers;
+    /// `None` from a daemon that predates that.
+    pub(in crate::app) fn prompt_devices(
+        &mut self,
+        request: crate::automations::prompts::devices::Request,
+    ) -> Result<Option<crate::automations::prompts::devices::Devices>, crate::control::ControlError>
+    {
+        use crate::automations::prompts::devices::Reply;
+        match self.client.prompt_devices(request)? {
+            Some(Reply::Devices(devices)) => Ok(Some(devices)),
+            None => Ok(None),
+            Some(Reply::Linked(_)) => Err(crate::control::ControlError::UnexpectedResponse {
+                expected: "linked devices",
+                actual: "another device reply",
+            }),
+        }
+    }
+
+    /// The devices linked here, for an automation that answers none of them.
+    pub(in crate::app) fn linked_devices(
+        &mut self,
+    ) -> Result<crate::automations::prompts::devices::Devices, crate::control::ControlError> {
+        use crate::{
+            automations::prompts::devices::{Device, Devices, Standing},
+            device_trust::{Reply, Request},
+        };
+        let Reply::Links(links) = self.client.device_trust(Request::Links)? else {
+            return Err(crate::control::ControlError::UnexpectedResponse {
+                expected: "device links",
+                actual: "another device reply",
+            });
+        };
+        let devices = links.into_iter().map(|link| Device {
+            device: link.device,
+            standing: Standing::NotChosen,
+            connection: None,
+        });
+        Ok(Devices {
+            every: false,
+            devices: devices.collect(),
+        })
+    }
+
     /// Whether `automation` is still there to keep the chats of its runs that
     /// are only read. Those the person took over are no longer its own, which
     /// the workspace model says.

@@ -8588,7 +8588,7 @@ fn atlas_and_notes() -> Vec<TargetChoice> {
 }
 
 /// A saved automation started by `when`, in `target` or a folder of its own.
-fn placed(when: When, target: Option<Target>) -> Automation {
+pub(super) fn placed(when: When, target: Option<Target>) -> Automation {
     let mut saved = automation();
     saved.enabled = true;
     let definition = &mut saved.definition;
@@ -8608,7 +8608,7 @@ fn placed(when: When, target: Option<Target>) -> Automation {
     saved
 }
 
-fn editing_placed(saved: &Automation) -> State {
+pub(super) fn editing_placed(saved: &Automation) -> State {
     let mut state = State {
         selected: Some(saved.clone()),
         ..State::default()

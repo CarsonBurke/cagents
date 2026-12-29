@@ -2317,6 +2317,11 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
                 trigger_command: String::new(),
                 trigger_interval: String::new(),
                 trigger_timeout: String::new(),
+                devices: Some(crate::automations::UnsentDevices {
+                    every: false,
+                    devices: vec!["laptop".into()],
+                    by_hand: vec!["laptop".into()],
+                }),
             },
             crate::automations::UnsentAutomation {
                 base: None,
@@ -2369,6 +2374,7 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
                 trigger_command: "wacli-ai poll".into(),
                 trigger_interval: "60".into(),
                 trigger_timeout: "15".into(),
+                devices: None,
             },
         ],
         commands: vec![crate::commands::UnsentCommand {

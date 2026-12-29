@@ -10,7 +10,7 @@ use crate::{
         Automation, CommandChoice, Definition, Firing, HistoryCursor, PromptScope, Request,
         Response, RunDetail, Schedule, SchedulePattern, SessionMode, StartProblem, Summary,
         TriggerId, WEEKDAYS, When, builtin,
-        prompts::{Decision, Outcome},
+        prompts::{self, Decision, Outcome, devices::Devices},
         reuse_time_label,
     },
     candidates::steward::MAX_AT_ONCE,
@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 mod bot_action;
 mod bot_page;
+mod devices_row;
 mod draft_view;
 mod duplicate;
 mod formatting;
@@ -50,6 +51,7 @@ use bot_action::{Agreement, Asked, OnPage};
 pub use bot_page::{Fact, facts_card};
 pub use cagents_ui_kit::bot::BotAction;
 use cagents_ui_kit::bot::{held_reason, interrupted};
+pub use devices_row::DevicesRead;
 use draft_view::*;
 use formatting::*;
 pub use formatting::{
@@ -245,6 +247,21 @@ pub enum Action {
     },
     /// Reads that again after it couldn't be read.
     ReadCommand,
+    /// The linked devices, and which of them the bot in the form answers; see
+    /// [`State::devices_to_read`].
+    DevicesRead {
+        form: Uuid,
+        result: std::sync::Arc<Result<Devices, String>>,
+    },
+    /// Reads those again after they couldn't be read.
+    ReadDevices,
+    /// What the reader does in the list of devices.
+    Devices(devices_row::Action),
+    /// Whether an [`Effect::ChooseDevices`] was done.
+    DevicesChosen {
+        sequence: u64,
+        result: std::sync::Arc<Result<(), String>>,
+    },
     KeepDraft(u64),
     DiscardDraft(u64),
     Save,
@@ -367,6 +384,8 @@ impl Action {
             self,
             Self::Received { .. }
                 | Self::CommandRead { .. }
+                | Self::DevicesRead { .. }
+                | Self::DevicesChosen { .. }
                 | Self::Tick
                 | Self::More
                 | Self::ReadList
@@ -381,6 +400,12 @@ pub enum Effect {
         sequence: u64,
         request: Request,
     },
+    /// Has the bot just saved answer these devices, for an
+    /// [`Action::DevicesChosen`].
+    ChooseDevices {
+        sequence: u64,
+        request: prompts::devices::Request,
+    },
     OpenRun(RunDetail),
     ReadRun(RunRead),
     ReviewProposal {
@@ -391,6 +416,8 @@ pub enum Effect {
     EnterMenu(widget::Id),
     /// Puts the keyboard back on what opened the menu just closed.
     ReturnFocus(widget::Id),
+    /// Moves the keyboard and the list of a control in the form.
+    Widget(cosmic::iced::Task<std::convert::Infallible>),
     /// Asks for the file to import; see [`Action::PickImport`].
     PickImport,
 }
@@ -558,6 +585,8 @@ enum Pending {
     /// Has the daemon look at the folder of the automation being edited, which
     /// saving it to be on would agree to.
     CheckSave,
+    /// Saves which devices the automation just saved answers.
+    ChooseDevices,
     /// Turns on the automation just saved.
     EnableSaved {
         /// It was on before the edit, which paused it.
@@ -624,6 +653,7 @@ impl Pending {
             Self::Save
                 | Self::Resave
                 | Self::CheckSave
+                | Self::ChooseDevices
                 | Self::EnableSaved { .. }
                 | Self::Mutate
                 | Self::OpenRun
@@ -810,6 +840,9 @@ pub struct Draft {
     folder_doubt: Option<StartProblem>,
     /// What the saved command its runs follow says, once read.
     command_read: Option<CommandRead>,
+    /// The linked devices whose prompts it answers. Kept beside the bot rather
+    /// than in it, so they are read and saved by themselves.
+    devices: devices_row::FormDevices,
     /// Whose models were last asked for; see [`State::models_to_read`].
     models_asked: Option<ModelSource>,
     /// What was sent to be saved since then, whose replies may have been lost.
@@ -923,6 +956,7 @@ impl Draft {
             folder_look: None,
             folder_doubt: None,
             command_read: None,
+            devices: Default::default(),
             models_asked: None,
             sent: Vec::new(),
             refusal: None,
@@ -1743,6 +1777,7 @@ impl Draft {
         self.baseline
             .as_ref()
             .is_some_and(|baseline| self.values() != *baseline)
+            || self.changes_devices()
     }
 
     /// Suggestions for the typed timezone; none once it names a zone.
@@ -2797,7 +2832,10 @@ impl State {
     fn saving(&self) -> bool {
         matches!(
             self.pending,
-            Some((_, Pending::Save | Pending::Resave | Pending::CheckSave))
+            Some((
+                _,
+                Pending::Save | Pending::Resave | Pending::CheckSave | Pending::ChooseDevices
+            ))
         )
     }
     pub fn can_discard_draft(&self) -> bool {
@@ -3229,6 +3267,22 @@ impl State {
         };
         draft.folder_look = draft.base.map(|(_, revision)| (revision, looked));
         self.save()
+    }
+
+    /// All that `draft` changes is saved: shows the automation, and has it on
+    /// if it is to be.
+    fn saved(&mut self, draft: Option<Draft>) -> Option<Effect> {
+        self.set_automation_section(Section::Automations);
+        self.history.clear();
+        self.history_status = HistoryStatus::Unrequested;
+        self.history_next = None;
+        self.requested_run = None;
+        let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
+        if let Some(draft) = draft.filter(|draft| !enabled && draft.turns_on()) {
+            return self.enable_saved(&draft);
+        }
+        self.notice = Some(if enabled { "Saved." } else { SAVED_PAUSED }.into());
+        None
     }
 
     /// The automation was saved, and is to be on. An edit that changes what
@@ -4137,8 +4191,16 @@ impl State {
             (&action, self.pending),
             (Action::Received { sequence, result }, Some((expected, _)))
                 if *sequence == expected && result.is_ok()
+        ) || matches!(
+            (&action, self.pending),
+            (Action::DevicesChosen { sequence, result }, Some((expected, _)))
+                if *sequence == expected && result.is_ok()
         );
-        let settles = !action.background() || matches!(action, Action::Received { .. });
+        let settles = !action.background()
+            || matches!(
+                action,
+                Action::Received { .. } | Action::DevicesChosen { .. }
+            );
         let mut effect = self.apply(action);
         if !self.pending.is_some_and(|(_, pending)| pending.command())
             && let Some(next) = self.open_after_command.take()
@@ -4382,6 +4444,13 @@ impl State {
             }
             return None;
         }
+        if let Action::DevicesRead { form, result } = action {
+            self.devices_read(form, std::sync::Arc::unwrap_or_clone(result));
+            return None;
+        }
+        if let Action::DevicesChosen { sequence, result } = action {
+            return self.devices_chosen(sequence, std::sync::Arc::unwrap_or_clone(result));
+        }
         // Whatever else the person does closes it; see `update`.
         if let Action::Menu(open) = action {
             self.menu_open = self
@@ -4425,6 +4494,14 @@ impl State {
             }
         }
         if self.discard_draft.is_some() && !action.background() && !action.answers_draft_dialog() {
+            return None;
+        }
+        // The list opens and closes whatever is being read.
+        if let Action::Devices(action) = action {
+            return self.act_on_devices(action);
+        }
+        if matches!(action, Action::ReadDevices) {
+            self.read_devices_again();
             return None;
         }
         if matches!(action, Action::PickImport) {
@@ -4800,23 +4877,12 @@ impl State {
                         self.opened = Some(id);
                     }
                     if matches!(pending, Pending::Save) {
+                        if let Some(choose) = self.choose_devices() {
+                            return Some(choose);
+                        }
                         let draft = self.draft.take();
-                        self.set_automation_section(Section::Automations);
-                        self.history.clear();
-                        self.history_status = HistoryStatus::Unrequested;
-                        self.history_next = None;
-                        let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
-                        self.requested_run = None;
-                        match draft.filter(|draft| !enabled && draft.turns_on()) {
-                            Some(draft) => {
-                                if let Some(turns_on) = self.enable_saved(&draft) {
-                                    return Some(turns_on);
-                                }
-                            }
-                            None => {
-                                self.notice =
-                                    Some(if enabled { "Saved." } else { SAVED_PAUSED }.into());
-                            }
+                        if let Some(turns_on) = self.saved(draft) {
+                            return Some(turns_on);
                         }
                     } else if let Pending::EnableSaved { was_on } = pending {
                         self.notice = Some(

@@ -1217,6 +1217,19 @@ pub struct UnsentAutomation {
     pub trigger_interval: String,
     #[serde(default)]
     pub trigger_timeout: String,
+    /// The linked devices chosen in it, if that isn't what was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<UnsentDevices>,
+}
+
+/// The linked devices whose prompts a bot is to answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentDevices {
+    /// Also each one linked later.
+    pub every: bool,
+    pub devices: Vec<String>,
+    /// Those of them ticked by hand.
+    pub by_hand: Vec<String>,
 }
 
 fn readable_definition<'de, D: serde::Deserializer<'de>>(
