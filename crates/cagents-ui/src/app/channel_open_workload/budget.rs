@@ -31,10 +31,34 @@ struct Budget {
     longest: f64,
 }
 
+impl Budget {
+    const fn of(scene: &'static str, whole: f64, longest: f64) -> Self {
+        Self {
+            scene,
+            whole,
+            longest,
+        }
+    }
+}
+
 /// Set from a run on the build host, with [`TOLERANCE`] above for what differs
 /// between runs. Raise one only in a change that says what the person gets for
 /// it; lower it when a change makes its scene cheaper, so that the gain stays.
-const BUDGETS: &[Budget] = &[];
+const BUDGETS: &[Budget] = &[
+    Budget::of("open a long chat for the first time", 415.0, 41.0),
+    Budget::of("switch between two long chats", 123.0, 100.0),
+    Budget::of("a frame in which nothing changed", 9.9, 9.9),
+    Budget::of("type a key, nothing else at work", 10.2, 9.9),
+    Budget::of("save a message being written", 11.1, 9.9),
+    Budget::of("one of three visible chats says more", 23.5, 11.2),
+    Budget::of("a hidden chat says more", 10.2, 9.9),
+    Budget::of("a hidden chat stops or starts working", 94.0, 50.0),
+    Budget::of("type a key while twenty chats answer", 49.0, 14.2),
+    Budget::of("an agent in another channel changes", 30.9, 21.0),
+    Budget::of("the pointer moves down a sidebar row", 20.9, 10.9),
+    Budget::of("the wheel turns a notch in a long chat", 31.8, 21.2),
+    Budget::of("a chat starts or stops beside scheduled ones", 108.5, 63.5),
+];
 
 /// How far over its budget a scene may run: hash seeds and allocation differ
 /// between processes.
