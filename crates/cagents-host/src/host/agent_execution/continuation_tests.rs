@@ -6279,6 +6279,48 @@ fn a_wait_marked_for_a_newer_version_is_left_to_it() {
     assert!(chat.wait().is_some());
 }
 
+/// A command's run that goes on under another account says so, and what that
+/// one doesn't list, which the account it was accepted on did.
+#[test]
+fn a_commands_run_says_which_account_it_went_on_under() {
+    if isolated("host::agent_execution::continuation::tests::a_commands_run_says_which_account_it_went_on_under").is_some() {
+        return;
+    }
+    let limited = LimitedAgent::new(|accounts, request| {
+        accounts.lists_opus_at(&accounts.default, &["low", "medium", "high"]);
+        accounts.lists_opus_at(&accounts.other, &["low", "medium"]);
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.model = Some("opus".into());
+        spec.reasoning_effort = Some("high".into());
+    });
+    let (host, accounts) = (&limited.chat.host, &limited.chat.accounts);
+    let request = follow_up(limited.agent, "USAGE_LIMIT");
+    let run = super::super::tests::run_command(host, request, &accounts.default, None);
+    let recorded = || super::super::tests::command_run(host, run.id);
+    eventually("the run going on under the other account", || {
+        limited.chat.scan();
+        recorded().routing.unwrap().account == accounts.other.id()
+    });
+    let went_on = recorded();
+    let routing = went_on.routing.unwrap();
+    assert!(
+        matches!(
+            routing.reason,
+            crate::commands::RoutingReason::Capacity { .. }
+        ),
+        "{routing:?}"
+    );
+    assert_eq!(routing.refused, []);
+    assert_eq!(
+        went_on.unlisted.as_deref(),
+        Some(
+            "Claude Code doesn't list high effort for opus, so the agent may run at another. It lists: low, medium."
+        )
+    );
+}
+
 /// An agent someone asked for, whose account runs out during its second run.
 struct LimitedAgent {
     chat: Limited,

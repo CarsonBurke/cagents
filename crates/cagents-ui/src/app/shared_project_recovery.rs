@@ -300,7 +300,7 @@ impl Cagents {
                 Raised::Asked,
                 format!(
                     "Earlier reads of {} haven’t finished, so it can’t be read again yet.",
-                    repository.display()
+                    crate::workspace_model::primary_checkout(repository).display()
                 ),
             ));
             return Task::none();
@@ -687,6 +687,27 @@ mod tests {
 
         second.release.send(()).unwrap();
         second.finished.await.unwrap();
+    }
+
+    #[test]
+    fn a_retry_that_cannot_start_names_the_project_by_its_folder() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let repository = PathBuf::from("/mnt/tools/.git");
+        let stuck = [Arc::new(()), Arc::new(())];
+        let mut checkout = Checkout {
+            workers: stuck.iter().map(Arc::downgrade).collect(),
+            ..Checkout::default()
+        };
+        checkout.fail("Timed out".into(), None, Instant::now());
+        app.shared_project_recovery
+            .checkouts
+            .insert(repository.clone(), checkout);
+
+        drop(app.retry_shared_checkout(&repository));
+        assert_eq!(
+            app.status.as_ref().unwrap().message,
+            "Earlier reads of /mnt/tools haven’t finished, so it can’t be read again yet."
+        );
     }
 
     #[tokio::test(start_paused = true)]

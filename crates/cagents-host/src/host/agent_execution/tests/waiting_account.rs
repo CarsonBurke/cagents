@@ -91,6 +91,30 @@ fn started(host: &SharedHost, agent: AgentId, run: RunId) -> Option<String> {
 
 impl Waiting {
     fn new(ask: impl FnOnce(&mut Spec, &Accounts)) -> Self {
+        Self::asked_by(ask, |host, request, _| {
+            submit(host, &Authority::default(), request).unwrap()
+        })
+    }
+
+    /// As [`Self::new`], for a saved command's agent whose run says
+    /// `unlisted` of the account it was accepted on.
+    fn of_command(ask: impl FnOnce(&mut Spec, &Accounts), unlisted: Option<&str>) -> Self {
+        Self::asked_by(ask, |host, request, accounts| {
+            let run = run_command(host, request, &accounts.default, unlisted);
+            let store = registry(host).unwrap();
+            let store = store.lock().unwrap();
+            Accepted {
+                agent: store.agent(run.agent).unwrap(),
+                run: store.agent_run(run.id).unwrap(),
+                created: true,
+            }
+        })
+    }
+
+    fn asked_by(
+        ask: impl FnOnce(&mut Spec, &Accounts),
+        submit: impl FnOnce(&SharedHost, Submit, &Accounts) -> Accepted,
+    ) -> Self {
         let (host, root, mut request, accounts) = host_with_accounts();
         take_the_only_slot(&host, &request);
         request.idempotency_key = "waits".into();
@@ -99,7 +123,7 @@ impl Waiting {
             unreachable!()
         };
         ask(spec, &accounts);
-        let accepted = submit(&host, &Authority::default(), request.clone()).unwrap();
+        let accepted = submit(&host, request.clone(), &accounts);
         assert!(waits_for_slot(&host, accepted.run.id));
         assert_eq!(accepted.agent.spec.account, Some(accounts.default.id()));
         Self {
@@ -212,6 +236,44 @@ fn a_waiting_agent_starts_on_the_account_its_project_uses_by_then() {
         "the change alone neither ends nor starts it"
     );
     waiting.starts_on_work();
+}
+
+/// A command's run says which account it started on, and what that one doesn't
+/// list, not what was true of the account it was accepted on.
+#[test]
+fn a_waiting_commands_run_says_which_account_it_started_on() {
+    if isolated(&name(
+        "a_waiting_commands_run_says_which_account_it_started_on",
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let ask = |spec: &mut Spec, accounts: &Accounts| {
+        spec.model = Some("opus".into());
+        spec.reasoning_effort = Some("high".into());
+        accounts.lists_opus_at(&accounts.default, &["low", "medium"]);
+        accounts.lists_opus_at(&accounts.other, &["low", "medium", "high"]);
+    };
+    let waiting = Waiting::of_command(ask, Some("It may run at another effort."));
+    let run = waiting.accepted.run.id;
+    let accepted = command_run(&waiting.host, run);
+    assert_eq!(
+        accepted.routing.unwrap().account,
+        waiting.accounts.default.id()
+    );
+    assert!(accepted.unlisted.is_some());
+    waiting.give_work();
+    waiting.starts_on_work();
+    let started = command_run(&waiting.host, run);
+    let routing = started.routing.unwrap();
+    assert_eq!(routing.account, waiting.accounts.other.id());
+    assert_eq!(
+        routing.reason,
+        crate::commands::RoutingReason::SelectedAccount
+    );
+    assert_eq!(routing.refused, []);
+    assert_eq!(started.unlisted, None);
 }
 
 /// Checks that an agent whose project's new account is in the state `status`

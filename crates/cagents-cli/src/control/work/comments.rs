@@ -313,7 +313,10 @@ pub(super) fn item_name(item: &ItemRef) -> String {
     };
     match &item.pull_request {
         Some(pull_request) => format!("{name}  {pull_request}"),
-        None => format!("{name}  {}", item.project.display()),
+        None => format!(
+            "{name}  {}",
+            super::super::format::project_folder(&item.project).display()
+        ),
     }
 }
 
@@ -399,7 +402,7 @@ mod tests {
         assert_eq!(lines[2..4], ["    Why?", "        if  quota {"]);
         assert!(lines[4].ends_with("  src/a.rs:5"), "{shown}");
         assert!(!shown.contains('\u{1b}'), "{shown}");
-        assert_eq!(lines[7], "other  /app/.git");
+        assert_eq!(lines[7], "other  /app");
         assert_eq!(human(&[], 0), "No comments");
         assert!(!shown.contains("from session"), "{shown}");
 
