@@ -478,10 +478,10 @@ impl Cagents {
     }
 
     /// Which of the pages every bot shares is focused.
-    fn focused_bots_page(&self) -> Option<crate::sidebar::BotsPage> {
+    pub(super) fn focused_bots_page(&self) -> Option<crate::sidebar::BotsPage> {
         use crate::sidebar::BotsPage;
         let focused = self.card_state(self.workspace.focused()?)?;
-        if focused.kind != CardKind::Automations {
+        if focused.kind != CardKind::Automations || self.automation_ui.reviews_import() {
             None
         } else if self.automation_ui.shows_commands() {
             Some(BotsPage::Commands)

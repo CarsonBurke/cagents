@@ -550,6 +550,13 @@ mod tests {
         drop(app.bots_read(Ok(Some(read))));
         assert!(app.status.is_none());
         assert_eq!(app.automation_ui.title(), "Import bots");
+        // Nothing else of the bots is what shows, and it is again once left.
+        assert!(app.focused_bots_page().is_none());
+        drop(app.review_import(Review::Close));
+        assert_eq!(
+            app.focused_bots_page(),
+            Some(crate::sidebar::BotsPage::History)
+        );
     }
 
     #[test]
