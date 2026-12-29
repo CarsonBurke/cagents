@@ -154,7 +154,7 @@ pub(super) fn prompt_devices(
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::{
-        automations::prompts::devices::{Devices, Linked, Reply, Request},
+        automations::prompts::devices::{Devices, Linked, ONLY_EVERY_PROJECT, Reply, Request},
         host::{
             agent_execution::terminals::{Guardrail, admit_person_only, admit_person_or_full},
             automations::prompts::{device_connections, devices_changed},
@@ -197,9 +197,7 @@ pub(super) fn prompt_devices(
         registry
             .automation(automation)
             .map_err(|why| invalid(&why))?;
-        Err(invalid(
-            "Only a bot that answers the permission prompts of every project can answer those on other devices",
-        ))
+        Err(invalid(ONLY_EVERY_PROJECT))
     };
     let connected = |mut devices: Devices| {
         let mut connections = device_connections(host);
@@ -210,7 +208,11 @@ pub(super) fn prompt_devices(
     };
     let answer = match request {
         Request::Read { automation } => {
-            must_answer(automation)?;
+            // One that answers a single project has devices to choose from as
+            // well, and may have been stopped on some.
+            registry()
+                .automation(automation)
+                .map_err(|why| invalid(&why))?;
             connected(chosen::prompt_devices(automation)?)
         }
         Request::Choose {

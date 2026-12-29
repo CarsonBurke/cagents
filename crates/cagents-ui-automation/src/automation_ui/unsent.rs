@@ -90,6 +90,7 @@ impl Draft {
             trigger_command: self.trigger_command.clone(),
             trigger_interval: self.trigger_interval.clone(),
             trigger_timeout: self.trigger_timeout.clone(),
+            devices: self.devices.unsent(),
         }
     }
 
@@ -193,6 +194,7 @@ impl Draft {
         self.trigger_command = unsent.trigger_command;
         self.trigger_interval = unsent.trigger_interval;
         self.trigger_timeout = unsent.trigger_timeout;
+        self.devices.put_back(unsent.devices);
         self.refresh_timezone_matches();
     }
 }

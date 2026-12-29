@@ -1118,15 +1118,28 @@ fn a_person_is_told_which_bots_decide_and_which_cannot() {
         scope: PromptScope::Project,
     };
     let narrow = crate::host::automations::service::create(&here.host, definition).unwrap();
-    for (automation, why) in [
-        (Uuid::from_u128(9), crate::automations::NOT_FOUND),
-        (narrow.id, "of every project"),
+    let unknown = Uuid::from_u128(9);
+    for (request, why) in [
+        (
+            Request::Read {
+                automation: unknown,
+            },
+            crate::automations::NOT_FOUND,
+        ),
+        (choose(unknown, false), crate::automations::NOT_FOUND),
+        (choose(narrow.id, false), "of every project"),
     ] {
-        for request in [Request::Read { automation }, choose(automation, false)] {
-            let error = ask(request).unwrap_err();
-            assert!(error.message.contains(why), "{}", error.message);
-        }
+        let error = ask(request).unwrap_err();
+        assert!(error.message.contains(why), "{}", error.message);
     }
+    // Its form shows them as it is made to answer every project.
+    let read = Request::Read {
+        automation: narrow.id,
+    };
+    let Ok(Reply::Devices(devices)) = ask(read) else {
+        panic!("its devices weren't read");
+    };
+    assert_eq!(devices.devices.len(), 1);
 
     ask(choose(here.by.id, true)).unwrap();
     let linked = || {

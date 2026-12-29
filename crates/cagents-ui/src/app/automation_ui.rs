@@ -15,6 +15,9 @@ pub(super) const PROJECT_NOT_LOADED: &str = "The agent's project and channel are
 pub(super) const WORKTREE_NOT_LOADED: &str =
     "The agent's worktree view is not loaded in this window. Open its project, then try again.";
 
+/// Why the devices a bot answers couldn't be saved by a daemon from before that.
+const DEVICES_NEED_UPDATE: &str = "The background service has to be updated first.";
+
 /// Why a bot needs a look, for its row in the sidebar to be marked with and
 /// to say.
 fn bot_warning(row: &crate::automations::Summary) -> Option<crate::sidebar::BotWarning> {
@@ -131,6 +134,25 @@ pub(super) fn open_run_on_client(
         labels = client.read_agent_labels().map_err(failed)?;
     }
     Ok((response, labels, opened_model, client.proof().clone()))
+}
+
+/// Asks the daemon something for `activity`, off the UI thread.
+fn on_connection<T: Send + 'static>(
+    activity: super::request_failure::Activity,
+    ask: impl FnOnce(&mut transport::Connection) -> Result<T, crate::control::ControlError>
+    + Send
+    + 'static,
+) -> iced::Task<Result<T, String>> {
+    let context = transport::Context::capture();
+    let scoped = context.is_scoped();
+    iced::Task::future(async move {
+        tokio::task::spawn_blocking(move || {
+            ask(&mut context.connect(activity)?)
+                .map_err(|error| super::request_failure::message(error, activity, scoped))
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
+    })
 }
 
 /// Reads made along with the pane's own, each expected to be what it asks for
@@ -1025,6 +1047,28 @@ impl Cagents {
         })
     }
 
+    /// Reads the linked devices that the automation form open here offers,
+    /// unless it has them.
+    fn read_automation_devices(&mut self) -> Task<Message> {
+        use crate::automations::prompts::devices::Request;
+        let Some(read) = self.automation_ui.devices_to_read() else {
+            return Task::none();
+        };
+        let activity = super::request_failure::Activity::ReadBotDevices;
+        on_connection(activity, move |client| match read.automation {
+            Some(automation) => client
+                .prompt_devices(Request::Read { automation })
+                .map(Option::unwrap_or_default),
+            None => client.linked_devices(),
+        })
+        .map(move |result| {
+            cosmic::Action::App(Message::AutomationUi(Action::DevicesRead {
+                form: read.form,
+                result: Arc::new(result),
+            }))
+        })
+    }
+
     /// Applies a daemon's reply. One that shows a run on an account added
     /// elsewhere has the accounts read again, so that it can be named.
     pub(super) fn automation_received(
@@ -1113,7 +1157,10 @@ impl Cagents {
         };
         let was_question = self.automation_ui.draft_question();
         let effect = self.automation_ui.update(action);
-        let reads_command = self.read_automation_command();
+        let reads_form = Task::batch([
+            self.read_automation_command(),
+            self.read_automation_devices(),
+        ]);
         if let Some(selected) = self.automation_ui.selected_automation() {
             self.bot_inspector
                 .cache
@@ -1190,6 +1237,23 @@ impl Cagents {
             Some(Effect::PickImport) => self.pick_import(),
             Some(Effect::EnterMenu(content)) => crate::ui_controls::enter_popover(content),
             Some(Effect::ReturnFocus(opener)) => crate::ui_controls::return_focus(opener),
+            Some(Effect::Widget(task)) => task.map(|never| match never {}),
+            Some(Effect::ChooseDevices { sequence, request }) => {
+                let activity = super::request_failure::Activity::ChangeAutomations;
+                on_connection(activity, move |client| client.prompt_devices(request)).map(
+                    move |result| {
+                        let result = result.and_then(|chosen| {
+                            chosen
+                                .map(drop)
+                                .ok_or_else(|| DEVICES_NEED_UPDATE.to_owned())
+                        });
+                        cosmic::Action::App(Message::AutomationUi(Action::DevicesChosen {
+                            sequence,
+                            result: Arc::new(result),
+                        }))
+                    },
+                )
+            }
             Some(Effect::ReadRun(run)) => {
                 if let Some((card, host)) = receipt_source {
                     self.defer_run_attention(card, run, host);
@@ -1299,9 +1363,9 @@ impl Cagents {
                     self.synchronize_workspace_scroll(),
                 ])
             };
-            Task::batch([focus, task, refresh_inspector, reads_command])
+            Task::batch([focus, task, refresh_inspector, reads_form])
         } else {
-            Task::batch([task, next_focus, refresh_inspector, reads_command])
+            Task::batch([task, next_focus, refresh_inspector, reads_form])
         }
     }
 

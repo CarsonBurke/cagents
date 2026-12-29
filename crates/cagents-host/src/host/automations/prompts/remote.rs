@@ -11,7 +11,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -84,7 +84,7 @@ pub(in crate::host) struct Offers {
     handed: Condvar,
     /// When this daemon took over from the one before, whose answers it doesn't
     /// count.
-    started: OnceLock<Instant>,
+    started: TookOver,
     /// Held while whom the person allows changes.
     setting: Mutex<()>,
     /// Whether what an earlier daemon settled was kept for this one.
@@ -100,6 +100,16 @@ pub(in crate::host) struct Offers {
     slow: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
+/// A daemon makes its [`Offers`] once no earlier one serves any more, so that
+/// is when it started.
+struct TookOver(Mutex<Instant>);
+
+impl Default for TookOver {
+    fn default() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+}
+
 impl Offers {
     /// Tells whoever watches that the prompts to offer may have changed.
     pub(in crate::host) fn changed(&self) {
@@ -108,9 +118,11 @@ impl Offers {
         }
     }
 
-    /// Notes that no earlier daemon serves any more.
-    pub(in crate::host) fn daemon_started(&self) {
-        let _ = self.started.set(Instant::now());
+    /// As in a daemon that has run for long, so that a stop has no answers of
+    /// the one before to wait for.
+    #[cfg(test)]
+    pub(in crate::host) fn long_started(&self) {
+        *self.started.0.lock().unwrap() -= HANDED_OVER;
     }
 
     fn looks(&self) -> MutexGuard<'_, BTreeMap<(Uuid, Named), Looked>> {
@@ -159,11 +171,8 @@ impl Offers {
     /// and its session refuses it.
     fn until_handed_over(&self, peer: Uuid, within: Duration) {
         let end = Instant::now() + within;
-        if let Some(early) =
-            (self.started.get()).and_then(|started| within.checked_sub(started.elapsed()))
-        {
-            std::thread::sleep(early);
-        }
+        let started = *self.started.0.lock().unwrap_or_else(|p| p.into_inner());
+        std::thread::sleep(within.saturating_sub(started.elapsed()));
         let handing = self.handing.lock().unwrap_or_else(|p| p.into_inner());
         let busy = |handing: &mut BTreeMap<Uuid, usize>| handing.contains_key(&peer);
         let left = end.saturating_duration_since(Instant::now());

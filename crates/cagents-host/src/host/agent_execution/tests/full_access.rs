@@ -505,6 +505,7 @@ fn a_full_agent_types_into_agents_terminals_but_never_as_someone_else() {
     for client in [USER, FULL] {
         answerers(client, Answering::Read).unwrap();
     }
+    host.services().prompt_offers().long_started();
     answerers(USER, stop.clone()).unwrap();
     for client in [LIMITED, LINKED] {
         refusal(answerers(client, Answering::Read));

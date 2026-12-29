@@ -694,7 +694,9 @@ can be proved again even when the device cannot be reached to forget it.
 
 A bot that answers permission prompts in every project, such as **Permission
 reviewer**, can also answer those waiting on linked devices. Until you choose a
-device for it, nothing about that device's prompts is sent here:
+device for it, nothing about that device's prompts is sent here. Open the bot,
+choose **Edit** and tick the devices under **Devices**. The row is there while the
+bot answers **Every project** and a device is linked. In a terminal:
 
 ```console
 cagents bot devices BOT                 # which it answers, and how each stands
@@ -705,7 +707,7 @@ cagents bot devices BOT --none
 
 `BOT` is the ID that `cagents bot list` shows.
 
-Only you can choose, in a terminal outside cagents. An agent is refused, whatever
+Only you can choose, there or in a terminal outside cagents. An agent is refused, whatever
 its approvals. If an agent links a device, or you link it in a shell inside
 cagents, a bot that answers every device doesn't answer that one until you choose
 it.
@@ -727,10 +729,15 @@ computers need a cagents that knows this; one that is too old is shown as needin
 an update.
 
 A person at the device can [stop this computer](#stopping-a-computer-on-the-device)
-answering there. It is then shown here as stopped on the device, and `--every`
-passes over it. Naming that device chooses it again: along with the others the
-bot answers, or after `--every`. Unlinking a device, or linking it again, starts
-fresh and forgets that it was stopped.
+answering there. It is then shown here as stopped on the device, and **Every
+device** and `--every` pass over it. Ticking that device chooses it again, also
+while **Every device** stays on, or naming it: along with the others the bot
+answers, or after `--every`. Unlinking a device, or linking it again, starts fresh
+and forgets that it was stopped.
+
+This computer hears of a stop when it next reaches the device for that bot. If
+you took the device off the bot before that, and the device was told so, it never
+does. Choosing the device again, also with `--every`, then lets the bot answer.
 
 ### Stopping a computer on the device
 

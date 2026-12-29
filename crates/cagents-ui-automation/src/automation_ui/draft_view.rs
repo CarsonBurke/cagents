@@ -160,8 +160,16 @@ impl Draft {
         } else {
             STEWARD_QUEUE
         };
+        // Where it still answers prompts, its projects say this.
+        let drops_devices = self.drops_devices().filter(|_| !self.answers_prompts());
         let detail = if self.drops_triggers() {
-            "Saving removes its other triggers.".to_owned()
+            ["Saving removes its other triggers."]
+                .into_iter()
+                .chain(drops_devices)
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else if let Some(drops) = drops_devices {
+            drops.to_owned()
         } else if self.runs_on_merges() {
             "Counts only pull requests from your worktrees.".to_owned()
         } else if self.is_external() {
@@ -619,13 +627,22 @@ impl Draft {
             && checkouts.len() > 1
             && (!self.only_answers_prompts()
                 || self.gone_checkout.is_some() && self.gone_checkout == self.target);
+        let drops_devices = self.drops_devices().filter(|_| self.answers_prompts());
         let mut rows = vec![select_row(
             label,
-            if chooses_checkout { "" } else { effect },
+            if let Some(drops) = drops_devices {
+                drops
+            } else if chooses_checkout {
+                ""
+            } else {
+                effect
+            },
             names,
             chosen,
             move |choice| Action::Place(places[choice]),
         )];
+        let host = crate::device::selected().map(|device| device.name.as_str());
+        rows.extend(self.devices_setting(host));
         if chooses_checkout {
             let labels = checkouts
                 .iter()

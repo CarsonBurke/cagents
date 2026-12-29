@@ -2005,7 +2005,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         proof,
         turn: lease.turn(),
     });
-    state.services.prompt_offers().daemon_started();
     if saved_state_claim.is_some() {
         // Only other computers need the ID, and they refuse a daemon that
         // reports none. Everything on this one opens without it.

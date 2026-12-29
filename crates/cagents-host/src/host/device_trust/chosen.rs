@@ -70,9 +70,18 @@ impl Prompts {
         wanted.collect()
     }
 
-    /// Chooses the device for `automation`, unless it already is.
+    /// Chooses the device for `automation`, unless it already is. It is the
+    /// choice the device still knows, if any: should someone have stopped that
+    /// one there, unheard here, the device says so.
     fn choose(&mut self, automation: Uuid) {
-        self.chosen.entry(automation).or_insert_with(Uuid::new_v4);
+        if self.chosen.contains_key(&automation) {
+            return;
+        }
+        let known = self.told.iter().find(|told| told.automation == automation);
+        let choice = known.map_or_else(Uuid::new_v4, |told| told.choice);
+        self.chosen.insert(automation, choice);
+        // What waits there by now is the person's, as with a new choice.
+        self.armed.remove(&automation);
     }
 }
 
@@ -232,9 +241,10 @@ impl Store {
     }
 
     fn note_told(&mut self, device: &str, link: LinkId, deciders: Vec<Decider>) {
-        if let Some(prompts) = self.prompts_of(device, link) {
-            prompts.told = deciders;
-        }
+        let Some(prompts) = self.prompts_of(device, link) else {
+            return;
+        };
+        prompts.told = deciders;
     }
 
     /// The device ended the choices of `ended`. Any the person made since are
@@ -499,6 +509,42 @@ mod tests {
         store.choose(bot.automation, true, &all, &[]).unwrap();
         assert!(store.follows(deciders)[0].told);
         assert_eq!(store.follows(deciders)[0].deciders, second);
+    }
+
+    #[test]
+    fn a_stop_not_heard_of_is_learned_once_the_device_is_chosen_again() {
+        let (bot, mut store) = (bot(1), Store::default());
+        let laptop = link(&mut store, "laptop");
+        let deciders = std::slice::from_ref(&bot);
+        let all = ["laptop".into()];
+        let choose = |store: &mut Store, devices: &[String]| {
+            store.choose(bot.automation, true, devices, &[]).unwrap();
+        };
+        choose(&mut store, &all);
+        let first = store.follows(deciders)[0].deciders.clone();
+        store.note_told("laptop", laptop, first.clone());
+        store.prompts_of("laptop", laptop).unwrap().armed = [(bot.automation, 1)].into();
+
+        // Out of reach, it was let go and chosen again: it is asked about the
+        // choice it knows, and gives none of what waited meanwhile.
+        choose(&mut store, &[]);
+        choose(&mut store, &all);
+        assert_eq!(store.follows(deciders)[0].deciders, first);
+        assert!(store.prompts_of("laptop", laptop).unwrap().armed.is_empty());
+        store.note_stopped("laptop", laptop, &first);
+        assert_eq!(standing(&store, "laptop"), Standing::Stopped);
+
+        // One that hears of the first change after the second only let that
+        // choice go, and nobody stopped anything: it is told the same again.
+        store.choose(bot.automation, true, &[], &all).unwrap();
+        let second = store.follows(deciders)[0].deciders.clone();
+        assert_ne!(second, first);
+        store.note_told("laptop", laptop, second.clone());
+        choose(&mut store, &[]);
+        choose(&mut store, &all);
+        store.note_told("laptop", laptop, Vec::new());
+        assert_eq!(store.follows(deciders)[0].deciders, second);
+        assert_eq!(standing(&store, "laptop"), Standing::Telling);
     }
 
     #[test]

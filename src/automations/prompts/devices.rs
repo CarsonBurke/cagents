@@ -9,6 +9,9 @@ use uuid::Uuid;
 
 use crate::device_trust::RelayState;
 
+/// Why another bot has no devices to answer.
+pub const ONLY_EVERY_PROJECT: &str = "Only a bot that answers the permission prompts of every project can answer those on other devices";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     /// The devices linked here, and what each is to `automation`.

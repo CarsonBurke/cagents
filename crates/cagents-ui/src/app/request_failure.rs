@@ -7,6 +7,8 @@ use crate::{automations::Request, control::ControlError, terminal_ipc::ProtocolE
 pub(super) enum Activity {
     ViewAutomations,
     ChangeAutomations,
+    /// Reading which devices a bot answers.
+    ReadBotDevices,
     ViewApprovals,
     DecideApproval,
     ViewLifecycle,
@@ -81,6 +83,7 @@ impl Activity {
         match self {
             Self::ViewAutomations => "view bots",
             Self::ChangeAutomations => "change bots",
+            Self::ReadBotDevices => "read your devices",
             Self::ViewApprovals => "view requests for new bots",
             Self::DecideApproval => "approve or decline requests for new bots",
             Self::ViewLifecycle => "view this bot's history",
@@ -396,6 +399,7 @@ mod tests {
                 "Couldn't approve or decline requests for new bots.",
             ),
             (Activity::ViewAutomations, "Couldn't view bots."),
+            (Activity::ReadBotDevices, "Couldn't read your devices."),
         ] {
             let internal = || ControlError::Remote {
                 code: ProtocolErrorCode::Internal,

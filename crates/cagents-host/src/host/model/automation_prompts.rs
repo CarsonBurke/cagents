@@ -491,14 +491,8 @@ impl Registry {
         for record in records {
             let automation: Automation =
                 serde_json::from_str(&record).map_err(|error| error.to_string())?;
-            let everywhere = When::PermissionPrompt {
-                scope: PromptScope::Everywhere,
-            };
-            if automation
-                .definition
-                .all_triggers()
-                .any(|when| *when == everywhere)
-            {
+            let definition = &automation.definition;
+            if definition.all_triggers().any(When::answers_every_project) {
                 deciders.push(Bot {
                     automation: automation.id,
                     name: automation.definition.name,
