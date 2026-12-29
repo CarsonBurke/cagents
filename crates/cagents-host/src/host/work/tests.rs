@@ -1406,22 +1406,189 @@ fn a_window_watching_the_board_reads_long_unread_worktrees_once() {
     let mut shared = handle.shared();
     let start = Instant::now();
     let long_unread = polled_worktree("/repo/long-unread", start, None);
-    let recent = polled_worktree("/repo/recent", start + SHOWN_STALE, None);
+    let recent = polled_worktree("/repo/recent", start + STALE_SOONEST, None);
     let watched = polled_worktree("/repo/watched", start, None);
     let unwatched = BTreeSet::from([long_unread.id, recent.id]);
     track_polled(
         &mut shared,
         vec![long_unread.clone(), recent, watched],
-        start + SHOWN_STALE,
+        start + STALE_SOONEST,
     )
     .unwatched = Some(unwatched);
-    assert!(shared.read_stale(start + SHOWN_STALE));
+    assert!(shared.read_stale(start + STALE_SOONEST));
     assert_eq!(
         shared.projects[Path::new("/repo")]
             .pending
             .as_ref()
             .map(|change| change.worktrees.clone()),
         Some(BTreeSet::from([long_unread.id]))
+    );
+}
+
+#[test]
+fn a_worktree_left_alone_is_read_again_less_often_when_someone_looks() {
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    let handle = polling_handle();
+    let mut shared = handle.shared();
+    let start = Instant::now();
+    let ago = |time: Duration| Some(now_unix_ms() - u64::try_from(time.as_millis()).unwrap());
+    let day = 24 * HOUR;
+    let edited = polled_worktree("/repo/edited", start, ago(day));
+    let mut made = polled_worktree("/repo/made", start, None);
+    made.created_at_unix_ms = ago(day);
+    let mut committed = polled_worktree("/repo/committed", start, None);
+    committed.created_at_unix_ms = ago(30 * day);
+    committed.head = Some(crate::work::Head {
+        oid: "a".repeat(40),
+        committed_at_unix_ms: ago(day),
+    });
+    let mut worked = polled_worktree("/repo/worked", start, None);
+    worked.created_at_unix_ms = ago(30 * day);
+    shared
+        .session_activity
+        .insert(worked.path.clone(), ago(day).unwrap());
+    let mut forgotten = polled_worktree("/repo/forgotten", start, None);
+    forgotten.created_at_unix_ms = ago(365 * day);
+    let of_a_day = BTreeSet::from([edited.id, made.id, committed.id, worked.id]);
+    let mut of_all = of_a_day.clone();
+    of_all.insert(forgotten.id);
+    track_polled(
+        &mut shared,
+        vec![edited, made, committed, worked, forgotten],
+        start,
+    )
+    .unwatched = Some(of_all.clone());
+    let mut asked = |after| {
+        shared.read_stale(start + after);
+        let tracked = shared.projects.get_mut(Path::new("/repo")).unwrap();
+        tracked.pending.take().map(|change| change.worktrees)
+    };
+    assert_eq!(asked(HOUR), None);
+    assert_eq!(asked(2 * HOUR), Some(of_a_day.clone()));
+    assert_eq!(asked(STALE_LATEST - HOUR), Some(of_a_day));
+    assert_eq!(
+        asked(STALE_LATEST),
+        Some(of_all),
+        "even a forgotten worktree is read again within half a day"
+    );
+}
+
+#[test]
+fn someone_looking_has_stale_worktrees_read_a_few_at_a_time_until_they_leave() {
+    let handle = polling_handle();
+    let mut shared = handle.shared();
+    let start = Instant::now();
+    let now = now_unix_ms();
+    // Each last edited a minute before the one after it in the list.
+    let count = 3 * STALE_READS;
+    let worktrees = (0..count)
+        .map(|index| {
+            let edited = now - (count - index) as u64 * 60_000;
+            polled_worktree(&format!("/repo/w{index}"), start, Some(edited))
+        })
+        .collect::<Vec<_>>();
+    let latest_first = worktrees
+        .iter()
+        .rev()
+        .map(|worktree| worktree.id)
+        .collect::<Vec<_>>();
+    track_polled(&mut shared, worktrees, start).unwatched =
+        Some(latest_first.iter().copied().collect());
+    let batch = |index: usize| {
+        Some(
+            latest_first[index * STALE_READS..][..STALE_READS]
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+        )
+    };
+    // A scan that reads what is pending, as `dispatch` and `publish` leave it.
+    let scan = |shared: &mut Shared, at: Instant| {
+        let tracked = shared.projects.get_mut(Path::new("/repo")).unwrap();
+        let read = tracked.pending.take().map(|change| change.worktrees);
+        let mut local = (**tracked.local.as_ref().unwrap()).clone();
+        for worktree in &mut local.worktrees {
+            if read
+                .as_ref()
+                .is_some_and(|read| read.contains(&worktree.id))
+            {
+                worktree.status_read_at = Some(at);
+            }
+        }
+        tracked.local = Some(Arc::new(local));
+        tracked.last_scan = Some(at);
+        read
+    };
+
+    shared.set_watching(true);
+    let looked = start + STALE_LATEST;
+    assert!(shared.read_stale(looked));
+    // A tick while the batch waits for its spacing adds nothing to it.
+    assert!(shared.queue_stale());
+    assert_eq!(scan(&mut shared, looked + SCAN_SPACING), batch(0));
+    assert!(shared.queue_stale());
+    assert_eq!(scan(&mut shared, looked + 2 * SCAN_SPACING), batch(1));
+
+    // Nobody looks any more, so the rest wait for someone who does.
+    shared.set_watching(false);
+    assert!(!shared.queue_stale());
+    assert_eq!(scan(&mut shared, looked + 3 * SCAN_SPACING), None);
+    shared.set_watching(true);
+    let again = looked + 4 * SCAN_SPACING;
+    assert!(shared.read_stale(again));
+    assert_eq!(scan(&mut shared, again + SCAN_SPACING), batch(2));
+    assert!(!shared.queue_stale(), "each is read once for one look");
+    assert!(shared.projects[Path::new("/repo")].looked_at.is_none());
+}
+
+#[test]
+fn a_stale_worktree_that_cannot_be_read_is_tried_once_for_someone_who_looks() {
+    let handle = polling_handle();
+    let mut shared = handle.shared();
+    let start = Instant::now();
+    let broken = polled_worktree("/repo/broken", start, None);
+    track_polled(&mut shared, vec![broken.clone()], start).unwatched =
+        Some(BTreeSet::from([broken.id]));
+    let looked = start + STALE_SOONEST;
+    assert!(shared.read_stale(looked));
+
+    // What a scan leaves of a worktree whose status it could not read.
+    let failed = scan::Worktree {
+        dirty: None,
+        error: Some("Git could not read it".into()),
+        status_read_at: None,
+        ..broken.clone()
+    };
+    track_polled(&mut shared, vec![failed], looked + SCAN_SPACING).unwatched =
+        Some(BTreeSet::from([broken.id]));
+    assert!(!shared.queue_stale());
+    assert!(shared.projects[Path::new("/repo")].looked_at.is_none());
+}
+
+#[test]
+fn a_project_scanning_when_someone_looks_reads_its_stale_worktrees_after() {
+    let handle = polling_handle();
+    let mut shared = handle.shared();
+    let start = Instant::now();
+    let stale = polled_worktree("/repo/stale", start, None);
+    let tracked = track_polled(&mut shared, vec![stale.clone()], start);
+    tracked.unwatched = Some(BTreeSet::from([stale.id]));
+    tracked.scanning = true;
+
+    assert!(!shared.read_stale(start + STALE_SOONEST));
+    let tracked = shared.projects.get_mut(Path::new("/repo")).unwrap();
+    assert!(tracked.pending.is_none());
+    tracked.scanning = false;
+    assert!(
+        shared.queue_stale(),
+        "its worker wakes the scanner when done"
+    );
+    assert_eq!(
+        shared.projects[Path::new("/repo")]
+            .pending
+            .as_ref()
+            .map(|change| change.worktrees.clone()),
+        Some(BTreeSet::from([stale.id]))
     );
 }
 

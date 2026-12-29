@@ -61,6 +61,26 @@ pub(super) struct Worktree {
     pub status_read_at: Option<Instant>,
 }
 
+impl Worktree {
+    /// When it last changed, as far as Git and its files say: when it was
+    /// made, its head was committed or a file with uncommitted changes was
+    /// edited, whichever came last.
+    pub fn changed_at_unix_ms(&self) -> Option<u64> {
+        [
+            self.created_at_unix_ms,
+            self.head
+                .as_ref()
+                .and_then(|head| head.committed_at_unix_ms),
+            self.dirty
+                .as_ref()
+                .and_then(|dirty| dirty.newest_modified_at_unix_ms),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Branch {
     pub oid: String,
@@ -740,20 +760,9 @@ fn scan_with<E: ProcessExecutor>(
     // path. Git's bookkeeping is watched in every one.
     let recent = |worktree: &Worktree| {
         worktree.dirty.as_ref().is_some_and(|dirty| dirty.paths > 0)
-            || [
-                worktree.created_at_unix_ms,
-                worktree
-                    .head
-                    .as_ref()
-                    .and_then(|head| head.committed_at_unix_ms),
-                worktree
-                    .dirty
-                    .as_ref()
-                    .and_then(|dirty| dirty.newest_modified_at_unix_ms),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|at| now_unix_ms.saturating_sub(at) <= crate::work::ACTIVE_WINDOW_MS)
+            || worktree
+                .changed_at_unix_ms()
+                .is_some_and(|at| now_unix_ms.saturating_sub(at) <= crate::work::ACTIVE_WINDOW_MS)
     };
     let interests = worktrees
         .iter()

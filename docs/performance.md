@@ -1285,9 +1285,13 @@ status of each worktree the event named or whose branch moved. Where a new
 registration may have missed events, it also reads the worktrees whose index
 changed since their last read, or whose own branch's or shared settings did. A
 worktree whose files are not watched is read every 15 s only while an agent works
-there or its files changed in the last four minutes, and once when a window
-starts watching the board with its status more than 15 minutes old. A
-request for a fresh board re-reads every worktree. A project whose
+there or its files changed in the last four minutes, and otherwise once its
+status is stale and someone comes to look at the board, as a window comes into
+view or regains focus. A status is stale when it is older than a twentieth of
+the time since anything last happened in the worktree, but never before 2
+minutes and always after 12 hours. One scan reads up to 32 stale worktrees, the
+last ones something happened in first, so what changes meanwhile shows between
+two of them. A request for a fresh board re-reads every worktree. A project whose
 bookkeeping cannot be watched is polled: each worktree comes due on its own,
 every 15 s while live and every 120 s otherwise, with the refs at each poll
 and the worktree list every 120 s.
@@ -1323,6 +1327,18 @@ measured disk reads, 6 to 48 MB/s, were almost all major page faults in its
 own executable from the scan threads under memory pressure, not Git's or
 transcript reads: what an idle daemon costs follows how often it runs code.
 
+Before, someone who came back to the board also had every worktree whose files
+are not watched read again once its status was 2 minutes old, all in one scan,
+and nothing that happened meanwhile showed until it ended. On a workstation
+whose board had 1,675 worktrees, a burst that fits this took 57 s of CPU and
+6.4 GB of disk reads in 32 s. By the ages of those worktrees, coming back now
+reads 18 of them after 3 minutes, 49 after an hour, 252 after four and all of
+them after twelve; this is worked out from the rule, not measured. In the
+fixture below every worktree is new, so all 246 unwatched ones are stale after
+2 minutes with either rule, and it shows what reading them 32 at a time does:
+with 400 worktrees of 200 directories, a commit made as the reads began reached
+the board after 2.1 and 2.6 s, where it took 5.2 and 24.6 s before.
+
 `scripts/measure-work-polling BIN_DIR [WORKTREES] [SECONDS] [ACTIVE]
 [DIRECTORIES]` builds a private fixture from a matched `cagents` and
 `cagentsd`: a project of WORKTREES worktrees (default 250) with DIRECTORIES
@@ -1339,7 +1355,12 @@ it, and the CLI's are reported apart from the daemon's. It also reports
 per-thread `/proc/PID/task/*/io` deltas, so `work-scan` read calls and bytes
 can be compared directly, each thread's wakeups, and, where `systemd-run`
 can place the daemon in its own scope, the block I/O of the daemon and its
-Git processes together. The fixture's
+Git processes together. Last, someone comes to look at the board: a phone
+allowed to follow this daemon watches it as a window does. The script reports
+how soon they have a board, how long a commit made a second later in an
+active worktree takes to reach it, and what the daemon read again for them.
+Status is read again for that once it is 2 minutes old, so let SECONDS be more
+than 120. The fixture's
 processes and setup commits read no Git configuration outside it. It removes
 everything it created on exit and refuses agent authority; run it from
 `ssh fw16`.

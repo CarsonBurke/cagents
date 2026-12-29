@@ -76,13 +76,25 @@ const SCAN_RETRY: Duration = Duration::from_secs(30);
 /// every other worktree and the worktree list.
 const ACTIVE_POLL: Duration = Duration::from_secs(15);
 const IDLE_POLL: Duration = Duration::from_secs(120);
-/// A window that starts watching the board, as it comes into view or its
-/// window regains focus, has every worktree whose files are not watched read
-/// again once its status is this old, so the board a person looks at is
-/// current without a rescan they ask for. A project whose bookkeeping cannot
-/// be watched reads every worktree at this cadence all the time; this reads
-/// only the unwatched ones, and only when someone looks.
-const SHOWN_STALE: Duration = IDLE_POLL;
+/// Someone who comes to look at the board, as a window comes into view or
+/// regains focus, has worktrees whose files are not watched read again, so
+/// what they look at is current without a rescan they ask for. One is stale
+/// once its status is older than this fraction of the time since anything
+/// happened there, as an HTTP cache judges a page that names no lifetime
+/// (RFC 9111, 4.2.2): the longer nothing has, the less likely it just did. A
+/// status visits every file, and a project can keep a thousand checkouts
+/// nobody has touched in weeks. What Git writes in one arrives as an event
+/// whatever its age, and so do edits once a session runs there.
+const STALE_FRACTION: u32 = 20;
+/// The youngest status read again for someone who looks. A project whose
+/// bookkeeping cannot be watched reads every worktree at this cadence all the
+/// time.
+const STALE_SOONEST: Duration = IDLE_POLL;
+/// However quiet its worktree, a status older than this is read again.
+const STALE_LATEST: Duration = Duration::from_secs(12 * 60 * 60);
+/// How many stale worktrees one scan reads. A scan shows what it read, and
+/// starts on what changed meanwhile, only once it is done.
+const STALE_READS: usize = 32;
 const SESSION_SAMPLE: Duration = Duration::from_secs(15);
 /// While a window watches the board, sessions are sampled this often, so a
 /// card's session state follows within it.
@@ -302,6 +314,9 @@ struct Tracked {
     /// A request asked for this scan and waits on it.
     urgent: bool,
     last_scan: Option<Instant>,
+    /// When someone last came to look at the board, until every worktree
+    /// that was stale then has been read.
+    looked_at: Option<Instant>,
     /// When a scan that re-read every worktree last finished. Most scans
     /// read only what an event moved, so a recent one is not a fresh board.
     last_full_scan: Option<Instant>,
@@ -375,6 +390,7 @@ impl Tracked {
             full: true,
             urgent: false,
             last_scan: None,
+            looked_at: None,
             last_full_scan: None,
             fetched_at_scan: 0,
             registered: false,
@@ -744,6 +760,9 @@ impl Shared {
         }
         self.watching = watching;
         for tracked in self.projects.values_mut() {
+            if !watching {
+                tracked.looked_at = None;
+            }
             if tracked.forge != Forge::NotGitHub
                 && let Some(last) = tracked.last_poll
             {
@@ -846,41 +865,81 @@ impl Shared {
         }
     }
 
-    /// Asks for a read of each worktree whose files are not watched and
-    /// whose status is [`SHOWN_STALE`], as a window starts watching the
-    /// board: its cards come into view. Cards that stay in view are not
-    /// read again on a timer; a project whose bookkeeping is not watched is
-    /// polled anyway.
+    /// Has each worktree read whose files are not watched and whose status is
+    /// stale, as someone comes to look at the board, and says whether a scan
+    /// is wanted for it now. Cards that stay in view are not read again on a
+    /// timer; a project whose bookkeeping is not watched is polled anyway.
     fn read_stale(&mut self, now: Instant) -> bool {
-        let mut asked = false;
         for tracked in self.projects.values_mut() {
-            let (Some(_), Some(local), Some(last)) =
-                (&tracked.unwatched, &tracked.local, tracked.last_scan)
-            else {
-                continue;
-            };
-            let stale = local
-                .worktrees
-                .iter()
-                .filter(|worktree| {
-                    tracked.files_unwatched(worktree)
-                        && now.saturating_duration_since(worktree.status_read_at.unwrap_or(last))
-                            >= SHOWN_STALE
-                })
-                .map(|worktree| worktree.id)
-                .collect::<BTreeSet<_>>();
-            if !stale.is_empty() {
-                tracked
-                    .pending
-                    .get_or_insert_with(Default::default)
-                    .merge(git_watch::Change {
-                        worktrees: stale,
-                        ..git_watch::Change::default()
-                    });
-                asked = true;
-            }
+            tracked.looked_at = Some(now);
         }
-        asked
+        self.queue_stale()
+    }
+
+    /// Adds the next worktrees that were stale when someone came to look to
+    /// each project's pending change, and says whether there were any. As in
+    /// [`queue_polls`](Self::queue_polls), a project still scanning waits.
+    fn queue_stale(&mut self) -> bool {
+        let stale = self
+            .projects
+            .iter()
+            .filter(|(_, tracked)| !tracked.scanning)
+            .filter_map(|(repository, tracked)| {
+                Some((repository.clone(), self.stale(tracked, tracked.looked_at?)))
+            })
+            .collect::<Vec<_>>();
+        let mut queued = false;
+        for (repository, worktrees) in stale {
+            let tracked = self.projects.get_mut(&repository).expect("listed above");
+            if worktrees.is_empty() {
+                tracked.looked_at = None;
+                continue;
+            }
+            queued = true;
+            tracked
+                .pending
+                .get_or_insert_with(Default::default)
+                .merge(git_watch::Change {
+                    worktrees,
+                    ..git_watch::Change::default()
+                });
+        }
+        queued
+    }
+
+    /// The worktrees of `tracked` that were stale at `looked_at` and have not
+    /// been read since, up to [`STALE_READS`]. Those something happened in
+    /// last come first: they are the likeliest to have moved and to be looked
+    /// at.
+    fn stale(&self, tracked: &Tracked, looked_at: Instant) -> BTreeSet<WorktreeId> {
+        let (Some(_), Some(local), Some(last)) =
+            (&tracked.unwatched, &tracked.local, tracked.last_scan)
+        else {
+            return BTreeSet::new();
+        };
+        let now = now_unix_ms();
+        let mut stale = local
+            .worktrees
+            .iter()
+            .filter(|worktree| tracked.files_unwatched(worktree))
+            .map(|worktree| (self.quiet(worktree, now), worktree))
+            .filter(|(quiet, worktree)| {
+                looked_at.saturating_duration_since(worktree.status_read_at.unwrap_or(last))
+                    >= stale_after(*quiet)
+            })
+            .map(|(quiet, worktree)| (quiet, worktree.id))
+            .collect::<Vec<_>>();
+        stale.sort_unstable();
+        stale.truncate(STALE_READS);
+        stale.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// How long nothing is known to have happened in `worktree`, by an agent,
+    /// Git or an edit. One nothing at all is known of may have just changed.
+    fn quiet(&self, worktree: &scan::Worktree, now_unix_ms: u64) -> Duration {
+        let worked = self.session_activity.get(&worktree.path).copied();
+        let last = worked.max(worktree.changed_at_unix_ms());
+        Duration::from_millis(last.map_or(0, |at| now_unix_ms.saturating_sub(at)))
     }
 
     /// Adds each due poll to its project's pending change. A project still
@@ -954,6 +1013,12 @@ impl Shared {
                 .and_then(|dirty| dirty.newest_modified_at_unix_ms)
                 .is_some_and(|at| within(at, LIVE_EDIT))
     }
+}
+
+/// How old a status is no longer shown to someone who comes to look, in a
+/// worktree nothing has happened in for `quiet`.
+fn stale_after(quiet: Duration) -> Duration {
+    (quiet / STALE_FRACTION).clamp(STALE_SOONEST, STALE_LATEST)
 }
 
 /// The connections watching the board and what they were last sent.
@@ -3033,6 +3098,7 @@ impl Scanner {
         let jobs = {
             let mut shared = handle.shared();
             shared.queue_polls(Instant::now());
+            shared.queue_stale();
             let in_use = shared.in_use.clone();
             shared
                 .projects
