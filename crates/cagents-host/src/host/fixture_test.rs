@@ -52,6 +52,7 @@ pub(super) fn private_paths(mut command: CommandSpec, root: &Path, runtime: &Pat
         crate::secure_file::prepare_private_directory(&path).expect("secure fixture directory");
         command = command.env(key, path);
     }
+    crate::test_fixture::settle_fish(&root.join("cache")).expect("settle fish's cache");
     command
 }
 

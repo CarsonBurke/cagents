@@ -39,6 +39,15 @@ pub fn isolate_update(command: &mut std::process::Command, root: &Path) -> io::R
     Ok(())
 }
 
+/// Keeps a fish that starts with `cache_home` as its `XDG_CACHE_HOME` from
+/// taking this for its first run. It would start a job in the shell's session
+/// that makes completions from every man page: real work, which closing the
+/// terminal or updating must wait for or ask about, and which can outlast any
+/// limit in a test on a busy computer.
+pub fn settle_fish(cache_home: &Path) -> io::Result<()> {
+    fs::create_dir_all(cache_home.join("fish/generated_completions"))
+}
+
 pub fn tempdir() -> io::Result<tempfile::TempDir> {
     tempdir_with_prefix("cagents-test-")
 }

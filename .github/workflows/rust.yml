@@ -112,8 +112,9 @@ jobs:
           install -d -m 700 /var/tmp/ct/t
 
       # Tests of the app's shells pass without checking anything where fish is
-      # missing or is not the login shell. This is the version the build host has:
-      # Ubuntu's leaves a job running in a new home, which some take for work.
+      # missing or is not the login shell. This is the version the build host has.
+      # Like others, it starts a job in its first terminal when its cache is
+      # empty, so tests with a cache of their own call `settle_fish` first.
       - name: Make fish the login shell
         if: steps.plan.outputs.needed == 'true'
         run: |
