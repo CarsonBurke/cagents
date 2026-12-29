@@ -63,7 +63,7 @@ internal enum class ChatSheet { Add, Model }
 
 /** Whether a chat's model, its effort or its speed can change from here. */
 internal fun changesModel(conversation: Conversation, caps: Capabilities): Boolean =
-    caps.can(Feature.ChatSettings) && (conversation.catalog.models.isNotEmpty() || conversation.state.fastMode != null)
+    caps.can(Feature.ChatSettings) && !conversation.state.exited && (conversation.catalog.models.isNotEmpty() || conversation.state.fastMode != null)
 
 private val FastMode.on: Boolean get() = state == FastModeState.On || state == FastModeState.Cooldown
 
@@ -81,7 +81,8 @@ internal fun chatModelLabel(catalog: Catalog, state: ConversationState): String?
 internal class SheetOffer(conversation: Conversation, caps: Capabilities) {
     private val state = conversation.state
     private val catalog = conversation.catalog
-    val settings = caps.can(Feature.ChatSettings)
+    /** Nobody takes a change while its agent has ended, until a message brings it back. */
+    val settings = caps.can(Feature.ChatSettings) && !state.exited
     val photo = caps.can(Feature.ConversationDetails) && state.canAttachImage
     /** The computer that would offer photos once updated, while it doesn't. */
     val photosOn = if (photo) null else caps.updateFor(Feature.ConversationDetails)

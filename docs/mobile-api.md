@@ -487,6 +487,12 @@ first and is answered once that is done; when it can't be resumed, the error
 says why and nothing was sent. The conversation may then go on in the session
 list under another id with the same `lineage`; the watch keeps following it.
 
+One whose state says `exited` takes no messages itself. Keep its message box:
+when the person sends, ask for
+[`history.reopen`](#saved-conversations), watch the session it answers with
+until that is `ready`, and send there. Asking starts an agent, so do it only for
+a message. A phone that may not start work can't.
+
 A change that the computer was still making when its watch ended, such as when
 the conversation was unwatched or watched again, is answered with
 `outcome_unknown`: it may still be made. So is one the provider took and never

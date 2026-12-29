@@ -588,13 +588,16 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             }
             val text = draft.text.trim()
             val chat = remote.value.sessions?.firstOrNull { it.id == session }?.let(::sessionTitle) ?: "Chat"
-            val sent = unconfirmed.begin(computer, now(session), chat, draft)
-            key = sent
-            val goes: suspend (String?) -> Unit = { service -> unconfirmed.goes(sent, service) }
-            if (draft.files.isEmpty()) {
-                controller.send(session, text, mode, draft.images, sent, goes)
-            } else {
-                controller.sendFiles(session, text, mode, draft.images, draft.files.map(drafts::outgoing), progress, sent, goes)
+            // Under no key until its agent is back: a message that never left can't have arrived.
+            goingOnIn(session) { to ->
+                val sent = unconfirmed.begin(computer, now(to), chat, draft)
+                key = sent
+                val goes: suspend (String?) -> Unit = { service -> unconfirmed.goes(sent, service) }
+                if (draft.files.isEmpty()) {
+                    controller.send(to, text, mode, draft.images, sent, goes)
+                } else {
+                    controller.sendFiles(to, text, mode, draft.images, draft.files.map(drafts::outgoing), progress, sent, goes)
+                }
             }
         } catch (e: CancellationException) {
             // The app is closing, unless the person stopped it: next time it says so.
@@ -622,7 +625,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         // Only once the draft is gone from the phone: one that came back without this would go twice.
         withContext(NonCancellable) {
             drafts.written()
-            unconfirmed.ended(key)
+            key?.let(unconfirmed::ended)
         }
         if (message != null) {
             untilShown(
@@ -634,6 +637,19 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             outgoing.shown(session, message, conversation(session))
         }
     }
+
+    /**
+     * Runs [block] with the session that takes [session]'s messages: itself,
+     * or, once its agent has ended, the one it goes on in after the computer
+     * brought it back. That starts an agent, so only sending asks for it.
+     */
+    private suspend fun <T> goingOnIn(session: String, block: suspend (String) -> T): T {
+        val held = conversation(session)
+        return if (held?.state?.exited == true && held.state.readOnly == null) broughtBack(now(session), block) else block(session)
+    }
+
+    private suspend fun <T> broughtBack(session: String, block: suspend (String) -> T): T =
+        controller.broughtBack(session, STARTING_WAIT, follow = ::openConversation, leave = ::closeConversation, block)
 
     /** Stops the message to [session] while its files are still on their way; it goes back to the message box. */
     fun stopSending(session: String) {
@@ -931,9 +947,12 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         }
     }
 
-    /** Reopens [conversation] where it is open on the computer, its provider having stopped. */
-    internal fun reopen(conversation: SavedConversation) = goOnWith(conversation.id) {
-        val session = controller.reopenConversation(checkNotNull(conversation.session))
+    /** Sends [prompt] to [conversation] where it is open on the computer, its agent having ended. */
+    internal fun goOnInPlace(conversation: SavedConversation, prompt: String) = goOnWith(conversation.id) {
+        val session = broughtBack(checkNotNull(conversation.session)) { back ->
+            resumeMessages.send(conversation.id, prompt) { key -> controller.send(back, prompt, SendMode.Send, key = key) }
+            back
+        }
         listed { it.id == session }
     }
 

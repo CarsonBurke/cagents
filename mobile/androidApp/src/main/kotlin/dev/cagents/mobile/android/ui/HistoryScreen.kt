@@ -458,21 +458,17 @@ internal fun SavedConversationSheet(
                 !link.startWork -> if (link.startWorkWithheld) pairAgainToStartWork(computer) else "Resume it on $computer."
                 else -> null
             }
-            if ((open != null || cant != null || conversation.session != null) && !busy) WrittenBefore(message)
+            if ((open != null || cant != null) && !busy) WrittenBefore(message)
             when {
                 open != null -> GoOnButton("Open", "Opening…", busy, enabled = true) { opened(open) }
                 cant != null -> SheetNote(cant)
-                conversation.session != null -> {
-                    SheetNote("It's open on $computer, but its agent has stopped.")
-                    GoOnButton("Resume", "Resuming…", busy, enabled = link.live) { vm.reopen(conversation) }
-                }
                 else -> {
-                    if (now - conversation.updatedAt < RECENT_MS) {
+                    if (conversation.session == null && now - conversation.updatedAt < RECENT_MS) {
                         SheetNote("Active moments ago. It may still be running in another window or terminal.")
                     }
                     ResumeBox(conversation, message, dictating, busy, link.live) {
                         message.keep()
-                        vm.goOn(conversation, message.text)
+                        if (conversation.session == null) vm.goOn(conversation, message.text) else vm.goOnInPlace(conversation, message.text)
                     }
                 }
             }
