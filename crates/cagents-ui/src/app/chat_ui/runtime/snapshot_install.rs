@@ -764,8 +764,10 @@ impl Runtime {
             || !turn::same_structure(&self.snapshot.items, &snapshot.items)
             || !same_agents(&self.snapshot.subagents, &snapshot.subagents))
         .then(|| {
+            self.reviews.find_sent(&snapshot.items);
             let mut turns = self.transcript_turns(&snapshot);
             self.keep_folds_in_view(&mut turns, &snapshot.items);
+            self.mark_reviews(&mut turns, &snapshot.items);
             turns
         });
         if let Some(turns) = &turns {

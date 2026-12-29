@@ -660,6 +660,13 @@ impl Runtime {
                     (Some(item), footer)
                 }
                 TurnPart::Worked => (None, 0.0),
+                TurnPart::Asked(at) => {
+                    aliases.extend(
+                        (turn.review.as_ref())
+                            .map(|review| scroll::item_id(&review.request_key(at))),
+                    );
+                    (None, 0.0)
+                }
                 TurnPart::Gallery { .. } => {
                     for index in Self::turn_gallery_indices(turn, part) {
                         if let Some(item) = items.get(index) {
@@ -693,6 +700,7 @@ impl Runtime {
                         Rhythm::Line
                     }
                 }
+                TurnPart::Asked(_) => Rhythm::Opening,
                 _ if rows == 0 && self.prompt_shown(turn) => Rhythm::Opening,
                 TurnPart::Prompt(_) => Rhythm::Block,
                 TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
@@ -718,6 +726,7 @@ impl Runtime {
                 }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
                 (TurnPart::Worked, _) => timeline_row(),
+                (TurnPart::Asked(at), _) => self.request_estimate(turn, at, content_width),
                 (TurnPart::Card(_), Some(item)) => self.card_estimate(
                     item,
                     cached.and_then(|cached| cached.coordination.as_deref()),

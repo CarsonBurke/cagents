@@ -106,6 +106,19 @@ pub(in crate::host) fn discard_found(
     Ok(())
 }
 
+/// Reads what the runs of a bot that answers prompts were asked, for the
+/// person alone: sessions of every project asked it.
+pub(in crate::host) fn prompt_runs(
+    host: &SharedHost,
+    authority: &crate::agent_execution::Authority,
+    request: &crate::automations::prompts::runs::Request,
+) -> Result<crate::automations::prompts::runs::Page, Error> {
+    if authority.token().is_some() && !person_in_shell(host, authority) {
+        return Err(Error::PermissionDenied(NOT_AN_AGENTS.into()));
+    }
+    super::prompts::runs(host, request).map_err(Into::into)
+}
+
 fn process_user(
     host: &SharedHost,
     request: crate::automations::Request,

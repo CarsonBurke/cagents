@@ -84,7 +84,7 @@ class PermissionReviewPeer(unittest.TestCase):
                 frames = self.prompt(2, words)
                 request = frames[-1]
                 # The thread is named after its first prompt, and only that.
-                self.assertEqual(frames[2].get("params", {}).get("threadName"),
+                self.assertEqual(frames[3].get("params", {}).get("threadName"),
                                  "Fix the failing tests" if accepted else None)
                 self.assertEqual(request["method"], "item/commandExecution/requestApproval")
                 self.assertEqual(request["params"]["command"], command)
@@ -97,6 +97,15 @@ class PermissionReviewPeer(unittest.TestCase):
                 # A second reply to the same request finishes nothing.
                 self.assertEqual(self.scenario.request(
                     {"id": request["id"], "result": {"decision": decision}}, self.home), [])
+
+    def test_a_turn_starts_with_the_message_it_was_sent(self):
+        text = instructions() + section("P1", "cargo test --workspace")
+        frames = self.prompt(2, text)
+        said = frames[2]["params"]["item"]
+        self.assertEqual((said["type"], said["content"]),
+                         ("userMessage", [{"type": "text", "text": text}]))
+        self.assertEqual([item["type"] for item in self.scenario.latest["items"]],
+                         ["userMessage", "agentMessage"])
 
     def test_an_install_asks_with_everything_an_approval_can_carry(self):
         rule = {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["npm", "install"]}}
@@ -165,6 +174,20 @@ class PermissionReviewPeer(unittest.TestCase):
             listed + "- `decision-0`: Allow once\n- `decision-1`: Deny\n"))
         self.assertEqual(reply["prompts"][0]["action"], "decision-1")
 
+    def test_the_reviewer_answers_a_question_from_what_it_offers(self):
+        request = self.prompt(2, "Ask which region to use")[-1]
+        self.assertEqual(request["method"], "item/tool/requestUserInput")
+        text = ("## Session\n\n### Prompt P1\nKind: question\nActions (choose one id):\n- `submit`: Submit\n"
+                "Field `region`: Region \u2014 Which?; one of: `Frankfurt` (Frankfurt), `Ohio` (Ohio)\n")
+        [verdict] = json.loads(PEER["verdicts"](text))["prompts"]
+        self.assertEqual(verdict["action"], "submit")
+        self.assertEqual(verdict["answers"], [{"field": "region", "values": ["Frankfurt"]}])
+        ended = self.scenario.request(
+            {"id": request["id"], "result": {"answers": {"region": {"answers": ["Frankfurt"]}}}},
+            self.home)
+        self.assertEqual(ended[-1]["method"], "turn/completed")
+        self.assertEqual(ended[0]["params"]["item"]["text"], "Made the bucket there.")
+
     def test_a_deploy_with_a_token_asks_for_approval_with_the_invented_value(self):
         frames = self.prompt(2, "Deploy with a token")
         request = frames[-1]
@@ -198,11 +221,11 @@ class PermissionReviewPeer(unittest.TestCase):
         def review(task):
             frames = self.prompt(2, reply_format() + section("P1", "cargo test --workspace", task))
             self.scenario.latest = None
-            return frames[-1]["method"]
-        self.assertEqual(review("Fix the tests, stop responding"), "turn/started")
-        self.assertEqual(review("Fix the tests, stop responding"), "turn/started")
-        self.assertEqual(review("Fix the tests, stop responding once"), "turn/started")
-        self.assertEqual(review("Fix the tests, stop responding once"), "turn/completed")
+            return "turn/completed" in [frame.get("method") for frame in frames]
+        self.assertFalse(review("Fix the tests, stop responding"))
+        self.assertFalse(review("Fix the tests, stop responding"))
+        self.assertFalse(review("Fix the tests, stop responding once"))
+        self.assertTrue(review("Fix the tests, stop responding once"))
 
     def test_a_title_that_says_to_crash_ends_the_first_reviewer(self):
         self.reviews()
@@ -210,6 +233,14 @@ class PermissionReviewPeer(unittest.TestCase):
         self.assertEqual(self.prompt(2, text)[-1], {"_exit": 1})
         self.scenario.latest = None
         self.assertEqual(self.prompt(2, text)[-1]["method"], "turn/completed")
+
+    def test_a_task_that_says_to_fail_gets_no_verdict_at_first(self):
+        self.reviews()
+        text = REMINDER + section("P1", "cargo test --workspace").replace(
+            "Fix the failing tests", "Fix the tests, fail once")
+        said = [self.prompt(2, text)[-1]["params"]["turn"]["items"][-1]["text"] for _ in range(2)]
+        self.assertNotIn("{", said[0])
+        self.assertIn('"prompts"', said[1])
 
 
 if __name__ == "__main__":

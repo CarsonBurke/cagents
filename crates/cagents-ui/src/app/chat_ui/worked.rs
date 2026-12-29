@@ -14,7 +14,7 @@ impl Runtime {
         self.opened
             .get(&fold.key)
             .copied()
-            .unwrap_or(self.tool_groups_expanded)
+            .unwrap_or(self.tool_groups_expanded && !fold.holds_sent())
     }
 
     /// The fold `turn` belongs to, while it is closed.
@@ -144,7 +144,7 @@ impl Runtime {
         self.set_fold(&key, true);
     }
 
-    fn set_fold(&mut self, key: &str, open: bool) {
+    pub(super) fn set_fold(&mut self, key: &str, open: bool) {
         self.ensure_disclosure_synced();
         self.find_disclosure.manual_turn(key);
         self.opened.edit().insert(key.to_owned(), open);
@@ -275,6 +275,11 @@ fn above_answer<'t>(fold: &turn::Fold, turn: &'t turn::Turn) -> impl Iterator<It
 /// fold `turn` belongs to, is closed: anything but what the reader said and
 /// an answer.
 fn hidden_by(fold: &turn::Fold, turn: &turn::Turn, index: usize) -> bool {
+    // The requests stand for the message they came in. What the person wrote
+    // beside it stays.
+    if let Some(review) = &turn.review {
+        return review.message.contains(&index) || !turn.prompt.contains(&index);
+    }
     // What the reader said stays, and what other agents sent folds.
     if turn.prompt.contains(&index) {
         return !fold.asked;

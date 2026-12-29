@@ -86,7 +86,7 @@ pub(super) fn enabling_note(definition: &Definition) -> Option<String> {
     let note = if when.answers_prompts() && described {
         return None;
     } else if when.answers_prompts() {
-        "Its agent reads each waiting prompt, then approves, denies or answers it, or leaves it for you. You can answer any prompt first.".into()
+        "Its agent reads each waiting prompt, then allows, denies or answers it, or leaves it for you. You can answer any prompt first.".into()
     } else if when.stewards() {
         format!(
             "{event}, it takes them in order, up to {} at once besides runs that wait for you, those already waiting first. Each run works on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it.",

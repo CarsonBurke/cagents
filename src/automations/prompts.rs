@@ -29,6 +29,8 @@ use crate::{
     model::{AgentId, TerminalId},
 };
 
+pub mod runs;
+
 /// Prompts one run decides at most.
 pub const MAX_PROMPTS_PER_TURN: usize = 8;
 /// The most of what prompts ask that one turn reads, so its text stays
@@ -175,7 +177,7 @@ pub enum Outcome {
 impl Outcome {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Approved => "Approved",
+            Self::Approved => "Allowed",
             Self::Denied => "Denied",
             Self::Answered => "Answered",
             Self::Deferred => "Left for you",
@@ -305,7 +307,7 @@ pub fn title(request: &chat::Request) -> String {
 }
 
 /// The transcript note that records `decision` in its session, shown where
-/// the prompt was answered: "Approved by Permission reviewer: reason", after
+/// the prompt was answered: "Allowed by Permission reviewer: reason", after
 /// the automation `by`.
 pub fn note(decision: &Decision, by: &str) -> chat::Item {
     let by = crate::hidden_text::shown_line(by);

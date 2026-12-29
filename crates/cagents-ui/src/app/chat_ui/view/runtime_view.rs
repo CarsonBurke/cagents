@@ -161,7 +161,8 @@ impl Runtime {
     /// nothing follows it: neither more work nor a message to the agent. One
     /// said in several parts is named by its first.
     pub(in crate::app::chat_ui) fn newest_answer(&self) -> Option<&str> {
-        let turn = self.turns.last()?;
+        // What answers a permission prompt is read in the prompt's own row.
+        let turn = self.turns.last().filter(|turn| turn.review.is_none())?;
         let worked = turn.steps.iter().map(|placed| placed.index).max();
         let said = turn.prose.last().filter(|placed| {
             placed.slot == turn::Slot::Prose && worked.is_none_or(|worked| placed.index > worked)
@@ -620,10 +621,11 @@ impl Runtime {
 
     /// Whether the newest row of the shown transcript shows, with a spinner
     /// of its own, the work under way: a thought still streaming, or a step
-    /// still running. The transcript shows one activity indicator, and it
-    /// belongs there; otherwise the closing line carries it. A coordination
-    /// card states its own runs in words, so the closing line spins for it, as
-    /// it does for a command being written that has no row yet.
+    /// still running, or a request that is being decided. The transcript
+    /// shows one activity indicator, and it belongs there; otherwise the
+    /// closing line carries it. A coordination card states its own runs in
+    /// words, so the closing line spins for it, as it does for a command being
+    /// written that has no row yet.
     pub(super) fn work_shown(&self, selected: Option<&chat::Subagent>) -> bool {
         match selected {
             Some(agent) => agent
@@ -636,10 +638,11 @@ impl Runtime {
                     && !snapshot.has_later
                     && !self.says_sending()
                     && !self.turns.last().is_some_and(|turn| turn.writing)
-                    && snapshot
-                        .items
-                        .last()
-                        .is_some_and(|item| Self::row_live(&self.cache, item, true))
+                    && (self.deciding_shown()
+                        || snapshot
+                            .items
+                            .last()
+                            .is_some_and(|item| Self::row_live(&self.cache, item, true)))
             }
         }
     }
@@ -1619,6 +1622,13 @@ impl Runtime {
         if again.is_none() && self.failure_closes() {
             return None;
         }
+        // Its requests say what came of them.
+        if again.is_none()
+            && self.closing_outcome() == TurnOutcome::Finished
+            && self.turns.last().is_some_and(|turn| turn.review.is_some())
+        {
+            return None;
+        }
         Some((caption, full.clone(), again))
     }
 
@@ -1892,6 +1902,13 @@ impl Runtime {
         }) {
             return memo.aliases.clone();
         }
+        let requests: Vec<String> = self
+            .turns
+            .iter()
+            .filter_map(|turn| turn.review.as_ref())
+            .filter(|review| !review.message.is_empty())
+            .flat_map(|review| (0..review.run.prompts.len()).map(|at| review.request_key(at)))
+            .collect();
         let aliases = std::rc::Rc::new(scroll::Aliases::new(
             presented
                 .iter()
@@ -1908,7 +1925,12 @@ impl Runtime {
                         (!turn::is_carded_edit(item))
                             .then(|| (scroll::steps_id(&key.id), item.id.as_str()))
                     })
-                })),
+                }))
+                .chain(
+                    requests
+                        .iter()
+                        .map(|key| (scroll::item_id(key), key.as_str())),
+                ),
         ));
         *memo = Some(ScrollAliases {
             scope: scope.map(str::to_owned),

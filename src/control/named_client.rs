@@ -741,6 +741,25 @@ impl ControlClient {
         self.request_named(ChatAutomations { authority, chat })
     }
 
+    /// What the runs of a bot that answers prompts were asked; see
+    /// [`crate::terminal_ipc::named::PromptRuns`]. `Ok(None)` from a daemon
+    /// that predates this read.
+    pub fn prompt_runs(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        read: crate::automations::prompts::runs::Request,
+        timeout: Duration,
+    ) -> Result<Option<crate::automations::prompts::runs::Page>, ControlError> {
+        use crate::terminal_ipc::named::PromptRuns;
+        if !self.supports(PromptRuns::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let reply =
+            self.request_named_until(PromptRuns { authority, read }, Instant::now() + timeout)?;
+        Ok(reply.map(|page| page.0))
+    }
+
     /// The sessions `listed` names, with how many sessions of automations
     /// that answer permission prompts it left out; see
     /// [`crate::terminal_ipc::named::SessionListing`]. `Ok(None)` from a

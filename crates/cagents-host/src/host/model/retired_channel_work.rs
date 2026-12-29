@@ -388,6 +388,7 @@ mod tests {
             "holds",
             "agent_widenings",
             "automation_prompts_sent",
+            "automation_prompt_runs",
         ]
         .into_iter()
         .chain(super::super::command_schema::TABLE_NAMES)

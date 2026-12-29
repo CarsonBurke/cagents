@@ -2538,6 +2538,7 @@ impl Runtime {
             asked: HashSet::new(),
             opened: Revised::default(),
             settled_folds: HashSet::new(),
+            reviews: review::Reviews::default(),
             settled_generation: 0,
             turn_began: None,
             kept_previews: Revised::default(),
@@ -2753,6 +2754,7 @@ impl Runtime {
                 presentations: Presentations(&self.cache),
                 provider: self.session.launch.provider,
                 failures: &self.failures,
+                reviews: &self.reviews,
                 working: working_on_newest(snapshot),
                 subagents: &snapshot.subagents,
                 addresses: &self.agent_addresses,
@@ -2766,8 +2768,11 @@ impl Runtime {
     /// grouping reads beside them, carrying the reader's disclosures over.
     pub(in crate::app) fn regroup(&mut self) {
         self.hold_results_in_view();
-        let mut turns = self.transcript_turns(&self.snapshot);
-        self.keep_folds_in_view(&mut turns, &self.snapshot.items);
+        let snapshot = self.snapshot.clone();
+        self.reviews.find_sent(&snapshot.items);
+        let mut turns = self.transcript_turns(&snapshot);
+        self.keep_folds_in_view(&mut turns, &snapshot.items);
+        self.mark_reviews(&mut turns, &snapshot.items);
         carry_step_disclosures(
             &mut self.opened,
             &mut self.kept_previews,
@@ -4772,7 +4777,7 @@ impl Runtime {
             active.when = when;
             changes = sooner(changes, change);
         }
-        self.stamps_change_at = changes;
+        self.stamps_change_at = sooner(changes, self.relabel_reviews(calendar));
     }
 
     pub(super) fn prepare_transcript_cache(

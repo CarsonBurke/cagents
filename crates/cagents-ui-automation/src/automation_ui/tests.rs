@@ -10122,7 +10122,7 @@ fn runs_that_decided_prompts_are_listed_by_their_decisions() {
             .iter()
             .any(|(said, _)| said == text)
     };
-    assert!(says(&state, "Approved · Edit a.rs"));
+    assert!(says(&state, "Allowed · Edit a.rs"));
     assert!(!says(&state, "Unfinished runs"));
     run.state = FiringState::Failed;
     state.history = vec![run].into();

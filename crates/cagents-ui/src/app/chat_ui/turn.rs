@@ -155,6 +155,12 @@ pub(super) struct Turn {
     /// The finished exchange this group belongs to, where the work between
     /// its prompt and its answer folds under one line.
     pub(super) fold: Option<Fold>,
+    /// The requests a run that answers permission prompts was sent, which
+    /// this group shows in place of the message they came in.
+    pub(super) review: Option<Review>,
+    /// Whether this waits, undrawn, for the daemon's record to say whose
+    /// message it opens with.
+    pub(super) awaited: bool,
 }
 
 /// A group's part in a finished exchange that folds: the narration and
@@ -253,6 +259,54 @@ impl FoldLine {
     }
 }
 
+/// What a run that answers permission prompts was asked and what came of it,
+/// for the group holding the message it was sent, and those that follow it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Review {
+    /// The message, and the parts it goes on in, among the transcript's
+    /// items; empty in a group that only follows the one holding it.
+    pub(super) message: Vec<usize>,
+    pub(super) run: std::sync::Arc<crate::automations::prompts::runs::PromptRun>,
+    /// When it ran, as it reads now.
+    pub(super) when: String,
+}
+
+impl Review {
+    /// What tells the request at `at` from any other row of the chat, also
+    /// where the reader's choice to see all of it is kept.
+    pub(super) fn request_key(&self, at: usize) -> String {
+        format!("asked:{}:{at}", self.run.firing)
+    }
+}
+
+impl std::hash::Hash for Review {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (&self.message, self.run.firing, &self.run.mark, &self.when).hash(state);
+    }
+}
+
+/// Starts the keys of the folds that hold what a run was sent.
+const SENT: &str = "sent:";
+
+impl Fold {
+    /// The fold that holds the message `review` was sent and what the agent
+    /// did about it. It has no line: each request opens it.
+    pub(super) fn sent(review: &Review) -> Self {
+        Self {
+            key: format!("{SENT}{}", review.run.firing),
+            line: None,
+            asked: true,
+            answer: None,
+        }
+    }
+
+    /// Whether this holds what a run was sent, which is never open unless
+    /// the reader or a search opens it.
+    pub(super) fn holds_sent(&self) -> bool {
+        self.key.starts_with(SENT)
+    }
+}
+
 /// The key a fold's choice is stored under among the groups' own.
 fn fold_key(head: &str) -> String {
     format!("worked:{head}")
@@ -297,6 +351,8 @@ impl Turn {
             reports: Vec::new(),
             helpers: Vec::new(),
             fold: None,
+            review: None,
+            awaited: false,
         }
     }
 

@@ -6107,7 +6107,7 @@ impl State {
                     widget::column::with_children([
                         crate::design::heading("No decisions yet").into(),
                         crate::design::description(
-                            "Each prompt it approves, denies, answers or leaves for you appears here.",
+                            "Each prompt it allows, denies, answers or leaves for you appears here.",
                         )
                         .into(),
                     ])

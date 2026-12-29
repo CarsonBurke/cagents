@@ -148,6 +148,7 @@ pub enum Capability {
     PromptDevices,
     DeviceDraftCommands,
     DeviceAnswerers,
+    PromptRuns,
 }
 
 impl Capability {
@@ -263,6 +264,7 @@ impl Capability {
         Self::PromptDevices,
         Self::DeviceDraftCommands,
         Self::DeviceAnswerers,
+        Self::PromptRuns,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -382,6 +384,7 @@ impl Capability {
             Self::PromptDevices => "automation.prompt_devices.v1",
             Self::DeviceDraftCommands => "device.draft_commands.v2",
             Self::DeviceAnswerers => "device.answerers.v1",
+            Self::PromptRuns => "automation.prompt_runs.v1",
         }
     }
 

@@ -576,6 +576,38 @@ pub fn soft_class() -> cosmic::theme::Button {
     style(Weight::Soft)
 }
 
+/// A control that is only its words, such as a caption that opens what it
+/// names: muted until it is hovered or focused, with no surface of its own
+/// and the shared focus ring.
+pub fn words_class() -> cosmic::theme::Button {
+    let appearance = |on: bool, focused: bool, theme: &cosmic::Theme| {
+        let show_focus = focused && !crate::interaction::pointer_pressed_last();
+        let ink = if on || show_focus {
+            theme.cosmic().background(false).on.into()
+        } else {
+            design::muted_color(theme)
+        };
+        widget::button::Style {
+            border_radius: design::RADIUS_S.into(),
+            outline_width: if show_focus {
+                design::BORDER_WIDTH
+            } else {
+                0.0
+            },
+            outline_color: design::focus_edge(theme),
+            icon_color: Some(ink),
+            text_color: Some(ink),
+            ..design::button_style()
+        }
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| appearance(false, focused, theme)),
+        disabled: Box::new(move |theme| appearance(false, false, theme)),
+        hovered: Box::new(move |focused, theme| appearance(true, focused, theme)),
+        pressed: Box::new(move |focused, theme| appearance(true, focused, theme)),
+    }
+}
+
 fn style(weight: Weight) -> cosmic::theme::Button {
     let appearance = move |status: Status, focused: bool, theme: &cosmic::Theme| {
         let Paint { fill, edge, ink } = paint(weight, status, theme);

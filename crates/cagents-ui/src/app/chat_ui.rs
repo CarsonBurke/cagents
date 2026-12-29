@@ -275,6 +275,7 @@ mod update_held;
 mod update_recovery;
 mod view;
 pub(in crate::app) use view::{ModelCatalogs, resolve_model_label};
+pub(super) mod review;
 pub(in crate::app) mod waiting_work;
 mod warm;
 mod worked;
@@ -2540,6 +2541,8 @@ struct Grouping<'c> {
     presentations: Presentations<'c>,
     provider: Provider,
     failures: &'c [failure::Note],
+    /// The messages that runs answering permission prompts were sent.
+    reviews: &'c review::Reviews,
     working: bool,
     subagents: &'c [chat::Subagent],
     addresses: &'c std::collections::BTreeMap<String, String>,
@@ -2565,6 +2568,7 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     }
     fn separates(&self, typed: &chat::Item, incoming: &chat::Item) -> bool {
         failure::separates_prompt(self.provider, self.failures, &typed.id, &incoming.id)
+            || self.reviews.separates(typed, incoming)
     }
     fn working(&self) -> bool {
         self.working
@@ -5142,6 +5146,9 @@ pub(super) struct Runtime {
     /// its work leaves folded. A turn found already running, as when the
     /// daemon restarts, did not begin then.
     settled_folds: HashSet<String>,
+    /// What an automation that answers permission prompts was asked in this
+    /// chat, where one runs here.
+    reviews: review::Reviews,
     /// The turn `settled_folds` was recorded for, by its generation.
     settled_generation: u64,
     /// When the turn under way was asked for, in the daemon's time, where

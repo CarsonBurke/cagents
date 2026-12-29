@@ -3253,6 +3253,7 @@ impl Cagents {
             }
             Message::PullRequestUi(action) => self.handle_pull_request_ui(action),
             Message::ChatActivity(read) => self.chat_activity_read(read),
+            Message::ChatReviews(read) => self.chat_reviews_read(read),
             Message::PullRequestCheckoutReady {
                 card,
                 preparation,

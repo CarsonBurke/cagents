@@ -42,7 +42,7 @@ use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
     automations::{
         Firing, FiringState, PromptScope, Request, Response,
-        prompts::{self as shared, Coverage, Decision, Outcome, PromptRef, Status},
+        prompts::{self as shared, Coverage, Decision, Outcome, PromptRef, Status, runs},
     },
     chat,
     host::{
@@ -951,6 +951,11 @@ impl Handle {
                 .diagnostic
                 .unwrap_or_else(|| format!("Its run was {state}")));
         }
+        keep_asked(
+            registry,
+            &firing,
+            shown.iter().map(|(session, context)| (*session, context)),
+        );
         turn.firing = firing.id;
         Ok(Some(turn))
     }
@@ -1287,6 +1292,36 @@ impl Handle {
     }
 }
 
+/// Keeps what `firing` was asked, for its chat to show. Without it the chat
+/// shows what the decisions say, so a run goes on whatever comes of it.
+fn keep_asked<'a>(
+    registry: &agent_execution::SharedRegistry,
+    firing: &Firing,
+    described: impl Iterator<Item = (TerminalId, &'a shared::PromptContext)>,
+) {
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let model = registry.model().ok();
+    let asked = described
+        .map(|(session, context)| {
+            // A linked device's folders say nothing of the projects here.
+            let here = model.as_ref().filter(|_| context.device.is_none());
+            let project = here.and_then(|model| {
+                let place = crate::project_location::place(&context.directory, model).project?;
+                let mut projects = model.projects.iter();
+                projects.find(|project| project.repository == place)
+            });
+            runs::Asked::of(
+                session,
+                context,
+                project.map(|project| project.name.as_str()),
+            )
+        })
+        .collect();
+    if let Err(error) = registry.record_prompt_run(firing, asked) {
+        tracing::warn!(%error, firing = %firing.id, "couldn't keep what a run was asked");
+    }
+}
+
 /// Answering permission prompts' requests. Only the person may make them:
 /// the automations answer on their behalf.
 pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Response, String> {
@@ -1327,6 +1362,32 @@ pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Re
         _ => return Err("Not a request about answering permission prompts".into()),
     }
     status(host, &registry).map(Response::PromptAnswering)
+}
+
+/// What the runs `request` names were asked, and what came of it.
+pub(super) fn runs(
+    host: &SharedHost,
+    request: &shared::runs::Request,
+) -> Result<shared::runs::Page, String> {
+    let registry = agent_execution::registry(host)?;
+    let now = now()?;
+    let Progress { deciding, retrying } =
+        handle(host).map_or_else(Progress::default, |handle| handle.progress().clone());
+    let settled = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .settled_prompts(now, SETTLED_RETENTION_MS)?
+        .0;
+    let standing = Status {
+        sessions: Vec::new(),
+        left: still_shown(host, settled),
+        deciding,
+        retrying,
+    };
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .prompt_runs(request, &standing, now)
 }
 
 /// Has `id`, an automation that answers permission prompts, answer those that

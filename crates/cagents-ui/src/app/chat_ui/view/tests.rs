@@ -14097,7 +14097,12 @@ fn copy_feedback_invalidates_only_the_messages_own_turns() {
 }
 
 /// Publishes `items` to `runtime` as a provider frame would.
-fn publish(runtime: &mut Runtime, handle: &ClientHandle, items: &[chat::Item], generation: u64) {
+pub(super) fn publish(
+    runtime: &mut Runtime,
+    handle: &ClientHandle,
+    items: &[chat::Item],
+    generation: u64,
+) {
     handle.publish_delta_snapshot_for_test(Snapshot {
         generation,
         ready: true,

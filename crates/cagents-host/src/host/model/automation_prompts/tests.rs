@@ -5,7 +5,6 @@ use crate::{
     automations::{
         Definition, Schedule, SchedulePattern, SessionMode, Trigger, Visibility,
         builtin::{self, PERMISSION_REVIEWER, PERMISSION_REVIEWER_ID},
-        prompts::Outcome,
     },
     model::ProjectKind,
     workspace_model::ModelEdit,
@@ -1104,4 +1103,350 @@ fn a_busy_linked_computer_hides_none_of_the_decisions_here() {
     );
     assert_eq!(registry.runs_for_device("laptop", 7).unwrap(), [8, 10, 12]);
     assert_eq!(registry.runs_for_device("desktop", 0).unwrap(), [0_u64; 0]);
+}
+
+/// A reviewer and what its chat's runs were asked, in order.
+struct Asking {
+    registry: Registry,
+    _directory: tempfile::TempDir,
+    automation: Uuid,
+    session: TerminalId,
+}
+
+impl Asking {
+    fn new() -> Self {
+        let (mut registry, directory, target) = fixture();
+        let automation = registry
+            .add_builtin(
+                PERMISSION_REVIEWER_ID,
+                builtin::default(PERMISSION_REVIEWER, target).unwrap(),
+                identity(),
+                Legacy {
+                    enabled: true,
+                    ..Legacy::default()
+                },
+                100,
+            )
+            .unwrap()
+            .id;
+        Self {
+            registry,
+            _directory: directory,
+            automation,
+            session: TerminalId::new(),
+        }
+    }
+
+    /// A run about the prompt `id`, whose record is kept unless it is `old`.
+    fn asks(&mut self, id: &str, old: bool, at_ms: u64) -> Firing {
+        let revision = self
+            .registry
+            .automation(self.automation)
+            .unwrap()
+            .execution_revision;
+        let trigger = Trigger::PermissionPrompts {
+            request: Uuid::new_v4(),
+            prompts: 1,
+        };
+        let input = format!("Decide {id}");
+        let claim = self
+            .registry
+            .claim_automation(
+                self.automation,
+                revision,
+                None,
+                trigger,
+                None,
+                false,
+                Some(&input),
+                at_ms,
+            )
+            .unwrap();
+        if !old {
+            let asked = runs::Asked {
+                form: chat::request_summary::AskForm::Command,
+                text: "cargo test".into(),
+                project: Some("project".into()),
+                chat: Some("Fix the login tests".into()),
+                ..runs::Asked::recorded_in(&self.decision(id, None, at_ms))
+            };
+            self.registry
+                .record_prompt_run(&claim.firing, vec![asked])
+                .unwrap();
+        }
+        let agent = self.registry.agent(claim.firing.agent.unwrap()).unwrap();
+        if agent.session.is_none() {
+            let chat = chat::fresh_session(
+                agent.spec.provider,
+                TerminalId::new(),
+                agent.spec.target.directory.clone(),
+                &crate::account::Account::system(agent.spec.provider),
+            )
+            .unwrap();
+            self.registry
+                .bind_agent(agent.id, None, HostedSession::Chat(chat))
+                .unwrap();
+        }
+        claim.firing
+    }
+
+    fn ends(&mut self, firing: &Firing, state: State, why: Option<&str>, at_ms: u64) {
+        let run = self.registry.agent_run(firing.run.unwrap()).unwrap();
+        let started = Update::Started {
+            provider_key: format!("turn-{at_ms}"),
+        };
+        let run = self
+            .registry
+            .update_agent_run(run.id, run.revision, started, at_ms)
+            .unwrap();
+        let ended = Update::Finished {
+            state,
+            result: crate::agent_execution::ResultSummary {
+                diagnostic: why.map(str::to_owned),
+                ..Default::default()
+            },
+        };
+        self.registry
+            .update_agent_run(run.id, run.revision, ended, at_ms + 1)
+            .unwrap();
+        self.registry
+            .reconcile_automation_run(run.id, at_ms + 2)
+            .unwrap();
+        // The next run goes on in the same chat.
+        let agent = self.registry.agent(run.agent).unwrap();
+        self.registry
+            .finish_automation_release(firing.id, &agent, at_ms + 3)
+            .unwrap();
+    }
+
+    fn decision(&self, id: &str, firing: Option<&Firing>, at_ms: u64) -> Decision {
+        Decision {
+            request_id: id.into(),
+            firing: firing.map(|firing| firing.id),
+            ..decision(self.session, Some(self.automation), at_ms)
+        }
+    }
+
+    fn runs(&self, firing: &Firing, now_ms: u64) -> Vec<PromptRun> {
+        let all = runs::Request::all(firing.agent.unwrap());
+        self.page(&all, &Status::default(), now_ms).runs
+    }
+
+    fn page(&self, request: &runs::Request, now: &Status, now_ms: u64) -> runs::Page {
+        self.registry.prompt_runs(request, now, now_ms).unwrap()
+    }
+
+    /// Runs about `count` prompts, each of which it decided.
+    fn decides(&mut self, count: u64) -> Vec<Firing> {
+        (1..=count)
+            .map(|at| {
+                let firing = self.asks(&format!("r{at}"), false, at * 100);
+                self.ends(&firing, State::Succeeded, None, at * 100 + 10);
+                let decided = self.decision(&format!("r{at}"), Some(&firing), at * 100 + 20);
+                self.registry.record_prompt_decision(&decided).unwrap();
+                firing
+            })
+            .collect()
+    }
+}
+
+/// Long after any run here ended.
+const LATER: u64 = 1_000_000;
+
+#[test]
+fn a_run_shows_what_it_was_asked_and_what_was_done_about_it() {
+    let mut asking = Asking::new();
+    let first = asking.asks("r1", false, 200);
+    let runs = asking.runs(&first, 210);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].prompts[0].stand, Stand::Deciding);
+    assert_eq!(runs[0].prompts[0].asked.text, "cargo test");
+    // Its message is found by the whole text its agent was sent.
+    let sent = asking
+        .registry
+        .agent_request(first.run.unwrap())
+        .unwrap()
+        .prompt;
+    assert_eq!(runs[0].sent, Some(runs::sent_digest(&sent)));
+
+    asking.ends(&first, State::Succeeded, None, 220);
+    // Its answer is recorded once it was given.
+    assert_eq!(
+        asking.runs(&first, 230)[0].prompts[0].stand,
+        Stand::Deciding
+    );
+    assert_eq!(
+        asking.runs(&first, LATER)[0].prompts[0].stand,
+        Stand::Unknown
+    );
+    let decided = asking.decision("r1", Some(&first), 230);
+    asking.registry.record_prompt_decision(&decided).unwrap();
+    assert_eq!(
+        asking.runs(&first, 240)[0].prompts[0].stand,
+        Stand::Decided(Box::new(decided))
+    );
+}
+
+#[test]
+fn a_run_that_failed_or_was_passed_over_says_so() {
+    let mut asking = Asking::new();
+    let failed = asking.asks("r1", false, 200);
+    asking.ends(&failed, State::Failed, Some("The connection was lost"), 210);
+    let passed = asking.asks("r1", false, 300);
+    asking.ends(&passed, State::Succeeded, None, 310);
+    let last = asking.asks("r1", false, 400);
+    let mut stands: Vec<Stand> = [&failed, &passed, &last]
+        .into_iter()
+        .map(|firing| {
+            let mut runs = asking.runs(firing, LATER);
+            runs.retain(|run| run.firing == firing.id);
+            runs.remove(0).prompts.remove(0).stand
+        })
+        .collect();
+    assert_eq!(stands.pop(), Some(Stand::Deciding));
+    // A later run in the same chat was asked again.
+    assert_eq!(stands.pop(), Some(Stand::PassedOver));
+    assert_eq!(
+        stands.pop(),
+        Some(Stand::Failed("The connection was lost".into()))
+    );
+}
+
+#[test]
+fn a_run_from_before_records_shows_its_decision() {
+    let mut asking = Asking::new();
+    let old = asking.asks("r1", true, 200);
+    assert!(asking.runs(&old, 210).is_empty());
+    asking.ends(&old, State::Succeeded, None, 220);
+    let decided = asking.decision("r1", Some(&old), 230);
+    asking.registry.record_prompt_decision(&decided).unwrap();
+    let runs = asking.runs(&old, LATER);
+    assert_eq!(runs[0].prompts[0].asked.text, "Run tests");
+    assert_eq!(runs[0].prompts[0].asked.chat, None);
+    assert!(runs[0].sent.is_some());
+}
+
+/// However many runs there were, a page holds a bounded number, and the next
+/// goes on from it.
+#[test]
+fn the_runs_are_read_a_page_at_a_time() {
+    let mut asking = Asking::new();
+    let firings = asking.decides(PAGE_RUNS as u64 + 3);
+    let mut request = runs::Request::all(firings[0].agent.unwrap());
+    let newest = asking.page(&request, &Status::default(), LATER);
+    let read =
+        |page: &runs::Page| -> Vec<Uuid> { page.runs.iter().map(|run| run.firing).collect() };
+    let ids: Vec<Uuid> = firings.iter().map(|firing| firing.id).collect();
+    assert_eq!(read(&newest), ids[3..]);
+    request.before = newest.older;
+    let rest = asking.page(&request, &Status::default(), LATER);
+    assert_eq!(read(&rest), ids[..3]);
+    assert_eq!(rest.older, None);
+}
+
+/// A page stays well within one reply, whatever its runs were asked.
+#[test]
+fn long_requests_make_shorter_pages() {
+    let mut asking = Asking::new();
+    let firings = asking.decides(6);
+    let long = |id: &str| runs::Asked {
+        text: "x".repeat(PAGE_BYTES / 4),
+        ..runs::Asked::recorded_in(&asking.decision(id, None, 0))
+    };
+    for (at, firing) in firings.iter().enumerate() {
+        asking
+            .registry
+            .record_prompt_run(firing, vec![long(&format!("r{}", at + 1))])
+            .unwrap();
+    }
+    let mut request = runs::Request::all(firings[0].agent.unwrap());
+    let mut read = Vec::new();
+    loop {
+        let page = asking.page(&request, &Status::default(), LATER);
+        assert!(serde_json::to_vec(&page).unwrap().len() < 2 * PAGE_BYTES);
+        read.splice(0..0, page.runs.iter().map(|run| run.firing));
+        request.before = page.older;
+        if page.older.is_none() {
+            break;
+        }
+    }
+    let ids: Vec<Uuid> = firings.iter().map(|firing| firing.id).collect();
+    assert_eq!(read, ids);
+}
+
+/// A reader that has the runs is sent those that changed since, and new ones.
+#[test]
+fn only_what_changed_is_read_again() {
+    let mut asking = Asking::new();
+    let firings = asking.decides(3);
+    let agent = firings[0].agent.unwrap();
+    let deciding = asking.asks("r4", false, 1_000);
+    let held = |page: &runs::Page| -> Vec<runs::Held> {
+        page.runs
+            .iter()
+            .map(|run| runs::Held {
+                firing: run.firing,
+                mark: run.mark.clone(),
+            })
+            .collect()
+    };
+    let all = asking.page(&runs::Request::all(agent), &Status::default(), LATER);
+    let again = runs::Request {
+        since_ms: Some(1_000),
+        held: held(&all),
+        ..runs::Request::all(agent)
+    };
+    assert_eq!(
+        asking.page(&again, &Status::default(), LATER),
+        runs::Page::default()
+    );
+
+    asking.ends(&deciding, State::Failed, Some("Lost"), 1_100);
+    let next = asking.asks("r5", false, 2_000);
+    let changed = asking.page(&again, &Status::default(), LATER);
+    let ids: Vec<Uuid> = changed.runs.iter().map(|run| run.firing).collect();
+    assert_eq!(ids, [deciding.id, next.id]);
+}
+
+/// A request left for the person waits until it is answered, which its record
+/// never says.
+#[test]
+fn a_request_left_for_the_person_says_whether_it_still_waits() {
+    let mut asking = Asking::new();
+    let firing = asking.asks("r1", false, 100);
+    asking.ends(&firing, State::Succeeded, None, 110);
+    let left = Decision {
+        outcome: Outcome::Deferred,
+        ..asking.decision("r1", Some(&firing), 120)
+    };
+    asking.registry.record_prompt_decision(&left).unwrap();
+    let all = runs::Request::all(firing.agent.unwrap());
+    let waiting = Status {
+        left: vec![PromptRef {
+            session: asking.session,
+            request_id: "r1".into(),
+        }],
+        ..Status::default()
+    };
+    let waits = asking.page(&all, &waiting, LATER);
+    assert!(waits.runs[0].waits());
+    let answered = asking.page(&all, &Status::default(), LATER);
+    assert!(!answered.runs[0].waits());
+    assert_ne!(waits.runs[0].mark, answered.runs[0].mark);
+}
+
+/// Where decisions as old as a run were dropped, that none is there says
+/// nothing.
+#[test]
+fn a_run_older_than_the_decisions_kept_is_forgotten() {
+    let mut asking = Asking::new();
+    let firing = asking.asks("r1", false, 100);
+    asking.ends(&firing, State::Succeeded, None, 110);
+    let stand = |asking: &Asking| asking.runs(&firing, LATER)[0].prompts[0].stand.clone();
+    assert_eq!(stand(&asking), Stand::Unknown);
+    for at in 0..RETAINED_DECISIONS as u64 {
+        let later = asking.decision(&format!("later {at}"), None, 200 + at);
+        asking.registry.record_prompt_decision(&later).unwrap();
+    }
+    assert_eq!(stand(&asking), Stand::Forgotten);
 }

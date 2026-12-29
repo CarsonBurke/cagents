@@ -90,6 +90,7 @@ mod card_runtime;
 mod card_views;
 mod carried_state;
 mod chat_activity;
+mod chat_reviews;
 mod file_navigation;
 mod file_search;
 mod file_ui;
@@ -2160,6 +2161,7 @@ impl Application for Cagents {
                 self.conversation_pull_request_subscription()
             ),
             part!("chat activity", self.chat_activity_subscription()),
+            part!("chat reviews", self.chat_reviews_subscription()),
             part!(
                 "automation approval",
                 self.automation_approval_subscription()

@@ -96,6 +96,15 @@ fn refused<T: std::fmt::Debug>(result: Result<T, ControlError>) {
     );
 }
 
+fn prompt_runs(
+    client: &mut ControlClient,
+    authority: Authority,
+    agent: crate::model::AgentId,
+) -> Result<Option<crate::automations::prompts::runs::Page>, ControlError> {
+    let all = crate::automations::prompts::runs::Request::all(agent);
+    client.prompt_runs(authority, all, std::time::Duration::from_secs(5))
+}
+
 #[test]
 fn the_persons_window_reads_a_conversations_children_and_automations() {
     let directory = crate::fixture_tempdir().unwrap();
@@ -129,6 +138,11 @@ fn the_persons_window_reads_a_conversations_children_and_automations() {
             .automations
             .is_empty()
     );
+    // It may ask; this agent is just no bot's.
+    assert!(matches!(
+        prompt_runs(&mut client, Authority::default(), child),
+        Err(ControlError::Remote { ref message, .. }) if message.contains("isn't an automation's")
+    ));
     drop(client);
     daemon.join().unwrap();
 
@@ -138,6 +152,7 @@ fn the_persons_window_reads_a_conversations_children_and_automations() {
     refused(client.chat_children(Authority::default(), chat, 50));
     refused(client.chat_automations(Authority::default(), chat));
     refused(client.discard_found(Authority::default(), uuid::Uuid::nil(), "found".into()));
+    refused(prompt_runs(&mut client, Authority::default(), child));
     drop(client);
     daemon.join().unwrap();
 }
@@ -294,6 +309,8 @@ fn an_agent_token_reads_its_own_conversation_and_no_other() {
     refused(client.chat_children(authority.clone(), TerminalId::new(), 50));
     // What a bot's trigger found is the person's to give up.
     refused(client.discard_found(authority.clone(), here, "found".into()));
+    // So is what a bot that answers prompts was asked, by any session.
+    refused(prompt_runs(&mut client, authority.clone(), parent.agent.id));
     drop(client);
     daemon.join().unwrap();
 

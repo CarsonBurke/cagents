@@ -832,6 +832,9 @@ stores, so an old copy can never feed a later upgrade or seed.
     session since. No row means that a prompt wasn't sent, or by a daemon that
     doesn't know the table. A row stays until the prompt is decided, or was gone
     for a day.
+  - `automation_prompt_runs` keeps what each run that answers permission prompts
+    was asked, as it started, and goes with the run. No row means that only the
+    decisions say what it was asked.
   - `schema/published.txt` records every definition. A test refuses one that
     changed or went, since the release before needs it.
 - Raise the number only for a step that changes, drops or rewrites what earlier

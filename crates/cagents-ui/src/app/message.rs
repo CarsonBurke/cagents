@@ -933,6 +933,9 @@ pub enum Message {
     /// A mounted inspector's conversation's agents and automations, read
     /// again; see [`chat_activity`].
     ChatActivity(chat_activity::Read),
+    /// What an automation was asked in its shown chat, and what came of it;
+    /// see [`chat_reviews`].
+    ChatReviews(chat_reviews::Read),
     PullRequestCheckoutReady {
         card: CardId,
         preparation: crate::model::OperationId,

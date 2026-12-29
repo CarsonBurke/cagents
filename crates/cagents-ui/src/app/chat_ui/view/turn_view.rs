@@ -103,7 +103,7 @@ impl Runtime {
                 })
                 .map(|placed| (placed.index, placed.slot))
                 .collect(),
-            TurnPart::Steps | TurnPart::Worked => Vec::new(),
+            TurnPart::Steps | TurnPart::Worked | TurnPart::Asked(_) => Vec::new(),
         }
     }
 
@@ -132,6 +132,11 @@ impl Runtime {
                 .min()
                 .unwrap_or(usize::MAX),
             TurnPart::Edits => self.turn_edits_first(turn),
+            TurnPart::Asked(_) => turn
+                .review
+                .as_ref()
+                .and_then(|review| review.message.first().copied())
+                .unwrap_or(usize::MAX),
             // The line stands for the work beneath it, which follows the prompt.
             TurnPart::Worked => turn
                 .steps
@@ -331,6 +336,13 @@ impl Runtime {
                     (Some(item), footer)
                 }
                 TurnPart::Worked => (None, 0.0),
+                TurnPart::Asked(at) => {
+                    aliases.extend(
+                        (turn.review.as_ref())
+                            .map(|review| scroll::item_id(&review.request_key(at))),
+                    );
+                    (None, 0.0)
+                }
                 TurnPart::Gallery { .. } => {
                     aliases.extend(
                         self.turn_gallery(turn, part)
@@ -365,6 +377,7 @@ impl Runtime {
                         Rhythm::Line
                     }
                 }
+                TurnPart::Asked(_) => Rhythm::Opening,
                 _ if rows == 0 && self.prompt_shown(turn) => Rhythm::Opening,
                 TurnPart::Prompt(_) => Rhythm::Block,
                 TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
@@ -393,6 +406,7 @@ impl Runtime {
                 }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
                 (TurnPart::Worked, _) => timeline_row(),
+                (TurnPart::Asked(at), _) => self.request_estimate(turn, at, content_width),
                 (TurnPart::Card(_), Some(item)) => self.card_estimate(
                     item,
                     cached.and_then(|cached| cached.coordination.as_deref()),
@@ -568,15 +582,21 @@ impl Runtime {
         turn: &turn::Turn,
         mut visit: impl FnMut(Placement<'a>),
     ) {
-        let items = &self.snapshot.items;
-        let gallery = |indices: &mut dyn Iterator<Item = usize>| {
-            images::tiles::run_length(
-                indices.map(|index| items.get(index).is_some_and(|item| self.tiled(item))),
-            )
-        };
+        if let Some(review) = &turn.review {
+            return self.visit_review(turn, review, &mut visit);
+        }
+        if turn.awaited {
+            let items = &self.snapshot.items;
+            let work = turn.steps.iter().chain(&turn.prose);
+            return (turn.prompt.iter().copied())
+                .chain(work.map(|placed| placed.index))
+                .filter_map(|index| items.get(index))
+                .for_each(|item| visit(Placement::Folded(item)));
+        }
         let closed = self.closed_fold(turn);
+        let items = &self.snapshot.items;
         // What another agent sent within a closed fold folds with its work.
-        let mut position = match closed {
+        let from = match closed {
             Some(fold) if !fold.asked => {
                 turn.prompt
                     .iter()
@@ -586,8 +606,118 @@ impl Runtime {
             }
             _ => 0,
         };
+        self.visit_turn_prompt(turn, from, &mut visit);
+        if turn.fold.as_ref().is_some_and(|fold| fold.line.is_some()) {
+            visit(Placement::Row(TurnPart::Worked, None));
+        }
+        // A closed fold draws the exchange's answer alone, and its line
+        // stands for the rest, which is reached through it.
+        let answer = match closed {
+            Some(fold) => {
+                let answer = fold.answer.unwrap_or(turn.prose.len());
+                turn.steps
+                    .iter()
+                    .chain(&turn.prose[..answer])
+                    .filter_map(|placed| items.get(placed.index))
+                    .for_each(|item| visit(Placement::Folded(item)));
+                answer
+            }
+            None => {
+                self.visit_turn_work(turn, &mut visit);
+                0
+            }
+        };
+        self.visit_turn_prose(turn, answer, &mut visit);
+    }
+
+    /// Visits the rows of a run that answers permission prompts: its requests,
+    /// and beneath the one the reader opened, the message they came in and
+    /// what the agent did about it.
+    fn visit_review<'a>(
+        &'a self,
+        turn: &turn::Turn,
+        review: &turn::Review,
+        visit: &mut impl FnMut(Placement<'a>),
+    ) {
+        let items = &self.snapshot.items;
+        let beneath = self.sent_beneath(turn);
+        if review.message.is_empty() {
+            if beneath.is_some() {
+                self.visit_sent(turn, review, visit);
+            }
+        } else {
+            for at in 0..review.run.prompts.len() {
+                visit(Placement::Row(TurnPart::Asked(at), None));
+                if beneath == Some(at) {
+                    self.visit_sent(turn, review, visit);
+                }
+            }
+        }
+        if beneath.is_none() {
+            self.folded_items(turn)
+                .filter_map(|index| items.get(index))
+                .for_each(|item| visit(Placement::Folded(item)));
+        }
+        // What the person wrote beside it stays their own message.
+        for &index in turn
+            .prompt
+            .iter()
+            .filter(|index| !review.message.contains(index))
+        {
+            self.visit_message(index, visit);
+        }
+    }
+
+    /// Visits the rows of the message `review` came in, and of what the agent
+    /// did about it.
+    fn visit_sent<'a>(
+        &'a self,
+        turn: &turn::Turn,
+        review: &turn::Review,
+        visit: &mut impl FnMut(Placement<'a>),
+    ) {
+        for &index in &review.message {
+            self.visit_message(index, visit);
+        }
+        self.visit_turn_work(turn, visit);
+        self.visit_turn_prose(turn, 0, visit);
+    }
+
+    /// Visits the row of the message at `index` alone.
+    fn visit_message<'a>(&'a self, index: usize, visit: &mut impl FnMut(Placement<'a>)) {
+        let Some(item) = self.snapshot.items.get(index) else {
+            return;
+        };
+        let cached = self.cache.get(row_cache_key(&self.parent_cache_keys, item));
+        // A delivery is drawn once its body is parsed, as an answer is.
+        if matches!(item.content, ItemContent::Delivery { .. }) && cached.is_none() {
+            visit(Placement::Unplaced(item));
+        } else {
+            visit(Placement::Row(TurnPart::Prompt(index), cached));
+        }
+    }
+
+    /// How many of the pictures at `indices` follow one another from the
+    /// first, drawn as one gallery.
+    fn gallery_run(&self, indices: impl Iterator<Item = usize>) -> usize {
+        images::tiles::run_length(indices.map(|index| {
+            self.snapshot
+                .items
+                .get(index)
+                .is_some_and(|item| self.tiled(item))
+        }))
+    }
+
+    /// Visits the rows of `turn`'s prompt from position `position`.
+    fn visit_turn_prompt<'a>(
+        &'a self,
+        turn: &turn::Turn,
+        mut position: usize,
+        visit: &mut impl FnMut(Placement<'a>),
+    ) {
+        let items = &self.snapshot.items;
         while let Some(&index) = turn.prompt.get(position) {
-            let len = gallery(&mut turn.prompt[position..].iter().copied());
+            let len = self.gallery_run(turn.prompt[position..].iter().copied());
             if len > 1 {
                 visit(Placement::Row(
                     TurnPart::Gallery {
@@ -620,40 +750,20 @@ impl Runtime {
                 continue;
             }
             position += 1;
-            let Some(item) = items.get(index) else {
-                continue;
-            };
-            let cached = self.cache.get(row_cache_key(&self.parent_cache_keys, item));
-            // A delivery is drawn once its body is parsed, as an answer is.
-            if matches!(item.content, ItemContent::Delivery { .. }) && cached.is_none() {
-                visit(Placement::Unplaced(item));
-            } else {
-                visit(Placement::Row(TurnPart::Prompt(index), cached));
-            }
+            self.visit_message(index, visit);
         }
-        if turn.fold.as_ref().is_some_and(|fold| fold.line.is_some()) {
-            visit(Placement::Row(TurnPart::Worked, None));
-        }
-        // A closed fold draws the exchange's answer alone, and its line
-        // stands for the rest, which is reached through it.
-        let answer = match closed {
-            Some(fold) => {
-                let answer = fold.answer.unwrap_or(turn.prose.len());
-                turn.steps
-                    .iter()
-                    .chain(&turn.prose[..answer])
-                    .filter_map(|placed| items.get(placed.index))
-                    .for_each(|item| visit(Placement::Folded(item)));
-                answer
-            }
-            None => {
-                self.visit_turn_work(turn, &mut visit);
-                0
-            }
-        };
-        let mut position = answer;
+    }
+
+    /// Visits the rows of `turn`'s prose from position `position`.
+    fn visit_turn_prose<'a>(
+        &'a self,
+        turn: &turn::Turn,
+        mut position: usize,
+        visit: &mut impl FnMut(Placement<'a>),
+    ) {
+        let items = &self.snapshot.items;
         while let Some(placed) = turn.prose.get(position) {
-            let len = gallery(&mut turn.prose[position..].iter().map(|placed| placed.index));
+            let len = self.gallery_run(turn.prose[position..].iter().map(|placed| placed.index));
             if len > 1 {
                 visit(Placement::Row(
                     TurnPart::Gallery {
@@ -722,6 +832,14 @@ impl Runtime {
         match part {
             TurnPart::Steps => (1u8, &turn.key).hash(&mut key),
             TurnPart::Worked => (7u8, turn.fold.as_ref().map(|fold| &fold.key)).hash(&mut key),
+            TurnPart::Asked(at) => {
+                (
+                    8u8,
+                    turn.review.as_ref().map(|review| review.run.firing),
+                    at,
+                )
+                    .hash(&mut key);
+            }
             TurnPart::Edits => (5u8, &turn.key).hash(&mut key),
             TurnPart::Prompt(index) | TurnPart::Card(index) | TurnPart::Prose(index) => {
                 let (kind, index) = match part {
@@ -809,6 +927,10 @@ impl Runtime {
             TurnPart::Prompt(index) => {
                 0u8.hash(&mut hasher);
                 (self.edits_messages() && self.opens_turn(index)).hash(&mut hasher);
+                turn.review
+                    .as_ref()
+                    .is_some_and(|review| review.message.contains(&index))
+                    .hash(&mut hasher);
                 self.hash_turn_item(index, cached, None, &mut hasher)
             }
             TurnPart::Steps => {
@@ -854,6 +976,16 @@ impl Runtime {
             TurnPart::Edits => {
                 4u8.hash(&mut hasher);
                 self.hash_turn_edits(turn, &mut hasher);
+                false
+            }
+            TurnPart::Asked(at) => {
+                7u8.hash(&mut hasher);
+                turn.review.hash(&mut hasher);
+                (self.sent_beneath(turn) == Some(at)).hash(&mut hasher);
+                turn.review
+                    .as_ref()
+                    .map(|review| self.whole_request(review, at))
+                    .hash(&mut hasher);
                 false
             }
             TurnPart::Worked => {
@@ -1142,11 +1274,19 @@ impl Runtime {
                     (ItemContent::Delivery { .. }, Some(cached)) => {
                         self.delivery_view(item, cached, settings)
                     }
+                    _ if turn
+                        .review
+                        .as_ref()
+                        .is_some_and(|review| review.message.contains(&index)) =>
+                    {
+                        self.sent_view(item)
+                    }
                     _ => self.prompt_view(item),
                 };
                 scroll::item(&item.id, body)
             }
             TurnPart::Worked => self.worked_row(turn),
+            TurnPart::Asked(at) => self.request_row(turn, at),
             TurnPart::Steps => {
                 // Turns with at most one visible work step (outside message
                 // runs and the live hidden-thinking `strip_stands_for_step`
@@ -2580,6 +2720,16 @@ impl Runtime {
     /// the narrower measure keeps a turn's opening findable when scrolling
     /// back.
     pub(super) fn prompt_view(&self, item: &chat::Item) -> Element<'static, Message> {
+        self.message_view(item, false)
+    }
+
+    /// The message a run that answers permission prompts was sent, as it was
+    /// sent. The person didn't write it, so it isn't in their bubble.
+    fn sent_view(&self, item: &chat::Item) -> Element<'static, Message> {
+        self.message_view(item, true)
+    }
+
+    fn message_view(&self, item: &chat::Item, sent: bool) -> Element<'static, Message> {
         let prepared = self.prepared_prompt(item);
         let attachment = matches!(item.content, ItemContent::Image { .. });
         let image_text = self
@@ -2709,7 +2859,19 @@ impl Runtime {
         let message = if wordless {
             None
         } else {
-            Some(user_bubble(body, attachment, long))
+            Some(if sent {
+                widget::container(body)
+                    .class(design::surface(
+                        Some(design::sunken),
+                        [design::RADIUS_S; 4],
+                        true,
+                    ))
+                    .padding([step::GAP_S as u16, step::GAP_M as u16])
+                    .width(Length::Fill)
+                    .into()
+            } else {
+                user_bubble(body, attachment, long)
+            })
         };
         let quotes = (!quotes.is_empty()).then(|| {
             sent_quotes(

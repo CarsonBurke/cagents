@@ -202,6 +202,53 @@ impl Request {
         self.redact_approval(title).into_owned()
     }
 
+    /// What this asks in its own lines, up to `limit` bytes, for a record that
+    /// lasts no longer than the text its reader was sent: the command, the
+    /// files, each question or the plan. Anything else is read as in
+    /// [`Self::headline`]. Credentials are left out, and characters that hide
+    /// are written out, whatever kind it is.
+    pub(crate) fn whole_ask(&self, limit: usize) -> WholeAsk {
+        let read = self.reading(None, None);
+        let mut besides = read.ending(|part| self.redact_approval(part).into_owned());
+        let subject = self.subject.as_deref();
+        let (form, text) = match self.kind {
+            RequestKind::Plan => (AskForm::Plan, self.description.trim().to_owned()),
+            RequestKind::Question | RequestKind::Consent => {
+                besides.clear();
+                (AskForm::Question, questions(self))
+            }
+            RequestKind::Approval => match subject {
+                Some(subject) if runs_command(self, subject) => {
+                    (AskForm::Command, subject.literal.trim_end().to_owned())
+                }
+                Some(subject) if !subject.changes.is_empty() && subject.literal.is_empty() => {
+                    besides.clear();
+                    (AskForm::Files, file_lines(&subject.changes))
+                }
+                _ => (AskForm::Other, String::new()),
+            },
+        };
+        let (form, mut text) = if text.trim().is_empty() {
+            besides.clear();
+            (AskForm::Other, self.headline())
+        } else {
+            (form, text)
+        };
+        // Nothing past what is kept is read, however long the request is.
+        let looked = text.floor_char_boundary(limit.saturating_mul(4));
+        let mut cut = looked < text.len();
+        text.truncate(looked);
+        let plain = spelled_out(&text);
+        text = redact_credentials(&plain).unwrap_or_else(|| plain.into_owned());
+        cut |= crate::agent_execution::truncate(&mut text, limit);
+        WholeAsk {
+            form,
+            text,
+            besides,
+            cut,
+        }
+    }
+
     fn redact_approval<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if self.kind != RequestKind::Approval {
             return Cow::Borrowed(text);
@@ -252,6 +299,86 @@ impl Request {
             .chain(actions)
             .all(|text| !text.chars().any(presentation::hides))
     }
+}
+
+/// What a request is about, which decides how its words are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskForm {
+    /// A command, as it would run.
+    Command,
+    /// The files it would change, one to a line.
+    Files,
+    Question,
+    /// A plan, in Markdown.
+    Plan,
+    /// Anything else, in a line; also one that a newer version records.
+    #[serde(other)]
+    Other,
+}
+
+/// See [`Request::whole_ask`].
+pub(crate) struct WholeAsk {
+    pub(crate) form: AskForm,
+    pub(crate) text: String,
+    /// What else is asked for that `text` doesn't say, in brackets.
+    pub(crate) besides: String,
+    pub(crate) cut: bool,
+}
+
+/// Whether what `subject` holds word for word is a command.
+fn runs_command(request: &Request, subject: &Subject) -> bool {
+    !subject.literal.trim().is_empty()
+        && (request.title == "Claude: Bash"
+            || subject.details.iter().any(|detail| detail.label == FOLDER))
+}
+
+/// Every question `request` asks, a line or more each.
+fn questions(request: &Request) -> String {
+    let message = request.description.trim();
+    let mut asked: Vec<&str> = Vec::with_capacity(request.fields.len() + 1);
+    if !message.is_empty() && !waits_only(message) {
+        asked.push(message);
+    }
+    for field in &request.fields {
+        let [label, description] = [field.label.trim(), field.description.trim()];
+        let question = if description.is_empty() {
+            label
+        } else {
+            description
+        };
+        if !question.is_empty() && question != request.title && !asked.contains(&question) {
+            asked.push(question);
+        }
+    }
+    if asked.is_empty() {
+        return request.title.trim().to_owned();
+    }
+    asked.join("\n")
+}
+
+/// Each file `changes` touch, and what would happen to it.
+fn file_lines(changes: &[FileChange]) -> String {
+    let lines: Vec<String> = changes
+        .iter()
+        .map(|change| {
+            let path = path_on_a_line(&change.path);
+            match &change.kind {
+                ChangeKind::Added => format!("Add {path}"),
+                ChangeKind::Deleted => format!("Delete {path}"),
+                ChangeKind::Updated => format!("Edit {path}"),
+                ChangeKind::Renamed { from } => {
+                    format!("Move {} \u{2192} {path}", path_on_a_line(from))
+                }
+            }
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// `path` on one line, whatever it holds.
+fn path_on_a_line(path: &str) -> String {
+    crate::hidden_text::reveal_line(path).unwrap_or_else(|| path.to_owned())
 }
 
 /// What a summary reads from a request: its line, the agent's words for it

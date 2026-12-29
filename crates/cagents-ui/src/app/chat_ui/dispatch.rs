@@ -3768,6 +3768,12 @@ impl Cagents {
                     runtime.toggle_fold(&key);
                 }
             }
+            Action::PressRequest(target, press) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.find_navigation.cancel();
+                    runtime.press_request(press);
+                }
+            }
             Action::TogglePlan(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.plan_collapsed = !runtime.plan_collapsed;

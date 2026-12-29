@@ -264,6 +264,14 @@ impl Memory {
         }];
         self.go_back(reading);
     }
+    /// Keep the main transcript's row `id` where the reader sees it, as what
+    /// they opened in it grows beneath. One at the end would otherwise follow
+    /// that past the row they pressed.
+    pub(super) fn hold(&self, id: &str) {
+        if let Some(&at) = self.offsets().get(id) {
+            self.go_to(id, at);
+        }
+    }
     /// How far below the viewport's top the rows are that the main
     /// transcript's reader is on the way to, if they are.
     pub(super) fn bound_for(&self) -> Option<HashMap<String, f32>> {

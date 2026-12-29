@@ -658,6 +658,18 @@ fn a_devices_run_gives_way_and_one_that_stalled_is_tried_again() {
     here.ended(firing);
     here.follow_run(&mut desk);
     assert!(matches!(desk.untold.front(), Some(Untold::Leave(..))));
+    // Its chat says where each request came from, and of no project here.
+    let agent = there.agent.unwrap();
+    let runs = registry.lock().unwrap().prompt_runs(
+        &shared::runs::Request::all(agent),
+        &shared::Status::default(),
+        1,
+    );
+    let [run] = <[_; 1]>::try_from(runs.unwrap().runs).unwrap();
+    let [prompt] = <[_; 1]>::try_from(run.prompts).unwrap();
+    assert_eq!(prompt.asked.device.as_deref(), Some(DEVICE));
+    assert_eq!(prompt.asked.project, None);
+    assert_eq!(prompt.asked.request_id, "r1");
 }
 
 #[test]

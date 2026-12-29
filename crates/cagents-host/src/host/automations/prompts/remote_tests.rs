@@ -387,7 +387,7 @@ fn a_linked_computers_automation_answers_a_prompt_here_once() {
     );
     assert_eq!(
         device.notes(session),
-        ["Approved by Permission reviewer on laptop: It only runs the tests"]
+        ["Allowed by Permission reviewer on laptop: It only runs the tests"]
     );
     // Its reply was lost, so the laptop sends it again; then another late one.
     assert_eq!(device.answer(&approval), answered);
@@ -1204,7 +1204,7 @@ fn what_waits_stays_the_persons_as_another_computer_is_allowed() {
     first.set(named);
     assert_eq!(first.answer(&decided).outcome, Outcome::Approved);
     let notes = first.notes(last);
-    assert!(notes[0].starts_with("Approved by Renamed"), "{notes:?}");
+    assert!(notes[0].starts_with("Allowed by Renamed"), "{notes:?}");
 }
 
 /// What was left for the person a day ago is about to be forgotten, and

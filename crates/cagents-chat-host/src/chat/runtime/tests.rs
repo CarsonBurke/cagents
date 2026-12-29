@@ -10248,7 +10248,7 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
     assert!(snapshot.items.iter().any(|item| matches!(
         &item.content,
         ItemContent::Delivery { summary, .. }
-            if summary == "Approved by Permission reviewer: the task edits config"
+            if summary == "Allowed by Permission reviewer: the task edits config"
     )));
 
     // A second answer to the same request, as when the person answered

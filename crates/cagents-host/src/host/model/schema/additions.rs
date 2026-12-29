@@ -58,6 +58,11 @@ const ADDITIONS: &[&str] = &[
          record TEXT NOT NULL,
          PRIMARY KEY(session, request_id)
      ) STRICT, WITHOUT ROWID",
+    // What a run that answers prompts was asked, as it started.
+    "CREATE TABLE IF NOT EXISTS automation_prompt_runs(
+         firing TEXT PRIMARY KEY REFERENCES automation_firings(id) ON DELETE CASCADE,
+         record TEXT NOT NULL
+     ) STRICT",
 ];
 
 fn statements() -> impl Iterator<Item = &'static str> {

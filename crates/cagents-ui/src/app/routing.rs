@@ -365,6 +365,8 @@ pub(super) fn background_poll(message: &Message) -> bool {
             | Message::RefreshUi(refresh_ui::Action::SourceReload(_))
             // What a conversation set going, which only its inspector shows.
             | Message::ChatActivity(_)
+            // What a chat was asked, which only its transcript shows.
+            | Message::ChatReviews(_)
             // Relabels chats' links, which every update ends by doing.
             | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
             // A project's folder is still missing, which only decides when to

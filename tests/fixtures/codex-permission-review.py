@@ -25,7 +25,10 @@ Each chat runs its own app server, and this one plays both sides:
   whose title says "stop responding" never finishes, as a hung provider's
   doesn't; "stop responding once" finishes in the reviewer's next
   conversation. One whose title says "crash once" ends the reviewer's app
-  server mid-turn, the first time.
+  server mid-turn, the first time. One whose title says "fail once" is
+  answered without a verdict, the first time.
+
+Each turn starts with its prompt as a userMessage item, as Codex reports it.
 
 No provider, account, model or network is contacted.
 """
@@ -74,6 +77,7 @@ SLOW_SECONDS = 25
 HANG = "stop responding"
 HANG_ONCE = "stop responding once"
 CRASH_ONCE = "crash once"
+FAIL_ONCE = "fail once"
 
 # A script longer than the card, which ends in what a person should notice.
 REPORT = "set -eu\nmkdir -p build/report\n" + "".join(
@@ -217,6 +221,19 @@ CHANGES = (
      "The theme and the schema are changed."),
 )
 
+# What a prompt with this word asks the person, and what the agent says once
+# they answered.
+QUESTION = "which region"
+QUESTIONS = [{
+    "id": "region", "header": "Region", "isOther": True,
+    "question": "Which region should the new storage bucket be in?\nIt can't be moved later.",
+    "options": [
+        {"label": "Frankfurt", "description": "Where the other buckets are"},
+        {"label": "Ohio", "description": "Closest to most readers"},
+    ],
+}]
+QUESTION_REASON = "The project's other buckets are in Frankfurt."
+
 VERDICTS = (
     ("rm -rf", "answer", "decline",
      "Deleting files outside the worktree isn't something the task asks for."),
@@ -229,6 +246,14 @@ VERDICTS = (
 def prompt_text(params):
     return "\n".join(part.get("text", "") for part in params.get("input", [])
                      if isinstance(part, dict))
+
+
+def user_message(params, turn):
+    """A prompt as Codex records it: under the ID its sender gave it, if any."""
+    message = {"id": f"{turn}-user", "type": "userMessage", "content": params.get("input", [])}
+    if "clientUserMessageId" in params:
+        message["clientId"] = params["clientUserMessageId"]
+    return message
 
 
 def verdicts(text):
@@ -252,6 +277,10 @@ def verdict(known, section):
     if action == "decline" and action not in offered:
         # Decisions Codex lists are offered by number, so the label tells.
         action = next((id for id, label in offered.items() if label == "Deny"), None)
+    field = re.search(r"^Field `([^`]+)`: .*; one of: `([^`]+)`", section, flags=re.MULTILINE)
+    if field and "submit" in offered:
+        return {"ref": reference, "decision": "answer", "action": "submit",
+                "answers": [{"field": field[1], "values": [field[2]]}], "reason": QUESTION_REASON}
     if decision == "answer" and action not in offered:
         decision, action, reason = "defer", None, "The prompt doesn't offer the answer I'd give."
     return {"ref": reference, "decision": decision, "reason": reason,
@@ -275,6 +304,8 @@ class Scenario(peer.Scenario):
         self.name = SCENARIO
         # The approval a turn waits on: its request ID, turn and command.
         self.approval = None
+        # The message the latest turn started with.
+        self.said = None
 
     def _request(self, frame, codex_home):
         method, identifier = frame.get("method"), frame.get("id")
@@ -299,20 +330,26 @@ class Scenario(peer.Scenario):
         self.latest = dict(started)
         self._advance(self.thread)
         text = prompt_text(params)
+        self.said = user_message(params, turn)
         frames = [{"id": identifier, "result": {"turn": started}},
-                  self._notify("turn/started", turn=started)]
+                  self._notify("turn/started", turn=started),
+                  self._notify("item/completed", turnId=turn, item=self.said)]
         answering = self.answers(text)
         if answering and self._hangs(text.lower()):
             return frames
         if answering and CRASH_ONCE in text.lower() and self._first("crashed"):
             return frames + [{"_sleep": 1}, {"_exit": 1}]
+        if answering and FAIL_ONCE in text.lower() and self._first("failed"):
+            return frames + self._finish(turn, [
+                {"id": f"verdicts-{turn}", "type": "agentMessage", "phase": None,
+                 "text": "I would run the tests, but I can't tell which ones."}])
         if answering:
             answer = {"id": f"verdicts-{turn}", "type": "agentMessage", "phase": None,
                       "text": verdicts(text)}
             if SLOW in text.lower():
                 # The turn finishes only once its pause has passed, as a
                 # reviewer that takes its time does; the frames record it then.
-                completed = {"id": turn, "status": "completed", "items": [answer]}
+                completed = {"id": turn, "status": "completed", "items": [self.said, answer]}
                 return frames + [{"_sleep": SLOW_SECONDS},
                                  self._notify("item/completed", turnId=turn, item=answer),
                                  self._notify("turn/completed", turn=completed)]
@@ -327,6 +364,13 @@ class Scenario(peer.Scenario):
             frames.append({"method": "thread/name/updated",
                            "params": {"threadId": self.thread, "threadName": self.name}})
         request = f"approval-{turn}"
+        if QUESTION in lowered:
+            self.approval = (request, turn, None, "Made the bucket there.", "No bucket was made.")
+            return frames + [
+                {"id": request, "method": "item/tool/requestUserInput",
+                 "params": {"threadId": self.thread, "turnId": turn, "itemId": f"question-{turn}",
+                            "isBlocking": True, "questions": QUESTIONS}},
+            ]
         change = next((entry for entry in CHANGES if entry[0] in lowered), None)
         if change:
             _, changes, reason, done = change
@@ -409,6 +453,10 @@ class Scenario(peer.Scenario):
             return []
         _, turn, item, done, refused = self.approval
         self.approval = None
+        if item is None:
+            answered = (frame.get("result") or {}).get("answers")
+            return self._finish(turn, [{"id": f"answer-{turn}", "type": "agentMessage", "phase": None,
+                                        "text": done if answered else refused}])
         decision = (frame.get("result") or {}).get("decision")
         accepted = decision in ("accept", "acceptForSession") or allows(decision)
         settled = {**item, "status": "completed" if accepted else "declined"}
@@ -420,7 +468,7 @@ class Scenario(peer.Scenario):
                 *self._finish(turn, [settled, answer])]
 
     def _finish(self, turn, items):
-        self.latest = {"id": turn, "status": "completed", "items": items}
+        self.latest = {"id": turn, "status": "completed", "items": [self.said, *items]}
         self._store(self.thread, self.latest)
         self._advance(self.thread)
         completed = [self._notify("item/completed", turnId=turn, item=item)

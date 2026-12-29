@@ -1143,6 +1143,11 @@ impl Desk {
             let revision = self.by.execution_revision;
             let firing = broker.fire_on_prompts(self.by.id, revision, count, &input, device)?;
             if firing.state.is_active() {
+                super::keep_asked(
+                    registry,
+                    &firing,
+                    contexts.iter().map(|(session, context)| (*session, context)),
+                );
                 return Ok(firing.id);
             }
             let state = firing.state_label().to_lowercase();

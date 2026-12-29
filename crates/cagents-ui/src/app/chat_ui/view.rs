@@ -1384,6 +1384,9 @@ enum TurnPart {
     /// What was asked: the reader's prompt or a message delivered to the
     /// agent, at this index of the transcript's items.
     Prompt(usize),
+    /// The request at this position of those a run that answers permission
+    /// prompts was sent, and what came of it.
+    Asked(usize),
     /// The line of a finished exchange's fold, beneath its prompt.
     Worked,
     /// The strip that folds the exchange's steps.
@@ -5572,3 +5575,6 @@ mod prepared_disclosure_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod review_tests;

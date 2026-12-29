@@ -1445,6 +1445,30 @@ impl Operation for PromptDevices {
     }
 }
 
+/// Reads what the runs of an automation that answers prompts were asked, and
+/// what came of it: see [`crate::automations::prompts::runs`]. What the
+/// sessions of every project asked is in it, so only the person may ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptRuns {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub read: crate::automations::prompts::runs::Request,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptRunsReply(
+    #[serde(with = "automation_reply_json")] pub crate::automations::prompts::runs::Page,
+);
+
+impl Operation for PromptRuns {
+    const CAPABILITY: Capability = Capability::PromptRuns;
+    type Reply = PromptRunsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// Lists this computer's current mail-relay link states for linked devices:
 /// see [`crate::device_trust::RelayStatuses`].
 impl Operation for crate::device_trust::RelayStatuses {
@@ -5372,6 +5396,147 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(recorded, current);
+    }
+
+    #[test]
+    fn prompt_runs_frames_match_the_recording() {
+        use crate::{
+            automations::prompts::{
+                Decision, Outcome,
+                runs::{Asked, Held, Page, Place, Prompt, PromptRun, Request, Stand},
+            },
+            chat::request_summary::AskForm,
+            model::{AgentId, TerminalId},
+        };
+
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
+        // a field added later must be one an older peer can go without.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/automation.prompt_runs.v1.json");
+        let id = uuid::Uuid::from_u128;
+        let place = Place {
+            at_ms: 1_000,
+            firing: id(2),
+        };
+        let agent = AgentId::from_uuid(id(1));
+        let requests = [
+            Request::all(agent),
+            Request {
+                agent,
+                since_ms: Some(900),
+                before: Some(place),
+                held: vec![Held {
+                    firing: id(3),
+                    mark: "mark".into(),
+                }],
+            },
+        ];
+        let session = TerminalId::from_uuid(id(4));
+        let bare = |form| Asked {
+            session,
+            request_id: "request".into(),
+            form,
+            text: "cargo test".into(),
+            besides: String::new(),
+            cut: false,
+            project: None,
+            chat: None,
+            device: None,
+        };
+        let decision = Decision {
+            id: id(5),
+            device: Some("laptop".into()),
+            session,
+            request_id: "request".into(),
+            prompt: "Run a command".into(),
+            outcome: Outcome::Deferred,
+            action: None,
+            reason: "It deletes files.".into(),
+            at_ms: 1_100,
+            reviewer: None,
+            summary: "cargo test".into(),
+            automation: Some(id(6)),
+            firing: Some(id(2)),
+        };
+        let whole = Asked {
+            besides: "(+1 more)".into(),
+            cut: true,
+            project: Some("project".into()),
+            chat: Some("Fix the tests".into()),
+            device: Some("laptop".into()),
+            ..bare(AskForm::Command)
+        };
+        let prompts = [
+            (whole, Stand::Decided(Box::new(decision)), true),
+            (bare(AskForm::Files), Stand::Deciding, false),
+            (bare(AskForm::Question), Stand::Failed("Lost".into()), false),
+            (bare(AskForm::Plan), Stand::PassedOver, false),
+            (bare(AskForm::Other), Stand::Unknown, false),
+            (bare(AskForm::Other), Stand::Forgotten, false),
+        ];
+        let page = Page {
+            runs: vec![PromptRun {
+                firing: id(2),
+                at_ms: 1_000,
+                sent: Some("digest".into()),
+                mark: "mark".into(),
+                prompts: prompts
+                    .into_iter()
+                    .map(|(asked, stand, waits)| Prompt {
+                        asked,
+                        stand,
+                        waits,
+                    })
+                    .collect(),
+            }],
+            older: Some(place),
+        };
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = PromptRuns::CAPABILITY;
+        let framed = |envelope: &NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests: Vec<String> = requests
+            .into_iter()
+            .map(|read| {
+                let payload = PromptRuns {
+                    authority: Default::default(),
+                    read,
+                };
+                let sent =
+                    NamedEnvelope::new(332, 42, proof.clone(), feature, payload.clone()).unwrap();
+                assert_eq!(sent.decode_payload::<PromptRuns>().unwrap(), payload);
+                framed(&sent)
+            })
+            .collect();
+        let responses: Vec<String> = [page, Page::default()]
+            .into_iter()
+            .map(|page| {
+                let payload = PromptRunsReply(page);
+                let sent =
+                    NamedEnvelope::new(332, 42, proof.clone(), feature, payload.clone()).unwrap();
+                assert_eq!(sent.decode_payload::<PromptRunsReply>().unwrap(), payload);
+                framed(&sent)
+            })
+            .collect();
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests,
+            "responses": responses,
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, text).unwrap();
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
     }
 
     #[test]

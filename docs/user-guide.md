@@ -2129,7 +2129,7 @@ already waiting as you turned the automation on, and when its own runs keep fail
 while others are decided. After a failed run its prompts are tried again. While every
 run fails, as in an outage, they wait up to 25 minutes between tries until one works;
 you are notified of the first failure only. Each decision appears in the chat's
-transcript, such as "Approved by Permission reviewer: …", or "Permission reviewer
+transcript, such as "Allowed by Permission reviewer: …", or "Permission reviewer
 couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
 **Decisions** on the automation's page, where selecting one opens its chat. Runs that
 decided nothing, such as failed ones, are under **Unfinished runs**; **Run history** has
@@ -2146,6 +2146,13 @@ cagents automation session SESSION_ID off
 cagents automation decisions --session SESSION_ID
 cagents automation decisions --automation AUTOMATION_ID --limit 50
 ```
+
+The chat of such an automation shows each request it was sent as the chat that
+asked, which opens it, the command, files, question or plan it was about, and what
+was done and why. A request still being decided says so, and one whose run failed
+says why. One left for you stands out only while it still waits for you. **What it was sent** opens the text of that run, and the agent's own
+answer, beneath the request; Find looks through that text too. What you write there,
+and the replies to it, look as in any other chat.
 
 Their chats quote the prompts they answer, so `cagents ls` leaves them out and
 says how many; add `--all` to list them.

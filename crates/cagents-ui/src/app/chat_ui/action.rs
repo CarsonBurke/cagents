@@ -354,6 +354,9 @@ pub enum Action {
     /// Opens or closes a finished exchange's fold, the work between its
     /// prompt and its answer, by the fold's key.
     ToggleFold(Target, String),
+    /// Shows more or less of a request that this chat, of an automation that
+    /// answers permission prompts, was sent.
+    PressRequest(Target, review::Press),
     /// Folds or unfolds the pinned Plan card above the transcript.
     TogglePlan(Target),
     /// Opens a child agent's transcript, or returns to the main conversation.
@@ -1213,6 +1216,7 @@ impl Action {
             Self::ToggleTurn(..) => "ToggleTurn",
             Self::OpenTurn(..) => "OpenTurn",
             Self::ToggleFold(..) => "ToggleFold",
+            Self::PressRequest(..) => "PressRequest",
             Self::TogglePlan(..) => "TogglePlan",
             Self::SelectSubagent(..) => "SelectSubagent",
             Self::AgentsHover(..) => "AgentsHover",
@@ -1544,6 +1548,7 @@ impl Action {
             | Self::ToggleTurn(..)
             | Self::OpenTurn(..)
             | Self::ToggleFold(..)
+            | Self::PressRequest(..)
             | Self::TogglePlan(..)
             | Self::SelectSubagent(..)
             | Self::AgentsFinished(..)

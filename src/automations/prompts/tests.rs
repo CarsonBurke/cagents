@@ -321,7 +321,7 @@ fn the_note_reads_as_the_automations_decision_in_the_transcript() {
     assert!(from.is_empty());
     assert_eq!(
         summary,
-        "Approved by Permission reviewer: The task runs tests."
+        "Allowed by Permission reviewer: The task runs tests."
     );
     assert!(body.contains("Allow once"));
     let deferred = note(
@@ -1016,4 +1016,73 @@ fn a_client_that_cant_tell_whose_a_decision_is_gets_only_this_computers() {
     );
     let json = serde_json::to_string(&all).unwrap();
     assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), all);
+}
+
+/// An approval of `command` as Claude asks for it.
+fn command(text: &str) -> chat::Request {
+    chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "r1".into(),
+        title: "Claude: Bash".into(),
+        description: format!("```\n{text}\n```"),
+        fields: Vec::new(),
+        actions: Vec::new(),
+        subject: Some(Box::new(chat::Subject {
+            literal: text.into(),
+            ..Default::default()
+        })),
+    }
+}
+
+#[test]
+fn a_run_keeps_a_whole_command_without_its_credentials() {
+    use chat::request_summary::AskForm;
+    let ask = command("cd build\nAPI_TOKEN=hunter2secret ./deploy \u{202e}now").whole_ask(8_192);
+    assert_eq!(ask.form, AskForm::Command);
+    assert!(ask.text.starts_with("cd build\n"), "{}", ask.text);
+    assert!(!ask.text.contains("hunter2secret"), "{}", ask.text);
+    assert!(!ask.text.contains('\u{202e}'), "hidden characters show");
+    assert!(!ask.cut);
+    let long = command(&"echo one\n".repeat(100)).whole_ask(64);
+    assert!(long.cut);
+    assert!(long.text.len() <= 64);
+}
+
+#[test]
+fn a_run_keeps_a_plan_without_what_it_hides() {
+    use chat::request_summary::AskForm;
+    let plan = chat::Request {
+        kind: chat::RequestKind::Plan,
+        description: "# Plan\nSet API_TOKEN=hunter2secret first\nThen\u{200b} deploy \u{202e}now"
+            .into(),
+        subject: None,
+        ..command("")
+    };
+    let ask = plan.whole_ask(8_192);
+    assert_eq!(ask.form, AskForm::Plan);
+    assert_eq!(
+        ask.text,
+        "# Plan\nSet API_TOKEN=[redacted] first\nThen\\u{200b} deploy \\u{202e}now"
+    );
+}
+
+#[test]
+fn a_run_keeps_a_question_without_what_it_hides() {
+    use chat::request_summary::AskForm;
+    let question = chat::Request {
+        kind: chat::RequestKind::Question,
+        description: "Is API_TOKEN=hunter2secret still \u{202e}right?".into(),
+        subject: None,
+        ..command("")
+    };
+    let ask = question.whole_ask(8_192);
+    assert_eq!(ask.form, AskForm::Question);
+    assert_eq!(ask.text, "Is API_TOKEN=[redacted] still \\u{202e}right?");
+}
+
+#[test]
+fn a_sent_message_is_known_by_its_text_whatever_surrounds_it() {
+    use runs::sent_digest;
+    assert_eq!(sent_digest("Decide this\n"), sent_digest("Decide this"));
+    assert_ne!(sent_digest("Decide this"), sent_digest("Decide that"));
 }

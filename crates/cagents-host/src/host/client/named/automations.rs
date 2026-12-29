@@ -89,6 +89,41 @@ pub(super) fn for_chat(
     reply::<ChatAutomations>(frame, proof, related, Vec::new())
 }
 
+pub(super) fn prompt_runs(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let PromptRuns {
+        mut authority,
+        read,
+    } = payload(frame)?;
+    if authority.presenter().is_none()
+        && let Some(presenter) = host.client_standing().presenter(client_id)
+    {
+        authority.presented_by(presenter);
+    }
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the list of decisions is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Automation {
+            authority: authority.clone(),
+            operation: crate::automations::Request::PromptDecisions {
+                automation: None,
+                session: None,
+                limit: 1,
+            },
+        },
+    )?;
+    let page = crate::host::automations::service::prompt_runs(host, &authority, &read)
+        .map_err(crate::host::automations::service::Error::into_protocol)?;
+    reply::<PromptRuns>(frame, proof, PromptRunsReply(page), Vec::new())
+}
+
 pub(super) fn discard_found(
     host: &SharedHost,
     client_id: ClientId,

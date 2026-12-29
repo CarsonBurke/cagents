@@ -40,7 +40,7 @@ pub mod quotation;
 mod read_only;
 pub mod readable;
 mod request_answer;
-mod request_summary;
+pub mod request_summary;
 pub mod running_commands;
 pub mod schedule;
 pub mod sent;
