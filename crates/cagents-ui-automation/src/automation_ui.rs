@@ -2212,7 +2212,11 @@ impl State {
         if self.shows_commands() {
             return None;
         }
-        if self.draft.as_ref().is_some_and(|draft| draft.base.is_none()) {
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.base.is_none())
+        {
             return Some("New bot");
         }
         let name = match (&self.selected, self.opening()) {
