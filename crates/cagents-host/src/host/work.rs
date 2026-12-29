@@ -334,6 +334,10 @@ struct Tracked {
     /// not: an edit there shows only at their next read. `None` while the
     /// bookkeeping is not known to be watched, so the project is polled.
     unwatched: Option<BTreeSet<WorktreeId>>,
+    /// When the bookkeeping last stopped being watched. Nothing Git wrote
+    /// before then went unseen, so a status read earlier can have missed only
+    /// edits to files that aren't watched.
+    watched_until: Option<Instant>,
     /// Uncovered only because native registration failed, so registering
     /// the same plan again may restore coverage.
     watch_recoverable: bool,
@@ -398,6 +402,7 @@ impl Tracked {
             registered: false,
             covered: false,
             unwatched: None,
+            watched_until: None,
             watch_recoverable: false,
             directories_scan: 0,
             hints: Arc::default(),
@@ -420,13 +425,13 @@ impl Tracked {
         }
     }
 
-    /// Whether edits to `worktree`'s files go unseen though Git's bookkeeping
-    /// is watched. While a checkout can't be planned the project keeps its
-    /// last plan, and nothing watches a worktree that came or moved since.
+    /// Whether edits to `worktree`'s files may go unseen. While a checkout
+    /// can't be planned the project keeps its last plan, and nothing watches a
+    /// worktree that came or moved since.
     fn files_unwatched(&self, worktree: &scan::Worktree) -> bool {
         self.unwatched
             .as_ref()
-            .is_some_and(|unwatched| unwatched.contains(&worktree.id))
+            .is_none_or(|unwatched| unwatched.contains(&worktree.id))
             || self.local.as_ref().is_some_and(|local| {
                 local.plan_error.is_some()
                     && !local
@@ -435,6 +440,11 @@ impl Tracked {
                         .flat_map(|plan| &plan.worktrees)
                         .any(|planned| planned.id == worktree.id && planned.root == worktree.path)
             })
+    }
+
+    /// Until when nothing Git wrote after `read` can have gone unseen.
+    fn seen_until(&self, read: Instant) -> Instant {
+        self.watched_until.map_or(read, |until| read.max(until))
     }
 
     /// Whether this project polls at the watched cadence: a window watches
@@ -787,6 +797,13 @@ impl Shared {
     /// and the rest rarely, so a project with hundreds of checkouts and a few
     /// agents does not re-read every checkout at the agents' cadence, and its
     /// worktree list is read every [`IDLE_POLL`].
+    ///
+    /// Those rare reads count from when the bookkeeping stopped being watched.
+    /// It counts as unwatched from any watched directory going away, as one
+    /// does when a worktree is removed or a rebase ends, to the registration
+    /// that follows in seconds. Reading every checkout for that would find
+    /// only edits to files nothing watches, which otherwise wait until someone
+    /// looks at the board.
     fn next_poll(&self, tracked: &Tracked) -> Option<Instant> {
         let last = tracked.last_scan?;
         let worktrees = tracked.local.iter().flat_map(|local| &local.worktrees);
@@ -798,7 +815,7 @@ impl Shared {
                 .map(|worktree| worktree.status_read_at.unwrap_or(last) + ACTIVE_POLL)
                 .min(),
             None => std::iter::once(Self::list_due(tracked, last))
-                .chain(worktrees.map(|worktree| self.worktree_due(worktree, last)))
+                .chain(worktrees.map(|worktree| self.worktree_due(tracked, worktree, last)))
                 .min(),
         }
     }
@@ -806,12 +823,8 @@ impl Shared {
     /// When a project whose bookkeeping is not watched reads its worktree
     /// list again.
     fn list_due(tracked: &Tracked, last_scan: Instant) -> Instant {
-        tracked
-            .local
-            .as_ref()
-            .and_then(|local| local.listed_at)
-            .unwrap_or(last_scan)
-            + IDLE_POLL
+        let listed = tracked.local.as_ref().and_then(|local| local.listed_at);
+        tracked.seen_until(listed.unwrap_or(last_scan)) + IDLE_POLL
     }
 
     /// What a poll of `tracked` re-reads, if one is due. Reads that would
@@ -838,7 +851,7 @@ impl Shared {
             // reads the refs: two processes, against one per worktree.
             None => git_watch::Change {
                 worktrees: worktrees
-                    .filter(|worktree| self.worktree_due(worktree, last) <= soon)
+                    .filter(|worktree| self.worktree_due(tracked, worktree, last) <= soon)
                     .map(|worktree| worktree.id)
                     .collect(),
                 topology: Self::list_due(tracked, last) <= soon,
@@ -867,10 +880,10 @@ impl Shared {
         }
     }
 
-    /// Has each worktree read whose files are not watched and whose status is
-    /// stale, as someone comes to look at the board, and says whether a scan
-    /// is wanted for it now. Cards that stay in view are not read again on a
-    /// timer; a project whose bookkeeping is not watched is polled anyway.
+    /// Has each worktree read whose files are not known to be watched and whose
+    /// status is stale, as someone comes to look at the board, and says whether
+    /// a scan is wanted for it now. Cards that stay in view are not read again
+    /// on a timer.
     fn read_stale(&mut self, now: Duration) -> bool {
         for tracked in self.projects.values_mut() {
             tracked.looked_at = Some(now);
@@ -914,7 +927,7 @@ impl Shared {
     /// last come first: they are the likeliest to have moved and to be looked
     /// at.
     fn stale(&self, tracked: &Tracked, looked_at: Duration) -> BTreeSet<WorktreeId> {
-        let (Some(_), Some(local)) = (&tracked.unwatched, &tracked.local) else {
+        let Some(local) = &tracked.local else {
             return BTreeSet::new();
         };
         let now = now_unix_ms();
@@ -982,13 +995,20 @@ impl Shared {
             .min()
     }
 
-    fn worktree_due(&self, worktree: &scan::Worktree, last_scan: Instant) -> Instant {
-        let interval = if self.worktree_live(worktree) {
-            ACTIVE_POLL
+    /// When a project whose bookkeeping is not watched reads `worktree`'s
+    /// status again.
+    fn worktree_due(
+        &self,
+        tracked: &Tracked,
+        worktree: &scan::Worktree,
+        last_scan: Instant,
+    ) -> Instant {
+        let read = worktree.status_read_at.unwrap_or(last_scan);
+        if self.worktree_live(worktree) {
+            read + ACTIVE_POLL
         } else {
-            IDLE_POLL
-        };
-        worktree.status_read_at.unwrap_or(last_scan) + interval
+            tracked.seen_until(read) + IDLE_POLL
+        }
     }
 
     /// Whether something may be changing this checkout between scans: a
@@ -2980,6 +3000,9 @@ impl Scanner {
             if let Some(covered) = change.coverage {
                 tracked.covered = covered;
                 tracked.watch_recoverable = change.recoverable;
+                if tracked.unwatched.is_some() && change.unwatched.is_none() {
+                    tracked.watched_until = Some(Instant::now());
+                }
                 tracked.unwatched.clone_from(&change.unwatched);
             }
             if let Some(error) = &change.error {

@@ -1363,6 +1363,32 @@ fn a_project_whose_bookkeeping_is_not_watched_polls_only_its_due_worktrees() {
 }
 
 #[test]
+fn a_project_that_just_lost_a_watch_waits_before_it_reads_every_worktree() {
+    let handle = polling_handle();
+    let mut shared = handle.shared();
+    let start = Instant::now();
+    let lost = start + 10 * IDLE_POLL;
+    let quiet = polled_worktree("/repo/quiet", start, None);
+    let session = polled_worktree("/repo/session", start, None);
+    shared
+        .session_activity
+        .insert(session.path.clone(), now_unix_ms());
+    track_polled(&mut shared, vec![quiet.clone(), session.clone()], start).watched_until =
+        Some(lost);
+    let tracked = &shared.projects[Path::new("/repo")];
+    let due = |now| {
+        let change = shared.due_polls(tracked, now).unwrap();
+        (change.worktrees, change.topology)
+    };
+    // Only the one being worked in is likely to have changed.
+    assert_eq!(due(lost), (BTreeSet::from([session.id]), false));
+    assert_eq!(
+        due(lost + IDLE_POLL),
+        (BTreeSet::from([session.id, quiet.id]), true)
+    );
+}
+
+#[test]
 fn a_project_whose_bookkeeping_is_watched_polls_nothing_while_idle() {
     let handle = polling_handle();
     let mut shared = handle.shared();
@@ -1433,6 +1459,25 @@ fn a_window_watching_the_board_reads_long_unread_worktrees_once() {
             .as_ref()
             .map(|change| change.worktrees.clone()),
         Some(BTreeSet::from([long_unread.id]))
+    );
+}
+
+#[test]
+fn someone_looking_while_a_watch_is_restored_has_stale_worktrees_read() {
+    let handle = polling_handle();
+    let mut shared = handle.shared();
+    let start = since_boot();
+    let stale = asked_worktree("/repo/stale", start, None);
+    let recent = asked_worktree("/repo/recent", start + STALE_SOONEST, None);
+    track_polled(&mut shared, vec![stale.clone(), recent], Instant::now()).watched_until =
+        Some(Instant::now());
+    assert!(shared.read_stale(start + STALE_SOONEST));
+    assert_eq!(
+        shared.projects[Path::new("/repo")]
+            .pending
+            .as_ref()
+            .map(|change| change.worktrees.clone()),
+        Some(BTreeSet::from([stale.id]))
     );
 }
 
