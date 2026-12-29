@@ -3204,19 +3204,25 @@ impl State {
         crate::command_ui::account_label(self.accounts.iter().chain(&self.archived_accounts), id)
     }
 
-    /// Whether the run shown names an account this window doesn't list, such
-    /// as one added from the command line, so that the accounts are worth
+    /// Whether the run or automation shown names an account this window
+    /// doesn't list, such as one added from the command line, so that the accounts are worth
     /// reading again. Asked once for each account.
     pub fn take_unlisted_account(&mut self) -> bool {
-        let Some(on) = self
+        let ran = self
             .run
             .as_ref()
-            .and_then(|run| run.firing.account.as_ref())
-        else {
-            return false;
-        };
-        let unlisted = std::iter::once(&on.account)
-            .chain(on.instead_of.as_ref().map(|left| &left.account))
+            .and_then(|run| run.firing.account.as_ref());
+        let chosen = self
+            .selected
+            .as_ref()
+            .and_then(|automation| automation.definition.agent.account.as_ref());
+        let unlisted = ran
+            .into_iter()
+            .flat_map(|on| {
+                std::iter::once(&on.account).chain(on.instead_of.as_ref().map(|left| &left.account))
+            })
+            .chain(chosen)
+            .filter(|id| !self.unlisted_accounts.contains(*id))
             .find(|id| {
                 !self
                     .accounts

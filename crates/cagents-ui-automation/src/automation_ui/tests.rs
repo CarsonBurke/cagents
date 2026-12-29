@@ -2490,6 +2490,14 @@ fn a_run_on_an_account_not_listed_asks_for_the_accounts_once() {
         .text("Ran on Work, the account new chats in its project use.");
     state.unlisted_accounts.clear();
     assert!(!state.take_unlisted_account());
+
+    // So is the account an automation's page names.
+    let home = account("Home", Provider::Codex);
+    let mut shown = automation();
+    shown.definition.agent.account = Some(home.id.clone());
+    state.selected = Some(shown);
+    assert!(state.take_unlisted_account());
+    assert!(!state.take_unlisted_account());
 }
 
 /// The run's history row and its page say why it never started, and its page
