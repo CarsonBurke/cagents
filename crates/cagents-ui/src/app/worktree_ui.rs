@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     chat,
     model::{Cards, ChannelId, WorktreeId},
+    revision::SharedRevisioned,
 };
 
 /// Ownership comes from the launch recipe, never a shell's current directory or
@@ -21,12 +22,10 @@ pub(super) trait ResolveRoot<'a> {
     fn resolve(&self, directory: &Path) -> Option<&'a Path>;
 }
 
-/// The nearest root among `directory`'s ancestors, found by looking each up
-/// rather than comparing the directory with every historical checkout.
-fn nearest_root<'a>(
-    directory: &Path,
-    root: impl Fn(&Path) -> Option<&'a Path>,
-) -> Option<&'a Path> {
+/// What `root` finds at the nearest of `directory`'s ancestors, itself among
+/// them, by looking each up rather than comparing the directory with every
+/// checkout.
+fn nearest_root<T>(directory: &Path, root: impl Fn(&Path) -> Option<T>) -> Option<T> {
     directory
         .ancestors()
         .find_map(&root)
@@ -699,11 +698,16 @@ pub(super) struct WorktreePathIndex {
     /// Every worktree row at each path: a path listed under two projects is a
     /// row of both.
     rows: HashMap<PathBuf, Vec<(ProjectId, WorktreeId)>>,
+    /// Where each worktree's row is among its project's.
+    places: HashMap<(ProjectId, WorktreeId), usize>,
     /// Paths whose worktree row went away, so a file left in one is never
     /// taken for the repository's around it. One listed again is a row first.
     former: HashSet<PathBuf>,
     /// Counts rebuilds, so what is derived from the maps can tell they moved.
     generation: u64,
+    /// The generation of the known roots and the revision of the rows last
+    /// compared with what the maps were built from, and whether they agreed.
+    compared: std::cell::Cell<Option<((u64, u64), bool)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -760,18 +764,36 @@ fn path_sources<'a>(
 }
 
 impl WorktreePathIndex {
-    /// Rebuilds the maps if the known roots or the rows changed.
-    pub(super) fn refresh(
-        &mut self,
+    /// Whether the maps still describe the known roots and the rows. Every
+    /// chat on screen asks on each frame, so they are compared only once
+    /// either may have changed.
+    fn describes(
+        &self,
         known: &KnownWorktreeRoots,
-        projects: &[SidebarProject],
-    ) -> HashSet<PathBuf> {
-        let unchanged = self
+        projects: &SharedRevisioned<Vec<SidebarProject>>,
+    ) -> bool {
+        let now = (known.generation(), SharedRevisioned::revision(projects));
+        if let Some((compared, agreed)) = self.compared.get()
+            && compared == now
+        {
+            return agreed;
+        }
+        let agree = self
             .built_from
             .iter()
             .map(|(source, path, _)| (*source, path.as_os_str()))
             .eq(path_sources(known, projects).map(|(source, path)| (source, path.as_os_str())));
-        if unchanged {
+        self.compared.set(Some((now, agree)));
+        agree
+    }
+
+    /// Rebuilds the maps if the known roots or the rows changed.
+    pub(super) fn refresh(
+        &mut self,
+        known: &KnownWorktreeRoots,
+        projects: &SharedRevisioned<Vec<SidebarProject>>,
+    ) -> HashSet<PathBuf> {
+        if self.describes(known, projects) {
             return HashSet::new();
         }
         self.generation += 1;
@@ -829,6 +851,15 @@ impl WorktreePathIndex {
                 self.former.insert(path.clone());
             }
         }
+        self.places = projects
+            .iter()
+            .flat_map(|project| {
+                let rows = project.worktrees.iter().enumerate();
+                rows.map(move |(at, worktree)| ((project.id, worktree.id), at))
+            })
+            .collect();
+        let now = (known.generation(), SharedRevisioned::revision(projects));
+        self.compared.set(Some((now, true)));
         changed
     }
 
@@ -906,6 +937,44 @@ impl WorktreePathIndex {
     pub(super) fn rows(&self, path: &Path) -> &[(ProjectId, WorktreeId)] {
         self.rows.get(path).map_or(&[], Vec::as_slice)
     }
+
+    /// What [`scan_worktrees_holding`] finds in the `projects` the maps
+    /// describe, looked up.
+    fn worktree_holding<'a>(
+        &self,
+        projects: &'a [SidebarProject],
+        within: Option<ProjectId>,
+        directory: &Path,
+    ) -> Option<(&'a SidebarProject, &'a SidebarWorktree)> {
+        nearest_root(directory, |ancestor| {
+            let rows = self.rows(ancestor).iter().rev();
+            rows.filter(|(project, _)| within.is_none_or(|within| within == *project))
+                .find_map(|row| {
+                    let project = projects.iter().find(|project| project.id == row.0)?;
+                    let worktree = project.worktrees.get(*self.places.get(row)?)?;
+                    // A relocated project's main checkout is also filed under
+                    // the project's key, where no worktree is.
+                    (worktree.path == ancestor).then_some((project, worktree))
+                })
+        })
+    }
+}
+
+/// The deepest worktree of `projects`, or of the one `within` names, that
+/// holds `directory`, and its project. Of several at one path it is the last.
+/// This compares every worktree, which [`Cagents::listed_worktree_holding`]
+/// rarely has to.
+fn scan_worktrees_holding<'a>(
+    projects: &'a [SidebarProject],
+    within: Option<ProjectId>,
+    directory: &Path,
+) -> Option<(&'a SidebarProject, &'a SidebarWorktree)> {
+    projects
+        .iter()
+        .filter(|project| within.is_none_or(|within| within == project.id))
+        .flat_map(|project| project.worktrees.iter().map(move |row| (project, row)))
+        .filter(|(_, row)| directory.starts_with(&row.path))
+        .max_by_key(|(_, row)| row.path.components().count())
 }
 
 impl<'a> ResolveRoot<'a> for &'a WorktreePathIndex {
@@ -2566,9 +2635,9 @@ impl Cagents {
         Some(self.nearest_worktree_root(directory).unwrap_or(directory))
     }
 
-    /// The worktree root holding `directory`, for a single lookup. The known
-    /// roots, which can be thousands of deleted checkouts, are looked up by
-    /// `directory`'s ancestors; only the rows listed now are compared with it.
+    /// The worktree root holding `directory`, for a single lookup: the
+    /// deepest of the known roots, which can be thousands of deleted
+    /// checkouts, and the worktrees listed now.
     pub(super) fn nearest_worktree_root<'a>(&'a self, directory: &'a Path) -> Option<&'a Path> {
         let known = nearest_root(directory, |ancestor| {
             self.known_worktree_roots
@@ -2576,7 +2645,74 @@ impl Cagents {
                 .get(ancestor)
                 .map(PathBuf::as_path)
         });
-        worktree_root(directory, known.into_iter().chain(self.listed_worktrees()))
+        let listed = self
+            .listed_worktree_holding(directory)
+            .map(|(_, worktree)| worktree.path.as_path());
+        worktree_root(directory, known.into_iter().chain(listed))
+    }
+
+    /// The deepest listed worktree that holds `directory`, and its project.
+    pub(super) fn listed_worktree_holding(
+        &self,
+        directory: &Path,
+    ) -> Option<(&SidebarProject, &SidebarWorktree)> {
+        self.worktree_holding(None, directory)
+    }
+
+    /// The deepest of `project`'s worktrees that holds `directory`.
+    pub(super) fn project_worktree_holding(
+        &self,
+        project: ProjectId,
+        directory: &Path,
+    ) -> Option<&SidebarWorktree> {
+        self.worktree_holding(Some(project), directory)
+            .map(|(_, worktree)| worktree)
+    }
+
+    /// Asked for what is on screen on every frame, so `directory`'s ancestors
+    /// are looked up. Only while the rows differ from those last indexed,
+    /// partway through an update, is every one compared with it.
+    fn worktree_holding(
+        &self,
+        within: Option<ProjectId>,
+        directory: &Path,
+    ) -> Option<(&SidebarProject, &SidebarWorktree)> {
+        let projects = &self.sidebar_model.projects;
+        let index = &self.worktree_paths;
+        if !index.describes(&self.known_worktree_roots, projects) {
+            return scan_worktrees_holding(projects, within, directory);
+        }
+        let found = index.worktree_holding(projects, within, directory);
+        #[cfg(all(test, debug_assertions))]
+        {
+            let ids = |found: Option<(&SidebarProject, &SidebarWorktree)>| {
+                found.map(|(project, worktree)| (project.id, worktree.id))
+            };
+            let scanned = scan_worktrees_holding(projects, within, directory);
+            assert_eq!(ids(found), ids(scanned), "{directory:?}");
+        }
+        found
+    }
+
+    /// The listed worktree, or folder project, that holds `directory`: the
+    /// deepest one, so a worktree nested in another's checkout, as under
+    /// `.worktrees/`, is the one a path inside it names.
+    pub(super) fn listed_checkout_holding(&self, directory: &Path) -> Option<ActiveWorktreeKey> {
+        let listed = self.listed_worktree_holding(directory);
+        self.sidebar_model
+            .projects
+            .iter()
+            .flat_map(|project| {
+                let worktree = listed
+                    .filter(|(owner, _)| owner.id == project.id)
+                    .map(|(_, worktree)| project.key_of(worktree));
+                project
+                    .folder_key()
+                    .filter(|folder| directory.starts_with(&folder.canonical_path))
+                    .into_iter()
+                    .chain(worktree)
+            })
+            .max_by_key(|key| key.canonical_path.components().count())
     }
 
     pub(super) fn indexed_worktree_roots(&self) -> WorktreeRoots<'_> {
@@ -3078,18 +3214,8 @@ impl Cagents {
         }
         let card = focused.and_then(|id| self.card_state(id))?;
         let directory = card_directory(card)?;
-        Some(
-            worktree_root(
-                directory,
-                self.sidebar_model
-                    .projects
-                    .iter()
-                    .flat_map(|project| &project.worktrees)
-                    .map(|worktree| worktree.path.as_path()),
-            )
-            .unwrap_or(directory)
-            .to_path_buf(),
-        )
+        let worktree = self.listed_worktree_holding(directory);
+        Some(worktree.map_or_else(|| directory.to_path_buf(), |(_, row)| row.path.clone()))
     }
 
     /// Restore a store saved before windows kept their own view, as tests

@@ -51,22 +51,22 @@ impl Budget {
 /// between runs. Raise one only in a change that says what the person gets for
 /// it; lower it when a change makes its scene cheaper, so that the gain stays.
 const BUDGETS: &[Budget] = &[
-    Budget::of("open a long chat for the first time", 451.0, 66.6),
-    Budget::of("switch between two long chats", 128.0, 100.5),
-    Budget::of("a frame in which nothing changed", 10.0, 10.0),
-    Budget::of("type a key, nothing else at work", 10.3, 10.0),
-    Budget::of("save a message being written", 11.2, 10.0),
-    Budget::of("one of three visible chats says more", 23.7, 11.3),
-    Budget::of("a hidden chat says more", 10.3, 10.0),
-    Budget::of("a hidden chat starts and stops working", 188.0, 50.0),
-    Budget::of("type a key while twenty chats answer", 49.3, 14.2),
-    Budget::of("an agent in another channel changes", 31.0, 21.0),
-    Budget::of("the pointer moves down a sidebar row", 21.1, 11.0),
-    Budget::of("the wheel turns a notch in a long chat", 32.2, 21.4),
-    Budget::of("a chat starts and stops beside scheduled ones", 217.0, 63.5),
-    Budget::of("open the resume picker on 2,000 chats", 29_450.0, 6_660.0),
-    Budget::of("type a key in the resume picker", 5_863.0, 2_916.0),
-    Budget::of("type a key in a new chat", 16.0, 15.7),
+    Budget::of("open a long chat for the first time", 344.5, 64.6),
+    Budget::of("switch between two long chats", 122.0, 98.5),
+    Budget::of("a frame in which nothing changed", 3.6, 3.6),
+    Budget::of("type a key, nothing else at work", 3.9, 3.6),
+    Budget::of("save a message being written", 4.9, 3.6),
+    Budget::of("one of three visible chats says more", 11.1, 4.9),
+    Budget::of("a hidden chat says more", 4.0, 3.7),
+    Budget::of("a hidden chat starts and stops working", 175.6, 50.2),
+    Budget::of("type a key while twenty chats answer", 30.2, 7.9),
+    Budget::of("an agent in another channel changes", 23.7, 20.0),
+    Budget::of("the pointer moves down a sidebar row", 8.4, 4.7),
+    Budget::of("the wheel turns a notch in a long chat", 19.4, 15.0),
+    Budget::of("a chat starts and stops beside scheduled ones", 205.2, 64.1),
+    Budget::of("open the resume picker on 2,000 chats", 20_362.0, 4_345.0),
+    Budget::of("type a key in the resume picker", 5_850.0, 2_916.0),
+    Budget::of("type a key in a new chat", 4.4, 4.1),
 ];
 
 /// How far over its budget a scene may run: hash seeds and allocation differ

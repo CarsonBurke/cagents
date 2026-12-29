@@ -5214,53 +5214,48 @@ impl Cagents {
         None
     }
 
-    /// The longest known worktree or repository root containing `directory`
-    /// determines its project. This is a short in-memory scan only when
-    /// starting work or drawing the Accounts pane; no filesystem query is needed.
+    /// The project of the longest listed worktree or repository root holding
+    /// `directory`. New chats on screen ask on every frame, and the resume
+    /// picker for every conversation.
+    pub(in crate::app) fn project_holding(&self, directory: &Path) -> Option<&SidebarProject> {
+        let listed = self.listed_worktree_holding(directory);
+        self.sidebar_model
+            .projects
+            .iter()
+            .filter_map(|project| {
+                let worktree = listed
+                    .filter(|(owner, _)| owner.id == project.id)
+                    .map(|(_, worktree)| worktree.path.as_path());
+                [project.repository.as_path(), project.primary_worktree()]
+                    .into_iter()
+                    .chain(worktree)
+                    .filter(|root| directory.starts_with(root))
+                    .map(|root| root.components().count())
+                    .max()
+                    .map(|depth| (depth, project))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, project)| project)
+    }
+
+    /// The id, name and repository of [`Self::project_holding`].
     pub(in crate::app) fn project_for_directory(
         &self,
         directory: &Path,
     ) -> Option<(ProjectId, &str, &Path)> {
-        self.sidebar_model
-            .projects
-            .iter()
-            .flat_map(|project| {
-                std::iter::once(project.repository.as_path())
-                    .chain(
-                        Some(project.primary_worktree())
-                            .filter(|primary| *primary != project.repository),
-                    )
-                    .chain(
-                        project
-                            .worktrees
-                            .iter()
-                            .map(|worktree| worktree.path.as_path()),
-                    )
-                    .filter_map(move |root| {
-                        directory
-                            .starts_with(root)
-                            .then_some((root.components().count(), project))
-                    })
-            })
-            .max_by_key(|(depth, _)| *depth)
-            .map(|(_, project)| {
-                (
-                    project.id,
-                    project.name.as_str(),
-                    project.repository.as_path(),
-                )
-            })
+        self.project_holding(directory).map(|project| {
+            (
+                project.id,
+                project.name.as_str(),
+                project.repository.as_path(),
+            )
+        })
     }
 
     /// The name of the project holding `directory`, and the roots its work
     /// runs in: its repository and every worktree it has.
     pub(in crate::app) fn project_roots(&self, directory: &Path) -> Option<(String, Vec<PathBuf>)> {
-        let (id, name, _) = self.project_for_directory(directory)?;
-        let project = self
-            .sidebar_model
-            .projects
-            .iter()
-            .find(|project| project.id == id)?;
+        let project = self.project_holding(directory)?;
         let roots = std::iter::once(project.repository.clone())
             .chain(
                 Some(project.primary_worktree())
@@ -5274,7 +5269,7 @@ impl Cagents {
                     .map(|worktree| worktree.path.clone()),
             )
             .collect();
-        Some((name.to_owned(), roots))
+        Some((project.name.clone(), roots))
     }
 
     /// A channel owns its project even when its displayed workspace path is

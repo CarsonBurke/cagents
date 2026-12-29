@@ -747,32 +747,8 @@ impl SidebarModel {
                 .worktrees
                 .iter()
                 .find(|worktree| is_path(&worktree.path))
-                .map(|worktree| ActiveWorktreeKey {
-                    project_id: project.id,
-                    worktree_id: worktree.id,
-                    canonical_path: worktree.path.clone(),
-                })
+                .map(|worktree| project.key_of(worktree))
         })
-    }
-
-    /// The listed worktree, or folder project, that holds `path`: the
-    /// deepest one, so a worktree nested in another's checkout, as under
-    /// `.worktrees/`, is the one a path inside it names.
-    pub fn worktree_holding(&self, path: &Path) -> Option<ActiveWorktreeKey> {
-        self.projects
-            .iter()
-            .flat_map(|project| {
-                project
-                    .folder_key()
-                    .into_iter()
-                    .chain(project.worktrees.iter().map(|worktree| ActiveWorktreeKey {
-                        project_id: project.id,
-                        worktree_id: worktree.id,
-                        canonical_path: worktree.path.clone(),
-                    }))
-            })
-            .filter(|key| path.starts_with(&key.canonical_path))
-            .max_by_key(|key| key.canonical_path.components().count())
     }
 
     /// True while `key` still names a worktree this model knows about.
@@ -1870,12 +1846,17 @@ impl SidebarProject {
             self.worktrees
                 .iter()
                 .find(|worktree| worktree.path == folder)
-                .map(|worktree| ActiveWorktreeKey {
-                    project_id: self.id,
-                    worktree_id: worktree.id,
-                    canonical_path: worktree.path.clone(),
-                })
+                .map(|worktree| self.key_of(worktree))
         })
+    }
+
+    /// What names `worktree`, one of this project's.
+    pub fn key_of(&self, worktree: &SidebarWorktree) -> ActiveWorktreeKey {
+        ActiveWorktreeKey {
+            project_id: self.id,
+            worktree_id: worktree.id,
+            canonical_path: worktree.path.clone(),
+        }
     }
 
     /// Whether pull requests merge into `branch`: one is open or draft, or

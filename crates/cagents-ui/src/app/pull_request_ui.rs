@@ -793,7 +793,7 @@ impl Cagents {
         let own = self.quick_action_directory(card);
         // The listed worktree the pane's folder is in, which may be one of
         // its subfolders.
-        let holding = own.and_then(|own| self.sidebar_model.worktree_holding(own));
+        let holding = own.and_then(|own| self.listed_checkout_holding(own));
         match self.work_summary(card).scope {
             WorkScope::Worktree { path, label } => {
                 let own = holding.is_some() && holding == self.sidebar_model.worktree_at(&path);

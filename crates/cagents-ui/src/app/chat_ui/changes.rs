@@ -1690,27 +1690,8 @@ impl Cagents {
     /// `path`, so nested worktrees like `.worktrees/feature/...` resolve to
     /// the inner worktree rather than the outer repository root.
     fn longest_matching_worktree(&self, path: &Path) -> Option<ActiveWorktreeKey> {
-        self.sidebar_model
-            .projects
-            .iter()
-            .flat_map(|project| {
-                project
-                    .worktrees
-                    .iter()
-                    .filter(|worktree| path.starts_with(&worktree.path))
-                    .map(move |worktree| {
-                        (
-                            worktree.path.components().count(),
-                            ActiveWorktreeKey {
-                                project_id: project.id,
-                                worktree_id: worktree.id,
-                                canonical_path: worktree.path.clone(),
-                            },
-                        )
-                    })
-            })
-            .max_by_key(|(depth, _)| *depth)
-            .map(|(_, key)| key)
+        self.listed_worktree_holding(path)
+            .map(|(project, worktree)| project.key_of(worktree))
     }
 
     pub(super) fn chat_open_changed_file(
