@@ -99,6 +99,7 @@ fn saved_commands(operation: commands::Request, populated: bool) -> commands::Re
                     state: State::Succeeded,
                     waits: None,
                     slots: None,
+                    unlisted: None,
                 })
                 .into_iter()
                 .collect(),

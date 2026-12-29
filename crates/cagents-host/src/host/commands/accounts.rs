@@ -242,7 +242,7 @@ pub(super) fn select(
     target: &Target,
     ceiling: Option<&Ceiling>,
     override_account: Option<&AccountId>,
-) -> Result<(Spec, RoutingDecision, ReservationGuard), RunError> {
+) -> Result<(Spec, RoutingDecision, Option<String>, ReservationGuard), RunError> {
     let reservations = std::sync::Arc::clone(host.account_reservations());
     let accounts = AccountSelection::current(host).map_err(RunError::Unavailable)?;
     let mut routing = Routing::lock(&reservations);
@@ -250,6 +250,7 @@ pub(super) fn select(
     let Selection {
         spec,
         decision,
+        unlisted,
         forecast,
     } = select_from(definition, target, ceiling, override_account, &accounts)?;
     let account = accounts.select(&spec).map_err(RunError::Unavailable)?;
@@ -261,7 +262,19 @@ pub(super) fn select(
         accounts.now(),
         forecast,
     );
-    Ok((spec, decision, reservation))
+    Ok((spec, decision, unlisted, reservation))
+}
+
+/// What is said of the model or effort of an agent that a command goes on in,
+/// where its account doesn't list that.
+pub(super) fn unlisted(host: &crate::host::state::SharedHost, spec: &Spec) -> Option<String> {
+    let accounts = AccountSelection::current(host).ok()?;
+    let account = accounts.account(spec.provider, spec.account.as_ref()?)?;
+    accounts.unlisted(
+        &account,
+        spec.model.as_deref(),
+        spec.reasoning_effort.as_deref(),
+    )
 }
 
 /// The command's launch settings and account, and how they were chosen.
@@ -270,6 +283,8 @@ struct Selection {
     /// Names the chosen account.
     spec: Spec,
     decision: RoutingDecision,
+    /// What is said of its model or effort where the account doesn't list it.
+    unlisted: Option<String>,
     /// What automatic routing expected of the accounts it compared.
     forecast: Option<forecasts::Decision>,
 }
@@ -339,6 +354,11 @@ fn select_from(
         };
         let id = account.id();
         spec.account = Some(id.clone());
+        let unlisted = accounts.unlisted(
+            &account,
+            spec.model.as_deref(),
+            spec.reasoning_effort.as_deref(),
+        );
         let decision = RoutingDecision {
             provider,
             account: id,
@@ -356,6 +376,7 @@ fn select_from(
         return Ok(Selection {
             spec,
             decision,
+            unlisted,
             forecast,
         });
     }
@@ -563,6 +584,70 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    /// `account` was found at `now` to offer `models`, each at `efforts`.
+    fn lists(cache: &cache::Cache, account: &Account, models: &[&str], efforts: &[&str], now: u64) {
+        let catalog = cache::Catalog {
+            models: models
+                .iter()
+                .map(|id| crate::chat::Model {
+                    id: (*id).into(),
+                    label: (*id).into(),
+                    reasoning: efforts.iter().map(|effort| (*effort).into()).collect(),
+                })
+                .collect(),
+            observed_at: now,
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        };
+        cache
+            .store_account_catalog(
+                &account.cache_key().unwrap(),
+                account.provider,
+                None,
+                cache::CatalogObservation {
+                    probed: true,
+                    ..catalog.into()
+                },
+            )
+            .unwrap();
+    }
+
+    /// The account a run goes to may not list its effort, whether someone
+    /// chose that account or Auto did.
+    #[test]
+    fn a_command_says_when_its_account_does_not_list_its_effort() {
+        let fixture = crate::fixture_tempdir().unwrap();
+        let store = registry::Store::at(fixture.path().join("registry"));
+        let cache = cache::Cache::at(fixture.path().join("cache"));
+        let lists_it = linked(&store, fixture.path(), Provider::Codex, 1);
+        let lacks_it = linked(&store, fixture.path(), Provider::Codex, 2);
+        let unread = linked(&store, fixture.path(), Provider::Codex, 3);
+        let target = target();
+        store
+            .update(|registry| registry.set_project_default(&target.repository, &lacks_it))
+            .unwrap();
+        let now = crate::chat::now_ms().unwrap();
+        lists(&cache, &lists_it, &["gpt"], &["low", "high"], now);
+        lists(&cache, &lacks_it, &["gpt"], &["low", "medium"], now);
+        let accounts = AccountSelection::load(store, None, Some(cache), now).unwrap();
+        let mut command = definition(vec![variant(Provider::Codex, None)], Accounts::Auto);
+        command.variants[0].model = Some("gpt".into());
+        command.variants[0].reasoning_effort = Some("high".into());
+        let said = |command: &Definition| {
+            let chosen = select_from(command, &target, None, None, &accounts).unwrap();
+            (chosen.decision.account, chosen.unlisted)
+        };
+        let note = Some(
+            "Codex doesn't list high effort for gpt, so the agent may run at another. It lists: low, medium."
+                .to_owned(),
+        );
+        assert_eq!(said(&command), (lacks_it.id(), note.clone()));
+        for (account, note) in [(&lacks_it, note), (&lists_it, None), (&unread, None)] {
+            command.accounts = Accounts::Pinned(vec![account.id()]);
+            assert_eq!(said(&command), (account.id(), note));
+        }
     }
 
     #[test]
@@ -972,30 +1057,7 @@ mod tests {
             (&lists_it, &["fable", "sonnet"][..]),
             (&lacks_it, &["sonnet"][..]),
         ] {
-            let catalog = cache::Catalog {
-                models: models
-                    .iter()
-                    .map(|id| crate::chat::Model {
-                        id: (*id).into(),
-                        label: (*id).into(),
-                        reasoning: Vec::new(),
-                    })
-                    .collect(),
-                observed_at: now,
-                default_model: None,
-                reasoning_defaults: Default::default(),
-            };
-            cache
-                .store_account_catalog(
-                    &account.cache_key().unwrap(),
-                    account.provider,
-                    None,
-                    cache::CatalogObservation {
-                        probed: true,
-                        ..catalog.into()
-                    },
-                )
-                .unwrap();
+            lists(&cache, account, models, &[], now);
         }
         let accounts = AccountSelection::load(store, None, Some(cache), now).unwrap();
         let mut command = definition(

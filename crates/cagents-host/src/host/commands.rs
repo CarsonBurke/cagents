@@ -485,7 +485,7 @@ pub(super) fn accept(
     let mut existing_ceilings = Vec::new();
     let mut launch = None;
     let mut led = Led::default();
-    let (destination, routing) = if let Some(id) = request.agent {
+    let (destination, routing, unlisted) = if let Some(id) = request.agent {
         let agent = existing(
             &registry
                 .lock()
@@ -505,9 +505,10 @@ pub(super) fn accept(
         let (route, constraints) =
             existing_destination(host, &definition, &agent, ceiling.as_ref())?;
         existing_ceilings = constraints;
-        (Destination::Existing(id), route)
+        let unlisted = accounts::unlisted(host, &agent.spec);
+        (Destination::Existing(id), route, unlisted)
     } else {
-        let (spec, route, reserved) = accounts::select(
+        let (spec, route, unlisted, reserved) = accounts::select(
             host,
             &definition,
             &place,
@@ -525,7 +526,7 @@ pub(super) fn accept(
         launch = Some((spec, reserved));
         led = agent_execution::sandbox::asked(host, authority, &origin, ceiling.as_ref())
             .map_err(RunError::Unavailable)?;
-        (Destination::New(asked), Some(route))
+        (Destination::New(asked), Some(route), unlisted)
     };
     let foreground = host
         .lock()
@@ -539,6 +540,7 @@ pub(super) fn accept(
         subject: target.subject.as_ref(),
         session,
         routing: routing.as_ref(),
+        unlisted: unlisted.as_deref(),
         continued_in_background,
         remember_project: remembered.as_ref(),
         existing_ceilings: &existing_ceilings,

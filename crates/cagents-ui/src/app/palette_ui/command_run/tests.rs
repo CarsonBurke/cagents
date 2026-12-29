@@ -1461,6 +1461,7 @@ fn an_argument_is_kept_until_its_run_starts() {
             state: crate::agent_execution::State::Accepted,
             waits: None,
             slots: None,
+            unlisted: None,
         })))
     };
     let mut app = app_with(vec![ask.clone()]);
@@ -1686,6 +1687,7 @@ fn palette_run_reports_waiting_for_slot_busy_agent_or_immediate_start() {
         state: crate::agent_execution::State::Accepted,
         waits,
         slots,
+        unlisted: None,
     };
 
     // Immediate start when a slot is free keeps the existing copy.
@@ -1793,6 +1795,7 @@ fn a_run_that_waited_for_a_slot_stops_saying_so_once_it_starts() {
         state: RunState::Accepted,
         waits: Some(RunWait::Slot),
         slots: None,
+        unlisted: None,
     };
     let run = waiting.id;
     let now = |state, waits| RunSummary {

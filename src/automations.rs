@@ -2110,6 +2110,10 @@ pub struct RunAccount {
     /// still. `None` where nothing said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billed: Option<bool>,
+    /// What is said of the run's model or effort where the account's list
+    /// lacked it when the run went there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlisted: Option<String>,
 }
 
 /// An account a run left, or did not start on.
@@ -2293,6 +2297,12 @@ impl Firing {
             _ => "Ran on",
         };
         Some(format!("{verb} {}", self.account.as_ref()?.describe(name)))
+    }
+
+    /// What is said of its model or effort where the account it went to
+    /// doesn't list that.
+    pub fn unlisted(&self) -> Option<&str> {
+        self.account.as_ref()?.unlisted.as_deref()
     }
 
     /// Why its run could not start, where it is tried again.

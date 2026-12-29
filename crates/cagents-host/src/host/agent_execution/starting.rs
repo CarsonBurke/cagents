@@ -178,8 +178,22 @@ pub(super) fn keeps_mode(spec: &Spec, account: &Account) -> Result<bool, String>
 /// Only Claude and Codex are spoken for: an ACP provider's chat refuses it
 /// itself, and Oh My Pi's names aren't compared.
 pub(super) fn unlisted(asked: &Spec, catalog: Option<&CatalogObservation>) -> Option<String> {
-    let (catalog, model) = (catalog?, asked.model.as_deref()?);
-    let provider = asked.provider;
+    unlisted_by(
+        catalog,
+        asked.provider,
+        asked.model.as_deref(),
+        asked.reasoning_effort.as_deref(),
+    )
+}
+
+/// [`unlisted`] for `provider`'s `model` at `effort`.
+pub(super) fn unlisted_by(
+    catalog: Option<&CatalogObservation>,
+    provider: Provider,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Option<String> {
+    let (catalog, model) = (catalog?, model?);
     let claude = provider == Provider::Claude;
     if !claude && provider != Provider::Codex {
         return None;
@@ -209,7 +223,7 @@ pub(super) fn unlisted(asked: &Spec, catalog: Option<&CatalogObservation>) -> Op
             ids.join(", ")
         ));
     };
-    let effort = asked.reasoning_effort.as_deref()?;
+    let effort = effort?;
     (!catalog.takes_reasoning(provider, &listed.id, effort)).then(|| {
         format!(
             "{} doesn't list {effort} effort for {model}, so the agent may run at another. It lists: {}.",

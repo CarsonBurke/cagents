@@ -1862,6 +1862,9 @@ impl Cagents {
                 if let Some(routing) = routing {
                     column.push(design::caption(routing.as_str()).into());
                 }
+                if let Some(note) = &run_of(outcome).unlisted {
+                    column.push(design::caption(note.as_str()).into());
+                }
                 if flow.awaited.is_some() {
                     column.push(
                         design::caption("It's still opening. Its tab will open when it's ready.")

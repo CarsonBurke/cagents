@@ -349,16 +349,36 @@ impl Draft {
         }
     }
 
-    /// The account every run on `provider` uses, when only one may.
-    fn account(&self, provider: Provider) -> Option<&AccountId> {
-        if self.automatic {
-            return None;
-        }
-        let mut pinned = self
-            .pinned
+    /// The accounts chosen for runs on `provider`: none under Auto.
+    fn accounts(&self, provider: Provider) -> Vec<&AccountId> {
+        self.pinned
             .iter()
-            .filter(|account| provider_of(account) == Some(provider));
-        pinned.next().filter(|_| pinned.next().is_none())
+            .filter(|account| !self.automatic && provider_of(account) == Some(provider))
+            .collect()
+    }
+
+    /// Checks the model and effort of `variant` against the list of each
+    /// account it may run on, or its provider's where none of those is known.
+    fn check(
+        &self,
+        variant: &VariantDraft,
+        models: &Models,
+        named: &[AccountChoice],
+    ) -> Result<(), String> {
+        let provider = variant.provider();
+        let accounts = self.accounts(provider);
+        let moved = self.moved_account(provider);
+        let mut known = accounts
+            .iter()
+            .filter_map(|account| Some((*account, models.accounts.get(*account)?)))
+            .peekable();
+        if known.peek().is_none() {
+            return variant.launch.check(models.of(provider, None), moved, None);
+        }
+        known.try_for_each(|(account, models)| {
+            let on = (accounts.len() > 1).then(|| account_label(named, account));
+            variant.launch.check(models, moved, on.as_deref())
+        })
     }
 
     /// Whether an agent of `provider` may run on other accounts than when the
@@ -380,7 +400,7 @@ impl Draft {
 
     /// The definition as entered, checked as far as this window can; the
     /// daemon checks it all again when saving.
-    fn definition(&self, models: &Models) -> Result<Definition, String> {
+    fn definition(&self, models: &Models, named: &[AccountChoice]) -> Result<Definition, String> {
         let name = self.name.trim();
         if name.is_empty() {
             return Err("Name the command".into());
@@ -391,10 +411,7 @@ impl Draft {
         let mut variants = Vec::with_capacity(self.variants.len());
         for variant in &self.variants {
             let provider = variant.provider();
-            variant.launch.check(
-                models.of(provider, self.account(provider)),
-                self.moved_account(provider),
-            )?;
+            self.check(variant, models, named)?;
             variants.push(Variant {
                 provider,
                 model: variant.launch.model(),
@@ -541,10 +558,19 @@ impl State {
         let mut unread = Vec::new();
         for variant in &draft.variants {
             let provider = variant.provider();
-            let source = (provider, draft.account(provider).cloned());
-            if !draft.models_asked.contains(&source) {
-                draft.models_asked.push(source.clone());
-                unread.push(source);
+            let mut sources: Vec<ModelSource> = draft
+                .accounts(provider)
+                .into_iter()
+                .map(|account| (provider, Some(account.clone())))
+                .collect();
+            if sources.is_empty() {
+                sources.push((provider, None));
+            }
+            for source in sources {
+                if !draft.models_asked.contains(&source) {
+                    draft.models_asked.push(source.clone());
+                    unread.push(source);
+                }
             }
         }
         unread
@@ -836,7 +862,7 @@ impl State {
                 if draft.changed.is_some() {
                     return None;
                 }
-                let definition = match draft.definition(&self.models) {
+                let definition = match draft.definition(&self.models, &self.accounts) {
                     Ok(definition) => definition,
                     Err(error) => {
                         self.error = Some(error);
@@ -949,8 +975,8 @@ impl State {
             }
             Action::VariantModel(index, choice) => {
                 if let Some(provider) = draft.variants.get(index).map(VariantDraft::provider) {
-                    let models = models.of(provider, draft.account(provider));
-                    draft.variants[index].launch.choose(choice, models);
+                    let models = models.shared(provider, &draft.accounts(provider));
+                    draft.variants[index].launch.choose(choice, &models);
                 }
             }
             Action::VariantModelId(index, model) => {
@@ -1791,10 +1817,21 @@ impl State {
                             (None, Some(note)) => Some(note),
                             (None, None) => None,
                         };
-                        match tip {
+                        let entry: Element<'_, Action> = match tip {
                             Some(tip) => crate::interaction::tooltip(entry, tip),
                             None => entry.into(),
-                        }
+                        };
+                        let Some(note) = &run.unlisted else {
+                            return entry;
+                        };
+                        widget::column::with_children(vec![
+                            entry,
+                            widget::container(crate::design::caption(note.as_str()))
+                                .class(crate::design::transparent())
+                                .padding([0.0, crate::design::list::INSET])
+                                .into(),
+                        ])
+                        .into()
                     })
                     .collect::<Vec<_>>(),
             )
@@ -1877,7 +1914,7 @@ impl State {
         for (index, variant) in draft.variants.iter().enumerate() {
             let choices = offered(variant.provider);
             let provider = variant.provider();
-            let models = self.models.of(provider, draft.account(provider));
+            let models = self.models.shared(provider, &draft.accounts(provider));
             let mut controls = vec![
                 widget::container(
                     crate::ui_controls::field::select(
@@ -1924,7 +1961,7 @@ impl State {
                     .align_y(Alignment::Center)
                     .into(),
                 variant.launch.model_picker(
-                    models,
+                    &models,
                     move |id| self.models.label(provider, id),
                     move |choice| Action::VariantModel(index, choice),
                     move |value| Action::VariantModelId(index, value),
@@ -1933,7 +1970,7 @@ impl State {
             .push_maybe(
                 variant
                     .launch
-                    .effort_picker(models, move |effort| Action::VariantEffort(index, effort)),
+                    .effort_picker(&models, move |effort| Action::VariantEffort(index, effort)),
             )
             .spacing(space::S);
             let permissions = draft.permission_choices(variant);

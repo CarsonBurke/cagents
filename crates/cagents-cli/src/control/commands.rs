@@ -667,6 +667,10 @@ fn run(
         }
         None => {}
     }
+    if let Some(note) = &summary.unlisted {
+        human.push('\n');
+        human.push_str(&cagents::hidden_text::shown_line(note));
+    }
     let mut data = json!({
         "run": summary,
         "disposition": disposition,

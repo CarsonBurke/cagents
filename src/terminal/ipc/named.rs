@@ -7936,6 +7936,7 @@ mod tests {
                     interrupted: 3,
                     your_interrupted: 1,
                 }),
+                unlisted: None,
             },
         ]));
         exchange_matches_its_recording(332, &request, &reply);

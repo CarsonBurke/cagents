@@ -2264,6 +2264,7 @@ fn a_run_on_an_account_not_listed_asks_for_the_accounts_once() {
         reason: AccountReason::Default,
         instead_of: None,
         billed: None,
+        unlisted: Some("Codex doesn't list high effort.".into()),
     });
     let mut state = State {
         run: Some(detail),
@@ -2272,8 +2273,9 @@ fn a_run_on_an_account_not_listed_asks_for_the_accounts_once() {
     assert!(state.take_unlisted_account());
     assert!(!state.take_unlisted_account());
     state.set_labels(vec![work], true);
-    Outline::of(&state, 900.0, 700.0)
-        .text("Ran on Work, the account new chats in its project use.");
+    let page = Outline::of(&state, 900.0, 700.0);
+    page.text("Ran on Work, the account new chats in its project use.");
+    page.text("Codex doesn't list high effort.");
     state.unlisted_accounts.clear();
     assert!(!state.take_unlisted_account());
 

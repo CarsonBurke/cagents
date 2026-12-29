@@ -1932,7 +1932,7 @@ impl Draft {
         commands: &[commands::Summary],
     ) -> Result<Definition, String> {
         self.launch
-            .check(self.models(models), self.moved_account())?;
+            .check(self.models(models), self.moved_account(), None)?;
         let when = match self.trigger {
             PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },

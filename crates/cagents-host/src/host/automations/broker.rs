@@ -1170,16 +1170,13 @@ impl Handle {
                     drop(registry);
                     if !agent.closed
                         && !leaves
-                        && let Some(account) = agent.spec.account
+                        && let Some(account) = agent.spec.account.clone()
                     {
-                        let provider = agent.spec.provider;
-                        let billed =
-                            agent_execution::continuation::may_bill(host, provider, &account)
-                                .unwrap_or_else(|error| {
-                                    tracing::warn!(%id, %error, "cannot read whether an automation's account is billed");
-                                    None
-                                });
-                        return Ok(Routed::to(AccountRoute::Kept(account, billed)));
+                        return Ok(Routed::to(agent_execution::continuation::kept(
+                            host,
+                            &agent.spec,
+                            account,
+                        )));
                     }
                 }
                 let definition = &mut automation.definition;
