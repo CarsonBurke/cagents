@@ -70,6 +70,12 @@ class PermissionReviewPeer(unittest.TestCase):
         return self.scenario.request({"id": identifier, "method": "turn/start", "params": {
             "threadId": self.thread, "input": [{"type": "text", "text": text}]}}, self.home)
 
+    def test_a_thread_runs_in_the_mode_it_was_started_in(self):
+        started = self.scenario.request({"id": 9, "method": "thread/start", "params": {
+            "cwd": "/work", "approvalPolicy": "never", "sandbox": "danger-full-access"}}, self.home)
+        result = started[0]["result"]
+        self.assertEqual((result["approvalPolicy"], result["sandbox"]), ("never", {"type": "dangerFullAccess"}))
+
     def test_a_persons_prompt_waits_on_the_approval_its_answer_finishes(self):
         for words, command, accepted, text in (
                 ("Fix the failing tests", "cargo test --workspace", True, "All 214 tests pass."),

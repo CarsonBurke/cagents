@@ -3602,15 +3602,12 @@ fn a_new_automation_shows_every_setting() {
     state.update(Action::Field(Field::Name, "Morning review".into()));
     assert!(shows(&state, "Morning review") && !shows(&state, "New bot"));
 
-    // One that answers prompts only reads, and no command decides whether it
-    // answers.
+    // No command decides whether one answers prompts.
     state.update(Action::Trigger(PERMISSION_PROMPT));
-    assert!(shows(&state, "Projects") && shows(&state, "Keep the same chat for"));
-    for label in [
-        "Repeats",
-        "Permissions",
-        "If it fails, the agent isn’t started.",
-    ] {
+    for label in ["Projects", "Permissions", "Keep the same chat for"] {
+        assert!(shows(&state, label), "{label}");
+    }
+    for label in ["Repeats", "If it fails, the agent isn’t started."] {
         assert!(!shows(&state, label), "{label}");
     }
 }
@@ -8319,8 +8316,8 @@ fn permissions_are_chosen_from_those_the_agent_has() {
         DraftAccount::Auto,
     ));
     assert_eq!(saved(&state), None, "Codex's name means nothing to Claude");
-    // Answering prompts takes an agent that can only read, so the choice of
-    // one goes with the agent it was made for.
+    // One that answers prompts runs in the mode the person chose for it, as any
+    // other does.
     let accept_edits = state
         .draft
         .as_ref()
@@ -8330,27 +8327,21 @@ fn permissions_are_chosen_from_those_the_agent_has() {
         .position(|mode| mode == "acceptEdits")
         .unwrap();
     state.update(Action::Permission(accept_edits));
-    state.update(Action::Trigger(PERMISSION_PROMPT));
-    // Claude Code can only read too, in a mode the editor shows rather than
-    // offers.
-    let draft = state.draft.as_ref().unwrap();
-    assert_eq!(AUTOMATION_PROVIDERS[draft.provider], Provider::Claude);
-    assert_eq!(
-        saved(&state).as_deref(),
-        Some(crate::agent::claude::READ_ONLY)
-    );
-    state.update(Action::Trigger(0));
-    assert_eq!(saved(&state).as_deref(), Some("acceptEdits"));
-    // One that can't gives way to the first that can.
-    state.update(Action::Agent(
-        provider_index(Provider::Antigravity).unwrap(),
-        DraftAccount::Auto,
-    ));
-    state.update(Action::Trigger(PERMISSION_PROMPT));
-    let draft = state.draft.as_ref().unwrap();
-    assert_eq!(AUTOMATION_PROVIDERS[draft.provider], Provider::Claude);
-    state.update(Action::Trigger(0));
-    assert_eq!(saved(&state), None);
+    for chosen in [Provider::Claude, Provider::Antigravity] {
+        if chosen != Provider::Claude {
+            state.update(Action::Agent(
+                provider_index(chosen).unwrap(),
+                DraftAccount::Auto,
+            ));
+        }
+        let before = saved(&state);
+        state.update(Action::Trigger(PERMISSION_PROMPT));
+        let draft = state.draft.as_ref().unwrap();
+        assert_eq!(AUTOMATION_PROVIDERS[draft.provider], chosen);
+        assert_eq!(saved(&state), before);
+        state.update(Action::Trigger(0));
+        assert_eq!(saved(&state), before);
+    }
 
     let (mut state, _) = editing(None, None);
     state.draft = None;
@@ -8406,8 +8397,7 @@ fn placed(when: When, target: Option<Target>) -> Automation {
     definition.agent.account = None;
     if when.answers_prompts() {
         definition.agent.provider = Provider::Codex;
-        definition.agent.permission_mode =
-            crate::automations::prompts::read_only_mode(Provider::Codex).map(Into::into);
+        definition.agent.permission_mode = Some("never/read-only".into());
     }
     definition.when = when;
     definition.validate().unwrap();
@@ -8585,7 +8575,7 @@ fn the_place_chosen_sets_scope_project_and_folder_together() {
     }
 }
 
-/// An agent that only reads is asked for no worktree, but one whose worktree
+/// An agent with no work in one is asked for no worktree, but one whose worktree
 /// was removed can be given another.
 #[test]
 fn a_permission_reviewer_chooses_a_worktree_only_when_its_own_is_gone() {

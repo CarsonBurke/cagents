@@ -356,7 +356,10 @@ fn the_reviewers_reuse_time_carries_over_when_added_or_brought_up_to_date() {
         assert_eq!(reviewer().definition.reuse_minutes, None);
         assert!(seed_from(&host, file));
         let upgraded = reviewer().definition;
-        assert_eq!(upgraded.builtin.unwrap().version, 2);
+        assert_eq!(
+            upgraded.builtin.unwrap().version,
+            builtin::latest(PERMISSION_REVIEWER).unwrap()
+        );
         assert_eq!(upgraded.reuse_minutes, Some(minutes));
     }
 }
@@ -433,19 +436,19 @@ fn an_edit_of_something_else_keeps_an_automation_at_a_git_directory() {
     let added = reviewer(&host);
     let target = added.definition.agent.target.clone();
     assert_eq!(target.directory, key);
+    // From here on, the checkout can be found.
+    git(&checkout, &["config", "core.worktree", "../work"]);
+
+    // Brought up to date from an earlier release's default, while on.
+    let first = builtin::default_at(PERMISSION_REVIEWER, 1, target.clone()).unwrap();
+    let first = service::edit(&host, added.id, added.revision, first).unwrap();
+    assert_eq!(first.definition.builtin.unwrap().version, 1);
     agent_execution::registry(&host)
         .unwrap()
         .lock()
         .unwrap()
-        .set_event_automation_enabled(added.id, added.revision, true, true, 1)
+        .set_event_automation_enabled(added.id, first.revision, true, true, 1)
         .unwrap();
-    // From here on, the checkout can be found.
-    git(&checkout, &["config", "core.worktree", "../work"]);
-
-    // Brought up to date from an earlier release's default.
-    let first = builtin::default_at(PERMISSION_REVIEWER, 1, target.clone()).unwrap();
-    service::edit(&host, added.id, reviewer(&host).revision, first).unwrap();
-    assert_eq!(reviewer(&host).definition.builtin.unwrap().version, 1);
     assert!(seed_from(&host, None));
     let upgraded = reviewer(&host);
     assert_eq!(

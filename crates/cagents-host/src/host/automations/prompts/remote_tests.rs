@@ -12,7 +12,7 @@ use crate::{
         agent_execution::tests::{
             automation_fixture, eventually, fixture, fixture_after_a_restart, isolated,
         },
-        automations::prompts::{Handle, Inner, Sending},
+        automations::prompts::{Handle, Inner, session::WROTE},
         sandbox_approvals::{SandboxApprovals, SandboxRequest},
     },
 };
@@ -64,8 +64,6 @@ impl Device {
             wake: Default::default(),
             work: Default::default(),
             progress: Default::default(),
-            marks: Default::default(),
-            started_ms: 0,
             asked: Default::default(),
             devices: Default::default(),
         }));
@@ -278,7 +276,7 @@ impl Device {
             attachments: Vec::new(),
             mode: chat::PromptMode::Steer,
         };
-        drop(Sending::note(&self.host, PERSON, session, &command).unwrap());
+        session::person_writes(&self.host, PERSON, session, &command);
     }
 
     fn notes(&self, session: TerminalId) -> Vec<String> {
@@ -358,7 +356,6 @@ fn a_linked_computers_automation_answers_a_prompt_here_once() {
     let told = device.look(&first.prompts[0].prompt).context;
     assert_eq!(told.request, first.prompts[0].request);
     assert_eq!(told.directory, device.root.join("project"));
-    assert!(told.person.messages[0].start.contains("fix the parser"));
 
     // Another prompt is given as soon as it waits, beside the first.
     std::thread::scope(|scope| {
@@ -618,9 +615,9 @@ fn what_it_may_not_or_could_not_decide_stays_the_persons() {
 }
 
 #[test]
-fn a_yes_waits_for_a_look_at_what_the_person_wrote_since() {
+fn a_yes_decided_before_the_person_wrote_is_left_for_them() {
     if isolated(&format!(
-        "{MODULE}::a_yes_waits_for_a_look_at_what_the_person_wrote_since"
+        "{MODULE}::a_yes_decided_before_the_person_wrote_is_left_for_them"
     ))
     .is_some()
     {
@@ -629,37 +626,17 @@ fn a_yes_waits_for_a_look_at_what_the_person_wrote_since() {
     let (device, session) = Device::asking();
     let approval = device.decide(session, yes());
     device.write(session, "Don't run anything yet");
-    let again = |answer: &Answer| device.serve(Request::Answer(answer.clone()));
-    assert_eq!(again(&approval), Reply::DecideAgain);
-    // The look it was decided on is spent, so sending it again changes
-    // nothing.
-    assert_eq!(again(&approval), Reply::DecideAgain);
-
-    let prompt = approval.prompt.clone();
-    let look = device.look(&prompt);
-    let told = look.context.person.messages;
-    assert!(
-        told.iter()
-            .any(|message| message.start == "Don't run anything yet"),
-        "{told:?}"
-    );
-    // Written to again: it isn't asked a third time.
-    device.write(session, "I'll answer this one");
-    let late = Answer {
-        id: Uuid::new_v4(),
-        look: look.id,
-        ..approval
-    };
-    let left = device.answer(&late);
+    let left = device.answer(&approval);
     assert_eq!(
         (left.outcome, left.reason.as_str()),
         (Outcome::Deferred, WROTE)
     );
+    assert_eq!(device.answer(&approval), left, "sent again, it is the same");
     assert!(device.offered().is_empty());
     assert_eq!(device.sessions().len(), 1);
     assert_eq!(device.decisions(), "");
 
-    // A no needs none of that.
+    // A no is given whatever was written, and on whatever look.
     let other = device.ask("ASK_PERMISSION other");
     let mut refusal = device.decide(other, verdict(VerdictKind::Answer, Some("deny")));
     device.write(other, "Go on");
@@ -667,10 +644,11 @@ fn a_yes_waits_for_a_look_at_what_the_person_wrote_since() {
     assert_eq!(device.answer(&refusal).outcome, Outcome::Denied);
 }
 
+/// It can't tell what the person wrote before it restarted.
 #[test]
-fn an_answer_the_device_restarted_under_is_decided_on_a_new_look() {
+fn a_yes_the_device_restarted_under_is_decided_on_a_new_look() {
     if isolated(&format!(
-        "{MODULE}::an_answer_the_device_restarted_under_is_decided_on_a_new_look"
+        "{MODULE}::a_yes_the_device_restarted_under_is_decided_on_a_new_look"
     ))
     .is_some()
     {
@@ -679,15 +657,12 @@ fn an_answer_the_device_restarted_under_is_decided_on_a_new_look() {
     let (device, session) = Device::asking();
     let approval = device.decide(session, yes());
     // What a restart loses.
-    device.host.services().prompt_offers().looks().clear();
-    assert_eq!(
-        device.serve(Request::Answer(approval.clone())),
-        Reply::DecideAgain
-    );
+    let offers = device.host.services().prompt_offers();
+    offers.looks().clear();
+    assert_eq!(device.serve(Request::Answer(approval)), Reply::DecideAgain);
     let again = device.decide(session, yes());
     assert_eq!(device.answer(&again).outcome, Outcome::Approved);
     // One already applied isn't applied twice.
-    let offers = device.host.services().prompt_offers();
     offers.answered.lock().unwrap().clear();
     assert_eq!(device.answer(&again).outcome, Outcome::Superseded);
     eventually(

@@ -1,21 +1,68 @@
 //! What answering prompts reads from the sessions here, and does to them:
-//! which prompts wait, what an automation is told about one, whether the
-//! person wrote since, and giving its answer. It doesn't matter here which
-//! automation decides, or how it came to its answer.
+//! which prompts wait, what an automation is told about one, and giving its
+//! answer. It doesn't matter here which automation decides, or how it came to
+//! its answer.
 
-use super::{
-    ANSWER_DELIVERY_MS, By, failed, handle, keep_settled,
-    ledger::Key,
-    now, superseded, withdrawn,
-    written::{Known, Look, Mark, Shown, Since},
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, MutexGuard, PoisonError},
 };
+
+use super::{ANSWER_DELIVERY_MS, By, failed, keep_settled, ledger::Key, superseded, withdrawn};
 use crate::{
-    agent_execution::{Lineage, Origin, mailbox},
     automations::prompts::{self as shared, Decision, Outcome},
-    chat::{self, asked::Asked},
-    host::{agent_execution, state::SharedHost},
+    chat,
+    host::{
+        agent_execution,
+        state::{ClientId, SharedHost},
+    },
     model::TerminalId,
 };
+
+/// Why a prompt an automation granted is left for the person.
+pub(super) const WROTE: &str = "You wrote in the session while it was deciding";
+
+/// How often the person wrote in each session, or took back what they wrote,
+/// since the daemon started. It keeps none of their words. A yes decided
+/// before they did stays theirs to give: they may have written not to.
+#[derive(Default)]
+pub(in crate::host) struct Written(Mutex<BTreeMap<TerminalId, u64>>);
+
+impl Written {
+    fn times(&self) -> MutexGuard<'_, BTreeMap<TerminalId, u64>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that the person writes in `session`, before the session knows.
+    pub(in crate::host) fn note(&self, session: TerminalId) {
+        *self.times().entry(session).or_default() += 1;
+    }
+
+    /// How often they did, read before an automation is told of a prompt.
+    pub(in crate::host) fn so_far(&self, session: TerminalId) -> u64 {
+        self.times().get(&session).copied().unwrap_or_default()
+    }
+}
+
+/// Notes that `client` is about to give `session` the `command`, if that is
+/// the person writing there.
+pub(in crate::host) fn person_writes(
+    host: &SharedHost,
+    client: ClientId,
+    session: TerminalId,
+    command: &chat::Command,
+) {
+    if matches!(
+        command,
+        chat::Command::Prompt { .. }
+            | chat::Command::Slash { .. }
+            | chat::Command::SendQueuedNow
+            | chat::Command::RemoveQueued { .. }
+    ) && host.client_standing().standing(client) == (None, false)
+    {
+        host.services().written().note(session);
+    }
+}
 
 /// Whether a session can be waiting on prompts someone may answer.
 pub(super) fn answerable(handle: &chat::runtime::Handle) -> bool {
@@ -53,219 +100,39 @@ pub(in crate::host::automations) fn waiting_prompts(
         .collect()
 }
 
-/// Why the automation can't be told about a prompt.
-#[derive(Debug)]
-pub(super) enum Undescribed {
-    /// Its session closed, or nothing says what it is.
-    Gone(String),
-    /// Its session's latest messages, or what the daemon keeps about it,
-    /// can't be read now. The automation isn't asked to decide on older
-    /// messages, or on none.
-    Unread(String),
-    /// Its conversation holds nothing any more of what the automation was
-    /// shown before, as after it began anew.
-    MovedOn(String),
-}
-
-/// The conversation with its newest messages, wherever a reader has moved
-/// to. It fails while none of them are loaded.
-fn newest(handle: &chat::runtime::Handle) -> Result<chat::Snapshot, String> {
-    let snapshot = handle.newest().map_err(|failure| failure.message)?;
-    if snapshot.history_loading && snapshot.items.is_empty() {
-        return Err("The conversation is still loading".into());
-    }
-    Ok(snapshot)
-}
-
-/// The messages last sent to `session` with `cagents send`, and those the
-/// person wrote for it about its work elsewhere, each oldest first.
-fn mail(
-    registry: &agent_execution::SharedRegistry,
-    session: TerminalId,
-) -> Result<(Vec<mailbox::Message>, Vec<Mark>), String> {
-    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let lineage = registry
-        .session_lineage(session)?
-        .unwrap_or(Lineage(session));
-    let recent = mailbox::Inbox {
-        all: true,
-        replies_to: None,
-    };
-    let mut mail = registry.peek_session_messages(Some(lineage), Some(session), &recent)?;
-    let feedback = registry.exact_user_messages(lineage, session)?;
-    // What cagents says of its own accord, such as that a run ended, is
-    // nobody's word.
-    mail.retain(|message| {
-        !message.from.is_cagents() && !feedback.iter().any(|(own, _)| own.id == message.id)
-    });
-    let feedback = feedback
-        .iter()
-        .map(|(message, given_ms)| Mark::feedback(message, *given_ms))
-        .collect();
-    Ok((mail, feedback))
-}
-
-/// What the daemon knows of what was sent to `session`, whose conversation is
-/// `chat`'s, besides its [`mail`].
-fn known(
+/// What the automation is told about `request`, which `session` waits on.
+/// `None` once the session closed.
+pub(super) fn context(
     host: &SharedHost,
     session: TerminalId,
-    provider: crate::agent::Provider,
-    chat: &chat::runtime::Handle,
-    (mail, feedback): (Vec<mailbox::Message>, Vec<Mark>),
-) -> Result<Known, String> {
-    let answering = handle(host);
-    Ok(Known {
-        provider,
-        marks: answering
-            .as_ref()
-            .map(|answering| answering.marks().of(session))
-            .unwrap_or_default(),
-        feedback,
-        mail,
-        marking_since_ms: answering.map_or(u64::MAX, |answering| answering.0.started_ms),
-        turn_ms: chat.latest().started_at,
-        now_ms: now()?,
+    request: &chat::Request,
+) -> Option<shared::PromptContext> {
+    let (launch, handle) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let record = state.chats.get(&session)?;
+        (record.session().launch.clone(), record.handle())
+    };
+    let snapshot = handle.snapshot(None);
+    let (permission_mode, title) = snapshot.map_or((None, None), |snapshot| {
+        // The opening message's short form is a title and no more.
+        let opening = || Some(snapshot.opening_title.as_ref()?.text().to_owned());
+        let title = snapshot.title.clone().or_else(opening);
+        (snapshot.permission_mode, title)
+    });
+    Some(shared::PromptContext {
+        reference: String::new(),
+        device: None,
+        request: shared::without_secrets(request),
+        provider: launch.provider,
+        directory: launch.recipe.working_directory,
+        permission_mode,
+        title,
     })
 }
 
-/// What was written in `session`, or taken back, since an automation was
-/// `shown` it. Nothing once `request` is settled or the session closed: the
-/// answer is refused then, for that reason.
-pub(super) fn wrote_since(
-    host: &SharedHost,
-    registry: &agent_execution::SharedRegistry,
-    session: TerminalId,
-    request: &str,
-    shown: &Shown,
-) -> Result<Since, String> {
-    let found = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .get(&session)
-        .map(|record| (record.session().launch.provider, record.handle()));
-    let Some((provider, handle)) = found else {
-        return Ok(Since::Nothing);
-    };
-    let mail = mail(registry, session)?;
-    let snapshot = newest(&handle)?;
-    let waits = |requests: &[chat::Request]| requests.iter().any(|waiting| waiting.id == request);
-    if !waits(&snapshot.requests) {
-        // The session takes the answer only while it shows the prompt. One
-        // that shows it, though its conversation doesn't, can't be told to
-        // hold nothing new.
-        return if waits(&handle.requests()) {
-            Err("The conversation and its session differ on what waits".into())
-        } else {
-            Ok(Since::Nothing)
-        };
-    }
-    let known = known(host, session, provider, &handle, mail)?;
-    Look::new(&snapshot, known, shown.own(), Some(shown)).since(&snapshot.items, shown)
-}
-
-/// What the automation is told about `request`, which `session` waits on, and
-/// what it is shown of the session. `before` is what it was shown before for
-/// the same prompt, when it decides it again.
-pub(super) fn context(
-    host: &SharedHost,
-    registry: &agent_execution::SharedRegistry,
-    session: TerminalId,
-    request: &chat::Request,
-    before: Option<&Shown>,
-    reference: String,
-) -> Result<(shared::PromptContext, Shown), Undescribed> {
-    let (hosted, handle) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let record = state
-            .chats
-            .get(&session)
-            .ok_or_else(|| Undescribed::Gone("The session closed before it was answered".into()))?;
-        (record.session().clone(), record.handle())
-    };
-    let launch = &hosted.launch;
-    let mail = mail(registry, session).map_err(Undescribed::Unread)?;
-    let snapshot = newest(&handle).map_err(Undescribed::Unread)?;
-    let conversation = snapshot.session_id.as_deref();
-    let (since, task) = {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        // What can't be told to be the person's isn't given as theirs.
-        let since = registry
-            .person_writes_after(session, conversation)
-            .map_err(Undescribed::Unread)?;
-        // Another agent's task is context, since that agent may be wrong,
-        // and so is an automation's.
-        let task = match registry
-            .agent_for_session(session)
-            .map_err(Undescribed::Unread)?
-        {
-            Some(agent) if !matches!(agent.origin, Origin::User | Origin::Browser) => registry
-                .first_agent_prompt(agent.id)
-                .map_err(Undescribed::Unread)?
-                .map(|text| shared::Task {
-                    text,
-                    by_automation: matches!(agent.origin, Origin::Automation { .. }),
-                }),
-            _ => None,
-        };
-        (since, task)
-    };
-    let asked = match since {
-        Some(since) => handle
-            .asked(since)
-            .map_err(|failure| Undescribed::Unread(failure.message))?
-            // A chat's helper from before an update can't say, so only what
-            // its newest window holds is known.
-            .unwrap_or_else(|| Asked::in_window(&snapshot.items, snapshot.has_earlier, since)),
-        None => Asked::default(),
-    };
-    let known =
-        known(host, session, launch.provider, &handle, mail).map_err(Undescribed::Unread)?;
-    let (person, others, shown) = {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let (opened, wrote) = (asked.opening, !asked.messages.is_empty());
-        let (asked, unclear) = if since == Some(0) {
-            registry
-                .without_agents_prompts(asked)
-                .map_err(Undescribed::Unread)?
-        } else {
-            (asked, false)
-        };
-        // In a copy of a conversation that an agent was told to begin, nothing
-        // without a name is known to be the person's.
-        let copied = opened && wrote && asked.messages.is_empty();
-        let mut look = Look::new(&snapshot, known, since.is_some() && !copied, before);
-        if unclear {
-            look.passed_over_words();
-        }
-        if since == Some(0) && !opened {
-            look.leave_out(|message| registry.whose(message))
-                .map_err(Undescribed::Unread)?;
-        }
-        look.show(&snapshot.items, asked, before)
-            .map_err(Undescribed::MovedOn)?
-    };
-    let described = shared::PromptContext {
-        device: None,
-        reference,
-        request: shared::without_secrets(request),
-        provider: launch.provider,
-        off: crate::host::chat::off_notice(host, &hosted),
-        directory: launch.recipe.working_directory.clone(),
-        transcript: shared::excerpt(&snapshot.items),
-        permission_mode: snapshot.permission_mode,
-        // The opening message's short form is a title and no more.
-        title: snapshot.title.or_else(|| {
-            let opening = snapshot.opening_title.as_ref()?;
-            Some(opening.text().to_owned())
-        }),
-        person,
-        person_unclear: shown.hold().is_some(),
-        task,
-        mail: others,
-    };
-    Ok((described, shown))
+/// Whether `outcome` lets the agent go on with what it asked.
+pub(super) fn grants(outcome: Outcome) -> bool {
+    matches!(outcome, Outcome::Approved | Outcome::Answered)
 }
 
 /// Sends the automation's answer to `session`'s actor, which applies it only
@@ -366,12 +233,15 @@ impl Kept {
 /// the decision as it ended, and whether the session refused it so that the
 /// prompt is left for the person, which its session is still to say.
 ///
-/// Two things have to hold before an answer is given, whoever decided it:
+/// Three things have to hold before an answer is given, whoever decided it:
 /// - The prompt is recorded as settled. Otherwise a daemon that restarts just
 ///   after the answer could have it decided again. [`Kept`] is the proof.
 /// - The automation is still on, and answering isn't turned off for the
 ///   session. `still_on` says so, asked here right before the send. An answer
 ///   it stops is withdrawn.
+/// - For a yes, the person wrote nothing in the session since they had
+///   `written` so often, when the automation was told of the prompt.
+///   Otherwise the prompt is left for them.
 ///
 /// No lock is held over the send, so a switch acknowledged before that check
 /// stops the answer and one that lands during the send can't. That answer
@@ -380,14 +250,21 @@ pub(super) fn give(
     host: &SharedHost,
     kept: Kept,
     still_on: impl FnOnce(&Key) -> bool,
-    answer: Option<chat::Command>,
-    decision: Decision,
+    written: u64,
+    mut answer: Option<chat::Command>,
+    mut decision: Decision,
     name: &str,
 ) -> (Decision, bool) {
     let Kept { key, expected } = &kept;
     let by = By::decided(&decision);
     if !still_on(key) {
         return (withdrawn(key, expected, by, decision.at_ms), false);
+    }
+    if grants(decision.outcome) && host.services().written().so_far(key.0) != written {
+        answer = None;
+        decision.outcome = Outcome::Deferred;
+        decision.action = None;
+        decision.reason = WROTE.into();
     }
     let Some(sent) = chat::now_ms() else {
         let error = "The system clock is outside the supported range";

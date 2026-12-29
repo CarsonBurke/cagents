@@ -61,7 +61,7 @@ peer = load("permission_review_codex_transport", "codex-tool-rows.py")
 # The message of each run that answers permission prompts starts with this:
 # src/automations/prompts.rs's input.
 REPLY_FORMAT = 'Reply format: {"prompts":'
-# What such a conversation was told up to 0.2.25, as developer instructions or
+# What such a conversation was told up to 0.2.24, as developer instructions or
 # in its first message, which an update rehearsal still starts from.
 ANSWERING = "You are given permission requests and questions that the person's agent sessions are blocked on"
 # What every run was told in its message before that.
@@ -233,7 +233,7 @@ def prompt_text(params):
 
 def verdicts(text):
     """The reviewer's reply: one verdict for each prompt section."""
-    # Up to 0.2.25 each prompt had a section of its own, with its session's.
+    # Up to 0.2.24 each prompt had a section of its own, with its session's.
     prompts = [verdict("", section)
                for section in re.split(r"^## Prompt ", text, flags=re.MULTILINE)[1:]]
     for session in re.split(r"^## Session$", text, flags=re.MULTILINE)[1:]:
@@ -283,6 +283,8 @@ class Scenario(peer.Scenario):
         if method == "turn/interrupt":
             return self._withdrawn(frame, super()._request(frame, codex_home))
         self.note_instructions(frame)
+        if method == "thread/start":
+            return self._started(frame, super()._request(frame, codex_home))
         if method != "turn/start":
             return super()._request(frame, codex_home)
         self.home = codex_home
@@ -348,6 +350,18 @@ class Scenario(peer.Scenario):
                         "command": command, "cwd": item["cwd"], "reason": reason,
                         **DETAILS.get(asked, {})}},
         ]
+
+    def _started(self, frame, responses):
+        """Has the thread run in the mode it was started in, as Codex does, so
+        that a chat shows the mode its bot was given."""
+        params = frame.get("params") or {}
+        if "approvalPolicy" in params:
+            self.permissions["approvalPolicy"] = params["approvalPolicy"]
+        if params.get("sandbox"):
+            self.permissions["sandbox"] = peer.resumed_sandbox(params, {})
+        if "result" in responses[0]:
+            responses[0]["result"].update(self.permissions)
+        return responses
 
     def note_instructions(self, frame):
         """Keeps what a start or resume of the thread tells it to be. Its

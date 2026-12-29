@@ -488,8 +488,7 @@ fn a_run_answering_prompts_starts_though_others_hold_every_slot() {
         scope: PromptScope::Everywhere,
     };
     definition.agent.provider = Provider::Codex;
-    definition.agent.permission_mode =
-        crate::automations::prompts::read_only_mode(Provider::Codex).map(str::to_owned);
+    definition.agent.permission_mode = Some("never/read-only".into());
     let answering = registry
         .create_automation(definition, 100, test_identity())
         .unwrap();
@@ -541,8 +540,7 @@ fn a_run_answering_prompts_does_not_wait_for_an_account() {
         scope: PromptScope::Everywhere,
     };
     definition.agent.provider = Provider::Codex;
-    definition.agent.permission_mode =
-        crate::automations::prompts::read_only_mode(Provider::Codex).map(str::to_owned);
+    definition.agent.permission_mode = Some("never/read-only".into());
     let answering = registry
         .create_automation(definition, 100, test_identity())
         .unwrap();

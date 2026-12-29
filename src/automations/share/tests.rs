@@ -119,8 +119,7 @@ fn every_kind_of_trigger_comes_back_as_it_was() {
     reviewer.when = When::PermissionPrompt {
         scope: PromptScope::Everywhere,
     };
-    reviewer.agent.permission_mode =
-        crate::automations::prompts::read_only_mode(Provider::Claude).map(Into::into);
+    reviewer.agent.permission_mode = Some(crate::agent::claude::READ_ONLY.into());
     reviewer.bot.project_agnostic = true;
     let mut expected = reviewer.clone();
     expected.agent.target = no_folder();

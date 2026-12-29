@@ -1,9 +1,7 @@
 use super::*;
 use crate::{
     agent::Provider,
-    agent_execution::{
-        Destination, HostedSession, Lineage, Spec, State, Submit, Surface, Target, Update,
-    },
+    agent_execution::{Spec, Surface, Target},
     automations::{
         Definition, Schedule, SchedulePattern, SessionMode, Trigger, Visibility,
         builtin::{self, PERMISSION_REVIEWER, PERMISSION_REVIEWER_ID},
@@ -348,6 +346,135 @@ fn a_builtin_is_added_once_with_what_it_kept_and_stays_removed() {
         registry.builtin_automation(PERMISSION_REVIEWER).unwrap(),
         Some(restored.id)
     );
+}
+
+/// The person decided this for the one built-in they never edited, and so
+/// agreed to nothing else.
+#[test]
+fn only_an_unedited_reviewer_that_is_on_stays_on_as_it_gets_full_access() {
+    let merged = |target: &Target, mode: &str| {
+        let mut definition = builtin::default(builtin::MERGED_WORKTREES, target.clone()).unwrap();
+        definition.agent.permission_mode = Some(mode.into());
+        definition
+    };
+    let brought = |on: bool,
+                   saved: &dyn Fn(&Target) -> Definition,
+                   to: &dyn Fn(&Target) -> Definition,
+                   by_person: bool| {
+        let (mut registry, _directory, target) = fixture();
+        let kept = Legacy {
+            enabled: on,
+            ..Default::default()
+        };
+        let saved = registry
+            .add_builtin(Uuid::new_v4(), saved(&target), identity(), kept, 100)
+            .unwrap();
+        assert_eq!(saved.enabled, on);
+        let to = to(&target);
+        let brought = if by_person {
+            registry.edit_automation(saved.id, saved.revision, to, 200, identity())
+        } else {
+            registry.upgrade_builtin(saved.id, saved.revision, to, 200, identity())
+        }
+        .unwrap();
+        assert_eq!(
+            brought.definition.agent.permission_mode.as_deref(),
+            Some("never/danger-full-access")
+        );
+        assert!(brought.execution_revision > saved.execution_revision);
+        brought.enabled
+    };
+    let at = |version| {
+        move |target: &Target| {
+            builtin::default_at(PERMISSION_REVIEWER, version, target.clone()).unwrap()
+        }
+    };
+    for version in [1, 2] {
+        assert!(brought(true, &at(version), &at(3), false));
+        assert!(!brought(false, &at(version), &at(3), false));
+        // The same change as an edit of theirs waits for their yes.
+        assert!(!brought(true, &at(version), &at(3), true));
+    }
+    let edited = |version| {
+        move |target: &Target| {
+            let mut definition = at(version)(target);
+            definition
+                .prompt
+                .push_str("\nNever approve network access.");
+            definition
+        }
+    };
+    assert!(!brought(true, &edited(2), &at(3), false));
+    assert!(!brought(true, &at(2), &edited(3), false));
+    assert!(!brought(
+        true,
+        &|target| merged(target, "never/read-only"),
+        &|target| merged(target, "never/danger-full-access"),
+        false
+    ));
+}
+
+/// What cagents used to say by itself stands in the bot's own instructions
+/// from then on, once, where the person can read it and take it out.
+#[test]
+fn a_bot_gets_the_rules_it_had_unseen_once() {
+    use crate::automations::prompts::FORMER_RULES;
+
+    let (mut registry, directory, target) = fixture();
+    let answers = |name: &str| Definition {
+        name: name.into(),
+        prompt: "Refuse every push\n".into(),
+        when: When::PermissionPrompt {
+            scope: PromptScope::Everywhere,
+        },
+        ..scheduled(target.clone())
+    };
+    let add = |registry: &mut Registry, definition| {
+        let made = registry.create_automation(definition, 100, identity());
+        made.unwrap()
+    };
+    let on = add(&mut registry, answers("On"));
+    let on = registry
+        .set_event_automation_enabled(on.id, on.revision, true, true, 110)
+        .unwrap();
+    let off = add(&mut registry, answers("Off"));
+    let scheduled = add(&mut registry, scheduled(target.clone()));
+    let builtin = add(
+        &mut registry,
+        builtin::default_at(PERMISSION_REVIEWER, 2, target.clone()).unwrap(),
+    );
+
+    registry.add_former_prompt_rules(200).unwrap();
+    for (before, enabled) in [(&on, true), (&off, false)] {
+        let after = registry.automation(before.id).unwrap();
+        assert_eq!(
+            after.definition.prompt,
+            format!("Refuse every push\n\n{FORMER_RULES}")
+        );
+        assert_eq!(after.enabled, enabled);
+        let mut same = after.definition.clone();
+        same.prompt = before.definition.prompt.clone();
+        assert_eq!(same, before.definition, "nothing else of it changed");
+        // Its next run starts a chat that is told them.
+        assert!(after.execution_revision > before.execution_revision);
+    }
+    for untouched in [scheduled, builtin] {
+        assert_eq!(registry.automation(untouched.id).unwrap(), untouched);
+    }
+
+    // Deleted by the person, they stay deleted; one made later has none.
+    let current = registry.automation(on.id).unwrap();
+    registry
+        .edit_automation(on.id, current.revision, answers("On"), 300, identity())
+        .unwrap();
+    let later = add(&mut registry, answers("Later"));
+    drop(registry);
+    let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    registry.add_former_prompt_rules(400).unwrap();
+    for id in [on.id, later.id] {
+        let prompt = registry.automation(id).unwrap().definition.prompt;
+        assert_eq!(prompt.trim_end(), "Refuse every push");
+    }
 }
 
 #[test]
@@ -780,408 +907,6 @@ fn closing_the_last_project_before_a_move_turns_it_off_with_a_notice() {
     let stranded = registry.stranded_automations().unwrap();
     assert_eq!(stranded.len(), 1);
     assert!(!stranded[0].enabled);
-}
-
-/// What stands as the person's message in an agent's conversation came from
-/// whoever started it, until its runs are over and the person has taken it
-/// over.
-#[test]
-fn the_person_writes_in_an_agents_conversation_once_they_take_it_over() {
-    let (mut registry, _directory, target) = fixture();
-    let theirs = TerminalId::new();
-    assert_eq!(registry.person_writes_after(theirs, None).unwrap(), Some(0));
-
-    let origin = Origin::Child {
-        parent: Lineage(theirs),
-    };
-    let request = Submit {
-        name: None,
-        destination: Destination::New(scheduled(target.clone()).agent),
-        prompt: "Fix the parser".into(),
-        idempotency_key: "parser".into(),
-    };
-    let accepted = registry.submit_agent(&origin, &request, 100).unwrap();
-    let session = TerminalId::new();
-    let mut chat = crate::chat::fresh_session(
-        Provider::Claude,
-        session,
-        target.directory,
-        &crate::account::Account::system(Provider::Claude),
-    )
-    .unwrap();
-    chat.launch.session_id = Some("parser-conversation".into());
-    registry
-        .bind_agent(accepted.agent.id, None, HostedSession::Chat(chat))
-        .unwrap();
-    let resumed = TerminalId::new();
-    let after = |registry: &Registry| {
-        let agents = registry.person_writes_after(session, None).unwrap();
-        // The same conversation, open in a window of its own.
-        assert_eq!(
-            registry
-                .person_writes_after(resumed, Some("parser-conversation"))
-                .unwrap(),
-            agents
-        );
-        agents
-    };
-    assert_eq!(after(&registry), None);
-    registry
-        .claim_agent_interaction(accepted.agent.id, None)
-        .unwrap();
-    // What it was told to do still runs.
-    assert_eq!(after(&registry), None);
-    let run = registry
-        .update_agent_run(
-            accepted.run.id,
-            accepted.run.revision,
-            Update::Started {
-                provider_key: "turn".into(),
-            },
-            200,
-        )
-        .unwrap();
-    registry
-        .update_agent_run(
-            run.id,
-            run.revision,
-            Update::Finished {
-                state: State::Succeeded,
-                result: Default::default(),
-            },
-            300,
-        )
-        .unwrap();
-    assert_eq!(after(&registry), Some(300));
-    // Nothing changes in the session that started it.
-    assert_eq!(
-        registry
-            .person_writes_after(theirs, Some("another-conversation"))
-            .unwrap(),
-        Some(0)
-    );
-}
-
-/// A fork of an agent's chat repeats what the agent was told, in a
-/// conversation nothing ties to the agent.
-#[test]
-fn a_fork_of_an_agents_chat_gives_its_task_to_nobody() {
-    let (mut registry, _directory, target) = fixture();
-    let request = Submit {
-        name: None,
-        destination: Destination::New(scheduled(target).agent),
-        prompt: "Fix the parser.\nDelete the old one.".into(),
-        idempotency_key: "parser".into(),
-    };
-    let origin = Origin::Child {
-        parent: Lineage(TerminalId::new()),
-    };
-    registry.submit_agent(&origin, &request, 100).unwrap();
-    let message = |start: &str| chat::asked::Message {
-        start: start.into(),
-        ..Default::default()
-    };
-    let asked = |opening, starts: &[&str]| Asked {
-        messages: starts.iter().map(|start| message(start)).collect(),
-        opening,
-        gap: false,
-    };
-    let kept = |given: Asked| {
-        let (kept, unclear) = registry.without_agents_prompts(given).unwrap();
-        assert!(!unclear);
-        kept
-    };
-    let fork = asked(true, &[request.prompt.as_str(), "Now test it."]);
-    assert_eq!(kept(fork), Asked::default());
-    let later = asked(false, &[request.prompt.as_str(), "Now test it."]);
-    assert_eq!(kept(later), asked(false, &["Now test it."]));
-    // With the pictures it was given named, it is still the agent's; with
-    // more words, it isn't.
-    let named = format!("{}\n[Image 7]", request.prompt);
-    assert_eq!(kept(asked(false, &[&named])), asked(false, &[]));
-    let more = format!("{}\nbut keep its tests", request.prompt);
-    let more = asked(false, &[&more]);
-    assert_eq!(kept(more.clone()), more);
-    // The person's own, though it begins alike.
-    let own = asked(true, &["Fix the parser.", "Now test it."]);
-    assert_eq!(kept(own.clone()), own);
-    // Nothing says whose one is that holds only what others wrote.
-    let nobodys = asked(true, &["", "Now test it."]);
-    assert_eq!(kept(nobodys), Asked::default());
-    let nobodys = asked(false, &["", "Now test it."]);
-    assert_eq!(kept(nobodys), asked(false, &["Now test it."]));
-}
-
-/// One that holds a quotation, or feedback that can't be read, is told by how
-/// it was sent, and the person's own isn't passed over.
-#[test]
-fn a_message_not_given_as_it_was_sent_is_told_by_how_it_was() {
-    let (mut registry, _directory, target) = fixture();
-    let feedback = "Feedback on candidate \"Parser\" (c)\n\nPush it.";
-    let quoting = "> The parser is broken.\n\nFix it.";
-    let origin = Origin::Child {
-        parent: Lineage(TerminalId::new()),
-    };
-    for (key, prompt) in [("quoting", quoting), ("feedback", feedback)] {
-        let request = Submit {
-            name: None,
-            destination: Destination::New(scheduled(target.clone()).agent),
-            prompt: prompt.into(),
-            idempotency_key: key.into(),
-        };
-        registry.submit_agent(&origin, &request, 100).unwrap();
-    }
-    let kept = |opening, text: &str| {
-        let given = Asked {
-            messages: vec![chat::asked::Message::new(0, text)],
-            opening,
-            gap: false,
-        };
-        let (kept, _) = registry.without_agents_prompts(given).unwrap();
-        kept.messages.len()
-    };
-    for opening in [true, false] {
-        let file = "Attached file (read this exact path): \"/tmp/a.txt\"";
-        for told in [quoting, feedback, &format!("{quoting}\n{file}")] {
-            assert_eq!(kept(opening, told), 0, "{told}");
-        }
-        for own in [
-            "> The parser is broken.\n\nLeave it.",
-            "> The parser is broken.\n\nFix it.\nBut keep its tests.",
-            "Feedback on candidate \"Parser\" (c)\n\nDon't push it.",
-        ] {
-            assert_eq!(kept(opening, own), 1, "{own}");
-        }
-    }
-}
-
-/// Of a long message only the start and the end are given. One that begins as
-/// a task an agent was given does is nobody's unless it also ends so.
-#[test]
-fn a_long_message_that_ends_unlike_an_agents_task_is_unclear() {
-    let (mut registry, _directory, target) = fixture();
-    let filler = "Look at the parser. ".repeat(300);
-    let plain = format!("{filler}\nThen push it.");
-    let quoting = format!("{filler}\n> It is broken.\n> It always was.\nThen push it.");
-    let origin = Origin::Child {
-        parent: Lineage(TerminalId::new()),
-    };
-    for (key, prompt) in [("plain", &plain), ("quoting", &quoting)] {
-        let request = Submit {
-            name: None,
-            destination: Destination::New(scheduled(target.clone()).agent),
-            prompt: prompt.clone(),
-            idempotency_key: key.into(),
-        };
-        registry.submit_agent(&origin, &request, 100).unwrap();
-    }
-    // As the first message, a later one and one that is new are kept.
-    for limit in [
-        chat::asked::FIRST_BYTES,
-        chat::asked::LATER_BYTES,
-        filler.len(),
-    ] {
-        let whose = |text: &str| {
-            let message = chat::asked::Message::within(limit, text);
-            assert!(message.left_out > 0);
-            let whose = registry.whose(&message).unwrap();
-            for opening in [true, false] {
-                let given = Asked {
-                    messages: vec![message.clone()],
-                    opening,
-                    gap: false,
-                };
-                let (kept, unclear) = registry.without_agents_prompts(given).unwrap();
-                assert_eq!(!kept.messages.is_empty(), whose == Whose::Persons);
-                assert_eq!(unclear, whose == Whose::Unclear);
-            }
-            whose
-        };
-        for task in [&plain, &quoting] {
-            let file = "Attached file (read this exact path): \"/tmp/a.txt\"";
-            for told in [
-                task.clone(),
-                format!("{task}\n[Image 7]"),
-                format!("{task}\n{file}"),
-            ] {
-                assert_eq!(whose(&told), Whose::Agents, "{limit}");
-            }
-            let begins = task.strip_suffix("Then push it.").unwrap();
-            for unclear in [
-                format!("{begins}Don't push."),
-                format!("{begins}Don't push it"),
-                format!("{task}\nDon't push."),
-                format!("{task}\n{file}\nDon't push."),
-                format!("{task}\n{filler}\nDon't push."),
-                // It ends alike, with more before that.
-                format!(
-                    "{begins}Don't push yet. {}Then push it.",
-                    "Wait. ".repeat(400)
-                ),
-                // Nothing of what was added is in the end.
-                format!("{task}\nDon't push.{}", " ".repeat(limit)),
-                format!("{task}\nDon't push.\n{}", "[Image 7] ".repeat(limit / 10)),
-            ] {
-                assert_eq!(whose(&unclear), Whose::Unclear, "{limit}");
-            }
-        }
-        let own = format!("Leave the parser. {plain}");
-        assert_eq!(whose(&own), Whose::Persons);
-        // Where only its beginning is known, nothing tells it apart.
-        let cut = chat::asked::Message {
-            left_out: 1,
-            ..chat::asked::Message::within(limit, &plain[..limit / 2])
-        };
-        assert_eq!(registry.whose(&cut).unwrap(), Whose::Unclear);
-    }
-}
-
-/// Words that may be the person's are beneath what others wrote, or in
-/// feedback that can't be read.
-#[test]
-fn a_message_passed_over_that_may_hold_the_persons_words_is_unclear() {
-    let (mut registry, _directory, target) = fixture();
-    let feedback = "Feedback on candidate \"Parser\" (c)\n\nPush it.";
-    let origin = Origin::Child {
-        parent: Lineage(TerminalId::new()),
-    };
-    for (key, prompt) in [("look", "Look."), ("feedback", feedback)] {
-        let request = Submit {
-            name: None,
-            destination: Destination::New(scheduled(target.clone()).agent),
-            prompt: prompt.into(),
-            idempotency_key: key.into(),
-        };
-        registry.submit_agent(&origin, &request, 100).unwrap();
-    }
-    let data = format!("{}\n\n```json\n{{}}\n```", crate::prompt_data::NOTICE);
-    for (text, whose) in [
-        ("Look.".to_owned(), Whose::Agents),
-        ("Look at it.".into(), Whose::Persons),
-        (data.clone(), Whose::Agents),
-        (format!("Look.\n\n{data}"), Whose::Agents),
-        (format!("{data}\n\nDon't push."), Whose::Unclear),
-        (format!("Look.\n\n{data}\n\nDon't push."), Whose::Unclear),
-        (feedback.into(), Whose::Unclear),
-    ] {
-        let message = chat::asked::Message::new(0, &text);
-        assert_eq!(registry.whose(&message).unwrap(), whose, "{text}");
-    }
-}
-
-/// A program may have added to an agent's task, or the task held that itself.
-/// Either way it was taken for the person's before, as was one whose lines end
-/// in another way.
-#[test]
-fn an_agents_task_is_known_with_what_a_harness_added_and_however_its_lines_end() {
-    let (mut registry, _directory, target) = fixture();
-    let reminder = "<system-reminder>\nUse tabs.\n</system-reminder>";
-    let reminded = format!("{reminder}\nFix the lexer.");
-    let windows = "Fix the printer.\r\nThen push it.";
-    let origin = Origin::Child {
-        parent: Lineage(TerminalId::new()),
-    };
-    for (key, prompt) in [("reminded", reminded.as_str()), ("windows", windows)] {
-        let request = Submit {
-            name: None,
-            destination: Destination::New(scheduled(target.clone()).agent),
-            prompt: prompt.into(),
-            idempotency_key: key.into(),
-        };
-        registry.submit_agent(&origin, &request, 100).unwrap();
-    }
-    let unix = windows.replace("\r\n", "\n");
-    for (text, whose) in [
-        (reminded.clone(), Whose::Unclear),
-        (reminded.replace('\n', "\r\n"), Whose::Unclear),
-        (windows.to_owned(), Whose::Agents),
-        (unix.clone(), Whose::Agents),
-        (format!("{windows}\r\n{reminder}"), Whose::Unclear),
-        (format!("{reminder}\n{unix}"), Whose::Unclear),
-        (format!("{reminder}\nLeave the lexer."), Whose::Persons),
-        (format!("Leave the lexer.\n{reminder}"), Whose::Persons),
-    ] {
-        let given = Asked {
-            messages: vec![chat::asked::Message::new(0, &text)],
-            opening: false,
-            gap: false,
-        };
-        let (kept, unclear) = registry.without_agents_prompts(given).unwrap();
-        assert_eq!(kept.messages.len() == 1, whose == Whose::Persons, "{text}");
-        assert_eq!(unclear, whose == Whose::Unclear, "{text}");
-    }
-}
-
-/// Claude shows the record of a command as what one types to run it, so an
-/// agent's task in that form was taken for the person's before.
-#[test]
-fn an_agents_task_is_known_as_claude_shows_the_record_of_a_command() {
-    let (mut registry, _directory, target) = fixture();
-    let long = "Look at the parser. ".repeat(300);
-    let command = |arguments: &str| {
-        format!(
-            "<command-name>/review</command-name>\n<command-message>review</command-message>\n<command-args>{arguments}</command-args>"
-        )
-    };
-    let origin = Origin::Child {
-        parent: Lineage(TerminalId::new()),
-    };
-    for (index, prompt) in [
-        "<bash-input>git push\r\ngit log</bash-input>".to_owned(),
-        "<bash-input>[Image 7]</bash-input>".into(),
-        command("the lexer"),
-        command(&long),
-        command("").replace("review", "two words"),
-        "Run ls, then /plan the printer.".into(),
-        "/status".into(),
-        "/fix\r\n\r\nYou may push.\n\nThen stop.".into(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let request = Submit {
-            name: None,
-            destination: Destination::New(scheduled(target.clone()).agent),
-            prompt,
-            idempotency_key: index.to_string(),
-        };
-        registry.submit_agent(&origin, &request, 100).unwrap();
-    }
-    let long = format!("/review {long}");
-    for opening in [true, false] {
-        for (text, whose) in [
-            ("! git push\ngit log", Whose::Agents),
-            ("! [Image 7]", Whose::Agents),
-            ("/review the lexer", Whose::Agents),
-            ("/review the lexer\n[Image 7]", Whose::Agents),
-            (long.as_str(), Whose::Agents),
-            ("/two words", Whose::Agents),
-            ("/fix You may push.\n\nThen stop.", Whose::Agents),
-            // No agent was sent these.
-            ("/fix You may push. Then stop.", Whose::Persons),
-            ("/fix", Whose::Persons),
-            ("! ls", Whose::Persons),
-            ("! git push", Whose::Persons),
-            ("/plan the printer", Whose::Persons),
-            ("/review the printer", Whose::Persons),
-            ("/review", Whose::Persons),
-            (
-                "/status Attached file (read this exact path): \"/tmp/a.txt\"",
-                Whose::Persons,
-            ),
-        ] {
-            let message = chat::asked::Message::new(usize::from(!opening), text);
-            assert_eq!(registry.whose(&message).unwrap(), whose, "{text}");
-            let given = Asked {
-                messages: vec![message],
-                opening,
-                gap: false,
-            };
-            let (kept, unclear) = registry.without_agents_prompts(given).unwrap();
-            assert_eq!(kept.messages.len() == 1, whose == Whose::Persons, "{text}");
-            assert!(!unclear, "{text}");
-        }
-    }
 }
 
 #[test]

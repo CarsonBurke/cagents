@@ -2076,34 +2076,38 @@ Agents can't use these commands to list or answer requests.
 An automation can start when an agent asks for permission instead of on a
 schedule: choose **When an agent asks for permission** as its **Trigger**, and
 **Every project** or one of them under **Projects**. Its runs then answer the
-permission prompts and questions your chats stop on there, following its prompt. The
-same rules always apply after that prompt: it may only pick one of the answers a
-prompt offers, never grants a permission that lasts beyond the agent's current
-turn, never types a secret, and can leave a prompt for you, with a note. Its chat is
-given your prompt and the rules once, as its agent's own instructions, so they aren't
-among its messages and stay when the conversation is summarized. After you edit the
-prompt, or an update of cagents changes the rules, the next run starts a new chat. If
-the old one can't be ended yet, or you have used it, it becomes yours. Other users of
-the computer can read your prompt and the rules in the arguments of Claude's process,
-and of Codex's when you open the chat in a terminal, so keep secrets out of the
-prompt. `developer_instructions` in your own Codex configuration don't apply in this
-chat: put what should hold there in the prompt.
+permission prompts and questions your chats stop on there. What to allow, refuse or
+leave for you is up to the bot's own prompt, which you write; a new one starts with
+nothing but what you put there. Whatever it says, cagents lets an automation only pick
+one of the answers a prompt offers, never one that lasts beyond the agent's current
+turn, and never lets it type a secret.
 
-Each run is given each prompt with the chat's title, the first message you wrote there
-and the latest four, and the last dozen entries of the conversation. Your own messages count
-as your instructions, so what you ruled out there stays ruled out; long ones
-are shortened, and it is told where. Lines you ask about from a diff, a pull
-request's discussions and failed checks, and words you quote from the
-conversation are marked as quoted, not as yours. Text you
-paste or drop into a message yourself counts as yours, because cagents can't
-tell it from what you type. Everything else, such as an agent's
-replies, the output of tools, and tasks and messages from other agents and
-automations, is given as context only. A request that Codex marks as one a
-person has to decide is always left for you, as is a Codex request of a kind
-cagents doesn't know. One that offers no way to allow it without lasting past
-the turn, such as a file change that also asks for a folder, it can refuse or
-leave for you. These runs work read-only, so only agents with a
-read-only mode, currently Codex, are offered, and they have no shell precheck.
+Its chat is given the prompt once, as its agent's own instructions, so it isn't among
+its messages and stays when the conversation is summarized. After you edit the prompt,
+the next run starts a new chat. If the old one can't be ended yet, or you have used
+it, it becomes yours. Other users of the computer can read the prompt in the
+arguments of Claude's process, and of Codex's when you open the chat in a terminal,
+so keep secrets out of it. `developer_instructions` in your own Codex configuration
+don't apply in this chat: put what should hold there in the prompt.
+
+Up to 0.2.24 cagents added rules of its own after the prompt, which you couldn't see.
+An automation you wrote or edited before then now has them at the end of its prompt,
+to change or delete as you like.
+
+Each run is given the requests that wait: what each asks, its answers, and which chat
+asks it, by its ID, title, agent, folder and permission mode, and by its device if that
+is a linked one. It isn't given what was
+said there, so it doesn't know what you ruled out in that chat. Its agent can look
+with `cagents transcript ID`, which the **Permission reviewer**'s prompt tells it. A
+request that Codex marks as one a person has to decide is always left for you, as is a
+Codex request of a kind cagents doesn't know. One that offers no way to allow it
+without lasting past the turn, such as a file change that also asks for a folder, it
+can refuse or leave for you.
+
+Its agent runs in the permission mode you choose, as any automation's does. In a mode
+that asks, a request of its own waits for you, and the ones after it wait too; it is
+never given its own requests, or those of agents it started. These automations have
+no shell precheck.
 When more than one is on, a chat's prompts go to one for its own project
 before one for every project.
 
@@ -2114,13 +2118,9 @@ project instead: when that project closes it moves to another open one and keeps
 answering. It turns off only when you close the last open project, and moves to the
 next project you open, still off until you turn it on.
 
-A run can't answer its own permission prompts, so its mode never asks. That is so in
-a project you [turned off](#turn-a-project-off) too, also one with Codex command
-rules or a `.codex` file cagents can't read. When a prompt comes from a project that
-is off, the run is told so, along with what a chat started there says it leaves out.
-
 You can answer a prompt at any time; if you answer first, the automation's answer is
-dropped. A prompt has no time limit: when many arrive at once, they wait their turn.
+dropped. If you write in the chat while it is deciding and it would have allowed the
+request, the request is left for you. A prompt has no time limit: when many arrive at once, they wait their turn.
 One is left for you when the automation can't tell what you'd want, when it asks
 about more than a run can read, such as a very large patch, when it has no way to
 refuse only that request, when it was already waiting as you turned the automation
@@ -2247,10 +2247,11 @@ cagents work steward remove fix/login
 cagents ships ready-made automations you can add and adjust. Each starts off;
 turn it on, edit it, run it or remove it like any automation you wrote.
 
-- **Permission reviewer** answers permission prompts in every project, as you
-  would: it approves what a chat's task clearly needs, denies destructive or
-  irreversible actions the task doesn't call for, and leaves a prompt for you
-  when it can't tell. It runs on Codex.
+- **Permission reviewer** answers permission prompts in every project: it refuses
+  what is plainly harmful, such as deleting your home folder or sending secrets out,
+  allows the rest, and leaves a prompt for you when it can't tell. It runs on Codex
+  with full access, so that it never stops to ask; edit it to choose another
+  permission mode.
 - **Merged worktree check** runs when the pull request of one of your worktrees
   merges, in any project in your sidebar, and tells you whether you can delete the
   worktree without losing uncommitted changes, commits the pull request doesn't

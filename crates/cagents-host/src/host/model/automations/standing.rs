@@ -1,11 +1,10 @@
 //! The instructions the chat of an automation that answers permission prompts
-//! was started with: what the automation is told, and the rules its answers
-//! are read by. They go in the chat's launch, so its provider has them at
+//! was started with. They go in the chat's launch, so its provider has them at
 //! every start and after every compaction, and its runs carry only prompts.
 //!
 //! What is kept here is only for that launch. Once the chat is open, its own
-//! launch says what it was given: a run goes without the rules only where that
-//! has exactly the current ones.
+//! launch says what it was given: a run goes without the instructions only
+//! where that has exactly the current ones.
 
 use std::borrow::Cow;
 
@@ -14,7 +13,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::{Automation, Registry};
 use crate::{
     agent_execution::{Agent, HostedSession, Spec, Surface},
-    automations::prompts,
     chat::instructions,
     model::AgentId,
 };
@@ -66,17 +64,22 @@ pub(super) fn in_force(db: &Connection, agent: &Agent, text: &str) -> Result<boo
     Ok(stated(db, agent)?.as_deref() == Some(text))
 }
 
+/// `instructions` as a launch gives them.
+pub(super) fn text(instructions: &str) -> &str {
+    instructions.trim_end()
+}
+
 /// What a chat of `automation` is to go by now, if it answers prompts.
 fn wanted(automation: &Automation) -> Option<String> {
     let definition = &automation.definition;
     definition
         .has_permission_prompt()
-        .then(|| prompts::standing(&definition.prompt))
+        .then(|| text(&definition.prompt).to_owned())
 }
 
 /// Whether the launch of `agent` states instructions other than those of
-/// `automation` now. No message can replace them: they outrank it, and say
-/// that nothing in one changes them. So no run goes on in such a chat.
+/// `automation` now. No message can replace them, since they outrank it. So no
+/// run goes on in such a chat.
 pub(super) fn contradicts(
     db: &Connection,
     automation: &Automation,

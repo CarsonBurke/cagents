@@ -108,13 +108,7 @@ fn described(request: &chat::Request) -> PromptContext {
         provider: crate::agent::Provider::Claude,
         directory: "/there".into(),
         permission_mode: None,
-        off: None,
         title: None,
-        person: Default::default(),
-        person_unclear: false,
-        task: None,
-        mail: Vec::new(),
-        transcript: String::new(),
     }
 }
 
@@ -135,6 +129,9 @@ fn became(outcome: Outcome) -> Result<Reply, Failure> {
         reason: "The task says so.".into(),
     }))
 }
+
+/// Once whatever has to wait to be tried again has waited.
+const LATER: u64 = u64::MAX;
 
 /// The Permission reviewer here, on, at the desk of one device.
 struct Deciding {
@@ -190,17 +187,16 @@ impl Deciding {
     }
 
     fn is_due(&self) -> bool {
-        !self.desk.ledger.due(0).is_empty()
+        !self.desk.ledger.due(LATER).is_empty()
     }
 
     /// A run decides what is due, having been told of it, with `verdicts`.
     fn decide(&mut self, verdicts: Result<shared::Verdicts, String>) {
         let owner = self.desk.by.id;
-        let due = self.desk.ledger.due(0).remove(&owner).unwrap();
+        let due = self.desk.ledger.due(LATER).remove(&owner).unwrap();
         let mut turn = Turn {
             firing: Uuid::new_v4(),
-            prompts: Vec::new(),
-            shown: BTreeMap::new(),
+            ..Turn::default()
         };
         for (key, request) in due {
             self.desk.looks.insert(key.clone(), Uuid::new_v4());
@@ -309,15 +305,16 @@ fn an_answer_a_stopping_device_refused_was_not_applied() {
     assert_eq!(deciding.recorded()[0].outcome, Outcome::Superseded);
 }
 
+/// One that restarts over and over never knows the look a yes was decided on.
 #[test]
 fn a_device_that_keeps_moving_on_has_its_prompt_left_for_the_person() {
     let (mut deciding, mut device) = (Deciding::new(), Device::asking(&["r1"]));
     deciding.watch(&mut device);
-    for _ in 0..2 {
+    for _ in 0..3 {
         deciding.decide(verdicts());
         device.becomes.push_back(Ok(Reply::DecideAgain));
         deciding.told(&mut device);
-        assert!(deciding.is_due(), "it is decided on what is there now");
+        assert!(deciding.is_due(), "it is tried again");
         assert!(deciding.recorded().is_empty());
     }
     deciding.decide(verdicts());
@@ -362,7 +359,7 @@ fn a_prompt_answered_there_first_is_told_nothing() {
     let turn = Turn {
         firing: Uuid::new_v4(),
         prompts: vec![("P1".into(), key, request)],
-        shown: BTreeMap::new(),
+        ..Turn::default()
     };
     deciding.desk.ledger.begin(owner, turn.clone(), 0);
     device.waiting.clear();
@@ -450,8 +447,6 @@ fn a_devices_prompts_wait_for_this_computers_and_share_no_chat_with_them() {
     let mut definition = builtin::default(PERMISSION_REVIEWER, agent.target.clone()).unwrap();
     definition.builtin = None;
     definition.agent = agent;
-    definition.agent.permission_mode =
-        shared::read_only_mode(definition.agent.provider).map(Into::into);
     assert_eq!(definition.session_mode, SessionMode::Reuse);
     let bot = crate::host::automations::service::create(&host, definition).unwrap();
     let registry = agent_execution::registry(&host).unwrap();
@@ -469,8 +464,6 @@ fn a_devices_prompts_wait_for_this_computers_and_share_no_chat_with_them() {
         wake: Default::default(),
         work: Default::default(),
         progress: Default::default(),
-        marks: Default::default(),
-        started_ms: 0,
         asked: Default::default(),
         devices: Default::default(),
     }));
@@ -537,8 +530,6 @@ fn only_what_a_device_was_told_can_be_stopped_there() {
         wake: Default::default(),
         work: Default::default(),
         progress: Default::default(),
-        marks: Default::default(),
-        started_ms: 0,
         asked: Default::default(),
         devices: Default::default(),
     }));

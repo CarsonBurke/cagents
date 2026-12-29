@@ -2,10 +2,7 @@
 use super::*;
 use crate::{
     agent_execution::{Accepted, HostedSession},
-    automations::{
-        PromptScope, Trigger, When,
-        prompts::{CONTRACT, REMINDER, standing},
-    },
+    automations::{PromptScope, Trigger, When},
     chat::instructions,
 };
 
@@ -16,8 +13,7 @@ fn answering(registry: &mut Registry, mut definition: Definition) -> Automation 
         scope: PromptScope::Everywhere,
     };
     definition.agent.provider = Provider::Claude;
-    definition.agent.permission_mode =
-        crate::automations::prompts::read_only_mode(Provider::Claude).map(str::to_owned);
+    definition.agent.permission_mode = Some(crate::agent::claude::READ_ONLY.into());
     definition.session_mode = SessionMode::Reuse;
     definition.reuse_minutes = None;
     let automation = registry
@@ -120,18 +116,15 @@ fn assert_given_away(registry: &Registry, accepted: &Accepted) {
     assert!(!agent.closed);
 }
 
-fn lean() -> String {
-    format!("{REMINDER}\n\n{INPUT}")
-}
-
-/// The rules go in the launch of a chat, and no message of it repeats them.
+/// The bot's instructions go in the launch of a chat, and its messages hold
+/// what is asked alone.
 #[test]
 fn a_chat_that_answers_prompts_is_told_the_rules_once() {
     let (mut registry, _directory, definition) = fixture();
-    let rules = standing(&definition.prompt);
+    let rules = definition.prompt.clone();
     let automation = answering(&mut registry, definition);
     let first = claim(&mut registry, automation.id, 200);
-    assert_eq!(sent(&registry, &first), lean());
+    assert_eq!(sent(&registry, &first), INPUT);
     assert_eq!(
         registry
             .agent_standing_instructions(first.agent.id)
@@ -144,7 +137,7 @@ fn a_chat_that_answers_prompts_is_told_the_rules_once() {
         assert!(!retire(&mut registry));
         let next = claim(&mut registry, automation.id, now);
         assert_eq!(next.agent.id, first.agent.id);
-        assert_eq!(sent(&registry, &next), lean());
+        assert_eq!(sent(&registry, &next), INPUT);
         // It is what its launch gives it that says so, at every start.
         let Some(HostedSession::Chat(session)) = &next.agent.session else {
             panic!("it has a chat");
@@ -170,13 +163,13 @@ fn an_edit_starts_a_chat_with_the_rules_as_they_are_now() {
     retire(&mut registry);
     let next = claim(&mut registry, automation.id, 400);
     assert_ne!(next.agent.id, first.agent.id);
-    assert_eq!(sent(&registry, &next), lean());
+    assert_eq!(sent(&registry, &next), INPUT);
     assert_eq!(
         registry
             .agent_standing_instructions(next.agent.id)
             .unwrap()
             .unwrap(),
-        standing("Refuse every push")
+        "Refuse every push"
     );
 }
 
@@ -186,7 +179,7 @@ fn an_edit_starts_a_chat_with_the_rules_as_they_are_now() {
 #[test]
 fn a_chat_started_without_the_rules_is_told_them_until_it_is_replaced() {
     let (mut registry, _directory, definition) = fixture();
-    let rules = standing(&definition.prompt);
+    let rules = definition.prompt.clone();
     let automation = answering(&mut registry, definition);
     let first = claim(&mut registry, automation.id, 200);
     answer(&mut registry, &first, false, 205);
@@ -199,21 +192,21 @@ fn a_chat_started_without_the_rules_is_told_them_until_it_is_replaced() {
     assert!(retire(&mut registry));
     let next = claim(&mut registry, automation.id, 400);
     assert_ne!(next.agent.id, first.agent.id);
-    assert_eq!(sent(&registry, &next), lean());
+    assert_eq!(sent(&registry, &next), INPUT);
 }
 
 /// Rules no launch can hold are said in each message, and their chat is kept.
 #[test]
 fn rules_too_long_for_a_launch_are_said_in_the_messages() {
     let (mut registry, _directory, mut definition) = fixture();
-    definition.prompt = "Judge. ".repeat(instructions::MAX_BYTES / 7);
+    definition.prompt = "Judge. ".repeat(instructions::MAX_BYTES / 7 + 2);
     let automation = answering(&mut registry, definition);
     let mut agent = None;
     for now in [200, 300] {
         assert!(!retire(&mut registry));
         let accepted = claim(&mut registry, automation.id, now);
         assert!(sent(&registry, &accepted).starts_with("Judge. "));
-        assert!(sent(&registry, &accepted).ends_with(&format!("{CONTRACT}\n\n{INPUT}")));
+        assert!(sent(&registry, &accepted).ends_with(&format!("Judge.\n\n{INPUT}")));
         assert_eq!(
             registry
                 .agent_standing_instructions(accepted.agent.id)
@@ -238,7 +231,7 @@ fn an_edit_leaves_a_chat_a_person_used_to_them() {
         .unwrap();
     let used = claim(&mut registry, automation.id, 260);
     assert_eq!(used.agent.id, first.agent.id);
-    assert_eq!(sent(&registry, &used), lean());
+    assert_eq!(sent(&registry, &used), INPUT);
     answer(&mut registry, &used, true, 265);
     registry
         .note_person_use(first.agent.id, &before_use(), 270)
@@ -250,13 +243,13 @@ fn an_edit_leaves_a_chat_a_person_used_to_them() {
     assert!(registry.run_leaves_chat(&left, &agent).unwrap());
     let next = claim(&mut registry, automation.id, 400);
     assert_ne!(next.agent.id, first.agent.id);
-    assert_eq!(sent(&registry, &next), lean());
+    assert_eq!(sent(&registry, &next), INPUT);
     assert_eq!(
         registry
             .agent_standing_instructions(next.agent.id)
             .unwrap()
             .unwrap(),
-        standing("Refuse every push")
+        "Refuse every push"
     );
     assert_given_away(&registry, &first);
 }
@@ -275,7 +268,7 @@ fn an_edit_leaves_a_chat_that_could_not_be_ended() {
     assert_eq!(expired.len(), 1, "it is to be ended first");
     let next = claim(&mut registry, automation.id, 400);
     assert_ne!(next.agent.id, first.agent.id);
-    assert_eq!(sent(&registry, &next), lean());
+    assert_eq!(sent(&registry, &next), INPUT);
     assert_given_away(&registry, &first);
 }
 
@@ -287,14 +280,14 @@ fn an_edit_to_rules_too_long_for_a_launch_starts_a_chat() {
     let first = claim(&mut registry, automation.id, 200);
     answer(&mut registry, &first, true, 205);
 
-    let long = "Refuse. ".repeat(instructions::MAX_BYTES / 8);
+    let long = "Refuse. ".repeat(instructions::MAX_BYTES / 8 + 2);
     edit(&mut registry, automation.id, &long, 300);
     let (expired, _) = registry.expired_reuse_agents(None, 0).unwrap();
     assert_eq!(expired.len(), 1, "it is to be ended first");
     let next = claim(&mut registry, automation.id, 400);
     assert_ne!(next.agent.id, first.agent.id);
     assert!(sent(&registry, &next).starts_with("Refuse. "));
-    assert!(sent(&registry, &next).ends_with(&format!("{CONTRACT}\n\n{INPUT}")));
+    assert!(sent(&registry, &next).ends_with(&format!("Refuse.\n\n{INPUT}")));
     assert_given_away(&registry, &first);
     answer(&mut registry, &next, true, 405);
     // That one was told nothing else, so it goes on.

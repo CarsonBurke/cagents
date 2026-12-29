@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     automations::{Automation, Definition, StartProblem},
-    host::{agent_execution, state::SharedHost},
+    host::{agent_execution, model::Registry, state::SharedHost},
 };
 
 use super::{schedule::Compiled, target};
@@ -520,7 +520,43 @@ pub(super) fn edit(
     host: &SharedHost,
     id: Uuid,
     revision: u64,
+    definition: Definition,
+) -> Result<Automation, String> {
+    save_edit(
+        host,
+        id,
+        revision,
+        definition,
+        |registry, definition, target| {
+            registry.edit_automation(id, revision, definition, now()?, target)
+        },
+    )
+}
+
+/// [`edit`] that brings a built-in to `definition`, its newer default.
+pub(super) fn upgrade_builtin(
+    host: &SharedHost,
+    id: Uuid,
+    revision: u64,
+    definition: Definition,
+) -> Result<Automation, String> {
+    save_edit(
+        host,
+        id,
+        revision,
+        definition,
+        |registry, definition, target| {
+            registry.upgrade_builtin(id, revision, definition, now()?, target)
+        },
+    )
+}
+
+fn save_edit(
+    host: &SharedHost,
+    id: Uuid,
+    revision: u64,
     mut definition: Definition,
+    save: impl FnOnce(&mut Registry, Definition, target::Identity) -> Result<Automation, String>,
 ) -> Result<Automation, String> {
     let registry = agent_execution::registry(host)?;
     let (previous, previous_target) = registry
@@ -534,10 +570,8 @@ pub(super) fn edit(
     }
     if definition.only_looks_unlike(&previous.definition) {
         // It runs nothing, so its folder and account may be out of reach.
-        return registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .edit_automation(id, revision, definition, now()?, previous_target);
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        return save(&mut registry, definition, previous_target);
     }
     let mut cleanup_dir = None;
     if definition.is_project_agnostic() {
@@ -568,10 +602,8 @@ pub(super) fn edit(
         if new_agent {
             retire_reuse_under_control(host, &previous, revision)?;
         }
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .edit_automation(id, revision, definition, now()?, identity)
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        save(&mut registry, definition, identity)
     })();
     if result.is_err()
         && let Some(dir) = cleanup_dir

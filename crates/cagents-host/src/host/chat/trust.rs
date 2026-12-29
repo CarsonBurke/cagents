@@ -199,41 +199,6 @@ fn place_off(
     off_place(&spec.working_directory, &listed, home, settings, unread)
 }
 
-/// What the chat of `session` would say it leaves out if it was started now, if
-/// its project is off: nothing where it has nothing to say. The caller doesn't
-/// hold the registry.
-pub(in crate::host) fn off_notice(host: &SharedHost, session: &Session) -> Option<String> {
-    off_notice_with(host, session, own_settings().as_ref())
-}
-
-fn off_notice_with(
-    host: &SharedHost,
-    session: &Session,
-    settings: Option<&AppSettings>,
-) -> Option<String> {
-    let launch = &session.launch;
-    let mut spec = ProcessSpec::from(&launch.recipe);
-    let (place, asked) = off_now(host, session, &spec, settings)?;
-    let unread = settings.is_none();
-    let notice = match launch.provider {
-        // One that can't start says why to the person only.
-        Provider::Claude => claude_off(launch, &place, asked, unread, &mut spec.arguments)
-            .ok()
-            .and_then(|off| off.notice),
-        Provider::Codex => {
-            let chats = host.services().unfinished();
-            let picked = chats.and_then(|chats| chats.picked_mode(session));
-            let picked = picked.as_deref();
-            Some(project_trust::start_codex_off(&launch.recipe, &place, asked, unread, picked).1)
-        }
-        provider => project_trust::start_off(provider, &launch.recipe, &place, unread),
-    };
-    Some(match notice.map(|notice| notice.content) {
-        Some(chat::ItemContent::Delivery { body, .. }) => body,
-        _ => String::new(),
-    })
-}
-
 /// The agent whose chat `session` is.
 fn agent_of(registry: &Registry, session: &Session) -> Result<Option<Agent>, String> {
     // A closed agent's session may still be open in another agent's.

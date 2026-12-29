@@ -7,11 +7,10 @@
 //! seen, and each owner has at most one turn, a firing, at a time. What is
 //! settled is settled for every owner: no prompt is decided twice.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use uuid::Uuid;
 
-use super::written::Shown;
 use crate::{
     automations::prompts::{self as shared, MAX_DETAILS_BYTES, MAX_PROMPTS_PER_TURN, PromptRef},
     chat::{self, runtime::names_one_prompt},
@@ -58,11 +57,6 @@ struct Tracked {
     others_decided: bool,
     /// How often its session couldn't be read to begin one.
     unread: usize,
-    /// Whether it was already given back by [`Ledger::decide_anew`], for
-    /// each [`Why`].
-    decided_anew: BTreeSet<Why>,
-    /// What its automation was shown before it first was.
-    shown: Option<Shown>,
 }
 
 impl Tracked {
@@ -77,31 +71,20 @@ impl Tracked {
             own_failures: 0,
             others_decided: false,
             unread: 0,
-            decided_anew: BTreeSet::new(),
-            shown: None,
         }
     }
 }
 
-/// Why a prompt is decided again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Why {
-    /// The person wrote or took a message back, or the session couldn't be
-    /// read to tell.
-    Person,
-    /// Someone else wrote, or nobody known to be the person.
-    Other,
-}
-
 /// One firing deciding some of its automation's prompts.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Turn {
     pub(super) firing: Uuid,
     /// Each prompt with how the reply names it, as it was when the turn
     /// started.
     pub(super) prompts: Vec<(String, Key, chat::Request)>,
-    /// What each prompt's session had said by then.
-    pub(super) shown: BTreeMap<Key, Shown>,
+    /// How often the person had written in each of their sessions then. A
+    /// linked device keeps that itself for its own.
+    pub(super) written: BTreeMap<TerminalId, u64>,
 }
 
 /// Whether an automation may still answer a prompt it was asked about.
@@ -625,36 +608,6 @@ impl Ledger {
         }
         self.prompts.get_mut(key).expect("current").reviewing = false;
         true
-    }
-
-    /// Gives a prompt back to its automation to decide on what its session
-    /// says now, as when the person wrote there since the automation was
-    /// `shown` it. Only once for each `why`, so that it doesn't go round while
-    /// they keep writing: false after that, or when it no longer waits on a
-    /// turn.
-    pub(super) fn decide_anew(
-        &mut self,
-        key: &Key,
-        request: &chat::Request,
-        shown: Shown,
-        why: Why,
-    ) -> bool {
-        if !self.is_current(key, request) {
-            return false;
-        }
-        let tracked = self.prompts.get_mut(key).expect("current");
-        if !tracked.decided_anew.insert(why) {
-            return false;
-        }
-        tracked.shown.get_or_insert(shown);
-        tracked.reviewing = false;
-        true
-    }
-
-    /// What the automation was shown with a prompt it is to decide again,
-    /// before it first was: the next turn has to hold what came since.
-    pub(super) fn shown(&self, key: &Key) -> Option<Shown> {
-        self.prompts.get(key)?.shown.clone()
     }
 
     /// As [`Self::retry`], for a prompt whose session couldn't be read. False

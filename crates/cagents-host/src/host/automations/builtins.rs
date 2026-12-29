@@ -44,6 +44,15 @@ pub(super) fn seed(host: &SharedHost) -> bool {
 /// [`seed`], carrying over the Permission reviewer's file at `legacy`.
 fn seed_from(host: &SharedHost, legacy: Option<&Path>) -> bool {
     let mut done = true;
+    // Needs no open project: one that is on may answer at the first look.
+    let ruled = agent_execution::registry(host).and_then(|registry| {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.add_former_prompt_rules(service::now()?)
+    });
+    if let Err(error) = ruled {
+        done = false;
+        tracing::warn!(%error, "the rules for answering prompts could not be added to the automations that had them");
+    }
     for key in builtin::KEYS {
         match seed_one(host, key, legacy) {
             Ok(added) => done &= added,
@@ -140,7 +149,7 @@ fn upgrade(
     if automation.active_firing.is_some() || automation.blocked.is_some() {
         return Ok(());
     }
-    service::edit(host, id, automation.revision, definition).map(drop)
+    service::upgrade_builtin(host, id, automation.revision, definition).map(drop)
 }
 
 fn legacy_path() -> Option<PathBuf> {

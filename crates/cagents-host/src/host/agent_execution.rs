@@ -1287,6 +1287,9 @@ fn accept_with_acknowledgment(
             Origin::User | Origin::Child { .. } if by_person => Who::Person,
             _ => Who::Owner,
         };
+        if who == Who::Person {
+            host.services().written().note(session.id());
+        }
         super::unfinished::wrote(host, session.id(), who, stops);
     }
     announce(host, &registry);

@@ -1702,6 +1702,9 @@ fn leave_as(
     };
     torture_fault::hit_if(created, torture_fault::MAILBOX_AFTER_COMMIT_BEFORE_DELIVER);
     if let Some((chat, who)) = wrote {
+        if who == Who::Person {
+            host.services().written().note(chat);
+        }
         crate::host::unfinished::wrote(host, chat, who, stops);
     }
     let members = message.to.lineage.map_or_else(Vec::new, |lineage| {

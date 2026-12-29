@@ -2722,18 +2722,14 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
 }
 
 /// The chat of an automation that answers prompts is started with its rules.
-/// Its first message only points to them.
+/// Its first message only says what is asked.
 #[test]
 fn a_chat_that_answers_prompts_is_launched_with_its_rules() {
     if isolated("a_chat_that_answers_prompts_is_launched_with_its_rules").is_some() {
         return;
     }
-    use crate::automations::{PromptScope, Trigger, When, prompts};
-    let (host, mut request, _) = fixture();
-    let Destination::New(spec) = &mut request.destination else {
-        unreachable!()
-    };
-    spec.permission_mode = prompts::read_only_mode(spec.provider).map(str::to_owned);
+    use crate::automations::{PromptScope, Trigger, When};
+    let (host, request, _) = fixture();
     let mut definition = automation_fixture(&host, &request).definition;
     definition.when = When::PermissionPrompt {
         scope: PromptScope::Project,
@@ -2773,12 +2769,9 @@ fn a_chat_that_answers_prompts_is_launched_with_its_rules() {
     };
     assert_eq!(
         chat::instructions::of(&session.launch).as_deref(),
-        Some(prompts::standing(&request.prompt).as_str())
+        Some(request.prompt.trim_end())
     );
-    assert_eq!(
-        registry.agent_request(run.id).unwrap().prompt,
-        format!("{}\n\n## Session", prompts::REMINDER)
-    );
+    assert_eq!(registry.agent_request(run.id).unwrap().prompt, "## Session");
 }
 
 fn release_fixture(host: &SharedHost, run: &Run) {
@@ -3934,6 +3927,10 @@ fn a_linked_session_lifts_its_own_stop_but_not_the_persons() {
     let (host, request, path) = fixture();
     let _chats = records_chats(&host, path.parent().unwrap());
     let remote = linked_session(&host, 62);
+    let own = Submit {
+        idempotency_key: "the-persons".into(),
+        ..request.clone()
+    };
     let child = submit(&host, &remote, request).unwrap();
     assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
     let agent = child.agent.id;
@@ -3992,6 +3989,32 @@ fn a_linked_session_lifts_its_own_stop_but_not_the_persons() {
         unfinished::stops(&host),
     );
     assert_eq!(halted(), Some(false));
+
+    // Only what the person writes holds back a yes to one of its requests:
+    // a message, or a follow-up to an agent of their own.
+    let written = |session| host.services().written().so_far(session);
+    assert_eq!(written(session), 0);
+    deliver(&host, session.to_string(), "Go on");
+    assert_eq!(written(session), 1);
+    let own = submit(&host, &Authority::default(), own).unwrap();
+    assert_eq!(settled(&host, own.run.id).state, State::Succeeded);
+    let agent = own.agent.id;
+    let session = registry.lock().unwrap().agent(agent).unwrap().session;
+    let session = session.unwrap().id();
+    let before = written(session);
+    let sent = submit(
+        &host,
+        &Authority::default(),
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "Go on".into(),
+            idempotency_key: "the-persons-next".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(written(session), before + 1);
+    assert_eq!(settled(&host, sent.run.id).state, State::Succeeded);
 }
 
 /// A saved command's prompt says nothing of who sent it, and carries whatever

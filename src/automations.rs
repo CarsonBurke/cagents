@@ -1594,7 +1594,6 @@ impl Definition {
                                 .into(),
                         );
                     }
-                    prompts::check_answerer(&self.agent)?;
                 }
                 When::PullRequestMerged { .. } => {}
                 When::StewardQueue { at_once, .. } => {

@@ -5,8 +5,8 @@
 //! from the linked computer and linking it again resets. It offers only the
 //! prompts no automation here covers, and holds a decision to what one here is
 //! held to: the prompt must still wait, unchanged, in a session answering isn't
-//! turned off for; the answer must be one an automation may give; and nothing
-//! may have been written there since the automation was told about it.
+//! turned off for; the answer must be one an automation may give; and a yes
+//! needs the person to have written nothing there since the look.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -20,10 +20,9 @@ use std::{
 use uuid::Uuid;
 
 use super::{
-    By, IDLE_RECHECK, Kept, Key, MOVED_ON, Places, RESTORED_RETENTION_MS, SETTLED_RETENTION_MS,
-    Shown, Since, TOOK_BACK, UNREAD, Undescribed, WROTE, Why, agent_execution, answers_prompts,
-    chat, context, decision, failed, keep_settled, ledger, route, session, shared, waiting_prompts,
-    wrote_since,
+    By, IDLE_RECHECK, Kept, Key, Places, RESTORED_RETENTION_MS, SETTLED_RETENTION_MS,
+    agent_execution, answers_prompts, chat, context, decision, failed, keep_settled, ledger, route,
+    session, shared, waiting_prompts,
 };
 use crate::{
     automations::prompts::{
@@ -58,6 +57,12 @@ const NAME_CHARS: usize = 128;
 /// prompts.
 const PACE: Duration = Duration::from_secs(1);
 
+struct Looked {
+    id: Uuid,
+    /// How often the person had written in its session just before.
+    written: u64,
+}
+
 /// What the linked computers whose automations answer prompts here share.
 #[derive(Default)]
 pub(in crate::host) struct Offers {
@@ -65,7 +70,8 @@ pub(in crate::host) struct Offers {
     /// while none does.
     watching: AtomicUsize,
     wake: Wake,
-    /// What each computer was last shown of each prompt it may decide.
+    /// The last look each computer took at each prompt it may decide. Lost when
+    /// the daemon restarts.
     looks: Mutex<BTreeMap<(Uuid, Named), Looked>>,
     answered: Mutex<VecDeque<((Uuid, Uuid), Answered)>>,
     /// The prompts an answer is being applied to. Each is held apart, so that
@@ -80,17 +86,6 @@ pub(in crate::host) struct Offers {
     /// How often a watch read what waits.
     #[cfg(test)]
     reads: AtomicUsize,
-}
-
-/// What a computer was shown of one prompt's session, as a [`Look`].
-#[derive(Default)]
-struct Looked {
-    last: Option<(Uuid, Shown)>,
-    /// What it was shown before it was first told to decide again: the next
-    /// look has to hold what came since.
-    before: Option<Shown>,
-    /// Why it was told that already, each of which happens once.
-    again: BTreeSet<Why>,
 }
 
 impl Offers {
@@ -395,45 +390,19 @@ impl<'a> Asker<'a> {
         let Some((key, request)) = self.offered(registry, &named)? else {
             return Ok(Reply::Gone);
         };
-        let offers = self.host.services().prompt_offers();
-        let place = (self.peer, named);
-        let before = offers
-            .looks()
-            .get(&place)
-            .and_then(|looked| looked.before.clone());
-        let described = context(
-            self.host,
-            registry,
-            key.0,
-            &request,
-            before.as_ref(),
-            String::new(),
-        );
-        let (context, shown) = match described {
-            Ok(described) => described,
-            Err(Undescribed::Gone(error)) => {
-                tracing::debug!(%error, session = %key.0, "a prompt can no longer be answered");
-                return Ok(Reply::Gone);
-            }
-            Err(Undescribed::Unread(error)) => {
-                tracing::warn!(%error, session = %key.0, "a prompt's session could not be read");
-                return Ok(Reply::Unread);
-            }
-            Err(Undescribed::MovedOn(error)) => {
-                tracing::debug!(%error, session = %key.0, "a prompt's session moved on");
-                self.leave(registry, &place.1, Some(MOVED_ON.into()))?;
-                return Ok(Reply::Gone);
-            }
+        // Before anything is read, so that what is written meanwhile counts.
+        let written = self.host.services().written().so_far(key.0);
+        let Some(context) = context(self.host, key.0, &request) else {
+            return Ok(Reply::Gone);
         };
         let id = Uuid::new_v4();
         let look = Look { id, context };
         if serde_json::to_vec(&look).map_err(internal)?.len() > self.look_bytes {
             let why = "It is too long to send to another computer";
-            self.leave(registry, &place.1, Some(why.into()))?;
+            self.leave(registry, &named, Some(why.into()))?;
             return Ok(Reply::Gone);
         }
-        // Reading the session can take a while, and a stop meanwhile was
-        // acknowledged.
+        // A stop meanwhile was acknowledged.
         if !self.is_allowed()? {
             return Ok(Reply::NotAllowed);
         }
@@ -446,9 +415,10 @@ impl<'a> Asker<'a> {
                 })
             })
             .collect();
+        let offers = self.host.services().prompt_offers();
         let mut looks = offers.looks();
         looks.retain(|(_, named), _| waiting.contains(named));
-        looks.entry(place).or_default().last = Some((id, shown));
+        looks.insert((self.peer, named), Looked { id, written });
         Ok(Reply::Look(Box::new(look)))
     }
 
@@ -487,20 +457,22 @@ impl<'a> Asker<'a> {
         })
     }
 
-    /// What became of `answer`, or `None` when it has to be decided again.
+    /// What became of `answer`. `None` for a yes whose look isn't known here: it
+    /// can't be told what the person wrote since.
     fn apply(
         &self,
         registry: &agent_execution::SharedRegistry,
         answer: Answer,
     ) -> Result<Option<Answered>, ProtocolError> {
+        let offers = self.host.services().prompt_offers();
+        let place = (self.peer, answer.prompt.clone());
         let Some((key, expected)) = self.offered(registry, &answer.prompt)? else {
             return Ok(Some(
                 if let Some((key, request)) = waits(self.host, &answer.prompt) {
                     let why = "The prompt is no longer another computer's to answer";
                     // Once for each look, so that no computer can fill the history.
-                    let place = (self.peer, answer.prompt.clone());
-                    if self.shown(&answer).is_some() {
-                        self.host.services().prompt_offers().looks().remove(&place);
+                    let looked = offers.looks().remove(&place);
+                    if looked.is_some_and(|looked| looked.id == answer.look) {
                         let now = super::now().map_err(internal)?;
                         let by = self.by();
                         self.record(
@@ -522,33 +494,7 @@ impl<'a> Asker<'a> {
             ));
         };
         let now = super::now().map_err(internal)?;
-        let ruled = match shared::resolve(&expected, &answer.verdict) {
-            Ok(resolution) if grants(resolution.outcome) => {
-                let looked = self.shown(&answer);
-                let Some(shown) = looked else {
-                    // As after this daemon restarted: what was written since
-                    // can't be told.
-                    return Ok(None);
-                };
-                let resolution = resolution.held(shown.hold());
-                if grants(resolution.outcome) {
-                    match self.unread_since(registry, &key, &expected, &answer, shown) {
-                        Some(Unheard::DecideAgain) => return Ok(None),
-                        Some(Unheard::Left(outcome, why)) => Ok(shared::Resolution {
-                            outcome,
-                            answer: None,
-                            action: None,
-                            reason: why.into(),
-                        }),
-                        None => Ok(resolution),
-                    }
-                } else {
-                    Ok(resolution)
-                }
-            }
-            other => other,
-        };
-        let (mut ruling, reply) = match ruled {
+        let (mut ruling, reply) = match shared::resolve(&expected, &answer.verdict) {
             Ok(resolution) => (
                 shared::Decision {
                     outcome: resolution.outcome,
@@ -560,12 +506,21 @@ impl<'a> Asker<'a> {
             ),
             Err(error) => (failed(&key, &expected, &error, self.by(), now), None),
         };
+        let written = {
+            let looks = offers.looks();
+            let looked = looks.get(&place).filter(|looked| looked.id == answer.look);
+            looked.map(|looked| looked.written)
+        };
+        if written.is_none() && session::grants(ruling.outcome) {
+            return Ok(None);
+        }
         shared::fit_reason(&mut ruling.reason);
         let kept = Kept::record(registry, &key, &expected, now).map_err(internal)?;
         let (ruling, refused) = session::give(
             self.host,
             kept,
             |key| self.is_allowed().unwrap_or(false) && is_elsewheres(self.host, registry, key.0),
+            written.unwrap_or_default(),
             reply,
             ruling,
             &self.name,
@@ -590,54 +545,6 @@ impl<'a> Asker<'a> {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(error) = registry.record_linked_decision(decision, &self.decider) {
             tracing::warn!(%error, "cannot record what a linked computer did about a prompt");
-        }
-    }
-
-    /// What this computer was shown in the look `answer` was decided on, if
-    /// that is still its last.
-    fn shown(&self, answer: &Answer) -> Option<Shown> {
-        let offers = self.host.services().prompt_offers();
-        let looks = offers.looks();
-        let (id, shown) = looks
-            .get(&(self.peer, answer.prompt.clone()))?
-            .last
-            .as_ref()?;
-        (*id == answer.look).then(|| shown.clone())
-    }
-
-    /// Whether something the automation wasn't `shown` stands against a yes,
-    /// as [`super::Handle::take_up`] has it for one of this computer's own.
-    fn unread_since(
-        &self,
-        registry: &agent_execution::SharedRegistry,
-        key: &Key,
-        expected: &chat::Request,
-        answer: &Answer,
-        shown: Shown,
-    ) -> Option<Unheard> {
-        let wrote = wrote_since(self.host, registry, key.0, &expected.id, &shown);
-        if let Err(error) = &wrote {
-            tracing::warn!(%error, session = %key.0, "a prompt's session could not be read before answering it");
-        }
-        let why = match wrote {
-            Ok(Since::Nothing) => return None,
-            Ok(Since::Unknown) => Why::Other,
-            Ok(Since::Theirs | Since::TakenBack) | Err(_) => Why::Person,
-        };
-        let offers = self.host.services().prompt_offers();
-        let mut looks = offers.looks();
-        let looked = looks.entry((self.peer, answer.prompt.clone())).or_default();
-        if looked.again.insert(why) {
-            looked.before.get_or_insert(shown);
-            looked.last = None;
-            return Some(Unheard::DecideAgain);
-        }
-        match wrote {
-            Ok(Since::Theirs) => Some(Unheard::Left(Outcome::Deferred, WROTE)),
-            Ok(Since::TakenBack) => Some(Unheard::Left(Outcome::Deferred, TOOK_BACK)),
-            Err(_) => Some(Unheard::Left(Outcome::Failed, UNREAD)),
-            // What nobody is known to have written sends it back only once.
-            Ok(Since::Unknown | Since::Nothing) => None,
         }
     }
 
@@ -685,17 +592,6 @@ impl<'a> Asker<'a> {
         self.record(registry, left);
         Ok(())
     }
-}
-
-/// What became of a yes that something written since stands against.
-enum Unheard {
-    DecideAgain,
-    Left(Outcome, &'static str),
-}
-
-/// Whether `outcome` lets the session go on.
-fn grants(outcome: Outcome) -> bool {
-    matches!(outcome, Outcome::Approved | Outcome::Answered)
 }
 
 fn unanswered(outcome: Outcome, reason: &str) -> Answered {
