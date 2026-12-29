@@ -7,14 +7,14 @@
 
 use super::{
     AUTOMATION_PROVIDERS, COMPACT_HEADER_WIDTH,
-    bot_page::{Fact, fact_row, first_runs_fact, hides_text, permissions_fact, trigger_fact},
+    bot_page::{Fact, first_runs_fact, hides_text, kept_fact_row, permissions_fact, trigger_fact},
     formatting::provider_index,
     page,
 };
 use crate::{
     agent_execution::{Surface, Target},
     automations::{
-        CommandChoice, Definition, PromptScope, REMOVED_SINCE, Request,
+        CommandChoice, Definition, PromptScope, REMOVED_SINCE, Request, SAVED_OTHERWISE,
         share::{OpenProject, Project, Shared},
     },
     design::{self, space},
@@ -24,7 +24,10 @@ use crate::{
     ui_controls::{self, CheckState, button},
 };
 use cosmic::{Element, iced::Length, widget};
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 use uuid::Uuid;
 
 /// The first control of the page, for the keyboard to begin at.
@@ -88,8 +91,19 @@ pub enum Step {
     /// Everything chosen was added, the `first` of the `count` the page added
     /// being the one to go on with.
     Done { first: Uuid, count: usize },
-    /// The person left the page.
-    Close,
+}
+
+/// What the page says of a bot, made once: a file may hold megabytes of it.
+struct Said {
+    name: String,
+    /// Beneath its name.
+    named: &'static str,
+    facts: Vec<Fact>,
+    /// Beneath the choice of its project, before one is chosen and after.
+    asks_project: String,
+    has_project: String,
+    /// Its instructions, if anything hidden in them is written out.
+    instructions: Option<String>,
 }
 
 struct Bot {
@@ -99,24 +113,37 @@ struct Bot {
     id: Uuid,
     chosen: bool,
     place: Option<usize>,
-    /// There is a bot of its name already.
-    named_before: bool,
+    said: Said,
     instructions_open: bool,
     failure: Option<String>,
     saved: bool,
+    /// It was saved, though its answer was lost, and is no longer what this
+    /// page would add.
+    changed_since: bool,
 }
+
+/// The height a bot takes before one was laid out.
+const CARD_ESTIMATE: f32 = 360.0;
 
 pub struct ImportReview {
     bots: Vec<Bot>,
     places: Vec<Place>,
     /// Those still to add, the one asked for now first.
     queue: Vec<usize>,
+    /// The person chose something here.
+    touched: bool,
 }
 
 impl ImportReview {
     /// The review of what a file holds, `taken` being the names of the bots
     /// there are.
-    pub fn new(found: Vec<Found>, places: Vec<Place>, taken: &[&str]) -> Self {
+    pub fn new(found: Vec<Found>, places: Vec<Place>, taken: &[String]) -> Self {
+        let calendar = Calendar::now();
+        let taken: HashSet<_> = taken.iter().map(String::as_str).collect();
+        let mut named: HashMap<_, usize> = HashMap::new();
+        for bot in &found {
+            *named.entry(bot.shared.name.clone()).or_default() += 1;
+        }
         let open: Vec<_> = places.iter().map(|place| place.open.clone()).collect();
         let bots = found
             .into_iter()
@@ -126,20 +153,39 @@ impl ImportReview {
                     .project
                     .as_ref()
                     .and_then(|project| project.find(&open)),
-                named_before: taken.contains(&shared.name.as_str()),
+                said: Said::new(
+                    &shared,
+                    &command,
+                    if taken.contains(shared.name.as_str()) {
+                        "You already have a bot of this name"
+                    } else if named[&shared.name] > 1 {
+                        "Another bot in this file has this name"
+                    } else {
+                        ""
+                    },
+                    places.is_empty(),
+                    &calendar,
+                ),
                 chosen: shared.project.is_none() || !places.is_empty(),
                 shared,
                 command,
                 instructions_open: false,
                 failure: None,
                 saved: false,
+                changed_since: false,
             })
             .collect();
         Self {
             bots,
             places,
             queue: Vec::new(),
+            touched: false,
         }
+    }
+
+    /// Whether the person chose something here, which leaving would lose.
+    pub fn touched(&self) -> bool {
+        self.touched
     }
 
     /// Whether bots are being added, which closing the page would not stop.
@@ -157,10 +203,12 @@ impl ImportReview {
                 for index in can {
                     self.bots[index].chosen = chosen;
                 }
+                self.touched = true;
             }
             Message::Choose(index, chosen) => {
                 if self.choosable().contains(&index) {
                     self.bots[index].chosen = chosen;
+                    self.touched = true;
                 }
             }
             Message::Place(index, place) => self.put(index, place),
@@ -178,7 +226,8 @@ impl ImportReview {
                     return self.next();
                 }
             }
-            Message::Close => return Some(Step::Close),
+            // The pane leaves, asking first where something would be lost.
+            Message::Close => {}
         }
         None
     }
@@ -193,6 +242,7 @@ impl ImportReview {
             return;
         }
         let project = bot.shared.project.clone();
+        self.touched = true;
         for (at, bot) in self.bots.iter_mut().enumerate() {
             if at == index || (bot.place.is_none() && bot.shared.project == project) {
                 bot.place = Some(place);
@@ -209,6 +259,12 @@ impl ImportReview {
         self.queue.remove(0);
         match result {
             Ok(()) => bot.saved = true,
+            // It was saved and the answer lost, and since then the bot, or what
+            // was chosen for it here, has changed.
+            Err(unsaved) if unsaved.why.contains(SAVED_OTHERWISE) => {
+                bot.saved = true;
+                bot.changed_since = true;
+            }
             Err(unsaved) => {
                 if unsaved.why.contains(REMOVED_SINCE) {
                     // It was added and removed since: the next is a new one.
@@ -249,18 +305,8 @@ impl ImportReview {
         let target = bot
             .place
             .map(|place| self.places[place].target.clone())
-            .unwrap_or_else(|| Target {
-                repository: Default::default(),
-                directory: Default::default(),
-                placement: None,
-            });
-        Definition {
-            command: match &bot.command {
-                SavedCommand::Followed(choice) => Some(choice.clone()),
-                SavedCommand::Missing | SavedCommand::Different => None,
-            },
-            ..bot.shared.definition(target)
-        }
+            .unwrap_or_else(nowhere);
+        definition(&bot.shared, &bot.command, target)
     }
 
     /// The bots whose checkbox does something.
@@ -291,16 +337,16 @@ impl ImportReview {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        cosmic::iced::widget::responsive(|size| self.view_in(size.width, &Calendar::now())).into()
+        cosmic::iced::widget::responsive(|size| self.view_in(size.width)).into()
     }
 
-    fn view_in<'a>(&'a self, width: f32, calendar: &Calendar) -> Element<'a, Message> {
+    fn view_in(&self, width: f32) -> Element<'_, Message> {
         let top = if width < COMPACT_HEADER_WIDTH {
             space::M
         } else {
             space::XL
         };
-        let mut content = widget::column::with_capacity(self.bots.len() + 1).spacing(space::L);
+        let mut content = widget::column::with_capacity(2).spacing(space::L);
         let choosable = self.choosable();
         if choosable.len() > 1 {
             let chosen = choosable.iter().filter(|at| self.bots[**at].chosen).count();
@@ -311,9 +357,17 @@ impl ImportReview {
                     .on_toggle_maybe((!self.importing()).then_some(Message::ChooseAll)),
             );
         }
-        for (index, bot) in self.bots.iter().enumerate() {
-            content = content.push(self.card(index, bot, calendar));
-        }
+        let only = match choosable[..] {
+            [index] => Some(index),
+            _ => None,
+        };
+        content = content.push(
+            ui_controls::culled_column((0..self.bots.len() as u64).collect(), move |index| {
+                self.card(index, only == Some(index))
+            })
+            .spacing(space::L)
+            .estimate(CARD_ESTIMATE),
+        );
         let page = widget::scrollable(page::column(content, width, space::L, space::XL))
             .id(widget::Id::new("automations.import"))
             .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
@@ -324,10 +378,10 @@ impl ImportReview {
             .width(Length::Fill);
         widget::column::with_children(vec![
             page::column(self.header(), width, top, 0.0).into(),
-            crate::interaction::overflow_fade_y(
-                crate::interaction::reveal_focus(page),
+            crate::interaction::reveal_focus(crate::interaction::overflow_fade_y(
+                ui_controls::keep_in_place(page),
                 design::base,
-            ),
+            )),
         ])
         .height(Length::Fill)
         .into()
@@ -349,9 +403,18 @@ impl ImportReview {
             import
         })
         .on_press_maybe((!self.importing() && obstacle.is_none()).then_some(Message::Import));
-        if let Some(obstacle) = obstacle.filter(|_| !self.importing()) {
-            import = import.disabled_reason(obstacle);
+        let obstacle = obstacle.filter(|_| !self.importing());
+        if let Some(obstacle) = &obstacle {
+            import = import.disabled_reason(obstacle.clone());
         }
+        let failed = self.which(|bot| bot.failure.is_some()).len();
+        // What holds the import up is said where it is read without pointing
+        // at the button.
+        let says = match obstacle {
+            Some(obstacle) => design::body(obstacle),
+            None if failed > 0 => design::body(format!("{} couldn't be imported", bots(failed))),
+            None => design::description("Each is added paused."),
+        };
         let leave = if self.bots.iter().any(|bot| bot.saved) {
             "Close"
         } else {
@@ -364,7 +427,7 @@ impl ImportReview {
         }
         let title = widget::column::with_children(vec![
             design::display(format!("{} in this file", bots(self.bots.len()))).into(),
-            design::description("Each is added paused.").into(),
+            says.into(),
         ])
         .spacing(design::rhythm::TITLE_TO_DESCRIPTION);
         ui_controls::labeled_controls(title, [leave.into(), import.into()])
@@ -374,52 +437,50 @@ impl ImportReview {
             .into()
     }
 
-    fn card<'a>(&'a self, index: usize, bot: &'a Bot, calendar: &Calendar) -> Element<'a, Message> {
+    /// The bot at `index`, the `only` one there is to choose or one of several.
+    fn card(&self, index: usize, only: bool) -> Element<'_, Message> {
+        let bot = &self.bots[index];
         let free = !self.importing() && !bot.saved;
         let homeless = bot.shared.project.is_some() && self.places.is_empty();
-        let detail = if bot.saved {
+        let detail = if bot.changed_since {
+            "Imported, and changed since"
+        } else if bot.saved {
             "Imported, paused"
         } else if homeless {
             "Open a project to import it into"
-        } else if bot.named_before {
-            "You already have a bot of this name"
         } else {
-            ""
+            bot.said.named
         };
         let mut choose = ui_controls::field::checkbox(bot.chosen)
-            .label(revealed_line(&bot.shared.name))
+            .label(bot.said.name.as_str())
             .break_words()
             .width(Length::Fill)
             .on_toggle_maybe(
                 (free && !homeless).then_some(move |chosen| Message::Choose(index, chosen)),
             );
-        if self.choosable() == [index] {
+        if only {
             choose = choose.id(focus_id());
         }
-        let mut rows: Vec<Setting<'a, Message>> = vec![
+        let mut rows: Vec<Setting<'_, Message>> = vec![
             field("", detail, choose.into())
                 .label_in_control()
                 .error(bot.failure.as_deref()),
         ];
         // What was added is a bot like any other now, with a page of its own.
         if !bot.saved {
-            let definition = self.definition(bot);
-            let facts = facts(bot, &definition, calendar).into_iter();
-            rows.extend(facts.map(|fact| fact_row(fact, Vec::new())));
-            if let Some(project) = &bot.shared.project
-                && !homeless
-            {
+            rows.extend(bot.said.facts.iter().map(kept_fact_row));
+            if bot.shared.project.is_some() && !homeless {
                 let options: Vec<_> = self.places.iter().map(|it| it.label.clone()).collect();
                 let detail = match bot.place {
-                    Some(_) => String::new(),
-                    None => format!("It was in {}", project_in_full(project)),
+                    Some(_) => &bot.said.has_project,
+                    None => &bot.said.asks_project,
                 };
                 let select = ui_controls::field::select(options, bot.place, move |place| {
                     Message::Place(index, place)
                 })
                 .name("Project")
-                .placeholder("Choose a project");
-                rows.push(field("Project", detail, select.into()));
+                .asks("Choose a project");
+                rows.push(field("Project", detail.as_str(), select.into()));
             }
             let open = bot.instructions_open;
             let mut instructions = widget::column::with_capacity(2).spacing(space::XS).push(
@@ -430,8 +491,11 @@ impl ImportReview {
             if open {
                 instructions = instructions.push(
                     design::body(
-                        reveal(&bot.shared.instructions)
-                            .map_or(Cow::Borrowed(bot.shared.instructions.as_str()), Cow::Owned),
+                        bot.said
+                            .instructions
+                            .as_ref()
+                            .unwrap_or(&bot.shared.instructions)
+                            .as_str(),
                     )
                     .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
                     .width(Length::Fill),
@@ -445,8 +509,93 @@ impl ImportReview {
     }
 }
 
-/// What starts `bot`, all it would run, and what it may do.
-fn facts(bot: &Bot, definition: &Definition, calendar: &Calendar) -> Vec<Fact> {
+/// No place at all, as a bot without a project is saved with.
+fn nowhere() -> Target {
+    Target {
+        repository: Default::default(),
+        directory: Default::default(),
+        placement: None,
+    }
+}
+
+fn definition(shared: &Shared, command: &SavedCommand, target: Target) -> Definition {
+    Definition {
+        command: match command {
+            SavedCommand::Followed(choice) => Some(choice.clone()),
+            SavedCommand::Missing | SavedCommand::Different => None,
+        },
+        ..shared.definition(target)
+    }
+}
+
+impl Said {
+    /// What is said of `shared`, which nothing here has yet a place for if
+    /// `homeless`.
+    fn new(
+        shared: &Shared,
+        command: &SavedCommand,
+        named: &'static str,
+        homeless: bool,
+        calendar: &Calendar,
+    ) -> Self {
+        let definition = definition(shared, command, nowhere());
+        let mut facts = facts(shared, command, &definition, calendar);
+        let worktrees = |without: &str| {
+            let scopes: Vec<_> = definition
+                .all_triggers()
+                .filter(|when| when.stewards())
+                .map(|when| when.scope())
+                .collect();
+            if scopes.is_empty() {
+                return None;
+            }
+            let own = if scopes.contains(&Some(PromptScope::Everywhere)) {
+                ", or in its own project's folder"
+            } else {
+                ""
+            };
+            Some(format!(
+                "Runs in each item's worktree. One without a worktree runs in {without}{own}"
+            ))
+        };
+        let has_project = worktrees("this project's folder").unwrap_or_default();
+        let mut asks_project = String::new();
+        match &shared.project {
+            None => facts.push(Fact::new(
+                "Project",
+                "No project",
+                worktrees("a folder of its own")
+                    .unwrap_or_else(|| "Its runs share a folder of their own".into()),
+            )),
+            Some(project) if homeless => {
+                facts.push(Fact::new("Project", project_in_full(project), ""));
+            }
+            Some(project) => {
+                asks_project = format!("It was in {}", project_in_full(project));
+                if !has_project.is_empty() {
+                    asks_project.push_str(". ");
+                    asks_project.push_str(&has_project);
+                }
+            }
+        }
+        Self {
+            name: revealed_line(&shared.name).into_owned(),
+            named,
+            facts,
+            asks_project,
+            has_project,
+            instructions: reveal(&shared.instructions),
+        }
+    }
+}
+
+/// What starts a bot, all it would run, and what it may do.
+fn facts(
+    shared: &Shared,
+    saved: &SavedCommand,
+    definition: &Definition,
+    calendar: &Calendar,
+) -> Vec<Fact> {
     let agent = &definition.agent;
     // Each trigger has a place of its own, so that no line of a command can
     // pass for another.
@@ -490,12 +639,12 @@ fn facts(bot: &Bot, definition: &Definition, calendar: &Calendar) -> Vec<Fact> {
     facts.push(Fact::new("Agent", runs_on, ""));
     facts.push(permissions_fact(definition));
     facts.push(Fact::new("Each run", definition.each_run(), ""));
-    if let Some(command) = &bot.shared.command {
+    if let Some(command) = &shared.command {
         let name = revealed_line(&command.name);
         facts.push(Fact::new(
             "Command",
             name.clone(),
-            match &bot.command {
+            match saved {
                 SavedCommand::Followed(_) => "It follows your saved command of this name.",
                 SavedCommand::Different => {
                     "Yours says something else, so it keeps the instructions below."
@@ -510,15 +659,14 @@ fn facts(bot: &Bot, definition: &Definition, calendar: &Calendar) -> Vec<Fact> {
                 .map(|input| Fact::new("Its input", revealed_line(input), "")),
         );
     }
-    if hides_something(bot, definition) {
+    if hides_something(shared, definition) {
         facts.push(Fact::new("Note", hidden_text::NOTE, "").written());
     }
     facts
 }
 
-/// Whether anything shown of `bot` had to be written out.
-fn hides_something(bot: &Bot, definition: &Definition) -> bool {
-    let shared = &bot.shared;
+/// Whether anything shown of `shared` had to be written out.
+fn hides_something(shared: &Shared, definition: &Definition) -> bool {
     let agent = &definition.agent;
     let (command, project) = (shared.command.as_ref(), shared.project.as_ref());
     let lines = [

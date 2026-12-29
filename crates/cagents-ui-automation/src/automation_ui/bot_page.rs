@@ -67,10 +67,37 @@ pub(super) fn fact_row<'a, Message: Clone + 'static>(
     fact: Fact,
     controls: Vec<Element<'a, Message>>,
 ) -> Setting<'a, Message> {
+    row_of(
+        fact.name,
+        fact.value.into(),
+        fact.detail.into(),
+        fact.written,
+        controls,
+    )
+}
+
+/// `fact` as a row of a card, for a page that keeps what it says.
+pub(super) fn kept_fact_row<Message: Clone + 'static>(fact: &Fact) -> Setting<'_, Message> {
+    row_of(
+        fact.name,
+        fact.value.as_str().into(),
+        fact.detail.as_str().into(),
+        fact.written,
+        Vec::new(),
+    )
+}
+
+fn row_of<'a, Message: Clone + 'static>(
+    name: &'static str,
+    value: Cow<'a, str>,
+    detail: Cow<'a, str>,
+    written: bool,
+    controls: Vec<Element<'a, Message>>,
+) -> Setting<'a, Message> {
     // A command can go on without a place to break, and nothing of it may run
     // past the edge.
-    let value = crate::design::body(fact.value).wrapping(Wrapping::WordOrGlyph);
-    let value: Element<'a, Message> = if fact.written {
+    let value = crate::design::body(value).wrapping(Wrapping::WordOrGlyph);
+    let value: Element<'a, Message> = if written {
         value.width(Length::Fill).into()
     } else {
         value.into()
@@ -83,8 +110,8 @@ pub(super) fn fact_row<'a, Message: Clone + 'static>(
             .align_y(Alignment::Center)
             .into()
     };
-    let row = field(fact.name, fact.detail, value);
-    if fact.written { row.stacked() } else { row }
+    let row = field(name, detail, value);
+    if written { row.stacked() } else { row }
 }
 
 /// The command `definition` runs before each run, all of it.

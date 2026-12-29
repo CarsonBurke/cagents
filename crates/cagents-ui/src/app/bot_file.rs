@@ -12,14 +12,14 @@ use crate::{
         self, Found, Message as Review, Place, SavedCommand, Step, Unsaved,
     },
     automations::{
-        MAX_HISTORY_PAGE, Request, Response,
+        MAX_HISTORY_PAGE, Request, Response, Summary,
         share::{self, OpenProject, Shared},
     },
     commands,
     hidden_text::shown_line,
 };
 use cosmic::dialog::file_chooser::{self, FileFilter};
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use uuid::Uuid;
 
 const UNEXPECTED: &str = "The background service sent an unexpected reply.";
@@ -77,6 +77,8 @@ fn refusal(what: &str, why: String) -> TransientNotice {
 pub struct Read {
     found: Vec<Found>,
     places: Vec<Place>,
+    /// The names of the bots there are.
+    taken: Vec<String>,
 }
 
 /// A project open here, as the window knows it.
@@ -153,6 +155,27 @@ struct Written {
     left_out: Vec<(String, String)>,
 }
 
+/// The whole list, of which the window may have read only the start.
+fn every_bot(
+    mut ask: impl FnMut(Request) -> Result<Response, String>,
+) -> Result<Vec<Summary>, String> {
+    let mut bots: Vec<Summary> = Vec::new();
+    loop {
+        let Response::Listed(page) = ask(Request::List {
+            after: bots.last().map(|bot| bot.id),
+            limit: MAX_HISTORY_PAGE,
+        })?
+        else {
+            return Err(UNEXPECTED.into());
+        };
+        let full = page.len() >= MAX_HISTORY_PAGE;
+        bots.extend(page);
+        if !full {
+            return Ok(bots);
+        }
+    }
+}
+
 fn write(ids: Option<Vec<Uuid>>, open: &[Open]) -> Result<Written, String> {
     let context = transport::Context::capture();
     let scoped = context.is_scoped();
@@ -165,24 +188,7 @@ fn write(ids: Option<Vec<Uuid>>, open: &[Open]) -> Result<Written, String> {
     };
     let ids = match ids {
         Some(ids) => ids,
-        // The window may not have read the whole list.
-        None => {
-            let mut ids: Vec<Uuid> = Vec::new();
-            loop {
-                let Response::Listed(page) = ask(Request::List {
-                    after: ids.last().copied(),
-                    limit: MAX_HISTORY_PAGE,
-                })?
-                else {
-                    return Err(UNEXPECTED.into());
-                };
-                let full = page.len() >= MAX_HISTORY_PAGE;
-                ids.extend(page.into_iter().map(|bot| bot.id));
-                if !full {
-                    break ids;
-                }
-            }
-        }
+        None => every_bot(&mut ask)?.into_iter().map(|bot| bot.id).collect(),
     };
     if ids.len() > share::MAX_AUTOMATIONS {
         return Err(format!(
@@ -236,6 +242,33 @@ fn reasons(left_out: &[(String, String)]) -> String {
     lines.join("\n")
 }
 
+/// Writes `text` to the file at `path`, which is as it was if that fails.
+fn replace(path: &Path, text: &[u8]) -> std::io::Result<()> {
+    // One reached by a link is the file it leads to.
+    let path = &match std::fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) => return Err(error),
+    };
+    let folder = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let permissions = match std::fs::metadata(path) {
+        Ok(existing) => Some(existing.permissions()),
+        Err(_) => None,
+    };
+    let mut beside = tempfile::Builder::new()
+        .prefix(".bots-")
+        // As any new file is made, less what the person's umask keeps back.
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
+        .tempfile_in(folder)?;
+    beside.write_all(text)?;
+    if let Some(permissions) = permissions {
+        beside.as_file().set_permissions(permissions)?;
+    }
+    beside.as_file().sync_all()?;
+    beside.persist(path)?;
+    Ok(())
+}
+
 async fn export(ids: Option<Vec<Uuid>>, open: Vec<Open>) -> Result<Option<Exported>, String> {
     // Before a file is picked, so that none is for nothing.
     let written = away(move || write(ids, &open)).await?;
@@ -254,7 +287,7 @@ async fn export(ids: Option<Vec<Uuid>>, open: Vec<Open>) -> Result<Option<Export
         Err(error) => return Err(error.to_string()),
     };
     let to = file.clone();
-    away(move || std::fs::write(to, written.text).map_err(|error| error.to_string())).await?;
+    away(move || replace(&to, written.text.as_bytes()).map_err(|error| error.to_string())).await?;
     Ok(Some(Exported {
         file,
         count: written.count,
@@ -314,6 +347,14 @@ fn saved_command(
 
 fn read(path: &Path, open: Vec<Open>) -> Result<Read, String> {
     let file = read_file(path)?;
+    let activity = Activity::ViewAutomations;
+    let context = transport::Context::capture();
+    let scoped = context.is_scoped();
+    let mut list = context.connect(activity)?;
+    let bots = every_bot(|request| {
+        list.request_with_visibility(request)
+            .map_err(|error| message(error, activity, scoped))
+    })?;
     let mut found = Vec::with_capacity(file.len());
     let mut service = None;
     for shared in file {
@@ -334,6 +375,7 @@ fn read(path: &Path, open: Vec<Open>) -> Result<Read, String> {
     Ok(Read {
         places: places(open),
         found,
+        taken: bots.into_iter().map(|bot| bot.name).collect(),
     })
 }
 
@@ -445,8 +487,25 @@ impl Cagents {
         if self.automation_ui.importing() {
             return self.open_utility_card(CardKind::Automations);
         }
+        self.update_automation_ui(crate::automation_ui::Action::PickImport)
+    }
+
+    /// Asks for the file, nothing unsaved being in the way.
+    pub(super) fn pick_import(&mut self) -> Task<Message> {
         let open = self.projects_for_bots();
         cosmic::task::future(async move { Message::BotsRead(import(open).await) })
+    }
+
+    /// Whether a file being reviewed keeps a form from opening, having said so.
+    pub(super) fn import_is_in_the_way(&mut self) -> bool {
+        if self.automation_ui.import_makes_way() {
+            return false;
+        }
+        self.say_of_bot_file(TransientNotice::warning(
+            Raised::Asked,
+            "Finish or cancel the import first.",
+        ));
+        true
     }
 
     pub(super) fn bots_read(&mut self, result: Result<Option<Read>, String>) -> Task<Message> {
@@ -454,7 +513,8 @@ impl Cagents {
             Ok(None) => Task::none(),
             Ok(Some(read)) => {
                 let open = self.open_automations();
-                self.automation_ui.review_import(read.found, read.places);
+                self.automation_ui
+                    .review_import(read.found, read.places, &read.taken);
                 self.resolve_notice(NoticeKey::BotFile);
                 if self.modal_is_open() {
                     return open;
@@ -487,10 +547,6 @@ impl Cagents {
                     id, saved,
                 )))
             }),
-            Some(Step::Close) => {
-                self.automation_ui.close_import();
-                Task::none()
-            }
             Some(Step::Done { first, count }) => {
                 self.automation_ui.close_import();
                 self.say_of_bot_file(TransientNotice::success(
@@ -535,6 +591,24 @@ mod tests {
     }
 
     #[test]
+    fn an_export_that_fails_leaves_the_file_there_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let (file, link) = (folder.path().join("a.json"), folder.path().join("b.json"));
+        replace(&file, b"first").unwrap();
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        replace(&link, b"second").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        // A folder isn't one to replace, and nothing is left beside it.
+        assert!(replace(folder.path(), b"third").is_err());
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn what_was_said_of_one_file_goes_once_the_next_is_read() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         drop(app.bots_read(Err("cagents didn't export this file".into())));
@@ -546,13 +620,14 @@ mod tests {
         let read = Read {
             found: Vec::new(),
             places: Vec::new(),
+            taken: Vec::new(),
         };
         drop(app.bots_read(Ok(Some(read))));
         assert!(app.status.is_none());
         assert_eq!(app.automation_ui.title(), "Import bots");
         // Nothing else of the bots is what shows, and it is again once left.
         assert!(app.focused_bots_page().is_none());
-        drop(app.review_import(Review::Close));
+        drop(app.update_automation_ui(crate::automation_ui::Action::Import(Review::Close)));
         assert_eq!(
             app.focused_bots_page(),
             Some(crate::sidebar::BotsPage::History)

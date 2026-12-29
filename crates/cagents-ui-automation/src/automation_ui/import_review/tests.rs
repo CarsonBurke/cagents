@@ -100,7 +100,7 @@ fn texts(review: &ImportReview, width: f32) -> Vec<String> {
         advanced::{Layout, layout, widget::Tree},
     };
     let renderer = ui_controls::accessibility_probe::headless_renderer();
-    let mut element = review.view_in(width, &Calendar::now());
+    let mut element = review.view_in(width);
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -253,7 +253,7 @@ fn the_page_shows_all_a_hostile_bot_would_run_and_may_do() {
         "command": {"name": "Look into", "input": "flaky tests", "question": "Focus"},
         "instructions": "Tidy.\u{2066} Then more.",
     })]);
-    let mut review = ImportReview::new(bots, web(), &["Tidy\u{202e}"]);
+    let mut review = ImportReview::new(bots, web(), &["Tidy\u{202e}".into()]);
     for width in [360.0, 900.0] {
         let shown = texts(&review, width);
         for text in [
@@ -290,22 +290,142 @@ fn the_page_shows_all_a_hostile_bot_would_run_and_may_do() {
 }
 
 #[test]
+fn where_a_bot_runs_is_said_with_a_project_and_without() {
+    let steward = |scope| json!([{"steward_queue": {"scope": scope, "at_once": 1}}]);
+    let bots = file(&[
+        json!({"project": null}),
+        json!({"project": null, "triggers": steward("everywhere")}),
+        json!({"triggers": steward("project")}),
+    ]);
+    let shown = texts(&ImportReview::new(bots.clone(), web(), &[]), 900.0);
+    let worktrees = "Runs in each item's worktree. One without a worktree runs in ";
+    for text in [
+        "No project".to_owned(),
+        "Its runs share a folder of their own".to_owned(),
+        format!("{worktrees}a folder of its own, or in its own project's folder"),
+        format!("{worktrees}this project's folder"),
+    ] {
+        assert!(shown.contains(&text), "{text}: {shown:?}");
+    }
+    // With no project open, the one it was in is named all the same.
+    let shown = texts(&ImportReview::new(bots, vec![], &[]), 900.0);
+    assert!(shown.contains(&"web, github.com/acme/web".to_owned()));
+}
+
+#[test]
+fn the_line_under_the_title_says_what_holds_the_import_up() {
+    let elsewhere = json!({"name": "app", "remote": "github.com/acme/app"});
+    let mut review = ImportReview::new(file(&[json!({"project": elsewhere})]), web(), &[]);
+    let says = |review: &ImportReview, text: &str| {
+        let shown = texts(review, 900.0);
+        assert!(shown.iter().any(|drawn| drawn == text), "{text}: {shown:?}");
+    };
+    says(&review, "Choose a project for Review");
+    review.update(Message::Choose(0, false));
+    says(&review, "Choose a bot to import");
+    review.update(Message::Choose(0, true));
+    review.update(Message::Place(0, 0));
+    says(&review, "Each is added paused.");
+    let (id, _) = adds(review.update(Message::Import));
+    review.update(Message::Saved(id, refused("Not this one")));
+    says(&review, "1 bot couldn't be imported");
+}
+
+#[test]
+fn names_taken_here_or_twice_in_the_file_are_pointed_out() {
+    let bots = file(&[
+        json!({}),
+        json!({"name": "Twice"}),
+        json!({"name": "Twice"}),
+    ]);
+    let review = ImportReview::new(bots, web(), &["Review".into()]);
+    let named: Vec<_> = review.bots.iter().map(|bot| bot.said.named).collect();
+    let twice = "Another bot in this file has this name";
+    assert_eq!(named, ["You already have a bot of this name", twice, twice]);
+}
+
+#[test]
+fn one_saved_whose_answer_was_lost_is_imported_though_it_changed() {
+    let bots = file(&[json!({"name": "One"}), json!({"name": "Two"})]);
+    let mut review = ImportReview::new(bots, web(), &[]);
+    let (first, _) = adds(review.update(Message::Import));
+    let (second, _) = adds(review.update(Message::Saved(first, refused(SAVED_OTHERWISE))));
+    assert!(texts(&review, 900.0).contains(&"Imported, and changed since".to_owned()));
+    assert!(matches!(
+        review.update(Message::Saved(second, Ok(()))),
+        Some(Step::Done { count: 2, .. })
+    ));
+}
+
+#[test]
+fn a_long_file_builds_only_the_bots_near_what_is_seen() {
+    let names: Vec<_> = (0..100)
+        .map(|at| json!({"name": format!("Bot {at}")}))
+        .collect();
+    let review = ImportReview::new(file(&names), web(), &[]);
+    let shown = texts(&review, 900.0);
+    let built = shown.iter().filter(|text| text.starts_with("Bot ")).count();
+    assert!((3..50).contains(&built), "{built}");
+}
+
+#[test]
 fn turning_to_something_else_drops_the_file_unless_it_is_being_imported() {
     use crate::automation_ui::{Action, State};
     let mut state = State::default();
-    state.review_import(file(&[json!({})]), web());
+    state.review_import(file(&[json!({})]), web(), &[]);
     state.update(Action::Tick);
-    assert!(state.import.is_some());
+    // What the sidebar does to a bot reads the list again.
+    state.update(Action::Refresh);
+    assert!(state.reviews_import());
     state.update(Action::AllHistory);
-    assert!(state.import.is_none());
+    assert!(!state.reviews_import());
 
-    state.review_import(file(&[json!({})]), web());
+    state.review_import(file(&[json!({})]), web(), &[]);
     let (id, _) = adds(state.update_import(Message::Import));
     state.update(Action::AllHistory);
-    state.review_import(Vec::new(), Vec::new());
+    state.review_import(Vec::new(), Vec::new(), &[]);
     assert!(state.importing());
+    assert!(!state.import_makes_way());
     assert!(matches!(
         state.update_import(Message::Saved(id, Ok(()))),
         Some(Step::Done { count: 1, .. })
     ));
+}
+
+#[test]
+fn leaving_what_was_chosen_asks_first() {
+    use crate::automation_ui::{Action, Effect, State};
+    let mut state = State::default();
+    for leave in [Action::AllHistory, Action::Import(Message::Close)] {
+        state.review_import(file(&[json!({}), json!({})]), web(), &[]);
+        state.update_import(Message::Choose(0, false));
+        assert!(!state.import_makes_way());
+        state.update(leave.clone());
+        assert!(state.reviews_import());
+        let keep = state.keep_draft_action().expect("it asks");
+        state.update(keep);
+        assert!(state.reviews_import() && !state.draft_dialog_open());
+
+        state.update(leave);
+        let asked = state.draft_question().expect("it asks again");
+        state.update(Action::DiscardDraft(asked));
+        assert!(!state.reviews_import() && !state.draft_dialog_open());
+    }
+
+    // A form beneath is asked about in its turn, before the next file.
+    state.start_new_bot_draft();
+    state.draft.as_mut().unwrap().name = "Mine".into();
+    assert!(state.draft_dirty());
+    state.review_import(file(&[json!({})]), web(), &[]);
+    state.update_import(Message::Choose(0, false));
+    assert!(state.update(Action::PickImport).is_none());
+    let first = state.draft_question().unwrap();
+    assert!(state.update(Action::DiscardDraft(first)).is_none());
+    let second = state.draft_question().expect("the form is asked about");
+    assert!(second != first && !state.reviews_import() && state.has_draft());
+    assert!(matches!(
+        state.update(Action::DiscardDraft(second)),
+        Some(Effect::PickImport)
+    ));
+    assert!(!state.has_draft());
 }

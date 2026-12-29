@@ -330,6 +330,7 @@ pub(super) fn view_inner<'a>(
         content = content.push(
             widget::container(bots::bot_mode_header(
                 &model.bots,
+                &model.bot_list.read,
                 &state.nav,
                 compact,
                 modal_open,

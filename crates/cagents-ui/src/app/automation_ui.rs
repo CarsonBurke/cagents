@@ -692,6 +692,9 @@ impl Cagents {
     pub(super) fn open_new_bot(&mut self) -> Task<Message> {
         self.automation_ui.leave_commands();
         let open = self.open_utility_card(CardKind::Automations);
+        if self.import_is_in_the_way() {
+            return open;
+        }
         self.refresh_automation_labels();
         self.refresh_automation_choices();
         if !self.automation_ui.has_unsaved_draft() {
@@ -944,9 +947,15 @@ impl Cagents {
             let close = self.apply_automation_ui(Action::Menu(false), None, None);
             return Task::batch([close, self.export_bots(Some(vec![id]))]);
         }
-        if let Action::Import(message) = action {
-            return self.review_import(message);
-        }
+        // Leaving the page is asked about where leaving a form is.
+        let action = match action {
+            Action::Import(message)
+                if message != crate::automation_ui::import_review::Message::Close =>
+            {
+                return self.review_import(message);
+            }
+            action => action,
+        };
         if let Action::OpenPromptSession(session) = action {
             return self.open_session_link(session.to_string());
         }
@@ -1091,6 +1100,7 @@ impl Cagents {
             },
             _ => None,
         };
+        let was_question = self.automation_ui.draft_question();
         let effect = self.automation_ui.update(action);
         let reads_command = self.read_automation_command();
         if let Some(selected) = self.automation_ui.selected_automation() {
@@ -1147,7 +1157,9 @@ impl Cagents {
                     .map(cosmic::Action::App),
                 None => Task::none(),
             },
-            None if !was_draft_dialog
+            // One answered may lead to another, which begins at its own
+            // harmless answer.
+            None if self.automation_ui.draft_question() != was_question
                 && self.automation_ui.draft_dialog_open()
                 && !self.modal_covers(ModalLayer::AutomationDraft) =>
             {
@@ -1164,6 +1176,7 @@ impl Cagents {
                     .map(cosmic::Action::App)
             }
             None => Task::none(),
+            Some(Effect::PickImport) => self.pick_import(),
             Some(Effect::EnterMenu(content)) => crate::ui_controls::enter_popover(content),
             Some(Effect::ReturnFocus(opener)) => crate::ui_controls::return_focus(opener),
             Some(Effect::ReadRun(run)) => {
@@ -1261,7 +1274,10 @@ impl Cagents {
             }
         };
         if restores_draft_dialog_focus {
-            let focus = if self.modal_is_open() || !self.automation_ui.has_draft() {
+            let focus = if !self.modal_is_open() && self.automation_ui.reviews_import() {
+                iced::widget::operation::focus(crate::automation_ui::import_review::focus_id())
+                    .map(cosmic::Action::App)
+            } else if self.modal_is_open() || !self.automation_ui.has_draft() {
                 self.focus_after_dialog()
             } else {
                 // Automations may have been opened along with the question,

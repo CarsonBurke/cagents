@@ -210,6 +210,9 @@ pub enum Action {
     New,
     /// Writes this one to a file the person picks.
     Export(Uuid),
+    /// Has the person pick a file of bots to import, once they have said what
+    /// becomes of what they haven't saved.
+    PickImport,
     /// What is done on the page of a file being imported.
     Import(import_review::Message),
     Select(Uuid),
@@ -367,6 +370,8 @@ pub enum Effect {
     EnterMenu(widget::Id),
     /// Puts the keyboard back on what opened the menu just closed.
     ReturnFocus(widget::Id),
+    /// Asks for the file to import; see [`Action::PickImport`].
+    PickImport,
 }
 
 /// Run history can reopen a retained chat or a live terminal.
@@ -2529,17 +2534,18 @@ impl State {
     }
     /// Shows what a file holds, for the person to say what to import. One
     /// being imported stays.
+    /// `taken` are the names of the bots there are.
     pub fn review_import(
         &mut self,
         found: Vec<import_review::Found>,
         places: Vec<import_review::Place>,
+        taken: &[String],
     ) {
         if self.importing() {
             return;
         }
         self.leave_commands();
-        let taken: Vec<_> = self.rows.iter().map(|row| row.name.as_str()).collect();
-        self.import = Some(import_review::ImportReview::new(found, places, &taken));
+        self.import = Some(import_review::ImportReview::new(found, places, taken));
     }
 
     pub fn update_import(
@@ -2554,6 +2560,15 @@ impl State {
         if !self.importing() {
             self.import = None;
         }
+    }
+
+    /// Leaves the file being reviewed if nothing was chosen there, and says
+    /// whether it is out of the way.
+    pub fn import_makes_way(&mut self) -> bool {
+        if self.import.as_ref().is_some_and(|import| !import.touched()) {
+            self.close_import();
+        }
+        !self.reviews_import()
     }
 
     /// Whether the page of a file's bots shows, over whatever else is open.
@@ -2611,6 +2626,10 @@ impl State {
             .as_ref()
             .map(|confirmation| (confirmation.generation, Question::RemoveAutomation))
     }
+    /// Which question of unsaved changes is open, each having its own number.
+    pub fn draft_question(&self) -> Option<u64> {
+        self.discard_draft.as_ref().map(|held| held.generation)
+    }
     pub fn draft_dialog_open(&self) -> bool {
         self.discard_draft.is_some()
     }
@@ -2621,19 +2640,34 @@ impl State {
     }
     pub fn draft_dialog(&self) -> Option<Element<'_, Action>> {
         let generation = self.discard_draft.as_ref()?.generation;
+        let (title, lost, keep, discard) = if self.reviews_import() {
+            (
+                "Leave this import?",
+                "What you chose for its bots will be lost.",
+                "Keep reviewing",
+                "Leave",
+            )
+        } else {
+            (
+                "Discard automation changes?",
+                "Your unsaved changes will be lost.",
+                "Keep editing",
+                "Discard changes",
+            )
+        };
         Some(crate::question::confirmation_surface(
             crate::question::Question::DiscardAutomationDraft,
             widget::column::with_children(vec![
-                crate::design::title("Discard automation changes?").into(),
-                crate::design::body("Your unsaved changes will be lost.").into(),
+                crate::design::title(title).into(),
+                crate::design::body(lost).into(),
             ])
             .spacing(space::M),
             widget::row::with_children(vec![
-                crate::ui_controls::button::secondary("Keep editing")
+                crate::ui_controls::button::secondary(keep)
                     .id(draft_dialog_keep_id())
                     .on_press(Action::KeepDraft(generation))
                     .into(),
-                crate::ui_controls::button::destructive("Discard changes")
+                crate::ui_controls::button::destructive(discard)
                     .id(draft_dialog_discard_id())
                     .on_press(Action::DiscardDraft(generation))
                     .into(),
@@ -3835,9 +3869,23 @@ impl State {
         if !action.background() {
             self.returning = None;
             self.menu_open = None;
-            // Whatever else the person turns to takes the place of a file they
-            // haven't imported.
-            self.close_import();
+        }
+        // Whatever else the person turns to takes the place of a file they
+        // haven't imported, once they agree to lose what they chose there.
+        // Reading again, or picking another file, leaves it for now.
+        if self.reviews_import()
+            && self.discard_draft.is_none()
+            && !action.background()
+            && !matches!(action, Action::Refresh)
+        {
+            let touched = self.import.as_ref().is_some_and(|import| import.touched());
+            if touched && !self.importing() {
+                self.hold_back(action);
+                return None;
+            }
+            if !matches!(action, Action::PickImport) {
+                self.close_import();
+            }
         }
         // The open automation's runs are the last of its reads, whether it
         // was opened, refreshed or polled.
@@ -3934,6 +3982,16 @@ impl State {
             self.rest();
         }
         effect
+    }
+
+    /// Asks whether to lose what isn't saved, and does `action` once told to.
+    fn hold_back(&mut self, action: Action) {
+        self.discard_generation = self.discard_generation.wrapping_add(1);
+        self.discard_draft = Some(HeldBack {
+            generation: self.discard_generation,
+            action,
+            asks: None,
+        });
     }
 
     /// Reads, once the open automation's own reads are done, why the system
@@ -4176,6 +4234,13 @@ impl State {
         if self.discard_draft.is_some() && !action.background() && !action.answers_draft_dialog() {
             return None;
         }
+        if matches!(action, Action::PickImport) {
+            if self.draft_dirty() {
+                self.hold_back(action);
+                return None;
+            }
+            return Some(Effect::PickImport);
+        }
         // The sidebar shows the list, whatever the pane is on.
         if matches!(action, Action::More | Action::ReadList) {
             if self
@@ -4209,7 +4274,12 @@ impl State {
             }
             let held = self.discard_draft.take().expect("checked draft intent");
             if matches!(action, Action::DiscardDraft(_)) {
-                self.draft = None;
+                // A form beneath the import is asked about in its turn.
+                if self.reviews_import() {
+                    self.import = None;
+                } else {
+                    self.draft = None;
+                }
                 let effect = self.apply(held.action);
                 if let Some((id, asks)) = held.asks {
                     self.do_once_read(id, asks.action, asks.seen);
@@ -4997,12 +5067,7 @@ impl State {
                 | Action::RestoreDefault
         ) && self.draft_dirty()
         {
-            self.discard_generation = self.discard_generation.wrapping_add(1);
-            self.discard_draft = Some(HeldBack {
-                generation: self.discard_generation,
-                action,
-                asks: None,
-            });
+            self.hold_back(action);
             return None;
         }
         // Reading more context or moving an editor cursor is not an

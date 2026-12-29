@@ -602,6 +602,7 @@ pub fn bots_search_toggle_focus_id() -> Id {
 /// finds, or all of them, listed yet or not.
 fn export_shown(
     bots: &[SidebarBot],
+    read: &BotListRead,
     nav: &NavigationListState,
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
@@ -622,7 +623,11 @@ fn export_shown(
         (Some(shown), label)
     };
     let nothing = if bots.is_empty() {
-        Some("There are no bots to export")
+        Some(match read {
+            BotListRead::Loading => "The bots are still being read",
+            BotListRead::Failed(_) => "The bots couldn't be read",
+            BotListRead::Loaded => "There are no bots to export",
+        })
     } else {
         shown
             .as_ref()
@@ -642,6 +647,7 @@ fn export_shown(
 /// Header for the main sidebar when switched into Bot Mode.
 pub(super) fn bot_mode_header(
     bots: &[SidebarBot],
+    read: &BotListRead,
     nav: &NavigationListState,
     compact: bool,
     modal_open: bool,
@@ -707,7 +713,7 @@ pub(super) fn bot_mode_header(
             gated(SidebarAction::Bots(BotsAction::Import), modal_open),
             stable_id("bots.import"),
         ),
-        export_shown(bots, nav, modal_open),
+        export_shown(bots, read, nav, modal_open),
         new,
     ])
     .align_y(Alignment::Center)
