@@ -910,7 +910,7 @@ impl Cagents {
     /// is focused, so a project with no channel open yet still has one.
     pub(super) fn editor_worktree(&self) -> Option<ActiveWorktreeKey> {
         self.scoped_directory()
-            .and_then(|directory| self.sidebar_model.worktree_holding(&directory))
+            .and_then(|directory| self.listed_checkout_holding(&directory))
             .or_else(|| self.sidebar_state.active_worktree().cloned())
             .or_else(|| match self.sidebar_model.projects.as_slice() {
                 [project] => project.main_key(),

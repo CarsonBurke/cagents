@@ -1619,7 +1619,7 @@ fn known_roots_resolve_once_and_again_when_a_row_lists_one() {
         alias.join("deleted"),
     ]);
     let mut index = WorktreePathIndex::default();
-    let mut projects = Vec::new();
+    let mut projects = SharedRevisioned::new(Vec::new());
     let _ = index.refresh(&known, &projects);
     known.resolve_new(&index);
     let roots = known.canonical.roots.clone();
@@ -1980,7 +1980,7 @@ fn worktree_path_index_is_kept_until_its_roots_or_rows_change() {
     let (folder, repository) = (ProjectId::new(), ProjectId::new());
     let (folder_row, shared_row, nested_row) =
         (WorktreeId::new(), WorktreeId::new(), WorktreeId::new());
-    let mut projects = vec![
+    let mut projects = SharedRevisioned::new(vec![
         SidebarProject::new(
             folder,
             RepositoryId::new(),
@@ -1998,7 +1998,7 @@ fn worktree_path_index_is_kept_until_its_roots_or_rows_change() {
             vec![row(shared_row, "/root"), row(nested_row, "/root/nested")],
             vec![],
         ),
-    ];
+    ]);
     let folder_key = projects[0].folder_key().unwrap();
     let mut known = KnownWorktreeRoots::from_iter([PathBuf::from("/known")]);
     let mut index = WorktreePathIndex::default();
@@ -2166,23 +2166,182 @@ fn a_single_lookup_finds_the_nearest_known_or_listed_root() {
         vec![row("/repo/nested/listed"), row("/gone/deep")],
         vec![],
     )];
-    for (directory, root) in [
-        ("/repo/src", Some("/repo")),
-        ("/repo/nested/src", Some("/repo/nested")),
-        ("/repo/nested/listed/src", Some("/repo/nested/listed")),
-        ("/gone/deep/src", Some("/gone/deep")),
-        ("/gone/deep/checkout/src", Some("/gone/deep/checkout")),
-        ("/repo-fix/src", None),
-    ] {
-        let directory = Path::new(directory);
-        let root = root.map(Path::new);
-        assert_eq!(app.nearest_worktree_root(directory), root, "{directory:?}");
-        assert_eq!(
-            app.lazy_worktree_roots().resolve(directory),
-            root,
-            "{directory:?}"
-        );
+    // Before the rows are indexed, then after.
+    for _ in 0..2 {
+        for (directory, root) in [
+            ("/repo/src", Some("/repo")),
+            ("/repo/nested/src", Some("/repo/nested")),
+            ("/repo/nested/listed/src", Some("/repo/nested/listed")),
+            ("/gone/deep/src", Some("/gone/deep")),
+            ("/gone/deep/checkout/src", Some("/gone/deep/checkout")),
+            ("/repo-fix/src", None),
+        ] {
+            let directory = Path::new(directory);
+            let root = root.map(Path::new);
+            assert_eq!(app.nearest_worktree_root(directory), root, "{directory:?}");
+            assert_eq!(
+                app.lazy_worktree_roots().resolve(directory),
+                root,
+                "{directory:?}"
+            );
+        }
+        app.refresh_worktree_paths();
     }
+}
+
+/// Looking a directory's ancestors up names the worktree and project that
+/// comparing it with every one of them does, whether the rows are indexed,
+/// changed since, or only moved.
+#[test]
+fn a_directory_is_placed_as_comparing_every_worktree_places_it() {
+    let row = |path: &str| SidebarWorktree::from_durable(WorktreeId::new(), path.into(), None);
+    let project = |repository: &str, rows: Vec<SidebarWorktree>| {
+        SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            repository.into(),
+            repository.into(),
+            rows,
+            Vec::new(),
+        )
+    };
+    let mut relocated = project("/moved/git-dir", vec![row("/main"), row("/main/feature")]);
+    relocated.primary = Some("/main".into());
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    *app.sidebar_model.projects = vec![
+        project(
+            "/repo/.git",
+            vec![row("/repo"), row("/repo/.worktrees/a"), row("/shared")],
+        ),
+        relocated,
+        project(
+            "/other/.git",
+            vec![row("/repo/.worktrees/a/nested"), row("/shared")],
+        ),
+        project("/notes", Vec::new()).with_kind(ProjectKind::Folder),
+        // A folder inside a checkout, and one another project has a row at.
+        project("/repo/docs", Vec::new()).with_kind(ProjectKind::Folder),
+        project("/main/feature", Vec::new()).with_kind(ProjectKind::Folder),
+    ];
+    let indexed = |app: &Cagents| {
+        app.worktree_paths
+            .describes(&app.known_worktree_roots, &app.sidebar_model.projects)
+    };
+    // Each directory's worktree, then its project, then the worktree or
+    // folder an editor opens on.
+    let expected = [
+        ("/repo/src", "/repo", "/repo/.git", "/repo"),
+        (
+            "/repo/.worktrees/a/src",
+            "/repo/.worktrees/a",
+            "/repo/.git",
+            "/repo/.worktrees/a",
+        ),
+        (
+            "/repo/.worktrees/a/nested",
+            "/repo/.worktrees/a/nested",
+            "/other/.git",
+            "/repo/.worktrees/a/nested",
+        ),
+        ("/repo/.git/hooks", "/repo", "/repo/.git", "/repo"),
+        ("/repo/docs/today.md", "/repo", "/repo/docs", "/repo/docs"),
+        // Two projects list it, and the last has it.
+        ("/shared/src", "/shared", "/other/.git", "/shared"),
+        // The key of a project whose main checkout is elsewhere is no
+        // worktree, but panes started there are still that project's.
+        ("/moved/git-dir/src", "", "/moved/git-dir", ""),
+        ("/main/src", "/main", "/moved/git-dir", "/main"),
+        (
+            "/main/feature/src",
+            "/main/feature",
+            "/main/feature",
+            "/main/feature",
+        ),
+        ("/other/src", "", "/other/.git", ""),
+        ("/notes/today.md", "", "/notes", "/notes"),
+        // A prefix of a name is not a parent.
+        ("/repository", "", "", ""),
+        ("relative/src", "", "", ""),
+    ];
+    let check = |app: &Cagents| {
+        for (directory, worktree, project, checkout) in expected {
+            let directory = Path::new(directory);
+            let some = |path: &'static str| (!path.is_empty()).then(|| Path::new(path));
+            let listed = app.listed_worktree_holding(directory);
+            assert_eq!(
+                listed.map(|(_, worktree)| worktree.path.as_path()),
+                some(worktree),
+                "{directory:?}"
+            );
+            assert_eq!(
+                app.project_holding(directory)
+                    .map(|project| project.repository.as_path()),
+                some(project),
+                "{directory:?}"
+            );
+            assert_eq!(
+                app.listed_checkout_holding(directory)
+                    .map(|key| key.canonical_path)
+                    .as_deref(),
+                some(checkout),
+                "{directory:?}"
+            );
+        }
+        // One project's own worktrees, though another's is nearer.
+        let first = app
+            .sidebar_model
+            .projects
+            .iter()
+            .find(|project| project.repository == Path::new("/repo/.git"))
+            .unwrap()
+            .id;
+        for (directory, worktree) in [
+            ("/shared/src", Some("/shared")),
+            ("/repo/.worktrees/a/nested", Some("/repo/.worktrees/a")),
+            ("/main/src", None),
+        ] {
+            let (owner, held) = (
+                app.worktree_holding(Some(first), Path::new(directory)),
+                app.project_worktree_holding(first, Path::new(directory)),
+            );
+            assert!(owner.is_none_or(|(project, _)| project.id == first));
+            assert_eq!(
+                held.map(|worktree| worktree.path.as_path()),
+                worktree.map(Path::new),
+                "{directory}"
+            );
+        }
+    };
+    assert!(!indexed(&app));
+    check(&app);
+    app.refresh_worktree_paths();
+    assert!(indexed(&app));
+    check(&app);
+    let opened = app
+        .listed_checkout_holding(Path::new("/main/feature/src"))
+        .unwrap();
+    assert_eq!(
+        opened.project_id, app.sidebar_model.projects[5].id,
+        "of a row and a folder at one path, the later project's"
+    );
+    // No row moved among its own project's, so the index still holds.
+    app.sidebar_model
+        .projects
+        .insert(0, project("/empty/.git", Vec::new()));
+    assert!(indexed(&app));
+    check(&app);
+
+    // A row that went is gone at once.
+    app.sidebar_model.projects[1].worktrees.remove(1);
+    assert!(!indexed(&app));
+    let parent = |app: &Cagents| {
+        app.listed_worktree_holding(Path::new("/repo/.worktrees/a/src"))
+            .map(|(_, worktree)| worktree.path.clone())
+    };
+    assert_eq!(parent(&app).as_deref(), Some(Path::new("/repo")));
+    app.refresh_worktree_paths();
+    assert!(indexed(&app));
+    assert_eq!(parent(&app).as_deref(), Some(Path::new("/repo")));
 }
 
 #[test]

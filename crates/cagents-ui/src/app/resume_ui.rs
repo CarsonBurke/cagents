@@ -1369,12 +1369,9 @@ impl Cagents {
     /// the worktree within it. `None` outside every open project.
     fn resume_scope(&self, directory: &Path) -> Option<Scope> {
         let (project_name, roots) = self.project_roots(directory)?;
-        let project = self.resume_project(directory)?;
-        let worktree = project
-            .worktrees
-            .iter()
-            .filter(|worktree| directory.starts_with(&worktree.path))
-            .max_by_key(|worktree| worktree.path.components().count())
+        let project = self.project_holding(directory)?;
+        let worktree = self
+            .project_worktree_holding(project.id, directory)
             .map(|worktree| WorktreeScope {
                 label: worktree
                     .branch
@@ -1436,14 +1433,10 @@ impl Cagents {
     /// the branch it was on or the worktree it ran in; or its folder's name
     /// outside every open project.
     fn resume_place(&self, directory: &Path, branch: Option<&str>) -> String {
-        let Some(project) = self.resume_project(directory) else {
+        let Some(project) = self.project_holding(directory) else {
             return folder_name(directory);
         };
-        let worktree = project
-            .worktrees
-            .iter()
-            .filter(|worktree| directory.starts_with(&worktree.path))
-            .max_by_key(|worktree| worktree.path.components().count());
+        let worktree = self.project_worktree_holding(project.id, directory);
         // A worktree that was removed is no longer listed, but its
         // directory still says which one it was.
         let removed = directory
@@ -1466,15 +1459,6 @@ impl Cagents {
             Some(label) => format!("{name} › {label}"),
             None => name.clone(),
         }
-    }
-
-    /// The open project `directory` belongs to.
-    fn resume_project(&self, directory: &Path) -> Option<&sidebar::SidebarProject> {
-        let (id, _, _) = self.project_for_directory(directory)?;
-        self.sidebar_model
-            .projects
-            .iter()
-            .find(|project| project.id == id)
     }
 
     /// Opens the picker from `card`'s composer, narrowed to its project and

@@ -24549,10 +24549,9 @@ fn member_drag_scrolls_only_toward_the_lists_own_edges() {
     );
 }
 
-/// A path names the deepest listed worktree holding it, so one nested in
-/// another's checkout wins, and a folder project holds its own files.
+/// The main checkout stands for a Git project, the folder for a folder.
 #[test]
-fn worktree_holding_names_the_deepest_listed_worktree_or_folder() {
+fn a_project_is_named_by_its_main_checkout_or_its_folder() {
     let repo = ProjectId::new();
     let feature = WorktreeId::new();
     let folder = ProjectId::new();
@@ -24582,21 +24581,6 @@ fn worktree_holding_names_the_deepest_listed_worktree_or_folder() {
             notes,
         ],
     );
-    let held = |path: &str| model.worktree_holding(Path::new(path));
-    let nested = held("/repo/.worktrees/feature/src/lib.rs").unwrap();
-    assert_eq!((nested.project_id, nested.worktree_id), (repo, feature));
-    assert_eq!(
-        held("/repo/src").unwrap().canonical_path,
-        PathBuf::from("/repo")
-    );
-    assert_eq!(held("/notes/today.md").unwrap().project_id, folder);
-    assert!(
-        held("/repository").is_none(),
-        "a prefix of a name is not a parent"
-    );
-    assert!(held("/elsewhere").is_none());
-
-    // The main checkout stands for a Git project, the folder for a folder.
     let main = model.project(repo).unwrap().main_key().unwrap();
     assert_eq!(main.canonical_path, PathBuf::from("/repo"));
     assert_ne!(main.worktree_id, feature);

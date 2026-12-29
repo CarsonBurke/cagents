@@ -481,19 +481,8 @@ impl Cagents {
             let card = channel.focused.or_else(|| channel.cards.first().copied())?;
             worktree_ui::card_directory(self.card_state(card)?)
         })?;
-        let worktrees = || {
-            self.sidebar_model
-                .projects
-                .iter()
-                .flat_map(|project| &project.worktrees)
-        };
-        let root = worktree_ui::worktree_root(
-            directory,
-            worktrees().map(|worktree| worktree.path.as_path()),
-        )?;
-        worktrees()
-            .find(|worktree| worktree.path == root)
-            .map(sidebar::SidebarWorktree::label)
+        self.listed_worktree_holding(directory)
+            .map(|(_, worktree)| worktree.label())
     }
 
     /// Scrolls the switcher's list just far enough to show the selected row.

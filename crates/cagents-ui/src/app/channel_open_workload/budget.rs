@@ -51,22 +51,22 @@ impl Budget {
 /// between runs. Raise one only in a change that says what the person gets for
 /// it; lower it when a change makes its scene cheaper, so that the gain stays.
 const BUDGETS: &[Budget] = &[
-    Budget::of("open a long chat for the first time", 451.0, 66.6),
-    Budget::of("switch between two long chats", 128.0, 100.5),
-    Budget::of("a frame in which nothing changed", 10.0, 10.0),
-    Budget::of("type a key, nothing else at work", 10.3, 10.0),
-    Budget::of("save a message being written", 11.2, 10.0),
-    Budget::of("one of three visible chats says more", 23.7, 11.3),
-    Budget::of("a hidden chat says more", 10.3, 10.0),
-    Budget::of("a hidden chat starts and stops working", 188.0, 50.0),
-    Budget::of("type a key while twenty chats answer", 49.3, 14.2),
-    Budget::of("an agent in another channel changes", 31.0, 21.0),
-    Budget::of("the pointer moves down a sidebar row", 21.1, 11.0),
-    Budget::of("the wheel turns a notch in a long chat", 32.2, 21.4),
-    Budget::of("a chat starts and stops beside scheduled ones", 217.0, 63.5),
-    Budget::of("open the resume picker on 2,000 chats", 29_450.0, 6_660.0),
-    Budget::of("type a key in the resume picker", 5_863.0, 2_916.0),
-    Budget::of("type a key in a new chat", 16.0, 15.7),
+    Budget::of("open a long chat for the first time", 344.5, 64.6),
+    Budget::of("switch between two long chats", 122.0, 98.5),
+    Budget::of("a frame in which nothing changed", 3.6, 3.6),
+    Budget::of("type a key, nothing else at work", 3.9, 3.6),
+    Budget::of("save a message being written", 4.9, 3.6),
+    Budget::of("one of three visible chats says more", 11.1, 4.9),
+    Budget::of("a hidden chat says more", 4.0, 3.7),
+    Budget::of("a hidden chat starts and stops working", 175.6, 50.2),
+    Budget::of("type a key while twenty chats answer", 30.2, 7.9),
+    Budget::of("an agent in another channel changes", 23.7, 20.0),
+    Budget::of("the pointer moves down a sidebar row", 8.4, 4.7),
+    Budget::of("scroll a long chat up and down again", 30.5, 15.0),
+    Budget::of("a chat starts and stops beside scheduled ones", 205.2, 64.1),
+    Budget::of("open the resume picker on 2,000 chats", 20_362.0, 4_345.0),
+    Budget::of("type a key in the resume picker", 5_850.0, 2_916.0),
+    Budget::of("type a key in a new chat", 4.4, 4.1),
 ];
 
 /// How far over its budget a scene may run: hash seeds and allocation differ
@@ -400,6 +400,17 @@ impl Answering {
         );
     }
 
+    /// The chat says more while it is hidden, which its connection doesn't tell
+    /// the window again before the window has taken note.
+    fn say_more_hidden(&self, window: &mut Window) {
+        assert!(self.handle.observe_output_for_test());
+        window.update(self.wake(chat::client::Wake::Observed));
+        assert!(
+            !self.handle.take_observed(),
+            "the window took note that the chat said more"
+        );
+    }
+
     /// The chat takes a turn, from its start to its end. The connection begins
     /// idle.
     fn take_turn(&self, window: &mut Window) {
@@ -593,8 +604,7 @@ fn the_window_stays_within_its_budget() {
         "a hidden chat says more",
         |_, _| {},
         |window, round| {
-            let chat = &chats[SIDE_BY_SIDE + round % (BUSY - SIDE_BY_SIDE)];
-            window.update(chat.wake(chat::client::Wake::Observed));
+            chats[SIDE_BY_SIDE + round % (BUSY - SIDE_BY_SIDE)].say_more_hidden(window);
             window.settle();
         },
     ));
@@ -607,14 +617,13 @@ fn the_window_stays_within_its_budget() {
         "type a key while twenty chats answer",
         |_, _| {},
         |window, _| {
-            for (index, chat) in chats[..BUSY].iter_mut().enumerate() {
-                let wake = if index < SIDE_BY_SIDE {
-                    chat.publish();
-                    chat::client::Wake::Changed
-                } else {
-                    chat::client::Wake::Observed
-                };
-                window.update(chat.wake(wake));
+            let (shown, hidden) = chats[..BUSY].split_at_mut(SIDE_BY_SIDE);
+            for chat in shown {
+                chat.publish();
+                window.update(chat.wake(chat::client::Wake::Changed));
+            }
+            for chat in hidden {
+                chat.say_more_hidden(window);
             }
             key(window);
             for chat in &chats[..SIDE_BY_SIDE] {
@@ -668,21 +677,23 @@ fn the_window_stays_within_its_budget() {
         |window, round| moved(window, channel_rows[round].center()),
     ));
     results.push(window.scene(
-        "the wheel turns a notch in a long chat",
+        "scroll a long chat up and down again",
         |window, _| moved(window, iced::Point::new(800.0, 400.0)),
-        |window, round| {
-            let y = if round % 2 == 0 { 120.0 } else { -120.0 };
-            let delta = iced::mouse::ScrollDelta::Pixels { x: 0.0, y };
-            let event = iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta });
+        |window, _| {
             let places = |window: &Window| {
                 chats[..SIDE_BY_SIDE]
                     .iter()
                     .map(|chat| chat_ui::reading_offset_for_test(&window.app, chat.target.card))
                     .collect::<Vec<_>>()
             };
-            let before = places(window);
-            window.event(event);
-            assert_ne!(places(window), before, "the transcript scrolled");
+            for y in [120.0, -120.0] {
+                let before = places(window);
+                let delta = iced::mouse::ScrollDelta::Pixels { x: 0.0, y };
+                window.event(iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                    delta,
+                }));
+                assert_ne!(places(window), before, "the transcript scrolled");
+            }
         },
     ));
 

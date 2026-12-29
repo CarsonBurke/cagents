@@ -10272,6 +10272,28 @@ pub(super) fn alt_tab_test_app() -> (Cagents, crate::model::ChannelId) {
     (app, channel)
 }
 
+/// A channel says which branch it works on: its own checkout's, or else that
+/// of the worktree its focused pane runs in.
+#[test]
+fn the_switcher_names_the_branch_each_channel_works_on() {
+    let (mut app, channel) = alt_tab_test_app();
+    let place = |app: &mut Cagents| {
+        app.cycle_right();
+        let rows = &app.chrome_ui.workspace_switcher_rows;
+        let row = rows
+            .iter()
+            .find(|row| row.destination == WorkspaceDestination::Channel(channel));
+        let place = row.unwrap().place.clone();
+        app.cancel_workspace_preview();
+        place
+    };
+    assert_eq!(place(&mut app), "project · main");
+    let durable = Arc::make_mut(&mut app.durable);
+    let pinned = durable.channels.iter_mut().find(|row| row.id == channel);
+    pinned.unwrap().checkout = Some("/repo/feature/crates".into());
+    assert_eq!(place(&mut app), "project · feature");
+}
+
 /// Committing a switcher choice is navigation, saved within
 /// [`NAVIGATION_SAVE_DELAY`] like a sidebar click rather than at once on
 /// the UI thread, and the deferred save carries the visit order.

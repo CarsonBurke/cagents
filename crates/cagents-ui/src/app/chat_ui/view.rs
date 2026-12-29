@@ -4124,13 +4124,12 @@ impl Cagents {
                 .get(&card)
                 .and_then(|chrome| chrome.works_in.clone()),
             branch: self
-                .sidebar_model
-                .projects
-                .iter()
-                .flat_map(|project| project.worktrees.iter())
-                .filter(|worktree| directory.starts_with(&worktree.path))
-                .max_by_key(|worktree| worktree.path.components().count())
-                .and_then(|worktree| worktree.branch.clone()),
+                .settings
+                .composer_status_bar
+                .branch
+                .then(|| self.listed_worktree_holding(directory))
+                .flatten()
+                .and_then(|(_, worktree)| worktree.branch.clone()),
         }
     }
 

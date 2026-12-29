@@ -1678,6 +1678,18 @@ impl ClientHandle {
         activity.observe(generation, state, None)
     }
 
+    /// Records that a hidden conversation said more, as the reader thread
+    /// would, and says whether it would have woken the surface.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn observe_output_for_test(&self) -> bool {
+        self.inner
+            .observed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .observe_current()
+    }
+
     /// Whether the handle has asked its daemon to keep the snapshot current.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
