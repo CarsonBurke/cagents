@@ -1380,7 +1380,7 @@ impl Cagents {
                 if !self.can_open_in_automations() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Close any open dialog and finish any open edit, then find this automation in Automations.",
+                        "Close any open dialog and finish any open edit, then find this bot under Bots.",
                     ));
                     return self.activate_main_window(None);
                 }
@@ -1692,7 +1692,7 @@ impl Cagents {
                 if !self.can_open_in_automations() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Close any open dialog and finish any open edit, then open this run from its history in Automations.",
+                        "Close any open dialog and finish any open edit, then open this run from Run history under Bots.",
                     ));
                     return self.activate_main_window(None);
                 }

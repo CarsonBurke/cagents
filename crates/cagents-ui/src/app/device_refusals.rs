@@ -222,7 +222,6 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         // are left out of it.
         | A::Refresh
         | A::OpenSettings
-        | A::OpenAutomations
         | A::EnterBotMode
         | A::ExitBotMode
         | A::ToggleBotsSection
@@ -231,6 +230,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::TogglePinBot { .. }
         | A::NewBot
         | A::AddBuiltinBot(_)
+        | A::Bots(_)
         | A::NextDecision
         | A::NextFailed
         | A::SetWorktreePanel { .. }

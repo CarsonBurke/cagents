@@ -3077,7 +3077,7 @@ pub(super) fn disk_comparison_view<'a>(
                 .into(),
         ));
         let canvas = Element::new(DiffHorizontalContent {
-            content: crate::interaction::keyed_column(children, viewport_width),
+            content: crate::interaction::keyed_column(children, 0.0, viewport_width),
             width: Length::Fixed(size.width + overflow),
             content_width: viewport_width,
             offset: -horizontal,
@@ -4537,7 +4537,7 @@ pub(super) fn diff_model_view_with_review<'a, R: DiffReviewHost>(
                     .height(crate::design::SCROLLBAR_GUTTER)
                     .into(),
             ));
-            let column = crate::interaction::keyed_column(children, viewport_width);
+            let column = crate::interaction::keyed_column(children, 0.0, viewport_width);
             let content = if let Some(ctx) = context {
                 Element::new(DiffAnnotationMeasure {
                     content: column,

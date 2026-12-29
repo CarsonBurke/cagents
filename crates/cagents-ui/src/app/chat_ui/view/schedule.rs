@@ -1117,12 +1117,12 @@ impl Runtime {
             // every automation is.
             children.push((
                 key(b"elsewhere"),
-                crate::ui_controls::list_row(None, "More in Automations")
+                crate::ui_controls::list_row(None, "More under Bots")
                     .icon_element(crate::ui_controls::passive_icon(
                         Icon::ChevronRight,
                         design::COMPACT_ICON_SIZE,
                     ))
-                    .name("More related automations, opens Automations")
+                    .name("More related bots, opens Bots")
                     .id(card_control_id(
                         self.target.card,
                         AUTOMATIONS_ELSEWHERE_CONTROL,
@@ -1164,7 +1164,7 @@ impl Runtime {
         if let Some(last) = automation.last_state {
             about.push(format!("Last run: {}", last_run(last)));
         }
-        about.push("Opens in Automations".to_owned());
+        about.push("Opens under Bots".to_owned());
         let shown = crate::hidden_text::shown_line(&automation.name);
         let title = crate::interaction::tooltip(
             Element::from(crate::ui_controls::fade_text(shown.clone())),
@@ -1175,7 +1175,7 @@ impl Runtime {
             state.full.clone(),
         );
         let name = format!(
-            "{shown}, automation, {}, {}, opens in Automations",
+            "{shown}, bot, {}, {}, opens under Bots",
             lower_first(relation),
             lower_first(&state.full),
         );
@@ -1209,11 +1209,7 @@ pub(in crate::app::chat_ui) const AUTOMATIONS_ELSEWHERE_CONTROL: &str =
     "chat-automations-elsewhere";
 
 fn automations_noun(count: usize) -> &'static str {
-    if count == 1 {
-        "automation"
-    } else {
-        "automations"
-    }
+    if count == 1 { "bot" } else { "bots" }
 }
 
 /// The control ID of an automation's row in the Scheduled section.
@@ -2280,10 +2276,7 @@ mod tests {
             runtime.lists_schedule(now),
             "an automation alone shows the section"
         );
-        assert_eq!(
-            runtime.scheduled_listed(now),
-            (3, "3 automations".to_owned())
-        );
+        assert_eq!(runtime.scheduled_listed(now), (3, "3 bots".to_owned()));
         assert!(runtime.lists_automation_due());
         assert!(
             runtime.schedule_stop_all(now).is_none(),
@@ -2300,10 +2293,10 @@ mod tests {
         };
         let nightly = name(0);
         assert!(
-            nightly.starts_with("Nightly triage, automation, asked for in this chat, runs "),
+            nightly.starts_with("Nightly triage, bot, asked for in this chat, runs "),
             "{nightly}"
         );
-        assert!(nightly.ends_with(", opens in Automations"), "{nightly}");
+        assert!(nightly.ends_with(", opens under Bots"), "{nightly}");
         assert!(
             name(1).contains(", runs in this channel, paused,"),
             "{}",
@@ -2335,10 +2328,7 @@ mod tests {
         let id = automation_row_control(runtime.activity.automations[0].id);
         let buttons = mounted(&runtime, now);
         let (_, name) = buttons.iter().find(|(control, _)| *control == id).unwrap();
-        assert!(
-            name.starts_with(r"Deploy\u{202e}kcehc, automation, "),
-            "{name}"
-        );
+        assert!(name.starts_with(r"Deploy\u{202e}kcehc, bot, "), "{name}");
     }
 
     /// A held run says how it stands, and one that is over leaves the row to
@@ -2372,8 +2362,8 @@ mod tests {
                 .find(|(control, _)| *control == id)
                 .unwrap();
             let name = name
-                .strip_prefix("Nightly triage, automation, runs in this chat, ")
-                .and_then(|name| name.strip_suffix(", opens in Automations"))
+                .strip_prefix("Nightly triage, bot, runs in this chat, ")
+                .and_then(|name| name.strip_suffix(", opens under Bots"))
                 .unwrap()
                 .to_owned();
             (name, due)
@@ -2405,7 +2395,7 @@ mod tests {
         );
     }
     /// A channel's many automations wait behind one row, past the first
-    /// few, and those the daemon left out are found in Automations; a
+    /// few, and those the daemon left out are found under Bots; a
     /// paused one says so before why it could not run.
     #[test]
     fn many_related_automations_fold_behind_one_row() {
@@ -2443,7 +2433,7 @@ mod tests {
         let shown = buttons.iter().find(|(control, _)| *control == more);
         assert_eq!(
             shown.map(|(_, name)| name.as_str()),
-            Some("Show 2 more automations")
+            Some("Show 2 more bots")
         );
         assert!(!buttons.iter().any(|(control, _)| *control == elsewhere));
         assert!(
@@ -2459,7 +2449,7 @@ mod tests {
         assert!(!buttons.iter().any(|(control, _)| *control == more));
         assert!(
             buttons.iter().any(|(control, _)| *control == elsewhere),
-            "the rest are in Automations"
+            "the rest are under Bots"
         );
     }
 }

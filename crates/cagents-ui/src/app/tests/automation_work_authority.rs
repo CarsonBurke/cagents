@@ -297,7 +297,7 @@ fn exercise_app(role: &str) {
                 if scoped {
                     assert_eq!(
                         result.as_ref().as_ref().unwrap_err(),
-                        "This window's agent session isn't allowed to view automations.",
+                        "This window's agent session isn't allowed to view bots.",
                         "Automation explains which task this window cannot perform"
                     );
                 } else {

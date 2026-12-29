@@ -59,7 +59,10 @@ mod attention_inputs;
 mod bots;
 #[cfg(test)]
 use bots::bot_initials;
-pub use bots::{bot_chip, bot_search_focus_id, bots_heading_focus_id, bots_more_focus_id};
+pub use bots::{
+    bot_chip, bot_row_focus_id, bot_search_focus_id, bots_back_focus_id, bots_heading_focus_id,
+    bots_more_focus_id, bots_search_toggle_focus_id,
+};
 
 mod members;
 pub use members::{
@@ -308,7 +311,7 @@ pub struct BotWarning {
 }
 
 /// One bot presented in the sidebar's Bots section or in Bot Mode.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SidebarBot {
     pub id: uuid::Uuid,
     pub revision: u64,
@@ -320,9 +323,77 @@ pub struct SidebarBot {
     pub unread: usize,
     pub warning: Option<BotWarning>,
     pub trigger_summary: String,
-    pub trigger_count: usize,
+    /// Where it runs, how its last run went and what starts it, for its tip.
+    pub facts: String,
+    /// What its row says at its end.
+    pub end: Option<crate::bot::End>,
+    /// The states a search finds it by.
+    pub states: Vec<String>,
+    pub offers: crate::bot::Offers,
     pub builtin_key: Option<String>,
     pub selected: bool,
+}
+
+/// What the list of bots says beside its rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotList {
+    /// Whether it was read, however its last read went.
+    pub loaded: bool,
+    /// Why it couldn't be read the last time.
+    pub failure: Option<String>,
+    /// Whether the daemon has more than are loaded.
+    pub more: bool,
+    /// Why more of them couldn't be loaded.
+    pub more_failure: Option<String>,
+    /// Whether the rest are being loaded, for a search to go on in.
+    pub reads_rest: bool,
+    /// Bots that agents asked for, waiting for the person.
+    pub requests: Vec<BotRequest>,
+    /// Saved commands that agents asked for, waiting for the person.
+    pub command_requests: usize,
+    /// Whether a project is open for a built-in bot to run in.
+    pub takes_builtins: bool,
+    /// Which of the pages every bot shares is focused.
+    pub page: Option<BotsPage>,
+}
+
+impl BotList {
+    /// Whether every bot is loaded, so that one not listed isn't there.
+    fn complete(&self) -> bool {
+        self.loaded && !self.more
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotRequest {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub place: String,
+}
+
+/// A page about no bot in particular.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotsPage {
+    History,
+    Commands,
+}
+
+/// What is done in Bot Mode, and with a bot from its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotsAction {
+    /// Does `action` with the bot as it was drawn, at `revision`.
+    Do {
+        id: uuid::Uuid,
+        revision: u64,
+        action: crate::bot::BotAction,
+    },
+    /// Shows what an agent asked for, to approve or refuse.
+    Review(uuid::Uuid),
+    More,
+    Retry,
+    Open(BotsPage),
+    /// Shows or hides the filter, which clears it.
+    ToggleSearch,
 }
 
 impl SidebarBot {
@@ -355,6 +426,7 @@ pub struct SidebarModel {
     /// Daemon-owned bots shown in the Bots section above Projects (pinned)
     /// and in full when the sidebar switches to Bot Mode.
     pub bots: SharedRevisioned<Vec<SidebarBot>>,
+    pub bot_list: BotList,
     /// Revisioned and `Arc`-backed so the navigation list can snapshot and
     /// recognize an unchanged project list in O(1) on every frame.
     pub projects: SharedRevisioned<Vec<SidebarProject>>,
@@ -573,6 +645,7 @@ impl SidebarModel {
             mode,
             data_state: SidebarDataState::Ready,
             bots: SharedRevisioned::default(),
+            bot_list: BotList::default(),
             projects: projects.into(),
             unavailable_projects: SharedRevisioned::default(),
             other_folders: SharedRevisioned::default(),
@@ -605,6 +678,7 @@ impl SidebarModel {
             mode,
             data_state: SidebarDataState::Error(message.into()),
             bots: SharedRevisioned::default(),
+            bot_list: BotList::default(),
             projects: SharedRevisioned::default(),
             unavailable_projects: SharedRevisioned::default(),
             other_folders: SharedRevisioned::default(),
@@ -3928,6 +4002,7 @@ struct NavigationListState {
     bots_collapsed: bool,
     /// Filter query inside Bot Mode.
     bot_query: String,
+    bot_search_open: bool,
     collapsed_projects: BTreeSet<ProjectId>,
     sidebar_worktrees: crate::settings::SidebarWorktrees,
     worktree_display_overrides: BTreeMap<ProjectId, crate::settings::SidebarWorktrees>,
@@ -4881,6 +4956,7 @@ pub enum SidebarAction {
     ToggleBotsSection,
     /// Filters bots and triggers while in Bot Mode.
     BotSearchChanged(String),
+    Bots(BotsAction),
     /// Starts creating a new bot.
     NewBot,
     /// Adds a built-in bot template by key.
@@ -4976,7 +5052,6 @@ pub enum SidebarAction {
         worktree: Option<PathBuf>,
     },
     OpenSettings,
-    OpenAutomations,
 
     OpenCommit {
         key: ActiveWorktreeKey,

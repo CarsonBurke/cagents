@@ -87,7 +87,7 @@ impl Cagents {
                 .candidates_ui
                 .page()
                 .map(crate::candidates_ui::Page::id),
-            automations: self.automation_ui.shown().without_search(),
+            automations: self.automation_ui.shown(),
             commands: self.commands.pane.shown(),
         })
     }

@@ -562,7 +562,7 @@ fn exercise_app() {
                 if scoped {
                     assert_eq!(
                         result.as_ref().as_ref().unwrap_err(),
-                        "This window's agent session isn't allowed to view automation requests."
+                        "This window's agent session isn't allowed to view requests for new bots."
                     );
                 } else {
                     assert_eq!(
@@ -576,7 +576,7 @@ fn exercise_app() {
                 if scoped {
                     assert_eq!(
                         result.as_ref().as_ref().unwrap_err(),
-                        "This window's agent session isn't allowed to approve or decline automation requests."
+                        "This window's agent session isn't allowed to approve or decline requests for new bots."
                     );
                 } else {
                     assert_ne!(
@@ -612,7 +612,7 @@ fn exercise_app() {
             assert_eq!(
                 app.automation_approval.error.as_deref(),
                 Some(
-                    "This window's agent session isn't allowed to approve or decline automation requests."
+                    "This window's agent session isn't allowed to approve or decline requests for new bots."
                 )
             );
         } else {
@@ -801,7 +801,7 @@ fn exercise_cache(role: &str) {
         if scoped {
             assert_eq!(
                 result.as_ref().as_ref().unwrap_err(),
-                "This window's agent session isn't allowed to view automation requests."
+                "This window's agent session isn't allowed to view requests for new bots."
             );
         } else {
             assert_eq!(

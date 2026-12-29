@@ -75,7 +75,6 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::MaximizeWindow
         | SidebarAction::WindowMenu
         | SidebarAction::OpenSettings
-        | SidebarAction::OpenAutomations
         | SidebarAction::EnterBotMode
         | SidebarAction::ExitBotMode
         | SidebarAction::ToggleBotsSection
@@ -84,6 +83,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::TogglePinBot { .. }
         | SidebarAction::NewBot
         | SidebarAction::AddBuiltinBot(_)
+        | SidebarAction::Bots(_)
         | SidebarAction::NextDecision
         | SidebarAction::NextFailed
         | SidebarAction::OpenRepositoryPicker

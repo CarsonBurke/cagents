@@ -12968,6 +12968,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     mode,
                     data_state: data_state.clone(),
                     bots: SharedRevisioned::default(),
+                    bot_list: BotList::default(),
                     projects: projects.into(),
                     unavailable_projects: SharedRevisioned::default(),
                     other_folders: other_folders.into(),
@@ -25689,9 +25690,7 @@ fn bots_section_renders_pinned_bots_and_switches_into_bot_mode() {
             unread: 0,
             warning: None,
             trigger_summary: "Trigger: wacli-ai".into(),
-            trigger_count: 1,
-            builtin_key: None,
-            selected: false,
+            ..Default::default()
         },
         SidebarBot {
             id: unpinned_id,
@@ -25704,9 +25703,7 @@ fn bots_section_renders_pinned_bots_and_switches_into_bot_mode() {
             unread: 1,
             warning: None,
             trigger_summary: "Daily at 09:00".into(),
-            trigger_count: 1,
-            builtin_key: None,
-            selected: false,
+            ..Default::default()
         },
     ]);
     let mut state = SidebarState::default();
@@ -25756,23 +25753,6 @@ fn bots_section_renders_pinned_bots_and_switches_into_bot_mode() {
             && bot_mode_text.iter().any(|t| t == "More bots"),
         "{bot_mode_text:?}"
     );
-
-    let names = accessible_names(
-        &headless_renderer(),
-        view(
-            &model,
-            &state,
-            SidebarMode::Expanded,
-            DEFAULT_EXPANDED_WIDTH,
-            false,
-        ),
-    );
-    for name in [
-        "Unpin WhatsApp Bot from sidebar",
-        "Pin Nightly Triage to sidebar",
-    ] {
-        assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
-    }
 
     // Filtering in Bot Mode narrows by bot name and trigger summary.
     state.apply(&SidebarAction::BotSearchChanged("wacli".into()));
@@ -25833,9 +25813,7 @@ fn a_bot_whose_last_run_failed_is_marked_as_a_failed_agent_is() {
         unread: 0,
         warning: None,
         trigger_summary: "Daily at 09:00".into(),
-        trigger_count: 1,
-        builtin_key: None,
-        selected: false,
+        ..Default::default()
     };
     for (failed, news) in [
         (true, rail::News::Agent(AttentionState::Failed)),
@@ -25864,9 +25842,7 @@ fn normal_sidebar_search_filters_bots_and_hides_section_when_zero_match() {
             unread: 0,
             warning: None,
             trigger_summary: "Trigger: wacli-ai".into(),
-            trigger_count: 1,
-            builtin_key: None,
-            selected: false,
+            ..Default::default()
         },
         SidebarBot {
             id: uuid::Uuid::from_u128(21),
@@ -25879,9 +25855,7 @@ fn normal_sidebar_search_filters_bots_and_hides_section_when_zero_match() {
             unread: 0,
             warning: None,
             trigger_summary: "Daily at 09:00".into(),
-            trigger_count: 1,
-            builtin_key: None,
-            selected: false,
+            ..Default::default()
         },
     ]);
     let mut state = SidebarState::default();
@@ -25924,29 +25898,489 @@ fn normal_sidebar_search_filters_bots_and_hides_section_when_zero_match() {
 }
 
 #[test]
-fn compact_rail_bot_mode_exposes_run_history_and_commands() {
-    let model = SidebarModel::ready(SidebarMode::Compact, vec![project()]);
+fn bot_mode_leads_to_run_history_and_commands_at_either_width() {
+    let mut model = SidebarModel::ready(SidebarMode::Compact, vec![project()]);
+    model.bot_list.command_requests = 2;
     let mut state = SidebarState::default();
     state.apply(&SidebarAction::EnterBotMode);
 
-    let names = accessible_names(
-        &headless_renderer(),
-        view(&model, &state, SidebarMode::Compact, COMPACT_WIDTH, false),
+    for (mode, width) in [
+        (SidebarMode::Compact, COMPACT_WIDTH),
+        (SidebarMode::Expanded, DEFAULT_EXPANDED_WIDTH),
+    ] {
+        let names = accessible_names(
+            &headless_renderer(),
+            view(&model, &state, mode, width, false),
+        );
+        for name in ["Run history", "Commands, 2 waiting for approval"] {
+            assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+        }
+    }
+}
+
+fn paused_bot() -> SidebarBot {
+    use crate::bot::End;
+    SidebarBot {
+        id: uuid::Uuid::from_u128(40),
+        name: "Weekly digest".into(),
+        end: Some(End::Paused),
+        states: vec!["Paused".into()],
+        facts: "~/project · Paused · Every day at 09:00".into(),
+        ..SidebarBot::default()
+    }
+}
+
+/// Bot Mode, expanded, with `bots` and `list`.
+fn bot_mode(bots: Vec<SidebarBot>, list: BotList) -> (SidebarModel, SidebarState) {
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    model.set_bots(bots);
+    model.bot_list = list;
+    let mut state = SidebarState::default();
+    state.apply(&SidebarAction::EnterBotMode);
+    (model, state)
+}
+
+fn bot_mode_texts(model: &SidebarModel, state: &SidebarState) -> Vec<String> {
+    drawn_texts(
+        view(
+            model,
+            state,
+            SidebarMode::Expanded,
+            DEFAULT_EXPANDED_WIDTH,
+            false,
+        ),
+        DEFAULT_EXPANDED_WIDTH,
+    )
+    .into_iter()
+    .map(|(text, _)| text)
+    .collect()
+}
+
+#[test]
+fn a_bots_row_says_how_it_stands_and_the_filter_finds_that() {
+    use crate::bot::End;
+    let bot = |id, name: &str, end, state: &str| SidebarBot {
+        id: uuid::Uuid::from_u128(id),
+        name: name.into(),
+        enabled: true,
+        end: Some(end),
+        states: vec![state.into()],
+        ..SidebarBot::default()
+    };
+    let (model, mut state) = bot_mode(
+        vec![
+            bot(41, "Issue triage", End::Failed, "Failed"),
+            bot(42, "Test runner", End::WaitsForInput, "Waiting for input"),
+            paused_bot(),
+        ],
+        BotList {
+            loaded: true,
+            requests: vec![BotRequest {
+                id: uuid::Uuid::from_u128(43),
+                name: "Nightly triage".into(),
+                place: "~/project".into(),
+            }],
+            ..BotList::default()
+        },
     );
+    let texts = bot_mode_texts(&model, &state);
+    for text in ["Failed", "Waiting", "Paused", "Waiting for approval"] {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+
+    state.apply(&SidebarAction::Bots(BotsAction::ToggleSearch));
+    for (query, found) in [
+        ("failed", vec!["Issue triage"]),
+        ("wait", vec!["Test runner", "Nightly triage"]),
+        ("paus", vec!["Weekly digest"]),
+        ("09:00", vec!["Weekly digest"]),
+    ] {
+        state.apply(&SidebarAction::BotSearchChanged(query.into()));
+        let texts = bot_mode_texts(&model, &state);
+        for name in [
+            "Issue triage",
+            "Test runner",
+            "Weekly digest",
+            "Nightly triage",
+        ] {
+            assert_eq!(
+                texts.iter().any(|t| t == name),
+                found.contains(&name),
+                "{query}: {texts:?}"
+            );
+        }
+    }
+    // Closing the filter lists them all again.
+    state.apply(&SidebarAction::Bots(BotsAction::ToggleSearch));
     assert!(
-        names.iter().any(|n| n == "Run history & commands"),
-        "compact rail Bot Mode must expose Run history & commands: {names:?}"
+        bot_mode_texts(&model, &state)
+            .iter()
+            .any(|t| t == "Issue triage")
     );
-    let ids = control_ids(&view(
-        &model,
+}
+
+#[test]
+fn bot_mode_tells_loading_failure_and_none_apart() {
+    for (loaded, failure, said) in [
+        (false, None, "Loading bots…"),
+        (false, Some("No daemon".into()), "Couldn't load bots"),
+        (true, None, "Built-in"),
+    ] {
+        let (model, state) = bot_mode(
+            Vec::new(),
+            BotList {
+                loaded,
+                failure,
+                ..BotList::default()
+            },
+        );
+        let texts = bot_mode_texts(&model, &state);
+        for other in ["Loading bots…", "Couldn't load bots", "Built-in"] {
+            assert_eq!(texts.iter().any(|t| t == other), other == said, "{texts:?}");
+        }
+    }
+}
+
+/// What was read stands, and what couldn't be is said beside it.
+#[test]
+fn a_failed_read_is_said_beside_the_bots_loaded_before() {
+    let list = || BotList {
+        loaded: true,
+        ..BotList::default()
+    };
+    let (model, state) = bot_mode(
+        vec![paused_bot()],
+        BotList {
+            failure: Some("No daemon".into()),
+            ..list()
+        },
+    );
+    let texts = bot_mode_texts(&model, &state);
+    for text in [
+        "Couldn't refresh bots",
+        "Retry",
+        "Weekly digest",
+        "Built-in",
+    ] {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+
+    let (model, state) = bot_mode(
+        vec![paused_bot()],
+        BotList {
+            more: true,
+            more_failure: Some("No daemon".into()),
+            ..list()
+        },
+    );
+    let texts = bot_mode_texts(&model, &state);
+    for text in ["Couldn't load more bots", "Retry", "Weekly digest"] {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+    crate::interaction::outwait_double_click();
+    let sent = bot_mode_presses([(&model, "Retry"), (&model, "Retry")], &state);
+    assert!(
+        matches!(sent.as_slice(), [SidebarAction::Bots(BotsAction::More)]),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_filter_never_says_none_match_while_bots_are_still_to_load() {
+    let said = |list: BotList| {
+        let (model, mut state) = bot_mode(vec![paused_bot()], list);
+        state.apply(&SidebarAction::Bots(BotsAction::ToggleSearch));
+        state.apply(&SidebarAction::BotSearchChanged("zebra".into()));
+        assert!(state.searches_bots());
+        bot_mode_texts(&model, &state)
+    };
+    let list = |more, reads_rest| BotList {
+        loaded: true,
+        more,
+        reads_rest,
+        ..BotList::default()
+    };
+    for (list, expected) in [
+        (list(true, true), "Searching the rest of your bots…"),
+        (list(true, false), "No matching bots among those loaded."),
+        (list(false, false), "No matching bots."),
+    ] {
+        let texts = said(list);
+        assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
+        assert_eq!(
+            texts.iter().any(|t| t == "No matching bots."),
+            expected == "No matching bots.",
+            "{texts:?}"
+        );
+    }
+}
+
+/// They are more than what stands grouped above them.
+#[test]
+fn more_bots_heads_only_what_follows_another_group() {
+    let list = |requests| BotList {
+        loaded: true,
+        requests,
+        ..BotList::default()
+    };
+    let heads = |bots, list| {
+        let (model, state) = bot_mode(bots, list);
+        bot_mode_texts(&model, &state)
+            .iter()
+            .any(|t| t == "More bots")
+    };
+    assert!(!heads(vec![paused_bot()], list(Vec::new())));
+    let pinned = SidebarBot {
+        id: uuid::Uuid::from_u128(44),
+        pinned: true,
+        ..paused_bot()
+    };
+    assert!(heads(vec![pinned, paused_bot()], list(Vec::new())));
+    let request = BotRequest {
+        id: uuid::Uuid::from_u128(43),
+        name: "Nightly triage".into(),
+        place: "~/project".into(),
+    };
+    assert!(heads(vec![paused_bot()], list(vec![request])));
+}
+
+/// Presses `key` in the filter of Bot Mode and gives what that sends.
+fn bot_filter_key(
+    model: &SidebarModel,
+    state: &SidebarState,
+    modal_open: bool,
+    key: cosmic::iced::keyboard::key::Named,
+) -> Vec<SidebarAction> {
+    use cosmic::iced::advanced::{clipboard, widget::operation};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, keyboard, mouse};
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        view(
+            model,
+            state,
+            SidebarMode::Expanded,
+            DEFAULT_EXPANDED_WIDTH,
+            modal_open,
+        ),
+        Size::new(DEFAULT_EXPANDED_WIDTH, 700.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    ui.operate(
+        &renderer,
+        &mut operation::focusable::focus::<()>(bot_search_focus_id()),
+    );
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(key),
+            modified_key: keyboard::Key::Named(key),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    messages
+}
+
+#[test]
+fn escape_empties_the_bot_filter_and_then_puts_it_away() {
+    use cosmic::iced::keyboard::key::Named::Escape;
+    let list = BotList {
+        loaded: true,
+        ..BotList::default()
+    };
+    let (model, mut state) = bot_mode(vec![paused_bot()], list);
+    state.apply(&SidebarAction::Bots(BotsAction::ToggleSearch));
+    state.apply(&SidebarAction::BotSearchChanged("week".into()));
+    let sent = bot_filter_key(&model, &state, false, Escape);
+    assert!(
+        matches!(sent.as_slice(), [SidebarAction::BotSearchChanged(query)] if query.is_empty()),
+        "{sent:?}"
+    );
+    assert!(bot_filter_key(&model, &state, true, Escape).is_empty());
+
+    state.apply(&sent[0]);
+    assert!(state.bot_search_open());
+    let sent = bot_filter_key(&model, &state, false, Escape);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [SidebarAction::Bots(BotsAction::ToggleSearch)]
+        ),
+        "{sent:?}"
+    );
+    state.apply(&sent[0]);
+    assert!(!state.bot_search_open() && state.bot_mode());
+}
+
+/// One that isn't listed may be on a page not loaded, or have no project.
+#[test]
+fn enter_in_the_bot_filter_adds_only_a_built_in_that_is_offered() {
+    use crate::automations::builtin;
+    use cosmic::iced::keyboard::key::Named::Enter;
+    let key = builtin::KEYS[0];
+    for (more, takes_builtins) in [(false, true), (true, true), (false, false)] {
+        let (model, mut state) = bot_mode(
+            Vec::new(),
+            BotList {
+                loaded: true,
+                more,
+                takes_builtins,
+                ..BotList::default()
+            },
+        );
+        state.apply(&SidebarAction::Bots(BotsAction::ToggleSearch));
+        state.apply(&SidebarAction::BotSearchChanged(
+            builtin::name(key).unwrap().into(),
+        ));
+        let sent = bot_filter_key(&model, &state, false, Enter);
+        let adds = matches!(sent.as_slice(), [SidebarAction::AddBuiltinBot(_)]);
+        assert_eq!(adds, !more && takes_builtins, "{sent:?}");
+    }
+}
+
+#[test]
+fn a_bots_menu_groups_what_its_row_offers() {
+    use cosmic::widget::menu::Item;
+    let words = |bot: &SidebarBot| {
+        bots::bot_menu(bot)
+            .into_iter()
+            .map(|item| match item {
+                Item::Button(label, icon, _) | Item::ButtonDisabled(label, icon, _) => {
+                    assert!(icon.is_some(), "{label}");
+                    label
+                }
+                Item::Divider => "-",
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut bot = paused_bot();
+    assert_eq!(
+        words(&bot),
+        [
+            "Run now",
+            "Enable",
+            "Edit",
+            "-",
+            "Pin",
+            "Duplicate",
+            "-",
+            "Remove…"
+        ]
+    );
+    bot.pinned = true;
+    assert_eq!(words(&bot)[4], "Unpin");
+}
+
+/// Presses and lets go of the mouse at bots' controls in Bot Mode, by name, with
+/// the rows as `models` has them for either, and gives what that sends.
+fn bot_mode_presses(steps: [(&SidebarModel, &str); 2], state: &SidebarState) -> Vec<SidebarAction> {
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, mouse};
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    let mut messages = Vec::new();
+    for (step, (model, name)) in steps.into_iter().enumerate() {
+        let content = view(
+            model,
+            state,
+            SidebarMode::Expanded,
+            DEFAULT_EXPANDED_WIDTH,
+            false,
+        );
+        let content = crate::interaction::window_input(content, true);
+        let mut ui = UserInterface::build(
+            content,
+            Size::new(DEFAULT_EXPANDED_WIDTH, 700.0),
+            cache,
+            &mut renderer,
+        );
+        let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        let bounds = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|node| node.node())
+            .find(|node| node.label().is_some_and(|label| label.starts_with(name)))
+            .and_then(|node| node.bounds())
+            .unwrap_or_else(|| panic!("{name}"));
+        // Near its start, clear of what stands at a row's end.
+        let at = cosmic::iced::Point::new(
+            bounds.x0 as f32 + 6.0,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                Event::Mouse(if step == 0 {
+                    mouse::Event::ButtonPressed(mouse::Button::Left)
+                } else {
+                    mouse::Event::ButtonReleased(mouse::Button::Left)
+                }),
+            ],
+            mouse::Cursor::Available(at),
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        cache = ui.into_cache();
+    }
+    messages
+}
+
+#[test]
+fn a_press_stays_with_its_bot_and_paused_is_a_button_of_its_own() {
+    let bot = |id, name: &str| SidebarBot {
+        id: uuid::Uuid::from_u128(id),
+        name: name.into(),
+        enabled: true,
+        ..SidebarBot::default()
+    };
+    let loaded = || BotList {
+        loaded: true,
+        ..BotList::default()
+    };
+    let first = [bot(41, "Issue triage"), bot(42, "Test runner")];
+    let (both, state) = bot_mode(first.to_vec(), loaded());
+    let (one, _) = bot_mode(first[1..].to_vec(), loaded());
+
+    crate::interaction::outwait_double_click();
+    let sent = bot_mode_presses([(&both, "Issue triage"), (&both, "Issue triage")], &state);
+    assert!(
+        matches!(sent.as_slice(), [SidebarAction::OpenBot(id)] if *id == first[0].id),
+        "{sent:?}"
+    );
+    // The other bot now stands where the press began.
+    crate::interaction::outwait_double_click();
+    let sent = bot_mode_presses([(&both, "Issue triage"), (&one, "Test runner")], &state);
+    assert!(sent.is_empty(), "{sent:?}");
+
+    let mut paused = paused_bot();
+    paused.revision = 7;
+    let (model, state) = bot_mode(vec![paused.clone()], loaded());
+    crate::interaction::outwait_double_click();
+    let sent = bot_mode_presses(
+        [(&model, "Paused. Enable"), (&model, "Paused. Enable")],
         &state,
-        SidebarMode::Compact,
-        COMPACT_WIDTH,
-        false,
-    ));
+    );
     assert!(
-        ids.iter().any(|id| id == "sidebar.bots.manage"),
-        "compact rail Bot Mode must mount bots.manage button: {ids:?}"
+        matches!(
+            sent.as_slice(),
+            [SidebarAction::Bots(BotsAction::Do { id, revision: 7, action: crate::bot::BotAction::Enable })]
+                if *id == paused.id
+        ),
+        "{sent:?}"
     );
 }
 

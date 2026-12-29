@@ -217,10 +217,10 @@ pub(super) fn card_kind_labels(kind: Option<&CardKind>) -> CardLabels {
             unavailable: "Accounts unavailable",
         },
         Some(CardKind::Automations) => CardLabels {
-            type_label: "Automations",
-            icon: Icon::Alarm,
-            starting: "Loading automations…",
-            unavailable: "Automations unavailable",
+            type_label: "Bots",
+            icon: Icon::History,
+            starting: "Loading bots…",
+            unavailable: "Bots unavailable",
         },
         Some(CardKind::Work) => CardLabels {
             type_label: "Candidates",

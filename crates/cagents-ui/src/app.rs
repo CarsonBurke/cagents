@@ -3,6 +3,7 @@ mod agent_ui;
 mod automation_approval;
 mod automation_pane;
 mod automation_ui;
+mod bot_chat;
 mod bot_inspector;
 mod branch_ui;
 #[cfg(target_os = "linux")]
@@ -609,6 +610,8 @@ pub struct Cagents {
     sign_ins: account_ui::SignIns,
     automation_ui: crate::automation_ui::State,
     bot_inspector: bot_inspector::State,
+    /// The bot whose latest chat is being looked for, to open it.
+    bot_chat_sought: Option<uuid::Uuid>,
     /// The [`account_ui::Accounts`] revision the Automations pane last took
     /// its account names from.
     automation_accounts: u64,
@@ -1831,6 +1834,7 @@ impl Application for Cagents {
             sign_ins: account_ui::SignIns::default(),
             automation_ui: crate::automation_ui::State::default(),
             bot_inspector: bot_inspector::State::default(),
+            bot_chat_sought: None,
             automation_accounts: 0,
             form_models: 0,
             automation_reads_ahead: automation_ui::ReadsAhead::default(),

@@ -516,13 +516,29 @@ fn a_run_on_an_account_added_elsewhere_is_named_once_it_is_read() {
     assert_eq!(name(&app), "Office");
 }
 
+/// Answers every read the pane makes, one after another, until it wants none.
+fn read_all(app: &mut Cagents) {
+    for _ in 0..8 {
+        if app.automation_subscription().units() != 0 {
+            drop(app.update_automation_ui(Action::Tick));
+        }
+        let Some((sequence, nothing)) =
+            crate::automation_ui::test_support::nothing(&app.automation_ui)
+        else {
+            return;
+        };
+        listed(app, sequence, Ok(nothing));
+    }
+    panic!("the pane goes on reading what hasn't changed");
+}
+
 /// The pane reads again when the daemon says automations changed, once the
 /// read in flight is done, and not otherwise: nothing polls it.
 #[test]
 fn a_visible_pane_reads_what_changed_and_nothing_else() {
     let mut app = open_automations();
     drop(app.update_automation_ui(Action::Refresh));
-    listed(&mut app, 1, Ok(Response::Listed(Vec::new())));
+    read_all(&mut app);
     assert_eq!(app.automation_subscription().units(), 0, "nothing changed");
 
     drop(app.update_notifications(NotificationAction::AutomationsChanged));
@@ -533,16 +549,18 @@ fn a_visible_pane_reads_what_changed_and_nothing_else() {
     // A change while that read is in flight is read once it is done.
     drop(app.update_notifications(NotificationAction::AutomationsChanged));
     assert_eq!(app.automation_subscription().units(), 0);
-    listed(&mut app, 2, Ok(Response::Listed(Vec::new())));
+    let (sequence, nothing) =
+        crate::automation_ui::test_support::nothing(&app.automation_ui).unwrap();
+    listed(&mut app, sequence, Ok(nothing));
     assert_ne!(app.automation_subscription().units(), 0);
-    drop(app.update_automation_ui(Action::Tick));
-    listed(&mut app, 3, Ok(Response::Listed(Vec::new())));
+    read_all(&mut app);
     assert_eq!(app.automation_subscription().units(), 0);
 
     // A read that fails is tried again, later each time.
     drop(app.update_notifications(NotificationAction::AutomationsChanged));
     drop(app.update_automation_ui(Action::Tick));
-    listed(&mut app, 4, Err("The daemon is busy".into()));
+    let sequence = app.automation_ui.in_flight_for_test().unwrap();
+    listed(&mut app, sequence, Err("The daemon is busy".into()));
     assert_eq!(app.automation_ui.read_failures(), 1);
     assert_ne!(app.automation_subscription().units(), 0);
     assert!(automation_retry(1) < automation_retry(3));
@@ -553,8 +571,7 @@ fn a_visible_pane_reads_what_changed_and_nothing_else() {
     assert_eq!(app.automation_ui.read_failures(), 1);
     drop(app.update_notifications(NotificationAction::AutomationsChanged));
     assert_eq!(app.automation_ui.read_failures(), 0);
-    drop(app.update_automation_ui(Action::Tick));
-    listed(&mut app, 5, Ok(Response::Listed(Vec::new())));
+    read_all(&mut app);
     assert_eq!(app.automation_ui.read_failures(), 0);
     assert_eq!(app.automation_subscription().units(), 0);
 }
@@ -565,7 +582,7 @@ fn a_visible_pane_reads_what_changed_and_nothing_else() {
 fn a_covered_pane_reads_what_changed_when_it_shows() {
     let mut app = open_automations();
     drop(app.update_automation_ui(Action::Refresh));
-    listed(&mut app, 1, Ok(Response::Listed(Vec::new())));
+    read_all(&mut app);
     app.device_ui.open = true;
     drop(app.update_notifications(NotificationAction::AutomationsChanged));
     assert_eq!(app.automation_subscription().units(), 0, "covered");
@@ -579,7 +596,7 @@ fn an_occluded_window_pauses_automations_reads_until_visible_again() {
     let main = window::Id::RESERVED;
     app.core.set_main_window_id(Some(main));
     drop(app.update_automation_ui(Action::Refresh));
-    listed(&mut app, 1, Ok(Response::Listed(Vec::new())));
+    read_all(&mut app);
     drop(app.update_notifications(NotificationAction::AutomationsChanged));
 
     // Unfocused but unoccluded still reads owed automation changes.
@@ -600,10 +617,10 @@ fn an_occluded_window_pauses_automations_reads_until_visible_again() {
     assert_ne!(app.automation_subscription().units(), 0);
 }
 
-/// The list is read once before the pane first opens, so opening shows it at
-/// once, usable, and reads it again behind that.
+/// The list is read before the pane first opens, for the sidebar, which goes
+/// on showing it while the pane reads the runs it opens on.
 #[test]
-fn opening_shows_the_list_read_ahead_without_waiting() {
+fn the_list_read_ahead_stays_while_the_pane_opens() {
     let mut app = super::super::tests::context_inspector_test_app(false);
     app.workspace.resize_viewport(1_500.0);
     app.refresh_ui.focused = true;
@@ -627,9 +644,16 @@ fn opening_shows_the_list_read_ahead_without_waiting() {
     assert_ne!(app.automation_subscription().units(), 0);
 
     drop(app.open_automations());
+    assert!(app.automation_ui.list_loaded());
+    assert_eq!(app.automation_ui.summaries().len(), 1);
+    assert!(app.automation_ui.in_flight_for_test().is_some());
+    read_all(&mut app);
+    assert!(app.automation_ui.has_read());
+
+    // Opened once more, it shows what it read and reads that again behind it.
+    drop(app.open_automations());
     assert!(app.automation_ui.has_read());
     assert!(app.automation_ui.read_owed(), "nothing in flight holds it");
-    assert_ne!(app.automation_subscription().units(), 0, "read again");
 }
 
 /// A draft offers each project's directories but one being removed, each with
@@ -1120,4 +1144,32 @@ fn a_bot_whose_last_run_failed_says_so_in_its_row() {
     let paused = super::bot_warning(&row).unwrap();
     assert_eq!(paused.reason, "Its project was closed.");
     assert!(!paused.failed);
+}
+
+/// Usage, a slot, the model and the network come back by themselves.
+#[test]
+fn a_bot_is_marked_only_for_a_wait_the_person_can_end() {
+    use crate::automations::{
+        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CONNECTION, AWAITING_RETRY,
+        AWAITING_SIGN_IN, AWAITING_USAGE,
+    };
+    use cagents_ui_kit::bot::End;
+    let mut row = automation().summary(Some(FiringState::Accepted));
+    row.enabled = true;
+    for waiting in [
+        AWAITING_USAGE,
+        AWAITING_AGENT_SLOT,
+        AWAITING_CAPACITY,
+        AWAITING_CONNECTION,
+        AWAITING_RETRY,
+    ] {
+        row.waiting = Some(waiting.into());
+        assert_eq!(super::bot_warning(&row), None, "{waiting}");
+        assert_eq!(End::of(&row, false), Some(End::WaitsItsTurn), "{waiting}");
+    }
+    row.waiting = Some(AWAITING_SIGN_IN.into());
+    let warning = super::bot_warning(&row).unwrap();
+    assert_eq!(warning.reason, AWAITING_SIGN_IN);
+    assert!(!warning.failed);
+    assert_eq!(End::of(&row, false), None, "it is marked with the warning");
 }

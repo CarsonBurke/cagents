@@ -1159,9 +1159,9 @@ impl Cagents {
         if card.kind == CardKind::Work {
             return "Candidates";
         }
-        // The Automations pane is named for the view it shows.
-        if card.kind == CardKind::Automations && self.automation_ui.shows_commands() {
-            return "Commands";
+        // The bots' pane is named for the bot it shows, or the page of them all.
+        if card.kind == CardKind::Automations {
+            return self.automation_ui.title();
         }
         if let CardKind::Browser(session) = &card.kind {
             // An agent's page is named for its agent, as a delegated

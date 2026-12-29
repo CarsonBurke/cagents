@@ -67,7 +67,7 @@ fn proposals_waiting_are_counted_through_the_shared_approval_reader() {
 }
 
 #[test]
-fn the_commands_view_shows_until_the_pane_goes_back_to_automations() {
+fn the_commands_view_shows_until_the_pane_shows_something_else() {
     let mut app = app();
     app.commands.catalog = Catalog::Read;
     let _ = app.show_commands();
@@ -86,32 +86,15 @@ fn the_commands_view_shows_until_the_pane_goes_back_to_automations() {
         app.card_labels(Some(&CardKind::Automations)).type_label,
         "Commands"
     );
-    let _ = app.update_commands(Action::Pane(crate::command_ui::Action::Show(
-        crate::automation_ui::Section::Automations,
-    )));
+    // The pane is one place, named after what it shows.
+    let _ = app.update_automation_ui(crate::automation_ui::Action::AllHistory);
     assert!(!app.automation_ui.shows_commands());
-    assert_eq!(
-        app.automation_ui.section(),
-        crate::automation_ui::Section::Automations
-    );
     let card = app.card_state(pane).unwrap();
-    assert_eq!(app.card_display_title(card), "Automations");
+    assert_eq!(app.card_display_title(card), "Run history");
     assert_eq!(
         app.card_labels(Some(&CardKind::Automations)).type_label,
-        "Automations"
+        "Bots"
     );
-
-    // Switching from Commands to Run history updates the single section state.
-    let _ = app.show_commands();
-    assert!(app.automation_ui.shows_commands());
-    let _ = app.update_commands(Action::Pane(crate::command_ui::Action::Show(
-        crate::automation_ui::Section::RunHistory,
-    )));
-    assert_eq!(
-        app.automation_ui.section(),
-        crate::automation_ui::Section::RunHistory
-    );
-    assert!(!app.automation_ui.shows_commands());
 }
 
 /// Its pane is found wherever the window keeps it.
