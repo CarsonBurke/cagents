@@ -13,17 +13,18 @@ use super::{
     Registry,
     commands::require_command_revision,
     execution::{awaits_slot, slot_occupancy_in},
-    records::readable,
+    records::{keep_unknown, readable},
     repository_key,
 };
 use crate::{
+    account::{AccountId, routing::ScoredWindow},
     agent_execution::{
         AcceptanceError, Accepted, Origin, State, agent_label, concurrency::SlotOccupancy,
         permission::StatedCeiling,
     },
     commands::{
-        CommandRun, HistoryCursor, MAX_PAGE, RoutingDecision, Run, RunError, RunOutcome,
-        RunRequest, RunSummary, RunWait, Session, Subject, SubjectKind,
+        CommandRun, HistoryCursor, MAX_PAGE, RoutingDecision, RoutingReason, Run, RunError,
+        RunOutcome, RunRequest, RunSummary, RunWait, Session, Subject, SubjectKind,
     },
     github_identity::GitHubRepoKey,
     model::RunId,
@@ -76,6 +77,16 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unlisted: Option<String>,
     existing_ceilings: Vec<StatedCeiling>,
+}
+
+/// Where a command's run is once it left the account it was accepted on.
+pub(in crate::host) struct NewAccount<'a> {
+    pub account: &'a AccountId,
+    /// Why it is there, and the window that was chosen by. `None` keeps what
+    /// was said of the account it left, for one with the same login.
+    pub reason: Option<(RoutingReason, Option<ScoredWindow>)>,
+    /// As [`RunSummary::unlisted`], of the new account.
+    pub unlisted: Option<&'a str>,
 }
 
 /// The schema that first recorded command runs.
@@ -197,7 +208,58 @@ pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+/// Has the record of `run` say where it is now, if a saved command started it.
+pub(super) fn move_in(tx: &Transaction<'_>, run: RunId, to: &NewAccount<'_>) -> Result<(), String> {
+    let stored = tx
+        .prepare_cached("SELECT record FROM command_runs WHERE run = ?1")
+        .and_then(|mut query| {
+            query
+                .query_row([run.to_string()], |row| row.get::<_, String>(0))
+                .optional()
+        })
+        .map_err(|error| error.to_string())?;
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let mut record: Record = decode(&stored).map_err(|error| error.to_string())?;
+    if let Some(routing) = &mut record.routing {
+        routing.account = to.account.clone();
+        if let Some((reason, window)) = &to.reason {
+            routing.reason = reason.clone();
+            routing.window = *window;
+        }
+        // They were passed over for the account it left.
+        routing.refused.clear();
+    }
+    record.unlisted = to.unlisted.map(str::to_owned);
+    tx.execute(
+        "UPDATE command_runs SET record = ?2 WHERE run = ?1",
+        params![run.to_string(), keep_unknown(&stored, &record)?],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 impl Registry {
+    /// Has a command's run say that it goes on under another account.
+    pub(in crate::host) fn command_run_went_on(
+        &mut self,
+        run: RunId,
+        to: &NewAccount<'_>,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        move_in(&tx, run, to)?;
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     /// Before dispatching an existing agent, recheck the live mode against
     /// the same ceilings that applied when the run was accepted.
     pub(in crate::host) fn command_existing_ceilings(

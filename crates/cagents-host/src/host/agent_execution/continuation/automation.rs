@@ -30,7 +30,9 @@ use crate::{
     },
     chat,
     commands::RoutingReason,
-    host::model::{AccountRoute, AccountWait, AutomationWait, Cause, WaitsFor},
+    host::model::{
+        AccountRoute, AccountWait, AutomationWait, Cause, WaitsFor, command_runs::NewAccount,
+    },
     model::TerminalId,
     moment::{Calendar, timestamp_ms},
     update::in_flight::ResumePoint,
@@ -754,9 +756,9 @@ impl Attempt<'_> {
         self.say_that(said);
     }
 
-    /// Has the firing of an automation's run say that the run went on under
-    /// `account`, with the settings it is `given` there, once it `left`
-    /// another.
+    /// Has the record of a bot's or a saved command's run say that the run went
+    /// on under `account`, with the settings it is `given` there, once it
+    /// `left` another.
     pub(super) fn went_on(
         &self,
         account: &Account,
@@ -764,30 +766,48 @@ impl Attempt<'_> {
         score: Option<CapacityScore>,
         given: &Kept,
     ) {
-        let (Some(run), Some(automation)) = (self.wait.run, self.wait.automation) else {
+        let Some(run) = self.wait.run else {
             return;
         };
-        let on = RunAccount {
-            account: account.id(),
-            reason: score.map_or(AccountReason::Default, |score| {
-                AccountReason::Routed(RoutingReason::capacity(&score))
-            }),
-            instead_of: Some(LeftAccount {
-                account: left,
-                because: left_because(automation.cause),
-            }),
-            // Work moves only to a plan by itself.
-            billed: Some(false),
-            unlisted: AccountSelection::current(self.host)
-                .ok()
-                .and_then(|accounts| {
-                    accounts.unlisted(account, given.model.as_deref(), given.reasoning.as_deref())
+        let unlisted = AccountSelection::current(self.host)
+            .ok()
+            .and_then(|accounts| {
+                accounts.unlisted(account, given.model.as_deref(), given.reasoning.as_deref())
+            });
+        let recorded = with_registry(self.host, |registry| {
+            let Some(automation) = self.wait.automation else {
+                let reason = match &score {
+                    Some(score) => Some((RoutingReason::capacity(score), Some(score.window))),
+                    None => self
+                        .begin
+                        .pick
+                        .is_some()
+                        .then_some((RoutingReason::UserOverride, None)),
+                };
+                let to = NewAccount {
+                    account: &account.id(),
+                    reason,
+                    unlisted: unlisted.as_deref(),
+                };
+                return registry.command_run_went_on(run, &to);
+            };
+            let on = RunAccount {
+                account: account.id(),
+                reason: score.map_or(AccountReason::Default, |score| {
+                    AccountReason::Routed(RoutingReason::capacity(&score))
                 }),
-        };
-        if let Err(error) = with_registry(self.host, |registry| {
+                instead_of: Some(LeftAccount {
+                    account: left,
+                    because: left_because(automation.cause),
+                }),
+                // Work moves only to a plan by itself.
+                billed: Some(false),
+                unlisted,
+            };
             registry.automation_run_went_on(run, on)
-        }) {
-            tracing::warn!(%run, %error, "cannot record which account an automation's run went on under");
+        });
+        if let Err(error) = recorded {
+            tracing::warn!(%run, %error, "cannot record which account a run went on under");
         }
     }
 

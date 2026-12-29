@@ -2248,6 +2248,32 @@ pub(in crate::host) mod tests {
             self.reported(account, status, used, 0.0, self.now);
         }
 
+        /// Has `account` list Opus at `efforts`, as read just now.
+        pub(in crate::host) fn lists_opus_at(&self, account: &Account, efforts: &[&str]) {
+            let catalog = crate::account::cache::Catalog {
+                models: vec![crate::chat::Model {
+                    id: "opus".into(),
+                    label: "Opus".into(),
+                    reasoning: efforts.iter().map(|effort| (*effort).into()).collect(),
+                }],
+                observed_at: super::super::now(),
+                default_model: None,
+                reasoning_defaults: Default::default(),
+            };
+            Cache::installation()
+                .unwrap()
+                .store_account_catalog(
+                    &account.cache_key().unwrap(),
+                    account.provider,
+                    None,
+                    crate::account::observations::CatalogObservation {
+                        probed: true,
+                        ..catalog.into()
+                    },
+                )
+                .unwrap();
+        }
+
         fn spec(request: Submit) -> Spec {
             let Destination::New(spec) = request.destination else {
                 unreachable!()

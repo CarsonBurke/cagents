@@ -290,28 +290,7 @@ impl Fixture {
 
     /// `account` was read just now, and offers Opus at `efforts`.
     fn lists_opus_at(&self, account: &Account, efforts: &[&str]) {
-        let catalog = crate::account::cache::Catalog {
-            models: vec![chat::Model {
-                id: "opus".into(),
-                label: "Opus".into(),
-                reasoning: efforts.iter().map(|effort| (*effort).into()).collect(),
-            }],
-            observed_at: service::now().unwrap(),
-            default_model: None,
-            reasoning_defaults: Default::default(),
-        };
-        Cache::installation()
-            .unwrap()
-            .store_account_catalog(
-                &account.cache_key().unwrap(),
-                account.provider,
-                None,
-                crate::account::observations::CatalogObservation {
-                    probed: true,
-                    ..catalog.into()
-                },
-            )
-            .unwrap();
+        self.accounts.lists_opus_at(account, efforts);
     }
 
     /// An automation that runs Opus at high effort, in one agent throughout.

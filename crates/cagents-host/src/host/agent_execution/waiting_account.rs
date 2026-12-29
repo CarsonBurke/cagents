@@ -70,10 +70,15 @@ pub(super) fn settle(
             (given, said)
         }
     };
+    let unlisted = accounts.unlisted(
+        &account,
+        spec.model.as_deref(),
+        spec.reasoning_effort.as_deref(),
+    );
     let settled = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .settle_agent_account(&agent, &run, account.id(), said)?;
+        .settle_agent_account(&agent, &run, account.id(), said, unlisted.as_deref())?;
     if agent.spec.account.as_ref() != Some(&account.id()) {
         // Its work counts against the account it starts on.
         account_selection::release_run(host, run.id, false);

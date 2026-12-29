@@ -1193,3 +1193,67 @@ fn command_run_reports_waiting_for_busy_agent_and_clears_when_running() {
     assert_eq!(history[0].state, State::Running);
     assert_eq!(history[0].waits, None);
 }
+
+/// Its account and what is said of that change together. What a later release
+/// saved with it stays, and a run no command started is left alone.
+#[test]
+fn a_run_that_moved_is_recorded_with_its_new_account() {
+    let mut fixture = Fixture::new();
+    let request = fixture.request();
+    let accepted = fixture.submit(&Origin::User, &request, 1).unwrap();
+    let run = accepted.accepted.unwrap().run.id;
+    fixture
+        .registry
+        .db
+        .execute(
+            "UPDATE command_runs SET record = json_set(record, '$.later', 'kept')",
+            [],
+        )
+        .unwrap();
+    let other: AccountId = format!("claude/{}", Uuid::from_u128(1)).parse().unwrap();
+    let mut goes_on = |reason, unlisted| {
+        let to = NewAccount {
+            account: &other,
+            reason,
+            unlisted,
+        };
+        fixture.registry.command_run_went_on(run, &to).unwrap();
+        let summary = fixture
+            .registry
+            .command_run(&Origin::User, run)
+            .unwrap()
+            .summary;
+        let routing = summary.routing.unwrap();
+        assert_eq!(routing.account, other);
+        (routing.reason, summary.unlisted)
+    };
+    assert_eq!(
+        goes_on(None, None),
+        (RoutingReason::SelectedAccount, None),
+        "the note was about the account it left"
+    );
+    let note = "It doesn't list the effort.";
+    assert_eq!(
+        goes_on(Some((RoutingReason::UserOverride, None)), Some(note)),
+        (RoutingReason::UserOverride, Some(note.to_owned()))
+    );
+    let later: String = fixture
+        .registry
+        .db
+        .query_row(
+            "SELECT json_extract(record, '$.later') FROM command_runs",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(later, "kept");
+    let to = NewAccount {
+        account: &other,
+        reason: None,
+        unlisted: None,
+    };
+    fixture
+        .registry
+        .command_run_went_on(RunId::new(), &to)
+        .unwrap();
+}

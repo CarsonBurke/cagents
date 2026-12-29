@@ -28,7 +28,7 @@ use crate::{
         self,
         waiting_work::{For, TEXT_BYTES},
     },
-    commands::RunError,
+    commands::{RoutingReason, RunError},
     model::{AgentId, ChannelId, RunId, TerminalId},
     workspace_model::{TARGET_PROJECT_NOT_OPEN, request_title},
 };
@@ -578,6 +578,7 @@ impl Registry {
         run: &Run,
         account: AccountId,
         said: String,
+        unlisted: Option<&str>,
     ) -> Result<(Agent, Run), String> {
         let tx = self
             .db
@@ -592,6 +593,17 @@ impl Registry {
             || !run_is_unsent(&tx, run.id)?
         {
             return Err("The agent changed while its account was settled; try again".into());
+        }
+        if settled.spec.account.as_ref() != Some(&account) {
+            let to = command_runs::NewAccount {
+                account: &account,
+                reason: Some((RoutingReason::SelectedAccount, None)),
+                unlisted,
+            };
+            // What its history says is no reason not to start it.
+            if let Err(error) = command_runs::move_in(&tx, run.id, &to) {
+                tracing::warn!(run = %run.id, %error, "cannot record which account a command's run starts on");
+            }
         }
         settled.spec.account = Some(account);
         told.result.diagnostic = Some(said);

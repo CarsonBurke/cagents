@@ -13027,6 +13027,129 @@ fn take_the_only_slot(host: &SharedHost, request: &Submit) -> Accepted {
         .unwrap()
 }
 
+/// Starts a run of a saved command with `request`, as one accepted on
+/// `account` over a refused other, with the note `unlisted`.
+pub(super) fn run_command(
+    host: &SharedHost,
+    request: Submit,
+    account: &Account,
+    unlisted: Option<&str>,
+) -> crate::commands::RunSummary {
+    use crate::commands::{
+        Accepts, Accounts, Definition, RefusalReason, RefusedCandidate, RoutingDecision,
+        RoutingReason, RunOutcome, RunRequest, Session, Variant,
+    };
+    let command = uuid::Uuid::new_v4();
+    let (existing, project) = {
+        let store = registry(host).unwrap();
+        let mut store = store.lock().unwrap();
+        store
+            .create_command(
+                command,
+                Definition {
+                    name: "Tidy up".into(),
+                    description: String::new(),
+                    accepts: Accepts::Nothing,
+                    prompt: "Tidy up".into(),
+                    input_label: None,
+                    variants: vec![Variant {
+                        provider: account.provider,
+                        model: None,
+                        reasoning_effort: None,
+                        permission_mode: None,
+                    }],
+                    accounts: Accounts::Auto,
+                    session: Session::Background,
+                },
+            )
+            .unwrap();
+        match &request.destination {
+            Destination::New(spec) => (None, spec.target.repository.clone()),
+            Destination::Existing(agent) => {
+                let spec = store.agent(*agent).unwrap().spec;
+                (Some(*agent), spec.target.repository)
+            }
+            Destination::Saved(..) => unreachable!(),
+        }
+    };
+    let routing = RoutingDecision {
+        provider: account.provider,
+        account: account.id(),
+        model: None,
+        reason: RoutingReason::SelectedAccount,
+        effort: None,
+        variant_index: 0,
+        window: None,
+        refused: vec![RefusedCandidate {
+            provider: account.provider,
+            account: None,
+            variant_index: 0,
+            reason: RefusalReason::PermissionDenied,
+        }],
+    };
+    let launch = match &request.destination {
+        Destination::New(spec) => {
+            let accounts = account_selection::AccountSelection::current(host).unwrap();
+            let reservations = Arc::clone(host.account_reservations());
+            let reserved = account_selection::Routing::lock(&reservations).reserve(
+                account,
+                accounts.proposal().autonomous,
+                accounts.now(),
+                None,
+            );
+            let spec = Spec {
+                account: Some(account.id()),
+                ..spec.clone()
+            };
+            Some((spec, reserved))
+        }
+        _ => None,
+    };
+    let asked = RunRequest {
+        command,
+        revision: 1,
+        subject: None,
+        input: None,
+        project: None,
+        agent: existing,
+        account: None,
+        idempotency_key: uuid::Uuid::new_v4(),
+    };
+    let prepared = crate::host::model::command_runs::Prepared {
+        request: &asked,
+        subject: None,
+        project: &project,
+        place: &project,
+        session: Session::Background,
+        routing: Some(&routing),
+        unlisted,
+        continued_in_background: false,
+        remember_project: None,
+        existing_ceilings: &[],
+    };
+    let outcome = submit_command(
+        host,
+        &Origin::User,
+        request,
+        &prepared,
+        launch,
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let RunOutcome::Started(run) = outcome else {
+        panic!("{outcome:?}");
+    };
+    run
+}
+
+/// What the command's `run` is recorded as now.
+pub(super) fn command_run(host: &SharedHost, run: RunId) -> crate::commands::RunSummary {
+    let store = registry(host).unwrap();
+    let store = store.lock().unwrap();
+    store.command_run(&Origin::User, run).unwrap().summary
+}
+
 fn waits_for_slot(host: &SharedHost, run: RunId) -> bool {
     let registry = registry(host).unwrap();
     let registry = registry.lock().unwrap();
