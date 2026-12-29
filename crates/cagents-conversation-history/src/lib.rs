@@ -85,6 +85,20 @@ pub fn missing_directories<'a>(
         .collect()
 }
 
+/// Each of `directories` that resolves elsewhere, as through a symbolic link,
+/// with the path a provider that ran there would have recorded.
+pub fn resolved_directories(directories: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+    let mut asked = HashSet::new();
+    directories
+        .iter()
+        .filter(|directory| asked.insert(directory.as_path()))
+        .filter_map(|directory| {
+            let resolved = directory.canonicalize().ok()?;
+            (resolved != *directory).then(|| (directory.clone(), resolved))
+        })
+        .collect()
+}
+
 /// Verify the absence of a discovered transcript without following its leaf.
 /// An unreadable file or a dangling link still needs the normal open path.
 pub fn transcript_missing(path: &Path) -> bool {

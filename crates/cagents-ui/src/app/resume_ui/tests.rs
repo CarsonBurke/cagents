@@ -4100,6 +4100,105 @@ fn search_ranks_the_title_over_what_was_said_over_a_loose_match() {
     );
 }
 
+/// Each reach lists what comparing a folder with every one of its directories
+/// would, however deep the folder is inside one or like one it is named.
+#[test]
+fn a_conversation_is_placed_as_comparing_every_directory_places_it() {
+    let paths = |paths: &[&str]| paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let scope = Scope {
+        reach: Reach::Project,
+        project: "shop".into(),
+        roots: paths(&[
+            "/w/shop",
+            "/w/shop/.worktrees/fix",
+            "/w/shop/.worktrees/fix/apart",
+            "/elsewhere/port",
+        ]),
+        worktree: Some(WorktreeScope {
+            label: "fix".into(),
+            roots: paths(&["/w/shop/.worktrees/fix", "/real/fix"]),
+            nested: paths(&[
+                "/w/shop/.worktrees/fix/apart",
+                "/w/shop/.worktrees/fix/.worktrees",
+            ]),
+        }),
+    };
+    let rows = [
+        "/",
+        "/w",
+        "/w/shop",
+        "/w/shop/",
+        "/w/shop/./src",
+        "/w/shopping",
+        "/w/shop/.worktrees",
+        "/w/shop/.worktrees/fix",
+        "/w/shop/.worktrees/fix/src/deep",
+        "/w/shop/.worktrees/fix-2",
+        "/w/shop/.worktrees/fix/apart",
+        "/w/shop/.worktrees/fix/apart/src",
+        "/w/shop/.worktrees/fix/.worktrees/gone",
+        "/real/fix/src",
+        "/elsewhere",
+        "/elsewhere/port/src",
+    ]
+    .map(|directory| {
+        let found = found(Path::new(directory), "Port", 1);
+        Row::found(found, Provider::Claude, String::new(), String::new())
+    });
+    let worktree = scope.worktree.as_ref().unwrap();
+    let mut places = Places::new(&scope);
+    let mut listed = [0; Reach::ALL.len()];
+    // Once more, as a folder looked up before is not looked up again.
+    for row in rows.iter().chain(&rows) {
+        let inside = |directories: &[PathBuf]| {
+            let mut directories = directories.iter();
+            directories.any(|directory| row.directory.starts_with(directory))
+        };
+        let expected = [
+            inside(&worktree.roots) && !inside(&worktree.nested),
+            inside(&scope.roots),
+            true,
+            false,
+        ];
+        assert_eq!(places.reaches(row), expected, "{}", row.directory.display());
+        for (listed, expected) in listed.iter_mut().zip(expected) {
+            *listed += usize::from(expected);
+        }
+    }
+    assert_eq!(listed, [3, 11, 16, 0].map(|rows| rows * 2));
+}
+
+/// Providers record the folder a link leads to, so what ran in a project
+/// opened by its link is listed by either path.
+#[test]
+fn a_project_opened_by_a_link_lists_what_ran_where_it_leads() {
+    let directory = tempfile::tempdir().unwrap();
+    let real = directory.path().canonicalize().unwrap().join("real");
+    let link = real.with_file_name("link");
+    std::fs::create_dir_all(real.join("apart")).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let scope = Scope {
+        reach: Reach::Worktree,
+        project: "shop".into(),
+        roots: vec![link.clone()],
+        worktree: Some(WorktreeScope {
+            label: "main".into(),
+            roots: vec![link.clone()],
+            nested: vec![link.join("apart")],
+        }),
+    };
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    for directory in [real.join("src"), link.join("src"), real.join("apart")] {
+        let mut entry = saved(&directory);
+        entry.session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        closed_with(&mut app, &entry, "Ask about the invoice");
+    }
+    list_kept_within(&mut app, Some(scope));
+    assert_eq!(app.resume_ui.counts, [2, 3, 3, 3]);
+    let scope = app.resume_ui.scope.as_ref().unwrap();
+    assert_eq!(scope.roots, [link, real]);
+}
+
 /// A title that only has the letters of the word is listed and counted when no
 /// chat has the word, not beside one that does, wherever that one is.
 #[test]
@@ -5780,8 +5879,12 @@ fn pointing_at_a_row_selects_it_and_leaving_keeps_preview_and_highlight_together
 /// Lists what `app` keeps, as opening the picker does, up to the providers'
 /// own histories.
 fn list_kept(app: &mut Cagents) {
+    list_kept_within(app, None);
+}
+
+fn list_kept_within(app: &mut Cagents, scope: Option<Scope>) {
     app.resume_ui.open = true;
-    let task = app.list_conversations(None);
+    let task = app.list_conversations(scope);
     let generation = app.resume_ui.generation;
     let mut actions = cosmic::iced::runtime::task::into_stream(task).unwrap();
     loop {

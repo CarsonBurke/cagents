@@ -92,6 +92,27 @@ fn open(seeds: Vec<crate::chat::Launch>, check: Vec<PathBuf>) -> (String, usize,
     }
 }
 
+/// A window asks what the folders its picker looks in resolve to here, and is
+/// told once of each that resolves elsewhere.
+#[test]
+fn a_device_resolves_the_folders_a_picker_looks_in() {
+    let _serial = serial();
+    let directory = tempfile::tempdir().unwrap();
+    let real = directory.path().canonicalize().unwrap().join("real");
+    let link = real.with_file_name("link");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let request = Request::Open {
+        seeds: Vec::new(),
+        check: Vec::new(),
+        resolve: vec![link.clone(), real.clone(), link.clone(), real.join("gone")],
+    };
+    let Reply::Opened { resolved, .. } = ask(&request).unwrap() else {
+        panic!("not opened");
+    };
+    assert_eq!(resolved, [(link, real)]);
+}
+
 fn read(listing: &str, from: usize, limit: usize) -> Result<crate::Page, String> {
     match ask(&Request::Read {
         listing: listing.into(),

@@ -513,25 +513,6 @@ pub(super) struct WorktreeScope {
 }
 
 impl Scope {
-    fn admits(&self, reach: Reach, row: &Row) -> bool {
-        let directory = &row.directory;
-        match reach {
-            Reach::Everywhere => true,
-            Reach::Unsent => row.unsent.is_some(),
-            Reach::Project => self.roots.iter().any(|root| directory.starts_with(root)),
-            Reach::Worktree => self.worktree.as_ref().is_some_and(|worktree| {
-                worktree
-                    .roots
-                    .iter()
-                    .any(|root| directory.starts_with(root))
-                    && !worktree
-                        .nested
-                        .iter()
-                        .any(|nested| directory.starts_with(nested))
-            }),
-        }
-    }
-
     /// Every directory it looks in.
     fn directories(&self) -> Vec<PathBuf> {
         let mut directories = self.roots.clone();
@@ -543,13 +524,17 @@ impl Scope {
 
     /// Adds what each directory it looks in resolves to, as the providers
     /// that ran there recorded it.
-    fn resolve(&mut self, resolved: &[(PathBuf, PathBuf)]) {
+    fn resolve(&mut self, resolved: Vec<(PathBuf, PathBuf)>) {
+        let resolved = resolved.into_iter().collect::<HashMap<_, _>>();
         let extend = |paths: &mut Vec<PathBuf>| {
-            for (path, resolved) in resolved {
-                if paths.contains(path) && !paths.contains(resolved) {
-                    paths.push(resolved.clone());
-                }
-            }
+            let mut known = paths.iter().collect::<HashSet<_>>();
+            let found = paths
+                .iter()
+                .filter_map(|path| resolved.get(path))
+                .filter(|path| known.insert(path))
+                .cloned()
+                .collect::<Vec<_>>();
+            paths.extend(found);
         };
         extend(&mut self.roots);
         if let Some(worktree) = &mut self.worktree {
@@ -581,29 +566,71 @@ impl Scope {
     }
 }
 
+/// Which of a [`Scope`]'s directories a folder is, or is inside.
+#[derive(Clone, Copy, Default)]
+struct Within {
+    project: bool,
+    worktree: bool,
+    nested: bool,
+}
+
+/// A [`Scope`]'s directories by path, to tell which conversations each reach
+/// lists. Thousands can have run in a project of a thousand worktrees, so each
+/// looks up the folder it ran in and those above it, rather than comparing it
+/// with every worktree.
+struct Places<'a> {
+    directories: HashMap<&'a Path, Within>,
+    /// The folders conversations ran in, each looked up once.
+    folders: HashMap<&'a Path, Within>,
+}
+
+impl<'a> Places<'a> {
+    fn new(scope: &'a Scope) -> Self {
+        let mut directories = HashMap::<&Path, Within>::new();
+        for root in &scope.roots {
+            directories.entry(root).or_default().project = true;
+        }
+        if let Some(worktree) = &scope.worktree {
+            for root in &worktree.roots {
+                directories.entry(root).or_default().worktree = true;
+            }
+            for nested in &worktree.nested {
+                directories.entry(nested).or_default().nested = true;
+            }
+        }
+        Self {
+            directories,
+            folders: HashMap::new(),
+        }
+    }
+
+    /// Whether each reach lists `row`, by [`Reach::index`].
+    fn reaches(&mut self, row: &'a Row) -> [bool; Reach::ALL.len()] {
+        let directories = &self.directories;
+        let within = *self.folders.entry(&row.directory).or_insert_with(|| {
+            (row.directory.ancestors())
+                .filter_map(|folder| directories.get(folder))
+                .fold(Within::default(), |within, directory| Within {
+                    project: within.project || directory.project,
+                    worktree: within.worktree || directory.worktree,
+                    nested: within.nested || directory.nested,
+                })
+        });
+        Reach::ALL.map(|reach| match reach {
+            Reach::Worktree => within.worktree && !within.nested,
+            Reach::Project => within.project,
+            Reach::Everywhere => true,
+            Reach::Unsent => row.unsent.is_some(),
+        })
+    }
+}
+
 /// A directory's own name, or the whole path when it has none.
 fn folder_name(directory: &Path) -> String {
     directory.file_name().map_or_else(
         || directory.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
-}
-
-/// Each path, and the path its provider would have recorded when that
-/// differs, such as through a symbolic link. A device's paths are resolved
-/// on the device as the picker opens ([`Progress::Resolved`]).
-fn with_resolved(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let remote = crate::device::is_remote();
-    paths
-        .into_iter()
-        .flat_map(|path| {
-            let resolved = (!remote)
-                .then(|| path.canonicalize().ok())
-                .flatten()
-                .filter(|resolved| *resolved != path);
-            std::iter::once(path).chain(resolved)
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -943,7 +970,8 @@ enum Reading {
 
 impl Reading {
     /// Opens a listing of the seeds' transcripts, and says which of `check`
-    /// no longer exist and what each of `resolve` resolves to there.
+    /// no longer exist. A device also says what each of `resolve` resolves to
+    /// there.
     fn open(
         histories: Histories,
         seeds: Vec<chat::Launch>,
@@ -999,7 +1027,7 @@ impl Reading {
 /// Lists saved conversations, then every conversation the seeds' providers
 /// keep in `histories`, newest first, until `send` reports that nobody is
 /// listening or `cancel` is set. `resolve` are the directories the picker
-/// looks in, which a device resolves as its providers record them.
+/// looks in, resolved where the histories are, as their providers record them.
 fn index(
     saved: Result<Vec<SavedConversation>, String>,
     recoverable: &HashSet<CardId>,
@@ -1074,6 +1102,18 @@ fn index(
     }) {
         return;
     }
+    // Known here long before every transcript is found; a device tells both
+    // in one answer.
+    let resolve = match histories {
+        Histories::Local(..) => {
+            let resolved = history::resolved_directories(&resolve);
+            if !resolved.is_empty() && !send(Progress::Resolved(resolved)) {
+                return;
+            }
+            Vec::new()
+        }
+        Histories::Device => resolve,
+    };
     let launches = seeds.iter().map(|seed| seed.launch.clone()).collect();
     let (mut reading, missing, resolved) =
         match Reading::open(histories, launches, check, resolve, cancel) {
@@ -1377,22 +1417,21 @@ impl Cagents {
                     .branch
                     .clone()
                     .unwrap_or_else(|| folder_name(&worktree.path)),
-                roots: with_resolved([worktree.path.clone()]),
-                nested: with_resolved(
-                    project
-                        .worktrees
-                        .iter()
-                        .filter(|other| {
-                            other.path != worktree.path && other.path.starts_with(&worktree.path)
-                        })
-                        .map(|other| other.path.clone())
-                        .chain([worktree.path.join(".worktrees")]),
-                ),
+                roots: vec![worktree.path.clone()],
+                nested: project
+                    .worktrees
+                    .iter()
+                    .filter(|other| {
+                        other.path != worktree.path && other.path.starts_with(&worktree.path)
+                    })
+                    .map(|other| other.path.clone())
+                    .chain([worktree.path.join(".worktrees")])
+                    .collect(),
             });
         Some(Scope {
             reach: Reach::Project,
             project: project_name,
-            roots: with_resolved(roots),
+            roots,
             worktree,
         })
     }
@@ -1481,7 +1520,7 @@ impl Cagents {
             Some(Scope {
                 reach: Reach::Project,
                 project: folder_name(&directory),
-                roots: with_resolved([directory.clone()]),
+                roots: vec![directory.clone()],
                 worktree: None,
             })
         });
@@ -1654,15 +1693,7 @@ impl Cagents {
                 (!cfg!(test)).then(history::store_path).flatten(),
             )
         };
-        let resolve = if remote {
-            self.resume_ui
-                .scope
-                .as_ref()
-                .map(Scope::directories)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let resolve = (self.resume_ui.scope.as_ref()).map_or_else(Vec::new, Scope::directories);
         let (sender, receiver) = async_channel::bounded(2);
         let spawned = std::thread::Builder::new()
             .name("resume-index".into())
@@ -2310,7 +2341,7 @@ impl Cagents {
             }
             Progress::Resolved(resolved) => {
                 if let Some(scope) = &mut self.resume_ui.scope {
-                    scope.resolve(&resolved);
+                    scope.resolve(resolved);
                 }
                 // The matches are recounted below, keeping the choice.
             }
@@ -4799,26 +4830,23 @@ fn resume_matches(
     keep_written(&mut ranked, |(fit, _)| *fit);
     let kept = chosen.filter(|chosen| !ranked.contains(chosen));
     let mut counts = [0; Reach::ALL.len()];
+    let reach = scope.map_or(Reach::Everywhere, |scope| scope.reach);
+    let mut places = scope.map(Places::new);
+    let mut reaches = |index: usize| match &mut places {
+        Some(places) => places.reaches(&rows[index]),
+        None => Reach::ALL.map(|reach| reach == Reach::Everywhere),
+    };
     ranked.retain(|(_, index)| {
-        let row = &rows[*index];
-        let Some(scope) = scope else {
-            counts[Reach::Everywhere.index()] += 1;
-            return true;
-        };
-        for reach in Reach::ALL {
-            if scope.admits(reach, row) {
-                counts[reach.index()] += 1;
-            }
+        let listed = reaches(*index);
+        for (count, listed) in counts.iter_mut().zip(listed) {
+            *count += usize::from(listed);
         }
-        scope.admits(scope.reach, row)
+        listed[reach.index()]
     });
-    if let Some(kept) = kept {
-        let reach = scope.map_or(Reach::Everywhere, |scope| scope.reach);
-        if scope.is_none_or(|scope| scope.admits(reach, &rows[kept.1])) {
-            // Only here: looking elsewhere lists the rows anew, without it.
-            counts[reach.index()] += 1;
-            ranked.push(kept);
-        }
+    if let Some(kept) = kept.filter(|(_, index)| reaches(*index)[reach.index()]) {
+        // Only here: looking elsewhere lists the rows anew, without it.
+        counts[reach.index()] += 1;
+        ranked.push(kept);
     }
     // Stable, so equally good matches stay newest first.
     ranked.sort_by_key(|(fit, _)| *fit);
