@@ -3256,6 +3256,11 @@ mod workload {
         PullRequestState::{Merged, Open},
         Relation,
     };
+    use cosmic::iced::{
+        advanced::{mouse, renderer::Style},
+        runtime::{UserInterface, user_interface::Cache},
+    };
+    use std::cell::RefCell;
     use std::time::{Duration, Instant};
 
     const WORKTREES: usize = 3000;
@@ -3356,6 +3361,8 @@ mod workload {
                 summary.median, summary.p95, summary.worst
             );
         };
+        let theme = cosmic::Theme::dark();
+        let surface = RefCell::new((super::super::tests::headless_renderer(), Cache::new()));
         let frame = |app: &Cagents| {
             time("work summary", &|| {
                 drop(std::hint::black_box(app.work_summary(chat)))
@@ -3368,6 +3375,22 @@ mod workload {
                     chat,
                     app.pane_inspector_toggle(chat, true),
                 )))
+            });
+            time("sections frame", &|| {
+                let (renderer, cache) = &mut *surface.borrow_mut();
+                let mut ui = UserInterface::build(
+                    app.context_card_view(chat, app.pane_inspector_toggle(chat, true)),
+                    iced::Size::new(app.pane_inspector_width(chat), 1000.0),
+                    std::mem::take(cache),
+                    renderer,
+                );
+                ui.draw(
+                    renderer,
+                    &theme,
+                    &Style::default(),
+                    mouse::Cursor::Unavailable,
+                );
+                *cache = ui.into_cache();
             });
         };
         frame(&app);
