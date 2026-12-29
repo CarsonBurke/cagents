@@ -70,6 +70,7 @@ impl Device {
         }));
         host.services()
             .set_prompt_answering(Some(answering.clone()));
+        host.services().prompt_offers().long_started();
         Self {
             root: path.parent().unwrap().to_owned(),
             host,
@@ -1140,9 +1141,11 @@ fn a_stop_waits_for_an_answer_being_handed_over() {
 #[test]
 fn a_stop_in_a_new_daemon_waits_for_the_answers_of_the_one_before() {
     let (within, peer) = (Duration::from_secs(1), Uuid::new_v4());
-    let waited = |started: Instant, stuck: bool| {
+    let waited = |long: bool, stuck: bool| {
         let offers = Offers::default();
-        offers.started.set(started).unwrap();
+        if long {
+            offers.long_started();
+        }
         if stuck {
             offers.handing.lock().unwrap().insert(peer, 1);
         }
@@ -1150,13 +1153,13 @@ fn a_stop_in_a_new_daemon_waits_for_the_answers_of_the_one_before() {
         offers.until_handed_over(peer, within);
         asked.elapsed()
     };
-    let now = Instant::now();
-    waited(now, false);
-    assert!(now.elapsed() >= within);
+    let started = Instant::now();
+    waited(false, false);
+    assert!(started.elapsed() >= within);
     // One that has run for longer waits for nothing.
-    assert!(waited(now - within * 10, false) < within);
+    assert!(waited(true, false) < within);
     // One of its own that is stuck is waited for in the same time.
-    let both = waited(Instant::now(), true);
+    let both = waited(false, true);
     assert!(both >= within && both < within * 2, "{both:?}");
 }
 

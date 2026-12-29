@@ -27,15 +27,6 @@ pub(super) fn execute(
     client
         .authenticate(context.authority.clone())
         .map_err(protocol_error)?;
-    let shown = client
-        .automation_with_visibility(context.authority.clone(), Request::Show { id })
-        .map_err(protocol_error)?;
-    let Response::Automation(bot) = shown else {
-        return Err(AppError::new(
-            "protocol",
-            "The daemon did not return the bot",
-        ));
-    };
     let mut ask = |request| match client.prompt_devices(request).map_err(protocol_error)? {
         Some(Reply::Devices(devices)) => Ok(devices),
         Some(Reply::Linked(_)) => Err(AppError::new(
@@ -59,25 +50,37 @@ pub(super) fn execute(
         Choice::These(named) => ask(choosing(false, named.clone(), named))?,
         Choice::Every(again) => {
             let linked = ask(Ask::Read { automation: id })?;
-            // The daemon leaves out one that is stopped, also just now.
-            let linked = linked.devices.into_iter().map(|device| device.device);
+            // The daemon leaves out one stopped since. One built from main
+            // before `again` would take in any that is named.
+            let linked = linked.devices.into_iter();
+            let linked = linked.filter(|device| device.standing != Standing::Stopped);
+            let linked = linked.map(|device| device.device).chain(again.clone());
             ask(choosing(true, linked.collect(), again))?
         }
     };
-    let paused = !bot.enabled || bot.blocked.is_some();
-    let agent = &bot.definition.agent;
-    let mode = agent.permission_mode.as_deref();
-    let access = mode.map(|mode| permission_mode::spec_label(agent.provider, mode));
-    let human = format!(
-        "{}\n{}",
-        decides(&bot.definition.name, paused, access),
-        human(&devices)
-    );
+    // Last, so that an agent hears first that this is the person's to choose:
+    // the bot itself it may only read in its own project.
+    let shown = client.automation_with_visibility(context.authority.clone(), Request::Show { id });
+    let bot = match shown {
+        Ok(Response::Automation(bot)) => Some(bot),
+        _ => None,
+    };
+    let paused = bot
+        .as_ref()
+        .map(|bot| !bot.enabled || bot.blocked.is_some());
+    let agent = bot.as_ref().map(|bot| &bot.definition.agent);
+    let mode = agent.and_then(|agent| agent.permission_mode.as_deref());
+    let mut human = human(&devices);
+    if let (Some(bot), Some(paused), Some(agent)) = (&bot, paused, agent) {
+        let access = mode.map(|mode| permission_mode::spec_label(agent.provider, mode));
+        let decides = decides(&bot.definition.name, paused, access);
+        human = format!("{decides}\n{human}");
+    }
     Ok(CommandOutput {
         command: "automation.devices",
         data: json!({
             "automation": id,
-            "name": bot.definition.name,
+            "name": bot.as_ref().map(|bot| &bot.definition.name),
             "paused": paused,
             "permission_mode": mode,
             "every": devices.every,
@@ -93,10 +96,10 @@ fn decides(name: &str, paused: bool, access: Option<&str>) -> String {
     let access = access.map_or_else(|| "its agent's default".into(), super::super::format::plain);
     if paused {
         format!(
-            "{name} is paused. Once on, it decides on this computer, with permissions: {access}"
+            "{name} is paused. Once on, it decides permission prompts on this computer, with permissions: {access}"
         )
     } else {
-        format!("{name} decides on this computer, with permissions: {access}")
+        format!("{name} decides permission prompts on this computer, with permissions: {access}")
     }
 }
 
@@ -225,11 +228,11 @@ mod tests {
         );
         assert_eq!(
             decides("Reviewer", false, Some("Full access")),
-            "Reviewer decides on this computer, with permissions: Full access"
+            "Reviewer decides permission prompts on this computer, with permissions: Full access"
         );
         assert_eq!(
             decides("Reviewer", true, None),
-            "Reviewer is paused. Once on, it decides on this computer, with permissions: its agent's default"
+            "Reviewer is paused. Once on, it decides permission prompts on this computer, with permissions: its agent's default"
         );
     }
 

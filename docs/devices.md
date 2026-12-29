@@ -732,6 +732,10 @@ passes over it. Naming that device chooses it again: along with the others the
 bot answers, or after `--every`. Unlinking a device, or linking it again, starts
 fresh and forgets that it was stopped.
 
+This computer hears of a stop when it next reaches the device for that bot. If
+you took the device off the bot before that, and the device was told so, it never
+does. Choosing the device again, also with `--every`, then lets the bot answer.
+
 ### Stopping a computer on the device
 
 A computer whose bots answer the permission prompts of this one can be stopped
