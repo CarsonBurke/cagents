@@ -5988,7 +5988,8 @@ fn load_review(
     let (initial, mut header, remote, mut early) = if previous.is_some() {
         (api.review_refresh(&key, cancellation), None, None, None)
     } else {
-        // What GitHub says of a pull request it won't show is said at once.
+        // What GitHub says of a pull request it won't show is said at once, or
+        // on a device, when it has done what it was already sent.
         let (beside, _tie) = cancellation.child();
         let beside = &beside;
         std::thread::scope(|scope| {

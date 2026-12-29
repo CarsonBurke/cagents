@@ -420,6 +420,12 @@ mod tests {
     use super::*;
     use std::thread;
 
+    /// Has the next failure count, as one of a read that waited the last out.
+    fn wait_out(host: &str) {
+        let mut budgets = BUDGETS.lock().unwrap();
+        budgets.get_mut(&budget_key(host)).unwrap().counted = None;
+    }
+
     #[test]
     fn a_gh_to_set_up_is_looked_for_again_soon_however_often_it_was_missing() {
         let failure = |kind| {
@@ -430,13 +436,7 @@ mod tests {
             with_scope("gh-to-set-up", || {
                 for _ in 0..8 {
                     failed(host, &error);
-                    // Each is asked for once the one before has been waited out.
-                    BUDGETS
-                        .lock()
-                        .unwrap()
-                        .get_mut(&budget_key(host))
-                        .unwrap()
-                        .counted = None;
+                    wait_out(host);
                 }
                 let waits = ready_at(host).unwrap().saturating_sub(now());
                 BUDGETS.lock().unwrap().remove(&budget_key(host));
@@ -1113,6 +1113,7 @@ Retry-After: 120
         assert!(!ready(host, false));
         assert!(ready(host, true));
         let first = BUDGETS.lock().unwrap().get(host).unwrap().due;
+        wait_out(host);
         failed(host, &GitHubError::Inspection("offline".into()));
         assert!(BUDGETS.lock().unwrap().get(host).unwrap().due > first);
         failed(
@@ -1158,6 +1159,7 @@ Retry-After: 120
         }
         for _ in 0..40 {
             failed(host, &failure("gh: Bad Gateway (HTTP 502)\n"));
+            wait_out(host);
         }
         assert!(wait() > 1000);
         failed(host, &failure("error connecting to api.github.com\n"));

@@ -2201,7 +2201,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             cancellation,
         )?;
         let common_dir = parse_path_line(&output.stdout, "common_dir")?;
-        let _guard = PULL_REQUEST_FETCH_LOCKS.lock(&common_dir);
         let base_source = fetch.base_source();
         // `fetch_lacks` reads Git's refusals.
         let mut command = self
@@ -2227,6 +2226,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if let Some(limit) = limit {
             command = command.timeout(limit);
         }
+        let _guard = PULL_REQUEST_FETCH_LOCKS
+            .lock_unless_cancelled(&common_dir, cancellation)
+            .ok_or_else(|| {
+                crate::process::process_failure(
+                    &command,
+                    ProcessFailureKind::Cancelled,
+                    "operation was cancelled before launch",
+                    false,
+                )
+            })?;
         self.run_checked(&command, cancellation)
             .map_err(|failure| {
                 if fetch_lacks(&failure, &base_source) {
@@ -2315,7 +2324,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             Oid::parse_object(parse_utf8_line(&merge_base.stdout, "merge_base").ok()?).ok()?;
         let common_dir = read(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
         let common_dir = parse_path_line(&common_dir.stdout, "common_dir").ok()?;
-        let _guard = PULL_REQUEST_FETCH_LOCKS.lock(&common_dir);
+        let _guard = PULL_REQUEST_FETCH_LOCKS.lock_unless_cancelled(&common_dir, cancellation)?;
         // The refs keep the commits here for as long as they are reviewed.
         self.run_checked(
             &self
