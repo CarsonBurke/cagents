@@ -260,13 +260,8 @@ impl Known {
         })
     }
 
-    /// The name of its default branch.
     fn default_branch(&self) -> Option<&str> {
-        let refname = self.local.as_ref()?.base.as_ref()?.refname.as_str();
-        refname.strip_prefix("refs/heads/").or_else(|| {
-            let (_, branch) = refname.strip_prefix("refs/remotes/")?.split_once('/')?;
-            Some(branch)
-        })
+        self.local.as_ref()?.default_branch()
     }
 }
 

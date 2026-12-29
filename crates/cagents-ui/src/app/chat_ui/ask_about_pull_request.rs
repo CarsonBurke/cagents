@@ -240,20 +240,26 @@ impl Cagents {
         target: &ReviewTarget,
         workers: &[TerminalId],
     ) -> Option<(CardId, chat::Session)> {
-        // One it has no record of may have the branch checked out.
+        // One it doesn't name may have the branch checked out, or a subagent
+        // or an agent that made it. Such an agent has a chat of its own, so
+        // the chat that started it is asked only while the daemon names nobody.
         self.open_chat_of(workers).or_else(|| {
             let now = crate::live_read::now_ms();
             self.open_chats()
                 .filter_map(|(chat, session)| {
-                    let relation = self.pull_request_memory.works_on(
+                    let (relation, by_agent) = self.pull_request_memory.works_on(
                         session.id,
                         &target.repository,
                         target.pull_request.number,
                         now,
                     )?;
-                    Some((relation, chat, session))
+                    (!by_agent || workers.is_empty()).then_some((
+                        (by_agent, relation),
+                        chat,
+                        session,
+                    ))
                 })
-                .min_by_key(|(relation, ..)| *relation)
+                .min_by_key(|(how, ..)| *how)
                 .map(|(_, chat, session)| (chat, session.clone()))
         })
     }
@@ -590,6 +596,56 @@ mod tests {
         assert_eq!(runtime.composer.text().trim_end(), asked);
     }
 
+    /// A chat's list with the pull request `ask` is about.
+    fn listed(
+        ask: &AgentAsk,
+        relation: Relation,
+        by_subagent: bool,
+        current_branch: bool,
+    ) -> ConversationPullRequests {
+        ConversationPullRequests {
+            issues: Vec::new(),
+            generated_at_unix_ms: crate::live_read::now_ms(),
+            repository: Some(ask.target.repository.clone()),
+            pull_requests: vec![ConversationPullRequest {
+                repository: ask.target.repository.clone(),
+                number: 7,
+                relation,
+                by_subagent,
+                current_branch,
+                pull_request: None,
+                observed_at_unix_ms: None,
+                diff: None,
+                checks: Vec::new(),
+                changed_files: None,
+            }],
+            transcript: TranscriptCoverage::Complete,
+            forge_error: None,
+            worktrees: Vec::new(),
+        }
+    }
+
+    /// The daemon records what a chat's subagent did some time after, and until
+    /// then names nobody. Once it names someone, a chat that may only have
+    /// started them isn't asked.
+    #[test]
+    fn a_question_waits_in_the_chat_whose_subagent_made_the_pull_request() {
+        for (workers, asked) in [(vec![], true), (vec![TerminalId::new()], false)] {
+            let (mut app, card, ask) = asking("Why two reads?");
+            let folder = tempfile::tempdir().unwrap();
+            let lead = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("lead"));
+            let made = listed(&ask, Relation::Created, true, false);
+            let session = session(&app, lead);
+            assert!(app.pull_request_memory.remember(session, &made));
+            drop(app.workspace.focus(card));
+            drop(app.put_in_agents_chat(card, ask, &workers, None));
+
+            let written = chat_runtime(&app, lead).composer.text();
+            assert_eq!(written.contains("Why two reads?"), asked, "{written:?}");
+            assert_eq!(chats(&app), if asked { 1 } else { 2 });
+        }
+    }
+
     /// The daemon records who wrote a pull request; this window also knows
     /// whose folder has its branch checked out.
     #[test]
@@ -599,26 +655,7 @@ mod tests {
         let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
         let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
         for (chat, current_branch) in [(other, false), (maker, true)] {
-            let listed = ConversationPullRequests {
-                issues: Vec::new(),
-                generated_at_unix_ms: crate::live_read::now_ms(),
-                repository: Some(ask.target.repository.clone()),
-                pull_requests: vec![ConversationPullRequest {
-                    repository: ask.target.repository.clone(),
-                    number: 7,
-                    relation: Relation::Mentioned,
-                    by_subagent: false,
-                    current_branch,
-                    pull_request: None,
-                    observed_at_unix_ms: None,
-                    diff: None,
-                    checks: Vec::new(),
-                    changed_files: None,
-                }],
-                transcript: TranscriptCoverage::Complete,
-                forge_error: None,
-                worktrees: Vec::new(),
-            };
+            let listed = listed(&ask, Relation::Mentioned, false, current_branch);
             let chat = session(&app, chat);
             assert!(app.pull_request_memory.remember(chat, &listed));
         }

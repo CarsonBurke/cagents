@@ -159,6 +159,17 @@ pub(super) struct Local {
     pub listed_at: Option<Instant>,
 }
 
+impl Local {
+    /// The name of the default branch, whichever remote it was read from.
+    pub fn default_branch(&self) -> Option<&str> {
+        let refname = self.base.as_ref()?.refname.as_str();
+        refname.strip_prefix("refs/heads/").or_else(|| {
+            let (_, branch) = refname.strip_prefix("refs/remotes/")?.split_once('/')?;
+            Some(branch)
+        })
+    }
+}
+
 pub(super) struct Input<'a> {
     pub id: ProjectId,
     pub repository: &'a Path,

@@ -5,8 +5,10 @@
 //!
 //! A remembered list stands in only while no inspector holds one for the
 //! conversation, and labels as any unwatched list does: titles, and only the
-//! states that still hold from when each was read. The store is shared by
-//! every window; see [`PullRequestMemoryStore`].
+//! states that still hold from when each was read. An inspector's list takes
+//! from it what the daemon can't say of a pull request yet, as when it has just
+//! started. The store is shared by every window; see
+//! [`PullRequestMemoryStore`].
 
 use super::*;
 use crate::persistence::{PullRequestMemoryStore, RememberedList, StoreError};
@@ -14,12 +16,9 @@ use crate::work::{
     ConversationIssue, ConversationPullRequest, ConversationPullRequests, Read, TranscriptCoverage,
 };
 use cagents_ui_transcript::chat_ui::pull_request_links::{
-    conversation_read_at, named_failing_check, same_conversation_link,
+    named_failing_check, same_conversation_link,
 };
-use std::{
-    cell::RefCell,
-    sync::{Mutex, Weak},
-};
+use std::sync::Mutex;
 
 /// How long after a list changes it is saved: the daemon lists a
 /// conversation again as each of its pull requests is read, and those are
@@ -30,7 +29,7 @@ const SAVE_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
 /// Lists not taken again for this long are not used.
 const KEPT_FOR_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-/// Rows kept of one conversation's list, in its order: worked-on first.
+/// Rows kept of one conversation's list, its own before its agents'.
 const KEPT_ROWS: usize = 500;
 
 /// The remembered lists the store held, decoded.
@@ -40,55 +39,6 @@ pub(in crate::app) struct Remembered {
     pub(super) listed_at: u64,
     pub(super) list: Arc<ConversationPullRequests>,
     revision: u64,
-    /// The inspector list with unread rows filled from each chat's prior list.
-    with_unread: RefCell<Vec<FilledList>>,
-}
-
-struct FilledList {
-    listed: Weak<ConversationPullRequests>,
-    taken: Option<Weak<ConversationPullRequests>>,
-    list: Arc<ConversationPullRequests>,
-}
-
-impl Remembered {
-    pub(super) fn with_unread(
-        &self,
-        listed: &Arc<ConversationPullRequests>,
-        taken: Option<&Arc<ConversationPullRequests>>,
-    ) -> Arc<ConversationPullRequests> {
-        let taken = taken.filter(|taken| {
-            taken.generated_at_unix_ms <= listed.generated_at_unix_ms && !Arc::ptr_eq(taken, listed)
-        });
-        if taken.is_none() && self.list.generated_at_unix_ms == listed.generated_at_unix_ms {
-            return self.list.clone();
-        }
-        let source = Arc::downgrade(listed);
-        let prior = taken.map(Arc::downgrade);
-        let mut cache = self.with_unread.borrow_mut();
-        cache.retain(|filled| {
-            filled.listed.ptr_eq(&source)
-                && (filled
-                    .taken
-                    .as_ref()
-                    .is_none_or(|taken| taken.strong_count() > 0)
-                    || Arc::strong_count(&filled.list) > 1)
-        });
-        if let Some(filled) = cache.iter().find(|filled| {
-            (filled.taken.as_ref().map(Weak::as_ptr) == taken.map(Arc::as_ptr))
-                || taken.is_some_and(|taken| Arc::ptr_eq(taken, &filled.list))
-        }) {
-            return filled.list.clone();
-        }
-        let mut list = kept(listed);
-        fill_unread(&mut list, &[taken.map(AsRef::as_ref), Some(&self.list)]);
-        let list = Arc::new(list);
-        cache.push(FilledList {
-            listed: source,
-            taken: prior,
-            list: list.clone(),
-        });
-        list
-    }
 }
 
 /// Why the store couldn't be read or written.
@@ -254,7 +204,7 @@ impl Memory {
             match self.lists.get(&conversation) {
                 Some(held) if held.listed_at >= stored.generated_at_unix_ms => {
                     let mut list = (*held.list).clone();
-                    if fill_unread(&mut list, &[Some(&stored)]) {
+                    if fill_unread(&mut list, &stored) {
                         list.generated_at_unix_ms = held.listed_at;
                         self.hold(conversation, Arc::new(list));
                         self.unsaved.insert(conversation);
@@ -286,7 +236,6 @@ impl Memory {
                 listed_at: list.generated_at_unix_ms,
                 list,
                 revision: self.revision,
-                with_unread: Default::default(),
             },
         );
     }
@@ -311,24 +260,26 @@ impl Memory {
     }
 
     /// How `conversation` works on the pull request, when it wrote its changes
-    /// or has its branch checked out.
+    /// or has its branch checked out, and whether only an agent of its did.
     pub(in crate::app) fn works_on(
         &self,
         conversation: TerminalId,
         repository: &GitHubRepoKey,
         number: u64,
         now: u64,
-    ) -> Option<crate::work::Relation> {
+    ) -> Option<(crate::work::Relation, bool)> {
         use crate::work::Relation;
         let list = &self.list(conversation, now)?.list;
         let row = list
             .pull_requests
             .iter()
             .find(|row| row.number == number && row.repository.same_repository(repository))?;
-        if row.relation.holds() {
-            Some(row.relation)
+        if row.relation.holds() && !row.by_subagent {
+            Some((row.relation, false))
+        } else if row.current_branch {
+            Some((Relation::CheckedOut, false))
         } else {
-            row.current_branch.then_some(Relation::CheckedOut)
+            row.relation.holds().then_some((row.relation, true))
         }
     }
 
@@ -350,7 +301,7 @@ impl Memory {
             }
             let mut issues = kept_issues(list);
             if !matches!(list.transcript, TranscriptCoverage::Empty { .. }) {
-                carry_issues(&mut issues, &list.pull_requests, &[Some(&held.list)]);
+                carry_issues(&mut issues, &list.pull_requests, &held.list);
             }
             if held.list.repository == list.repository
                 && issues_alike(&held.list.issues, &issues)
@@ -376,7 +327,6 @@ impl Memory {
                     held.revision = self.revision;
                 }
                 if refreshed || held.listed_at < list.generated_at_unix_ms {
-                    held.with_unread.get_mut().clear();
                     self.unflushed.entry(conversation).or_insert(held.listed_at);
                 }
                 held.listed_at = list.generated_at_unix_ms;
@@ -388,7 +338,7 @@ impl Memory {
             return false;
         }
         if let Some(held) = self.lists.get(&conversation) {
-            fill_unread(&mut list, &[Some(&held.list)]);
+            fill_unread(&mut list, &held.list);
         }
         self.hold(conversation, Arc::new(list));
         self.unsaved.insert(conversation);
@@ -558,7 +508,7 @@ fn unchanged_rows(
     incoming: &[ConversationPullRequest],
 ) -> Option<Vec<RowRefresh>> {
     let mut refreshes = Vec::new();
-    let mut incoming = incoming.iter();
+    let mut incoming = kept_rows(incoming);
     for (index, held) in held.iter().enumerate() {
         let same_identity = |row: &ConversationPullRequest| {
             row.repository == held.repository
@@ -592,7 +542,7 @@ fn unchanged_rows(
             }
         }
     }
-    (held.len() == KEPT_ROWS || !incoming.any(consistent)).then_some(refreshes)
+    (!incoming.any(consistent)).then_some(refreshes)
 }
 
 struct RowRefresh {
@@ -643,12 +593,22 @@ fn encode(pending: &PendingList) -> Option<RememberedList> {
     })
 }
 
-/// Fills unread rows from the newest earlier read of each pull request, and
-/// carries the issues earlier lists read.
-fn fill_unread(
-    list: &mut ConversationPullRequests,
-    earlier: &[Option<&ConversationPullRequests>],
-) -> bool {
+/// What `earlier` read of the pull request `row` is for.
+fn read_of<'a>(
+    earlier: &'a ConversationPullRequests,
+    row: &ConversationPullRequest,
+) -> Option<&'a ConversationPullRequest> {
+    earlier.pull_requests.iter().find(|earlier| {
+        earlier.pull_request.is_some()
+            && earlier.number == row.number
+            && earlier.repository.same_repository(&row.repository)
+            && consistent(earlier)
+    })
+}
+
+/// Fills `list`'s unread rows from what `earlier` read of each, and carries
+/// the issues it read. Whether that changed anything.
+fn fill_unread(list: &mut ConversationPullRequests, earlier: &ConversationPullRequests) -> bool {
     if matches!(list.transcript, TranscriptCoverage::Empty { .. }) {
         return false;
     }
@@ -658,19 +618,7 @@ fn fill_unread(
         .iter_mut()
         .filter(|row| row.pull_request.is_none())
     {
-        if let Some(earlier) = earlier
-            .iter()
-            .flatten()
-            .filter_map(|list| {
-                list.pull_requests.iter().find(|earlier| {
-                    earlier.pull_request.is_some()
-                        && earlier.number == row.number
-                        && earlier.repository.same_repository(&row.repository)
-                        && consistent(earlier)
-                })
-            })
-            .max_by_key(|row| conversation_read_at(row))
-        {
+        if let Some(earlier) = read_of(earlier, row) {
             row.pull_request = earlier.pull_request.clone();
             row.observed_at_unix_ms = earlier.observed_at_unix_ms;
             row.checks = earlier.checks.clone();
@@ -682,36 +630,67 @@ fn fill_unread(
     carry_issues(&mut list.issues, &list.pull_requests, earlier) || filled
 }
 
-/// Carries into `issues` each issue an earlier list read that `issues` lacks,
-/// as the first of `earlier` to read it said, unless a row now names its number as a
-/// pull request. The daemon lists an issue only once it has read it, so a
-/// list from a daemon that has just started would otherwise forget them.
+/// As [`fill_unread`], for a shared list, copied only when `earlier` read a
+/// pull request it has yet to.
+pub(super) fn fill_shared(
+    list: &mut Arc<ConversationPullRequests>,
+    earlier: &ConversationPullRequests,
+) -> bool {
+    list.pull_requests
+        .iter()
+        .any(|row| row.pull_request.is_none() && read_of(earlier, row).is_some())
+        && fill_unread(Arc::make_mut(list), earlier)
+}
+
+/// Carries into `issues` each issue `earlier` read that `issues` lacks, unless
+/// a row now names its number as a pull request. The daemon lists an issue
+/// only once it has read it, so a list from a daemon that has just started
+/// would otherwise forget them.
 fn carry_issues(
     issues: &mut Vec<ConversationIssue>,
     rows: &[ConversationPullRequest],
-    earlier: &[Option<&ConversationPullRequests>],
+    earlier: &ConversationPullRequests,
 ) -> bool {
     let named = |issue: &ConversationIssue, other: &ConversationIssue| {
         issue.number == other.number && issue.repository.same_repository(&other.repository)
     };
     let mut carried = false;
-    for list in earlier.iter().flatten() {
-        for earlier in list.issues.iter().filter(|issue| consistent_issue(issue)) {
-            if issues.len() >= KEPT_ROWS
-                || rows.iter().any(|row| {
-                    row.number == earlier.number
-                        && row.repository.same_repository(&earlier.repository)
-                })
-            {
-                continue;
-            }
-            if !issues.iter().any(|issue| named(issue, earlier)) {
-                issues.push(earlier.clone());
-                carried = true;
-            }
+    for earlier in earlier
+        .issues
+        .iter()
+        .filter(|issue| consistent_issue(issue))
+    {
+        if issues.len() >= KEPT_ROWS
+            || rows.iter().any(|row| {
+                row.number == earlier.number && row.repository.same_repository(&earlier.repository)
+            })
+        {
+            continue;
+        }
+        if !issues.iter().any(|issue| named(issue, earlier)) {
+            issues.push(earlier.clone());
+            carried = true;
         }
     }
     carried
+}
+
+/// The [`KEPT_ROWS`] of `rows` to keep, as they are listed. A conversation's
+/// agents can have worked on hundreds of pull requests, which take only the
+/// room its own leave.
+fn kept_rows(rows: &[ConversationPullRequest]) -> impl Iterator<Item = &ConversationPullRequest> {
+    let own = rows.iter().filter(|row| !row.by_subagent).count();
+    let mut room = KEPT_ROWS.saturating_sub(own);
+    rows.iter()
+        .filter(move |row| {
+            if !row.by_subagent {
+                return true;
+            }
+            let fits = room > 0;
+            room -= usize::from(fits);
+            fits
+        })
+        .take(KEPT_ROWS)
 }
 
 /// What of `list` is kept: the rows chats label from, each checked against
@@ -722,11 +701,8 @@ fn kept(list: &ConversationPullRequests) -> ConversationPullRequests {
         issues: kept_issues(list),
         generated_at_unix_ms: list.generated_at_unix_ms,
         repository: list.repository.clone(),
-        pull_requests: list
-            .pull_requests
-            .iter()
+        pull_requests: kept_rows(&list.pull_requests)
             .filter(|row| consistent(row))
-            .take(KEPT_ROWS)
             .map(|row| {
                 // A link's card names the failing check when it is the only
                 // one.
@@ -794,7 +770,9 @@ mod tests {
     use crate::work::{
         Check, CheckOutcome, CheckState, DiffStat, PullRequest, PullRequestState, Relation, Review,
     };
-    use cagents_ui_transcript::chat_ui::pull_request_links::{Board, Inspected, Tooled};
+    use cagents_ui_transcript::chat_ui::pull_request_links::{
+        Board, Inspected, Tooled, conversation_read_at,
+    };
 
     fn repository() -> GitHubRepoKey {
         GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap()
@@ -1198,16 +1176,53 @@ mod tests {
         let mut named = row(7, "https://github.com/owner/repo/pull/7");
         let mut pushed = row(8, "https://github.com/owner/repo/pull/8");
         pushed.relation = Relation::Pushed;
+        let mut agents = row(9, "https://github.com/owner/repo/pull/9");
+        agents.relation = Relation::Created;
+        agents.by_subagent = true;
         let repository = named.repository.clone();
-        assert!(memory.remember(conversation, &list(1, vec![named.clone(), pushed.clone()])));
+        let rows = vec![named.clone(), pushed.clone(), agents.clone()];
+        assert!(memory.remember(conversation, &list(1, rows)));
         let on = |memory: &Memory, number| memory.works_on(conversation, &repository, number, 2);
         assert_eq!(on(&memory, 7), None);
-        assert_eq!(on(&memory, 8), Some(Relation::Pushed));
-        assert_eq!(on(&memory, 9), None);
+        assert_eq!(on(&memory, 8), Some((Relation::Pushed, false)));
+        assert_eq!(on(&memory, 9), Some((Relation::Created, true)));
+        assert_eq!(on(&memory, 10), None);
 
         named.current_branch = true;
-        assert!(memory.remember(conversation, &list(2, vec![named, pushed])));
-        assert_eq!(on(&memory, 7), Some(Relation::CheckedOut));
+        agents.by_subagent = false;
+        assert!(memory.remember(conversation, &list(2, vec![named, pushed, agents])));
+        assert_eq!(on(&memory, 7), Some((Relation::CheckedOut, false)));
+        assert_eq!(on(&memory, 9), Some((Relation::Created, false)));
+    }
+
+    /// Links to what a chat only named keep their titles across a restart,
+    /// however much its agents did.
+    #[test]
+    fn a_conversations_own_rows_are_kept_before_those_of_its_agents() {
+        let named = |number: u64| {
+            row(
+                number,
+                &format!("https://github.com/owner/repo/pull/{number}"),
+            )
+        };
+        let mut rows: Vec<_> = (1..=KEPT_ROWS as u64)
+            .map(|number| ConversationPullRequest {
+                relation: Relation::Created,
+                by_subagent: true,
+                ..named(number)
+            })
+            .collect();
+        rows.push(named(9_000));
+        let mut memory = Memory::default();
+        let conversation = TerminalId::new();
+        assert!(memory.remember(conversation, &list(1, rows.clone())));
+        let kept = &memory.list(conversation, 2).unwrap().list.pull_requests;
+        assert_eq!(kept.len(), KEPT_ROWS);
+        assert_eq!(kept.last().map(|row| row.number), Some(9_000));
+        assert!(
+            !memory.remember(conversation, &list(2, rows)),
+            "listed again with nothing new"
+        );
     }
 
     #[test]
@@ -1227,11 +1242,11 @@ mod tests {
             .expect("valid repository");
         assert_eq!(
             memory.works_on(conversation, &mixed, 7, 2),
-            Some(Relation::Pushed)
+            Some((Relation::Pushed, false))
         );
         assert_eq!(
             memory.works_on(conversation, &mixed, 8, 2),
-            Some(Relation::CheckedOut)
+            Some((Relation::CheckedOut, false))
         );
     }
 
@@ -1466,48 +1481,10 @@ mod tests {
         assert_eq!(memory.take_unsaved().len(), 1);
     }
 
-    /// While GitHub fails, a chat labels from the inspector's list with
-    /// what was remembered of the rows it couldn't read.
-    #[test]
-    fn a_chat_keeps_titles_github_failed_to_read_again() {
-        let conversation = TerminalId::new();
-        let mut memory = Memory::default();
-        assert!(memory.remember(
-            conversation,
-            &list(1, vec![row(7, "https://github.com/owner/repo/pull/7")])
-        ));
-        let taken = cagents_ui_transcript::chat_ui::pull_request_links::Inspected::default();
-        let title = |memory: &Memory, listed: &Arc<ConversationPullRequests>| {
-            labelling_list(
-                Some(listed),
-                &taken,
-                conversation,
-                memory.list(conversation, 9),
-            )
-            .unwrap()
-            .pull_requests[0]
-                .pull_request
-                .as_ref()
-                .map(|pull_request| pull_request.title.clone())
-        };
-        // Nothing new: remembered as of this list.
-        let failed = Arc::new(list(2, vec![unread(7)]));
-        assert!(!memory.remember(conversation, &failed));
-        assert_eq!(title(&memory, &failed).as_deref(), Some("Change 7"));
-        // Something new: remembered with what was kept of the rest.
-        let failed = Arc::new(list(3, vec![unread(7), unread(9)]));
-        assert!(memory.remember(conversation, &failed));
-        assert_eq!(title(&memory, &failed).as_deref(), Some("Change 7"));
-        // A list the memory didn't take labels as it is.
-        let other = Arc::new(list(4, vec![unread(7)]));
-        assert_eq!(title(&memory, &other), None);
-    }
-
     #[test]
     fn a_mixed_read_keeps_fresh_details_and_fills_unread_rows() {
         let conversation = TerminalId::new();
         let mut memory = Memory::default();
-        let mut taken = cagents_ui_transcript::chat_ui::pull_request_links::Inspected::default();
         let mut listed = list(
             1,
             vec![
@@ -1515,104 +1492,27 @@ mod tests {
                 row(9, "https://github.com/owner/repo/pull/9"),
             ],
         );
-        assert!(memory.remember(conversation, &listed));
-        drop(memory.take_unsaved());
-
-        listed.generated_at_unix_ms = 2;
         listed.pull_requests[1].observed_at_unix_ms = Some(2);
         listed.pull_requests[1].diff = Some(DiffStat {
             additions: 3,
             deletions: 1,
         });
-        let listed = Arc::new(listed);
         assert!(memory.remember(conversation, &listed));
-        drop(memory.take_unsaved());
-        taken.accept(conversation, &listed, 2);
 
         let mut fresh = row(7, "https://github.com/owner/repo/pull/7");
         fresh.observed_at_unix_ms = Some(3);
-        fresh.pull_request.as_mut().unwrap().review = Some(crate::work::Review::Approved);
-        let mixed = Arc::new(list(3, vec![fresh, unread(9)]));
+        fresh.pull_request.as_mut().unwrap().review = Some(Review::Approved);
+        let mixed = list(3, vec![fresh, unread(9)]);
         assert!(memory.remember(conversation, &mixed));
-        let labelled = labelling_list(
-            Some(&mixed),
-            &taken,
-            conversation,
-            memory.list(conversation, 3),
-        )
-        .unwrap();
-        assert_eq!(labelled.pull_requests[0].observed_at_unix_ms, Some(3));
+        let held = &memory.list(conversation, 3).unwrap().list.pull_requests;
+        assert_eq!(held[0].observed_at_unix_ms, Some(3));
         assert_eq!(
-            labelled.pull_requests[0]
-                .pull_request
-                .as_ref()
-                .unwrap()
-                .review,
-            Some(crate::work::Review::Approved)
+            held[0].pull_request.as_ref().unwrap().review,
+            Some(Review::Approved)
         );
-        assert_eq!(labelled.pull_requests[1].observed_at_unix_ms, Some(2));
-        assert_eq!(
-            labelled.pull_requests[1]
-                .pull_request
-                .as_ref()
-                .unwrap()
-                .title,
-            "Change 9"
-        );
-        assert_eq!(labelled.pull_requests[1].diff, listed.pull_requests[1].diff);
-        assert!(memory.unsaved.contains(&conversation));
-
-        let mut changed = (*mixed).clone();
-        changed.generated_at_unix_ms = 4;
-        changed.pull_requests[0]
-            .pull_request
-            .as_mut()
-            .unwrap()
-            .title = "Renamed".into();
-        let changed = Arc::new(changed);
-        assert!(memory.remember(conversation, &changed));
-        let labelled = labelling_list(
-            Some(&changed),
-            &taken,
-            conversation,
-            memory.list(conversation, 4),
-        )
-        .unwrap();
-        assert_eq!(labelled.pull_requests[1].observed_at_unix_ms, Some(2));
-    }
-
-    #[test]
-    fn chats_of_one_conversation_reuse_only_their_own_filled_lists() {
-        let conversation = TerminalId::new();
-        let mut memory = Memory::default();
-        let mut first = Inspected::default();
-        let mut second = Inspected::default();
-        for (inspected, title, observed_at) in [
-            (&mut first, "First chat", 1),
-            (&mut second, "Second chat", 2),
-        ] {
-            let mut known = row(7, "https://github.com/owner/repo/pull/7");
-            known.pull_request.as_mut().unwrap().title = title.into();
-            known.observed_at_unix_ms = Some(observed_at);
-            inspected.accept(conversation, &Arc::new(list(2, vec![known])), 2);
-        }
-
-        let listed = Arc::new(list(3, vec![unread(7)]));
-        assert!(memory.remember(conversation, &listed));
-        let held = memory.list(conversation, 3);
-        let label = |inspected: &Inspected| {
-            labelling_list(Some(&listed), inspected, conversation, held).unwrap()
-        };
-        for (inspected, title) in [(&mut first, "First chat"), (&mut second, "Second chat")] {
-            let filled = label(inspected);
-            assert_eq!(
-                filled.pull_requests[0].pull_request.as_ref().unwrap().title,
-                title
-            );
-            assert!(Arc::ptr_eq(&filled, &label(inspected)));
-            inspected.accept(conversation, &filled, 3);
-            assert!(Arc::ptr_eq(&filled, &label(inspected)));
-        }
+        assert_eq!(held[1].observed_at_unix_ms, Some(2));
+        assert_eq!(held[1].pull_request.as_ref().unwrap().title, "Change 9");
+        assert_eq!(held[1].diff, listed.pull_requests[1].diff);
     }
 
     fn failure(unusable: bool) -> Saved {
@@ -1693,7 +1593,6 @@ mod tests {
                 listed_at: list.generated_at_unix_ms,
                 list,
                 revision: 1,
-                with_unread: Default::default(),
             });
             labelling_list(inspector, taken, conversation, remembered.as_ref())
                 .map(|list| list.generated_at_unix_ms)

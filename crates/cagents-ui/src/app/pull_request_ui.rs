@@ -165,8 +165,6 @@ pub enum Action {
 }
 
 /// The newest list a chat can label from, including a confirmed empty list.
-/// When GitHub couldn't be read for a row, the inspector can fill it with
-/// the facts the chat took earlier or the memory store held.
 pub(super) fn labelling_list(
     inspector: Option<&Arc<crate::work::ConversationPullRequests>>,
     taken: &cagents_ui_transcript::chat_ui::pull_request_links::Inspected,
@@ -182,15 +180,7 @@ pub(super) fn labelling_list(
     if let Some(listed) = inspector.filter(|list| {
         can_label_links(list) && prior_at.is_none_or(|at| list.generated_at_unix_ms >= at)
     }) {
-        // `Memory::remember` took this list first, filling those rows.
-        let filled = remembered.filter(|remembered| {
-            remembered.listed_at == listed.generated_at_unix_ms
-                && listed
-                    .pull_requests
-                    .iter()
-                    .any(|row| row.pull_request.is_none())
-        });
-        return Some(filled.map_or_else(|| listed.clone(), |held| held.with_unread(listed, taken)));
+        return Some(listed.clone());
     }
     match (taken, remembered) {
         (Some(taken), Some(remembered)) if remembered.listed_at > taken.generated_at_unix_ms => {
@@ -466,6 +456,7 @@ impl Cagents {
                 self.pull_request_inspector
                     .run
                     .update(watch.clone(), &self.pull_request_observations);
+                self.recall_inspected_work();
                 // The conversation's chat labels its links from the same list
                 // rather than watching it a second time.
                 let mut remembered = Task::none();
@@ -485,7 +476,12 @@ impl Cagents {
                 // worktrees.
                 Task::batch([remembered, self.freshen_candidates()])
             }
-            Action::MemoryLoaded(Ok(loaded)) => self.pull_request_memory.loaded(loaded),
+            Action::MemoryLoaded(Ok(loaded)) => {
+                let saving = self.pull_request_memory.loaded(loaded);
+                self.recall_inspected_work();
+                self.place_inspected_work();
+                saving
+            }
             Action::MemoryLoaded(Err(failure)) => self.pull_request_memory.load_failed(failure),
             Action::SaveMemory => self.pull_request_memory.save(),
             Action::MemorySaved(saved) => self.pull_request_memory.saved(saved),
@@ -1192,6 +1188,23 @@ impl Cagents {
         self.lists_worktree(directory).then(|| directory.clone())
     }
 
+    /// Has each inspector say what is remembered of the pull requests the
+    /// daemon couldn't describe, as when it has just started.
+    fn recall_inspected_work(&mut self) {
+        let now = unix_ms();
+        let State {
+            conversations, run, ..
+        } = &mut self.pull_request_inspector;
+        for state in conversations.values_mut().chain([run]) {
+            if let Some(remembered) = state
+                .conversation
+                .and_then(|conversation| self.pull_request_memory.list(conversation, now))
+            {
+                state.recall(&remembered.list, &self.pull_request_observations);
+            }
+        }
+    }
+
     /// Fits each inspected conversation's latest list into the rows its
     /// Work section shows, and settles which worktree its changes follow
     /// with what Projects lists now, so this runs when a list arrives and
@@ -1421,12 +1434,7 @@ impl Cagents {
     pub(super) fn copies_work(&self, card: CardId) -> bool {
         self.pull_request_inspector
             .conversation(card)
-            .is_some_and(|conversation| {
-                conversation
-                    .rows()
-                    .iter()
-                    .any(|row| row.relation.worked_on())
-            })
+            .is_some_and(conversation::State::lists_pull_requests)
     }
 
     /// Whether `card`'s Work header copy button just copied.
@@ -1693,6 +1701,42 @@ pub(super) mod tests {
         })
     }
 
+    /// A pull request the conversation opened, as GitHub last said it is.
+    pub(super) fn opened(
+        number: u64,
+        state: crate::work::PullRequestState,
+    ) -> crate::work::ConversationPullRequest {
+        let mut row = crate::work::ConversationPullRequest {
+            repository: repository(),
+            number,
+            relation: Relation::Created,
+            by_subagent: false,
+            current_branch: false,
+            pull_request: None,
+            observed_at_unix_ms: None,
+            diff: None,
+            checks: Vec::new(),
+            changed_files: None,
+        };
+        row.pull_request = Some(crate::work::PullRequest {
+            number,
+            title: format!("Change {number}"),
+            url: row.url(),
+            state,
+            draft: false,
+            head_oid: String::new(),
+            contains_local_head: true,
+            checks: None,
+            review: None,
+            updated_at: String::new(),
+            read: None,
+            size: None,
+            created_at: None,
+            mergeable: None,
+        });
+        row
+    }
+
     /// GitHub's first answer about `conversation`: these pull requests.
     pub(in crate::app) fn listed_rows(
         conversation: TerminalId,
@@ -1712,6 +1756,49 @@ pub(super) mod tests {
             }),
             first: true,
         })
+    }
+
+    /// A daemon that has just started lists a chat's work before it has read
+    /// what each pull request is, and what the window remembers of them can
+    /// come later still.
+    #[test]
+    fn work_the_daemon_cannot_describe_yet_shows_as_it_was_remembered() {
+        let (
+            mut app,
+            Panes {
+                conversation, chat, ..
+            },
+        ) = conversation_app();
+        app.sync_pull_request_inspector();
+        let list = |described: bool| {
+            let mut row = opened(4, crate::work::PullRequestState::Open);
+            row.by_subagent = true;
+            if !described {
+                row.pull_request = None;
+            }
+            let Action::Conversation(mut watch) = listed_rows(conversation, vec![row]) else {
+                unreachable!()
+            };
+            let conversation::Watch::Listed { list, .. } = &mut watch else {
+                unreachable!()
+            };
+            Arc::make_mut(list).generated_at_unix_ms = unix_ms();
+            (list.clone(), Action::Conversation(watch))
+        };
+        let remembered = list(true).0;
+        drop(app.handle_pull_request_ui(list(false).1));
+        assert_eq!(app.conversation_work_summary(chat).count, 0);
+
+        drop(
+            app.handle_pull_request_ui(Action::MemoryLoaded(Ok(vec![(conversation, remembered)]))),
+        );
+        assert_eq!(app.conversation_work_summary(chat).count, 1);
+        // The chat's links are labelled from the same list.
+        let shown = app
+            .pull_request_inspector
+            .conversation_list(conversation)
+            .unwrap();
+        assert!(shown.pull_requests[0].pull_request.is_some());
     }
 
     /// The Work header copies every pull request listed, or those its
@@ -1801,7 +1888,7 @@ pub(super) mod tests {
     /// whether or not the settings list mentions just now.
     #[test]
     fn copies_take_the_rows_the_list_draws_in_its_order() {
-        use crate::work::{PullRequest, PullRequestState};
+        use crate::work::PullRequestState::{Merged, Open};
         let (
             mut app,
             Panes {
@@ -1809,36 +1896,11 @@ pub(super) mod tests {
             },
         ) = working_app(&[], Vec::new());
         // Merged first, so folding them moves them.
-        let mut rows: Vec<(u64, Relation)> =
-            (1..=9).map(|number| (number, Relation::Created)).collect();
-        rows.push((10, Relation::Mentioned));
-        let mut action = listed(conversation, 2, &rows, true);
-        let Action::Conversation(conversation::Watch::Listed { list, .. }) = &mut action else {
-            unreachable!("listed lists");
-        };
-        for row in &mut Arc::get_mut(list).unwrap().pull_requests {
-            row.pull_request = Some(PullRequest {
-                number: row.number,
-                title: format!("Change {}", row.number),
-                url: row.url(),
-                state: if row.number <= 6 {
-                    PullRequestState::Merged
-                } else {
-                    PullRequestState::Open
-                },
-                draft: false,
-                head_oid: String::new(),
-                contains_local_head: true,
-                checks: None,
-                review: None,
-                updated_at: String::new(),
-                read: None,
-                size: None,
-                created_at: None,
-                mergeable: None,
-            });
-        }
-        drop(app.handle_pull_request_ui(action));
+        let mut rows: Vec<_> = (1..=10)
+            .map(|number| opened(number, if number <= 6 { Merged } else { Open }))
+            .collect();
+        rows[9].relation = Relation::Mentioned;
+        drop(app.handle_pull_request_ui(listed_rows(conversation, rows)));
         let copy = |app: &Cagents, copying| {
             app.copy_pull_requests(chat, &copying, CopyAs::Number)
                 .map(|(text, _)| text)
@@ -3189,10 +3251,20 @@ pub(super) mod tests {
 #[cfg(test)]
 mod workload {
     use super::*;
-    use crate::work::{ConversationWorktree, Relation};
+    use crate::work::{
+        ConversationWorktree,
+        PullRequestState::{Merged, Open},
+        Relation,
+    };
+    use cosmic::iced::{
+        advanced::{mouse, renderer::Style},
+        runtime::{UserInterface, user_interface::Cache},
+    };
+    use std::cell::RefCell;
     use std::time::{Duration, Instant};
 
     const WORKTREES: usize = 3000;
+    const TEAM: u64 = 250;
 
     #[test]
     #[ignore = "timing workload; run optimized with --ignored --nocapture"]
@@ -3289,18 +3361,50 @@ mod workload {
                 summary.median, summary.p95, summary.worst
             );
         };
-        time("work summary", &|| {
-            drop(std::hint::black_box(app.work_summary(chat)))
-        });
-        time("panel pin (per update)", &|| {
-            drop(std::hint::black_box(app.inspector_panel_pin()))
-        });
-        time("sections view", &|| {
-            drop(std::hint::black_box(app.context_card_view(
-                chat,
-                app.pane_inspector_toggle(chat, true),
-            )))
-        });
+        let theme = cosmic::Theme::dark();
+        let surface = RefCell::new((super::super::tests::headless_renderer(), Cache::new()));
+        let frame = |app: &Cagents| {
+            time("work summary", &|| {
+                drop(std::hint::black_box(app.work_summary(chat)))
+            });
+            time("panel pin (per update)", &|| {
+                drop(std::hint::black_box(app.inspector_panel_pin()))
+            });
+            time("sections view", &|| {
+                drop(std::hint::black_box(app.context_card_view(
+                    chat,
+                    app.pane_inspector_toggle(chat, true),
+                )))
+            });
+            time("sections frame", &|| {
+                let (renderer, cache) = &mut *surface.borrow_mut();
+                let mut ui = UserInterface::build(
+                    app.context_card_view(chat, app.pane_inspector_toggle(chat, true)),
+                    iced::Size::new(app.pane_inspector_width(chat), 1000.0),
+                    std::mem::take(cache),
+                    renderer,
+                );
+                ui.draw(
+                    renderer,
+                    &theme,
+                    &Style::default(),
+                    mouse::Cursor::Unavailable,
+                );
+                *cache = ui.into_cache();
+            });
+        };
+        frame(&app);
+
+        // A chat whose agents have opened hundreds, nearly all of them merged.
+        let rows = (1..=TEAM)
+            .map(|number| super::tests::opened(number, if number > 8 { Merged } else { Open }));
+        drop(app.handle_pull_request_ui(super::tests::listed_rows(conversation, rows.collect())));
+        assert_eq!(app.work_summary(chat).count, TEAM as usize);
+        for shown in [false, true] {
+            app.context_sections.merged_shown = shown;
+            eprintln!("{TEAM} pull requests, the merged ones shown: {shown}");
+            frame(&app);
+        }
     }
 
     #[test]

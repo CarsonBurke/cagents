@@ -41,8 +41,10 @@ pub(crate) struct Details {
     pub(crate) review: Option<Review>,
     pub(crate) merges_cleanly: Option<bool>,
     pub(crate) size: Option<Size>,
-    /// What the conversation did to it, when it did more than name it.
+    /// What the conversation did to it, when it did more than name it,
     pub(crate) relation: Option<Relation>,
+    /// and whether only agents of its did that.
+    pub(crate) by_agent: bool,
     /// When the source read GitHub, where the source itself says; a
     /// project's poll says it for all its pull requests at once.
     pub(crate) read_at: Option<u64>,
@@ -81,6 +83,7 @@ impl Details {
                 files: size.files,
             }),
             relation: None,
+            by_agent: false,
             read_at: None,
         }
     }
@@ -171,8 +174,10 @@ pub struct Card {
     pub size: Option<Size>,
     /// When the facts shown were read from GitHub.
     pub read_at: Option<u64>,
-    /// What this chat's conversation did to it, beyond naming it.
+    /// What this chat's conversation did to it, beyond naming it,
     pub relation: Option<Relation>,
+    /// and whether only agents of its did that.
+    pub by_agent: bool,
     /// Where in cagents it is checked out, and who is working there.
     pub places: Arc<[Place]>,
 }
@@ -528,6 +533,7 @@ impl Card {
             size: None,
             read_at: None,
             relation: None,
+            by_agent: false,
             places: Arc::from([]),
         }
     }
@@ -618,10 +624,10 @@ impl Labels {
                 }),
                 ..size
             });
-        card.relation = self
-            .conversation
-            .get(&id)
-            .and_then(|fact| fact.details.relation);
+        if let Some(fact) = self.conversation.get(&id) {
+            card.relation = fact.details.relation;
+            card.by_agent = fact.details.by_agent;
+        }
         card.read_at = sources.iter().find_map(|(read_at, ..)| *read_at);
         let open = matches!(
             card.state,
@@ -741,6 +747,7 @@ mod tests {
         );
         listed.observed_at_unix_ms = Some(at);
         listed.relation = Relation::Pushed;
+        listed.by_subagent = true;
         listed.diff = Some(DiffStat {
             additions: 10,
             deletions: 2,
@@ -827,7 +834,10 @@ mod tests {
             "only the poll says"
         );
         assert_eq!(card.author.as_deref(), Some("ada"), "only the poll says");
-        assert_eq!(card.relation, Some(Relation::Pushed));
+        assert_eq!(
+            (card.relation, card.by_agent),
+            (Some(Relation::Pushed), true)
+        );
         assert_eq!(
             card.read_at,
             Some(1_000),

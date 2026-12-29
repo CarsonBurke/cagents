@@ -14,9 +14,10 @@ use super::super::{
     transcript::{Found, Origin},
 };
 use crate::{
+    github_identity::{GitHubRepoKey, repository_selector},
     host::file_revision::modified_unix_ms,
     project_location::git_directories,
-    pull_request_signals::{Reference, Relation, RepoKeyOrd, Signal},
+    pull_request_signals::{PullRequestKeyOrd, Reference, Relation, RepoKeyOrd, Signal},
     repository::{CancellationToken, RepositoryService},
 };
 use std::{
@@ -51,7 +52,40 @@ pub(in super::super) fn branch(project: &str, branch: &str) -> String {
 }
 
 fn address(repository: &RepoKeyOrd) -> String {
-    crate::github_identity::GitHubRepoKey::from(repository).gh_selector()
+    GitHubRepoKey::from(repository).gh_selector()
+}
+
+/// What `target` names, as a conversation in `project` would name it. `None`
+/// for a number or branch of another project here: only that one's
+/// repository says which it is.
+pub(in super::super) fn reference(target: &str, project: Option<&str>) -> Option<Reference> {
+    if let Some(named) = project.and_then(|project| target.strip_prefix(project)) {
+        if let Some(number) = named.strip_prefix('#') {
+            return Some(Reference::Number(number.parse().ok()?));
+        }
+        if let Some(name) = named.strip_prefix(':') {
+            return Some(Reference::Branch {
+                repository: None,
+                name: name.to_owned(),
+            });
+        }
+    }
+    // The host may have a port and a branch's name either mark, so the
+    // repository's address ends at the first one past its owner.
+    let (owner_ends, _) = target.match_indices('/').nth(1)?;
+    let ends = owner_ends + target[owner_ends..].find(['#', ':'])?;
+    let (address, named) = target.split_at(ends);
+    let repository = RepoKeyOrd::from(&repository_selector(address)?);
+    Some(match named.strip_prefix('#') {
+        Some(number) => Reference::PullRequest(PullRequestKeyOrd {
+            repository,
+            number: number.parse().ok()?,
+        }),
+        None => Reference::Branch {
+            repository: Some(repository),
+            name: named.strip_prefix(':')?.to_owned(),
+        },
+    })
 }
 
 /// What `found` says a conversation started in `directory` worked on, once
@@ -276,5 +310,69 @@ impl Places<'_> {
             });
         self.checkouts.insert(directory, checkout.clone());
         checkout
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_is_named_again_as_it_was_or_not_at_all() {
+        let project = "/home/me/repo/.git";
+        let repository = |host: &str, port| RepoKeyOrd {
+            host: host.to_owned(),
+            port,
+            owner: "me".to_owned(),
+            name: "repo.rs".to_owned(),
+        };
+        for repository in [
+            repository("github.com", None),
+            repository("github.example.com", Some(8443)),
+        ] {
+            assert_eq!(
+                reference(&pull_request(&repository, 7), Some(project)),
+                Some(Reference::PullRequest(PullRequestKeyOrd {
+                    repository: repository.clone(),
+                    number: 7,
+                }))
+            );
+            for name in ["fix/login", "fix#7", "a:b"] {
+                assert_eq!(
+                    reference(&pushed(&repository, name), None),
+                    Some(Reference::Branch {
+                        repository: Some(repository.clone()),
+                        name: name.to_owned(),
+                    })
+                );
+            }
+        }
+        assert_eq!(
+            reference(&numbered(project, 7), Some(project)),
+            Some(Reference::Number(7))
+        );
+        assert_eq!(
+            reference(&branch(project, "fix/login:#7"), Some(project)),
+            Some(Reference::Branch {
+                repository: None,
+                name: "fix/login:#7".to_owned(),
+            })
+        );
+        assert_eq!(reference(&numbered(project, 7), None), None);
+        for elsewhere in [
+            numbered("/home/me/repo/.git-old", 7),
+            branch("/home/me/other/.git", "fix/login"),
+            branch("/a:b/.git", "fix/login"),
+        ] {
+            assert_eq!(reference(&elsewhere, Some(project)), None, "{elsewhere}");
+        }
+        for damaged in [
+            "",
+            "github.com/me",
+            "github.com/me/repo",
+            "github.com/me/repo#x",
+        ] {
+            assert_eq!(reference(damaged, Some(project)), None, "{damaged}");
+        }
     }
 }

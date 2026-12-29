@@ -371,7 +371,9 @@ fn status(card: &Card) -> Option<Element<'static, Message>> {
 /// What this chat did to it, and where in cagents it is checked out with
 /// who works there, as rows that open each.
 fn in_cagents(card: &Card) -> Option<Element<'static, Message>> {
-    let relation = card.relation.and_then(relation_words);
+    let relation = card
+        .relation
+        .and_then(|relation| relation_words(relation, card.by_agent));
     if relation.is_none() && card.places.is_empty() {
         return None;
     }
@@ -414,16 +416,23 @@ fn in_cagents(card: &Card) -> Option<Element<'static, Message>> {
     )
 }
 
-fn relation_words(relation: Relation) -> Option<&'static str> {
-    Some(match relation {
-        Relation::Created => "This chat opened it",
-        Relation::Pushed => "This chat pushed to its branch",
-        Relation::Edited => "This chat edited its branch",
-        Relation::CheckedOut => "This chat checked out its branch",
-        Relation::Updated => "This chat updated it",
-        Relation::Reviewed => "This chat reviewed it",
+/// What the chat, or an agent of its, did to a pull request.
+pub(in crate::app) fn relation_words(relation: Relation, by_agent: bool) -> Option<String> {
+    let did = match relation {
+        Relation::Created => "opened it",
+        Relation::Pushed => "pushed to its branch",
+        Relation::Edited => "edited its branch",
+        Relation::CheckedOut => "checked out its branch",
+        Relation::Updated => "updated it",
+        Relation::Reviewed => "reviewed it",
         Relation::Mentioned => return None,
-    })
+    };
+    let who = if by_agent {
+        "An agent of this chat"
+    } else {
+        "This chat"
+    };
+    Some(format!("{who} {did}"))
 }
 
 /// A worktree with the branch checked out, then each channel and pane
@@ -563,6 +572,7 @@ mod tests {
             }),
             read_at: Some(1_000),
             relation: Some(Relation::Pushed),
+            by_agent: false,
             places: Arc::from([Place {
                 project: ProjectId::new(),
                 worktree: WorktreeId::new(),
@@ -660,6 +670,20 @@ mod tests {
         assert!(texts.iter().any(|text| text == "In cagents"));
         assert!(texts.iter().any(|text| text == "Open the channel B2B sync"));
         assert!(texts.iter().any(|text| text == "Open Claude review"));
+    }
+
+    #[test]
+    fn a_card_says_whether_the_chat_or_an_agent_of_its_did_the_work() {
+        let mut card = sample_card();
+        let says = |card: &Card, said: &str| {
+            accessible_texts(card, 10_000)
+                .iter()
+                .any(|text| text == said)
+        };
+        assert!(says(&card, "This chat pushed to its branch"));
+        card.by_agent = true;
+        card.relation = Some(Relation::Created);
+        assert!(says(&card, "An agent of this chat opened it"));
     }
 
     #[test]

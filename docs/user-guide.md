@@ -1072,11 +1072,17 @@ the chat and its subagents did, and the list updates by itself. When some of a
 chat's history can't be read, the section says that the list may leave out older
 work.
 
+A chat that starts other agents also lists the pull requests they opened, pushed
+to or edited, and those of any agents they started in turn. In another
+repository, only those they opened are listed. All of these stay listed after
+`/clear`; the chat's own don't.
+
 Each row has its title, the lines it adds and removes, its files and its pull
 request number. The glyph in front is the pull request's state: open, draft, merged
 or closed. The others give its checks, its review, commits not yet pushed and changes
-not yet committed; hover one for the detail. When GitHub can't
-be reached, rows keep their last known state and say when it was read.
+not yet committed; hover one for the detail. A pull request worked on only by agents
+the chat started doesn't show the last two. When GitHub can't be reached, rows keep
+their last known state and say when it was read.
 
 Pressing a row opens its work in a pane. A pull request opens in the
 [review pane](#pull-request-review), also once it has merged or closed, and the
@@ -1949,9 +1955,10 @@ there were and the first and last times. Time cagents wasn't running is
 noted without a count.
 
 A run's page also lists what its chat worked on: pull requests with their state and
-checks, worktrees with what is uncommitted there now, and the issues it named. This
-is read from Claude and Codex runs. An automation that keeps one chat lists the work
-of all that chat's runs. **Show prompt** shows exactly what its agent was sent.
+checks, those of the agents it started among them; worktrees with what is uncommitted
+there now; and the issues it named. This is read from Claude and Codex runs. An
+automation that keeps one chat lists the work of all that chat's runs. **Show prompt**
+shows exactly what its agent was sent.
 
 Each automation keeps its last 500 finished entries, and every run that is still
 going or needs you. A removed automation's entries are deleted after 30 days; its

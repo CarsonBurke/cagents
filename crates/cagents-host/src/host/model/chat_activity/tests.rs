@@ -201,6 +201,73 @@ fn a_relaunched_chat_lists_every_agent_its_lineage_started_and_no_other() {
     );
 }
 
+#[test]
+fn the_lineages_below_a_chat_are_those_of_every_agent_it_led_to() {
+    let Fixture {
+        mut registry,
+        mut request,
+        ..
+    } = fixture();
+    let lead = TerminalId::new();
+    registry
+        .fresh_agent_authority(&terminal(lead, None))
+        .unwrap();
+    let mut start = |registry: &mut Registry, parent: TerminalId, key: &str| {
+        request.idempotency_key = key.into();
+        let agent = registry
+            .submit_agent(&child(parent), &request, 1)
+            .unwrap()
+            .agent
+            .id;
+        let session = TerminalId::new();
+        registry
+            .bind_agent(agent, None, terminal(session, None))
+            .unwrap();
+        (agent, session)
+    };
+    let (closed, first) = start(&mut registry, lead, "first");
+    let (open, second) = start(&mut registry, lead, "second");
+    let (_, third) = start(&mut registry, lead, "third");
+    // One that an agent started counts, and one that another chat did not.
+    let (_, fourth) = start(&mut registry, first, "fourth");
+    start(&mut registry, TerminalId::new(), "stranger");
+    // One still waiting to start has done nothing.
+    request.idempotency_key = "waiting".into();
+    registry.submit_agent(&child(lead), &request, 2).unwrap();
+    registry
+        .db
+        .execute(
+            "UPDATE agents SET closed = 1 WHERE id = ?1",
+            [closed.to_string()],
+        )
+        .unwrap();
+    // Relaunched, an agent keeps the lineage its work is saved under.
+    registry
+        .fresh_agent_authority(&terminal(second, None))
+        .unwrap();
+    let relaunched = TerminalId::new();
+    drop(
+        registry
+            .succeed(relaunched, second, None, |_| false)
+            .unwrap(),
+    );
+    registry
+        .db
+        .execute(
+            "UPDATE agents SET session_id = ?2 WHERE id = ?1",
+            [open.to_string(), relaunched.to_string()],
+        )
+        .unwrap();
+
+    let below = |lineage, limit| registry.lineages_below(Lineage(lineage), limit).unwrap();
+    let team = [third, second, first, fourth].map(Lineage);
+    assert_eq!(below(lead, 512), team);
+    assert_eq!(below(lead, 2), team[..2]);
+    assert_eq!(below(lead, 0), []);
+    assert_eq!(below(first, 512), [Lineage(fourth)]);
+    assert_eq!(below(third, 512), []);
+}
+
 fn definition(fixture: &Fixture, name: &str, placement: Option<Placement>) -> Definition {
     let Destination::New(spec) = &fixture.request.destination else {
         unreachable!()
