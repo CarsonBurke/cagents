@@ -2029,6 +2029,16 @@ fn worktree_path_index_is_kept_until_its_roots_or_rows_change() {
     );
     assert_eq!((&index).resolve(Path::new("/elsewhere")), None);
 
+    projects[1].worktrees[1].created_at_unix_ms = Some(1);
+    let _ = index.refresh(&known, &projects);
+    projects[1].channels.clear();
+    let _ = index.refresh(&known, &projects);
+    assert_eq!(
+        index.generation(),
+        1,
+        "nothing else of a row or its project rebuilds the index"
+    );
+
     projects[1].worktrees[1] = row(nested_row, "/root/moved");
     let _ = index.refresh(&known, &projects);
     assert_eq!(index.generation(), 2, "a moved row rebuilds the index");

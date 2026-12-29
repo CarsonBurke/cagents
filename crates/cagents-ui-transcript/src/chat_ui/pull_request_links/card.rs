@@ -1018,7 +1018,7 @@ mod tests {
             AttentionSummary::default(),
         )];
         let worktree_id = worktree.id;
-        project.worktrees = vec![worktree];
+        project.worktrees = vec![worktree].into();
         let projects = SharedRevisioned::new(vec![project]);
 
         let mut board = Board::default();

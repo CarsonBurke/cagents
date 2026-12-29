@@ -2740,11 +2740,7 @@ pub(super) fn worktree_group_row(
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
     let expanded = nav.worktree_group_expanded(project);
-    let count = project
-        .worktrees
-        .iter()
-        .filter(|worktree| !project.is_primary_worktree(&worktree.path))
-        .count();
+    let count = project.linked_worktrees();
     let attention = if expanded {
         AttentionSummary::default()
     } else {
@@ -2849,18 +2845,11 @@ fn has_worktree_group(project: &SidebarProject, nav: &NavigationListState) -> bo
     nav.filter != SidebarFilter::Attention
         && !nav.has_search_query()
         && nav.worktree_display(project.id) == crate::settings::SidebarWorktrees::Grouped
-        && project
-            .worktrees
-            .iter()
-            .any(|worktree| !project.is_primary_worktree(&worktree.path))
+        && project.linked_worktrees() > 0
 }
 
 pub(super) fn primary_worktree_id(project: &SidebarProject) -> Option<WorktreeId> {
-    project
-        .worktrees
-        .iter()
-        .find(|worktree| project.is_primary_worktree(&worktree.path))
-        .map(|worktree| worktree.id)
+    project.primary_row().map(|row| project.worktrees[row].id)
 }
 
 pub(super) fn member_is_grouped(primary: Option<WorktreeId>, row: SelectionRow) -> bool {
@@ -2991,9 +2980,11 @@ pub(super) fn project_view<'a>(
         return compact_project(project, expanded, selection, modal_open, sticky_viewport);
     }
 
-    let worktree_count = project.worktrees.len();
-    let has_children =
-        worktree_count > 0 || !project.channels.is_empty() || !project.cards.is_empty();
+    let listed = nav.listed_under(entity);
+    // Folded, none of its checkouts is among the rows drawn.
+    let has_children = (listed.checkouts && !entity.worktrees.is_empty())
+        || !project.channels.is_empty()
+        || !project.cards.is_empty();
     let attention_list = nav.filter == SidebarFilter::Attention;
     // Collapsed headers keep the aggregate over all children. The Attention
     // list gives every pane and channel it counts a row of its own, so an
@@ -3041,7 +3032,6 @@ pub(super) fn project_view<'a>(
         };
         folded_contents(entity.channels.len(), others, noun)
     });
-    let listed = nav.listed_under(entity);
     let heading_folds = navigation::heading_folds(entity, listed);
     let project_identity = project_identity_row(
         entity,
@@ -3156,7 +3146,7 @@ pub(super) fn project_view<'a>(
     let header = project_menu(header, project, modal_open);
     let header =
         RowInteraction::selectable(header, SelectionRow::Project(project_id), nav, !modal_open);
-    let mut column = widget::column::with_capacity(worktree_count + 2);
+    let mut column = widget::column::with_capacity(project.worktrees.len() + 2);
     if let Some(reason) = failure {
         // Folded or not, because folding puts away the project's rows, and
         // this is the state of the project itself.
@@ -3224,11 +3214,7 @@ pub(super) fn project_view<'a>(
                 ),
             ));
         }
-        for &worktree in project
-            .worktrees
-            .iter()
-            .filter(|worktree| nav.shows_worktree(entity, worktree))
-        {
+        for &worktree in &project.worktrees {
             members.push((
                 SelectionRow::Worktree(project_id, worktree.id),
                 RowInteraction::selectable(
@@ -3543,11 +3529,11 @@ fn compact_project<'a>(
             ),
         ));
     }
-    for &worktree in project.worktrees.iter().filter(|worktree| {
-        expanded
-            && nav.shows_worktree(entity, worktree)
-            && compact_rail_shows_worktree(nav, entity.id, worktree)
-    }) {
+    for &worktree in project
+        .worktrees
+        .iter()
+        .filter(|worktree| expanded && compact_rail_shows_worktree(nav, entity.id, worktree))
+    {
         members.push((
             SelectionRow::Worktree(entity.id, worktree.id),
             RowInteraction::selectable(

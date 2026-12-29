@@ -2791,7 +2791,8 @@ fn repository_path_change_uses_fresh_authority_without_rewriting_its_previous_sc
         crate::model::WorktreeId::new(),
         new_path.clone(),
         None,
-    )];
+    )]
+    .into();
     app.known_worktree_roots.insert(new_path.clone());
     let mut new = old.clone();
     new.id = CardId::new();

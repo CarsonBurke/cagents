@@ -4266,7 +4266,8 @@ fn a_deletion_runs_behind_its_row_and_a_failure_is_retried_from_there() {
     app.sidebar_model.projects[0].worktrees = vec![
         primary.clone(),
         SidebarWorktree::from_durable(id, linked.path.clone(), Some("feature".into())),
-    ];
+    ]
+    .into();
     app.sync_worktree_operation_rows();
     assert_eq!(row(&app, id).unwrap().deletion, failed);
 

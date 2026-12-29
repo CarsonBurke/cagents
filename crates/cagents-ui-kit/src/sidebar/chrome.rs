@@ -473,6 +473,8 @@ pub fn check_indicator<Message: Clone + 'static>(status: CheckStatus) -> Element
 #[derive(Debug)]
 pub(super) struct FilteredProject<'a> {
     pub(super) project: &'a SidebarProject,
+    /// The checkouts whose rows are drawn; see
+    /// [`NavigationListState::drawn_worktrees`].
     pub(super) worktrees: Vec<&'a SidebarWorktree>,
     pub(super) channels: Vec<&'a SidebarChannel>,
     /// Pane rows: the Attention list's, or every open pane's while the
@@ -688,7 +690,6 @@ pub fn visible_selection_rows(
                     .worktrees
                     .iter()
                     .filter(|worktree| worktree.deletion != Some(RowDeletion::Deleting))
-                    .filter(|worktree| nav.shows_worktree(project.project, worktree))
                     .filter(|worktree| {
                         !compact || compact_rail_shows_worktree(nav, project.project.id, worktree)
                     })
@@ -809,21 +810,8 @@ pub(super) fn filtered_projects<'a>(
             } else {
                 Vec::new()
             };
-            let shows_checkouts = nav.shows_checkouts(project.id);
-            let worktrees = listed_worktrees(
-                project,
-                nav,
-                &query,
-                project
-                    .worktrees
-                    .iter()
-                    .filter(|_| shows_checkouts && nav.filter == SidebarFilter::All)
-                    .filter(|worktree| {
-                        nav.selected_worktree(project) == Some(worktree.id)
-                            || project_matches
-                            || worktree.matches(query.as_ref())
-                    }),
-            );
+            let worktrees =
+                listed_worktrees(project, nav, &query, nav.drawn_worktrees(project, compact));
             if !query.is_empty() {
                 channels.sort_by_key(|channel| {
                     search_score(&channel.folded_title, &query).unwrap_or(usize::MAX)
@@ -940,9 +928,10 @@ pub fn worktrees_in_display_order<'a>(
     // both sides of every comparison: a fact that is one per row cost
     // O(n log n) path comparisons per project per frame, on a list rebuilt by
     // every terminal wake. Resolve it once per row instead.
+    let is_primary = same_path_as(project.primary_worktree());
     let mut keyed = rows
         .into_iter()
-        .map(|worktree| (project.is_primary_worktree(&worktree.path), worktree))
+        .map(|worktree| (is_primary(&worktree.path), worktree))
         .collect::<Vec<_>>();
     keyed.sort_by(|(left_primary, left), (right_primary, right)| {
         right_primary
@@ -1004,12 +993,22 @@ pub(super) fn cards_in_display_order<'a>(
 ) -> Vec<&'a SidebarCard> {
     let mut cards = cards.into_iter().collect::<Vec<_>>();
     if cards.len() > 1 {
-        let positions: std::collections::HashMap<_, _> =
-            worktrees_in_display_order(project, sort, &project.worktrees)
-                .into_iter()
-                .enumerate()
-                .map(|(position, worktree)| (worktree.id, position))
-                .collect();
+        // Their own checkouts alone are put in order: a project can have
+        // thousands, and this runs with every rebuild of the list.
+        let holding: std::collections::HashSet<_> =
+            cards.iter().filter_map(|card| card.worktree).collect();
+        let positions: std::collections::HashMap<_, _> = worktrees_in_display_order(
+            project,
+            sort,
+            project
+                .worktrees
+                .iter()
+                .filter(|worktree| holding.contains(&worktree.id)),
+        )
+        .into_iter()
+        .enumerate()
+        .map(|(position, worktree)| (worktree.id, position))
+        .collect();
         // A pane with no checkout row to follow - a Folder project's root, or a
         // conversation split across checkouts - comes after those that have.
         cards.sort_by_key(|card| {

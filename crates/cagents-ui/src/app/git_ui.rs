@@ -5,6 +5,7 @@ use crate::{
     git_watch,
     model::WorktreeId,
     repository::{HeadState, TrackingState},
+    revision::SharedRevisioned,
     sidebar::ReviewScope,
 };
 
@@ -2325,7 +2326,7 @@ fn apply_local_with_panels(
     // have been staged.
     let project_id = project.id;
     project.primary.clone_from(&snapshot.primary);
-    let mut previous = std::mem::take(&mut project.worktrees)
+    let mut previous = SharedRevisioned::into_inner(std::mem::take(&mut project.worktrees))
         .into_iter()
         .map(|row| (row.id, row))
         .collect::<HashMap<_, _>>();

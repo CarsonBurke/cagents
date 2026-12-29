@@ -5,6 +5,7 @@ use super::*;
 use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply, editor};
 use crate::editor::unsaved::{self, UnsavedCopy};
 use crate::fs_safety::FileRevision;
+use crate::revision::SharedRevisioned;
 use cosmic::widget::text_editor;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
@@ -1482,7 +1483,7 @@ impl Cagents {
         }
         // A row keeps the changes and commits last read for it until they
         // are read again.
-        let mut shown = std::mem::take(&mut project.worktrees)
+        let mut shown = SharedRevisioned::into_inner(std::mem::take(&mut project.worktrees))
             .into_iter()
             .filter(|_| !becomes_folder)
             .map(|row| (row.id, row))

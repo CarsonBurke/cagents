@@ -1654,7 +1654,8 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
         cached,
         path.clone(),
         Some("main".into()),
-    )];
+    )]
+    .into();
     drop(app.update(Message::Sidebar(SidebarAction::OpenWorktree {
         project_id,
         worktree_id: cached,
@@ -6350,7 +6351,8 @@ impl ListedProject {
                 created_at_unix_ms: None,
             },
             None,
-        )];
+        )]
+        .into();
         app.sidebar_model.projects.push(project);
         Self { id, key, main }
     }

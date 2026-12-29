@@ -705,9 +705,61 @@ pub(super) struct WorktreePathIndex {
     former: HashSet<PathBuf>,
     /// Counts rebuilds, so what is derived from the maps can tell they moved.
     generation: u64,
-    /// The generation of the known roots and the revision of the rows last
-    /// compared with what the maps were built from, and whether they agreed.
-    compared: std::cell::Cell<Option<((u64, u64), bool)>>,
+    /// What the maps were last compared with, and whether they describe it.
+    compared: std::cell::RefCell<Option<Compared>>,
+}
+
+struct Compared {
+    known: u64,
+    projects: u64,
+    listed: Vec<ListedProject>,
+    agreed: bool,
+}
+
+impl Compared {
+    fn new(
+        known: &KnownWorktreeRoots,
+        projects: &SharedRevisioned<Vec<SidebarProject>>,
+        agreed: bool,
+    ) -> Self {
+        Self {
+            known: known.generation(),
+            projects: SharedRevisioned::revision(projects),
+            listed: projects.iter().map(ListedProject::new).collect(),
+            agreed,
+        }
+    }
+}
+
+/// All that [`path_sources`] reads of a project. The projects change whenever
+/// an agent starts or stops, their rows seldom, and one can have thousands.
+struct ListedProject {
+    id: ProjectId,
+    kind: ProjectKind,
+    repository: PathBuf,
+    primary: Option<PathBuf>,
+    /// The revision of its rows.
+    worktrees: u64,
+}
+
+impl ListedProject {
+    fn new(project: &SidebarProject) -> Self {
+        Self {
+            id: project.id,
+            kind: project.kind,
+            repository: project.repository.clone(),
+            primary: project.primary.clone(),
+            worktrees: SharedRevisioned::revision(&project.worktrees),
+        }
+    }
+
+    fn describes(&self, project: &SidebarProject) -> bool {
+        self.worktrees == SharedRevisioned::revision(&project.worktrees)
+            && self.id == project.id
+            && self.kind == project.kind
+            && self.repository == project.repository
+            && self.primary == project.primary
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -772,19 +824,32 @@ impl WorktreePathIndex {
         known: &KnownWorktreeRoots,
         projects: &SharedRevisioned<Vec<SidebarProject>>,
     ) -> bool {
-        let now = (known.generation(), SharedRevisioned::revision(projects));
-        if let Some((compared, agreed)) = self.compared.get()
-            && compared == now
+        let mut compared = self.compared.borrow_mut();
+        if let Some(last) = compared.as_mut()
+            && last.known == known.generation()
         {
-            return agreed;
+            let revision = SharedRevisioned::revision(projects);
+            if last.projects == revision {
+                return last.agreed;
+            }
+            let same_rows = last.listed.len() == projects.len()
+                && last
+                    .listed
+                    .iter()
+                    .zip(projects)
+                    .all(|(listed, project)| listed.describes(project));
+            if same_rows {
+                last.projects = revision;
+                return last.agreed;
+            }
         }
-        let agree = self
+        let agreed = self
             .built_from
             .iter()
             .map(|(source, path, _)| (*source, path.as_os_str()))
             .eq(path_sources(known, projects).map(|(source, path)| (source, path.as_os_str())));
-        self.compared.set(Some((now, agree)));
-        agree
+        *compared = Some(Compared::new(known, projects, agreed));
+        agreed
     }
 
     /// Rebuilds the maps if the known roots or the rows changed.
@@ -858,8 +923,7 @@ impl WorktreePathIndex {
                 rows.map(move |(at, worktree)| ((project.id, worktree.id), at))
             })
             .collect();
-        let now = (known.generation(), SharedRevisioned::revision(projects));
-        self.compared.set(Some((now, true)));
+        *self.compared.get_mut() = Some(Compared::new(known, projects, true));
         changed
     }
 
