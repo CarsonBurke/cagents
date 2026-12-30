@@ -1010,8 +1010,7 @@ impl State {
             super::Action::Issues(Action::Closed(index == 1))
         })
         .name("Filter issues");
-        let controls =
-            self.list_controls(width, find.into(), filter.into(), Vec::new(), modal_open);
+        let controls = self.list_controls(width, find, filter.into(), Vec::new(), modal_open);
         let listed = issues.rows.as_deref().unwrap_or_default();
         let note = |text: &'static str| {
             widget::container(quiet_caption(text)).padding([space::S, space::M])

@@ -4010,7 +4010,7 @@ impl State {
                     })
                     .into(),
             );
-            rows.extend(self.merge_notes(modal_open));
+            rows.extend(self.merge_notes());
         }
         rows.extend(self.steward_note());
         if let Some(confirmation) = self.existing_checkout_view(modal_open) {
@@ -5219,7 +5219,7 @@ impl State {
             .into_iter()
             .chain(self.requests.status().map(Into::into))
             .collect();
-        let controls = self.list_controls(width, find.into(), filter.into(), notes, modal_open);
+        let controls = self.list_controls(width, find, filter.into(), notes, modal_open);
         let mut column = widget::column::with_children(vec![controls]);
         if let Some(number) = number_in(&query) {
             column = column.push(opens_number(

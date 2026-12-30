@@ -844,11 +844,10 @@ ceditor's Pull requests panel.
 ### Merge a pull request
 
 Press **Merge** on an open pull request's page, or choose **Merge pull request** in
-its Work row's menu in the inspector. The page shows what stands against merging: a reviewer who asked for
-changes, and whether commits came since, and checks that failed or are still
-running. When GitHub hasn't said whether it can be merged, the page says that.
-**Ask about these** under the failed checks quotes their results and links in
-the same way. It doesn't fetch their logs.
+its Work row's menu in the inspector. What stands against merging is on the page:
+a reviewer who asked for changes, under **Conversation**, and checks that failed or
+are still running, under **Checks**. When GitHub hasn't said whether it can be
+merged, the page says that.
 
 Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines

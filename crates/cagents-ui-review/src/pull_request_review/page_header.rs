@@ -174,7 +174,7 @@ impl State {
         let mut notes = Vec::new();
         notes.extend(self.cached_note());
         if !self.never_loaded() {
-            notes.extend(self.merge_notes(modal_open));
+            notes.extend(self.merge_notes());
         }
         notes.extend(self.steward_note());
         notes.extend(self.existing_checkout_view(modal_open));

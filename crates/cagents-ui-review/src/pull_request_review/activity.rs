@@ -65,7 +65,7 @@ impl Action {
 
 #[derive(Default)]
 pub(super) struct Activity {
-    read: Option<Arc<PullRequestActivity>>,
+    pub(super) read: Option<Arc<PullRequestActivity>>,
     /// What the conversation shows of it, oldest first.
     rows: Vec<Row>,
     /// Its checks, those most in need of attention first.
@@ -78,7 +78,7 @@ pub(super) struct Activity {
     /// When the last read was asked for, and the last that succeeded.
     asked_at: Option<Instant>,
     read_from: Option<Instant>,
-    failed: Option<String>,
+    pub(super) failed: Option<String>,
     /// Whether the conversation is to go to its end once the next read is
     /// in it, since the person just added to it.
     follow: bool,
