@@ -1126,6 +1126,7 @@ pub(in crate::app::chat_ui) fn complete(
     attempt: u64,
     outcome: Outcome,
 ) -> Task<Message> {
+    runtime.read_pictures = true;
     let next = runtime.figures.complete(id, attempt, outcome);
     // A conversation hidden while its image was read keeps no pixels and
     // waits for nothing; it asks again once it is shown.

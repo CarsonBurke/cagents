@@ -136,4 +136,8 @@ where
             .overlay(layout, renderer)
             .map(|overlay| overlay.map(self.mapper))
     }
+
+    fn is_passing(&self) -> bool {
+        self.content.is_passing()
+    }
 }

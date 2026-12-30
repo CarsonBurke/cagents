@@ -413,6 +413,7 @@ pub(super) fn complete(
     dark: bool,
     outcome: Outcome,
 ) -> Task<Message> {
+    runtime.read_pictures = true;
     if !runtime.page_previews.complete((id, dark), outcome) {
         return Task::none();
     }

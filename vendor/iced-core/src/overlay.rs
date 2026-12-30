@@ -99,6 +99,14 @@ where
     fn index(&self) -> f32 {
         1.0
     }
+
+    /// Whether the [`Overlay`] goes by itself once the pointer and the focus
+    /// are elsewhere, unlike a menu, which somebody has to close.
+    ///
+    /// By default, it returns `false`.
+    fn is_passing(&self) -> bool {
+        false
+    }
 }
 
 /// Returns a [`Group`] of overlay [`Element`] children.

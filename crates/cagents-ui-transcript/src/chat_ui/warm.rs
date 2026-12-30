@@ -7,9 +7,9 @@
 //! meantime. Now there are two degrees of what one keeps:
 //!
 //! - The chats a person moved away from most recently stay warm: the runtime
-//!   keeps its prepared items and the client keeps the transcript, so a return
-//!   shows the last presentation at once and the daemon sends only what
-//!   changed since, or nothing.
+//!   keeps its prepared items, the client keeps the transcript and the
+//!   workspace keeps the widgets, so a return shows the last presentation at
+//!   once and the daemon sends only what changed since, or nothing.
 //! - The others keep the transcript alone, also those never shown yet, which
 //!   get it with their connection. Opening one reads nothing first, which over
 //!   a link to another computer is most of the wait, and prepares only what it
@@ -19,10 +19,10 @@
 //! cold as it hides, [`WARM`] keeps at most [`CHATS`] chats within [`BYTES`],
 //! and [`HELD`] keeps the transcripts of the rest, each releasing the least
 //! recently hidden first. The estimate for a warm chat is of the heap it
-//! holds: its transcript, what its prepared items count of themselves, and its
-//! parsed documents by their text and node count, calibrated against the heap
-//! cooling actually frees. Process RSS can stay higher once heap is freed; see
-//! `docs/performance.md`.
+//! holds: its transcript, what its prepared items count of themselves, its
+//! parsed documents by their text and node count, and its widgets, calibrated
+//! against the heap cooling actually frees. Process RSS can stay higher once
+//! heap is freed; see `docs/performance.md`.
 //!
 //! A Resume that retires its source can keep one last projected window even
 //! after cooling: that source cannot reload it. The runtime owns that window
@@ -41,6 +41,10 @@ pub const NODE_BYTES: usize = 2 << 10;
 /// cache and reader memory. Measured the same way, about 10 KiB an item in a
 /// window of ordinary exchanges.
 pub const ITEM_BYTES: usize = 12 << 10;
+/// What a chat's widgets hold: the rows around the place it was left at, laid
+/// out, with their text shaped. About 1.7 MiB in a window of 1600 by 1000, as
+/// `budget::shown_again::what_the_widgets_of_chats_not_shown_hold` measures.
+pub const WIDGET_BYTES: usize = 2 << 20;
 
 /// How many hidden chats keep their presentation at once.
 pub const CHATS: usize = 8;

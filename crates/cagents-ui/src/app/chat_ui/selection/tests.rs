@@ -872,6 +872,38 @@ fn a_highlight_stays_through_a_chunk_that_leaves_an_end_unchecked() {
     assert_eq!(shown.painted(), [(0, end.byte)]);
 }
 
+/// The rest of what is selected is asked for once, so that has to be when the
+/// application listens.
+#[test]
+fn a_selection_that_is_shown_again_asks_with_its_frame() {
+    let mut shown = Streaming::selected(
+        &[("answer", "the words selected")],
+        None,
+        Streaming::point("above", 2),
+        Streaming::point("answer", 9),
+    );
+    let mut asks = |event| {
+        shown
+            .send(&event, Point::new(60.0, 8.0))
+            .iter()
+            .any(|message| {
+                matches!(
+                    message,
+                    Message::ChatUi(Action::SelectionRequested(_, None))
+                )
+            })
+    };
+    assert!(!asks(Event::Mouse(mouse::Event::CursorLeft)));
+    assert!(!asks(Event::Window(iced::window::Event::Unfocused)));
+    let frame = || {
+        Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ))
+    };
+    assert!(asks(frame()));
+    assert!(!asks(frame()), "once");
+}
+
 #[test]
 fn a_highlight_goes_once_the_text_under_it_is_known_to_have_changed() {
     let above = ("above", "a paragraph out of view");

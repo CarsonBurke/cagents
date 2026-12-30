@@ -1064,6 +1064,7 @@ fn switched_strip_accepts_scroll_operations_after_native_tree_diff() {
                 reads_on_scroll: |_| false,
                 rests_on: None,
                 withheld: workspace_widget::ShortcutSet::EMPTY,
+                keeps: |_| false,
             },
         )
     };

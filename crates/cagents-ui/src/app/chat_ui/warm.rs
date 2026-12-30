@@ -367,6 +367,75 @@ mod tests {
         assert!(text.ends_with("More words.\n"));
     }
 
+    /// They would hold on to the pixels that hiding the chat gives back.
+    #[test]
+    fn the_widgets_of_a_chat_that_read_a_picture_are_not_kept() {
+        let mut transcript = items();
+        transcript.push(Arc::new(chat::Item {
+            content: ItemContent::Image {
+                path: "/picture.png".into(),
+                description: "A picture".into(),
+                reference: None,
+                steered: false,
+            },
+            ..(*answer("picture", String::new())).clone()
+        }));
+        let (mut runtime, _handle) = shown(transcript);
+        let pixels = || iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        // Whether they are, once the chat is hidden after `read`.
+        let mut kept = |read: &dyn Fn(&mut Runtime)| {
+            read(&mut runtime);
+            runtime.set_visible(false).unwrap();
+            assert!(runtime.warm_stamp().is_some(), "the chat itself is kept");
+            let kept = runtime.keeps_pane();
+            runtime.set_visible(true).unwrap();
+            kept
+        };
+        let nothing = |_: &mut Runtime| {};
+        assert!(kept(&nothing));
+
+        let in_a_message = |runtime: &mut Runtime| {
+            let cached = &runtime.cache["picture"];
+            let source = cached.image_source.clone().expect("it is asked for");
+            let attempt = cached.image_attempt;
+            images::complete(runtime, &source, attempt, images::Loaded::Ready(pixels()));
+            assert!(runtime.cache["picture"].image.is_some());
+        };
+        let in_an_answer = |runtime: &mut Runtime| {
+            let outcome = images::figure::Outcome::Ready {
+                handle: pixels(),
+                path: None,
+                stamp: None,
+            };
+            drop(images::figure::complete(runtime, 0, 0, outcome));
+        };
+        let of_a_page = |runtime: &mut Runtime| {
+            let outcome = page_previews::Outcome::Ready {
+                handle: pixels(),
+                size: (1, 1),
+            };
+            let page = uuid::Uuid::new_v4();
+            drop(page_previews::complete(runtime, page, false, outcome));
+        };
+        let in_the_viewer = |runtime: &mut Runtime| {
+            let attachment = chat::Attachment::file("/attached.png");
+            let gallery = images::Gallery::attachment(None, attachment, pixels());
+            runtime.show_image(gallery, None);
+        };
+        let reads: [(&str, &dyn Fn(&mut Runtime)); 4] = [
+            ("in a message", &in_a_message),
+            ("in an answer", &in_an_answer),
+            ("of a page", &of_a_page),
+            ("in the viewer", &in_the_viewer),
+        ];
+        for (picture, read) in reads {
+            assert!(!kept(read), "a picture {picture}");
+        }
+        assert!(!kept(&nothing), "the viewer is still open");
+        assert!(!kept(&Runtime::dismiss_image_viewer), "it was until now");
+        assert!(kept(&nothing), "none was read since the chat was shown");
+    }
+
     #[test]
     fn a_cold_chat_shows_its_messages_again_without_a_read() {
         let (mut runtime, handle) = shown(items());
