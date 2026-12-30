@@ -846,15 +846,13 @@ impl Runtime {
             self.failures.retain(|note| note.text != *previous);
             self.unplaced_failures.retain(|notice| notice != previous);
         }
-        if self.snapshot.exited
-            && !snapshot.exited
-            && self
-                .snapshot
+        if !snapshot.exited
+            && !snapshot
                 .error
                 .as_deref()
                 .is_some_and(failure::says_agent_ended)
         {
-            // A message brought its agent back, so how it ended is over.
+            // Its agent is back, so how the last one ended is over.
             self.failures
                 .retain(|note| !failure::says_agent_ended(&note.text));
             self.unplaced_failures
