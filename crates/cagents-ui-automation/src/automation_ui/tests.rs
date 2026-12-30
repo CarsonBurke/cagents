@@ -11325,13 +11325,17 @@ fn a_form_belongs_to_the_bot_it_changes_and_a_new_one_to_none() {
 }
 
 #[test]
-fn a_bot_without_a_project_names_its_folder_on_its_page_alone() {
+fn a_bot_without_a_project_does_not_name_its_folder() {
     let state = State::default();
-    let mut bot = automation();
-    bot.definition.bot.project_agnostic = true;
-    let brief = bot_page::Fact::new("Project", "No project", "");
-    assert!(!state.facts(&bot).contains(&brief));
-    assert!(state.facts_in_brief(&bot).contains(&brief));
+    let project = |mut bot: Automation| {
+        bot.definition.bot.project_agnostic = true;
+        let facts = state.facts(&bot);
+        assert!(facts.iter().all(|fact| fact.name != "Runs in"));
+        facts.into_iter().find(|fact| fact.name == "Project")
+    };
+    let said = |project| Some(bot_page::Fact::new("Project", project, ""));
+    assert_eq!(project(automation()), said("No project"));
+    assert_eq!(project(reviewer(true)), said("Every project"));
 }
 
 #[test]

@@ -469,6 +469,7 @@ impl Cagents {
             return Task::none();
         }
         self.bot_inspector.errors.remove(&id);
+        self.expect_bot_chat(id);
         let context = transport::Context::capture();
         let agreed = self.automation_ui.agreed_to(id).map(str::to_owned);
         let request = self.automation_ui.manual_request(id, execution_revision);

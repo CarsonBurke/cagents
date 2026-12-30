@@ -1465,7 +1465,14 @@ impl Cagents {
                     self.synchronize_workspace_scroll(),
                 ])
             };
-            Task::batch([focus, task, refresh_inspector, reads_form, reads_answers, bot_channels])
+            Task::batch([
+                focus,
+                task,
+                refresh_inspector,
+                reads_form,
+                reads_answers,
+                bot_channels,
+            ])
         } else {
             Task::batch([
                 task,

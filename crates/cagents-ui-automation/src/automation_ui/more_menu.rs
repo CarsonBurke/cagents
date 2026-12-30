@@ -36,9 +36,14 @@ impl State {
             anchor,
             open.then(|| {
                 let has_chat = self.history.iter().any(|run| run.agent.is_some());
-                widget::container(more_choices(selected, self.is_pinned(selected), held, has_chat))
-                    .id(content_id())
-                    .into()
+                widget::container(more_choices(
+                    selected,
+                    self.is_pinned(selected),
+                    held,
+                    has_chat,
+                ))
+                .id(content_id())
+                .into()
             }),
             widget::popover::Position::Bottom,
             Close::new(Action::Menu(false), id, Action::DismissMenu),

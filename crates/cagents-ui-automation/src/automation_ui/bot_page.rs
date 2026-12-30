@@ -207,31 +207,26 @@ impl State {
         facts
     }
 
-    /// The facts as they stand beside the bot's chat, where the folder of one
-    /// without a project says nothing: it is the bot's own.
-    pub fn facts_in_brief(&self, automation: &Automation) -> Vec<Fact> {
-        let mut facts = self.facts(automation);
-        if automation.definition.bot.project_agnostic {
-            for fact in facts.iter_mut().filter(|fact| fact.name == "Project") {
-                fact.detail.clear();
-            }
-        }
-        facts
-    }
-
     /// Where its runs work. Whose events start them is said of each trigger.
     fn place_fact(&self, definition: &Definition) -> Option<Fact> {
         let target = &definition.agent.target;
         let checkout = self.main_checkout(&target.repository);
         let directory = crate::ui_controls::display_path(&target.directory);
         let placed = !target.directory.as_os_str().is_empty();
-        if definition.answers_everywhere() {
+        let everywhere = definition.answers_everywhere();
+        // The folder of one without a project says nothing: it is its own.
+        if definition.bot.project_agnostic {
+            let project = if everywhere {
+                "Every project"
+            } else {
+                "No project"
+            };
+            return Some(Fact::new("Project", project, ""));
+        }
+        if everywhere {
             return placed.then(|| Fact::new("Runs in", directory, ""));
         }
-        Some(if definition.bot.project_agnostic {
-            let runs_in = placed.then(|| format!("Runs in {directory}"));
-            Fact::new("Project", "No project", runs_in.unwrap_or_default())
-        } else if checkout == target.directory {
+        Some(if checkout == target.directory {
             // The path alone names it.
             Fact::new("Project", directory, "")
         } else {
