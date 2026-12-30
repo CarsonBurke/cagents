@@ -1440,8 +1440,11 @@ fn combine_committed_notices(published: &mut Snapshot, mut notices: Vec<Notice>)
         .filter_map(|notice| notice.event.content.map(|preview| (notice.id, preview)))
         .collect::<std::collections::HashMap<_, _>>();
     for notice in &mut notices {
-        if notice.event.content.is_some() {
-            notice.event.content = previews.get(&notice.id).cloned();
+        if let Some(content) = notice.event.content.take() {
+            notice.event.content = previews
+                .get(&notice.id)
+                .cloned()
+                .or_else(|| content.unquoted());
         }
     }
     published.notices = notices;
@@ -1808,7 +1811,8 @@ fn revoke_previews(snapshot: &mut Snapshot, withdrawals: &mut Withdrawals) {
             .map(|notice| batching::desktop_id(&notice.event.target)),
     );
     for notice in &mut snapshot.notices {
-        if notice.event.content.take().is_some() {
+        if notice.event.quotes() {
+            notice.event.stop_quoting();
             withdraw_notice(withdrawals, notice);
         }
     }
@@ -2159,7 +2163,7 @@ fn settle_attention_at_shutdown(
     // Leave new unread entries in the journal without attempting a toast.
     for mut event in std::mem::take(&mut pending.events).into_values() {
         if matches!(event.target, Target::Session(_)) {
-            event.content = None;
+            event.stop_quoting();
             if let Err(error) = journal.record_admitted(
                 event,
                 true,
@@ -2251,7 +2255,7 @@ fn record_attention_committed_policy(
     resolved: bool,
 ) -> Result<Option<Notice>, String> {
     if !policy.message_previews {
-        event.content = None;
+        event.stop_quoting();
     }
     if !resolved {
         return record_attention_committed(journal, event, suppressed, receipt);
@@ -3223,7 +3227,7 @@ async fn run(
                     snapshot.diagnostic = Some(error);
                 }
                 for notice in delivery.values_mut() {
-                    notice.event.content = None;
+                    notice.event.stop_quoting();
                 }
             }
             // Disabling delivery or a category also retracts its already
@@ -3488,7 +3492,7 @@ async fn run(
                 snapshot.diagnostic = Some(error.clone());
                 if !policy.message_previews {
                     for notice in &mut snapshot.notices {
-                        notice.event.content = None;
+                        notice.event.stop_quoting();
                     }
                 }
                 publish(&shared, &host, snapshot.clone());
@@ -3507,7 +3511,7 @@ async fn run(
             .retain(|(id, _)| !persisted_withdrawals.contains(id));
         if !policy.message_previews {
             for notice in &mut snapshot.notices {
-                notice.event.content = None;
+                notice.event.stop_quoting();
             }
         }
         for notice in delivery.values_mut() {
@@ -3854,7 +3858,7 @@ async fn run(
         }
         if !policy.message_previews {
             for notice in &mut snapshot.notices {
-                notice.event.content = None;
+                notice.event.stop_quoting();
             }
         }
         for (action, token) in pending.actions {

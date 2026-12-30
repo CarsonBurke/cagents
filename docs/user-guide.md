@@ -2475,7 +2475,8 @@ hold credentials. cagents doesn't delete it.
 and requests for attention. Alerts are suppressed while their pane is focused,
 unless **Also for the chat I’m looking at** is enabled; a pane the pointer only rests on
 does not count as focused. By default, they name the agent and
-folder without copying prompts or output. **Show what was said** optionally
+folder, and whether it has a question, a plan or an approval for you, without
+copying prompts or output. **Show what was said** optionally
 adds bounded message context. **Send**, beside **Test notification**, reports
 whether cagents could send it to your desktop (on macOS it is handed to Script
 Editor, which does not report if System Settings hid it); your desktop's

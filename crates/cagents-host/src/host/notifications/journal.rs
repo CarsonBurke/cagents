@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     model::TerminalId,
     notifications::{
-        Event, Evidence, Notice, Target,
+        Content, Event, Evidence, Notice, Target,
         review::{Census, ScanPoint},
     },
 };
@@ -25,6 +25,25 @@ pub(super) const QUERY_BATCH: usize = 512;
 const KEYS_PER_SESSION: i64 = 32;
 const HAS_PREVIEW: &str =
     "CASE WHEN json_valid(event) THEN json_type(event, '$.content') = 'object' ELSE 0 END";
+
+/// The saved `event` with only what it may say while previews are off, or None
+/// if it says no more than that. Fields only a later release knows stay on the
+/// event, but not on its content, which they might quote.
+fn unquoted(event: &str) -> serde_json::Result<Option<String>> {
+    let mut event: serde_json::Value = serde_json::from_str(event)?;
+    let Some(content) = event.get_mut("content") else {
+        return Ok(None);
+    };
+    let kept = serde_json::from_value::<Content>(content.clone())
+        .ok()
+        .and_then(Content::unquoted);
+    let kept = serde_json::to_value(kept)?;
+    if *content == kept {
+        return Ok(None);
+    }
+    *content = kept;
+    Ok(Some(event.to_string()))
+}
 
 /// How long a notice that no desktop or phone showed is worth telling of after
 /// a restart. The list in the app keeps it either way.
@@ -1249,7 +1268,7 @@ impl Journal {
         let tx = self.0.transaction().map_err(|error| format_error(&error))?;
         let mut after = String::new();
         let select_sql = format!(
-            "SELECT session, id FROM attention_notices \
+            "SELECT session, id, event FROM attention_notices \
              WHERE session > ?1 AND {HAS_PREVIEW} \
              ORDER BY session ASC LIMIT ?2"
         );
@@ -1259,23 +1278,29 @@ impl Journal {
                     .prepare(&select_sql)
                     .map_err(|error| format_error(&error))?;
                 stmt.query_map(params![&after, QUERY_BATCH as i64], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
                 })
                 .map_err(|error| format_error(&error))?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|error| format_error(&error))?
             };
-            let Some((last, _)) = rows.last() else {
+            let Some((last, ..)) = rows.last() else {
                 break;
             };
             after.clone_from(last);
-            for (target, id) in rows {
+            for (target, id, event) in rows {
+                let Some(event) = unquoted(&event).map_err(|error| format_error(&error))? else {
+                    continue;
+                };
                 remember_notice_withdrawal(&tx, &target, &id)
                     .map_err(|error| format_error(&error))?;
                 tx.execute(
-                    "UPDATE attention_notices SET event = json_remove(event, '$.content') \
-                     WHERE session = ?1",
-                    [&target],
+                    "UPDATE attention_notices SET event = ?2 WHERE session = ?1",
+                    [&target, &event],
                 )
                 .map_err(|error| format_error(&error))?;
             }

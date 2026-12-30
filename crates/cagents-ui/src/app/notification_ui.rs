@@ -1522,7 +1522,7 @@ impl Cagents {
                 let generation = self.notification_ui.preview_generation;
                 for (rank, notice) in self.notification_ui.snapshot.notices.iter().enumerate() {
                     if !notice.acknowledged
-                        && notice.event.content.is_some()
+                        && notice.event.quotes()
                         && !self.notification_ui.acknowledged.contains(&notice.id)
                         && let Some(session) = notice.event.source_session()
                     {
