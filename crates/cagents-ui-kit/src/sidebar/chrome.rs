@@ -67,11 +67,27 @@ pub fn pinning_row_style(selected: bool) -> theme::Button {
 
 /// A row of a list whose keys come from elsewhere, such as the command
 /// palette's from its search field: the `current` row is the one Enter takes,
-/// filled as chosen. The pointer's row takes no fill of its own, so the two
-/// can't be mistaken for each other; where choosing is all a row is for, the
-/// pointer moves the current row instead.
+/// filled as chosen. The pointer's row takes an edge rather than a fill, so
+/// the two can't be mistaken for each other; where choosing is all a row is
+/// for, the pointer moves the current row instead.
 pub fn navigation_row_style(current: bool) -> theme::Button {
-    row_button_style::<false, false, false>(current)
+    let mut style = row_button_style::<false, false, false>(current);
+    if !current && let theme::Button::Custom { hovered, .. } = &mut style {
+        *hovered = Box::new(|focused, theme| {
+            let theme::Button::Custom { active, .. } =
+                row_button_style::<false, false, false>(false)
+            else {
+                unreachable!("a row's style is its own")
+            };
+            let mut style = active(focused, theme);
+            if style.background.is_none() {
+                style.border_width = 1.0;
+                style.border_color = design::field_edge_hovered(theme);
+            }
+            style
+        });
+    }
+    style
 }
 
 /// A row of a menu or of a picker's list: the row the keyboard is on, the

@@ -6064,6 +6064,41 @@ fn navigation_rows_share_one_content_grid() {
     }
 }
 
+/// Where the keys choose a list's row, the one under the pointer shows an
+/// edge, so that it reads as one to press and not as the one Enter takes.
+#[test]
+fn a_row_the_pointer_doesnt_choose_is_edged_beneath_it() {
+    for theme in [
+        cosmic::Theme::dark(),
+        cosmic::Theme::light(),
+        cosmic::Theme::dark_hc(),
+        cosmic::Theme::light_hc(),
+    ] {
+        let theme::Button::Custom {
+            active, hovered, ..
+        } = navigation_row_style(false)
+        else {
+            unreachable!();
+        };
+        assert_eq!(active(false, &theme).border_width, 0.0);
+        let pointed = hovered(false, &theme);
+        assert_eq!(pointed.background, None);
+        assert_eq!(pointed.border_width, 1.0);
+        assert_eq!(pointed.border_color, design::field_edge_hovered(&theme));
+
+        let theme::Button::Custom {
+            active, hovered, ..
+        } = navigation_row_style(true)
+        else {
+            unreachable!();
+        };
+        let (chosen, pointed) = (active(false, &theme), hovered(false, &theme));
+        assert!(chosen.background.is_some());
+        assert_eq!(pointed.background, chosen.background);
+        assert_eq!(pointed.border_width, chosen.border_width);
+    }
+}
+
 #[test]
 fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
     let theme = cosmic::Theme::dark();

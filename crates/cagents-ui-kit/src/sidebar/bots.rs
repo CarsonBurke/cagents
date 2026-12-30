@@ -30,8 +30,8 @@ fn need_a_look(count: usize) -> Option<String> {
 }
 
 /// Accessible label for the Bots section heading, with how many need a look.
-fn bots_heading_label(attention: usize) -> String {
-    match need_a_look(attention) {
+fn bots_heading_label(look: Option<&str>) -> String {
+    match look {
         Some(look) => format!("Bots, {look}"),
         None => "Bots".to_owned(),
     }
@@ -505,8 +505,8 @@ pub(super) fn section(
         if !attention_mode {
             // The cells above say what their own bots need.
             let attention = marked(unlisted()) + only_noticed;
-            let label = if attention > 0 {
-                bots_heading_label(attention)
+            let label = if let Some(look) = need_a_look(attention) {
+                bots_heading_label(Some(&look))
             } else if unlisted_count > 0 {
                 format!("All bots ({unlisted_count} more)")
             } else {
@@ -537,7 +537,8 @@ pub(super) fn section(
         ));
     }
 
-    let heading_name = bots_heading_label(marked(bots.iter()) + only_noticed);
+    let look = need_a_look(marked(bots.iter()) + only_noticed);
+    let heading_name = bots_heading_label(look.as_deref());
     let mut heading_parts: Vec<Element<'static, SidebarAction>> =
         vec![design::heading("Bots").into()];
     if let Some(news) = heading_news(bots, &listed, collapsed, automation_attention) {
@@ -556,12 +557,12 @@ pub(super) fn section(
     .selected(here)
     .current(here)
     .padding([2.0, space::XS])
-    .name(heading_name.clone())
+    .name(heading_name)
     .id(bots_heading_focus_id())
     .on_press_maybe(gated(SidebarAction::EnterBotMode, modal_open));
 
     let mut header_row: Vec<Element<'static, SidebarAction>> = vec![
-        crate::interaction::tooltip(heading_btn, heading_name),
+        crate::interaction::tooltip_beside(heading_btn, look.unwrap_or_default()),
         cosmic::iced::widget::Space::new()
             .width(Length::Fill)
             .into(),

@@ -610,7 +610,7 @@ impl StripStep {
             Some(crate::ui_controls::row_label(self.label)),
             count,
         );
-        crate::interaction::tooltip(
+        crate::interaction::tooltip_beside(
             grid.control(content, false)
                 .id(self.id)
                 .name(self.name)
@@ -630,7 +630,7 @@ impl StripStep {
         } else {
             rail::Badges::default()
         };
-        crate::interaction::tooltip(
+        crate::interaction::tooltip_beside(
             rail::control(rail::cell(self.glyph(ROW_ICON_SIZE), badges), false, false)
                 .id(self.id)
                 .name(self.name)
@@ -3115,7 +3115,7 @@ pub(super) fn project_view<'a>(
     {
         // The mark stands for the header's news as well, which it hides.
         let news = Unfinished::news(unfinished, header_attention);
-        Some(crate::interaction::tooltip(
+        Some(crate::interaction::tooltip_beside(
             status.element,
             if news.is_empty() {
                 left.described.to_string()
@@ -3130,7 +3130,10 @@ pub(super) fn project_view<'a>(
     };
     if let Some(indicator) = indicator.or_else(|| {
         scheduled.map(|scheduled| {
-            crate::interaction::tooltip(scheduled_status().element, scheduled_line(scheduled))
+            crate::interaction::tooltip_beside(
+                scheduled_status().element,
+                scheduled_line(scheduled),
+            )
         })
     }) {
         identity = identity.push(crate::ui_controls::decorative(indicator));
@@ -4225,7 +4228,7 @@ fn status_of<Message: Clone + 'static>(
                     Some(failure) => Cow::Borrowed(failure.label()),
                     None => Cow::Borrowed(summary.label(state)),
                 };
-                crate::interaction::tooltip(indicator, tip)
+                crate::interaction::tooltip_beside(indicator, tip)
             }
             StatusTooltip::PaneMark => {
                 let tip = Cow::Owned(summary.pane_description());
@@ -5220,7 +5223,7 @@ fn end_control(
         .id(id)
         .name(label.clone())
         .on_press_maybe(action);
-    crate::interaction::tooltip(control, label)
+    crate::interaction::tooltip_beside(control, label)
 }
 
 /// Keep the row's primary button and its quick actions separate.
