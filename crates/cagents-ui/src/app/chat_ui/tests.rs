@@ -26446,12 +26446,8 @@ fn sending_to_a_chat_that_ended_resumes_it_and_delivers() {
     assert!(said.iter().all(|text| text != "Retry"), "{said:?}");
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
     let live = finish_parked_resume(&mut app, card, true);
-    republish(&live, |snapshot| {
-        snapshot.exited = false;
-        snapshot.error = None;
-    });
     let back = chat_runtime(&app, card).target;
-    drop(app.handle_chat_ui(Action::Wake(back, Wake::Changed)));
+    publish(&mut app, back, &live, |snapshot| snapshot.error = None);
     assert!(!ended(&app));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.composer.text().trim().is_empty());
@@ -41474,7 +41470,7 @@ fn an_unanswered_read_is_withdrawn_once_a_read_succeeds() {
         "{} during the `presentation_binary` request",
         chat::failure::actor_transport::DEADLINE
     );
-    let provider = "Provider exited with status 1".to_owned();
+    let provider = "Codex RPC error: The model is overloaded".to_owned();
     for (error, kept) in [(unanswered, false), (provider, true)] {
         let mut failed = (*runtime.snapshot).clone();
         failed.error = Some(error.clone());
