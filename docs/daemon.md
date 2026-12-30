@@ -1049,6 +1049,16 @@ terminal must also acknowledge teardown before that receipt authorizes resume.
 Across a kernel boot change, the old process tree is necessarily gone, so an
 exact saved conversation can resume without the ephemeral runtime receipt.
 
+A retained chat without any ownership record in this boot, such as one closed in
+a window on another computer or started from another state directory, resumes
+once no process of this user may still write to it. A process may when it runs
+the chat's provider and names the conversation, or was given the chat's agent
+authority. A provider whose environment can't be read may too, and so may one
+in the chat's folder whose authority belongs to no known chat. The daemon
+refuses the resume while such a process runs, while one can't be read, and
+where the chat had a paired terminal. It can't see a provider on another
+computer or in a container that shares the account home.
+
 Each owned Codex server listens at `cagents-codex-<conversation>/control.sock`
 under `codex/` in the daemon's runtime directory (`$XDG_RUNTIME_DIR/cagents`
 for the production instance), which the system's temporary-file cleaner does

@@ -17,7 +17,8 @@ pub(super) const FRESH_EXPLANATION: &str = "Starts a new chat in this tab, keepi
 /// was recorded: nothing else leads back to what its tab still shows.
 pub(super) const UNRECORDED_FRESH_TRADEOFF: &str = "The new chat takes this one's place in the tab, so copy anything you need from it first. Any unsent message is kept.";
 /// [`FRESH_EXPLANATION`]'s choice where trying the old chat again comes first.
-pub(super) const RETRY_OR_FRESH: &str = "Try again, or start a new chat in this tab. Either way, any unsent message is kept. A new chat takes the old one's place here, but the old one isn't deleted.";
+pub(super) const RETRY_OR_FRESH: &str =
+    "Retry, or start a new chat, which won't know this conversation.";
 pub(super) const UNNAMED_AGENT_HEADLINE: &str = "This agent's chat can't be reopened";
 pub(super) const UNNAMED_AGENT_BODY: &str =
     "cagents lost track of this chat when its background service stopped. Nothing new was started.";
@@ -26,25 +27,34 @@ pub(super) const UNNAMED_AGENT_BODY: &str =
 const LOCAL_DRAFT_ELSEWHERE: &str =
     "A new chat can't start here for a pane on another computer yet.";
 
-/// Why nothing was started for a chat whose last process may still run.
-pub(super) fn unproven_headline(provider: Provider) -> String {
+/// Why nothing was started for a chat whose last agent may still run.
+/// `unsent`: a message waits for it.
+pub(super) fn unproven_headline(provider: Provider, unsent: bool) -> String {
+    let outcome = if unsent {
+        "your message wasn't sent"
+    } else {
+        "it wasn't started again"
+    };
     format!(
-        "cagents can't tell whether {} is still running in this chat, so it didn't start it again.",
+        "{} may still be running here, so {outcome}.",
         provider.label()
     )
 }
-/// The ways on from there. `computer` is the one the chat ran on, which
-/// needn't be the one its window is on.
-pub(super) fn unproven_guidance(fresh: bool, computer: &str) -> String {
-    if fresh {
-        format!(
-            "A new chat keeps any unsent message. To go on in this one instead, restart {computer}."
-        )
+/// The way on from there: `again`, the control that asks once more, when the
+/// agent has ended on `computer`, or else what the new chat that is offered
+/// gives up.
+pub(super) fn unproven_guidance(again: &str, fresh: bool, computer: &str) -> String {
+    let place = if computer == crate::app::device_refusals::THIS_COMPUTER {
+        String::new()
     } else {
-        format!(
-            "To go on in this chat, restart {computer}. Closing the tab discards any unsent message."
-        )
-    }
+        format!(" on {computer}")
+    };
+    let fresh = if fresh {
+        ", or start a new chat, which won't know this conversation"
+    } else {
+        ""
+    };
+    format!("{again} once it has ended{place}{fresh}.")
 }
 
 /// Where a pane's new draft is recorded: the window's registry, which is
@@ -183,7 +193,7 @@ impl Reopen {
     pub(in crate::app) fn headline(self, provider: Provider) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Unproven => HEADLINE,
-            Self::AfterRestart => return unproven_headline(provider).into(),
+            Self::AfterRestart => return unproven_headline(provider, false).into(),
             Self::UnnamedAgent => UNNAMED_AGENT_HEADLINE,
             Self::UpdateRecovery => UPDATE_HEADLINE,
             Self::UpdateStopped => STOPPED_HEADLINE,
@@ -227,7 +237,7 @@ impl Reopen {
             (Self::ProjectClosed(_), _) => PROJECT_CLOSED_GUIDANCE.to_owned(),
             (Self::Unproven, true) => FRESH_EXPLANATION.to_owned(),
             (Self::Unproven, false) => CLOSE_GUIDANCE.to_owned(),
-            (Self::AfterRestart, _) => unproven_guidance(fresh, computer),
+            (Self::AfterRestart, _) => unproven_guidance("Retry", fresh, computer),
         }
     }
 
@@ -269,9 +279,13 @@ impl Reopen {
         self.reopen_intent().is_some()
     }
 
-    /// Whether a message reopens it, as nothing else stands in its way.
+    /// Whether a message reopens it, as nothing else stands in its way, or
+    /// may not by then: an agent that may still run can have ended.
     pub(super) fn reopens_on_send(self) -> bool {
-        matches!(self, Self::UpdateStopped | Self::DaemonLost)
+        matches!(
+            self,
+            Self::UpdateStopped | Self::DaemonLost | Self::AfterRestart
+        )
     }
 
     /// What the button that reopens it is called.
@@ -285,7 +299,7 @@ impl Reopen {
     fn reopen_intent(self) -> Option<chat::Intent> {
         match self {
             Self::UpdateStopped => Some(chat::Intent::Start),
-            Self::DaemonLost => Some(chat::Intent::RetryStart),
+            Self::DaemonLost | Self::AfterRestart => Some(chat::Intent::RetryStart),
             Self::ProjectClosed(refused) => Some(refused),
             _ => None,
         }

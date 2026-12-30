@@ -4979,7 +4979,7 @@ pub(super) struct Runtime {
     mode_to_remember: Option<String>,
     held_choices: held_choice::HeldChoices,
     /// The composer revision whose message a start that failed was made for,
-    /// so that Retry sends it again.
+    /// so that Retry sends it again. `None` once that message has left the box.
     unsent_by_start: Option<u64>,
     branch_picker: bool,
     /// How a Send now whose messages read as being sent stands, and since

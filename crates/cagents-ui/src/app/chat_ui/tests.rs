@@ -38624,14 +38624,11 @@ fn nonretryable_start_refusal_keeps_the_saved_card_until_explicit_recovery() {
     assert!(!app.chat_retry_blocked(card));
 }
 
-/// A refusal a restart lifts reaches both blocked surfaces, the failed
-/// card of a restore and the stopped runtime of a resume, as that kind.
+/// A refusal a restart lifts reads the same at the message box of a chat
+/// being restored and of one being resumed.
 #[test]
-fn a_refusal_a_restart_lifts_says_so_on_the_failed_and_stopped_card() {
-    let reason = format!(
-        "The saved conversation could not be reopened yet, so nothing was restarted or resent. {}",
-        chat::UNPROVEN_OWNER_REFUSAL
-    );
+fn a_refusal_a_restart_lifts_says_so_at_the_message_box() {
+    let reason = chat::unproven_owner_refusal(Provider::Codex, chat::Unproven::Unread);
     for intent in [chat::Intent::Restore, chat::Intent::Resume] {
         let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
         let source = chat_runtime(&app, card).session.clone();
@@ -38651,29 +38648,28 @@ fn a_refusal_a_restart_lifts_says_so_on_the_failed_and_stopped_card() {
         );
         assert!(app.chat_retry_blocked(card), "{intent:?}");
         assert!(!app.chat_start_pending(card), "{intent:?}");
-        let mut labels = capacity_recovery_labels(&app, card);
-        if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) {
-            // A runtime puts the headline on its failure incident.
-            runtime.refresh_failure_ui();
-            let incident = runtime.failure_ui.incidents.last().unwrap();
-            labels.extend(recovery_labels(runtime.failure_view(incident)));
-        }
+        let provider = source.launch.provider;
+        let labels = capacity_recovery_labels(&app, card);
         assert!(
             labels
                 .iter()
-                .any(|label| *label == blocked_recovery::unproven_headline(source.launch.provider)),
+                .any(|label| *label == blocked_recovery::unproven_headline(provider, false)),
             "{intent:?}: {labels:?}"
         );
         assert!(
-            labels.iter().any(|label| {
-                *label == blocked_recovery::unproven_guidance(true, "this computer")
+            ["Retry", "Send again"].iter().any(|again| {
+                labels.contains(&blocked_recovery::unproven_guidance(
+                    again,
+                    true,
+                    "this computer",
+                ))
             }),
             "{intent:?}: {labels:?}"
         );
         assert!(
             labels
                 .iter()
-                .all(|label| !label.contains("Retry") && !label.contains("Resume chat")),
+                .all(|label| label != "Retry" && !label.contains("Resume chat")),
             "{intent:?}: {labels:?}"
         );
         drop(app.update(Message::RetryCard(card)));

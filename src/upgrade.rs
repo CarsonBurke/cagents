@@ -450,56 +450,104 @@ impl SurvivorEvidence<'_> {
     }
 
     fn has_conversation_selector<'a>(&self, arguments: impl Iterator<Item = &'a [u8]>) -> bool {
-        use crate::agent::Provider;
-
-        let Some((provider, id)) = self.exact_identity else {
-            return false;
-        };
-        if provider == Provider::Codex {
-            return codex_resume_matches(arguments, id);
-        }
-        let mut arguments = arguments.peekable();
-        while let Some(argument) = arguments.next() {
-            let Ok(argument) = std::str::from_utf8(argument) else {
-                continue;
-            };
-            if argument == "--" {
-                break;
-            }
-            let (flag, inline) = argument
-                .split_once('=')
-                .map_or((argument, None), |(flag, value)| (flag, Some(value)));
-            if provider.is_value_option(flag) || provider.is_cwd_option(flag) {
-                if inline.is_none() {
-                    arguments.next_if(|value| *value != b"--");
-                }
-                continue;
-            }
-            let omp_file = provider == Provider::Omp && flag == "--session";
-            if provider.is_identity_option(flag) || omp_file {
-                let value = inline.or_else(|| {
-                    arguments
-                        .next_if(|value| !value.starts_with(b"-"))
-                        .and_then(|value| std::str::from_utf8(value).ok())
-                });
-                if value.is_some_and(|value| {
-                    uuid::Uuid::parse_str(value).ok() == Some(id)
-                        || (omp_file
-                            && provider
-                                .session_file_id(Path::new(value))
-                                .and_then(|locator| uuid::Uuid::parse_str(&locator).ok())
-                                == Some(id))
-                }) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.exact_identity
+            .is_some_and(|(provider, id)| selects_conversation(provider, id, arguments))
     }
 
     fn carries_marker<'a>(&self, mut entries: impl Iterator<Item = &'a [u8]>) -> bool {
         entries.any(|entry| self.markers.iter().any(|marker| entry == marker.as_bytes()))
     }
+}
+
+/// Whether `arguments`, those `provider` itself was given, open conversation
+/// `id`.
+#[cfg(any(feature = "host", feature = "ui"))]
+fn selects_conversation<'a>(
+    provider: crate::agent::Provider,
+    id: uuid::Uuid,
+    arguments: impl Iterator<Item = &'a [u8]>,
+) -> bool {
+    use crate::agent::Provider;
+
+    if provider == Provider::Codex {
+        return codex_resume_matches(arguments, id);
+    }
+    let mut arguments = arguments.peekable();
+    while let Some(argument) = arguments.next() {
+        let Ok(argument) = std::str::from_utf8(argument) else {
+            continue;
+        };
+        if argument == "--" {
+            break;
+        }
+        let (flag, inline) = argument
+            .split_once('=')
+            .map_or((argument, None), |(flag, value)| (flag, Some(value)));
+        if provider.is_value_option(flag) || provider.is_cwd_option(flag) {
+            if inline.is_none() {
+                arguments.next_if(|value| *value != b"--");
+            }
+            continue;
+        }
+        let omp_file = provider == Provider::Omp && flag == "--session";
+        if provider.is_identity_option(flag) || omp_file {
+            let value = inline.or_else(|| {
+                arguments
+                    .next_if(|value| !value.starts_with(b"-"))
+                    .and_then(|value| std::str::from_utf8(value).ok())
+            });
+            if value.is_some_and(|value| {
+                uuid::Uuid::parse_str(value).ok() == Some(id)
+                    || (omp_file
+                        && provider
+                            .session_file_id(Path::new(value))
+                            .and_then(|locator| uuid::Uuid::parse_str(&locator).ok())
+                            == Some(id))
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a process of `executable` with `arguments`, its own name first, runs
+/// `provider`.
+#[cfg(feature = "host")]
+pub(crate) fn runs_provider(
+    provider: crate::agent::Provider,
+    executable: &Path,
+    arguments: &[&[u8]],
+) -> bool {
+    provider_running(executable, &mut arguments.iter().copied()) == Some(provider)
+}
+
+/// Whether an interpreter runs what calls itself `provider` in place of the
+/// arguments it was given; see [`left_running::titled_agent`].
+#[cfg(feature = "host")]
+pub(crate) fn titled_provider(
+    provider: crate::agent::Provider,
+    executable: &Path,
+    arguments: &[&[u8]],
+) -> bool {
+    left_running::titled_agent(executable, arguments.first().copied())
+        .and_then(crate::agent::Provider::from_program)
+        == Some(provider)
+}
+
+/// Whether `arguments`, a process's own name first, open conversation `id` of
+/// `provider`, run by itself or by an interpreter whose own arguments come first.
+#[cfg(feature = "host")]
+pub(crate) fn opens_conversation(
+    provider: crate::agent::Provider,
+    id: uuid::Uuid,
+    arguments: &[&[u8]],
+) -> bool {
+    (1..=3).any(|own| {
+        arguments
+            .get(own..)
+            .is_some_and(|arguments| selects_conversation(provider, id, arguments.iter().copied()))
+    })
 }
 
 /// The provider whose program a process runs, judged by the image the kernel
@@ -512,6 +560,7 @@ fn provider_running<'a>(
 
     let name = executable.file_name()?.to_str()?;
     let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    let name = name_before_update(name);
     arguments.next(); // argv[0] is supplied by the caller, not the kernel.
     match name {
         name if Provider::is_interpreter(name) => match (name, arguments.next()) {
@@ -528,6 +577,8 @@ fn provider_running<'a>(
         | "codex-x86_64-apple-darwin"
         | "codex-aarch64-unknown-linux-musl"
         | "codex-x86_64-unknown-linux-musl" => Some(Provider::Codex),
+        // Meta's launcher, a script, execs this and is gone.
+        name if name.starts_with("muse-bin-") => Some(Provider::Muse),
         ".claude-wrapped" if is_nix_wrapped_image(executable, "claude-code-") => {
             Some(Provider::Claude)
         }
@@ -543,6 +594,17 @@ fn provider_running<'a>(
             Some(Provider::Claude)
         }
         name => Provider::from_executable(&executable.with_file_name(name)),
+    }
+}
+
+/// What a program was called before its own update moved it aside, which it goes
+/// on running as: `agy` for `agy.1796805072752607272.old`, `omp` for
+/// `omp.<process>.<id>.bak`.
+fn name_before_update(name: &str) -> &str {
+    if name.ends_with(".old") || name.ends_with(".bak") {
+        name.split_once('.').map_or(name, |(program, _)| program)
+    } else {
+        name
     }
 }
 
@@ -659,7 +721,7 @@ fn codex_resume_matches<'a>(arguments: impl Iterator<Item = &'a [u8]>, id: uuid:
 /// people away. Only the read that failed is repeated: repeating the whole scan
 /// let several processes that keep re-execing each fail a different attempt.
 /// A process that stays unreadable still fails: unknown is not absent.
-fn settle<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+pub(crate) fn settle<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
     const ATTEMPTS: usize = 4;
     const WAIT: std::time::Duration = if cfg!(any(test, feature = "test-support")) {
         std::time::Duration::from_millis(1)

@@ -3496,8 +3496,9 @@ with **Retry**. No message is sent again. One that was queued goes before the ne
 you send; one that may already have arrived is left out, and offers **Send again**.
 
 If the chat can't be brought back, it says what went wrong and keeps your message; **Retry**
-sends it. When cagents can't tell whether the agent is still running, it doesn't start it a
-second time: **Start a new chat** opens one with your message in it, without the earlier
+sends it. When the agent may still be running, cagents doesn't start it a second time.
+**Details** names the process that may be it, where it is known; once that has ended, send
+your message again. Or **Start a new chat**, with your message in it but without the earlier
 conversation. An agent that crashed says what happened until you send your next message.
 
 In a long chat, use **Load earlier history** to go back and **New activity**, shown

@@ -315,6 +315,11 @@ fn validate_evidence(
     Ok(())
 }
 
+/// Why nothing is prepared for a conversation that something else is starting,
+/// closing or running.
+pub(super) const UNSETTLED_ADMISSION: &str =
+    "This conversation has a current owner or unsettled admission; no replacement was prepared";
+
 fn current_admission(
     host: &SharedHost,
     source: &Session,
@@ -337,10 +342,7 @@ fn current_admission(
             .owners()
             .any(|pending| super::same_conversation(&pending.launch, &source.launch))
     {
-        return Err(SetupError::Unavailable(
-            "This conversation has a current owner or unsettled admission; no replacement was prepared"
-                .into(),
-        ));
+        return Err(SetupError::Unavailable(UNSETTLED_ADMISSION.into()));
     }
     Ok(())
 }
@@ -490,7 +492,10 @@ fn abandoned_for_start(
         }
         return Err(SetupError::Refused(ProtocolError::new(
             ProtocolErrorCode::UnprovenChatOwner,
-            crate::chat::UNPROVEN_OWNER_REFUSAL,
+            crate::chat::unproven_owner_refusal(
+                source.launch.provider,
+                crate::chat::Unproven::Untraceable,
+            ),
             false,
         )));
     }
