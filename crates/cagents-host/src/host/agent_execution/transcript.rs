@@ -1115,6 +1115,10 @@ fn saved_path(launch: &Launch) -> Result<PathBuf, String> {
         Provider::Antigravity | Provider::Muse => {
             Err("This provider's history is read from its event log".into())
         }
+        provider => Err(format!(
+            "Reading a {} conversation is not supported yet",
+            provider.label()
+        )),
     }
 }
 
@@ -1237,7 +1241,10 @@ impl Source {
         match provider {
             Provider::Antigravity => antigravity::open(&root, id),
             Provider::Muse => crate::agent::muse::open_session_log(&root, id),
-            _ => unreachable!("only ACP sessions use an event log here"),
+            _ => Err(format!(
+                "Reading a {} conversation is not supported yet",
+                provider.label()
+            )),
         }
     }
 
@@ -1257,7 +1264,12 @@ impl Source {
                 Provider::Muse => json_lines::Decoder::Muse(muse::Decoder::new(
                     self.launch.session_id.as_deref().unwrap_or_default(),
                 )),
-                _ => unreachable!("only ACP sessions use an event log here"),
+                provider => {
+                    return Err(format!(
+                        "Reading a {} conversation is not supported yet",
+                        provider.label()
+                    ));
+                }
             };
             let mut history = json_lines::Log::new(file, &metadata, decoder)?;
             let entries = page(&mut history, query, &recognize);

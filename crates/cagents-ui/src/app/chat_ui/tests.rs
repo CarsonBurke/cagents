@@ -38809,7 +38809,9 @@ fn an_explicit_fresh_start_drops_retained_actor_and_pair_authority() {
             Provider::Codex => chat::NativeContinuity::Durable {
                 provider_version: "0.100.0".into(),
             },
-            Provider::Omp | Provider::Antigravity | Provider::Muse => unreachable!(),
+            Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => {
+                unreachable!()
+            }
         };
         if paired {
             let proof = source.proof.clone().unwrap();

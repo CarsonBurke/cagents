@@ -826,6 +826,7 @@ fn default_account_choice<'a>(
     .keywords(match provider {
         Provider::Codex => "chatgpt openai",
         Provider::Claude => "anthropic",
+        Provider::OpenCode => "opencode sst anomaly",
         _ => "",
     })
 }

@@ -34,7 +34,7 @@ pub fn exact_session(
             .map_err(|_| "Claude could not report an unambiguous live session through `claude agents --json`.".into()),
         Provider::Antigravity => crate::model::agent_recovery::antigravity_live_conversation(process)
             .map_err(str::to_owned),
-        Provider::Codex | Provider::Omp | Provider::Muse => Ok(None),
+        Provider::Codex | Provider::Omp | Provider::Muse | Provider::OpenCode => Ok(None),
     }
 }
 
@@ -422,7 +422,9 @@ impl Observer {
                 entry.census = match provider {
                     Provider::Claude => claude::census(recipe, &key.home).map(Inventory::Claude),
                     Provider::Codex => codex::census(&key).map(Inventory::Codex),
-                    Provider::Omp | Provider::Antigravity | Provider::Muse => unreachable!(),
+                    Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => {
+                        unreachable!()
+                    }
                 }
                 .ok();
                 // Failure is cached too, replacing (not retaining) previous Working.
@@ -579,7 +581,9 @@ fn key(provider: Provider, recipe: &LaunchRecipe) -> ProbeResult<Key> {
     let variable = match provider {
         Provider::Claude => "CLAUDE_CONFIG_DIR",
         Provider::Codex => "CODEX_HOME",
-        Provider::Omp | Provider::Antigravity | Provider::Muse => return Err(()),
+        Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => {
+            return Err(());
+        }
     };
     let home = if let Some(value) = recipe.environment.get(variable) {
         absolute(recipe, value)?

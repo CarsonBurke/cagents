@@ -81,7 +81,7 @@ pub enum AccountCommand {
         after_help = "One row per active account, and the one you run on even if it is archived: its provider and name, whether new chats use it (default) and whether you run on it (current), plan, and the window that limits it most, with what is left and when it resets. Plans and usage limits are the selected background service's last reading; nothing is probed, so an account it has not read shows unknown. For every window, resets and extra usage, use account info.\n\nEvery command takes an account by its email or label as listed here, by the part of its email before @ (plan1 for plan1@example.com), after its provider where two providers share it (claude/plan1), or by its ID. A name that matches no account, or more than one, is refused with the accounts it could mean."
     )]
     List {
-        /// Limit rows to claude, codex, agy, muse, or omp; never probe its CLI.
+        /// Limit rows to claude, codex, agy, muse, opencode, or omp; never probe its CLI.
         #[arg(long, value_parser = super::agents::parse_provider)]
         provider: Option<crate::agent::Provider>,
         /// Add each account's stable ID; --json always includes it.
@@ -117,7 +117,7 @@ pub enum AccountCommand {
         /// Show one account, by email, label, the part of its email before @, or ID.
         #[arg(value_name = "ACCOUNT")]
         named: Option<crate::account::reference::AccountRef>,
-        /// Limit account rows to claude, codex, agy, muse, or omp.
+        /// Limit account rows to claude, codex, agy, muse, opencode, or omp.
         #[arg(long, value_parser = super::agents::parse_provider)]
         provider: Option<crate::agent::Provider>,
         /// The same as ACCOUNT.

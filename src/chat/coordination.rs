@@ -414,7 +414,7 @@ pub fn may_recognize(item: &Item, provider: Provider) -> bool {
                 ANTIGRAVITY_SUBAGENT | ANTIGRAVITY_MESSAGE | ANTIGRAVITY_MANAGE
             ),
             // Its coordination tools aren't read yet.
-            Provider::Muse => false,
+            Provider::Muse | Provider::OpenCode => false,
         },
         _ => false,
     }
@@ -1375,7 +1375,7 @@ fn native(
         Provider::Codex => codex(name, input, output),
         Provider::Omp => omp(name, input, output),
         Provider::Antigravity => antigravity(id, name, input),
-        Provider::Muse => None,
+        Provider::Muse | Provider::OpenCode => None,
     }
 }
 

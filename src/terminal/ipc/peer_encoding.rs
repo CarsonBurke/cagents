@@ -46,6 +46,11 @@ pub(super) const NOT_ADMITTED_ERROR: u16 = 188;
 /// the daemon's older-client policy).
 pub const ANTIGRAVITY_AND_MUSE: u16 = 191;
 
+/// The first protocol whose `Provider` names OpenCode. A client before it has
+/// no encoding for `Provider::OpenCode`, so messages naming it are refused or
+/// withheld for older peers.
+pub const OPENCODE: u16 = 335;
+
 /// The first protocol whose account usage readings carry reset inventories and
 /// reported plan details. An earlier client is sent the reading without them.
 pub const PLAN_AND_RESET_READINGS: u16 = 184;

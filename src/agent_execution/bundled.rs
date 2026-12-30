@@ -252,7 +252,7 @@ fn share_with_account(
     let skills = match provider {
         Provider::Claude => Some((home, system.to_owned())),
         Provider::Antigravity => Some((home.join("config"), system.join("config"))),
-        Provider::Codex | Provider::Omp | Provider::Muse => None,
+        Provider::Codex | Provider::Omp | Provider::Muse | Provider::OpenCode => None,
     };
     if let Some((root, system)) = skills
         && let Err(error) = share_managed_skills(&root, &system)
