@@ -13,7 +13,9 @@
 //! bridge (#5654).
 //!
 //! What the device says is packed for a window that can unpack it
-//! ([`packed`]).
+//! ([`packed`]). Whoever connects speaks first, and that travels with the
+//! request to open the stream rather than a round trip later; see
+//! [`Waiting::told`].
 //!
 //! The device side passes bytes and reads none of them, so it serves whatever
 //! version of cagents runs at either end. An update of the device ends the
@@ -49,6 +51,9 @@ const WINDOW: usize = 256 * 1024;
 /// Framed bytes queued for the session beyond which no stream is read until
 /// the carrier takes them.
 const OUTBOUND_LIMIT: usize = 1024 * 1024;
+/// How long a connection may take over its first words before the device is
+/// asked to open it without them. As a rule they are there at once.
+const FIRST_WORDS: Duration = Duration::from_millis(10);
 /// How often a session with streams is asked to answer, and how long it may
 /// take before no new stream is given to it.
 const PING_INTERVAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
@@ -412,6 +417,15 @@ impl Relay {
         })
     }
 
+    /// The relay of a socket whose first bytes the other side already has: it
+    /// took `taken` of them as it opened the stream.
+    fn opened(socket: UnixStream, taken: usize) -> io::Result<Self> {
+        let mut relay = Self::new(socket)?;
+        (&relay.socket).read_exact(&mut vec![0; taken])?;
+        relay.credit -= taken;
+        Ok(relay)
+    }
+
     fn events(&self, outbound: &Outbound) -> libc::c_short {
         let mut events = 0;
         if !self.read_done && self.credit > 0 && !outbound.full() {
@@ -616,6 +630,22 @@ fn reset(socket: &UnixStream) {
     let _ = socket.shutdown(std::net::Shutdown::Both);
 }
 
+/// Reads what `socket` has now and leaves it there.
+fn peek<'a>(socket: &UnixStream, buffer: &'a mut [u8]) -> io::Result<&'a [u8]> {
+    // SAFETY: the buffer is valid for the call, and as long as it says.
+    let count = unsafe {
+        libc::recv(
+            socket.as_raw_fd(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    usize::try_from(count)
+        .map(|count| &buffer[..count])
+        .map_err(|_| io::Error::last_os_error())
+}
+
 fn pollfd(fd: libc::c_int, events: libc::c_short) -> libc::pollfd {
     libc::pollfd {
         fd,
@@ -764,6 +794,38 @@ impl Bridged {
     }
 }
 
+/// What the window said on a stream before the daemon's connection was there
+/// to take it.
+///
+/// 0.2.25 and older drop it. [`Kind::Opened`] says how much of what came with
+/// the request to open the stream was taken, and that it does tells the window
+/// that the rest is taken too.
+#[derive(Default)]
+struct Opening {
+    /// How much of it came with the request.
+    asked_with: usize,
+    said: Vec<u8>,
+    ended: bool,
+}
+
+impl Opening {
+    fn new(said: Vec<u8>) -> Self {
+        Self {
+            asked_with: said.len(),
+            said,
+            ended: false,
+        }
+    }
+
+    fn receive(&mut self, payload: &[u8]) -> io::Result<()> {
+        if self.said.len() + payload.len() > WINDOW {
+            return Err(protocol("a stream sent beyond its credit"));
+        }
+        self.said.extend_from_slice(payload);
+        Ok(())
+    }
+}
+
 type Open = Arc<dyn Fn() -> Result<UnixStream, Refusal> + Send + Sync>;
 
 /// Serves one session until this computer's side ends it, or is gone without
@@ -801,7 +863,7 @@ fn serve_by(
     wake_reader.set_nonblocking(true)?;
     let (opened_sender, opened) = mpsc::channel::<(u32, Result<UnixStream, Refusal>)>();
     // Streams being opened, and those the window gave up on meanwhile.
-    let mut opening: HashSet<u32> = HashSet::new();
+    let mut opening: HashMap<u32, Opening> = HashMap::new();
     let mut abandoned: HashSet<u32> = HashSet::new();
     let mut hand_on = false;
     let mut input_done = false;
@@ -875,15 +937,19 @@ fn serve_by(
                 }
                 match frame.kind {
                     Kind::Open => {
-                        if relays.contains_key(&frame.stream) || !opening.insert(frame.stream) {
+                        let stream = frame.stream;
+                        if relays.contains_key(&stream)
+                            || opening
+                                .insert(stream, Opening::new(frame.payload))
+                                .is_some()
+                        {
                             return Err(protocol("a stream opened twice"));
                         }
-                        abandoned.remove(&frame.stream);
-                        let (open, sender, wake, stream) = (
+                        abandoned.remove(&stream);
+                        let (open, sender, wake) = (
                             open.clone(),
                             opened_sender.clone(),
                             wake_writer.try_clone()?,
-                            frame.stream,
                         );
                         // Each open on its own, since one may wait for the
                         // daemon to start.
@@ -894,10 +960,10 @@ fn serve_by(
                                 let _ = (&wake).write(&[1]);
                             });
                         if let Err(error) = spawned {
-                            opening.remove(&frame.stream);
+                            opening.remove(&stream);
                             outbound.push(
                                 Kind::Refused,
-                                frame.stream,
+                                stream,
                                 &Refusal::Failed(error.to_string()).encode(),
                             );
                         }
@@ -918,8 +984,15 @@ fn serve_by(
                             if relay.apply(&frame, frame.stream, &mut outbound)? {
                                 relays.remove(&frame.stream);
                             }
-                        } else if frame.kind == Kind::Close && opening.contains(&frame.stream) {
-                            abandoned.insert(frame.stream);
+                        } else if let Some(opening) = opening.get_mut(&frame.stream) {
+                            match frame.kind {
+                                Kind::Data => opening.receive(&frame.payload)?,
+                                Kind::Eof => opening.ended = true,
+                                Kind::Close => {
+                                    abandoned.insert(frame.stream);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     _ => return Err(protocol("an unexpected frame from the window")),
@@ -944,16 +1017,24 @@ fn serve_by(
             let mut drained = [0u8; 64];
             while matches!((&wake_reader).read(&mut drained), Ok(count) if count > 0) {}
             while let Ok((stream, result)) = opened.try_recv() {
-                opening.remove(&stream);
+                let early = opening.remove(&stream).unwrap_or_default();
                 if abandoned.remove(&stream) {
                     continue;
                 }
                 match result.and_then(|socket| {
                     Relay::new(socket).map_err(|error| Refusal::Failed(error.to_string()))
                 }) {
-                    Ok(relay) => {
-                        relays.insert(stream, relay);
-                        outbound.push(Kind::Opened, stream, &[]);
+                    Ok(mut relay) => {
+                        // An older window doesn't read this.
+                        let taken = (early.asked_with as u32).to_be_bytes();
+                        outbound.push(Kind::Opened, stream, &taken);
+                        relay.receive(&early.said)?;
+                        relay.peer_done = early.ended;
+                        if relay.write_ready(stream, &mut outbound).is_ok() {
+                            relays.insert(stream, relay);
+                        } else {
+                            outbound.push(Kind::Close, stream, &[1]);
+                        }
                     }
                     Err(refusal) => {
                         outbound.push(Kind::Refused, stream, &refusal.encode());
@@ -987,6 +1068,36 @@ struct Waiting {
     status: Arc<StreamStatus>,
     /// Already sent again once, after a session that had gone stale.
     retried: bool,
+    /// Since when it has waited for a session, until it is given to one.
+    since: Option<std::time::SystemTime>,
+    /// Until when its first words are waited for.
+    speaks_by: Instant,
+    /// How many bytes of them went along with the request to open it.
+    ///
+    /// The socket keeps them until the device says that it took them. Older
+    /// versions don't, and are then sent them like all the rest. They are also
+    /// there for the next session, should this one not get as far. A service
+    /// may so hear them twice, the first time from a session that went silent,
+    /// which whatever a connection begins with has to bear.
+    told: usize,
+}
+
+impl Waiting {
+    fn new(socket: UnixStream, status: Arc<StreamStatus>) -> Self {
+        Self {
+            socket,
+            status,
+            retried: false,
+            since: Some(std::time::SystemTime::now()),
+            speaks_by: Instant::now() + FIRST_WORDS,
+            told: 0,
+        }
+    }
+
+    /// Whether it has said something, or ended.
+    fn has_spoken(&self) -> bool {
+        !peek(&self.socket, &mut [0]).is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+    }
 }
 
 /// Since when the carrier has said to wait for another session's dial, and
@@ -1104,14 +1215,18 @@ impl Session {
         })
     }
 
-    fn open(&mut self, id: u32, waiting: Waiting) {
+    fn open(&mut self, id: u32, mut waiting: Waiting) {
         // The stream got as far as its session has.
         *waiting
             .status
             .session
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(self.status.clone());
-        self.outbound.push(Kind::Open, id, &[]);
+        let mut buffer = [0; MAX_PAYLOAD];
+        let first = peek(&waiting.socket, &mut buffer).unwrap_or_default();
+        waiting.told = first.len();
+        waiting.since = None;
+        self.outbound.push(Kind::Open, id, first);
         self.waiting.insert(id, waiting);
     }
 
@@ -1151,7 +1266,14 @@ impl Session {
                         .waiting
                         .remove(&id)
                         .ok_or_else(|| protocol("an unknown stream opened"))?;
-                    match Relay::new(waiting.socket) {
+                    let taken = frame
+                        .payload
+                        .first_chunk()
+                        .map_or(0, |&count| u32::from_be_bytes(count) as usize);
+                    if taken > waiting.told {
+                        return Err(protocol("a stream opened with more than was said"));
+                    }
+                    match Relay::opened(waiting.socket, taken) {
                         Ok(relay) => {
                             self.connected.insert(
                                 id,
@@ -1612,6 +1734,8 @@ fn run_noticing(
     // uses only the remaining `CONNECT_TIMEOUT` budget.
     let mut unreached_join_started: Option<Instant> = None;
     let mut queued: VecDeque<Waiting> = VecDeque::new();
+    // Those that have yet to say something, before they join the others.
+    let mut wordless: Vec<Waiting> = Vec::new();
     // When the device may next be tried for the sake of connections on a
     // session that stopped answering.
     let mut replace_after: Option<Instant> = None;
@@ -1709,6 +1833,9 @@ fn run_noticing(
             queued.extend(outcome.waiting);
             next_token += 1;
         }
+        queued.extend(wordless.extract_if(.., |waiting| {
+            now >= waiting.speaks_by || waiting.has_spoken()
+        }));
         // Connections on a silent session need another, to find out whether
         // the device can still be reached, even when nothing else asks.
         let stranded = unsupported_until.is_none()
@@ -1742,18 +1869,22 @@ fn run_noticing(
                 if !unattended && admitting.is_some_and(|wait| wait.unattended) {
                     admitting = None;
                 }
-                let mut plan = match transport.carrier.admit(
-                    &transport.device,
-                    unattended,
-                    admitting.map(|wait| wait.since),
-                ) {
+                // A connection asks once it has spoken, but has waited since it
+                // was accepted: a dial begun in between answers it too.
+                let since = admitting
+                    .map(|wait| wait.since)
+                    .or_else(|| queued.iter().filter_map(|waiting| waiting.since).min());
+                let mut plan = match transport
+                    .carrier
+                    .admit(&transport.device, unattended, since)
+                {
                     Admission::Start(plan) => {
                         admitting = None;
                         plan
                     }
                     Admission::Wait => {
                         admitting.get_or_insert_with(|| AdmissionWait {
-                            since: std::time::SystemTime::now(),
+                            since: since.unwrap_or_else(std::time::SystemTime::now),
                             unattended,
                         });
                         start_after = Some(now + DIAL_POLL);
@@ -1879,10 +2010,16 @@ fn run_noticing(
                 layout.push((index, Slot::Stream(id)));
             }
         }
+        descriptors.extend(
+            wordless
+                .iter()
+                .map(|waiting| pollfd(waiting.socket.as_raw_fd(), libc::POLLIN)),
+        );
         // Only what is still ahead: a deadline that has passed would wake
         // this at once, over and over.
         let mut wake = accept_after
             .into_iter()
+            .chain(wordless.iter().map(|waiting| waiting.speaks_by))
             .chain(start_after.filter(|_| !queued.is_empty() || replace))
             .chain(replace_after.filter(|_| stranded))
             .chain(
@@ -1949,11 +2086,7 @@ fn run_noticing(
                         }
                         let status =
                             transport.begin_stream(None, false, transport.carrier.diagnostics());
-                        queued.push_back(Waiting {
-                            socket: stream,
-                            status,
-                            retried: false,
-                        });
+                        wordless.push(Waiting::new(stream, status));
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
