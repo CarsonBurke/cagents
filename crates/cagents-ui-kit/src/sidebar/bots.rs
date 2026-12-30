@@ -511,7 +511,7 @@ pub(super) fn section(
             .spacing(space::XS)
             .align_y(Alignment::Center),
     )
-    .class(row_button_style::<false, false, SIDEBAR_FILL>(false))
+    .class(row_button_style::<false, false, false>(false))
     .padding([2.0, space::XS])
     .name(heading_name.clone())
     .id(bots_heading_focus_id())
@@ -749,7 +749,7 @@ pub(super) fn bot_mode_header(
         .spacing(space::XS)
         .align_y(Alignment::Center),
     )
-    .class(row_button_style::<false, false, SIDEBAR_FILL>(false))
+    .class(row_button_style::<false, false, false>(false))
     .padding([2.0, space::XS])
     .name("Back to Projects")
     .id(bots_back_focus_id())

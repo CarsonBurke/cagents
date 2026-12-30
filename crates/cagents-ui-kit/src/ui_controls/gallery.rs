@@ -26,8 +26,8 @@ use super::{
     checkbox::tile::{self, Access, Look, Motion, Place, Pointer},
     count_badge, field,
     hover_reveal::{self, Region},
-    mark_sweep, multi_select, option_row, option_row_style, row_mark, segmented_compact,
-    segmented_full_width, segmented_tabs, view_tabs,
+    mark_sweep, multi_select, option_row, row_mark, segmented_compact, segmented_full_width,
+    segmented_tabs, view_tabs,
 };
 
 const SORT_OPTIONS: [&str; 3] = ["Most usage left first", "Soonest reset first", "By name"];
@@ -65,7 +65,7 @@ const CHECKBOX_SURFACES: [(&str, fn(&cosmic::Theme) -> iced::Color); 7] = [
     ("Popover", design::floating_fill),
     ("Dialog", design::dialog_base),
     ("Accent wash", design::accent_wash),
-    ("Current row", |theme| design::current_row_fill(theme, 0.0)),
+    ("Chosen row", design::chosen_fill),
 ];
 /// Every way a checkbox is drawn: what can be done with it, where the pointer
 /// is, whether the keyboard is on it, and whether it is quiet.
@@ -806,7 +806,7 @@ impl GalleryState {
                     lines.into(),
                 ]))
                 .name(*title)
-                .class(option_row_style(self.marked[index]))
+                .class(crate::sidebar::sidebar_button_style(false))
                 .padding(0)
                 .width(Length::Fill)
                 .height(Length::Fixed(design::PULL_REQUEST_BROWSER_ROW_HEIGHT))
