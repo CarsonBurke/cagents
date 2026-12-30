@@ -1828,7 +1828,7 @@ impl Runtime {
     ///
     /// A started conversation lists its own provider's models. A draft can
     /// start on any provider, so its rail holds one icon for each and the
-    /// list beside it shows the provider picked there, opening on the
+    /// list below it shows the provider picked there, opening on the
     /// conversation's own. A search looks across every provider at once,
     /// grouped under each, so nothing hides behind the rail.
     ///
@@ -1879,15 +1879,43 @@ impl Runtime {
             browsing,
         );
         let searching = !query.trim().is_empty();
-        let show_rail = offers.len() > 1;
-        let rail = show_rail.then(|| {
-            model_rail(
-                self.target,
-                &offers,
-                browsing,
-                searching.then_some(matches.as_slice()),
-            )
-        });
+        let mut pane = Vec::new();
+        if draft {
+            let heading = if searching {
+                "All models"
+            } else {
+                family_label(browsing)
+            };
+            let mut bar = vec![
+                widget::container(design::body(heading).font(design::section_heading_font()))
+                    .padding(iced::Padding::ZERO.left(design::POPOVER_ROW_INSET_X))
+                    .width(Length::Fill)
+                    .into(),
+            ];
+            if offers.len() > 1 {
+                bar.push(model_rail(
+                    self.target,
+                    &offers,
+                    browsing,
+                    searching.then_some(matches.as_slice()),
+                ));
+            }
+            bar.push(
+                crate::ui_controls::icon_button(Icon::Plus, "Add provider")
+                    .id(card_control_id(self.target.card, "chat-add-provider"))
+                    .on_press(Message::AccountUi(
+                        crate::app::account_ui::Action::OpenAddMenu,
+                    ))
+                    .into(),
+            );
+            pane.push(
+                widget::row::with_children(bar)
+                    .align_y(Alignment::Center)
+                    .spacing(space::XS)
+                    .into(),
+            );
+        }
+        pane.push(models);
         let mut settings: Vec<Element<'a, Message>> = Vec::new();
         // The effort and fast mode belong to the conversation's model. Under
         // another provider's models they would read as that provider's, and a
@@ -1947,7 +1975,6 @@ impl Runtime {
                 fast_mode_tooltip(mode),
             ));
         }
-        let mut pane = vec![models];
         if !settings.is_empty() {
             pane.push(design::horizontal_rule());
             pane.push(
@@ -1957,7 +1984,7 @@ impl Runtime {
                     .into(),
             );
         }
-        if let Some(footer) = default_footer {
+        if own && let Some(footer) = default_footer {
             pane.push(design::horizontal_rule());
             pane.push(footer.view(self.target));
         }
@@ -1967,18 +1994,13 @@ impl Runtime {
             // without it the panel spanned the pane and the list
             // became a wall of slugs, and a panel that hugged its
             // widest row would change width with every keystroke.
-            .width(design::MODEL_POPUP_WIDTH)
+            .width(if draft {
+                design::MODEL_POPUP_WIDTH + MODEL_RAIL_TILE
+            } else {
+                design::MODEL_POPUP_WIDTH
+            })
             .into();
-        let body: Element<'a, Message> = match rail {
-            Some(rail) => widget::row::with_children(vec![rail, design::vertical_rule(), content])
-                .spacing(space::XS)
-                // The rule takes the height of the rail or the pane, whichever
-                // is taller, rather than every pixel the popover could have.
-                .height(Length::Shrink)
-                .into(),
-            None => content,
-        };
-        Some(widget::container(body).padding(space::XXS).into())
+        Some(widget::container(content).padding(space::XXS).into())
     }
 }
 
