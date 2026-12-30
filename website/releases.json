@@ -1,5 +1,26 @@
 [
   {
+    "tag": "v0.2.25",
+    "date": "2026-12-30",
+    "headline": "Bots have their own place, Candidates is the one list of your work, and chats and channels open faster.",
+    "new": [
+      "Press a bot in the sidebar to see its chats, apart from your channels. Most bot chats that were in a channel are now under their bot.",
+      "Permission reviewers answer in plain words in an ordinary chat, and leave questions, forms and plans to you. Unless you changed its instructions, model or permissions, the built-in Permission reviewer can now change files and run commands without asking (YOLO); to limit it, choose Edit and change Permissions.",
+      "See what a bot does beside its chat, and turn it on or run it there. A bot can have several triggers, and you can export, import or duplicate it.",
+      "Candidates replaces the Work board and the Worktrees pane: one list of your open pull requests and unfinished branches. The old shortcuts open it.",
+      "Chats on a linked computer open sooner and use far less data, once both computers have this update."
+    ],
+    "fixed": [
+      "Write to a chat whose agent has ended and it continues; no need to press Reopen or Resume first.",
+      "Your own instructions and skills for Claude, Codex and Antigravity now reach every account, also accounts you added earlier.",
+      "cagents reads and writes far less on your disk to keep track of many worktrees.",
+      "Some JavaScript in a chat no longer leaves every chat stuck at Loading chat…"
+    ],
+    "install": [
+      "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
+    ]
+  },
+  {
     "tag": "v0.2.24",
     "date": "2026-12-28",
     "headline": "Web pages open in every cagents window, a tab's close button works again, and words you type while the background service restarts are kept.",

@@ -36,6 +36,9 @@ cagents follows the XDG base-directory convention. Production paths are:
 - Diagnostics, the GitHub status cache and the
   [log of worktrees deleted by themselves](user-guide.md#delete-finished-worktrees-by-themselves):
   `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/`
+- What GitHub last answered about pull requests, issues and branches, shared by
+  every cagents process for a day at most: `$XDG_RUNTIME_DIR/cagents-github/`
+  on Linux, and beside the GitHub status cache on macOS
 - Daemon socket and lock: `$XDG_RUNTIME_DIR/cagents/` (protocol
   changes do not create a second owner)
 - Claims on the saved data, which keep a daemon or window from another runtime

@@ -15,24 +15,38 @@
 //! real index. A changed real index gets a new copy. A superseded copy is
 //! deleted once no read still uses it, because Git reads a missing index file
 //! as an empty one.
+//!
+//! Few indexes are like that. Most were written well after the files they
+//! record, and a status reads the same through a copy as through the index
+//! itself. Copying each index that is read would make up most of what a daemon
+//! with a thousand worktrees writes to disk, so one is copied only where
+//! refreshing it spares every later status more reading than the copy costs.
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     fs,
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    ops::RangeInclusive,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// A copy not read for this long is dropped; reading it again only costs one
-/// copy and, at worst, one full status.
+/// copy and, at worst, one full status. An index read in place is looked at
+/// again after as long, in case its files were replaced meanwhile.
 const UNUSED_FOR: Duration = Duration::from_secs(60 * 60);
 /// Larger than any index worth copying on each change.
 const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+/// How many files are compared with what the index recorded of them.
+const SAMPLED_FILES: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Identity {
@@ -100,10 +114,66 @@ pub struct PrivateIndexes {
 
 struct State {
     slots: HashMap<PathBuf, Slot>,
-    /// Indexes read once, through the real file, as they are now: a second
-    /// read of the same index is what earns a copy.
-    seen: HashMap<PathBuf, (Identity, Instant)>,
+    /// Indexes read as they are, without a copy.
+    in_place: HashMap<PathBuf, InPlace>,
     swept: Instant,
+}
+
+impl State {
+    fn copy(&mut self, real: &Path, identity: Identity, now: Instant) -> Option<Arc<IndexCopy>> {
+        let slot = self.slots.get_mut(real)?;
+        if slot.copy.identity != identity {
+            return None;
+        }
+        // Git reads a missing index as an empty one, so a copy something
+        // else deleted must never be handed out.
+        if !slot.copy.path().is_file() {
+            self.slots.remove(real);
+            return None;
+        }
+        slot.used = now;
+        Some(slot.copy.clone())
+    }
+}
+
+struct InPlace {
+    identity: Identity,
+    used: Instant,
+    /// What a refresh would spare, and when that was looked at: at the second
+    /// read of the index as it is.
+    refresh: Option<(Refresh, Instant)>,
+}
+
+/// What Git gains from refreshing an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Refresh {
+    /// Later reads are spared more than the copy costs.
+    pays: bool,
+    gitlinks: bool,
+}
+
+impl Refresh {
+    fn of(index: &[u8], modified: SystemTime, worktree: &Path) -> Self {
+        let Some(entries) = Entries::read(index, modified) else {
+            return Self {
+                pays: false,
+                gitlinks: true,
+            };
+        };
+        // The index is written twice: as the copy, and by Git's refresh.
+        let written = 2 * index.len() as u64;
+        Self {
+            // A split index doesn't say what it leaves out.
+            pays: entries.split || entries.read_at_each_status(worktree) >= written,
+            gitlinks: entries.gitlinks,
+        }
+    }
+
+    /// Whether to copy the index for a status that Git can refresh it in,
+    /// which it can't in one that also reads nested repositories.
+    fn earns_a_copy(self, skips_nested: bool) -> bool {
+        self.pays && (skips_nested || !self.gitlinks)
+    }
 }
 
 impl PrivateIndexes {
@@ -157,7 +227,7 @@ impl PrivateIndexes {
             next: AtomicU64::new(0),
             state: Mutex::new(State {
                 slots: HashMap::new(),
-                seen: HashMap::new(),
+                in_place: HashMap::new(),
                 swept: Instant::now(),
             }),
         })
@@ -167,83 +237,127 @@ impl PrivateIndexes {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    /// A copy of `worktree`'s current index, made when the index has changed
-    /// since the last one. `None` when the index cannot be copied, or on the
-    /// first read of an index as it is now; the caller then reads the real
-    /// index.
+    /// The copy that stands for `worktree`'s index as it is now, if there is
+    /// one. A read that can't refresh a copy has no use for a new one.
+    pub fn copy(&self, worktree: &Path) -> Option<Arc<IndexCopy>> {
+        let real = index_of(worktree)?;
+        let identity = Identity::of(&fs::metadata(&real).ok()?);
+        self.state().copy(&real, identity, Instant::now())
+    }
+
+    /// A copy of `worktree`'s index as it is now for a status that may refresh
+    /// it, `skips_nested` when that status leaves submodules' files alone.
+    /// `None` when the index can't be copied or a copy wouldn't pay; the
+    /// caller then reads the real index.
     ///
     /// Only an index read again unchanged is copied. Loading a project reads
-    /// every worktree's status once, and a project can have a thousand
-    /// worktrees with indexes of over half a megabyte each; a refresh pays
-    /// off only for those read repeatedly, as an active worktree's are. An
-    /// index Git has just rewritten is seldom racy anyway.
-    pub fn copy(&self, worktree: &Path) -> Option<Arc<IndexCopy>> {
-        let real = crate::project_location::git_directories(worktree)?
-            .private
-            .join("index");
+    /// every worktree's status once, and a refresh pays off only for those
+    /// read repeatedly, as an active worktree's are.
+    pub fn copy_to_refresh(&self, worktree: &Path, skips_nested: bool) -> Option<Arc<IndexCopy>> {
+        let real = index_of(worktree)?;
         let mut source = fs::File::open(&real).ok()?;
         let metadata = source.metadata().ok()?;
+        let modified = metadata.modified().ok()?;
         if !metadata.is_file() || metadata.size() > MAX_INDEX_BYTES {
             return None;
         }
         let identity = Identity::of(&metadata);
         let now = Instant::now();
-        let evicted = {
+        let known = {
             let mut state = self.state();
-            if let Some(slot) = state.slots.get_mut(&real)
-                && slot.copy.identity == identity
-            {
-                // Git reads a missing index as an empty one, so a copy
-                // something else deleted must never be handed out.
-                if slot.copy.path().is_file() {
-                    slot.used = now;
-                    let copy = slot.copy.clone();
+            if let Some(copy) = state.copy(&real, identity, now) {
+                drop(state);
+                release_abandoned_lock(copy.path());
+                return Some(copy);
+            }
+            match state.in_place.get_mut(&real) {
+                Some(read) if read.identity == identity => {
+                    read.used = now;
+                    read.refresh
+                        .filter(|(_, looked)| now.duration_since(*looked) < UNUSED_FOR)
+                }
+                _ => {
+                    let read = InPlace {
+                        identity,
+                        used: now,
+                        refresh: None,
+                    };
+                    let superseded = state.slots.remove(&real);
+                    state.in_place.insert(real, read);
+                    // Deleted outside the lock.
                     drop(state);
-                    release_abandoned_lock(copy.path());
-                    return Some(copy);
+                    drop(superseded);
+                    return None;
                 }
-                state.slots.remove(&real);
-            } else if state
-                .seen
-                .get(&real)
-                .is_none_or(|(seen, _)| *seen != identity)
-            {
-                state.seen.insert(real, (identity, now));
-                return None;
             }
-            state.seen.remove(&real);
-            // A predecessor that exited after this process started leaves its
-            // copies behind until someone sweeps.
-            if now.duration_since(state.swept) >= UNUSED_FOR {
-                state.swept = now;
-                sweep_exited(&self.root);
-            }
-            let mut evicted = Vec::new();
-            state.slots.retain(|_, slot| {
-                let keep = now.duration_since(slot.used) < UNUSED_FOR;
-                if !keep {
-                    evicted.push(slot.copy.clone());
-                }
-                keep
-            });
-            state
-                .seen
-                .retain(|_, (_, seen)| now.duration_since(*seen) < UNUSED_FOR);
-            evicted
         };
-        // Deleted outside the lock, like the copy below is written.
-        drop(evicted);
+        if known.is_some_and(|(refresh, _)| !refresh.earns_a_copy(skips_nested)) {
+            return None;
+        }
+        let index = read_whole(&mut source, &metadata)
+            .inspect_err(|error| {
+                tracing::debug!(%error, index = %real.display(), "Could not read a worktree index");
+            })
+            .ok()?;
+        let refresh = known.map_or_else(
+            || Refresh::of(&index, modified, worktree),
+            |(refresh, _)| refresh,
+        );
+        self.drop_unused(now);
+        if !refresh.earns_a_copy(skips_nested) {
+            if let Some(read) = self.state().in_place.get_mut(&real)
+                && read.identity == identity
+            {
+                read.refresh = Some((refresh, now));
+            }
+            return None;
+        }
+        self.make_copy(real, &index, &metadata, refresh.gitlinks)
+    }
+
+    /// Forgets what no read has asked for in a while, and removes the copies
+    /// of a predecessor that exited after this process started.
+    fn drop_unused(&self, now: Instant) {
+        let mut state = self.state();
+        let sweeps = now.duration_since(state.swept) >= UNUSED_FOR;
+        if sweeps {
+            state.swept = now;
+        }
+        let mut unused = Vec::new();
+        state.slots.retain(|_, slot| {
+            let keep = now.duration_since(slot.used) < UNUSED_FOR;
+            if !keep {
+                unused.push(slot.copy.clone());
+            }
+            keep
+        });
+        state
+            .in_place
+            .retain(|_, read| now.duration_since(read.used) < UNUSED_FOR);
+        // Files are deleted outside the lock.
+        drop(state);
+        drop(unused);
+        if sweeps {
+            sweep_exited(&self.root);
+        }
+    }
+
+    fn make_copy(
+        &self,
+        real: PathBuf,
+        index: &[u8],
+        metadata: &fs::Metadata,
+        gitlinks: bool,
+    ) -> Option<Arc<IndexCopy>> {
+        let identity = Identity::of(metadata);
         let path = self.directory.join(format!(
             "{}.index",
             self.next.fetch_add(1, Ordering::Relaxed)
         ));
-        let gitlinks = match write_copy(&mut source, &metadata, &path) {
-            Ok(bytes) => may_have_gitlinks(&bytes),
-            Err(error) => {
-                tracing::debug!(%error, index = %real.display(), "Could not copy a worktree index");
-                return None;
-            }
-        };
+        if let Err(error) = write_copy(index, metadata, &path) {
+            tracing::debug!(%error, index = %real.display(), "Could not copy a worktree index");
+            return None;
+        }
         let copy = Arc::new(IndexCopy {
             path,
             identity,
@@ -253,7 +367,9 @@ impl PrivateIndexes {
         let current = fs::metadata(&real)
             .ok()
             .map(|metadata| Identity::of(&metadata));
+        let now = Instant::now();
         let mut state = self.state();
+        state.in_place.remove(&real);
         let slot = state.slots.entry(real).or_insert_with(|| Slot {
             copy: copy.clone(),
             used: now,
@@ -271,6 +387,12 @@ impl PrivateIndexes {
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// The index Git reads for the checkout at `worktree`.
+fn index_of(worktree: &Path) -> Option<PathBuf> {
+    let directories = crate::project_location::git_directories(worktree)?;
+    Some(directories.private.join("index"))
+}
 
 /// Removes the copies of processes that have exited.
 fn sweep_exited(root: &Path) {
@@ -305,88 +427,222 @@ fn release_abandoned_lock(copy: &Path) {
     }
 }
 
-/// The bytes of the open index, with its mtime: the copy must look exactly as
-/// old to Git as the index it stands for.
-fn write_copy(source: &mut fs::File, metadata: &fs::Metadata, path: &Path) -> io::Result<Vec<u8>> {
+fn read_whole(source: &mut fs::File, metadata: &fs::Metadata) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(metadata.size() as usize);
     source.take(metadata.size() + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 != metadata.size() {
-        return Err(io::Error::other("the index changed size while copied"));
+        return Err(io::Error::other("the index changed size while read"));
     }
+    Ok(bytes)
+}
+
+/// Writes `index` with the mtime of the file it was read from: the copy must
+/// look exactly as old to Git as the index it stands for.
+fn write_copy(index: &[u8], metadata: &fs::Metadata, path: &Path) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
     let written = file
-        .write_all(&bytes)
+        .write_all(index)
         .and_then(|()| file.set_modified(metadata.modified()?));
-    if let Err(error) = written {
+    if written.is_err() {
         let _ = fs::remove_file(path);
-        return Err(error);
     }
-    Ok(bytes)
+    written
 }
 
-/// Whether `index` may contain a gitlink (mode 160000) entry. It reads the
-/// entries with each object ID width Git uses and answers no only when a
-/// width that parses the whole file finds none. A split index lists only
-/// changes to a shared index it does not contain, so it always may.
+/// What the entries of an index say about the files they record.
 /// See <https://git-scm.com/docs/gitformat-index>.
-fn may_have_gitlinks(index: &[u8]) -> bool {
-    [20, 32]
-        .into_iter()
-        .filter_map(|oid_bytes| gitlinks_in(index, oid_bytes))
-        .reduce(|one, other| one || other)
-        .unwrap_or(true)
+#[derive(Debug, Default)]
+struct Entries {
+    /// It lists only changes to a shared index that it does not contain.
+    split: bool,
+    /// It contains a gitlink (mode 160000), or may, being split.
+    gitlinks: bool,
+    /// Bytes in files last written no earlier than the index. Git reads each
+    /// of them at every status, as a write within that second could have left
+    /// the file's size and time as they were. A refresh doesn't help with one
+    /// dated in the future, which isn't counted.
+    racy: u64,
+    /// Files last written before the index, and the bytes recorded for them.
+    settled_files: u64,
+    settled: u64,
+    /// A few of those, spread over the tree.
+    sample: Vec<Recorded>,
 }
 
-/// Whether the entries of `index`, read with `oid_bytes` wide object IDs,
-/// include a gitlink; `None` when they don't parse at that width.
-fn gitlinks_in(index: &[u8], oid_bytes: usize) -> Option<bool> {
-    let data = index.get(..index.len().checked_sub(oid_bytes)?)?;
-    let (header, mut entries) = data.split_first_chunk::<12>()?;
-    let version = u32::from_be_bytes(header[4..8].try_into().ok()?);
-    let count = u32::from_be_bytes(header[8..12].try_into().ok()?);
-    if &header[..4] != b"DIRC" || !matches!(version, 2..=4) {
-        return None;
+impl Entries {
+    /// Reads `index`, last written at `modified`, with each object ID width
+    /// Git uses. `None` when it doesn't parse at either.
+    fn read(index: &[u8], modified: SystemTime) -> Option<Self> {
+        let racy = seconds(modified)..=seconds(SystemTime::now());
+        [20, 32]
+            .into_iter()
+            .filter_map(|oid_bytes| Self::read_with(index, &racy, oid_bytes))
+            .reduce(|one, other| Self {
+                split: one.split || other.split,
+                gitlinks: one.gitlinks || other.gitlinks,
+                ..one
+            })
     }
-    let mut gitlinks = false;
-    for _ in 0..count {
-        let mode = u32::from_be_bytes(entries.get(24..28)?.try_into().ok()?);
-        gitlinks |= mode & 0o170000 == 0o160000;
-        let flags_at = 40 + oid_bytes;
-        let flags = u16::from_be_bytes(entries.get(flags_at..flags_at + 2)?.try_into().ok()?);
-        let mut path_at = flags_at + 2;
-        if flags & 0x4000 != 0 {
-            if version < 3 {
+
+    fn read_with(index: &[u8], racy: &RangeInclusive<u32>, oid_bytes: usize) -> Option<Self> {
+        let data = index.get(..index.len().checked_sub(oid_bytes)?)?;
+        let (header, mut rest) = data.split_first_chunk::<12>()?;
+        let version = u32::from_be_bytes(header[4..8].try_into().ok()?);
+        let count = u32::from_be_bytes(header[8..12].try_into().ok()?);
+        if &header[..4] != b"DIRC" || !matches!(version, 2..=4) {
+            return None;
+        }
+        let every = count.div_ceil(SAMPLED_FILES).max(1);
+        let mut entries = Self::default();
+        let mut path = Vec::new();
+        for number in 0..count {
+            let field =
+                |at: usize| Some(u32::from_be_bytes(rest.get(at..at + 4)?.try_into().ok()?));
+            let mode = field(24)?;
+            let recorded = |path: &[u8]| {
+                Some(Recorded {
+                    path: PathBuf::from(OsStr::from_bytes(path)),
+                    changed: field(0)?,
+                    modified: field(8)?,
+                    inode: field(20)?,
+                    user: field(28)?,
+                    group: field(32)?,
+                    size: field(36)?,
+                })
+            };
+            let flags_at = 40 + oid_bytes;
+            let flags = u16::from_be_bytes(rest.get(flags_at..flags_at + 2)?.try_into().ok()?);
+            // A file assumed unchanged, or left out of a sparse checkout.
+            let mut unread = flags & 0x8000 != 0;
+            let mut path_at = flags_at + 2;
+            if flags & 0x4000 != 0 {
+                if version < 3 {
+                    return None;
+                }
+                let more = u16::from_be_bytes(rest.get(path_at..path_at + 2)?.try_into().ok()?);
+                unread |= more & 0x4000 != 0;
+                path_at += 2;
+            }
+            let named = rest.get(path_at..)?;
+            let entry_end = if version == 4 {
+                // How much of the previous path to drop, then the rest of
+                // this one up to a NUL, with no padding.
+                let (dropped, suffix) = varint(named)?;
+                path.truncate(path.len().checked_sub(dropped)?);
+                let length = suffix.iter().position(|byte| *byte == 0)?;
+                path.extend_from_slice(&suffix[..length]);
+                rest.len() - suffix.len() + length + 1
+            } else {
+                let length = named.iter().position(|byte| *byte == 0)?;
+                path.clear();
+                path.extend_from_slice(&named[..length]);
+                // Padded with 1 to 8 NULs to a multiple of 8 bytes.
+                (path_at + length + 1).next_multiple_of(8)
+            };
+            if path.len() > libc::PATH_MAX as usize {
                 return None;
             }
-            path_at += 2;
+            if mode & 0o170000 == 0o160000 {
+                entries.gitlinks = true;
+            } else if !unread {
+                let modified = field(8)?;
+                let size = u64::from(field(36)?);
+                if racy.contains(&modified) {
+                    entries.racy += size;
+                } else if modified < *racy.start() {
+                    entries.settled_files += 1;
+                    entries.settled += size;
+                    if number % every == every / 2 {
+                        entries.sample.push(recorded(&path)?);
+                    }
+                }
+            }
+            rest = rest.get(entry_end..)?;
         }
-        let rest = entries.get(path_at..)?;
-        entries = if version == 4 {
-            // A varint of how much of the previous path to drop, then the
-            // rest of this one up to a NUL, with no padding.
-            let prefix = rest.iter().position(|byte| byte & 0x80 == 0)? + 1;
-            let suffix = rest.get(prefix..)?;
-            suffix.get(suffix.iter().position(|byte| *byte == 0)? + 1..)?
-        } else {
-            let length = rest.iter().position(|byte| *byte == 0)?;
-            // Entries are padded with 1 to 8 NULs to a multiple of 8 bytes.
-            let entry_end = (path_at + length + 1).next_multiple_of(8);
-            entries.get(entry_end..)?
-        };
-    }
-    while !entries.is_empty() {
-        let (extension, payload) = entries.split_first_chunk::<8>()?;
-        if &extension[..4] == b"link" {
-            return Some(true);
+        while !rest.is_empty() {
+            let (extension, payload) = rest.split_first_chunk::<8>()?;
+            if &extension[..4] == b"link" {
+                entries.split = true;
+                entries.gitlinks = true;
+                return Some(entries);
+            }
+            let length = u32::from_be_bytes(extension[4..].try_into().ok()?) as usize;
+            rest = payload.get(length..)?;
         }
-        let length = u32::from_be_bytes(extension[4..].try_into().ok()?) as usize;
-        entries = payload.get(length..)?;
+        Some(entries)
     }
-    Some(gitlinks)
+
+    /// About how many bytes of `worktree` Git reads at each status until the
+    /// index is refreshed: the racy files, and as large a part of the others
+    /// as looks different on disk from what the index recorded. That is the
+    /// whole tree after a checkout was copied or restored.
+    fn read_at_each_status(&self, worktree: &Path) -> u64 {
+        let (mut replaced, mut found) = (0u64, 0u64);
+        for file in &self.sample {
+            if let Some(size) = file.size_if_replaced(worktree) {
+                replaced += 1;
+                found = found.saturating_add(size);
+            }
+        }
+        // Recorded sizes are of every file, but `git read-tree` records none.
+        let settled = (self.settled * replaced).max(self.settled_files.saturating_mul(found));
+        let settled = settled / self.sample.len().max(1) as u64;
+        self.racy.saturating_add(settled)
+    }
+}
+
+/// What an index keeps of a file to tell whether it has changed since.
+#[derive(Debug)]
+struct Recorded {
+    path: PathBuf,
+    changed: u32,
+    modified: u32,
+    inode: u32,
+    user: u32,
+    group: u32,
+    size: u32,
+}
+
+impl Recorded {
+    /// The size of the file if Git must read it to tell whether it still has
+    /// the recorded contents. One of another size has changed and isn't read,
+    /// unless no size was recorded.
+    fn size_if_replaced(&self, worktree: &Path) -> Option<u64> {
+        let file = fs::symlink_metadata(worktree.join(&self.path)).ok()?;
+        let same = self.changed == file.ctime() as u32
+            && self.modified == file.mtime() as u32
+            && self.inode == file.ino() as u32
+            && self.user == file.uid()
+            && self.group == file.gid();
+        let replaced = !same && (self.size == 0 || self.size == file.size() as u32);
+        replaced.then_some(file.size())
+    }
+}
+
+/// `time` as Git keeps it in an index.
+fn seconds(time: SystemTime) -> u32 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as u32)
+}
+
+/// The number at the start of `bytes` as version 4 encodes it, and what
+/// follows it.
+fn varint(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let mut value = 0usize;
+    for (at, byte) in bytes.iter().enumerate() {
+        value = value
+            .checked_mul(128)?
+            .checked_add(usize::from(byte & 0x7f))?;
+        if byte & 0x80 == 0 {
+            return Some((value, &bytes[at + 1..]));
+        }
+        value = value.checked_add(1)?;
+    }
+    None
 }
 
 fn process_exists(pid: i32) -> bool {
@@ -423,12 +679,38 @@ mod tests {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    fn repository() -> tempfile::TempDir {
+    fn date(file: &Path, time: SystemTime) {
+        let file = fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    /// Dates the index like a file it records, as after a checkout: Git then
+    /// reads that file at every status.
+    fn date_index_like(root: &Path, name: &str) {
+        let file = fs::metadata(root.join(name)).unwrap();
+        date(&root.join(".git/index"), file.modified().unwrap());
+    }
+
+    fn a_minute_ago() -> SystemTime {
+        SystemTime::now() - Duration::from_secs(60)
+    }
+
+    /// A commit of one file last written at `time`, with more in it than two
+    /// copies of the index take.
+    fn repository_written(time: SystemTime) -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
-        git(directory.path(), &["init", "-q"]);
-        fs::write(directory.path().join("tracked"), "one\n").unwrap();
-        git(directory.path(), &["add", "tracked"]);
-        git(directory.path(), &["commit", "-qm", "initial"]);
+        let root = directory.path();
+        git(root, &["init", "-q"]);
+        fs::write(root.join("tracked"), "one\n".repeat(1024)).unwrap();
+        date(&root.join("tracked"), time);
+        git(root, &["add", "tracked"]);
+        git(root, &["commit", "-qm", "initial"]);
+        directory
+    }
+
+    fn repository() -> tempfile::TempDir {
+        let directory = repository_written(SystemTime::now());
+        date_index_like(directory.path(), "tracked");
         directory
     }
 
@@ -437,11 +719,9 @@ mod tests {
         let repository = repository();
         let cache = tempfile::tempdir().unwrap();
         let indexes = PrivateIndexes::at(cache.path()).unwrap();
-        assert!(
-            indexes.copy(repository.path()).is_none(),
-            "an index read once is read in place"
-        );
-        let first = indexes.copy(repository.path()).unwrap();
+        let read = || indexes.copy_to_refresh(repository.path(), false);
+        assert!(read().is_none(), "an index read once is read in place");
+        let first = read().unwrap();
         let real = repository.path().join(".git/index");
         assert_eq!(fs::read(first.path()).unwrap(), fs::read(&real).unwrap());
         assert_eq!(
@@ -449,15 +729,14 @@ mod tests {
             fs::metadata(&real).unwrap().modified().unwrap(),
             "the copy keeps the mtime Git's racy check compares against"
         );
-        assert!(Arc::ptr_eq(
-            &first,
-            &indexes.copy(repository.path()).unwrap()
-        ));
+        assert!(Arc::ptr_eq(&first, &read().unwrap()));
 
-        fs::write(repository.path().join("staged"), "two\n").unwrap();
+        fs::write(repository.path().join("staged"), "two\n".repeat(1024)).unwrap();
         git(repository.path(), &["add", "staged"]);
+        date_index_like(repository.path(), "staged");
         assert!(indexes.copy(repository.path()).is_none());
-        let second = indexes.copy(repository.path()).unwrap();
+        assert!(read().is_none());
+        let second = read().unwrap();
         assert_ne!(first.path(), second.path());
         assert!(
             first.path().exists(),
@@ -470,8 +749,97 @@ mod tests {
 
         // Git reads a missing index as an empty one.
         fs::remove_file(second.path()).unwrap();
-        let third = indexes.copy(repository.path()).unwrap();
-        assert!(third.path().is_file());
+        assert!(indexes.copy(repository.path()).is_none());
+        assert!(read().is_none());
+        assert!(read().unwrap().path().is_file());
+    }
+
+    #[test]
+    fn an_index_written_after_its_files_is_read_in_place() {
+        use crate::{process::CancellationToken, repository::RepositoryService};
+
+        let repository = repository_written(a_minute_ago());
+        let root = repository.path();
+        fs::write(root.join("tracked"), "two\n".repeat(512)).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let indexes = Arc::new(PrivateIndexes::at(cache.path()).unwrap());
+        let service = RepositoryService::system("git").with_private_indexes(indexes.clone());
+        for _ in 0..4 {
+            let status = service
+                .status_with_untracked(root, true, &CancellationToken::new())
+                .unwrap();
+            assert_eq!(status.entries.len(), 1, "{:?}", status.entries);
+        }
+        assert_eq!(fs::read_dir(&indexes.directory).unwrap().count(), 0);
+    }
+
+    /// As after a checkout was copied or restored from a backup.
+    #[test]
+    fn an_index_whose_files_were_replaced_is_copied() {
+        let repository = repository_written(a_minute_ago());
+        let root = repository.path();
+        fs::copy(root.join("tracked"), root.join("replacement")).unwrap();
+        fs::rename(root.join("replacement"), root.join("tracked")).unwrap();
+        assert_copied_and_refreshed(root);
+    }
+
+    #[test]
+    fn an_index_that_records_no_sizes_is_copied() {
+        let repository = repository_written(a_minute_ago());
+        git(repository.path(), &["read-tree", "HEAD"]);
+        assert_copied_and_refreshed(repository.path());
+    }
+
+    fn assert_copied_and_refreshed(root: &Path) {
+        use crate::{process::CancellationToken, repository::RepositoryService};
+
+        let cache = tempfile::tempdir().unwrap();
+        let indexes = Arc::new(PrivateIndexes::at(cache.path()).unwrap());
+        assert!(indexes.copy_to_refresh(root, false).is_none());
+        let copy = indexes.copy_to_refresh(root, false).unwrap();
+
+        let copied = fs::read(copy.path()).unwrap();
+        let status = RepositoryService::system("git")
+            .with_private_indexes(indexes.clone())
+            .status_with_untracked(root, true, &CancellationToken::new())
+            .unwrap();
+        assert!(status.entries.is_empty(), "{:?}", status.entries);
+        assert_ne!(fs::read(copy.path()).unwrap(), copied, "Git refreshed it");
+    }
+
+    #[test]
+    fn a_read_that_cannot_refresh_an_index_makes_no_copy() {
+        let repository = repository();
+        let root = repository.path();
+        let cache = tempfile::tempdir().unwrap();
+        let indexes = PrivateIndexes::at(cache.path()).unwrap();
+        for _ in 0..3 {
+            assert!(indexes.copy(root).is_none());
+        }
+        assert!(indexes.copy_to_refresh(root, false).is_none());
+        let copy = indexes.copy_to_refresh(root, false).unwrap();
+        assert!(Arc::ptr_eq(&copy, &indexes.copy(root).unwrap()));
+
+        // Nor does a status that also reads nested repositories.
+        let nested = repository_with_a_gitlink();
+        for _ in 0..3 {
+            assert!(indexes.copy_to_refresh(nested.path(), false).is_none());
+        }
+        let copy = indexes.copy_to_refresh(nested.path(), true).unwrap();
+        assert!(copy.may_have_gitlinks());
+        assert!(Arc::ptr_eq(
+            &copy,
+            &indexes.copy_to_refresh(nested.path(), false).unwrap()
+        ));
+    }
+
+    fn repository_with_a_gitlink() -> tempfile::TempDir {
+        let directory = repository();
+        let root = directory.path();
+        let link = format!("160000,{},nested", git(root, &["rev-parse", "HEAD"]).trim());
+        git(root, &["update-index", "--add", "--cacheinfo", &link]);
+        date_index_like(root, "tracked");
+        directory
     }
 
     #[test]
@@ -480,22 +848,14 @@ mod tests {
 
         let repository = repository();
         let root = repository.path();
-        fs::write(root.join("unchanged"), "same\n").unwrap();
+        fs::write(root.join("unchanged"), "same\n".repeat(1024)).unwrap();
         git(root, &["add", "unchanged"]);
         git(root, &["commit", "-qm", "second"]);
         // As after `git worktree add`: the index is no newer than the files
         // it records, so every entry is racily clean.
         let real = root.join(".git/index");
-        let checkout = fs::metadata(root.join("unchanged"))
-            .unwrap()
-            .modified()
-            .unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&real)
-            .unwrap()
-            .set_modified(checkout)
-            .unwrap();
+        date_index_like(root, "unchanged");
+        let checkout = fs::metadata(&real).unwrap().modified().unwrap();
         fs::write(root.join("tracked"), "one\ntwo\n").unwrap();
         fs::write(root.join("untracked"), "new\n").unwrap();
         let before = fs::read(&real).unwrap();
@@ -593,14 +953,7 @@ mod tests {
         }
         fs::write(root.join("tracked"), "one\ntwo\n").unwrap();
         // Older than the files it records, so that Git refreshes the copy.
-        let index = fs::File::options()
-            .write(true)
-            .open(root.join(".git/index"))
-            .unwrap();
-        index
-            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
-            .unwrap();
-        drop(index);
+        date(&root.join(".git/index"), a_minute_ago());
         // The settings do run programs where nothing holds them back.
         git(root, &["log", "-1"]);
         assert!(ran.exists());
@@ -611,8 +964,8 @@ mod tests {
         let service = RepositoryService::system("git").with_private_indexes(indexes.clone());
         let cancellation = CancellationToken::new();
         let before = |copy: &IndexCopy| fs::metadata(copy.path()).unwrap().modified().unwrap();
-        assert!(indexes.copy(root).is_none());
-        let copied = before(&indexes.copy(root).unwrap());
+        assert!(indexes.copy_to_refresh(root, false).is_none());
+        let copied = before(&indexes.copy_to_refresh(root, false).unwrap());
         for _ in 0..3 {
             let status = service
                 .status_with_untracked(root, true, &cancellation)
@@ -673,6 +1026,7 @@ mod tests {
                 root.path().join("nested/.git/index")
             };
             git(root.path(), &["commit", "-qm", "nested"]);
+            date_index_like(root.path(), "tracked");
             status_leaves_nested_index_alone(root.path(), &index);
         }
     }
@@ -684,12 +1038,7 @@ mod tests {
             .unwrap()
             .modified()
             .unwrap();
-        fs::File::options()
-            .write(true)
-            .open(index)
-            .unwrap()
-            .set_modified(checkout)
-            .unwrap();
+        date(index, checkout);
         let identity = |path: &Path| {
             let metadata = fs::metadata(path).unwrap();
             (
@@ -704,34 +1053,76 @@ mod tests {
         let indexes = Arc::new(PrivateIndexes::at(cache.path()).unwrap());
         let service = RepositoryService::system("git").with_private_indexes(indexes.clone());
         let cancellation = CancellationToken::new();
+        // A copy that a status of this repository alone would refresh.
+        for _ in 0..2 {
+            indexes.copy_to_refresh(root, true);
+        }
+        let copy = indexes.copy(root).unwrap();
+        assert!(copy.may_have_gitlinks());
         for _ in 0..2 {
             let status = service
                 .status_with_untracked(root, true, &cancellation)
                 .unwrap();
             assert!(status.entries.is_empty(), "{:?}", status.entries);
         }
-        assert!(indexes.copy(root).unwrap().may_have_gitlinks());
         assert_eq!(identity(index), before);
     }
 
     #[test]
-    fn gitlinks_are_found_in_every_index_format() {
+    fn every_index_format_is_read() {
+        let written = a_minute_ago();
+        let read =
+            |index: &Path, modified| Entries::read(&fs::read(index).unwrap(), modified).unwrap();
         for format in ["sha1", "sha256"] {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path();
             git(root, &["init", "-q", &format!("--object-format={format}")]);
-            fs::write(root.join("tracked"), "one\n").unwrap();
-            git(root, &["add", "tracked"]);
+            fs::create_dir(root.join("directory")).unwrap();
+            // Version 4 leaves out what a path has in common with the last.
+            let files = [
+                ("directory/one", 1),
+                ("directory/other", 20),
+                ("skipped", 300),
+                ("tracked", 4000),
+                ("tracked too", 50000),
+            ];
+            for (name, size) in files {
+                fs::write(root.join(name), "x".repeat(size)).unwrap();
+                date(&root.join(name), written);
+            }
+            git(root, &["add", "."]);
             git(root, &["commit", "-qm", "initial"]);
             let index = root.join(".git/index");
             let head = git(root, &["rev-parse", "HEAD"]);
             for version in ["2", "3", "4"] {
+                let format = format!("{format} v{version}");
                 git(root, &["update-index", "--index-version", version]);
+                git(root, &["update-index", "--no-skip-worktree", "skipped"]);
+                let settled = read(&index, SystemTime::now());
+                assert!(!settled.gitlinks && !settled.split, "{format}");
+                assert_eq!((settled.racy, settled.settled), (0, 54321), "{format}");
+                let sampled = settled.sample.iter().map(|file| file.path.as_path());
                 assert!(
-                    !may_have_gitlinks(&fs::read(&index).unwrap()),
-                    "{format} v{version}"
+                    sampled.eq(files.map(|(name, _)| Path::new(name))),
+                    "{format}"
                 );
+                assert_eq!(settled.read_at_each_status(root), 0, "{format}");
+
+                let racy = read(&index, written);
+                assert_eq!((racy.racy, racy.settled), (54321, 0), "{format}");
+                assert_eq!(racy.read_at_each_status(root), 54321, "{format}");
+
+                // Git doesn't look at a file left out of a sparse checkout.
+                git(root, &["update-index", "--skip-worktree", "skipped"]);
+                assert_eq!(read(&index, written).racy, 54021, "{format}");
             }
+            // It reads one dated in the future whenever the index was written.
+            let tomorrow = SystemTime::now() + Duration::from_secs(24 * 60 * 60);
+            date(&root.join("tracked too"), tomorrow);
+            git(root, &["update-index", "tracked too"]);
+            let entries = read(&index, written);
+            assert_eq!((entries.racy, entries.settled), (4021, 0), "{format}");
+
             git(
                 root,
                 &[
@@ -743,13 +1134,11 @@ mod tests {
             );
             for version in ["2", "3", "4"] {
                 git(root, &["update-index", "--index-version", version]);
-                assert!(
-                    may_have_gitlinks(&fs::read(&index).unwrap()),
-                    "{format} v{version}"
-                );
+                let entries = read(&index, SystemTime::now());
+                assert!(entries.gitlinks, "{format} v{version}");
             }
         }
-        assert!(may_have_gitlinks(b"not an index"));
+        assert!(Entries::read(b"not an index", written).is_none());
     }
 
     #[test]
@@ -774,6 +1163,8 @@ mod tests {
         git(directory.path(), &["init", "-q"]);
         let cache = tempfile::tempdir().unwrap();
         let indexes = PrivateIndexes::at(cache.path()).unwrap();
-        assert!(indexes.copy(directory.path()).is_none());
+        for _ in 0..2 {
+            assert!(indexes.copy_to_refresh(directory.path(), false).is_none());
+        }
     }
 }

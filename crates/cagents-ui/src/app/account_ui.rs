@@ -1091,6 +1091,12 @@ impl State {
         self.registry.automatic(provider)
     }
 
+    pub(super) fn can_add_account(&self) -> bool {
+        Account::PROVIDERS
+            .into_iter()
+            .any(|provider| self.uses(provider))
+    }
+
     /// Whether `provider` is in use, rather than turned off in the settings.
     pub(super) fn uses(&self, provider: Provider) -> bool {
         !self.turned_off.contains(&provider)
@@ -2532,6 +2538,7 @@ pub enum Action {
     /// Show or hide the status-bar pinning checkboxes inside account details.
     ToggleBarChoices,
     OpenPane,
+    OpenAddMenu,
     SignIn(AccountId),
     UseReportedLogin {
         id: AccountId,
@@ -2715,6 +2722,7 @@ impl Action {
                 | Self::Popover(Some(_))
                 | Self::AccountList(_)
                 | Self::OpenPane
+                | Self::OpenAddMenu
                 | Self::UseReportedLogin { .. }
                 | Self::SignIn(_)
                 | Self::SignInWithCode(_)

@@ -3,9 +3,11 @@
 
 use crate::{
     automations::{AWAITING_SIGN_IN, FiringState, LifecycleCause, Summary, When},
+    interaction,
     moment::Calendar,
-    ui_controls::Icon,
+    ui_controls::{Icon, field},
 };
+use cosmic::{Element, widget};
 use std::borrow::Cow;
 use unicode_casefold::UnicodeCaseFold;
 
@@ -27,8 +29,8 @@ impl BotAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::Run => "Run now",
-            Self::Enable => "Enable",
-            Self::Pause => "Pause",
+            Self::Enable => "Turn on",
+            Self::Pause => "Turn off",
             Self::Edit => "Edit",
             Self::Duplicate => "Duplicate",
             Self::Export => "Export",
@@ -38,7 +40,7 @@ impl BotAction {
 
     pub fn icon(self) -> Icon {
         match self {
-            Self::Run => Icon::Send,
+            Self::Run => Icon::Run,
             Self::Enable => Icon::Check,
             Self::Pause => Icon::Pause,
             Self::Edit => Icon::Edit,
@@ -46,6 +48,35 @@ impl BotAction {
             Self::Export => Icon::Export,
             Self::Remove => Icon::Delete,
         }
+    }
+}
+
+/// The switch that turns the bot `name` on or off by what `turn` gives, unless
+/// it can't be turned on because it is `refused`. What that agrees to is to be
+/// read near it.
+pub fn switch<'a, Message: 'static>(
+    name: &str,
+    on: bool,
+    refused: Option<&'static str>,
+    id: widget::Id,
+    turn: Option<impl Fn(bool) -> Message + 'a>,
+) -> Element<'a, Message> {
+    let turned = widget::Id::new(format!("bot.switch.{name}.{on}"));
+    let switch = field::toggle(on)
+        .spacing(0.0)
+        .name(name)
+        .id(id)
+        .on_toggle_maybe(turn.filter(|_| refused.is_none()));
+    // A double click, or a key held down, turns it once.
+    let switch = interaction::closes_whole(turned, interaction::presses_once(switch));
+    match refused {
+        Some(reason) => interaction::disabled_tooltip(switch, reason),
+        // Its name and state say as much.
+        None => interaction::tooltip_described(
+            switch,
+            format!("Turn {} {name}", if on { "off" } else { "on" }),
+            "",
+        ),
     }
 }
 
@@ -96,8 +127,6 @@ pub struct Offers {
 enum Runs {
     #[default]
     ByHand,
-    /// One that answers prompts looks for them, once it is on.
-    WhileOn,
     /// Only what starts it says what a run is about.
     No,
 }
@@ -109,7 +138,7 @@ impl Offers {
         // trigger.
         let by_hand = row.runs_by_hand.unwrap_or(row.next.is_some());
         let runs = match &row.event {
-            _ if row.answers_when_run() => Runs::WhileOn,
+            _ if row.answers_when_run() => Runs::No,
             // One that an event starts may have another trigger beside that.
             Some(When::PullRequestMerged { .. } | When::StewardQueue { .. }) if !by_hand => {
                 Runs::No
@@ -137,7 +166,6 @@ impl Offers {
     pub fn listed(self) -> impl Iterator<Item = (BotAction, bool)> {
         let run = match self.runs {
             Runs::ByHand => Some(self.held.is_none()),
-            Runs::WhileOn => Some(self.enabled && !self.blocked),
             Runs::No => None,
         };
         let turn = if self.enabled {
@@ -169,16 +197,37 @@ pub enum End {
     /// It goes on by itself once there is usage, a free slot, its model or a
     /// connection.
     WaitsItsTurn,
+    /// cagents turned it off, and says why.
     Paused,
+    /// It is off because nobody turned it on, or a person turned it off.
+    Off,
+}
+
+/// How `row` reads while it is off.
+fn off(row: &Summary) -> End {
+    if row.paused_because.is_some() {
+        End::Paused
+    } else {
+        End::Off
+    }
 }
 
 impl End {
+    /// What says that a bot is off, if this does.
+    pub fn off_label(self) -> Option<&'static str> {
+        match self {
+            Self::Paused => Some("Paused"),
+            Self::Off => Some("Off"),
+            _ => None,
+        }
+    }
+
     pub fn of(row: &Summary) -> Option<Self> {
         // One held back before it started says what for in its row's tip.
         let last = row.last_state.filter(|_| row.waiting.is_none());
         match last {
             Some(FiringState::Waiting) => Some(Self::WaitsForInput),
-            _ if !row.enabled => Some(Self::Paused),
+            _ if !row.enabled => Some(off(row)),
             _ if row.waiting.is_some() && waits_for_person(row).is_none() => {
                 Some(Self::WaitsItsTurn)
             }
@@ -211,15 +260,10 @@ pub fn place(row: &Summary) -> Cow<'_, str> {
     if row.answers_everywhere() {
         return "Every project".into();
     }
-    let own = if row.project_agnostic {
+    if row.project_agnostic {
         "No project".into()
     } else {
         crate::ui_controls::display_path(&row.directory)
-    };
-    if row.reaches_every_project() {
-        format!("{own}, and every project for some triggers").into()
-    } else {
-        own
     }
 }
 
@@ -232,7 +276,10 @@ pub fn facts(row: &Summary, calendar: &Calendar) -> String {
     let others = row.trigger_count.saturating_sub(1);
     [
         Some(place(row).into_owned()),
-        (!row.enabled).then(|| "Paused".to_owned()),
+        (!row.enabled)
+            .then(|| off(row).off_label())
+            .flatten()
+            .map(str::to_owned),
         last_label(row).map(str::to_owned),
         // An event says what starts it; a schedule, when. Pausing ends the run
         // that waits then, so one waiting under a paused bot was started by
@@ -282,7 +329,9 @@ pub fn trigger_words(row: &Summary) -> String {
 /// The states a search finds `row` by.
 pub fn states(row: &Summary) -> Vec<String> {
     [
+        // Either word finds it.
         (!row.enabled).then_some("Paused"),
+        (!row.enabled).then_some("Off"),
         row.waiting.is_some().then_some("Waiting"),
         last_label(row),
     ]

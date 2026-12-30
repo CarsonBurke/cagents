@@ -873,11 +873,16 @@ def pane_chat(store, agent):
     return row and json.loads(row[0])["id"]
 
 
+def release_number(version):
+    if number := re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version):
+        return tuple(map(int, number.groups()))
+
+
 def gives_opened_bots_away(version):
     """Whether this release takes a bot's chat for a person's own once a window shows it, and starts another for the
     bot. Those up to 0.2.19 do."""
-    number = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
-    return number is not None and tuple(map(int, number.groups())) <= (0, 2, 19)
+    number = release_number(version)
+    return number is not None and number <= (0, 2, 19)
 
 
 def bot_troubles(pane, chat, conversation, token, runs):
@@ -2267,9 +2272,33 @@ class InstalledProof(Proof):
                    for entry in self.conversation(name)):
                 self.record_failure("draft_sent", "chats", f"{name} got the draft as a prompt")
 
+    def open_bot_chat(self):
+        """Since #11952 the bot has its own place. It can be visible in Projects or behind “more bots”.
+        Leave the sidebar showing projects again so the next chat can be opened there."""
+        window = app.App(self, self.kill_own)
+        name = re.escape(f"Work of {BOT}")
+        row = rf"{name}(?: · .*)?"
+        tab = rf"Chat pane {name}, (?:.*, )?focused(?:, .*)?"
+        try:
+            if not window.controls(tab):
+                if not window.controls(row):
+                    window.click(".*, switch sidebar to Bots", role="button")
+                window.click(row, role="button")
+                window.shown(tab)
+            if window.controls("Back to Projects"):
+                window.click("Back to Projects", role="button")
+                window.gone("Back to Projects", "the sidebar didn't return to Projects")
+        except app.Unexpected as error:
+            raise RuntimeError(str(error)) from error
+        self.windows.wait_for(lambda titles: any(f"Work of {BOT} — " in title for title in titles),
+                              f"{BOT} in the window", 10.0)
+        return BOT
+
     def open_chat(self, wanted=None):
         """Have the window show a chat, and say which. Its list may change between the look and the click, so this
         tries again twice."""
+        if wanted == BOT and (release_number(self.version) or ()) >= (0, 2, 25):
+            return self.open_bot_chat()
         for left in (2, 1, 0):
             try:
                 reference, name = chat_to_open(self.seen(), wanted)

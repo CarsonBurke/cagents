@@ -152,7 +152,7 @@ impl Cagents {
                 starts_on == provider && own.as_ref() == Some(&kept),
             )
         } else {
-            ("New chats start with what you used last.".to_owned(), false)
+            ("New chats · Last used".to_owned(), false)
         };
         let press = self.default_press(part, provider, is_default);
         let (text, press) = if own.is_none() && press == Some(Press::Make) {

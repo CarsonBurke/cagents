@@ -451,7 +451,8 @@ impl Store {
 
     /// Keeps `conversation` and saves what a read found in one transaction.
     /// Returns whether anything gained a new holder or another session took
-    /// over the conversation.
+    /// over the conversation. It is on the disk then, for one with no
+    /// transcript to read again.
     pub(in crate::host::work) fn keep_conversation_with_work(
         &mut self,
         conversation: &Conversation,
@@ -459,8 +460,8 @@ impl Store {
         positions: &BTreeMap<String, Position>,
         work: &[Touch],
     ) -> Result<bool, String> {
-        let tx = self
-            .0
+        let mut db = self.flushed()?;
+        let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
         let (row, taken_over) = keep_conversation_in_tx(&tx, conversation, running)?;
@@ -1000,17 +1001,6 @@ mod tests {
             .unwrap();
         assert_eq!(times, 6, "those of a forgotten conversation are too");
         assert!(store.read_positions(old).unwrap().is_empty());
-    }
-
-    #[test]
-    fn store_opens_with_full_synchronous_durability() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::open(&directory.path().join("work.sqlite3")).unwrap();
-        let synchronous: i64 = store
-            .0
-            .query_row("PRAGMA synchronous", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(synchronous, 2);
     }
 
     #[test]
