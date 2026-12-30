@@ -1263,9 +1263,8 @@ pub(super) fn limit_phrase(limit: &UsageLimit, now: u64) -> String {
     }
 }
 
-/// A limited row's word on its limit, with when it resets first, so that a
-/// row cut short still says when it can work again: "stopped, resets in 2 hr:
-/// Claude weekly limit reached".
+/// A limited session's word on its limit in a tree, with when it resets
+/// first: "stopped, resets in 2 hr: Claude weekly limit reached".
 fn stopped_phrase(limit: &UsageLimit, now: u64) -> String {
     match reset_phrase(limit, now) {
         Some(reset) => format!("stopped, {reset}: {}", limit.summary),
@@ -2112,7 +2111,10 @@ fn context_parts(
         )));
     }
     if let Some(limit) = row.limit {
-        context.push(Part::Reason(stopped_phrase(limit, now)));
+        // Its state says that a limit stopped it; when it can go on is what
+        // a row cut short must still say.
+        context.extend(reset_phrase(limit, now).map(Part::Essential));
+        context.push(Part::Reason(limit.summary.clone()));
     }
     if let Some(needs) = needs(row.member) {
         let summary = super::format::clip(&super::format::plain(needs), TITLE_WIDTH);

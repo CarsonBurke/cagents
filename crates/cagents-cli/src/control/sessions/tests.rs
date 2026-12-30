@@ -29,7 +29,7 @@ const WIDE: Bounds = Bounds {
 /// Whether `line` keeps to `width`, or exceeds it only by what a row never
 /// cuts.
 fn fits(line: &str, width: usize) -> bool {
-    line.width() <= width || line.ends_with(" tokens)")
+    line.width() <= width || line.contains("; cache cold (")
 }
 
 /// [`list_human`]'s text for `rows`, uncut.
@@ -215,7 +215,7 @@ fn a_large_state_lists_in_a_bounded_page() {
     let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
     let (lines, bytes) = size(&human);
     assert!(
-        lines <= 30 && bytes <= 3_200,
+        lines <= 30 && bytes <= 3_300,
         "{lines} lines, {bytes} bytes:\n{human}"
     );
     // Every line keeps to the width, the hint's too.
@@ -240,7 +240,7 @@ fn a_large_state_lists_in_a_bounded_page() {
     // A limited row cut short still says when it can work again.
     assert!(
         rows.iter()
-            .any(|row| row.contains(" limited ") && row.contains("stopped, resets in 5 hr")),
+            .any(|row| row.contains(" limited ") && row.contains("; resets in 5 hr")),
         "{human}"
     );
     assert!(!human.contains("00000095"), "{human}");
@@ -415,7 +415,7 @@ fn a_crowded_row_gives_way_by_what_matters_least() {
             Part::Title("a title that goes on and on and on".into()),
             Part::Essential("active 1 hr ago".into()),
             Part::Essential("cache cold (553k tokens)".into()),
-            Part::Reason("stopped, resets in 2 hr: Claude weekly limit reached".into()),
+            Part::Reason("failed: provider exited: Claude weekly limit reached".into()),
             Part::Optional(Rank::Project, "[notes]".into()),
             Part::Optional(Rank::Directory, "/a/long/directory".into()),
         ]
@@ -425,25 +425,25 @@ fn a_crowded_row_gives_way_by_what_matters_least() {
     assert_eq!(
         fitted(parts(), full.len() - 1),
         "\"a title that goes on and on and…\"; active 1 hr ago; cache cold (553k tokens); \
-             stopped, resets in 2 hr: Claude weekly limit reached; [notes]; /a/long/directory"
+             failed: provider exited: Claude weekly limit reached; [notes]; /a/long/directory"
     );
     assert_eq!(
         fitted(parts(), full.len() - 19),
         "\"a title that goes on and on and on\"; active 1 hr ago; cache cold (553k tokens); \
-             stopped, resets in 2 hr: Claude weekly limit reached; [notes]"
+             failed: provider exited: Claude weekly limit reached; [notes]"
     );
     let crowded = fitted(parts(), 120);
     assert!(
         crowded.starts_with(
             "\"a title that goes on and on and…\"; active 1 hr ago; cache cold (553k tokens); \
-                 stopped, resets in 2 hr: Claude"
+                 failed: provider exited: Claude"
         ) && crowded.ends_with("…; [notes]"),
         "{crowded}"
     );
     assert_eq!(
         fitted(parts(), 107),
         "\"a title that goes on and on and…\"; active 1 hr ago; cache cold (553k tokens); \
-             stopped, resets in 2 hr: Cl…"
+             failed: provider exited: Cl…"
     );
     for room in [10, MIN_CONTEXT_WIDTH] {
         assert_eq!(
@@ -473,8 +473,8 @@ fn rows_name_the_accounts_that_matter() {
         member.account = account;
         member
     };
-    let usual = healthy("claude/one", "usual");
-    let other = healthy("claude/two", "other");
+    let usual = healthy("claude/a84362d7-c93d-4130-af49-34e6fd23b531", "usual");
+    let other = healthy("claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11", "other");
     let listed = |rows: &[Member]| list_wide(rows.iter().map(Row::from), 0);
 
     let mut rows = vec![row(1, Some(usual.clone())), row(2, Some(usual.clone()))];
@@ -505,7 +505,7 @@ fn rows_name_the_accounts_that_matter() {
         resets_at: None,
     });
     let out = listed(&rows);
-    assert_eq!(out.matches("  usual  ").count(), 3, "{out}");
+    assert_eq!(out.matches("  usual  ").count(), 2, "{out}");
     assert!(!out.contains("claude on"), "{out}");
 
     // Nothing is said of the usual one where a row's own is unknown, nor
@@ -1537,7 +1537,7 @@ fn a_limited_session_reads_limited_with_its_reset_and_account() {
     let row = lines[1];
     assert!(row.contains(" limited  work "), "{row}");
     assert!(
-        row.contains("stopped, resets in 2 hr: Claude weekly limit reached"),
+        row.contains("resets in 2 hr; Claude weekly limit reached"),
         "{row}"
     );
     assert!(
