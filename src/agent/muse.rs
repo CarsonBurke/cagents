@@ -150,6 +150,21 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     forwards_to_native_child: false,
 };
 
+/// Where Muse keeps its durable session data: `$XDG_DATA_HOME/muse`, by the
+/// XDG Base Directory Specification (which ignores a relative `XDG_DATA_HOME`),
+/// falling back to `$HOME/.local/share/muse`.
+pub fn data_root(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    environment("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|data| data.is_absolute())
+        .or_else(|| {
+            environment("HOME")
+                .filter(|home| !home.is_empty())
+                .map(|home| Path::new(&home).join(".local/share"))
+        })
+        .map(|data| data.join("muse"))
+}
+
 /// Directory entries looked at when finding a conversation by its ID, which
 /// alone does not say which day it was started on.
 const MAX_DATE_ENTRIES: usize = 50_000;
@@ -850,5 +865,35 @@ mod tests {
         );
 
         assert_eq!(subagent_result_delivery("Ordinary prompt", None), None);
+    }
+
+    #[test]
+    fn data_root_follows_xdg_data_home_or_home_fallback() {
+        let env = |vars: &[(&str, &str)]| {
+            let map: HashMap<String, String> = vars
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+        assert_eq!(
+            data_root(&env(&[("HOME", "/home/alice")])),
+            Some(PathBuf::from("/home/alice/.local/share/muse"))
+        );
+        assert_eq!(
+            data_root(&env(&[
+                ("HOME", "/home/alice"),
+                ("XDG_DATA_HOME", "relative/data"),
+            ])),
+            Some(PathBuf::from("/home/alice/.local/share/muse"))
+        );
+        assert_eq!(
+            data_root(&env(&[
+                ("HOME", "/home/alice"),
+                ("XDG_DATA_HOME", "/srv/xdg-data"),
+            ])),
+            Some(PathBuf::from("/srv/xdg-data/muse"))
+        );
+        assert_eq!(data_root(&env(&[])), None);
     }
 }

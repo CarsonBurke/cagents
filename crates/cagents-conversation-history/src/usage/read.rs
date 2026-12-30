@@ -177,16 +177,14 @@ struct Records {
 impl Reader for Records {
     fn record(&mut self, line: &[u8]) {
         let before = self.until_ms.map(|_| self.state.clone());
-        let Some(used) = self.parser.record(&mut self.state, line) else {
-            return;
-        };
+        let start = self.used.len();
+        self.parser.record(&mut self.state, line, &mut self.used);
         if let Some((until_ms, before)) = self.until_ms.zip(before)
-            && used.at_ms > until_ms
+            && self.used[start..].iter().any(|used| used.at_ms > until_ms)
         {
+            self.used.truncate(start);
             self.state = before;
             self.held = true;
-        } else {
-            self.used.push(used);
         }
     }
 
@@ -263,15 +261,23 @@ impl Parser {
         })
     }
 
-    fn record(&self, state: &mut State, line: &[u8]) -> Option<Used> {
+    fn record(&self, state: &mut State, line: &[u8], out: &mut Vec<Used>) {
         match self {
             Self::Claude { usage, helper } => {
-                usage.find(line)?;
-                claude(state, parse(line)?, *helper)
+                if usage.find(line).is_some()
+                    && let Some(record) = parse(line)
+                    && let Some(used) = claude(state, record, *helper)
+                {
+                    out.push(used);
+                }
             }
             Self::Codex(finders) => {
-                finders.iter().find(|finder| finder.find(line).is_some())?;
-                codex(state, parse(line)?)
+                if finders.iter().any(|finder| finder.find(line).is_some())
+                    && let Some(record) = parse(line)
+                    && let Some(used) = codex(state, record)
+                {
+                    out.push(used);
+                }
             }
             Self::Omp {
                 usage,
@@ -279,34 +285,41 @@ impl Parser {
                 parent,
             } => {
                 // Its first record names the conversation.
-                if state.conversation.is_none() {
-                    session.find(line)?;
+                let matched = if state.conversation.is_none() {
+                    session.find(line).is_some()
                 } else {
-                    usage.find(line)?;
+                    usage.find(line).is_some()
+                };
+                if matched
+                    && let Some(record) = parse(line)
+                    && let Some(used) = omp(state, record, parent.as_deref())
+                {
+                    out.push(used);
                 }
-                omp(state, parse(line)?, parent.as_deref())
             }
             Self::Muse {
                 finders,
                 session,
                 index,
             } => {
-                finders.iter().find(|finder| finder.find(line).is_some())?;
-                let value: serde_json::Value = parse(line)?;
+                if !finders.iter().any(|finder| finder.find(line).is_some()) {
+                    return;
+                }
+                let Some(value) = parse::<serde_json::Value>(line) else {
+                    return;
+                };
                 if value["retained_frame"].is_string() {
-                    let mut out = None;
                     for child in value["children"].as_array().into_iter().flatten() {
                         if let Some(raw) = child["record_json"].as_str()
                             && let Ok(record) = serde_json::from_str::<serde_json::Value>(raw)
                             && let Some(used) =
                                 muse(state, &record, session.as_deref(), index.as_ref())
                         {
-                            out = Some(used);
+                            out.push(used);
                         }
                     }
-                    out
-                } else {
-                    muse(state, &value, session.as_deref(), index.as_ref())
+                } else if let Some(used) = muse(state, &value, session.as_deref(), index.as_ref()) {
+                    out.push(used);
                 }
             }
         }
@@ -456,15 +469,16 @@ pub fn claude_turn(path: &Path, prompt: &str, cancel: &AtomicBool) -> Option<Usa
                     });
                 return;
             }
-            let Some(used) = self.parser.record(&mut self.state, line) else {
-                return;
-            };
-            if used.helper {
-                return;
-            }
-            match self.used.iter_mut().rfind(|(id, _)| *id == used.id) {
-                Some((_, tokens)) => *tokens = used.tokens,
-                None => self.used.push((used.id, used.tokens)),
+            let mut found = Vec::new();
+            self.parser.record(&mut self.state, line, &mut found);
+            for used in found {
+                if used.helper {
+                    continue;
+                }
+                match self.used.iter_mut().rfind(|(id, _)| *id == used.id) {
+                    Some((_, tokens)) => *tokens = used.tokens,
+                    None => self.used.push((used.id, used.tokens)),
+                }
             }
         }
 
