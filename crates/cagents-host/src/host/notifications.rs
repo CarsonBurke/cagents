@@ -85,7 +85,7 @@ struct InboxAttention {
 
 pub(in crate::host) type CommitAcknowledgement = std::sync::mpsc::Receiver<Result<(), String>>;
 
-/// An in-flight commit is unacknowledged until the FULL journal transaction
+/// An in-flight commit is unacknowledged until the journal transaction
 /// returns. Early shutdown or unwinding must explicitly fail the waiter.
 struct CommitReceipt {
     reply: Option<std::sync::mpsc::Sender<Result<(), String>>>,
@@ -586,6 +586,8 @@ impl Handle {
         self.change(|pending| pending.start_turns(predecessors));
     }
 
+    /// The receipt confirms the commit, not that the disk has it: that comes
+    /// with the next event's, if not before.
     pub(super) fn commit_retained_turn(
         &self,
         session: TerminalId,
@@ -677,8 +679,9 @@ impl Handle {
         });
     }
 
-    /// Receipt confirms the FULL journal transaction, never merely enqueueing.
-    /// Callers wait outside HostState and keep helper outbox entries on error.
+    /// Receipt confirms that the journal has the event on the disk, never merely
+    /// enqueueing. Callers wait outside HostState and keep helper outbox entries
+    /// on error.
     pub(in crate::host) fn record_committed(
         &self,
         event: Event,
