@@ -16,8 +16,10 @@ pub use form::{
 };
 pub use pane::{
     Action, DefaultChoice, DeviceAnswers, DictationSettings, FontFocus, FontPicker,
-    FontPickerAction, FontPickerEffect, ProjectAnswer, SettingsContext, Trust, UpdateFace,
-    UpdateSummary, category_icon, record_shortcut_button, reset_trust_detail, settings_pane,
+    FontPickerAction, FontPickerEffect, KeyListener, Listening, PressedKey, ProjectAnswer,
+    Recording, SettingsContext, Trust, UpdateFace, UpdateSummary, add_shortcut_button,
+    category_icon, key_filter_button, key_listener, reassign_button, reset_trust_detail,
+    settings_pane, shortcut_button,
 };
 
 cagents::test_binary_setup!();

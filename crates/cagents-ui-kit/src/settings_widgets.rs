@@ -2,6 +2,7 @@
 use crate::{
     design::{self, space},
     settings::EditorSyntaxTheme,
+    ui_controls::{RowFill, hover_reveal::Region},
 };
 use cosmic::{
     Element,
@@ -30,9 +31,33 @@ pub struct Setting<'a, Message> {
     switch: bool,
     keywords: String,
     choices: &'a [String],
+    line: Line,
+}
+
+/// How a setting's row lies in its card.
+#[derive(Clone, Default)]
+enum Line {
+    #[default]
+    Ordinary,
+    /// Only as tall as its control, and lit under the pointer where it has
+    /// controls to reveal.
+    Dense(Option<Region>),
 }
 
 impl<'a, Message: Clone + 'a> Setting<'a, Message> {
+    /// Makes the row only as tall as its control, for a table of many.
+    pub fn dense(mut self) -> Self {
+        self.line = Line::Dense(None);
+        self
+    }
+
+    /// [`Self::dense`], and lit across under the pointer, which shows the
+    /// controls that `region` reveals.
+    pub fn reveals(mut self, region: Region) -> Self {
+        self.line = Line::Dense(Some(region));
+        self
+    }
+
     /// Keep the label searchable when the native control already displays it.
     /// The row is one line tall, unless it is also [`Self::stacked`].
     pub fn label_in_control(mut self) -> Self {
@@ -285,6 +310,7 @@ pub fn field<'a, Message: Clone + 'a>(
         stacked: false,
         switch: false,
         choices: &[],
+        line: Line::Ordinary,
     }
 }
 
@@ -320,7 +346,6 @@ pub struct Group<'a, Message> {
     detail: &'static str,
     keywords: &'static str,
     settings: Vec<Setting<'a, Message>>,
-    compact: bool,
     untitled: bool,
 }
 
@@ -336,18 +361,11 @@ pub fn group<'a, Message>(
         detail,
         keywords: "",
         settings,
-        compact: false,
         untitled: false,
     }
 }
 
 impl<'a, Message: Clone + 'a> Group<'a, Message> {
-    /// Sets the rows close together with no card around them, as a table.
-    pub fn compact(mut self) -> Self {
-        self.compact = true;
-        self
-    }
-
     /// Words that find every setting in the group, such as the name of a
     /// page or a group they used to be under.
     pub fn keywords(mut self, keywords: &'static str) -> Self {
@@ -404,21 +422,23 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
             .map(|setting| {
                 // A lone line is as tall whether a switch or a button ends
                 // it, so the rows of a card keep one rhythm.
-                let line = !self.compact
-                    && setting.label_in_control
+                let line = setting.label_in_control
+                    && matches!(setting.line, Line::Ordinary)
                     && !setting.stacked
                     && setting.detail.is_empty()
                     && setting.error.is_none()
                     && setting.warning.is_none();
+                let place = setting.line.clone();
                 let row = setting.view(query);
-                if line {
+                let row = if line {
                     widget::container(row)
                         .center_y(Length::Fixed(ROW_LINE_HEIGHT))
                         .width(Length::Fill)
                         .into()
                 } else {
                     row
-                }
+                };
+                (row, place)
             })
             .collect();
         if settings.is_empty() {
@@ -455,14 +475,10 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
                     .into(),
             );
         }
-        if self.compact {
-            children.extend(settings);
-        } else {
-            children.push(card(settings));
-        }
+        children.push(rows_card(settings));
         Some(
             widget::column::with_children(children)
-                .spacing(if self.compact { space::XS } else { space::S })
+                .spacing(space::S)
                 .width(Length::Fill)
                 .into(),
         )
@@ -471,17 +487,55 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
 
 /// The settings of a group on one raised surface, parted by rules.
 pub fn card<'a, Message: 'a>(settings: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    rows_card(
+        settings
+            .into_iter()
+            .map(|setting| (setting, Line::Ordinary))
+            .collect(),
+    )
+}
+
+/// [`card`], whose rows lie as each says.
+fn rows_card<'a, Message: 'a>(settings: Vec<(Element<'a, Message>, Line)>) -> Element<'a, Message> {
     let mut rows = Vec::with_capacity(settings.len() * 2);
-    for setting in settings {
-        if !rows.is_empty() {
+    let last = settings.len().saturating_sub(1);
+    for (index, (setting, line)) in settings.into_iter().enumerate() {
+        if index > 0 {
             rows.push(design::horizontal_rule());
         }
-        rows.push(
-            widget::container(setting)
-                .padding([space::S, space::M])
-                .width(Length::Fill)
-                .into(),
-        );
+        let row = widget::container(setting).width(Length::Fill);
+        let dense = iced::Padding {
+            left: space::M,
+            ..iced::Padding::new(space::XS)
+        };
+        let region = match line {
+            Line::Ordinary => {
+                rows.push(row.padding([space::S, space::M]).into());
+                continue;
+            }
+            Line::Dense(None) => {
+                rows.push(row.padding(dense).into());
+                continue;
+            }
+            Line::Dense(Some(region)) => region,
+        };
+        // The row's fill follows the card's corners at either end.
+        let corner = |at: bool| {
+            if at {
+                design::RADIUS_M - design::BORDER_WIDTH
+            } else {
+                0.0
+            }
+        };
+        rows.push(crate::ui_controls::hover_reveal::filled_region(
+            row.padding(dense),
+            &region,
+            RowFill {
+                ground: design::raised,
+                selected: false,
+            },
+            iced::border::top(corner(index == 0)).bottom(corner(index == last)),
+        ));
     }
     surface(widget::column::with_children(rows).width(Length::Fill))
 }

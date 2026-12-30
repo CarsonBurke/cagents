@@ -620,15 +620,20 @@ fn a_press_beyond_the_palette_only_closes_it() {
 }
 
 #[test]
-fn a_dismissal_cancels_a_shortcut_being_recorded() {
+fn opening_the_palette_ends_a_shortcut_being_recorded() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let before = app.settings.keyboard_shortcuts.clone();
-    drop(app.update(Message::Palette(Action::Record(
-        SettingsField::ShortcutCommandPalette,
-    ))));
-    assert!(app.palette.is_open() && app.palette_records_keys());
+    drop(
+        app.update(Message::Palette(Action::Record(Recording::another(
+            SettingsField::ShortcutCommandPalette,
+        )))),
+    );
+    assert!(app.palette_records_keys());
+    assert!(!app.palette.is_open(), "the settings draw it");
+    drop(app.update(Message::Palette(Action::Open)));
+    assert!(app.palette.is_open() && !app.palette_records_keys());
     drop(app.update(Message::Palette(Action::Dismiss)));
-    assert!(!app.palette.is_open() && !app.palette_records_keys());
+    assert!(!app.palette.is_open());
     assert_eq!(app.settings.keyboard_shortcuts, before);
     // Nothing open, a stray dismissal changes nothing.
     drop(app.update(Message::Palette(Action::Dismiss)));
@@ -1079,27 +1084,6 @@ fn captured_new_tab_shortcut_creates_a_thread_once_and_respects_modals() {
     }
 }
 
-#[test]
-fn closing_shortcut_recording_dismisses_the_modal_and_preserves_the_binding() {
-    let mut app = super::super::tests::context_inspector_test_app(true);
-    let before = app
-        .settings_ui
-        .draft
-        .shortcut_value(Command::CommandPalette)
-        .unwrap()
-        .to_owned();
-    let _ = app.update_palette(Action::Record(SettingsField::ShortcutCommandPalette));
-    assert!(app.palette.is_open());
-    let _ = app.update_palette(Action::Close);
-    assert!(!app.palette.is_open());
-    assert_eq!(
-        app.settings_ui
-            .draft
-            .shortcut_value(Command::CommandPalette)
-            .unwrap(),
-        before
-    );
-}
 /// An application page has no inspector, so the palette offers no
 /// command to toggle one there.
 #[test]

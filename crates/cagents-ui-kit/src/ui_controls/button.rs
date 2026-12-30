@@ -33,6 +33,8 @@ enum Weight {
     /// A command on a raised surface, such as the composer's, lifted off it
     /// by [`design::soft_lift`] without an edge.
     Soft,
+    /// Part of a surface that shows the pointer over all of it.
+    Bare,
 }
 
 /// Which half of a split button a button is: the command itself, or the
@@ -474,7 +476,7 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
     if matches!(status, Status::Disabled) {
         return Paint {
             fill: match weight {
-                Weight::Quiet => None,
+                Weight::Quiet | Weight::Bare => None,
                 // Its surface stays, as the controls beside it keep theirs.
                 Weight::Soft => Some(design::soft_lift(theme)),
                 _ => Some(disabled_fill(theme)),
@@ -513,6 +515,11 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
                 Status::Pressed => design::soft_lift_pressed(theme),
                 Status::Active | Status::Disabled => design::soft_lift(theme),
             }),
+            edge: None,
+            ink: on,
+        },
+        Weight::Bare => Paint {
+            fill: None,
             edge: None,
             ink: on,
         },
@@ -627,6 +634,13 @@ pub fn soft_class() -> cosmic::theme::Button {
     style(Weight::Soft)
 }
 
+/// The look of a control that shares a surface with others, such as a
+/// shortcut's keys beside what removes them: only its ink and its focus, as
+/// the surface answers the pointer for all of them.
+pub fn bare_class() -> cosmic::theme::Button {
+    style(Weight::Bare)
+}
+
 fn style(weight: Weight) -> cosmic::theme::Button {
     joined(weight, None)
 }
@@ -651,7 +665,7 @@ fn joined(weight: Weight, half: Option<Half>) -> cosmic::theme::Button {
         let show_focus = focused && !crate::interaction::pointer_pressed_last();
         let hc = theme.cosmic().is_high_contrast;
         let quiet_focus = show_focus
-            && matches!(weight, Weight::Quiet)
+            && matches!(weight, Weight::Quiet | Weight::Bare)
             && matches!(status, Status::Active | Status::Hovered);
         let background = if quiet_focus {
             Some(iced::Background::Color(design::focus_fill(theme)))
@@ -669,7 +683,7 @@ fn joined(weight: Weight, half: Option<Half>) -> cosmic::theme::Button {
         } else {
             let width = match weight {
                 Weight::Primary | Weight::Destructive => 2.0 * design::BORDER_WIDTH,
-                Weight::Secondary | Weight::Quiet | Weight::Soft => {
+                Weight::Secondary | Weight::Quiet | Weight::Soft | Weight::Bare => {
                     if hc {
                         2.0 * design::BORDER_WIDTH
                     } else {
