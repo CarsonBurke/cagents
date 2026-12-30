@@ -106,12 +106,20 @@ fn answer(adapter: &mut Claude, request: &Value, response: Value) -> Step {
 
 /// Claude Code moved the command and gave the turn its result.
 fn backgrounded(adapter: &mut Claude) -> Step {
-    adapter
+    let step = adapter
         .receive(
             json!({"type":"system","subtype":"task_updated","task_id":"task-bash",
             "patch":{"is_backgrounded":true}}),
         )
         .unwrap();
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Item(item) if item.id != "bash")),
+        "its call is its only row: {:?}",
+        step.events
+    );
     assert!(adapter.background_tasks() > 0, "it keeps the chat open");
     adapter
         .receive(json!({"type":"user","uuid":"r","message":{"role":"user","content":[{
@@ -466,7 +474,7 @@ fn a_runs_command_is_left_alone() {
 /// and closes with the turn Claude starts for the last of them.
 #[test]
 fn another_agents_message_leaves_a_turn_claude_started_alone() {
-    let mut adapter = waiting_on_command();
+    let mut adapter = on_version("2.1.354");
     end_turn(&mut adapter);
     adapter
         .receive(
@@ -482,8 +490,20 @@ fn another_agents_message_leaves_a_turn_claude_started_alone() {
     courier(&mut adapter, "I rebased main");
     assert!(moved(&mut adapter, 60 * MINUTE).is_empty());
 
-    queue(&mut adapter, "And the docs?", PromptMode::Steer, true);
+    let person = queue(&mut adapter, "And the docs?", PromptMode::Steer, true);
     assert_eq!(moved(&mut adapter, 8 * SECOND).len(), 1, "the person's");
+
+    // Once read, that message doesn't make the turn the person's.
+    adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":person,"state":"started"}))
+        .unwrap();
+    finish(&mut adapter, "build");
+    run(&mut adapter, "again");
+    assert!(moved(&mut adapter, 60 * MINUTE).is_empty());
+
+    // It is whose turn it is that keeps the command where it is.
+    adapter.turn_is_user_prompt = true;
+    assert_eq!(moved(&mut adapter, 60 * MINUTE).len(), 1);
 }
 
 #[test]
@@ -538,6 +558,33 @@ fn stop_ends_a_command_moved_during_the_turn() {
         for _ in 0..3 {
             let again = adapter.interrupt_by_reader().unwrap();
             assert!(stopped_tasks(&again).is_empty(), "asked once");
+        }
+        if already_moved {
+            // Its end names only the task too, then its notice the call.
+            let killed = adapter
+                .receive(
+                    json!({"type":"system","subtype":"task_updated","task_id":"task-bash",
+                    "patch":{"status":"killed"}}),
+                )
+                .unwrap();
+            assert!(
+                !killed
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Item(item) if item.id != "bash")),
+                "{:?}",
+                killed.events
+            );
+            let step = adapter
+                .receive(
+                    json!({"type":"system","subtype":"task_notification","task_id":"task-bash",
+                    "tool_use_id":"bash","status":"stopped","output_file":"","summary":"Run it"}),
+                )
+                .unwrap();
+            assert_eq!(
+                row(&step).and_then(ItemContent::status),
+                Some(ToolStatus::Stopped)
+            );
         }
     }
 }

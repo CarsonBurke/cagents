@@ -117,7 +117,8 @@ impl Claude {
                     && message.hold.is_none()
                     && !message.missing
                     // A turn Claude starts by itself may be the last a bot's
-                    // chat stays open for, as its run's own turn is.
+                    // chat stays open for, as its run's own turn is. It
+                    // stays Claude's when a person's message joins it.
                     && (!message.courier || self.turn_is_user_prompt)
                     && !message.released
                     // Claude Code keeps a command for the turn's end.

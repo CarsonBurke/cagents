@@ -4018,12 +4018,14 @@ impl Claude {
                 // delivered to that subagent rather than to this conversation.
                 let subagent = self.subagent_tasks.iter().any(|known| known == task);
                 // The call that started a task other than an agent, such as a
-                // background command or a Monitor, is already its row.
-                let call = known_tool
-                    .is_none()
-                    .then(|| frame["tool_use_id"].as_str())
-                    .flatten()
-                    .filter(|tool| self.task_call(tool).is_some());
+                // background command or a Monitor, is already its row. A
+                // `task_updated`, as for a command moved to the background,
+                // names only the task.
+                let shown_by_call = known_tool.is_none()
+                    && frame["tool_use_id"]
+                        .as_str()
+                        .or_else(|| self.level_task_call(task))
+                        .is_some_and(|tool| self.task_call(tool).is_some());
                 let id = format!("claude-task:{task}");
                 let key = ScopedId::new(None, &id);
                 let known = self.tools.get(&key).filter(|tool| {
@@ -4218,7 +4220,7 @@ impl Claude {
                 // Computed after `update_task_agent` so a pre-clear agent that
                 // just re-entered `represented_agents` never also emits a
                 // duplicate synthetic `claude-task:` row.
-                let represented = call.is_some()
+                let represented = shown_by_call
                     || known_tool
                         .as_deref()
                         .or_else(|| frame["tool_use_id"].as_str())
