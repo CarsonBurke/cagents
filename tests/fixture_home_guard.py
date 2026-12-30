@@ -757,6 +757,20 @@ class FixtureDevice(Home):
         self.assertIn("matched cagents", result.stderr)
         self.assertFalse((self.device / "data").exists())
 
+    def test_a_device_can_have_another_version_installed(self):
+        installed = self.device / "installed"
+        installed.symlink_to(self.base / "older")
+        result = self.ssh_command("--", "fixture-device", "cagents")
+        self.assertEqual(result.returncode, 255)
+        self.assertIn("no cagents in", result.stderr)
+        self.assertFalse((self.device / "data").exists())
+        (self.base / "older").mkdir(mode=0o700)
+        (self.base / "older/cagents").write_text("#!/bin/sh\necho older\n")
+        (self.base / "older/cagents").chmod(0o700)
+        # By the link, which an open session looks at again.
+        result = self.ssh_command("--", "fixture-device", "command -v cagents && cagents")
+        self.assertEqual((result.returncode, result.stdout), (0, f"{installed}/cagents\nolder\n"), result.stderr)
+
     def test_redirected_login_paths_are_refused_before_creating_device_state(self):
         # A different fixture can be marked without belonging to this task.
         (self.account / MARKER).touch(mode=0o600)

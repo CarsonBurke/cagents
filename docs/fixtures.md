@@ -517,6 +517,12 @@ starts and reaches a second daemon, with its own state and image store, over
 the same `cagents daemon bridge` a real device uses. OpenSSH multiplexing
 options are accepted and every SSH stream runs on its own; a window carries
 its daemon connections over one such stream, as it does with a real device.
+A device updated sooner or later than the window has another version: make
+`devices/fixture-device/installed` a link to a directory with that version's
+executables, such as `$CAGENTS_EVIDENCE_TASK/target-before/dev-runtime`, before
+anything reaches the device. Point the link elsewhere (`ln -sfn`) to update the
+device's end of the link under an open window; a service that runs there keeps
+its version.
 `ssh -W localhost:PORT` reaches that port on the build host, so a link to
 `localhost` in a device window opens a server you run beside the fixture.
 
