@@ -1480,11 +1480,11 @@ fn user_bubble<'a>(
 const MESSAGE_ACTION_PADDING: [f32; 2] = [2.0, 6.0];
 /// How far beneath a message its pill floats.
 const MESSAGE_ACTION_GAP: f32 = 2.0;
+/// How far from a message its pill reaches.
+const MESSAGE_ACTION_REACH: f32 =
+    MESSAGE_ACTION_GAP + 2.0 * MESSAGE_ACTION_PADDING[0] + design::COMPACT_CONTROL_SIZE;
 // Beneath an open row's detail, the pill stays within the row's card.
-const _: () = assert!(
-    MESSAGE_ACTION_GAP + 2.0 * MESSAGE_ACTION_PADDING[0] + design::COMPACT_CONTROL_SIZE
-        <= step::DETAIL_FOOT
-);
+const _: () = assert!(MESSAGE_ACTION_REACH <= step::DETAIL_FOOT);
 /// How far within the pill its first icon is drawn.
 pub(super) const MESSAGE_ACTION_INSET: f32 = MESSAGE_ACTION_PADDING[1]
     + (design::COMPACT_CONTROL_SIZE - design::COMPACT_ICON_SIZE as f32) / 2.0;
@@ -1523,7 +1523,7 @@ fn prompt_actions(folds: bool) -> super::hover::Place {
     }
 }
 // Above a message that opens an exchange, the pill stays off what precedes it.
-const _: () = assert!(MESSAGE_ACTION_GAP + MESSAGE_ACTION_HEIGHT <= step::GAP_L);
+const _: () = assert!(MESSAGE_ACTION_REACH <= step::GAP_L);
 
 /// What the chevron at the end of a row takes, with the space around it.
 const ROW_CHEVRON_ROOM: f32 = 2.0 * step::GAP_S + design::COMPACT_ICON_SIZE as f32;
