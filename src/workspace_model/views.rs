@@ -2,14 +2,32 @@
 //! client state and never cross this boundary.
 use crate::model::{CardId, CardKind, CardState, ChannelId};
 use serde::{Deserialize, Serialize};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 /// A live view on one daemon. Project identity owns its worktree lifecycle;
 /// the path distinguishes linked worktrees and ordinary folder strips.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scope {
     Channel(ChannelId),
     Worktree { repository: PathBuf, path: PathBuf },
+}
+
+/// A window looks thousands of scopes up for one change of an agent, and
+/// hashing both paths was much of that work. The end of `path` nearly always
+/// tells worktrees apart: some tools name every checkout after its repository,
+/// in a folder of its own.
+impl Hash for Scope {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Channel(channel) => channel.hash(state),
+            Self::Worktree { path, .. } => {
+                for part in path.components().rev().take(2) {
+                    part.as_os_str().hash(state);
+                }
+            }
+        }
+    }
 }
 
 impl Scope {
@@ -1532,6 +1550,24 @@ mod wire_kind {
 mod wire_tests {
     use super::*;
     use crate::model::*;
+
+    #[test]
+    fn equal_scopes_hash_alike_and_checkouts_of_one_name_apart() {
+        use std::hash::{BuildHasher, RandomState};
+        let hasher = RandomState::new();
+        let hash = |path: &str| {
+            let scope = Scope::Worktree {
+                repository: "/work/app".into(),
+                path: path.into(),
+            };
+            (hasher.hash_one(&scope), scope)
+        };
+        let checkout = hash("/checkouts/1f/app");
+        assert_eq!(checkout, hash("/checkouts//1f/./app/"));
+        assert_ne!(checkout.0, hash("/checkouts/2e/app").0);
+        assert_ne!(checkout.0, hash("/checkouts/1f/web").0);
+    }
+
     #[test]
     fn a_missing_capture_cannot_acquire_a_later_absence_stamp() {
         let later = TerminalRemovalBasis::Absent {

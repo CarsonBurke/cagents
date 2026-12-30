@@ -608,6 +608,16 @@ impl Cagents {
         revision
     }
 
+    /// The worktree roots of the kept topology, if it was built from the
+    /// projects and known roots the window has now.
+    pub(in crate::app) fn kept_worktree_roots(&self) -> Option<&HashSet<PathBuf>> {
+        let topology = self.shared_views.discovery.topology.as_ref()?;
+        let projects = SharedRevisioned::revision(&self.sidebar_model.projects);
+        (topology.roots_generation == self.known_worktree_roots.generation()
+            && topology.projects_revision.load(Relaxed) == projects)
+            .then_some(&topology.roots)
+    }
+
     /// The kept topology, built again first if the projects or the known
     /// roots changed, for a structural pass to share with the save after it.
     pub(super) fn kept_view_topology(&mut self) -> Arc<Topology> {

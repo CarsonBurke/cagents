@@ -2834,8 +2834,13 @@ impl Cagents {
             .max_by_key(|key| key.canonical_path.components().count())
     }
 
+    /// The roots a directory can be in, by path: those kept for the shared
+    /// views, unless the rows or the known roots have changed since.
     pub(super) fn indexed_worktree_roots(&self) -> WorktreeRoots<'_> {
-        WorktreeRoots::new(self.worktree_root_candidates())
+        self.kept_worktree_roots().map_or_else(
+            || WorktreeRoots::new(self.worktree_root_candidates()),
+            WorktreeRoots::indexed,
+        )
     }
 
     /// [`Self::indexed_worktree_roots`], indexed once something is resolved.
