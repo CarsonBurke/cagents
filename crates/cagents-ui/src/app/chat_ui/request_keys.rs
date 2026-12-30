@@ -1125,6 +1125,38 @@ mod tests {
         );
     }
 
+    /// ACP option IDs are the agent's. A yes called "deny" is never an
+    /// Escape target, nor may a lasting no disappear behind that yes.
+    #[test]
+    fn escape_never_sends_an_allowance_named_deny() {
+        let mut request = approval("one");
+        request.fields.clear();
+        request.actions = vec![
+            chat::Choice {
+                id: "deny".into(),
+                label: "Allow once".into(),
+                description: chat::ACP_ALLOW_ONCE_DESCRIPTION.into(),
+            },
+            chat::Choice {
+                id: "never".into(),
+                label: chat::DENY_AND_REMEMBER.into(),
+                description: format!(
+                    "{}. Agent keeps this choice.",
+                    chat::ACP_LASTING_DESCRIPTION
+                ),
+            },
+        ];
+        let subject = request.subject.as_mut().unwrap();
+        subject.allows = Some("deny".into());
+        subject.refuses = None;
+        let mut chat = Chat::asked(&[request]);
+        assert!(chat.runtime().waiting_for_keys().is_none());
+        let card = chat.runtime().request_cards.get("one").unwrap();
+        assert_eq!(set_out(&card.request, Some(card)).len(), 2);
+        chat.does(Action::RefuseRequest(chat.target, card.serial));
+        assert!(chat.sent().is_none());
+    }
+
     #[test]
     fn a_plan_takes_the_same_keys_and_a_question_takes_none() {
         let mut plan = approval("plan");

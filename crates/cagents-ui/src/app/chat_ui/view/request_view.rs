@@ -1065,7 +1065,7 @@ impl<'a> RequestCard<'a> {
 
     /// What the button of `choice` does that its label doesn't say, in the
     /// words under the buttons. The line of a card's leading yes needs no name
-    /// to go by, and the no beside it allows nothing to be told of.
+    /// to go by. An agent can name even a one-time refusal "Always refuse".
     fn terms(&self, choice: &'a chat::Choice) -> Option<Element<'a, Message>> {
         let line = |terms: Cow<'a, str>| {
             design::caption(terms)
@@ -1077,16 +1077,16 @@ impl<'a> RequestCard<'a> {
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .into()
         };
-        let leads = leads(self.request, self.card).map(|leads| &leads.id);
-        let alone = leads == Some(&choice.id);
-        if alone && let Some(mode) = chat::plan_approval_mode(&choice.id) {
+        let alone = leads(self.request, self.card).is_some_and(|yes| yes.id == choice.id);
+        if alone
+            && self.request.kind == chat::RequestKind::Plan
+            && let Some(mode) = chat::plan_approval_mode(&choice.id)
+        {
             // Only Claude's plans name one.
             let mode = chat::permission_mode::label(Provider::Claude, mode);
             return Some(muted(format!("Then: {mode}").into()));
         }
-        let refuses =
-            leads.is_some() && refusal(self.request).is_some_and(|refusal| refusal.id == choice.id);
-        if refuses || !lists_terms(self.request, choice) {
+        if !lists_terms(self.request, choice) {
             return None;
         }
         Some(if alone {
@@ -2065,12 +2065,19 @@ mod tests {
         let mut request = widened();
         let known = cards(&request);
         assert_eq!(on(&known, &answers).main_answer().unwrap().id, "yes");
+        let mut reading = Cards::default();
+        reading.follow(std::slice::from_ref(&request), SyntaxTheme::default());
+        assert!(
+            set_out(&request, None)
+                .iter()
+                .all(|face| face.others.is_none())
+        );
         request.subject.as_mut().unwrap().allows = None;
         let unnamed = cards(&request);
         let mut request = widened();
         request.subject.as_mut().unwrap().changes = vec![too_large("a.rs")];
         let unseen = cards(&request);
-        for cards in [&unnamed, &unseen] {
+        for cards in [&reading, &unnamed, &unseen] {
             assert!(on(cards, &answers).main_answer().is_none());
             let (said, buttons) = read(on(cards, &answers));
             assert!(
@@ -2083,6 +2090,34 @@ mod tests {
             );
             assert!(said.iter().any(|text| text.ends_with(RULE)), "{said:?}");
         }
+    }
+
+    #[test]
+    fn an_agents_option_names_neither_a_plan_mode_nor_how_long_a_refusal_lasts() {
+        let mut request = asks(Vec::new());
+        request.actions = vec![
+            choice(
+                "approve:default",
+                "Run it",
+                chat::ACP_ALLOW_ONCE_DESCRIPTION,
+            ),
+            choice("no", "Always refuse", chat::ACP_REJECT_ONCE_DESCRIPTION),
+        ];
+        request.subject.as_mut().unwrap().allows = Some("approve:default".into());
+        let (said, _) = read(on(&cards(&request), &Answers::new()));
+        assert!(
+            !said.iter().any(|line| line.starts_with("Then:")),
+            "{said:?}"
+        );
+        assert!(
+            said.iter()
+                .any(|line| line == chat::ACP_ALLOW_ONCE_DESCRIPTION),
+            "{said:?}"
+        );
+        assert!(
+            said.contains(&"Always refuse: Refuse this time".into()),
+            "{said:?}"
+        );
     }
 
     /// A button that does more than answer this once says so under itself, in

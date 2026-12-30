@@ -69,7 +69,7 @@ pub(super) fn leads<'a>(
         matches!(
             request.kind,
             chat::RequestKind::Approval | chat::RequestKind::Plan
-        ) && card.is_none_or(|card| card.read().is_none() || card.shows_whole())
+        ) && card.is_some_and(Card::shows_whole)
     })
 }
 
@@ -287,8 +287,12 @@ pub(super) fn refusal(request: &chat::Request) -> Option<&chat::Choice> {
         .and_then(|subject| subject.refuses.as_ref());
     request.actions.iter().find(|choice| match named {
         Some(named) => &choice.id == named,
-        // A provider that offers to cancel stops the turn with it.
-        None => chat::declines(&choice.id) && !matches!(choice.id.as_str(), "cancel" | "abort"),
+        // A provider that offers to cancel stops the turn with it. An ACP
+        // option can have any ID, even "deny" for an affirmative answer.
+        None => {
+            matches!(choice.id.as_str(), "deny" | "decline" | "reject")
+                && request.declined_by(choice) == Some(true)
+        }
     })
 }
 
