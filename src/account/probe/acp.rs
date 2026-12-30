@@ -236,7 +236,7 @@ async fn probe_antigravity_in(
 /// Shared scratch-session exchange. No prompt or quota request goes here.
 async fn open_antigravity_in(
     data: PathBuf,
-    mut command: Command,
+    command: Command,
     scoped_home: Option<&Path>,
     revalidate_launch: impl Fn() -> Result<(), String> + Clone + Send + 'static,
 ) -> Result<Observed<Opened>, String> {
