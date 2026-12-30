@@ -691,6 +691,10 @@ fn still_waiting(next: &Codex, step: &Step, left: &str) {
     assert_eq!(modes(step), (None, None));
     assert_eq!(told(next), (None, Some("readOnly")));
     assert_eq!(next.left_told, left);
+    assert_eq!(
+        next.access_told.as_ref().map(|grant| grant.holder),
+        Some(chat::permission_mode::GrantHolder::Subagents)
+    );
 }
 
 #[test]
