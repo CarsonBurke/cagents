@@ -1188,7 +1188,6 @@ impl State {
     fn issue_header<'a>(
         &'a self,
         open: &'a OpenIssue,
-        width: f32,
         modal_open: bool,
     ) -> Element<'a, super::Action> {
         let back = match open.came_from {
@@ -1220,10 +1219,11 @@ impl State {
             actions: icon_button(Icon::PopOut, "Open on GitHub")
                 .on_press_maybe((!modal_open).then_some(super::Action::Issues(Action::OnGitHub)))
                 .into(),
+            beside: true,
             notes: Vec::new(),
             tabs: None,
         }
-        .view(width)
+        .view()
     }
 
     /// The open issue on a page `width` wide, with the box to answer it in at
@@ -1255,7 +1255,7 @@ impl State {
             });
             return Some(
                 widget::column::with_capacity(3)
-                    .push(self.issue_header(open, width, modal_open))
+                    .push(self.issue_header(open, modal_open))
                     .push(design::horizontal_rule())
                     .push(said)
                     .width(Length::Fill)
@@ -1336,7 +1336,7 @@ impl State {
         );
         Some(
             widget::column::with_capacity(6)
-                .push(self.issue_header(open, width, modal_open))
+                .push(self.issue_header(open, modal_open))
                 .push(design::horizontal_rule())
                 .push(page)
                 .push_maybe(error)

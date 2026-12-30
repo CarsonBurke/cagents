@@ -1424,6 +1424,8 @@ impl Cagents {
             reveal: None,
         });
         runtime.set_standalone(true);
+        // The tab names the pull request.
+        runtime.set_named(true);
         // A device window reviews with the device's gh and Git, in the
         // device's checkout; this computer's would see neither.
         let (api, git) = cagents_source_control::window_review(&view.repository);

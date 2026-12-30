@@ -5,8 +5,9 @@
 use super::{description::Page, *};
 use crate::ui_controls::{CountTone, ViewTab, badge};
 
-/// The least width that leaves a title room beside what acts on it.
-const ACTIONS_BESIDE_TITLE: f32 = 640.0;
+/// The least width that leaves a pull request's title room beside what acts
+/// on it.
+const ACTIONS_BESIDE_TITLE: f32 = 520.0;
 /// The least width of a page that has its details beside what is read.
 const DETAILS_BESIDE_PAGE: f32 = 820.0;
 const DETAILS_WIDTH: f32 = 208.0;
@@ -18,14 +19,15 @@ pub(super) struct Masthead<'a> {
     /// What it is, in a quiet line after its state.
     pub said: String,
     pub actions: Element<'a, Action>,
+    /// Whether they are beside the title, or else beneath it.
+    pub beside: bool,
     /// What stands in its way, or is asked about it.
     pub notes: Vec<Element<'a, Action>>,
     pub tabs: Option<Element<'a, Action>>,
 }
 
 impl<'a> Masthead<'a> {
-    pub fn view(self, width: f32) -> Element<'a, Action> {
-        let beside = width >= ACTIONS_BESIDE_TITLE;
+    pub fn view(self) -> Element<'a, Action> {
         let title = widget::container(
             design::title(self.title)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
@@ -46,7 +48,7 @@ impl<'a> Masthead<'a> {
             ))
             .spacing(space::S)
             .align_y(Alignment::Center);
-        let (level, beneath) = if beside {
+        let (level, beneath) = if self.beside {
             (Some(self.actions), None)
         } else {
             (None, Some(self.actions))
@@ -179,11 +181,19 @@ impl State {
         notes.extend(self.steward_note());
         notes.extend(self.existing_checkout_view(modal_open));
         let acts = pull_request.is_some() && !self.never_loaded();
-        let actions = widget::row::with_capacity(4)
-            .push(self.reading_slot())
+        let beside = width >= ACTIONS_BESIDE_TITLE;
+        // The spinner's room is where it sets none of the controls in.
+        let (before, after) = if beside {
+            (Some(self.reading_slot()), None)
+        } else {
+            (None, Some(self.reading_slot()))
+        };
+        let actions = widget::row::with_capacity(5)
+            .push_maybe(before)
             .push_maybe(acts.then(|| self.merge_control(modal_open)).flatten())
             .push_maybe(acts.then(|| self.review_control(modal_open)))
             .push(self.header_controls(true, modal_open, preparing_checkout))
+            .push_maybe(after)
             .spacing(space::S)
             .align_y(Alignment::Center);
         Masthead {
@@ -192,10 +202,11 @@ impl State {
             state,
             said,
             actions: actions.into(),
+            beside,
             notes,
             tabs: self.page_tabs(modal_open),
         }
-        .view(width)
+        .view()
     }
 
     /// The tabs that lead to the review's pages and to its files.
