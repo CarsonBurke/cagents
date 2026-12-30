@@ -310,7 +310,6 @@ impl State {
         // command is, and leaves the keyboard here.
         controls.push(cagents_ui_kit::bot::switch(
             &crate::hidden_text::shown_line(&selected.definition.name),
-            cagents_ui_kit::bot::Size::Page,
             on,
             blocked.filter(|_| !selected.enabled),
             enable_button_id(),

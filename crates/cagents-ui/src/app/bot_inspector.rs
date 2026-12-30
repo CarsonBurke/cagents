@@ -879,7 +879,6 @@ impl Cagents {
             .filter(|_| !automation.enabled);
             let switch = cagents_ui_kit::bot::switch(
                 &crate::hidden_text::shown_line(&automation.definition.name),
-                cagents_ui_kit::bot::Size::Beside,
                 on.unwrap_or(automation.enabled),
                 refused,
                 switch_id(card),

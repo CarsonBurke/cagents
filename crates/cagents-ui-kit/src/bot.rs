@@ -51,32 +51,18 @@ impl BotAction {
     }
 }
 
-/// How large a bot's [`switch`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Size {
-    /// Among the controls of its page.
-    Page,
-    /// Beside a line of text.
-    Beside,
-}
-
 /// The switch that turns the bot `name` on or off by what `turn` gives, unless
 /// it can't be turned on because it is `refused`. What that agrees to is to be
 /// read near it.
 pub fn switch<'a, Message: 'static>(
     name: &str,
-    size: Size,
     on: bool,
     refused: Option<&'static str>,
     id: widget::Id,
     turn: Option<impl Fn(bool) -> Message + 'a>,
 ) -> Element<'a, Message> {
     let turned = widget::Id::new(format!("bot.switch.{name}.{on}"));
-    let toggle = match size {
-        Size::Page => field::toggle(on),
-        Size::Beside => field::compact_toggle(on),
-    };
-    let switch = toggle
+    let switch = field::toggle(on)
         .spacing(0.0)
         .name(name)
         .id(id)
