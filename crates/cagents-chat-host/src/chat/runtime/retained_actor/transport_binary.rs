@@ -253,6 +253,9 @@ impl RemoteActor {
         &self,
         request: &crate::chat::find::Request,
     ) -> Result<Option<crate::chat::find::Found>, ReadFailure> {
+        if let Some(found) = self.find_saved(request) {
+            return found.map(Some);
+        }
         self.read_by("find", Instant::now() + READ_WAIT, |deadline| {
             Ok(
                 match self.answer_until::<crate::chat::find::Found>(
@@ -406,6 +409,30 @@ impl RemoteActor {
             .clone();
         if let Some(last) = last {
             let snapshot = self.final_newest().unwrap_or_else(|| last.as_ref().clone());
+            // The end the helper left opens it, and the rest is read from
+            // what the provider saved.
+            if ask.opening() && !snapshot.has_later && !self.0.saved.outgrown() {
+                if snapshot.has_earlier && self.reads_saved() {
+                    let scope = Scope::Own {
+                        full: false,
+                        earlier: crate::chat::find::Earlier::None,
+                        rows: 0,
+                    };
+                    return Ok(self
+                        .final_presentation(&snapshot, ask.chat, None)
+                        .map(|response| (scope, response)));
+                }
+            } else {
+                match self.own_window_saved(ask) {
+                    Some(Ok((scope, snapshot))) => {
+                        return Ok(self
+                            .final_presentation(&snapshot, ask.chat, None)
+                            .map(|response| (scope, response)));
+                    }
+                    Some(Err(failure)) if failure.transient => return Err(failure.message),
+                    Some(Err(_)) | None => {}
+                }
+            }
             return Ok(self
                 .final_presentation(&snapshot, ask.chat, None)
                 .map(|response| (Scope::Ended, response)));

@@ -3562,3 +3562,71 @@ fn a_turned_away_send_says_its_message_was_kept_once_the_conversation_attaches()
 
     assert!(peer.app.status.is_some());
 }
+
+/// A message from elsewhere resumes a paused chat in another session. Who read
+/// far back in it stays at those rows until the resumed agent has loaded them,
+/// and who was at the end goes on to what it says next.
+#[test]
+fn a_reader_far_back_stays_there_as_their_chat_is_resumed_elsewhere() {
+    use super::tests::{chat_runtime, chat_runtime_mut, presentation_text, publish};
+    use crate::workspace_widget::WorkspaceViewportEvent;
+    let name = |index: u64| format!("msg_{index}:0");
+    let show = |snapshot: &mut Snapshot, range: std::ops::Range<u64>, has_later: bool| {
+        snapshot.has_earlier = range.start > 0;
+        snapshot.has_later = has_later;
+        snapshot.history.before = range.start;
+        snapshot.items = range
+            .map(|index| presentation_text(&name(index), &format!("What {index} says")))
+            .collect();
+    };
+    for reads_back in [true, false] {
+        let mut peer = peer();
+        let size = |app: &mut Cagents| {
+            drop(app.update(Message::Viewport {
+                generation: app.workspace_view_generation,
+                event: WorkspaceViewportEvent::Resized(1_600.0),
+            }));
+        };
+        size(&mut peer.app);
+        let (paused, handle) = taking_back(&mut peer, &[]);
+        let target = chat_runtime(&peer.app, peer.card).target;
+        publish(&mut peer.app, target, &handle, |snapshot| {
+            show(snapshot, 200..328, true);
+            snapshot.exited = true;
+        });
+        assert!(chat_runtime(&peer.app, peer.card).has_a_look());
+        if reads_back {
+            let memory = &chat_runtime(&peer.app, peer.card).scroll_memory;
+            memory.save_window(None, &[&name(205), &name(206)]);
+        }
+
+        let resumed = goes_on(&mut peer, &paused);
+        let mut newest = named(&resumed);
+        show(&mut newest, 500..520, false);
+        let handle = Arc::new(ClientHandle::fixture(resumed.clone(), newest));
+        connect(&mut peer, &handle);
+        size(&mut peer.app);
+        let runtime = chat_runtime(&peer.app, peer.card);
+        assert_eq!(runtime.session.id, resumed.id);
+        assert!(!runtime.snapshot.exited);
+        let shows = |runtime: &Runtime, index: u64| {
+            (runtime.snapshot.items.iter()).any(|item| item.id == name(index))
+        };
+        assert_eq!(runtime.kept_place.is_some(), reads_back);
+        assert_eq!(shows(runtime, 205), reads_back);
+        assert_eq!(shows(runtime, 519), !reads_back);
+        if !reads_back {
+            continue;
+        }
+
+        let target = runtime.target;
+        publish(&mut peer.app, target, &handle, |snapshot| {
+            show(snapshot, 190..318, true);
+        });
+        let runtime = chat_runtime_mut(&mut peer.app, peer.card);
+        assert!(runtime.kept_place.is_none());
+        assert!(shows(runtime, 190) && shows(runtime, 317));
+        let reading = runtime.scroll_memory.reading(None).unwrap();
+        assert_eq!(reading.rows().next().unwrap().0, name(205));
+    }
+}

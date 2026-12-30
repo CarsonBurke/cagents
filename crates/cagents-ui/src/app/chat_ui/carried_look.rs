@@ -156,6 +156,14 @@ impl Owed {
         })
     }
 
+    /// Leaves out what only the agent that ran until now can go by: the window
+    /// it holds, and how it counts its turns.
+    fn for_successor(mut self) -> Self {
+        self.places.conversation.host = None;
+        self.look.conversation.host = None;
+        self
+    }
+
     /// Leaves the reader, who has gone on by themselves, where they are now.
     fn let_them_stay(&mut self) {
         self.places.spots.retain(|spot| spot.agent().is_some());
@@ -203,7 +211,7 @@ impl Runtime {
     pub(in crate::app) fn conversation(&self) -> Conversation {
         Conversation {
             session: Some(self.session.id),
-            thread: self.snapshot.session_id.clone(),
+            thread: self.thread().cloned(),
             host: self.session.proof.as_ref().map(|proof| {
                 [
                     proof.host_session_id.as_str(),
@@ -213,6 +221,12 @@ impl Runtime {
                 .join("/")
             }),
         }
+    }
+
+    /// The provider's name for the conversation, which a page can be shown
+    /// before the connection says.
+    fn thread(&self) -> Option<&String> {
+        (self.snapshot.session_id.as_ref()).or(self.session.launch.session_id.as_ref())
     }
 
     /// Whether the reader has messages before them, or will in the next frame.
@@ -226,7 +240,7 @@ impl Runtime {
         let mut stamp = crate::fingerprint::hasher();
         self.target.generation.hash(&mut stamp);
         self.session.id.hash(&mut stamp);
-        self.snapshot.session_id.hash(&mut stamp);
+        self.thread().hash(&mut stamp);
         if let Some(proof) = &self.session.proof {
             proof.host_incarnation.as_str().hash(&mut stamp);
         }
@@ -350,6 +364,19 @@ impl Runtime {
                 spots,
             }));
         });
+    }
+
+    /// What the chat that goes on with this conversation has to take up, where
+    /// this presentation of it isn't kept.
+    pub(in crate::app) fn left_to_successor(&self) -> Option<Owed> {
+        let spots = self.scroll_memory.spots();
+        let places = (!spots.is_empty()).then(|| Places {
+            conversation: self.conversation(),
+            spots,
+        });
+        let mut rows = None;
+        self.tell_rows(&mut Told::default(), |told| rows = told.cloned());
+        Owed::new(places, self.look(), rows).map(Owed::for_successor)
     }
 
     /// Whether `agent` has a transcript to show.

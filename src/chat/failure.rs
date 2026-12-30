@@ -1837,10 +1837,17 @@ pub const HISTORY_NOT_KEPT: &str =
 pub const HISTORY_NOT_KEPT_PAUSED: &str =
     "This part of the chat can't be shown while the chat is paused. Send a message to resume it.";
 
+/// Said when a reader goes to messages of a chat that has ended, and what its
+/// provider saved of it is gone.
+pub const HISTORY_NOT_SAVED: &str = "These messages are no longer saved.";
+
 /// Whether a reader was refused with `reason` only because those messages
 /// were not kept.
 pub fn history_not_kept(reason: &str) -> bool {
-    matches!(reason, HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED)
+    matches!(
+        reason,
+        HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED | HISTORY_NOT_SAVED
+    )
 }
 
 /// Answers a reader whose window has no page before it. A pane knows this
