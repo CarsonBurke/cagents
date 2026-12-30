@@ -4751,6 +4751,43 @@ fn any_press_beyond_a_click_away_surface_dismisses_it() {
 }
 
 #[test]
+fn a_retained_row_words_its_tip_again_each_time_it_opens() {
+    let builds = Cell::new(0);
+    let mut tips = Tips::new(tooltip_worded_on_open(
+        cosmic::iced::widget::Space::new().width(80).height(20),
+        || {
+            builds.set(builds.get() + 1);
+            TipBody::from("Last active just now")
+        },
+        "Chat",
+    ));
+    let inside = tips.node.bounds().center();
+    let viewport = Rectangle::with_size(Size::new(600.0, 200.0));
+    for opening in 1..=2 {
+        tips.point(inside);
+        tips.frame(tips.now + TOOLTIP_DELAY * 2);
+        for _ in 0..2 {
+            let _ = tips
+                .element
+                .as_widget_mut()
+                .overlay(
+                    &mut tips.tree,
+                    Layout::new(&tips.node),
+                    &tips.renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .expect("tip open");
+            assert_eq!(builds.get(), opening);
+        }
+        tips.point(Point::new(500.0, 100.0));
+        tips.frame(tips.now);
+        tips.frame(tips.now + HOVER_DURATION * 2);
+        assert!(!tips.tree.state.downcast_ref::<State>().tip_open);
+    }
+}
+
+#[test]
 fn live_tooltip_builds_lazily_and_refreshes_when_generation_advances() {
     use std::sync::{
         Arc, Mutex,
