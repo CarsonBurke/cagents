@@ -20,7 +20,7 @@ attention and report which chat is being viewed; opening a notice uses
 its exact session, review or automation identity.
 
 By default, desktop notifications show the provider and folder with a concise
-outcome. In Settings → Notifications, **Show what was said** opts in to the
+outcome, which for a request is its kind: a question, a plan or an approval. In Settings → Notifications, **Show what was said** opts in to the
 chat name and a short response, question, approval request or error
 excerpt. These details may be visible on a shared or locked screen. Disabling
 previews hides excerpts in the app, withdraws rich desktop notices and attempts to
