@@ -24,7 +24,9 @@
 //! - Give the column a scrollable of its own, with only padding beneath it. It
 //!   takes a view that shows its last row for the scrollable's end, so with
 //!   other content there, scrolling up would be undone, and a change to the
-//!   list would bring back a view that had gone past it.
+//!   list would bring back a view that had gone past it. A column that shares
+//!   a scrollable with others is a [`section`](CulledColumn::section) of its
+//!   list instead, which keeps nothing in place.
 //! - Row widget state is kept per key, as in a keyed list, so hover, focus
 //!   and open tooltips stay with their row when the mounted window moves.
 //! - When the viewport moves past what is mounted, the column asks for a new
@@ -32,7 +34,8 @@
 //! - The row with keyboard focus stays mounted, and so do the rows beside it,
 //!   so moving focus row by row never runs off the end of what is built.
 //!   Keyboard traversal that enters the column from outside reaches the first
-//!   or last built row, not the first or last row.
+//!   or last built row, not the first or last row, unless the column knows its
+//!   rows' [`controls`](CulledColumn::controls).
 //! - Rows are laid out at the column's width with unbounded height, so a row
 //!   must not fill its height.
 //! - Keys must be unique. Rows that repeat a key share one retained state
@@ -41,7 +44,8 @@
 //!
 //! Rows outside the window have no widgets, so they are absent from the
 //! accessibility tree and from pointer and keyboard operations until they come
-//! near the viewport.
+//! near the viewport. With [`controls`](CulledColumn::controls), operations
+//! that look for a control or move the keyboard find them all the same.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -81,6 +85,8 @@ pub fn culled_column<'a, Message: 'a>(
         estimate: 48.0,
         kept: Vec::new(),
         places: None,
+        section: None,
+        controls: None,
         mounted: Vec::new(),
     }
 }
@@ -93,8 +99,35 @@ pub struct CulledColumn<'a, Message> {
     /// Keys whose rows stay built wherever the viewport is.
     kept: Vec<u64>,
     places: Option<&'a RowPlaces>,
+    /// About how far below the top of a longer list this part of it begins.
+    section: Option<f32>,
+    /// Names the control of the row at an index.
+    controls: Option<Box<dyn Fn(usize) -> Id + 'a>>,
     /// The rows built in the last layout, by index, in order.
     mounted: Vec<(usize, Element<'a, Message, Theme, Renderer>)>,
+}
+
+/// The control of a row that isn't built, as operations meet it.
+struct StandIn<'a> {
+    row: u64,
+    /// The row the keyboard waits for; see [`State::awaited`].
+    awaited: &'a mut Option<u64>,
+}
+
+impl operation::Focusable for StandIn<'_> {
+    fn is_focused(&self) -> bool {
+        *self.awaited == Some(self.row)
+    }
+
+    fn focus(&mut self) {
+        *self.awaited = Some(self.row);
+    }
+
+    fn unfocus(&mut self) {
+        if self.is_focused() {
+            *self.awaited = None;
+        }
+    }
 }
 
 impl<'a, Message> CulledColumn<'a, Message> {
@@ -123,6 +156,25 @@ impl<'a, Message> CulledColumn<'a, Message> {
         self.places = Some(places);
         self
     }
+
+    /// Makes the column one part of a longer list in the same scrollable,
+    /// beginning about `top` below the list's top. What is above it decides
+    /// where it is, so it keeps no row in place, and wants no
+    /// [`keep_in_place`]. Before the view has been anywhere near it, it builds
+    /// what a view of the list's top shows of it, often nothing.
+    pub fn section(mut self, top: f32) -> Self {
+        self.section = Some(top);
+        self
+    }
+
+    /// Names the control each row is for, always the same for the same key.
+    /// Operations then find it whether or not its row is built, so Tab can
+    /// enter the column at either end, and a row anywhere can be given the
+    /// keyboard or scrolled to. The next layout builds a row that was given it.
+    pub fn controls(mut self, name: impl Fn(usize) -> Id + 'a) -> Self {
+        self.controls = Some(Box::new(name));
+        self
+    }
 }
 
 #[derive(Default)]
@@ -143,6 +195,11 @@ struct State {
     mounted: Vec<u64>,
     /// Where the last layout put each mounted row: its top and bottom.
     placed: Vec<(f32, f32)>,
+    /// Where it put every row's top, with the column's end last, if operations
+    /// are to find rows that aren't built.
+    tops: Vec<f32>,
+    /// What the rows' controls are called, once an operation has asked.
+    names: Names,
     /// The row the user is reading, by key, and how far the viewport's top
     /// is below that row's top. It changes only when the viewport moves for
     /// another reason than following it, such as the wheel or the thumb, or
@@ -156,7 +213,8 @@ struct State {
     /// The span of content, from the column's top, that the mounted rows
     /// cover; a viewport inside it needs no new layout.
     covered: Range<f32>,
-    /// The visible span of the column, from its top, as last drawn.
+    /// The visible span of the column, from its top, as last drawn. For a
+    /// section, where the view last was in the longer list, near it or not.
     viewport: std::cell::Cell<Option<(f32, f32)>>,
     /// The height of the scrollable's viewport, which the visible span is
     /// shorter than when the column is.
@@ -166,8 +224,35 @@ struct State {
     beneath: f32,
     /// The key whose widget holds keyboard focus, as operations last found.
     focused: Option<u64>,
+    /// The key of a row that was given the keyboard while it wasn't built. The
+    /// next layout builds it and hands the keyboard on to its control.
+    awaited: Option<u64>,
     /// The focused key the last layout built around.
     laid_out_focus: Option<u64>,
+}
+
+/// What the controls of a column's rows are called.
+#[derive(Default)]
+struct Names {
+    keys: Vec<u64>,
+    names: Vec<Id>,
+}
+
+impl Names {
+    /// Those of the rows with `keys`. A row that had one keeps it.
+    fn of(&mut self, keys: &[u64], name: &dyn Fn(usize) -> Id) -> &[Id] {
+        if self.keys != keys {
+            let had = self.keys.drain(..).zip(self.names.drain(..));
+            let mut had: HashMap<u64, Id> = had.collect();
+            self.names.extend(
+                keys.iter()
+                    .enumerate()
+                    .map(|(index, key)| had.remove(key).unwrap_or_else(|| name(index))),
+            );
+            self.keys.extend(keys);
+        }
+        &self.names
+    }
 }
 
 impl State {
@@ -344,11 +429,16 @@ impl<Message> CulledColumn<'_, Message> {
         viewport: Option<(f32, f32)>,
     ) -> (Range<usize>, Vec<usize>) {
         let rows = &tops[..self.keys.len()];
-        let span = wanted(viewport.unwrap_or((0.0, FIRST_VIEWPORT)), OVERSCAN);
-        // The row whose top is above the span may still reach into it.
-        let first = rows
-            .partition_point(|top| *top <= span.start)
-            .saturating_sub(1);
+        let (top, height) = viewport.unwrap_or((0.0, FIRST_VIEWPORT));
+        let span = wanted((top - self.section.unwrap_or(0.0), height), OVERSCAN);
+        // The row whose top is above the span may still reach into it, unless
+        // the column has ended by then.
+        let first = if span.start >= tops[rows.len()] {
+            rows.len()
+        } else {
+            rows.partition_point(|top| *top <= span.start)
+                .saturating_sub(1)
+        };
         let last = rows.partition_point(|top| *top < span.end).max(first);
         let mut built: Vec<usize> = (first..last).collect();
         if let Some(focused) = state.focused
@@ -424,7 +514,9 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
     }
 
     fn diff(&mut self, _tree: &mut Tree) {
-        // Rows are built, and their trees matched by key, during layout.
+        // Rows are built, and their trees matched by key, during layout. Those
+        // of an earlier one may belong to another tree.
+        self.mounted.clear();
     }
 
     fn size(&self) -> Size<Length> {
@@ -472,28 +564,29 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
             .map(|(top, height)| (ahead.unwrap_or(top), height));
         let (run, rows) = self.window(state, &tops, viewport);
 
-        // Match each row's retained tree by key, as a keyed list does.
+        // Match each row's retained tree by key, as a keyed list does. A row
+        // this column has built already is still the one its tree belongs to.
         let mut retained: HashMap<u64, Tree> = std::mem::take(&mut state.mounted)
             .into_iter()
             .zip(std::mem::take(&mut tree.children))
             .collect();
-        self.mounted = rows
-            .iter()
-            .map(|index| (*index, (self.build)(*index)))
-            .collect();
-        tree.children = self
-            .mounted
-            .iter_mut()
-            .map(|(index, row)| {
-                let mut child = retained
-                    .remove(&self.keys[*index])
-                    .unwrap_or_else(|| Tree::new(row.as_widget()));
-                child.diff(row.as_widget_mut());
-                child
-            })
-            .collect();
+        let mut built: HashMap<usize, _> = std::mem::take(&mut self.mounted).into_iter().collect();
+        for index in &rows {
+            let child = retained.remove(&self.keys[*index]);
+            let (row, child) = match (built.remove(index), child) {
+                (Some(row), Some(child)) => (row, child),
+                (_, child) => {
+                    let mut row = (self.build)(*index);
+                    let mut child = child.unwrap_or_else(|| Tree::new(row.as_widget()));
+                    child.diff(row.as_widget_mut());
+                    (row, child)
+                }
+            };
+            self.mounted.push((*index, row));
+            tree.children.push(child);
+        }
         // Rows that left the window drop their widget state here.
-        drop(retained);
+        drop((retained, built));
 
         let row_limits =
             layout::Limits::new(Size::new(width, 0.0), Size::new(width, f32::INFINITY));
@@ -535,10 +628,23 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
             );
         }
         state.spacing = self.spacing;
+        // The keyboard waited for one of these rows to be built.
+        if let Some(key) = state.awaited.take()
+            && let Some(at) = state.mounted.iter().position(|row| *row == key)
+            && let Some(name) = &self.controls
+        {
+            self.mounted[at].1.as_widget_mut().operate(
+                &mut tree.children[at],
+                Layout::new(&nodes[at]),
+                renderer,
+                &mut operation::focusable::focus::<()>(name(rows[at])),
+            );
+        }
         // A viewport that moved past the rows built, or that stayed with the
         // others when a new sort moved the row being read, could not say
         // which row it shows until now.
-        if state.reading.get().is_none()
+        if self.section.is_none()
+            && state.reading.get().is_none()
             && let Some((top, _)) = state.viewport.get().filter(|(top, _)| *top > 0.0)
         {
             state.reading.set(state.row_at(top));
@@ -560,6 +666,9 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
             tops[run.end] - self.spacing
         };
         let total = (tops[self.keys.len()] - self.spacing).max(0.0);
+        if self.controls.is_some() {
+            state.tops = tops;
+        }
         layout::Node::with_children(
             limits.resolve(Length::Fill, Length::Shrink, Size::new(width, total)),
             children,
@@ -598,14 +707,25 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
         // Lay out again before the viewport outruns what is built, while
         // half the overscan is still in hand.
         let state = tree.state.downcast_ref::<State>();
-        if let Some(span) = visible_span(layout.bounds(), viewport) {
-            state.observe(span, layout.bounds().height, Some(viewport.height));
+        let bounds = layout.bounds();
+        let span = if let Some(section) = self.section {
+            let top = viewport.y - bounds.y;
+            state.viewport.set(Some((top + section, viewport.height)));
+            Some((top, viewport.height))
+        } else {
+            let span = visible_span(bounds, viewport);
+            if let Some(span) = span {
+                state.observe(span, bounds.height, Some(viewport.height));
+            }
+            span
+        };
+        if let Some(span) = span {
             let needs = wanted(span, OVERSCAN / 2.0);
+            let needs = needs.start..needs.end.min(bounds.height);
+            let outrun = needs.start < needs.end
+                && (needs.start < state.covered.start || needs.end > state.covered.end);
             // Focus that moved to another row needs its neighbours built.
-            if needs.start < state.covered.start
-                || needs.end > state.covered.end
-                || state.focused != state.laid_out_focus
-            {
+            if outrun || state.focused != state.laid_out_focus {
                 shell.invalidate_layout();
                 shell.request_redraw();
             }
@@ -625,7 +745,8 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
         let state = tree.state.downcast_ref::<State>();
         // A frame drawn before keep_in_place has followed the row being read
         // shows where the scrollable still is; what is read is unchanged.
-        if let Some(span) = visible_span(layout.bounds(), viewport)
+        if self.section.is_none()
+            && let Some(span) = visible_span(layout.bounds(), viewport)
             && state.follow.is_none()
         {
             state.observe(span, layout.bounds().height, None);
@@ -669,21 +790,52 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        let state = tree.state.downcast_mut::<State>();
         // Lets [`keep_in_place`] find the column without visiting its rows.
-        operation.custom(None, layout.bounds(), tree.state.downcast_mut::<State>());
+        operation.custom(None, layout.bounds(), state);
         let offset = layout.virtual_offset();
+        let bounds = layout.bounds();
+        let State {
+            tops,
+            names,
+            awaited,
+            ..
+        } = &mut *state;
+        // Rows that aren't built, in their place among those that are.
+        let mut stand_in = |rows: Range<usize>, operation: &mut dyn Operation| {
+            let Some(name) = self.controls.as_ref().filter(|_| !rows.is_empty()) else {
+                return;
+            };
+            let named = names.of(&self.keys, name).iter().zip(&self.keys);
+            for ((name, row), ends) in named.zip(tops.windows(2)).skip(rows.start).take(rows.len())
+            {
+                let control = Rectangle {
+                    y: bounds.y + ends[0],
+                    height: ends[1] - ends[0] - self.spacing,
+                    ..bounds
+                };
+                let mut stand_in = StandIn {
+                    row: *row,
+                    awaited: &mut *awaited,
+                };
+                operation.focusable(Some(name), control, &mut stand_in);
+            }
+        };
         // An operation may skip this column's rows, as a search that has
         // already found its widget does; then nothing was learnt of focus.
         let mut focused = None;
         let mut visited = false;
         operation.traverse(&mut |operation| {
             visited = true;
+            let mut passed = 0;
             for (((index, row), child), child_layout) in self
                 .mounted
                 .iter_mut()
                 .zip(&mut tree.children)
                 .zip(layout.children())
             {
+                stand_in(passed..*index, operation);
+                passed = *index + 1;
                 row.as_widget_mut().operate(
                     child,
                     child_layout.with_virtual_offset(offset),
@@ -701,9 +853,10 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
                     focused = Some(self.keys[*index]);
                 }
             }
+            stand_in(passed..self.keys.len(), operation);
         });
         if visited {
-            tree.state.downcast_mut::<State>().focused = focused;
+            state.focused = focused.or(state.awaited);
         }
     }
 
@@ -1243,6 +1396,19 @@ mod tests {
 
         fn focused(&self) -> Option<u64> {
             self.tree.state.downcast_ref::<State>().focused
+        }
+
+        /// The built row whose own control has the keyboard.
+        fn holder(&mut self) -> Option<Id> {
+            let mut probe = FocusedId::default();
+            self.element.as_widget_mut().operate(
+                &mut self.tree,
+                Layout::new(&self.node),
+                &self.renderer,
+                &mut probe,
+            );
+            let waits = self.tree.state.downcast_ref::<State>().awaited.is_some();
+            probe.0.filter(|_| !waits)
         }
     }
 
@@ -1897,5 +2063,204 @@ mod tests {
         }
         let gap = beneath_last(&mut ui, &renderer);
         assert!((gap - PADDING).abs() <= 0.5, "{gap} beneath the last row");
+    }
+
+    #[test]
+    fn laying_out_again_builds_only_the_rows_that_came_near() {
+        let built = Rc::new(RefCell::new(Vec::new()));
+        let mut harness = Harness::new(column(3000, built.clone()));
+        assert!(!harness.scroll_to(0.0));
+        built.borrow_mut().clear();
+        harness.relayout();
+        assert!(built.borrow().is_empty(), "{:?}", built.borrow());
+        let before = harness.mounted();
+        assert!(harness.scroll_to(15.0 * (ROW + SPACING)));
+        harness.relayout();
+        let came: Vec<usize> = harness
+            .mounted()
+            .iter()
+            .filter(|key| !before.contains(key))
+            .map(|key| *key as usize)
+            .collect();
+        assert!(came.contains(&24) && came.len() < harness.mounted().len());
+        assert_eq!(*built.borrow(), came);
+    }
+
+    /// The view can be mounted into another tree, as where a dialog moves it.
+    #[test]
+    fn rows_laid_out_in_another_tree_get_their_state_there() {
+        let mut harness = Harness::new(column(3000, Rc::default()));
+        harness.run(Box::new(focusable::focus::<()>(Id::new("row-1"))));
+        assert_eq!(harness.holder(), Some(Id::new("row-1")));
+        harness.tree = Tree::new(harness.element.as_widget());
+        harness.tree.diff(harness.element.as_widget_mut());
+        harness.relayout();
+        assert_eq!(harness.holder(), None);
+        harness.run(Box::new(focusable::focus::<()>(Id::new("row-1"))));
+        assert_eq!(harness.holder(), Some(Id::new("row-1")));
+    }
+
+    /// A column of rows with `keys` that knows what their controls are called.
+    fn named<'a>(keys: Vec<u64>, asked: Rc<RefCell<Vec<u64>>>) -> cosmic::Element<'a, ()> {
+        let names = keys.clone();
+        keyed_column(keys, Rc::default(), |_| ROW, [])
+            .controls(move |index| {
+                asked.borrow_mut().push(names[index]);
+                Id::new(format!("row-{}", names[index]))
+            })
+            .into()
+    }
+
+    #[test]
+    fn a_row_that_is_not_built_can_be_given_the_keyboard() {
+        let mut harness = Harness::new(named((0..3000).collect(), Rc::default()));
+        assert!(!harness.scroll_to(0.0));
+        assert!(!harness.mounted().contains(&2500));
+        harness.run(Box::new(focusable::focus::<()>(Id::new("row-2500"))));
+        assert_eq!(harness.focused(), Some(2500));
+        assert_eq!(harness.holder(), None, "its control isn't there yet");
+        // The next event builds it, and its control has the keyboard.
+        assert!(harness.scroll_to(0.0));
+        harness.relayout();
+        assert_eq!(harness.holder(), Some(Id::new("row-2500")));
+        harness.run(Box::new(focusable::focus_next::<()>()));
+        assert_eq!(harness.holder(), Some(Id::new("row-2501")));
+        // One that is given up again before then stays without it.
+        harness.run(Box::new(focusable::focus::<()>(Id::new("row-1200"))));
+        harness.run(Box::new(focusable::focus::<()>(Id::new("row-1"))));
+        assert_eq!(harness.focused(), Some(1));
+        assert!(harness.scroll_to(0.0));
+        harness.relayout();
+        assert_eq!(harness.holder(), Some(Id::new("row-1")));
+    }
+
+    #[test]
+    fn traversal_enters_a_column_that_knows_its_controls_at_either_end() {
+        for (operation, end) in [
+            (
+                Box::new(focusable::focus_previous::<()>()) as Box<dyn Operation>,
+                2999,
+            ),
+            (Box::new(focusable::focus_next::<()>()), 0),
+        ] {
+            let mut harness = Harness::new(named((0..3000).collect(), Rc::default()));
+            // In the middle, where neither end is built.
+            assert!(harness.scroll_to(1500.0 * (ROW + SPACING)));
+            harness.relayout();
+            assert!(!harness.mounted().contains(&end), "{:?}", harness.mounted());
+            harness.run(operation);
+            assert!(harness.scroll_to(end as f32 * (ROW + SPACING)));
+            harness.relayout();
+            assert_eq!(harness.holder(), Some(Id::new(format!("row-{end}"))));
+        }
+    }
+
+    #[test]
+    fn a_row_keeps_the_name_of_its_control_as_the_list_changes() {
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let mut harness = Harness::new(named((0..100).collect(), asked.clone()));
+        assert!(asked.borrow().is_empty(), "nothing has looked for one");
+        harness.holder();
+        harness.holder();
+        assert_eq!(*asked.borrow(), (0..100).collect::<Vec<_>>());
+        asked.borrow_mut().clear();
+        let shorter: Vec<u64> = (50..102).rev().collect();
+        harness.element = named(shorter, asked.clone());
+        harness.tree.diff(harness.element.as_widget_mut());
+        harness.relayout();
+        harness.run(Box::new(focusable::focus::<()>(Id::new("row-60"))));
+        assert_eq!(harness.focused(), Some(60));
+        assert_eq!(*asked.borrow(), [101, 100]);
+    }
+
+    const STRIDE: f32 = ROW + SPACING;
+
+    /// A list of three columns in one scrollable, each with as many rows as
+    /// `rows` says. Theirs are the keys from 0, 1,000 and 2,000.
+    fn sections<'a>(rows: [u64; 3], built: &Rc<RefCell<Vec<usize>>>) -> cosmic::Element<'a, ()> {
+        let mut top = 0.0;
+        let columns: Vec<_> = (0..)
+            .step_by(1000)
+            .zip(rows)
+            .map(|(first, rows)| {
+                let keys = (first..first + rows).collect();
+                let column = keyed_column(keys, built.clone(), |_| ROW, []).section(top);
+                top += rows as f32 * STRIDE - SPACING;
+                column.into()
+            })
+            .collect();
+        cosmic_widget::scrollable(cosmic_widget::column::with_children(columns))
+            .id(Id::new("lane"))
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// The keys of the rows `ui` has built, in order.
+    fn rows_of(ui: &mut UserInterface<'_, (), Theme, Renderer>, renderer: &Renderer) -> Vec<u64> {
+        let names = Positions::of(ui, renderer).1;
+        let mut keys: Vec<u64> = names.keys().map(|name| Positions::key(name)).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn a_section_builds_rows_only_while_the_view_is_near_it() {
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let built = Rc::default();
+        let list = sections([1000; 3], &built);
+        let mut ui = UserInterface::build(list, SCREEN, Cache::new(), &mut renderer);
+        let near = ((SCREEN.height + 2.0 * OVERSCAN) / STRIDE) as usize + 2;
+        let first = rows_of(&mut ui, &renderer);
+        assert!(first.starts_with(&[0]) && first.len() < 45, "{first:?}");
+        assert!(first.iter().all(|key| *key < 1000), "{first:?}");
+        for row in [1500, 2000, 2999, 990] {
+            ui.operate(
+                &renderer,
+                &mut operation::scrollable::scroll_to(
+                    Id::new("lane"),
+                    AbsoluteOffset {
+                        x: None,
+                        y: Some(row as f32 * STRIDE),
+                    },
+                ),
+            );
+            settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+            let rows = rows_of(&mut ui, &renderer);
+            assert!(rows.contains(&row), "{row} in {rows:?}");
+            assert!(rows.len() <= near + 1, "{} rows at {row}", rows.len());
+            // One run of rows, through the end of one part into the next.
+            let run = rows[0]..rows[0] + rows.len() as u64;
+            assert!(rows.iter().copied().eq(run), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn sections_that_lose_rows_build_those_now_in_view_at_once() {
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let built = Rc::new(RefCell::new(Vec::new()));
+        let list = sections([1000; 3], &built);
+        let mut ui = UserInterface::build(list, SCREEN, Cache::new(), &mut renderer);
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        ui.operate(
+            &renderer,
+            &mut operation::scrollable::scroll_to(
+                Id::new("lane"),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(1200.0 * STRIDE),
+                },
+            ),
+        );
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        // The view stays as far down, which is now in the third.
+        built.borrow_mut().clear();
+        let list = sections([400, 400, 1000], &built);
+        let mut ui = UserInterface::build(list, SCREEN, ui.into_cache(), &mut renderer);
+        let rows = rows_of(&mut ui, &renderer);
+        assert!(rows.contains(&2400) && rows.contains(&2408), "{rows:?}");
+        assert!(rows.iter().all(|key| *key >= 2000), "{rows:?}");
+        built.borrow_mut().clear();
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        assert!(built.borrow().is_empty(), "{:?}", built.borrow());
     }
 }

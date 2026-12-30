@@ -813,10 +813,10 @@ pub(super) fn filtered_projects<'a>(
             let worktrees =
                 listed_worktrees(project, nav, &query, nav.drawn_worktrees(project, compact));
             if !query.is_empty() {
-                channels.sort_by_key(|channel| {
+                channels.sort_by_cached_key(|channel| {
                     search_score(&channel.folded_title, &query).unwrap_or(usize::MAX)
                 });
-                cards.sort_by_key(|card| {
+                cards.sort_by_cached_key(|card| {
                     card.search_rank(Some(project), &query)
                         .unwrap_or(usize::MAX)
                 });
@@ -851,7 +851,7 @@ pub(super) fn filtered_projects<'a>(
         })
         .collect();
     if !query.is_empty() {
-        filtered.sort_by_key(|project| {
+        filtered.sort_by_cached_key(|project| {
             project
                 .project
                 .search_rank(&query)
@@ -896,7 +896,7 @@ pub(super) fn listed_worktrees<'a>(
 ) -> Vec<&'a SidebarWorktree> {
     let mut worktrees = worktrees_in_display_order(project, nav.worktree_sort, rows);
     if !query.is_empty() {
-        worktrees.sort_by_key(|worktree| worktree.search_rank(query).unwrap_or(usize::MAX));
+        worktrees.sort_by_cached_key(|worktree| worktree.search_rank(query).unwrap_or(usize::MAX));
     }
     worktrees
 }

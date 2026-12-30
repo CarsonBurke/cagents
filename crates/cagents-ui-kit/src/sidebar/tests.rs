@@ -1548,6 +1548,8 @@ use cosmic::iced::{
 };
 use uuid::Uuid;
 
+mod found_rows;
+
 #[test]
 fn navigation_cache_invalidates_attention_query_and_disclosure_but_reuses_identical_views() {
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
@@ -5969,6 +5971,7 @@ fn navigation_rows_share_one_content_grid() {
                 None,
                 false,
                 row_interaction::StickyViewport::default(),
+                None,
             ),
             width,
         )
@@ -13273,6 +13276,7 @@ fn project_section(
         state.drawn_selection(),
         false,
         row_interaction::StickyViewport::default(),
+        None,
     )
 }
 
