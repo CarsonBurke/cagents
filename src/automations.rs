@@ -1632,8 +1632,7 @@ impl Definition {
     /// the linked devices it answers, which only a person can choose. The
     /// instructions of a saved command are those that [`Self::prompt`] holds,
     /// so this is to be of an automation as it is shown.
-    pub fn what_it_does(&self) -> String {
-        use sha2::Digest as _;
+    fn what_it_does(&self, folder: &DirectoryIdentity) -> String {
         let agent = &self.agent;
         let command = self
             .command
@@ -1651,15 +1650,13 @@ impl Definition {
             agent.target.directory,
             // The project's own folder instead of a worktree, say.
             agent.target.placement,
+            folder,
             self.bot.project_agnostic,
             self.when,
             self.bot.extra_triggers,
             self.precheck,
         ]);
-        sha2::Sha256::digest(does.to_string())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::digest::sha256_hex(does.to_string())
     }
 
     /// Whether saving it in place of `saved` pauses the automation until the
@@ -1998,6 +1995,13 @@ pub struct TriggerNote {
 }
 
 impl Automation {
+    /// What the person agreed to run, including which folder was at its path.
+    /// Saving the same instructions there after replacing that folder changes
+    /// what the daemon would let them run against.
+    pub fn what_it_does(&self) -> String {
+        self.definition.what_it_does(&self.target_identity)
+    }
+
     /// The runs it holds, which are under way or not let go of yet.
     pub fn held(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.active_firing
@@ -2731,11 +2735,23 @@ mod tests {
             placement: None,
         };
         let definition = builtin::default(builtin::PERMISSION_REVIEWER, target).unwrap();
+        let folder = DirectoryIdentity {
+            device: 1,
+            inode: 2,
+        };
+        let agreed = definition.what_it_does(&folder);
+        assert_ne!(
+            agreed,
+            definition.what_it_does(&DirectoryIdentity {
+                device: 1,
+                inode: 3
+            }),
+        );
         let changes = |change: fn(&mut Definition)| {
             let mut changed = definition.clone();
             change(&mut changed);
             assert_ne!(changed, definition);
-            changed.what_it_does() != definition.what_it_does()
+            changed.what_it_does(&folder) != agreed
         };
         assert!(!changes(|it| it.name.push('!')));
         assert!(!changes(|it| it.bot.pinned = true));

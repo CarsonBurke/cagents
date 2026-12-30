@@ -1361,9 +1361,10 @@ impl Cagents {
             }
             Some(Effect::Request { sequence, request }) => {
                 if let crate::automations::Request::RunNow { id, .. } = &request
-                    && !self.automation_ui.selected_automation().is_some_and(|bot| {
-                        bot.id == *id && bot.definition.answers_when_run()
-                    })
+                    && !self
+                        .automation_ui
+                        .selected_automation()
+                        .is_some_and(|bot| bot.id == *id && bot.definition.answers_when_run())
                 {
                     self.expect_bot_chat(*id);
                 }

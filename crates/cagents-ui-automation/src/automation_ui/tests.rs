@@ -10235,7 +10235,10 @@ fn a_reviewers_menu_can_ask_for_the_prompts_already_waiting() {
     bot.definition.bot.extra_triggers = vec![shell_trigger("true")];
     bot.revision += 1;
     assert_eq!(bot_action::answer_waiting(bot), None);
-    assert!(state.update(press).is_none(), "an old press cannot start a run");
+    assert!(
+        state.update(press).is_none(),
+        "an old press cannot start a run"
+    );
 }
 
 /// The switch shows what it was turned to until that failed, which it says.
@@ -10461,10 +10464,24 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
     let mut state = open();
     state.update(Action::OpenTriggerForm);
     state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
-    state.update(Action::AddTrigger { revision: bot.revision });
+    state.update(Action::AddTrigger {
+        revision: bot.revision,
+    });
     answer(&mut state, Err(refusal));
     assert!(state.trigger_form.is_some());
     assert_eq!(said(&state, "Use this folder"), 1);
+
+    // A replacement between checking the folder and saving the trigger
+    // isn't agreed to, and the switch stays off.
+    let mut state = open();
+    state.agree_to(&bot);
+    state.update(remove());
+    answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()));
+    let mut now = saved(&state, false);
+    now.target_identity.inode += 1;
+    assert!(answer(&mut state, Ok(Response::Automation(Box::new(now.clone())))).is_none());
+    assert!(!enables_as_agreed(&now, state.agreed_to(now.id)));
+    assert_eq!(said(&state, "Its folder changed"), 1);
 
     // It says so where it couldn't be turned on again.
     let mut state = open();
@@ -10539,6 +10556,45 @@ fn a_bot_changed_and_enabled_elsewhere_is_read_first() {
         assert!(!starts(next.as_ref()), "{action:?}");
         assert_eq!(state.take_focus(), action.button_id());
         assert_eq!(said(&state, "This bot changed since you last"), 1);
+    }
+}
+
+/// A page left open behind a chat is no reason to run what was changed
+/// elsewhere. The row may already have caught up with the new revision.
+#[test]
+fn a_row_checks_the_folder_even_when_its_page_is_open() {
+    let bot = paused_bot();
+    for enabled in [false, true] {
+        let mut other = bot.clone();
+        other.enabled = enabled;
+        other.target_identity.inode += 1;
+        other.revision += 1;
+        let mut state = State {
+            selected: Some(other.clone()),
+            rows: vec![other.summary(None)].into(),
+            ..State::default()
+        };
+        state.agree_to(&bot);
+        let read = sent(state.update(Action::Bot {
+            id: bot.id,
+            revision: other.revision,
+            action: BotAction::Run,
+        }));
+        assert_eq!(read, Some(Request::Show { id: bot.id }));
+        let next = answer(
+            &mut state,
+            Ok(Response::Automation(Box::new(other.clone()))),
+        );
+        assert!(matches!(next, Some(Request::Audit { .. })));
+        let record = recorded(&other, &[crate::automations::LifecycleCause::Enabled]);
+        let next = answer(&mut state, Ok(record));
+        assert!(!starts(next.as_ref()));
+        assert_eq!(state.take_focus(), BotAction::Run.button_id());
+        assert!(!runs_as_agreed(
+            &other,
+            other.revision,
+            state.agreed_to(other.id)
+        ));
     }
 }
 

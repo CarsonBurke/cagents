@@ -76,7 +76,7 @@ impl Asked {
         let starts = matches!(self.action, BotAction::Run | BotAction::Enable);
         if starts && self.seen.is_some() && does_as_agreed(automation, agreed) {
             Agreement::Given
-        } else if starts && self.seen.is_some() && agreed.is_some() && !automation.enabled {
+        } else if starts && self.seen.is_some() && agreed.is_some() {
             // It does something else since, which its page says.
             Agreement::OnRecord
         } else if starts && self.seen != Some(automation.revision) {
@@ -162,7 +162,7 @@ pub fn changed_since_on(
             && event.actor == LifecycleActor::UserManagement
     });
     last_on.is_some_and(|last_on| {
-        agreed.is_some_and(|agreed| agreed != automation.definition.what_it_does())
+        agreed.is_some_and(|agreed| agreed != automation.what_it_does())
             || events[..last_on].iter().any(|event| match event.cause {
                 Cause::Edited => !event.enabled,
                 cause => cause == Cause::Moved,
@@ -173,7 +173,7 @@ pub fn changed_since_on(
 /// Whether `automation`, as it is shown, does what it did as the person last
 /// `agreed` to it. A new name or model is no change to that.
 fn does_as_agreed(automation: &Automation, agreed: Option<&str>) -> bool {
-    agreed.is_some_and(|agreed| agreed == automation.definition.what_it_does())
+    agreed.is_some_and(|agreed| agreed == automation.what_it_does())
 }
 
 /// Whether `automation` can be turned on wherever the person is, because it
@@ -280,8 +280,14 @@ impl State {
                 .draft
                 .as_ref()
                 .and_then(|draft| draft.agreed_command.clone().ok()),
+            Pending::EditTriggers { .. } => self
+                .selected
+                .as_ref()
+                .filter(|shown| {
+                    shown.id == reply.id && shown.target_identity == reply.target_identity
+                })
+                .map(shown_command),
             Pending::Mutate
-            | Pending::EditTriggers { .. }
             | Pending::Turn { on: true }
             | Pending::SaveFolder(_)
             | Pending::ResumeFolder(_) => self
@@ -297,8 +303,7 @@ impl State {
     /// The person saved `automation` or turned it on, as it is here. Until it
     /// does something else, turning it on again takes one press anywhere.
     pub fn agree_to(&mut self, automation: &Automation) {
-        self.agreed
-            .insert(automation.id, automation.definition.what_it_does());
+        self.agreed.insert(automation.id, automation.what_it_does());
     }
 
     /// Has the page of the automation `id` say why it opened instead of doing
@@ -324,13 +329,15 @@ impl State {
         self.agreed = agreed;
     }
 
-    /// Does `action` with the automation `id` at once where its page is
-    /// open, and otherwise opens that and does it once it is read.
+    /// A row may have the bot's page open behind a chat. A press there to
+    /// start it still has to check agreement, including what a saved command
+    /// says now. Other actions can use the open page at once.
     pub(super) fn act_on(&mut self, id: Uuid, revision: u64, action: BotAction) -> Option<Effect> {
         let open = self
             .selected
             .as_ref()
             .filter(|open| open.id == id)
+            .filter(|_| !matches!(action, BotAction::Run | BotAction::Enable))
             .filter(|_| self.draft.is_none() && self.run.is_none() && !self.selected_unconfirmed());
         let Some(open) = open else {
             let read = self.apply(Action::Select(id));
@@ -338,13 +345,6 @@ impl State {
             return read;
         };
         let pressed = action.on_page(open)?;
-        let starts = matches!(action, BotAction::Run | BotAction::Enable);
-        if starts && open.revision != revision && !does_as_agreed(open, self.agreed_to(id)) {
-            // The page may show what the menu was drawn too early to know of.
-            self.focus = action.button_id();
-            self.say_read_first(id, action, false);
-            return None;
-        }
         self.apply(pressed)
     }
 

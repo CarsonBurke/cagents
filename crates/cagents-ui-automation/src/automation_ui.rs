@@ -4694,7 +4694,9 @@ impl State {
         // as it was sent until the daemon answers.
         match action {
             Action::OpenTriggerForm | Action::TriggerForm(_) | Action::CloseTriggerForm
-                if self.pending.is_some_and(|(_, pending)| pending.adds_trigger()) =>
+                if self
+                    .pending
+                    .is_some_and(|(_, pending)| pending.adds_trigger()) =>
             {
                 return None;
             }
@@ -5040,7 +5042,10 @@ impl State {
                     };
                     match &mut self.trigger_form {
                         // Beside what was written, which stays.
-                        Some(form) if pending.adds_trigger() && StartProblem::folder_doubt(&error).is_none() => {
+                        Some(form)
+                            if pending.adds_trigger()
+                                && StartProblem::folder_doubt(&error).is_none() =>
+                        {
                             form.error = Some(error);
                         }
                         _ => self.set_error(error, pending.command() || opening),
@@ -5190,6 +5195,15 @@ impl State {
                         if let Some((before, saved)) = before.zip(self.selected.as_ref())
                             && !saved.enabled
                         {
+                            // The folder can change between the check and the
+                            // edit. The trigger was saved, not that consent.
+                            if before.target_identity != saved.target_identity {
+                                self.set_error(
+                                    format!("{SAVED_STILL_PAUSED} Its folder changed. Check it before turning it on."),
+                                    true,
+                                );
+                                return None;
+                            }
                             let request = Request::SetEnabled {
                                 id,
                                 revision: saved.revision,
