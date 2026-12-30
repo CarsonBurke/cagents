@@ -41,7 +41,19 @@ pub fn keyboard_scroll<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(KeyboardScroll {
         content: scrollable.into(),
-        id,
+        id: Some(id),
+        page: None,
+    })
+}
+
+/// Let a focused control page through the scrollable around it. The
+/// scrollable itself never takes focus, even on a click between controls.
+pub fn scroll_with_controls<'a, Message: 'a>(
+    scrollable: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(KeyboardScroll {
+        content: scrollable.into(),
+        id: None,
         page: None,
     })
 }
@@ -56,7 +68,7 @@ pub fn keyboard_page<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(KeyboardScroll {
         content: scrollable.into(),
-        id,
+        id: Some(id),
         page: Some(label),
     })
 }
@@ -105,7 +117,8 @@ fn page_step(height: f32) -> f32 {
 
 struct KeyboardScroll<'a, Message> {
     content: Element<'a, Message>,
-    id: Id,
+    /// None when only the controls inside may take the keyboard.
+    id: Option<Id>,
     /// The name of one that Tab can stop on.
     page: Option<&'static str>,
 }
@@ -285,6 +298,9 @@ impl Operation for FindInside {
 /// a code block's own horizontal scrollbar sits inside it.
 struct Scroll {
     motion: Motion,
+    /// A control leaves a key to the surrounding page when all of its
+    /// own content is already in view.
+    only_overflow: bool,
     /// The scrollable was met, whether or not it could move that way.
     met: bool,
     /// The key was the document's, whether or not it was already there.
@@ -307,6 +323,12 @@ impl Operation for Scroll {
         state: &mut dyn operation::Scrollable,
     ) {
         if std::mem::replace(&mut self.met, true) {
+            return;
+        }
+        if self.only_overflow
+            && !matches!(self.motion, Motion::Across(_))
+            && content.height <= bounds.height
+        {
             return;
         }
         let by = |x, y| Some(operation::scrollable::AbsoluteOffset { x, y });
@@ -394,11 +416,13 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        operation.focusable(
-            Some(&self.id),
-            layout.bounds(),
-            tree.state.downcast_mut::<State>(),
-        );
+        if let Some(id) = &self.id {
+            operation.focusable(
+                Some(id),
+                layout.bounds(),
+                tree.state.downcast_mut::<State>(),
+            );
+        }
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -417,7 +441,9 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
     ) {
         // A press anywhere on the document gives it the keyboard, even one a
         // link or a code block's scrollbar takes; one elsewhere takes it away.
-        if let Event::Mouse(mouse::Event::ButtonPressed(_)) = event {
+        if self.id.is_some()
+            && let Event::Mouse(mouse::Event::ButtonPressed(_)) = event
+        {
             let inside = cursor
                 .position()
                 .is_some_and(|at| layout.bounds().contains(at) && viewport.contains(at));
@@ -452,7 +478,7 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut find);
         let scrolls = match find.inside {
-            Inside::Nothing => tree.state.downcast_ref::<State>().focused,
+            Inside::Nothing => self.id.is_some() && tree.state.downcast_ref::<State>().focused,
             // Of the keys that scroll only Space is a character.
             Inside::Control => matches!(key, keyboard::Key::Named(_)),
             Inside::Field => false,
@@ -462,6 +488,7 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
         }
         let mut scroll = Scroll {
             motion,
+            only_overflow: self.id.is_none(),
             met: false,
             taken: false,
         };
@@ -560,7 +587,7 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
             .content
             .as_widget()
             .a11y_nodes(layout, &tree.children[0], cursor);
-        let Some(label) = self.page else {
+        let (Some(label), Some(id)) = (self.page, &self.id) else {
             return content;
         };
         let bounds = layout.bounds() - layout.virtual_offset();
@@ -576,7 +603,7 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
             f64::from(bounds.x + bounds.width),
             f64::from(bounds.y + bounds.height),
         ));
-        A11yTree::node_with_child_tree(A11yNode::new(node, self.id.clone()), content)
+        A11yTree::node_with_child_tree(A11yNode::new(node, id.clone()), content)
     }
 
     fn drag_destinations(
@@ -800,6 +827,12 @@ mod tests {
     /// field has for all of them.
     #[test]
     fn the_keys_a_control_inside_leaves_scroll_and_a_fields_do_not() {
+        for controls_only in [false, true] {
+            check_control_scrolling(controls_only);
+        }
+    }
+
+    fn check_control_scrolling(controls_only: bool) {
         use cosmic::iced::advanced::{clipboard, widget::operation::focusable};
         use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
         use std::cell::Cell;
@@ -817,19 +850,36 @@ mod tests {
                 .into(),
         ])
         .into();
+        let scroll =
+            cosmic::widget::scrollable(cosmic::widget::container(content).height(1000)).height(100);
+        let scroll = if controls_only {
+            scroll_with_controls(scroll)
+        } else {
+            keyboard_scroll(scroll, Id::new("document"))
+        };
         let mut ui = UserInterface::build(
-            crate::interaction::track_scroll_y(
-                keyboard_scroll(
-                    cosmic::widget::scrollable(cosmic::widget::container(content).height(1000))
-                        .height(100),
-                    Id::new("document"),
-                ),
-                &seen,
-            ),
+            crate::interaction::track_scroll_y(scroll, &seen),
             Size::new(200.0, 100.0),
             Cache::new(),
             &mut renderer,
         );
+        if controls_only {
+            // A click on the terms below the buttons must not move focus
+            // to a control whose Escape key would refuse the request.
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ],
+                mouse::Cursor::Available(cosmic::iced::Point::new(5.0, 95.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            let mut find = FindInside::default();
+            ui.operate(&renderer, &mut find);
+            assert_eq!(find.inside, Inside::Nothing);
+        }
         // Where the document is scrolled to once `key` is pressed with the
         // keyboard on `focused`.
         let mut scrolled = |focused: &'static str, key: Key| {
@@ -874,6 +924,9 @@ mod tests {
         }
         let space = Key::Character(" ".into());
         assert_eq!(scrolled("control", space.clone()), 0.0);
-        assert_eq!(scrolled("document", space), page);
+        assert_eq!(
+            scrolled("document", space),
+            if controls_only { 0.0 } else { page }
+        );
     }
 }

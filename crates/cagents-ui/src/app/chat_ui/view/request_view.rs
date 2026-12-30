@@ -15,6 +15,7 @@ use crate::app::chat_ui::request_card::{
 use crate::app::chat_ui::request_keys::CardFocus;
 use crate::chat::subject::{Answered, says_more, spelled_out};
 use crate::text_selection::document::CLEARS_SELECTION;
+use crate::ui_controls::keyboard_scroll::scroll_with_controls;
 
 /// The column that holds the names of a request's details, so that their
 /// values line up beside them.
@@ -909,7 +910,7 @@ impl<'a> RequestCard<'a> {
             } else {
                 crate::ui_controls::button::secondary(choice.label.as_str())
             }
-            .lines(ANSWER_LINES)
+            .wrap()
             .on_press_maybe((self.answerable() && !incomplete).then(|| self.answer(choice)));
             if is_submit && requires_answers && self.answerable() {
                 control = control.disabled_reason(incomplete_answer_reason(request));
@@ -1001,12 +1002,22 @@ impl<'a> RequestCard<'a> {
             // answer a reader cannot see is an answer they do not have.
             .wrap()
             .into();
+        // A request with no narrow yes can put even the longest rule on a
+        // button of its own. Keep the same scroll around pinned approvals
+        // at every width so resizing never drops the keyboard from a button.
+        let pinned = request.kind == chat::RequestKind::Approval
+            && self.card.is_some_and(Card::keeps_answers_in_view);
+        let padding = if pinned {
+            design::with_vertical_rail(iced::Padding::new(FOCUS_RING_ROOM))
+        } else {
+            iced::Padding::ZERO
+        };
         // The keys stand beside the answers, once one of those has the
         // keyboard and where there is room, so that nothing moves for them.
         let answers = if with_keys.is_some() {
             widget::row::with_children(vec![
                 widget::container(answers).width(Length::Fill).into(),
-                self.key_hints(self.inner_width() - width)
+                self.key_hints(self.inner_width() - padding.x() - width)
                     .unwrap_or_else(|| widget::Space::new().into()),
             ])
             .align_y(Alignment::Center)
@@ -1014,22 +1025,7 @@ impl<'a> RequestCard<'a> {
         } else {
             answers
         };
-        // What a chevron shows stands above its button, which stays where it
-        // was pressed. It keeps its place here while there is nothing to show,
-        // for the buttons to keep the keyboard.
-        let answers: Element<'a, Message> = widget::column::with_children(vec![
-            open.unwrap_or_else(|| widget::Space::new().into()),
-            answers,
-        ])
-        .into();
-        let mut rows = vec![match with_keys {
-            // Only a plain Enter presses one: a key held down may have been
-            // held since before the reader saw what it would answer. Nor does
-            // one that isn't all in view: see
-            // [`Runtime::shown_before_answered`].
-            Some(_) => crate::interaction::focused_key(answers, ignored_enter),
-            None => answers,
-        }];
+        let mut rows = vec![answers];
         if !terms.is_empty() {
             rows.push(
                 widget::column::with_children(terms)
@@ -1051,9 +1047,38 @@ impl<'a> RequestCard<'a> {
                 .into(),
             );
         }
-        widget::column::with_children(rows)
-            .spacing(step::GAP_S)
-            .into()
+        let rows = widget::column::with_children(rows).spacing(step::GAP_S);
+        if with_keys.is_none() {
+            return rows.into();
+        }
+        // Keep the same two children when a chevron opens and closes, so
+        // that its button keeps the keyboard and stays where it was pressed.
+        let open = open.unwrap_or_else(|| widget::Space::new().into());
+        let answers: Element<'a, Message> = if pinned {
+            let controls = rows.padding(padding).width(Length::Fill);
+            let scroll = scroll_with_controls(crate::interaction::overflow_fade_y(
+                widget::scrollable(controls)
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .height(Length::Shrink),
+                design::raised,
+            ));
+            let controls = widget::container(crate::interaction::more_below(scroll, |_| {
+                "Scroll for more answers and terms.".into()
+            }))
+            .max_height(self.ceiling / 2.0);
+            // Give the alternatives room even beside very tall answers.
+            // Together they must leave a third of the card for the request.
+            widget::container(crate::interaction::footed(open, controls))
+                .max_height(self.ceiling * 2.0 / 3.0)
+                .into()
+        } else {
+            widget::column::with_children(vec![open, rows.into()]).into()
+        };
+        // Only a plain Enter presses one, and only where the reader can
+        // see it. See Runtime::shown_before_answered.
+        crate::interaction::focused_key(answers, ignored_enter)
     }
 
     /// `choice` as the card writes it, with hidden characters written out.
@@ -1163,14 +1188,14 @@ impl<'a> RequestCard<'a> {
                 FOCUS_RING_ROOM,
             )))
             .width(Length::Fill);
-        let list = crate::interaction::overflow_fade_y(
+        let list = scroll_with_controls(crate::interaction::overflow_fade_y(
             widget::scrollable(list)
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
                 ))
                 .height(Length::Shrink),
             design::base,
-        );
+        ));
         widget::container(
             widget::container(list)
                 .class(design::surface(
@@ -1325,10 +1350,6 @@ fn answer_width(label: &str) -> f32 {
 
 /// The room of the chevron beside an answer.
 const OTHERS_WIDTH: f32 = design::COMPACT_ICON_SIZE as f32 + 2.0 * space::XS + design::BORDER_WIDTH;
-
-/// The most lines an answer's label takes on its button. The longest rule a
-/// daemon names on one fits in a narrow pane, so it is read whole there too.
-const ANSWER_LINES: usize = 8;
 
 /// Shortens long dynamic approval labels with quoted targets (such as
 /// `"Always allow “npm install …”"` or `"Always deny “example.com”"`) to their
@@ -2205,6 +2226,147 @@ mod tests {
             let lines = (rule.y1 - rule.y0) / f64::from(design::line_body());
             assert!(lines > 7.0, "{width}: {lines} lines");
         }
+    }
+
+    /// A provider may offer a lasting rule without offering a one-time yes.
+    /// It stays on its own button. Even when that button is taller than the
+    /// space for the answers, its terms and the command both remain readable.
+    #[test]
+    fn a_long_standalone_rule_pages_without_covering_the_command() {
+        use crate::app::chat_ui::test_support::coded_key;
+        use iced::advanced::widget::{Operation, operation};
+
+        #[derive(Default)]
+        struct Scrolls(Vec<(iced::Rectangle, iced::Rectangle, f32)>);
+
+        impl Operation for Scrolls {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn scrollable(
+                &mut self,
+                _: Option<&widget::Id>,
+                bounds: iced::Rectangle,
+                content: iced::Rectangle,
+                translation: iced::Vector,
+                _: &mut dyn operation::Scrollable,
+            ) {
+                self.0.push((bounds, content, translation.y));
+            }
+        }
+
+        let host = format!(
+            "registry.{}external.example.test",
+            "packages-replica-01.".repeat(11)
+        );
+        assert_eq!(host.len(), 250);
+        let label = format!("Always allow {host}");
+        let terms = format!("Allows network access to {host} in this chat and every new one.");
+        let mut request = asks(Vec::new());
+        let subject = request.subject.as_mut().unwrap();
+        subject.heading = "Codex wants to use the network".into();
+        subject.literal = "npm ci".into();
+        subject.allows = None;
+        request.actions[0] = choice("decision-0", &label, &terms);
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let renderer = crate::app::tests::headless_renderer();
+        let size = iced::Size::new(236.0, DECISION_FLOOR);
+        let card = RequestCard {
+            width: size.width,
+            ceiling: size.height,
+            ..on(&cards, &answers)
+        };
+        let id = card_answer_id(card.target, cards.get("ask").unwrap().serial, "decision-0");
+        let mut element = card.view();
+        let (mut tree, node) = laid_out(&mut element, &renderer, size);
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let rule = button_bounds(&nodes, &label).expect("the entire rule");
+        assert!(
+            rule.y1 - rule.y0 > f64::from(9.0 * design::line_body()),
+            "{rule:?}"
+        );
+        assert!(node.size().height <= size.height);
+        let before = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Scrolls::default(),
+        )
+        .0;
+        let (body, _, _) = before[0];
+        let (foot, content, offset) = *before.last().unwrap();
+        assert!(body.height >= design::line_body() && body.y + body.height <= foot.y);
+        assert!(foot.height > 0.0 && content.height > foot.height);
+        assert_eq!(offset, 0.0);
+
+        operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            operation::focusable::focus::<()>(id),
+        );
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(coded_key(
+                keyboard::key::Named::End,
+                keyboard::key::Code::End,
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &iced::Rectangle::with_size(size),
+        );
+        let after = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Scrolls::default(),
+        )
+        .0;
+        assert_eq!(
+            before[0], after[0],
+            "paging the rule leaves the command alone"
+        );
+        assert!((after.last().unwrap().2 - (content.height - foot.height)).abs() < 1.0);
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, Message::ChatUi(Action::Answer(_))))
+        );
+    }
+
+    #[test]
+    fn a_wrapped_agent_label_leaves_its_chevron_in_reach() {
+        let mut request = widened();
+        request.actions[0].label = "Approve the following command in this folder ".repeat(6);
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let width = 260.0;
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = RequestCard {
+            width,
+            ..on(&cards, &answers)
+        }
+        .view();
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 480.0));
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let chevron = button_bounds(&nodes, "Other ways to allow").expect("the alternatives");
+        assert!(chevron.x1 <= f64::from(width));
+        assert!(chevron.x1 - chevron.x0 >= f64::from(OTHERS_WIDTH - design::BORDER_WIDTH));
     }
 
     #[test]
