@@ -9,7 +9,7 @@ use cosmic::iced::widget::text::Wrapping;
 /// Something to know of a bot: a row of its card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Fact {
-    name: &'static str,
+    pub(super) name: &'static str,
     value: String,
     detail: String,
     shape: Shape,
