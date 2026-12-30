@@ -621,6 +621,10 @@ fn resume_hosted(
 ) -> Result<crate::chat::Session, ProtocolError> {
     use crate::host::chat::Availability;
     let refused = |reason: String| ProtocolError::new(ProtocolErrorCode::NotAdmitted, reason, true);
+    // A window can have resumed it a moment ago, which left this one behind.
+    let chat = crate::host::agent_execution::resumed_as(host, chat)
+        .map_err(refused)?
+        .unwrap_or(chat);
     let (source, parked) = hosted_session(host, chat)?;
     // Admitted as a window resuming its own pane.
     let admission = ClientRequest::ChatResumeDirect {

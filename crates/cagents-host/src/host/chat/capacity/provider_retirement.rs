@@ -3091,6 +3091,9 @@ mod tests {
         assert!(running.is_ready() && running.provider_running());
         assert_ne!(resumed.id, source.id);
         assert!(ended(control.hosted_chat(source.id, false)));
+        // A message that was on its way as it was resumed goes there too.
+        let late = control.hosted_chat(source.id, true).unwrap().unwrap();
+        assert_eq!(late.id, resumed.id);
         // Asked again, it answers with what already runs.
         let again = control.hosted_chat(resumed.id, true).unwrap().unwrap();
         assert_eq!(again.id, resumed.id);

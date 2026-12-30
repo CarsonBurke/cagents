@@ -226,6 +226,26 @@ fn follow_from(
     reopenings: Vec<Reopening>,
     from: Start,
 ) -> (Watch, Daemon, Lines, api::ConversationUpdate) {
+    let (watch, daemon, lines, update, _, _) = follow_reading(session, snapshot, reopenings, from);
+    (watch, daemon, lines, update)
+}
+
+/// [`follow_from`], with the read that is still to be answered and what the
+/// watch says of the chat as it ends.
+fn follow_reading(
+    session: &chat::Session,
+    snapshot: chat::Snapshot,
+    reopenings: Vec<Reopening>,
+    from: Start,
+) -> (
+    Watch,
+    Daemon,
+    Lines,
+    api::ConversationUpdate,
+    ClientEnvelope,
+    mpsc::Receiver<TerminalId>,
+) {
+    let (over, ending) = mpsc::channel();
     let (bridge, daemon) = UnixStream::pair().unwrap();
     daemon.set_read_timeout(Some(WAIT)).unwrap();
     let mut daemon = Daemon(daemon);
@@ -254,7 +274,9 @@ fn follow_from(
                 own_window: false,
             })
         },
-        |_, _| {},
+        move |chat, _| {
+            let _ = over.send(chat);
+        },
     )
     .unwrap();
     daemon.attach(session, snapshot);
@@ -267,7 +289,7 @@ fn follow_from(
     };
     let read = daemon.receive();
     assert!(matches!(read.request, ClientRequest::ChatRead { .. }));
-    (watch, daemon, lines, *update)
+    (watch, daemon, lines, *update, read, ending)
 }
 
 /// What the phone's request `id` came to, past the changes sent meanwhile.
@@ -425,6 +447,74 @@ fn a_phone_that_may_not_start_work_is_told_so_when_it_writes_to_an_ended_agent()
             ..
         }
     ));
+}
+
+#[test]
+fn a_chat_whose_agent_ends_stays_followed_only_while_a_message_starts_it_again() {
+    let live = session();
+    let over = Err(api_error(
+        api::ErrorCode::NotWatchable,
+        "The chat has ended",
+    ));
+    // The daemon hadn't noted the end when the first read of it was answered.
+    let (still, _other) = UnixStream::pair().unwrap();
+    let (_watch, mut daemon, lines, shown, read, ending) = follow_reading(
+        &live,
+        chat::Snapshot::default(),
+        vec![
+            ((live.id, false), Ok((live.clone(), still))),
+            ((live.id, false), over),
+        ],
+        Start::default(),
+    );
+    assert!(!shown.state.exited);
+    daemon.respond(
+        &read,
+        ServerResponse::ChatSnapshot {
+            chat_id: live.id,
+            snapshot: Some(chat::Snapshot {
+                generation: 9,
+                ..ended()
+            }),
+        },
+    );
+    let kept = change(&lines);
+    assert!(!kept.state.exited && kept.state.ready, "{:?}", kept.state);
+
+    daemon.notify(ServerMessage::ChatChanged { chat_id: live.id });
+    let read = daemon.receive();
+    daemon.respond(
+        &read,
+        ServerResponse::ChatSnapshot {
+            chat_id: live.id,
+            snapshot: None,
+        },
+    );
+    let last = change(&lines);
+    assert!(last.state.exited && !last.state.ready, "{:?}", last.state);
+    assert_eq!(ending.recv_timeout(WAIT).unwrap(), live.id);
+}
+
+#[test]
+fn a_message_does_not_go_to_another_conversation_that_took_the_chats_place() {
+    let gone = session();
+    let mut other = session();
+    other.launch.session_id = Some("another".into());
+    let (bridge, _resumed) = link();
+    let (watch, _daemon, lines, _) = follow_from(
+        &gone,
+        ended(),
+        vec![((gone.id, true), Ok((other, bridge)))],
+        Start {
+            starts_work: true,
+            ..Start::default()
+        },
+    );
+    assert!(watch.send(message(2, "Go on", uuid::Uuid::new_v4())));
+    assert_eq!(
+        answer(&lines, 2).unwrap_err().code,
+        api::ErrorCode::NotWatchable
+    );
 }
 
 #[test]

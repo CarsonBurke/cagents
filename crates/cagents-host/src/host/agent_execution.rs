@@ -6055,6 +6055,41 @@ pub(in crate::host) fn goes_on_from_phone(
             .is_empty())
 }
 
+/// The running chat that took the place of `id`, which this daemon no longer
+/// hosts.
+pub(in crate::host) fn resumed_as(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Result<Option<TerminalId>, String> {
+    use super::chat::Availability;
+
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chats
+        .contains_key(&id)
+    {
+        return Ok(None);
+    }
+    let successors = {
+        let registry = registry(host)?;
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut successors = Vec::new();
+        for session in
+            store.lineage_succession(store.session_lineage(id)?.unwrap_or(Lineage(id)))?
+        {
+            if store.session_predecessors(session)?.contains(&id) {
+                successors.push(session);
+            }
+        }
+        successors
+    };
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(successors
+        .into_iter()
+        .find(|session| state.chat_availability(*session) == Availability::Running))
+}
+
 /// Starts the ended agent of chat `id` again, as asked for by the person, and
 /// says which session its conversation goes on in. The caller holds control
 /// admission.

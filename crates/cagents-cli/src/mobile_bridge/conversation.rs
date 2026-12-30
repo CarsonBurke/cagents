@@ -778,6 +778,22 @@ impl Connection {
                 Failure::DaemonLost(message) => api_error(api::ErrorCode::Unavailable, &message),
             })
             .and_then(|opening| {
+                // What took its place can run another conversation, which
+                // what is written here isn't meant for.
+                let (held, found) = (
+                    &followed.snapshot.session_id,
+                    &opening.session.launch.session_id,
+                );
+                if opening.session.id != self.chat_id
+                    && held.is_some()
+                    && found.is_some()
+                    && held != found
+                {
+                    return Err(api_error(
+                        api::ErrorCode::NotWatchable,
+                        "This chat's agent now runs another conversation.",
+                    ));
+                }
                 let previous = (
                     std::mem::replace(&mut self.stream, opening.stream),
                     std::mem::replace(&mut self.chat_id, opening.session.id),
@@ -818,6 +834,19 @@ impl Connection {
                 Err(error)
             }
         }
+    }
+
+    /// Whether a message still starts the chat, whose provider ended, again.
+    /// What is read of it doesn't say whether a pane shows it. Asked at each
+    /// read, as the first can come before the daemon has noted the end. One
+    /// that can't be asked about stays as it is: a message to it asks again.
+    fn goes_on(&mut self) -> bool {
+        let found = (self.open)(self.chat_id, false);
+        // The connection just opened took the place of the one in use.
+        if self.socket.register(&self.stream).is_err() {
+            let _ = self.stream.shutdown(Shutdown::Both);
+        }
+        !matches!(found, Err(Failure::Refused(error)) if error.code == api::ErrorCode::NotWatchable)
     }
 
     /// Settle what the connection before this one was asked and can't answer
@@ -1389,11 +1418,18 @@ impl Connection {
                         ));
                     }
                 }
+                let over = !followed.snapshot.provider_parked
+                    && translate::resumable(&followed.snapshot)
+                    && !self.goes_on();
+                if over {
+                    // Nothing resumes it, so it is shown as ended.
+                    followed.snapshot.session_id = None;
+                }
                 self.publish(followed, refresh);
                 if wanted > 0 {
                     self.shown(followed, wanted, first.as_deref(), failed)?;
                 }
-                if final_read && !followed.changed {
+                if over || (final_read && !followed.changed) {
                     return Err(End::Conversation("The chat ended.".into()));
                 }
             }
