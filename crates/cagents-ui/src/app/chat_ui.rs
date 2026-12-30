@@ -1188,6 +1188,8 @@ pub(super) struct State {
     receiver: async_channel::Receiver<(Target, Wake)>,
     generation: u64,
     phases: HashMap<CardId, Phase>,
+    /// What the chats that connect out of sight wait for.
+    ahead: start_line::Ahead,
     reopening_checkpoints: HashMap<CardId, pending_admission::ReopeningCheckpoint>,
     reopening_deadline: Option<Instant>,
     draft_checkpoints: HashMap<CardId, DraftStartCheckpoint>,
@@ -1424,6 +1426,7 @@ impl Default for State {
             receiver,
             generation: 0,
             phases: HashMap::new(),
+            ahead: start_line::Ahead::default(),
             reopening_checkpoints: HashMap::new(),
             reopening_deadline: None,
             draft_checkpoints: HashMap::new(),
@@ -1632,6 +1635,7 @@ impl State {
             sender: _,
             receiver: _,
             generation: _,
+            ahead: _,
             reopening_deadline: _,
             abandoned: _,
             rebinding: _,
@@ -1779,7 +1783,7 @@ impl State {
             .chain(&self.rebinding)
             .map(|target| target.card)
             .chain(self.phases.iter().filter_map(|(card, phase)| {
-                if phase.waits_in_line() {
+                if phase.can_be_left() {
                     return None;
                 }
                 let holds = match phase {

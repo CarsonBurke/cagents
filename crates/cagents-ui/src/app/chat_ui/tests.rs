@@ -29183,7 +29183,10 @@ fn retained_chat_close_and_channel_move_do_not_overtake_each_other() {
     }
 }
 
-fn share_close_source(app: &mut Cagents, card: CardId) -> crate::workspace_model::views::Pane {
+pub(super) fn share_close_source(
+    app: &mut Cagents,
+    card: CardId,
+) -> crate::workspace_model::views::Pane {
     use crate::workspace_model::{
         ModelProject,
         views::{Pane, Scope, View},
