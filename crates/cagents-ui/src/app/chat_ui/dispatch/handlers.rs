@@ -624,6 +624,11 @@ impl Cagents {
                         card_activity,
                     );
                 runtime.set_disconnected(true);
+                if runtime.lost_attachment() {
+                    // A quick restart can race the last stopped snapshot.
+                    // Keep what waited for that provider with the reader.
+                    runtime.hold_after_stop();
+                }
                 runtime.error = Some(error.clone());
                 runtime.side_question_lost();
                 let session = runtime.session.clone();

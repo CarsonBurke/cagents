@@ -23,7 +23,7 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -577,10 +577,9 @@ struct Wire {
     stream: UnixStream,
     codec: FrameCodec,
     body_requested: Arc<AtomicBool>,
-    /// Whether the last visibility this connection sent was visible. The
-    /// daemon refuses reads from a hidden subscriber, and visibility is sent
-    /// from its own worker, so a read goes out only behind a visible frame.
-    announced: bool,
+    /// The request that made this chat visible, until hidden. Reads go
+    /// out behind it. A refusal can arrive before the read it prompted.
+    shown_by: Option<u64>,
     /// How many hidden frames this connection has sent. A read refused
     /// because a hide overtook it on the daemon is told apart by this count
     /// having moved since the read was sent.
@@ -792,6 +791,13 @@ struct Inner {
     retirement: Arc<ClientRetirement>,
 }
 
+/// What the daemon told an attached reader before its connection ended.
+#[derive(PartialEq, Eq)]
+enum Departure {
+    DaemonLeft,
+    Detached,
+}
+
 struct InnerPayload {
     id: TerminalId,
     session: Session,
@@ -817,8 +823,8 @@ struct InnerPayload {
     next: Arc<AtomicU64>,
     places: Arc<Places>,
     alive: Arc<AtomicBool>,
-    /// Set before `alive` is cleared, where the daemon said that it leaves.
-    left: Arc<AtomicBool>,
+    /// Set before `alive` is cleared when the daemon says why.
+    departure: Arc<OnceLock<Departure>>,
     visible: Arc<AtomicBool>,
     reads: Arc<Reads>,
     wake: Arc<dyn Fn(Wake) + Send + Sync>,
@@ -1142,7 +1148,7 @@ impl Reads {
             return Ok(());
         }
         let mut wire = wire.lock().unwrap_or_else(|p| p.into_inner());
-        if !wire.announced {
+        if wire.shown_by.is_none() {
             return Ok(());
         }
         let (id, after_generation) = {
@@ -1222,7 +1228,7 @@ fn write_request(
         error => error.to_string(),
     })?;
     if let Some(visible) = visibility {
-        wire.announced = visible;
+        wire.shown_by = visible.then_some(id);
         let waiting_finds = std::mem::take(&mut wire.waiting_finds);
         if visible {
             for find in waiting_finds {
@@ -1412,7 +1418,7 @@ impl ClientHandle {
                         stream,
                         codec: FrameCodec::new(ipc::MAX_FRAME_BYTES),
                         body_requested: body_requested.clone(),
-                        announced: false,
+                        shown_by: None,
                         hidings: 0,
                         waiting_finds: Vec::new(),
                     })),
@@ -1436,7 +1442,7 @@ impl ClientHandle {
                     next: Arc::new(AtomicU64::new(1)),
                     places: Arc::default(),
                     alive: Arc::new(AtomicBool::new(true)),
-                    left: Arc::default(),
+                    departure: Arc::default(),
                     visible: Arc::new(AtomicBool::new(true)),
                     wake: Arc::new(|_| {}),
                     reader: Mutex::new(None),
@@ -1740,7 +1746,15 @@ impl ClientHandle {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn leave_for_test(&self) {
-        self.inner.left.store(true, Ordering::Release);
+        let _ = self.inner.departure.set(Departure::DaemonLeft);
+        self.disconnect_for_test();
+    }
+
+    /// The daemon no longer has this reader among the chat's subscribers.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn detach_for_test(&self) {
+        let _ = self.inner.departure.set(Departure::Detached);
         self.disconnect_for_test();
     }
 
@@ -2967,7 +2981,7 @@ impl ClientHandle {
             stream,
             codec: requests,
             body_requested: body_requested.clone(),
-            announced: false,
+            shown_by: None,
             hidings: 0,
             waiting_finds: Vec::new(),
         }));
@@ -3005,7 +3019,7 @@ impl ClientHandle {
         let publication = Arc::new(Publications::new(initial));
         let next = Arc::new(AtomicU64::new(attach_request + 1));
         let alive = Arc::new(AtomicBool::new(true));
-        let left = Arc::new(AtomicBool::new(false));
+        let departure = Arc::new(OnceLock::new());
         let visible = Arc::new(AtomicBool::new(false));
         let reads = Arc::new(Reads::new(publication.clone(), body_requested.clone()));
         let pending: Pending = Arc::new(Mutex::new(BTreeMap::new()));
@@ -3037,7 +3051,7 @@ impl ClientHandle {
                 next: next.clone(),
                 places: Arc::default(),
                 alive: alive.clone(),
-                left: left.clone(),
+                departure: departure.clone(),
                 wake: wake.clone(),
                 visible: visible.clone(),
                 reads: reads.clone(),
@@ -3187,7 +3201,7 @@ impl ClientHandle {
                     Ok(Some(ipc::named::Frame::Named(answer))) => {
                         if answer.version != codec.protocol() || answer.proof != proof { break "Chat daemon identity/version changed; refusing replacement".into(); }
                         if ipc::named::Leaving::is_said_by(&answer) {
-                            left.store(true, Ordering::Release);
+                            let _ = departure.set(Departure::DaemonLeft);
                             break "Chat daemon is shutting down".into();
                         }
                         if let Some(reply) = find_pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&answer.request_id) {
@@ -3468,6 +3482,23 @@ impl ClientHandle {
                         answered(false);
                         reads.mark_due();
                     },
+                    // This connection was attached. A refusal of its next
+                    // read or show means the chat outlived the subscription.
+                    // A command's refusal cannot make that decision for it.
+                    ServerMessage::Error(error)
+                        if error.code == ipc::ProtocolErrorCode::PermissionDenied
+                            && error.message == super::failure::NOT_ATTACHED =>
+                    {
+                        if envelope.request_id.is_some_and(|request| {
+                            reads.pending().is_some_and(|sent| sent.id == request)
+                                || wire.lock().unwrap_or_else(|p| p.into_inner()).shown_by == Some(request)
+                        }) {
+                            let _ = departure.set(Departure::Detached);
+                            break error.message;
+                        }
+                        // A superseded visibility or expired command cannot
+                        // answer the read that's still on the way.
+                    },
                     // Nothing more comes of this connection, so it ends as one
                     // that was lost: whoever shows the chat attaches again and
                     // finds what it left, as the transcript of a finished run.
@@ -3535,7 +3566,7 @@ impl ClientHandle {
                 activity.pending = false;
             }
             let _=visibility_stop.try_send(());
-            let fate = if left.load(Ordering::Acquire) { Fate::NotTaken } else { Fate::Unknown };
+            let fate = if departure.get() == Some(&Departure::DaemonLeft) { Fate::NotTaken } else { Fate::Unknown };
             for (_, reply) in std::mem::take(&mut *pending.lock().unwrap_or_else(|p| p.into_inner())) {
                 reply.disconnected(&failure, fate);
             }
@@ -3596,7 +3627,13 @@ impl ClientHandle {
     /// Whether the connection ended because the daemon let another take its
     /// place.
     pub fn daemon_left(&self) -> bool {
-        self.inner.left.load(Ordering::Acquire)
+        self.inner.departure.get() == Some(&Departure::DaemonLeft)
+    }
+
+    /// The daemon still had this chat ID but had ended this subscription.
+    /// A new attachment must prove its conversation again.
+    pub fn lost_attachment(&self) -> bool {
+        self.inner.departure.get() == Some(&Departure::Detached)
     }
 
     /// Whether a chat shown again may still hold what it held when it was
@@ -3998,7 +4035,7 @@ impl ClientHandle {
         .map_err(|error| error.to_string())?;
         // The daemon refuses a search of a chat it takes to be hidden, and
         // the visibility worker may not have told it otherwise yet.
-        if !wire.announced && self.inner.visible.load(Ordering::Acquire) {
+        if wire.shown_by.is_none() && self.inner.visible.load(Ordering::Acquire) {
             wire.waiting_finds.push(WaitingFind { frame, reply });
             asked.waits_on = Some(&self.inner.wire);
             return Ok(Some(asked));

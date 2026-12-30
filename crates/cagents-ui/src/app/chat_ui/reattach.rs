@@ -26,6 +26,11 @@
 //! still hosts ([`chat::Intent::RestoreExisting`]): its attempts go over the
 //! bridge that never starts the device's daemon, and never start a provider.
 //!
+//! A daemon that still hosts the chat ID can end the old subscription
+//! when another client restarts a crashed provider. In that case the pane
+//! only attaches to the same confirmed conversation. What waited for the
+//! old provider stays with the reader.
+//!
 //! A pane can also be refused the first time it attaches, as in a window that
 //! opens while the daemon still takes its chats over from the one before, or
 //! brings one up. Such a pane is followed as if it had lost its connection,
@@ -245,6 +250,12 @@ impl Runtime {
         }
     }
 
+    /// The chat outlived this reader's grant. Another client can restart
+    /// a stopped provider before this window even learns that it stopped.
+    pub(super) fn lost_attachment(&self) -> bool {
+        self.disconnected && self.handle().is_some_and(|handle| handle.lost_attachment())
+    }
+
     /// Whether the pane says nothing of its lost connection.
     pub(super) fn reconnects_quietly(&self) -> bool {
         self.disconnected && self.rejoin == Rejoin::Quiet
@@ -369,7 +380,10 @@ impl Reattach {
 /// Whether a conversation may be put back by itself.
 enum Readiness {
     /// Attach this saved conversation now.
-    Now(Box<chat::Session>),
+    Now {
+        session: Box<chat::Session>,
+        detached: bool,
+    },
     /// Something of the reader's is in the way for the moment.
     Later,
     /// Another start already has its card, and its answer looks again.
@@ -911,7 +925,8 @@ impl Cagents {
         let waited_for = self.reader_waits_for_agent(card)
             && matches!(self.cards.get(&card),
                 Some(CardRuntime::Chat(runtime))
-                    if self.reattach_intent(card, &runtime.session) == chat::Intent::Restore);
+                    if self.reattach_intent(card, &runtime.session, runtime.lost_attachment())
+                        == chat::Intent::Restore);
         let mut restores = false;
         let hidden = self.workspace.visibility(card) != Some(VisibilityClass::Visible);
         let reattach = &mut self.chat_ui.reattach;
@@ -1107,8 +1122,8 @@ impl Cagents {
         let mut tasks = Vec::new();
         for (hidden, _, card) in due {
             let incompatible = self.card_service_incompatible(card);
-            let session = match self.reattach_readiness(card) {
-                Readiness::Now(session) if !incompatible => session,
+            let (session, detached) = match self.reattach_readiness(card) {
+                Readiness::Now { session, detached } if !incompatible => (session, detached),
                 Readiness::Later if !incompatible => {
                     if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) {
                         lost.step = Step::Waiting(now + RECHECK);
@@ -1122,7 +1137,7 @@ impl Cagents {
                     self.chat_ui.reattach.chats.remove(&card);
                     continue;
                 }
-                Readiness::Now(_) | Readiness::Later | Readiness::Awaited => {
+                Readiness::Now { .. } | Readiness::Later | Readiness::Awaited => {
                     self.chat_ui.reattach.chats.remove(&card);
                     continue;
                 }
@@ -1132,7 +1147,7 @@ impl Cagents {
             if hidden && attaching >= CONCURRENT {
                 continue;
             }
-            let intent = self.reattach_intent(card, &session);
+            let intent = self.reattach_intent(card, &session, detached);
             let task = self.start_chat(card, *session, intent, None, false);
             let started = self.chat_ui.attempt(card).map(|attempt| attempt.target);
             let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) else {
@@ -1174,7 +1189,12 @@ impl Cagents {
     /// What the next attempt asks for `card`'s conversation, which `session`
     /// describes. One that a message of the reader's waits for may start its
     /// agent, as sending does to a chat whose agent isn't there.
-    fn reattach_intent(&self, card: CardId, session: &chat::Session) -> chat::Intent {
+    fn reattach_intent(
+        &self,
+        card: CardId,
+        session: &chat::Session,
+        detached: bool,
+    ) -> chat::Intent {
         let coming_up = self
             .chat_ui
             .reattach
@@ -1186,7 +1206,7 @@ impl Cagents {
             self.card_endpoint(card)
                 .map_or(true, |endpoint| endpoint.is_remote()),
             self.chat_runs_as_open_agent(card, session)
-                || ((coming_up || self.agent_outlives_daemon(card, session))
+                || ((detached || coming_up || self.agent_outlives_daemon(card, session))
                     && !self.reader_waits_for_agent(card)),
             crate::instance::window_restore_policy(),
         )
@@ -1219,7 +1239,8 @@ impl Cagents {
             && self.reader_waits_for_agent(card)
             && matches!(self.cards.get(&card),
                 Some(CardRuntime::Chat(runtime))
-                    if self.reattach_intent(card, &runtime.session) == chat::Intent::Restore)
+                    if self.reattach_intent(card, &runtime.session, runtime.lost_attachment())
+                        == chat::Intent::Restore)
     }
 
     /// The attempt after `attempted` restores its conversation, for what waits
@@ -1252,6 +1273,7 @@ impl Cagents {
             .card_state(card)
             .is_some_and(|state| state.existence.is_open());
         let latest = runtime.latest_snapshot();
+        let detached = runtime.lost_attachment();
         let never = [
             (!runtime.disconnected, "it is connected"),
             (runtime.is_draft(), "it has not started"),
@@ -1259,12 +1281,23 @@ impl Cagents {
                 runtime.closed_elsewhere || self.chat_closed_elsewhere(card),
                 "it was closed elsewhere",
             ),
-            // Its provider had stopped: there is nothing to rejoin, and
-            // starting it again is the reader's to ask for. An idle-parked
-            // provider is still an ordinary chat to rejoin. The connection
-            // may have reported that after the pane last read it.
+            // A detached reader may only ask for the same confirmed
+            // conversation. A reused chat ID alone cannot prove continuity.
             (
-                latest.exited && !(latest.provider_parked && latest.read_only_reason.is_none()),
+                detached
+                    && runtime
+                        .session
+                        .launch
+                        .session_id
+                        .as_deref()
+                        .is_none_or(str::is_empty),
+                "its conversation is unconfirmed",
+            ),
+            // A stopped provider stays stopped until somebody starts it. A
+            // lost subscription can mean another client did so already.
+            (
+                latest.exited
+                    && !((latest.provider_parked || detached) && latest.read_only_reason.is_none()),
                 "its agent had stopped",
             ),
             (runtime.resume_failed, "its resume failed"),
@@ -1322,7 +1355,10 @@ impl Cagents {
         {
             return Readiness::Later;
         }
-        Readiness::Now(Box::new(runtime.session.clone()))
+        Readiness::Now {
+            session: Box::new(runtime.session.clone()),
+            detached,
+        }
     }
 
     /// Tells each pane whether its conversation is on its way back.
@@ -1491,7 +1527,8 @@ fn automatic_intent(
         // where its registry says: a provider the window started beside it
         // would not be the agent's, and its pane would stop following it.
         // Nor may one be started unasked beside a chat the daemon is bringing
-        // up, or where the one that ran before has ended.
+        // up, one whose old subscription has ended, or where the one that ran
+        // before has ended.
         chat::Intent::RestoreExisting
     } else {
         // A window that may only attach to what exists keeps to that.

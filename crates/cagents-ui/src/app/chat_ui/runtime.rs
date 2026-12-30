@@ -1224,6 +1224,22 @@ impl Runtime {
         followup.until_connected = until_connected;
         followup.sent = until_connected
             .then(|| prompt::LocalPrompt::new(followup.text.clone(), followup.attachments.clone()));
+        // A fresh send on the way to another client's replacement must
+        // not carry messages held for the previous provider. Keep them in
+        // the box once the newly sent text leaves it. Doubtful deliveries
+        // already wait separately for the reader.
+        if until_connected && self.lost_attachment() && self.followups_stopped {
+            let earlier: Vec<_> = self
+                .followups
+                .extract_if(.., |held| {
+                    held.restored != Some(update_held::Restored::Doubtful)
+                })
+                .collect();
+            if !earlier.is_empty() {
+                let (text, attachments) = combine_followups(earlier.iter());
+                self.take_back(&text, attachments, PromptMode::Queue);
+            }
+        }
         self.followups.push(followup);
         // Written since any stop, it goes, and what waited for the reader
         // goes with it.
