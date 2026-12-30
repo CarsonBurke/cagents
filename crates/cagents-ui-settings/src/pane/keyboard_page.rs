@@ -503,7 +503,7 @@ pub(super) fn shortcut_row<'a>(
             ui_controls::hover_reveal::reveal(add, &region)
         }
     };
-    let undo = changed.then(|| {
+    let undo: Option<Element<'a, Action>> = changed.then(|| {
         ui_controls::icon_button(Icon::Undo, "Undo changes")
             .name(format!("Reset {label} shortcut"))
             .id(reset_shortcut_button(field))
@@ -514,7 +514,7 @@ pub(super) fn shortcut_row<'a>(
             })
             .into()
     });
-    let reassign = recording.and(keys.owner).map(|owner| {
+    let reassign: Option<Element<'a, Action>> = recording.and(keys.owner).map(|owner| {
         ui_controls::button::secondary("Reassign")
             .name(format!("Reassign from {}", owner.label()))
             .id(reassign_button())

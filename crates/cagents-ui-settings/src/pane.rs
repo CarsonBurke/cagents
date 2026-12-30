@@ -2,10 +2,7 @@ use std::{borrow::Cow, collections::HashMap};
 
 use cagents::{
     account, agent, instance, notifications,
-    settings::{
-        self, AppTheme, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,
-        PullRequestOpenTarget,
-    },
+    settings::{self, AppTheme, LinkOpenDestination, LinkOpenGesture, PullRequestOpenTarget},
     terminal, version,
 };
 use cagents_ui_kit::{
@@ -15,7 +12,7 @@ use cagents_ui_kit::{
         self, Group, Setting, TEXT_INPUT_WIDTH, field as setting_field, group as settings_group,
     },
     sidebar,
-    ui_controls::{self, Icon, sentence},
+    ui_controls::{self, Icon},
     workspace_widget,
 };
 use cosmic::{

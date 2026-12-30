@@ -1015,8 +1015,8 @@ impl Cagents {
             return Task::none();
         }
         match action {
-            Action::Record(recording) => self.listen(Listening::Shortcut(recording)),
-            Action::FilterKey => self.listen(Listening::Filter),
+            Action::Record(recording) => self.listen_for_keys(Listening::Shortcut(recording)),
+            Action::FilterKey => self.listen_for_keys(Listening::Filter),
             Action::CancelKeys => self.cancel_listening(),
             Action::LeaveKeys(listening) => {
                 if self.palette.listening.as_ref() == Some(&listening) {
@@ -1791,7 +1791,7 @@ impl Cagents {
 
     /// Reads the keys pressed next for the Keyboard settings, whose field for
     /// them takes the keyboard.
-    fn listen(&mut self, listening: Listening) -> Task<Message> {
+    fn listen_for_keys(&mut self, listening: Listening) -> Task<Message> {
         self.palette.stop_listening();
         self.palette.listening = Some(listening);
         focus_control(cagents_ui_settings::key_listener())
