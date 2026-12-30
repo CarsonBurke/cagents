@@ -2359,7 +2359,8 @@ fn ssh_options(command: &mut Command, connect_timeout: Option<Duration>) {
 }
 /// Conversations and terminals are text, which shrinks several times over,
 /// and a chat opens only once its window has crossed. Only the connections
-/// that carry them ask for this: an update is compressed already.
+/// that carry them ask for this: an update is compressed already. So is what a
+/// device says over [`multiplex`] since 0.2.25, but not what an older one does.
 fn compress_stream(command: &mut Command) {
     command.args(["-o", "Compression=yes"]);
 }
