@@ -1614,6 +1614,7 @@ impl Runtime {
                             widget::row::with_children(captions)
                                 .spacing(space::S)
                                 .wrap()
+                                .vertical_spacing(1)
                                 .into(),
                         );
                     }
