@@ -1787,9 +1787,10 @@ pub(super) fn list_human<'a>(
     // account table, still told apart.
     let short = (before + needed).saturating_sub(bounds.width);
     if kept[4] && short > 0 {
+        let widest = cells.iter().map(|row| row[4].width()).max().unwrap_or(0);
         names = AccountNames::within(
             &accounts,
-            LABEL_WIDTH.saturating_sub(short).max(MIN_ACCOUNT_WIDTH),
+            widest.saturating_sub(short).max(MIN_ACCOUNT_WIDTH),
         );
         for (cells, row) in cells.iter_mut().zip(&rows) {
             if let Some(account) = row.account.filter(|_| names_account(row)) {
