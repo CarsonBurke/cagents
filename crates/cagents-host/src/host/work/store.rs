@@ -201,8 +201,9 @@ impl Store {
         Ok(Self(connection))
     }
 
-    /// The connection for what nothing else could tell after a power cut. The
-    /// disk has what it commits, and all that was committed before.
+    /// The connection for what has to outlast a power cut: what nothing else
+    /// could tell, and what the next daemon would go wrong without. The disk
+    /// has what it commits, and all that was committed before.
     fn flushed(&mut self) -> Result<PragmaOverride<'_>, String> {
         PragmaOverride::set(&mut self.0, "synchronous", "FULL").map_err(failed)
     }
@@ -445,7 +446,7 @@ impl Store {
         snapshot: &str,
     ) -> Result<(), String> {
         let synced = stored(synced_at_unix_ms);
-        self.0
+        self.flushed()?
             .execute(
                 "INSERT INTO forge (repository, synced_at_unix_ms, snapshot, last_used_at_unix_ms)
                  VALUES (?1, ?2, ?3, ?2)

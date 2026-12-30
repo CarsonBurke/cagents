@@ -116,6 +116,13 @@ const SESSION_STAMP: Duration = Duration::from_secs(60);
 /// daemon read those worktrees again, unless one that was clean was edited,
 /// which is why that is written down [at once](Shared::edited).
 const STATUS_STAMP: Duration = Duration::from_secs(60);
+/// How often a project's listing is written down, a megabyte or more for a
+/// busy repository, for what changes in it at nearly every poll: when it was
+/// read, and how checks and reviews stand. The next daemon shows those until
+/// its first poll. Which pull requests there are, and their states, it also
+/// acts on, so a change of those is written down
+/// [at once](forge::Snapshot::same_pull_requests).
+const LISTING_STAMP: Duration = Duration::from_secs(10 * 60);
 /// Checkpoint an open checkout's forge activity in case the daemon exits
 /// before the scanner sees it close.
 const FORGE_ACTIVITY_STAMP: Duration = Duration::from_secs(60 * 60);
@@ -361,7 +368,9 @@ struct Tracked {
     hints: Arc<scan::ForgeHints>,
     forge: Forge,
     snapshot: Option<Arc<forge::Snapshot>>,
+    /// The listing changed since it was last written down.
     forge_snapshot_dirty: bool,
+    last_forge_snapshot_write: Option<Instant>,
     last_forge_activity_write: Option<Instant>,
     /// Polls begun, and the latest of them that completed.
     polls_started: u64,
@@ -384,6 +393,14 @@ struct Tracked {
     /// Only the projects someone reads poll at the watched cadence.
     read_at: Option<Instant>,
     conversation_watched: bool,
+}
+
+fn listing_json(snapshot: &forge::Snapshot) -> Option<String> {
+    serde_json::to_string(snapshot)
+        .inspect_err(
+            |error| tracing::warn!(%error, "the Work board forge snapshot could not be serialized"),
+        )
+        .ok()
 }
 
 /// Whether a poll that took a project's forge from `before` to `after` ended
@@ -424,6 +441,7 @@ impl Tracked {
             forge: Forge::Pending,
             snapshot: None,
             forge_snapshot_dirty: false,
+            last_forge_snapshot_write: None,
             last_forge_activity_write: None,
             polls_started: 0,
             polls: 0,
@@ -2578,6 +2596,8 @@ impl Handle {
             }
         };
         let settled = tracked.scan_error.is_none()
+            // What an earlier daemon wrote down can be older than a pin.
+            && tracked.last_poll.is_some()
             && matches!(
                 tracked.forge,
                 Forge::Synced { error: None, .. } | Forge::NotGitHub
@@ -2666,6 +2686,29 @@ impl Handle {
             });
             self.0.forge.wait(observed, delay);
         }
+        self.keep_listings();
+    }
+
+    /// Writes down the listings that changed since they last were.
+    fn keep_listings(&self) {
+        let changed = self
+            .shared()
+            .projects
+            .iter()
+            .filter(|(_, tracked)| tracked.forge_snapshot_dirty)
+            .filter_map(|(repository, tracked)| {
+                let Forge::Synced { at_unix_ms, .. } = tracked.forge else {
+                    return None;
+                };
+                let snapshot = tracked.snapshot.clone()?;
+                Some((repository.clone(), tracked.id, at_unix_ms, snapshot))
+            })
+            .collect::<Vec<_>>();
+        for (repository, id, synced_at, snapshot) in changed {
+            if let Some(json) = listing_json(&snapshot) {
+                self.persist_forge_poll(&repository, id, synced_at, Some(&json));
+            }
+        }
     }
 
     fn forge_tick(
@@ -2736,7 +2779,13 @@ impl Handle {
             if self.0.cancellation.is_cancelled() {
                 break;
             }
-            let (mut memory, previous_snapshot, snapshot_dirty, last_activity_write) = {
+            let (
+                mut memory,
+                previous_snapshot,
+                snapshot_dirty,
+                last_snapshot_write,
+                last_activity_write,
+            ) = {
                 let mut shared = self.shared();
                 let listings = shared.listings.clone();
                 let Some(tracked) = shared
@@ -2756,6 +2805,7 @@ impl Handle {
                     std::mem::replace(&mut tracked.memory, forge::Memory::with_listings(listings)),
                     tracked.snapshot.clone(),
                     tracked.forge_snapshot_dirty,
+                    tracked.last_forge_snapshot_write,
                     tracked.last_forge_activity_write,
                 )
             };
@@ -2772,11 +2822,20 @@ impl Handle {
                 &outcome,
                 forge::Outcome::Synced(snapshot) if previous_snapshot.as_deref() != Some(snapshot)
             );
+            let relisted = matches!(
+                &outcome,
+                forge::Outcome::Synced(snapshot)
+                    if !previous_snapshot
+                        .as_deref()
+                        .is_some_and(|previous| previous.same_pull_requests(snapshot))
+            );
             let snapshot_dirty = snapshot_dirty || snapshot_changed;
+            // Due until it is written down, should that fail now.
+            let last_snapshot_write = last_snapshot_write.filter(|_| !relisted);
+            let snapshot_due = snapshot_dirty
+                && last_snapshot_write.is_none_or(|at| at.elapsed() >= LISTING_STAMP);
             let serialized = match &outcome {
-                forge::Outcome::Synced(snapshot) if snapshot_dirty => serde_json::to_string(snapshot)
-                    .inspect_err(|error| tracing::warn!(%error, "the Work board forge snapshot could not be serialized"))
-                    .ok(),
+                forge::Outcome::Synced(snapshot) if snapshot_due => listing_json(snapshot),
                 _ => None,
             };
             let stamp_activity = matches!(&outcome, forge::Outcome::Synced(_))
@@ -2794,6 +2853,7 @@ impl Handle {
             };
             tracked.memory = memory;
             tracked.forge_snapshot_dirty = snapshot_dirty;
+            tracked.last_forge_snapshot_write = last_snapshot_write;
             tracked.polls = sequence;
             tracked.last_poll = Some(Instant::now());
             if freshness == forge::Freshness::Fresh {
@@ -2947,8 +3007,12 @@ impl Handle {
                 .get_mut(repository)
                 .filter(|tracked| tracked.id == id)
         {
-            tracked.forge_snapshot_dirty = false;
-            tracked.last_forge_activity_write = Some(Instant::now());
+            let now = Some(Instant::now());
+            if serialized.is_some() {
+                tracked.forge_snapshot_dirty = false;
+                tracked.last_forge_snapshot_write = now;
+            }
+            tracked.last_forge_activity_write = now;
         }
     }
 }
