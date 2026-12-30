@@ -158,20 +158,18 @@ pub(in crate::host) fn apply_recorded_model_settings(
     let canonical_effort = match provider {
         Provider::Claude => "--effort",
         Provider::Omp => "--thinking",
-        Provider::Antigravity | Provider::Muse => {
-            acp.map_or("--reasoning-effort", |acp| acp.effort_option)
-        }
-        Provider::Codex => return,
+        provider if provider.is_acp() => acp.map_or("--reasoning-effort", |acp| acp.effort_option),
+        _ => return,
     };
     let is_stripped_flag = |flag: &str| match provider {
         Provider::Claude => matches!(flag, "--model" | "--effort"),
         Provider::Omp => matches!(flag, "--model" | "--thinking"),
-        Provider::Antigravity | Provider::Muse => {
+        provider if provider.is_acp() => {
             flag == "--model"
                 || flag == canonical_effort
-                || matches!(flag, "--reasoning-effort" | "--effort")
+                || matches!(flag, "--reasoning-effort" | "--effort" | "--thinking")
         }
-        Provider::Codex => false,
+        _ => false,
     };
     let takes_separate_value = |flag: &str| {
         provider.is_value_option(flag)

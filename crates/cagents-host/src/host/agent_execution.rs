@@ -2504,10 +2504,8 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
             Provider::Claude => "--permission-mode",
             Provider::Omp => "--approval-mode",
             Provider::Codex => "--ask-for-approval",
-            // Muse's own until it names its modes as an ACP agent.
-            Provider::Antigravity | Provider::Muse => {
-                acp.map_or("--approval-mode", |acp| acp.mode_option)
-            }
+            provider if provider.is_acp() => acp.map_or("--approval-mode", |acp| acp.mode_option),
+            _ => "--approval-mode",
         };
         let mode = acp.map_or(mode.as_str(), |acp| acp.own_mode(mode));
         // A Codex mode may name its sandbox after its approval policy.
@@ -2526,7 +2524,7 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
         arguments.extend(match spec.provider {
             Provider::Claude => ["--effort".into(), effort.clone()],
             Provider::Omp => ["--thinking".into(), effort.clone()],
-            Provider::Antigravity | Provider::Muse => [
+            provider if provider.is_acp() => [
                 acp.map_or("--reasoning-effort", |acp| acp.effort_option)
                     .into(),
                 effort.clone(),
@@ -2538,6 +2536,7 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
                     crate::chat::protocol::codex::REASONING_EFFORT_KEY
                 ),
             ],
+            _ => ["--effort".into(), effort.clone()],
         });
     }
     arguments

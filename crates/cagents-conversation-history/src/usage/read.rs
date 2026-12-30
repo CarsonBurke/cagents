@@ -237,8 +237,8 @@ impl Parser {
                 session: finder("\"session\""),
                 parent: omp_parent(path),
             },
-            // They keep no transcript with figures in it.
-            Provider::Antigravity | Provider::Muse => return None,
+            // ACP providers keep no transcript with figures in it.
+            _ => return None,
         })
     }
 

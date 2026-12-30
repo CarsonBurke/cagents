@@ -347,7 +347,7 @@ fn settle(
             account: &chat.account,
             directory: &chat.launch.recipe.working_directory,
             model: &chat.model,
-            counted: !matches!(provider, Provider::Antigravity | Provider::Muse),
+            counted: !provider.is_acp(),
             since: first.then(|| Live {
                 at_ms: chat.seen.at_ms - SETTLING_MS,
                 ..Live::default()

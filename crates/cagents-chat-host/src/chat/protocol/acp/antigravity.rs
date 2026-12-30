@@ -28,6 +28,8 @@ use std::{
 pub static PROFILE: Profile = Profile {
     provider: Provider::Antigravity,
     label: "Antigravity",
+    acp_program: None,
+    acp_args: &["acp", "--disable-telemetry"],
     launch,
     max_image_bytes: chat::ACP_MAX_IMAGE_BYTES,
     modes: crate::agent::ANTIGRAVITY_MODES,
@@ -57,13 +59,20 @@ pub static PROFILE: Profile = Profile {
     // As recorded from 1.5.30: the agent reads the `SKILL.md` of every
     // `/name` a message names, wherever it is, the first and the rest alike.
     skill_reach: chat::SkillReach::Anywhere,
+    tracks_timers: true,
+    prefer_loaded_model: false,
+    logs: None,
 };
 
 /// What `agy acp` takes as `agy` does, with a value.
 const CARRIED_VALUES: &[&str] = &["--add-dir", "--agent", "--log-file"];
 fn launch(launch: &Launch) -> Result<Startup, String> {
     let mut settings = Settings::default();
-    let mut arguments = vec!["acp".to_owned(), "--disable-telemetry".to_owned()];
+    let mut arguments: Vec<String> = PROFILE
+        .acp_args
+        .iter()
+        .map(|&argument| argument.to_owned())
+        .collect();
     let mut bypass = false;
     if let Some(home) = selected_home(&launch.recipe.arguments)? {
         arguments.extend([
@@ -138,7 +147,7 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
         }
     }
     Ok(Startup {
-        program: launch.recipe.program.clone(),
+        program: PROFILE.resolve_program(&launch.recipe),
         arguments,
         settings,
         bypass,

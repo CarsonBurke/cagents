@@ -38,10 +38,14 @@ set -eu
 require_fixture_home HOME
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 fixture=${here%/bin}
-case ${0##*/} in
-    muse-upstream) shape=muse ;;
-    *) shape=agy ;;
-esac
+if [ -n "${FAKE_ACP_SHAPE:-}" ]; then
+    shape=$FAKE_ACP_SHAPE
+else
+    case ${0##*/} in
+        muse|muse-upstream) shape=muse ;;
+        *) shape=agy ;;
+    esac
+fi
 export FAKE_ACP_SHAPE=$shape
 export FAKE_ACP_STATE="${FAKE_ACP_STATE:-$fixture/acp/$shape}"
 export FAKE_ACP_LOG="${FAKE_ACP_LOG:-$FAKE_ACP_STATE/frames.log}"

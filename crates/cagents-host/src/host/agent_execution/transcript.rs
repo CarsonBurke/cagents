@@ -1112,9 +1112,10 @@ fn saved_path(launch: &Launch) -> Result<PathBuf, String> {
         Provider::Codex => crate::agent::codex_rollout(&root, id)
             .or_else(|error| crate::agent::codex_archived_rollout(&root, id).map_err(|_| error)),
         Provider::Omp => Err("Reading an Omp conversation is not supported yet".into()),
-        Provider::Antigravity | Provider::Muse => {
+        provider if provider.is_acp() => {
             Err("This provider's history is read from its event log".into())
         }
+        _ => Err("Reading this provider's conversation is not supported yet".into()),
     }
 }
 
@@ -1279,7 +1280,7 @@ impl Source {
             let entries = self.read_claude(|history| page(history, query, &recognize))?;
             return Ok((at, entries));
         }
-        if matches!(self.launch.provider, Provider::Antigravity | Provider::Muse) {
+        if self.launch.provider.is_acp() {
             return self.acp_page(query, recognize);
         }
         let rollout = Rollout::open(&self.path()?)?;

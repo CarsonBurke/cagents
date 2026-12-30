@@ -955,7 +955,7 @@ pub enum ProviderMetadata {
     Codex {
         idle_policy: Option<codex::IdleResumePolicy>,
     },
-    Antigravity {
+    Acp {
         transcript_home: Option<AntigravityTranscriptHome>,
         startup_policy: Option<acp::antigravity::StartupPermissionPolicy>,
         login_version: Option<String>,
@@ -984,7 +984,7 @@ impl ProviderMetadata {
 
     pub fn antigravity_transcript_home(&self) -> Option<AntigravityTranscriptHome> {
         match self {
-            Self::Antigravity {
+            Self::Acp {
                 transcript_home, ..
             } => transcript_home.clone(),
             _ => None,
@@ -993,14 +993,14 @@ impl ProviderMetadata {
 
     pub fn antigravity_startup_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
         match self {
-            Self::Antigravity { startup_policy, .. } => startup_policy.clone(),
+            Self::Acp { startup_policy, .. } => startup_policy.clone(),
             _ => None,
         }
     }
 
     fn into_prepared_acp(self) -> Option<acp::Prepared> {
         match self {
-            Self::Antigravity { prepared, .. } => prepared,
+            Self::Acp { prepared, .. } => prepared,
             _ => None,
         }
     }
@@ -1014,14 +1014,14 @@ impl ProviderMetadata {
 
     pub fn antigravity_login_version(&self) -> Option<&str> {
         match self {
-            Self::Antigravity { login_version, .. } => login_version.as_deref(),
+            Self::Acp { login_version, .. } => login_version.as_deref(),
             _ => None,
         }
     }
 
     pub fn into_antigravity_login_version(self) -> Option<String> {
         match self {
-            Self::Antigravity { login_version, .. } => login_version,
+            Self::Acp { login_version, .. } => login_version,
             _ => None,
         }
     }
@@ -1046,11 +1046,15 @@ impl Prepared {
         let claude = metadata.prepared_claude_identity();
         let omp_mode = metadata.omp_approval_mode();
         let acp = metadata.into_prepared_acp();
-        let complete = match launch.provider {
-            Provider::Claude => claude.is_some(),
-            Provider::Antigravity | Provider::Muse => acp.is_some(),
-            Provider::Omp => true,
-            Provider::Codex => false,
+        let complete = if launch.provider.is_acp() {
+            acp.is_some()
+        } else {
+            match launch.provider {
+                Provider::Claude => claude.is_some(),
+                Provider::Omp => true,
+                Provider::Codex => false,
+                _ => false,
+            }
         };
         if !complete {
             return Err(format!(
@@ -1084,14 +1088,16 @@ pub(crate) fn create_prepared(
         claude,
         acp,
     } = prepared;
+    if launch.provider.is_acp() {
+        return acp::create_prepared(
+            &launch,
+            acp.ok_or("Retained ACP actor launch lacks what was prepared for it")?,
+        );
+    }
     match launch.provider {
         Provider::Claude => claude::create_prepared(
             &launch,
             claude.ok_or("Retained Claude actor launch lacks prepared identity")?,
-        ),
-        Provider::Antigravity | Provider::Muse => acp::create_prepared(
-            &launch,
-            acp.ok_or("Retained ACP actor launch lacks what was prepared for it")?,
         ),
         // Its command line says all that was decided. Its settings, which may
         // have changed since, are not asked again.
@@ -1100,6 +1106,10 @@ pub(crate) fn create_prepared(
             "Codex uses the Unix WebSocket native holder rather than the JsonLines retained actor"
                 .into(),
         ),
+        provider => Err(format!(
+            "{} has no retained actor to start",
+            provider.label()
+        )),
     }
 }
 
@@ -1759,8 +1769,10 @@ fn create_chat(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), Strin
         Provider::Omp => omp::create(launch),
         Provider::Claude => claude::create(launch),
         Provider::Codex => codex::create(launch),
-        Provider::Antigravity => acp::create(&acp::antigravity::PROFILE, launch),
-        Provider::Muse => acp::muse::create(launch, true),
+        provider => match acp::profile(provider) {
+            Some(profile) => acp::create(profile, launch),
+            None => Err(provider.native_chat_refusal()),
+        },
     }
 }
 
@@ -1770,18 +1782,20 @@ fn create_chat(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), Strin
 pub fn create_for_terminal_handoff(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
-    if launch.provider != crate::agent::Provider::Muse {
-        let pinned_launch = pin_unreported_antigravity_terminal_mode(launch);
-        // The live terminal's mode is newer than any the chat saved.
-        return create_for_start_following(pinned_launch.as_ref().unwrap_or(launch), false);
+    if launch.provider == crate::agent::Provider::Muse
+        && let Some(profile) = acp::profile(launch.provider)
+    {
+        let (spec, adapter) = acp::create_with_loaded_model_preference(profile, launch, false)
+            .map_err(SetupError::Invalid)
+            .map(|created| pinned(launch, created))?;
+        if spec.program != launch.recipe.program {
+            return Err("Switching to chat would bypass the Muse launcher. Its approval and sandbox options cannot be verified. Resume this conversation directly with muse-upstream and the options you want, then switch to chat.".into());
+        }
+        return Ok((spec, adapter));
     }
-    let (spec, adapter) = acp::muse::create(launch, false)
-        .map_err(SetupError::Invalid)
-        .map(|created| pinned(launch, created))?;
-    if spec.program != launch.recipe.program {
-        return Err("Switching to chat would bypass the Muse launcher. Its approval and sandbox options cannot be verified. Resume this conversation directly with muse-upstream and the options you want, then switch to chat.".into());
-    }
-    Ok((spec, adapter))
+    let pinned_launch = pin_unreported_antigravity_terminal_mode(launch);
+    // The live terminal's mode is newer than any the chat saved.
+    create_for_start_following(pinned_launch.as_ref().unwrap_or(launch), false)
 }
 
 fn pin_unreported_antigravity_terminal_mode(launch: &Launch) -> Option<Launch> {
@@ -2017,6 +2031,10 @@ pub fn align_resume_identity(launch: &mut Launch) -> Result<(), String> {
     let Some(id) = launch.session_id.clone() else {
         return Ok(());
     };
+    if launch.provider.is_acp() {
+        acp::align_resume_identity(launch.provider, &mut launch.recipe.arguments, id);
+        return Ok(());
+    }
     match launch.provider {
         crate::agent::Provider::Claude => {
             claude::align_resume_identity(&mut launch.recipe.arguments, &id)
@@ -2025,10 +2043,7 @@ pub fn align_resume_identity(launch: &mut Launch) -> Result<(), String> {
             codex::align_resume_identity(&mut launch.recipe.arguments, &id)
         }
         crate::agent::Provider::Omp => Ok(()),
-        provider @ (crate::agent::Provider::Antigravity | crate::agent::Provider::Muse) => {
-            acp::align_resume_identity(provider, &mut launch.recipe.arguments, id);
-            Ok(())
-        }
+        _ => Ok(()),
     }
 }
 

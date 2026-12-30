@@ -2526,21 +2526,7 @@ fn terminal_conversation_root(
     recipe: &crate::model::LaunchRecipe,
 ) -> Option<PathBuf> {
     let mut with_ambient = recipe.clone();
-    let ambient: &[&str] = match provider {
-        crate::agent::Provider::Codex => &["HOME", "CODEX_HOME"],
-        crate::agent::Provider::Claude => &["HOME", "CLAUDE_CONFIG_DIR"],
-        crate::agent::Provider::Omp => &[
-            "HOME",
-            "PI_CONFIG_DIR",
-            "PI_CODING_AGENT_DIR",
-            "OMP_PROFILE",
-            "PI_PROFILE",
-            "XDG_DATA_HOME",
-        ],
-        crate::agent::Provider::Muse => &["HOME", "XDG_DATA_HOME"],
-        crate::agent::Provider::Antigravity => &["HOME"],
-    };
-    for &name in ambient {
+    for &name in provider.ambient_root_env_vars() {
         if !with_ambient.environment.contains_key(name)
             && !with_ambient.unset_environment.contains(name)
             && let Ok(value) = std::env::var(name)

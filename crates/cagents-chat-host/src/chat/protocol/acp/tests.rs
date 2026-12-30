@@ -12524,3 +12524,139 @@ fn a_restored_antigravity_conversation_keeps_when_it_was_last_active() {
         );
     }
 }
+
+#[test]
+fn profile_registry_and_adapter_provider_follow_profile_metadata() {
+    use crate::agent::Provider;
+
+    assert!(profile(Provider::Antigravity).is_some_and(|p| p.provider == Provider::Antigravity));
+    assert!(profile(Provider::Muse).is_some_and(|p| p.provider == Provider::Muse));
+    for non_acp in [Provider::Claude, Provider::Codex, Provider::Omp] {
+        assert!(profile(non_acp).is_none(), "{non_acp:?}");
+    }
+
+    // Adapter::provider returns `profile.provider`, never inferring from `profile.label`.
+    static CUSTOM_MUSE_PROFILE: Profile = Profile {
+        provider: Provider::Muse,
+        label: "Custom ACP Label",
+        acp_program: Some("custom-acp"),
+        ..TEST_PROFILE_INIT
+    };
+    let (_, adapter) = create(&CUSTOM_MUSE_PROFILE, &launch(&[], None)).unwrap();
+    assert_eq!(adapter.provider(), Some(Provider::Muse));
+    assert!(matches!(
+        adapter.provider_metadata(),
+        crate::chat::protocol::ProviderMetadata::Acp { .. }
+    ));
+
+    // Separate ACP binary resolution works through Profile::resolve_program.
+    let mut muse_launch = launch(&[], None);
+    muse_launch.recipe.program = "muse".into();
+    assert_eq!(
+        CUSTOM_MUSE_PROFILE.resolve_program(&muse_launch.recipe),
+        "custom-acp"
+    );
+}
+
+#[test]
+fn set_model_refreshes_dynamically_added_and_removed_effort_config_option() {
+    let (_, mut acp) = create(&TEST_PROFILE, &launch(&[], None)).unwrap();
+    let init = acp.initialize().unwrap();
+    let open = acp
+        .receive(reply(only_write(&init), agy_initialize()))
+        .unwrap();
+    // Session opens on a model with no reasoning configOption (OpenCode shape).
+    let open_reply = json!({
+        "sessionId": "session-dynamic-effort",
+        "configOptions": [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "opencode/basic",
+             "options": [
+                 {"value": "opencode/basic", "name": "Basic"},
+                 {"value": "openai/gpt-5", "name": "GPT-5"}
+             ]},
+            {"id": "mode", "category": "mode", "type": "select", "currentValue": "build",
+             "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}
+        ]
+    });
+    acp.receive(reply(only_write(&open), open_reply)).unwrap();
+
+    // Switching to GPT-5 with desired effort "high": agent reply dynamically adds `id: "effort"`.
+    let set_model = acp
+        .command(Command::SetModel {
+            model: "openai/gpt-5".into(),
+            reasoning: Some("high".into()),
+        })
+        .unwrap();
+    let model_frame = only_write(&set_model);
+    assert_eq!(model_frame["method"], "session/set_config_option");
+    assert_eq!(model_frame["params"]["configId"], "model");
+    assert_eq!(model_frame["params"]["value"], "openai/gpt-5");
+
+    let with_effort = json!({
+        "configOptions": [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "openai/gpt-5",
+             "options": [
+                 {"value": "opencode/basic", "name": "Basic"},
+                 {"value": "openai/gpt-5", "name": "GPT-5"}
+             ]},
+            {"id": "effort", "category": "thought_level", "type": "select", "currentValue": "minimal",
+             "options": [
+                 {"value": "minimal", "name": "Minimal"},
+                 {"value": "high", "name": "High"}
+             ]},
+            {"id": "mode", "category": "mode", "type": "select", "currentValue": "build",
+             "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}
+        ]
+    });
+    let follow = acp.receive(reply(model_frame, with_effort)).unwrap();
+    // Adapter immediately chains `session/set_config_option` targeting the newly-advertised `effort` id.
+    let effort_frame = only_write(&follow);
+    assert_eq!(effort_frame["method"], "session/set_config_option");
+    assert_eq!(effort_frame["params"]["configId"], "effort");
+    assert_eq!(effort_frame["params"]["value"], "high");
+
+    let effort_applied = json!({
+        "configOptions": [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "openai/gpt-5",
+             "options": [
+                 {"value": "opencode/basic", "name": "Basic"},
+                 {"value": "openai/gpt-5", "name": "GPT-5"}
+             ]},
+            {"id": "effort", "category": "thought_level", "type": "select", "currentValue": "high",
+             "options": [
+                 {"value": "minimal", "name": "Minimal"},
+                 {"value": "high", "name": "High"}
+             ]},
+            {"id": "mode", "category": "mode", "type": "select", "currentValue": "build",
+             "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}
+        ]
+    });
+    let settled = acp.receive(reply(effort_frame, effort_applied)).unwrap();
+    assert!(settled.events.iter().any(|event| matches!(
+        event,
+        Event::ActiveModel(Some(active)) if active.id == "openai/gpt-5" && active.reasoning.as_deref() == Some("high")
+    )));
+
+    // A subsequent `config_option_update` removing `effort` clears reasoning.
+    let removed = acp
+        .receive(update(
+            "session-dynamic-effort",
+            json!({
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {"id": "model", "category": "model", "type": "select", "currentValue": "opencode/basic",
+                     "options": [
+                         {"value": "opencode/basic", "name": "Basic"},
+                         {"value": "openai/gpt-5", "name": "GPT-5"}
+                     ]},
+                    {"id": "mode", "category": "mode", "type": "select", "currentValue": "build",
+                     "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}
+                ]
+            }),
+        ))
+        .unwrap();
+    assert!(removed.events.iter().any(|event| matches!(
+        event,
+        Event::ActiveModel(Some(active)) if active.id == "opencode/basic" && active.reasoning.is_none()
+    )));
+}
