@@ -85,6 +85,27 @@ fn link(device: impl FnOnce(File, File) + Send + 'static) -> Link {
     }
 }
 
+/// A device of any version: after its greeting, `answer` says what it says to
+/// each frame.
+fn answering(mut answer: impl FnMut(&Frame, &mut Outbound) + Send + 'static) -> Link {
+    link(move |mut input, mut output| {
+        let mut outbound = Outbound::default();
+        outbound.push(Kind::Hello, 0, &hello());
+        let mut decoder = Decoder::default();
+        let mut buffer = [0; 4096];
+        loop {
+            outbound.flush(&mut output).unwrap();
+            match input.read(&mut buffer) {
+                Ok(count) if count > 0 => decoder.extend(&buffer[..count]),
+                _ => return,
+            }
+            while let Some(frame) = decoder.next().unwrap() {
+                answer(&frame, &mut outbound);
+            }
+        }
+    })
+}
+
 #[derive(Default)]
 struct AdmissionLog {
     down_rejections: usize,
@@ -277,6 +298,11 @@ fn settle(mut ending: Ending, transport: &Transport) -> (Ended, Vec<Waiting>) {
 
 fn round_trip(stream: &mut UnixStream, message: &[u8]) {
     stream.write_all(message).unwrap();
+    echoed(stream, message);
+}
+
+#[track_caller]
+fn echoed(stream: &mut UnixStream, message: &[u8]) {
     let mut reply = vec![0; message.len()];
     stream.read_exact(&mut reply).unwrap();
     assert_eq!(reply, message);
@@ -439,30 +465,120 @@ fn a_device_that_says_it_was_replaced_is_reached_by_another_session() {
         if session > 0 {
             return device(Arc::new(echo_daemon));
         }
-        link(|mut input, mut output| {
-            let mut outbound = Outbound::default();
-            outbound.push(Kind::Hello, 0, &hello());
-            let mut decoder = Decoder::default();
-            let mut buffer = [0; 4096];
-            loop {
-                outbound.flush(&mut output).unwrap();
-                match input.read(&mut buffer) {
-                    Ok(count) if count > 0 => decoder.extend(&buffer[..count]),
-                    _ => return,
-                }
-                while let Some(frame) = decoder.next().unwrap() {
-                    if frame.kind == Kind::Open {
-                        let refusal = Refusal::Stale.encode();
-                        outbound.push(Kind::Refused, frame.stream, &refusal);
-                        outbound.push(Kind::GoAway, 0, &[]);
-                    }
-                }
+        answering(|frame, outbound| {
+            if frame.kind == Kind::Open {
+                let refusal = Refusal::Stale.encode();
+                outbound.push(Kind::Refused, frame.stream, &refusal);
+                outbound.push(Kind::GoAway, 0, &[]);
             }
         })
     });
     let mut stream = bridge.connect();
     round_trip(&mut stream, b"reaches the new cagents");
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
+}
+
+/// A bridge to the device that `link` makes, and a connection that says
+/// `words`, as many as its socket holds before the session starts.
+fn spoken(words: &[u8], link: impl Fn() -> Link + Send + Sync + 'static) -> (Bridge, UnixStream) {
+    let (said, heard) = mpsc::channel();
+    let heard = Mutex::new(heard);
+    let bridge = Bridge::start(move |_| {
+        heard.lock().unwrap().recv().unwrap();
+        link()
+    });
+    let mut stream = bridge.connect();
+    stream.set_nonblocking(true).unwrap();
+    let held = stream.write(words).unwrap();
+    stream.set_nonblocking(false).unwrap();
+    said.send(()).unwrap();
+    stream.write_all(&words[held..]).unwrap();
+    (bridge, stream)
+}
+
+/// What a connection says first is with the device as soon as the request to
+/// open it. An older device passes that over and is sent it once it opened the
+/// stream, so its daemon is told the same.
+#[test]
+fn first_words_travel_with_the_request_to_open_the_stream() {
+    for takes_them in [true, false] {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let noted = heard.clone();
+        let (_bridge, mut stream) = spoken(b"greeting", move || {
+            let noted = noted.clone();
+            answering(move |frame, outbound| {
+                let told = &frame.payload[..];
+                match frame.kind {
+                    Kind::Open if takes_them => {
+                        let taken = (told.len() as u32).to_be_bytes();
+                        outbound.push(Kind::Opened, frame.stream, &taken);
+                        outbound.push(Kind::Data, frame.stream, told);
+                    }
+                    Kind::Open => outbound.push(Kind::Opened, frame.stream, &[]),
+                    Kind::Data => outbound.push(Kind::Data, frame.stream, told),
+                    _ => return,
+                }
+                noted.lock().unwrap().push((frame.kind, told.to_vec()));
+            })
+        });
+        let mut reply = [0; 8];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"greeting");
+        round_trip(&mut stream, b"request");
+
+        let mut expected = vec![(Kind::Open, b"greeting".to_vec())];
+        if !takes_them {
+            expected.push((Kind::Data, b"greeting".to_vec()));
+        }
+        expected.push((Kind::Data, b"request".to_vec()));
+        assert_eq!(*heard.lock().unwrap(), expected);
+    }
+}
+
+/// The device may take only some of what came with the request. The rest
+/// follows like everything said later.
+#[test]
+fn first_words_longer_than_a_frame_arrive_whole() {
+    let words = (0..100_000_u64)
+        .map(|index| ((index * index) >> 9) as u8)
+        .collect::<Vec<_>>();
+    let takes_half = || {
+        answering(|frame, outbound| match frame.kind {
+            Kind::Open => {
+                assert!(!frame.payload.is_empty(), "nothing came along");
+                let taken = &frame.payload[..frame.payload.len() / 2];
+                let count = (taken.len() as u32).to_be_bytes();
+                outbound.push(Kind::Opened, frame.stream, &count);
+                outbound.push(Kind::Data, frame.stream, taken);
+            }
+            Kind::Data => outbound.push(Kind::Data, frame.stream, &frame.payload),
+            _ => {}
+        })
+    };
+    for (_bridge, mut stream) in [
+        spoken(&words, || device(Arc::new(echo_daemon))),
+        spoken(&words, takes_half),
+    ] {
+        let mut reply = vec![0; words.len()];
+        stream.read_exact(&mut reply).unwrap();
+        assert!(reply == words, "they came back changed");
+        round_trip(&mut stream, b"request");
+    }
+}
+
+/// Nobody has to speak first.
+#[test]
+fn a_connection_that_says_nothing_is_opened_all_the_same() {
+    let bridge = Bridge::start(|_| {
+        device(Arc::new(|| {
+            let (ours, mut daemon) = UnixStream::pair().unwrap();
+            daemon.write_all(b"welcome").unwrap();
+            Ok(ours)
+        }))
+    });
+    let mut reply = Vec::new();
+    bridge.connect().read_to_end(&mut reply).unwrap();
+    assert_eq!(reply, b"welcome");
 }
 
 /// All that a device says after its greeting reaches the window packed, and
@@ -617,14 +733,7 @@ fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
         let mut session = Session::with_link(spawn_link(command).unwrap()).unwrap();
         let (socket, _client) = UnixStream::pair().unwrap();
         let status = Arc::new(StreamStatus::new(None, false, CarrierDiagnostics::Ssh));
-        session.open(
-            1,
-            Waiting {
-                socket,
-                status: status.clone(),
-                retried: false,
-            },
-        );
+        session.open(1, Waiting::new(socket, status.clone()));
         let deadline = Instant::now() + Duration::from_secs(5);
         while status.reached().is_none() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
@@ -661,14 +770,7 @@ fn ssh_that_exits_before_login_is_unreachable() {
     let mut session = Session::with_link(spawn_link(command).unwrap()).unwrap();
     let (socket, _client) = UnixStream::pair().unwrap();
     let status = Arc::new(StreamStatus::new(None, false, CarrierDiagnostics::Ssh));
-    session.open(
-        1,
-        Waiting {
-            socket,
-            status: status.clone(),
-            retried: false,
-        },
-    );
+    session.open(1, Waiting::new(socket, status.clone()));
     settle(session.end(), &transport);
     assert_eq!(status.reached(), None);
     assert!(
@@ -701,14 +803,7 @@ fn a_dial_that_finds_the_device_down_records_it_and_a_greeting_clears_it() {
         );
         let (socket, _client) = UnixStream::pair().unwrap();
         let status = Arc::new(StreamStatus::new(None, false, CarrierDiagnostics::Ssh));
-        session.open(
-            1,
-            Waiting {
-                socket,
-                status: status.clone(),
-                retried: false,
-            },
-        );
+        session.open(1, Waiting::new(socket, status.clone()));
         settle(session.end(), &transport);
         assert!(destination().begin_dial().is_ok(), "the dial let go");
     };
@@ -1446,6 +1541,7 @@ fn a_connection_waits_for_another_process_dial() {
         Ok(device(Arc::new(echo_daemon)))
     });
     let mut client = bridge.connect();
+    client.write_all(b"during the dial").unwrap();
     thread::sleep(Duration::from_millis(500));
     assert_eq!(
         bridge.sessions.load(Ordering::SeqCst),
@@ -1453,7 +1549,7 @@ fn a_connection_waits_for_another_process_dial() {
         "waits on the dial"
     );
     drop(dial);
-    round_trip(&mut client, b"after the dial");
+    echoed(&mut client, b"during the dial");
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
     // No master listened, so the window that dialled next leads one.
     assert!(matches!(
@@ -1473,7 +1569,7 @@ fn a_connection_that_waited_on_a_failed_dial_fails_with_it() {
         Ok(device(Arc::new(echo_daemon)))
     });
     let mut client = bridge.connect();
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(FIRST_WORDS + Duration::from_millis(500));
     let reason = "connect to host fixture port 22: Connection timed out";
     let now = SystemTime::now();
     destination().record_down(reason, now, now).unwrap();
@@ -1489,6 +1585,36 @@ fn a_connection_that_waited_on_a_failed_dial_fails_with_it() {
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
 }
 
+/// A connection asks for a session only once it has spoken, but its wait began
+/// when it was accepted. It takes the verdict of a dial begun in between, too.
+#[test]
+fn a_connection_yet_to_speak_fails_with_a_dial_begun_since() {
+    let runtime = tempfile::tempdir().unwrap();
+    let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
+    // Keeps the connection waiting until the verdict is there.
+    let dial = destination().begin_dial().unwrap();
+    let bridge = Bridge::admitted_by(CarrierDiagnostics::Ssh, Some(destination()), false, |_| {
+        Ok(device(Arc::new(echo_daemon)))
+    });
+    let mut client = bridge.connect();
+    // Often enough to see it accepted before `FIRST_WORDS` are over.
+    while bridge.transport.newest_stream().is_none() {
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread::sleep(FIRST_WORDS / 5);
+    let now = SystemTime::now();
+    destination()
+        .record_down(
+            "connect to host fixture port 22: Connection timed out",
+            now,
+            now,
+        )
+        .unwrap();
+    drop(dial);
+    assert_ends(&mut client);
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 0, "no second dial");
+}
+
 /// An explicit connection made while an older dial was under way, as just
 /// after the network came back, tries for itself when that dial fails.
 #[test]
@@ -1502,6 +1628,7 @@ fn an_explicit_connection_tries_after_a_dial_begun_before_it() {
         Ok(device(Arc::new(echo_daemon)))
     });
     let mut client = bridge.connect();
+    client.write_all(b"during the older dial").unwrap();
     thread::sleep(Duration::from_millis(500));
     destination()
         .record_down(
@@ -1511,7 +1638,7 @@ fn an_explicit_connection_tries_after_a_dial_begun_before_it() {
         )
         .unwrap();
     drop(dial);
-    round_trip(&mut client, b"after the older dial");
+    echoed(&mut client, b"during the older dial");
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
 }
 
@@ -2138,11 +2265,10 @@ fn a_device_speaking_another_version_is_left_to_a_stream_per_connection() {
     let (_client, socket) = UnixStream::pair().unwrap();
     session.open(
         1,
-        Waiting {
+        Waiting::new(
             socket,
-            status: transport.begin_stream(None, false, CarrierDiagnostics::Ssh),
-            retried: false,
-        },
+            transport.begin_stream(None, false, CarrierDiagnostics::Ssh),
+        ),
     );
     let mut read = Err(io::ErrorKind::WouldBlock.into());
     for _ in 0..100 {
@@ -2526,6 +2652,66 @@ fn a_window_without_streams_may_be_silent() {
     window.pass(WINDOW_GONE * 2);
     let daemon = window.open(2);
     assert!(window.relays(&daemon));
+}
+
+/// The daemon reads the words that came with the request before all others,
+/// and the window learns that they are there and gets their room back.
+#[test]
+fn a_daemon_is_given_what_came_with_the_request() {
+    let mut window = Attended::start();
+    window.say(Kind::Open, 1, b"greeting, ");
+    let mut said = std::iter::from_fn(|| window.frame())
+        .skip_while(|frame| frame.kind != Kind::Opened)
+        .map(|frame| (frame.kind, frame.payload));
+    let ten = 10_u32.to_be_bytes().to_vec();
+    assert_eq!(said.next(), Some((Kind::Opened, ten.clone())));
+    assert_eq!(said.next(), Some((Kind::Credit, ten)));
+    drop(said);
+    let mut daemon = window.daemons.recv().unwrap();
+    window.say(Kind::Data, 1, b"request");
+    let mut received = [0; 17];
+    daemon.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"greeting, request");
+}
+
+/// What a window goes on to say while the daemon is being connected to isn't
+/// lost, nor is that it has nothing more to say.
+#[test]
+fn a_daemon_is_given_what_was_said_while_it_was_connected_to() {
+    let mut window = Attended::start();
+    let mut at_once = Outbound::default();
+    at_once.push(Kind::Open, 1, b"greeting, ");
+    at_once.push(Kind::Data, 1, b"request");
+    at_once.push(Kind::Eof, 1, &[]);
+    window
+        .window
+        .write_all(at_once.bytes.make_contiguous())
+        .unwrap();
+    let mut said = std::iter::from_fn(|| window.frame())
+        .skip_while(|frame| frame.kind != Kind::Opened)
+        .map(|frame| (frame.kind, frame.payload));
+    let count = |bytes: u32| bytes.to_be_bytes().to_vec();
+    assert_eq!(said.next(), Some((Kind::Opened, count(10))));
+    assert_eq!(said.next(), Some((Kind::Credit, count(17))));
+    drop(said);
+    let mut received = Vec::new();
+    let mut daemon = window.daemons.recv().unwrap();
+    daemon.read_to_end(&mut received).unwrap();
+    assert_eq!(received, b"greeting, request");
+}
+
+/// A window that went on to another session says there what it had said here.
+#[test]
+fn no_daemon_is_told_what_came_with_a_request_that_was_given_up() {
+    let mut window = Attended::start();
+    let mut both = Outbound::default();
+    both.push(Kind::Open, 1, b"greeting");
+    both.push(Kind::Close, 1, &[0]);
+    window
+        .window
+        .write_all(both.bytes.make_contiguous())
+        .unwrap();
+    assert_ends(&mut window.daemons.recv().unwrap());
 }
 
 /// The longest silence of a window that comes back: a ping just before the
