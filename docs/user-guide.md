@@ -2148,9 +2148,9 @@ told whether that folder is a worktree or the project's main checkout, and which
 its files are on. For a command, the folder is the one it runs in. Where that isn't
 certain, as when the command goes to a folder it doesn't write out in full, the run is
 told so and that it can be the project's main checkout. A folder in `git -C` is given
-too. A file changed after the agent read it isn't read again before the allowed command
-runs. It isn't given what was said there, so it doesn't know what you
-ruled out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s
+too, and so is the main checkout when the command names a path in it. A file changed
+after the agent read it isn't read again before the allowed command runs. It isn't
+given what was said there, so it doesn't know what you ruled out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s
 prompt tells it when to; say so in your own if you want that. The command doesn't work
 in Codex's **Read only** mode. A request that Codex marks as one a person has to decide is
 always left for you, as is a Codex request of a kind cagents doesn't know, and one that
