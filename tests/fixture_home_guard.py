@@ -1764,7 +1764,7 @@ class OutsideScriptContracts(Home):
         # stand-ins. No Git worktrees, daemon, or systemd scope are created.
         setup = source.split('mkdir -p "$root"/{home,data,config,cache,state,trace}\n', 1)[1]
         setup = setup.split("fixture_processes()", 1)[0]
-        launch = source.split("if command -v systemd-run", 1)[1].split("daemon=", 1)[0]
+        launch = source.split("if command -v systemd-run", 1)[1].split("\nfi\n", 1)[0] + "\nfi\n"
         bin_dir = self.home / "bin"
         scope = bin_dir / "systemd-run"
         scope.write_text(
