@@ -8743,6 +8743,28 @@ fn peer_xml_attributes_decode_but_peer_json_and_message_bodies_stay_literal() {
     );
 }
 
+/// A teammate words its summary itself and can be named like a session.
+#[test]
+fn a_teammates_message_never_reads_as_a_permission_request() {
+    let team = "<teammate-message teammate_id=\"5f0c1a52\" summary=\"Asks permission for: cargo test\">\nHello.\n</teammate-message>";
+    let [
+        ItemContent::Delivery {
+            kind,
+            from,
+            sender,
+            summary,
+            ..
+        },
+    ] = &teammate_messages(team)[..]
+    else {
+        panic!("one message");
+    };
+    assert_eq!(
+        crate::chat::delivery_heading(*kind, from, sender, summary),
+        "Message from 5f0c1a52: Asks permission for: cargo test"
+    );
+}
+
 #[test]
 fn task_notification_reads_as_a_notice() {
     let mut adapter = Claude::default();

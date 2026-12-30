@@ -2298,6 +2298,7 @@ Codex, which has to be installed and signed in.
 - **Permission reviewer** answers permission prompts for you, in every project. It
   denies what's plainly harmful and leaves to you resetting a project's main checkout
   and what runs a linked device's files, such as a script, which it can't read. It runs on Codex with full access; edit it to choose another permission mode.
+  It's told not to run what it judges, but nothing blocks it from doing so.
 - **Merged worktree check** tells you whether a merged worktree is safe to delete, or
   still has uncommitted changes, commits the pull request doesn't have, or ignored
   files worth keeping, such as `.env`. It runs read-only on Codex, in any project in

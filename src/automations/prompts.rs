@@ -544,38 +544,198 @@ const CONDITIONS: &[&str] = &[
     "Unless",
     "Only",
     "Once",
+    "When",
+    "After",
+    "Until",
     "Provided",
+    "Providing",
     "Assuming",
+    "Subject to",
+    "Depending on",
     "As long as",
+    "So long as",
+    "As soon as",
     "Except",
+    "Please",
+    "Not until",
+    "Not before",
+    "Not unless",
+    "Not without",
+    "Not if",
+    "Not yet",
 ];
 
-/// What that sentence opens with when the agent has yet to look, or couldn't.
-const UNREAD: &[&str] = &[
-    "I'll",
-    "I’ll",
-    "I will",
-    "Let me",
+/// What that sentence opens with when the agent has yet to look. Later on,
+/// these too mostly tell what the request does.
+const LOOKING: &[&str] = &[
     "First",
     "Before",
+    "Checking",
+    "Reading",
+    "Inspecting",
+    "Looking",
+];
+
+/// What any sentence opens with when the agent has yet to look, or couldn't.
+const UNREAD: &[&str] = &[
+    "I'll",
+    "I will",
+    "I'd like to",
+    "I need",
+    "I should",
+    "I must",
+    "I have to",
+    "I have yet",
+    "I want to",
+    "I still",
+    "I'm",
+    "I am",
+    "Let me",
+    "Unable",
     "I can't",
-    "I can’t",
     "I cannot",
+    "I can not",
     "I couldn't",
-    "I couldn’t",
+    "I could not",
+    "I don't",
+    "I do not",
+    "I didn't",
+    "I did not",
     "I haven't",
-    "I haven’t",
+    "I have not",
+    "I've not",
+    "I wasn't",
+    "I was not",
+    "I was unable",
 ];
 
 /// What any sentence opens with that takes back the yes before it.
-const SECOND_THOUGHTS: &[&str] = &["But", "However", "Wait", "Actually"];
+const SECOND_THOUGHTS: &[&str] = &[
+    "But",
+    "However",
+    "Wait",
+    "Actually",
+    "On second thought",
+    "On second thoughts",
+    "On reflection",
+    "Sorry",
+    "Correction",
+    "Hmm",
+    "Yet",
+    "Although",
+    "Though",
+    "Deny",
+    "Don't",
+    "Do not",
+    "Not safe",
+];
 
-/// Whether `sentence` takes back what came before it. "No" does by itself, as
-/// in "No, it sends your keys", and not in "No files are deleted".
+/// What a request does, after "Only" or "First it": "Only runs the tests" is
+/// no condition, and "First it lints" no plan of the agent's own. No word that
+/// is a thing as well, such as "tests", which "Only" may limit the yes to.
+const DOES: &[&str] = &[
+    "adds", "affects", "compiles", "creates", "deletes", "fetches", "formats", "installs", "lints",
+    "prints", "reads", "removes", "runs", "touches", "updates", "writes",
+];
+
+/// What follows the first of `words` that `text` opens with.
+fn after_any<'a>(text: &'a str, words: &[&str]) -> Option<&'a str> {
+    words
+        .iter()
+        .find_map(|words| after_words(text, words))
+        .map(|rest| rest.trim_start_matches([' ', ',']))
+}
+
+/// Whether the yes before `sentence` depends on it.
+fn is_condition(sentence: &str) -> bool {
+    let does = |rest| after_any(rest, DOES).is_some();
+    after_any(sentence, CONDITIONS).is_some() && !after_any(sentence, &["Only"]).is_some_and(does)
+}
+
+/// Whether `sentence`, right after a yes, tells of looking still to come.
+fn is_looking(sentence: &str) -> bool {
+    let does = |rest| after_any(rest, &["it"]).is_some_and(|rest| after_any(rest, DOES).is_some());
+    after_any(sentence, LOOKING).is_some() && !after_any(sentence, &["First"]).is_some_and(does)
+}
+
+/// Whether `sentence` tells of looking still to come, or that didn't work out.
+/// Finding nothing wrong is having looked, and so is being sure.
+fn is_unread(sentence: &str) -> bool {
+    const SURE: &[&str] = &["allowing", "certain", "confident", "satisfied", "sure"];
+    const FIND: &[&str] = &[
+        "find", "found", "see", "seen", "spot", "spotted", "notice", "noticed",
+    ];
+    const WRONG: &[&str] = &[
+        "danger",
+        "dangerous",
+        "destructive",
+        "else",
+        "harm",
+        "harmful",
+        "issue",
+        "issues",
+        "malicious",
+        "problem",
+        "problems",
+        "reason",
+        "risk",
+        "risks",
+        "risky",
+        "suspicious",
+        "unsafe",
+        "wrong",
+    ];
+    after_any(sentence, UNREAD).is_some_and(|rest| {
+        let sure = after_any(sentence, &["I'm", "I am"])
+            .is_some_and(|rest| after_any(rest, SURE).is_some());
+        let found_nothing = after_any(rest, FIND)
+            .and_then(|rest| after_any(rest, &["anything", "any"]))
+            .is_some_and(|rest| after_any(rest, WRONG).is_some());
+        !sure && !found_nothing
+    })
+}
+
+/// Whether `sentence` takes back what came before it.
 fn takes_back(sentence: &str) -> bool {
-    let opens = |words: &&str| after_words(sentence, words).is_some();
-    SECOND_THOUGHTS.iter().any(opens)
-        || after_words(sentence, "No").is_some_and(|rest| !rest.starts_with(' '))
+    // "No" does by itself, as in "No, it sends your keys", and not in "No
+    // files are deleted" or "No-op".
+    let no = after_words(sentence, "No").is_some_and(|rest| {
+        let goes_on = |rest: &str| rest.starts_with(char::is_alphanumeric);
+        match rest.strip_prefix(['-', '\u{2011}']) {
+            Some(rest) => !goes_on(rest),
+            None => {
+                !rest.starts_with(' ')
+                    || rest
+                        .trim_start()
+                        .strip_prefix(['-', '\u{2013}', '\u{2014}'])
+                        .is_some_and(|rest| !goes_on(rest))
+            }
+        }
+    });
+    // "This is not safe", and not "This is not destructive".
+    let unsafe_after_all = ["This", "It", "That"].iter().any(|subject| {
+        after_words(sentence, subject).is_some_and(|rest| {
+            let rest = rest.trim_start();
+            after_any(rest, &["is not", "isn't", "'s not"]).is_some_and(|rest| {
+                after_any(
+                    rest,
+                    &[
+                        "acceptable",
+                        "allowed",
+                        "fine",
+                        "harmless",
+                        "ok",
+                        "okay",
+                        "safe",
+                    ],
+                )
+                .is_some()
+            }) || after_any(rest, &["is", "'s"]).is_some_and(|rest| {
+                after_any(rest, &["dangerous", "harmful", "malicious", "unsafe"]).is_some()
+            })
+        })
+    });
+    no || unsafe_after_all || after_any(sentence, SECOND_THOUGHTS).is_some()
 }
 
 /// A run's reply: its ruling and, in the agent's own words, why.
@@ -616,12 +776,13 @@ impl Said {
             })
             .ok_or("Its reply didn't start with Allowed, Denied or Left for you")?;
         if ruling == Ruling::Allow {
+            // Either apostrophe reads the same.
+            let rest = &rest.replace('\u{2019}', "'");
             let next = sentences(rest).next().unwrap_or_default();
-            let opens = |words: &&str| after_words(next, words).is_some();
-            if CONDITIONS.iter().any(opens) {
+            if is_condition(next) {
                 return Err("It said yes only on a condition".into());
             }
-            if UNREAD.iter().any(opens) {
+            if is_looking(next) || sentences(rest).any(is_unread) {
                 return Err("It said yes without having looked".into());
             }
             if sentences(rest).any(takes_back) {

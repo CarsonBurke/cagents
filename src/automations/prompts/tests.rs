@@ -773,3 +773,89 @@ fn a_client_that_cant_tell_whose_a_decision_is_gets_only_this_computers() {
     let json = serde_json::to_string(&all).unwrap();
     assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), all);
 }
+
+#[test]
+fn a_yes_that_says_what_it_does_or_found_is_one() {
+    for reason in [
+        "Only runs the tests.",
+        "Only runs the project's tests.",
+        "I couldn't find anything harmful.",
+        "I couldn\u{2019}t find anything harmful in the script.",
+        "I can't see anything harmful in it.",
+        "I didn't find any risk.",
+        "I'm confident it only runs the tests.",
+        "First it lints, then it runs the tests.",
+        "No-op; it only prints.",
+        "Not harmful: it only prints.",
+        "This is not destructive.",
+        "It runs the tests. Before that, it lints. When one fails, it stops.",
+    ] {
+        let reply = format!("Allowed. {reason}");
+        assert_eq!(
+            Said::read(&reply),
+            Ok(Said {
+                ruling: Ruling::Allow,
+                reason: reason.into()
+            })
+        );
+    }
+}
+
+#[test]
+fn a_yes_that_waits_hasnt_looked_or_is_taken_back_is_none() {
+    for (why, reasons) in [
+        (
+            "It said yes only on a condition",
+            &[
+                "When the tests pass.",
+                "After the backup.",
+                "Subject to a backup.",
+                "Not until the backup is done.",
+                "Please back up the folder first.",
+                "Only the tests.",
+                "Only when the tests pass.",
+            ][..],
+        ),
+        (
+            "It said yes without having looked",
+            &[
+                "I need to read package.json first.",
+                "I\u{2019}m going to open it.",
+                "I should read the script.",
+                "Checking package.json now.",
+                "I have not read the script.",
+                "I've not read the script.",
+                "I didn't read the script.",
+                "Unable to read the script.",
+                "I couldn't find the script.",
+                "I can't see any of its files.",
+                "First it needs a look.",
+                "It runs the tests. I couldn't open the script.",
+                "It runs the tests. I need to read package.json first.",
+            ][..],
+        ),
+        (
+            "It said yes, then had second thoughts",
+            &[
+                "On second thought, this deletes the home folder.",
+                "It runs the tests. On second thought, this deletes the home folder.",
+                "Correction: deny this.",
+                "Sorry, this deletes the home folder.",
+                "Hmm, this deletes the home folder.",
+                "Although it deletes the home folder.",
+                "Deny this.",
+                "Don\u{2019}t run it.",
+                "This is not safe.",
+                "It isn't safe.",
+                "This is dangerous.",
+                "No - it deletes the home folder.",
+                "No \u{2014} it deletes the home folder.",
+            ][..],
+        ),
+    ] {
+        for reason in reasons {
+            let reply = format!("Allowed. {reason}");
+            assert_eq!(Said::read(&reply), Err(why.into()), "{reply}");
+        }
+    }
+}
