@@ -1357,7 +1357,11 @@ mod tests {
         let mut window = crate::app::tests::Keyboard::new(&mut app);
         let switch = switch_id(card);
         window.focus(&switch);
-        window.press(cosmic::iced::keyboard::key::Named::Enter);
+        let (messages, _) = window.deliver(cosmic::iced::keyboard::key::Named::Enter);
+        for message in messages {
+            // Without the daemon's answer, which comes below.
+            drop(window.app.update(message));
+        }
         assert_eq!(window.app.bot_inspector.turning.get(&bot.id), Some(&true));
         assert_eq!(window.focused().as_ref(), Some(&switch));
         for result in [Err("Couldn't reach the daemon".into()), Ok(true)] {
