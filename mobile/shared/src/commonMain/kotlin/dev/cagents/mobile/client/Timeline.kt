@@ -76,7 +76,7 @@ sealed interface TimelineRow {
         /** What was done, as a group's line tells it; empty when no step was taken. */
         val summary: String,
         val glyph: StepGlyph,
-        /** From the message to the answer, in milliseconds. */
+        /** How long the agent worked, in milliseconds, as [timeWorked] has it. */
         val tookMs: Long?,
         val open: Boolean,
     ) : TimelineRow {
@@ -227,18 +227,37 @@ private fun fold(prompt: Item, exchange: List<TimelineRow>, mayGoOn: Boolean, he
     if (lines < 2) return null
     val steps = work.flatMap { it.steps }.filter { isStep(it.body) }
     val glyph = glyph(steps)
-    val began = prompt.at ?: prompt.startedAt
-    val ended = (exchange.getOrNull(answer) as? TimelineRow.Prose)?.takeIf { last >= 0 }?.item?.let { it.startedAt ?: it.at }
-        ?: work.maxOfOrNull { it.endedAt ?: Long.MIN_VALUE }?.takeIf { it != Long.MIN_VALUE }
+    val answered = (exchange.getOrNull(answer) as? TimelineRow.Prose)?.takeIf { last >= 0 }?.item
     val shown = folds.open(key, hide = work)
     val line = TimelineRow.Worked(
         prompt = prompt.id,
         summary = if (steps.isEmpty()) "" else summary(steps, glyph),
         glyph = glyph,
-        tookMs = if (began != null && ended != null) (ended - began).coerceAtLeast(0) else null,
+        tookMs = timeWorked(prompt, folded, answered),
         open = shown,
     )
     return listOf(line) + (if (shown) folded else folded.slice(first)) + exchange.subList(answer, exchange.size)
+}
+
+/**
+ * How long the agent worked on [folded], the rows between [prompt] and its [answer], as the desktop's `time_worked`
+ * has it: from the message to the answer, or to the last of the work where there is none, less each wait between an
+ * answer and what set the agent to work again. Null where a time that takes is missing.
+ */
+private fun timeWorked(prompt: Item, folded: List<TimelineRow>, answer: Item?): Long? {
+    var began = prompt.at ?: prompt.startedAt ?: return null
+    var worked = 0L
+    var stretch = folded
+    for (at in 1..folded.lastIndex) {
+        if (!folded[at].isDelivery || !folded[at - 1].isAnswer) continue
+        val ended = folded[at - 1].endedAt ?: return null
+        worked += (ended - began).coerceAtLeast(0)
+        // What was queued for the agent can be older than its last words.
+        began = maxOf(folded[at].items.single().let { it.startedAt ?: it.at } ?: return null, ended)
+        stretch = folded.subList(at, folded.size)
+    }
+    val ended = (if (answer != null) answer.startedAt ?: answer.at else stretch.mapNotNull { it.endedAt }.maxOrNull()) ?: return null
+    return worked + (ended - began).coerceAtLeast(0)
 }
 
 /** Where the words of the group that ends with the answer at [last] start. */
