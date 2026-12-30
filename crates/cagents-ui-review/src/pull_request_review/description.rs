@@ -438,7 +438,7 @@ impl State {
 
     /// Whether every section of the description shown is open, where it has
     /// any that fold.
-    pub(super) fn sections_open(&self) -> Option<bool> {
+    pub fn sections_open(&self) -> Option<bool> {
         let article = &self
             .description
             .as_ref()

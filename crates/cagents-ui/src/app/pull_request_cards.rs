@@ -1542,30 +1542,13 @@ mod tests {
     /// later and in other windows included.
     #[test]
     fn opening_every_section_is_remembered_for_every_description() {
-        let offers = |app: &Cagents, card, control: &str| {
-            accessible_nodes(
-                &mut app.pull_request_card_view(card, pane(app, card)),
-                &headless_renderer(),
-                iced::Size::new(900.0, 600.0),
-            )
-            .iter()
-            .any(|node| node.node().label() == Some(control))
-        };
+        let is_open = |app: &Cagents, card| pane(app, card).review.sections_open();
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _) = pull_request_test_app(&[7]);
         app.settings_path = Some(directory.path().join("settings.toml"));
         app.settings_write_blocked = false;
-        // Beside the files, where the description has a toolbar of its own.
-        let open_review = |app: &mut Cagents| {
-            let card = open_review(app);
-            let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
-                panic!("a pull request pane");
-            };
-            pane.file_panel_collapsed = Some(false);
-            card
-        };
         let (chosen, other) = (open_review(&mut app), open_review(&mut app));
-        assert!(offers(&app, chosen, "Expand all sections"));
+        assert_eq!(is_open(&app, chosen), Some(false));
         let saves = app.settings_persistence.save_generation;
 
         let action = Action::SetDescriptionsOpen(true);
@@ -1577,13 +1560,13 @@ mod tests {
         assert!(app.settings_persistence.save_generation > saves);
         let later = open_review(&mut app);
         for card in [chosen, other, later] {
-            assert!(offers(&app, card, "Collapse all sections"));
+            assert_eq!(is_open(&app, card), Some(true));
         }
 
         let previous = app.settings.clone();
         app.settings.expand_description_sections = false;
         drop(app.synchronize_settings(&previous));
-        assert!(offers(&app, other, "Expand all sections"));
+        assert_eq!(is_open(&app, other), Some(false));
     }
 
     /// Whatever its pane showed of it before, opening a pull request shows

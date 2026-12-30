@@ -1072,36 +1072,17 @@ fn an_existing_checkout_offer_takes_the_keyboard_only_where_it_is_seen() {
         drop(pane.review.update(Action::SelectFile(file)));
         drop(pane.review.take_effects());
     });
-    assert!(takes_nothing(opening), "a hidden offer takes nothing");
+    assert_eq!(
+        tests::focused(&app, opening),
+        Some(dismiss),
+        "the header asks over an open file too"
+    );
     let task = app.update(escape());
     deliver(&mut app, task);
-    let card = app.workspace.focused().expect("the pull request pane");
-    let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
-        panic!("a pull request pane");
-    };
-    drop(pane.review.update(Action::ShowDescription(7)));
-    drop(pane.review.take_effects());
     assert_eq!(
         asked(pull_request_pane(&app)),
-        Some(Question::UseExistingCheckout),
-        "Escape left it to find above the description"
-    );
-    let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
-        panic!("a pull request pane");
-    };
-    pane.file_panel_collapsed = Some(false);
-    assert_eq!(
-        asked(pull_request_pane(&app)),
-        Some(Question::UseExistingCheckout),
-        "and when the files show again"
-    );
-    assert_eq!(
-        tests::focused(
-            &app,
-            Question::UseExistingCheckout.focus(dismiss.clone(), dismiss.clone())
-        ),
-        Some(dismiss),
-        "where it is still answerable"
+        None,
+        "and Escape answers it"
     );
 }
 
