@@ -92,9 +92,6 @@ const FOLDER_STILL_PAUSED: &str = "Folder confirmed, but it's still off.";
 /// How many of an automation's newest lifecycle receipts are read to find
 /// why it was paused: enough to reach past the edits made since.
 const PAUSE_CAUSE_EVENTS: usize = 20;
-/// Narrower than this, the header's primary command is drawn as an icon so
-/// the header keeps one row.
-const COMPACT_HEADER_WIDTH: f32 = 440.0;
 /// The most of a pane's height that why a form wasn't saved takes from it.
 const REFUSAL_SHARE: f32 = 0.4;
 const SCHEDULES: [&str; 5] = [

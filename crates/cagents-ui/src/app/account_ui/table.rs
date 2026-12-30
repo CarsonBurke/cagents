@@ -569,15 +569,13 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
         crate::interaction::Watch::Leaving,
         leaving_focus(state),
     );
-    widget::scrollable(
-        crate::ui_controls::page_column(
-            sections,
-            width,
-            MAX_WIDTH,
-            crate::ui_controls::page_top(width),
-            space::XL,
-        ),
-    )
+    widget::scrollable(crate::ui_controls::page_column(
+        sections,
+        width,
+        MAX_WIDTH,
+        crate::ui_controls::page_top(width),
+        space::XL,
+    ))
     .id(scroll_id())
     .direction(iced::widget::scrollable::Direction::Vertical(
         design::scrollbar(),
