@@ -975,15 +975,16 @@ pub(super) fn session_json(member: &Member, now: u64) -> Value {
 
 /// A session's prompt cache at `now` as `--json` reports it.
 pub(super) fn cache_json(member: &Member, now: u64, detail: Detail) -> Value {
-    member.cache.as_ref().map_or(Value::Null, |cache| {
-        prompt_cache_json(cache, member.warmth(now), detail)
+    member.prompt_cache().map_or(Value::Null, |cache| {
+        prompt_cache_json(&cache, member.warmth(now), detail)
     })
 }
 
 /// A prompt cache as `--json` reports it: whether it is `cold`, when it
 /// likely expires in Unix seconds, the context in tokens a message would read
 /// again were it cold, and whether its lifetime was `reported` by the
-/// provider, `observed`, or `assumed` from the provider's documentation.
+/// provider, `observed`, `assumed` from the provider's documentation, or
+/// `guessed` where nothing says.
 pub(super) fn prompt_cache_json(cache: &PromptCache, warmth: Warmth, detail: Detail) -> Value {
     Fields::new(detail)
         .put("cold", warmth == Warmth::Cold)
@@ -995,6 +996,7 @@ pub(super) fn prompt_cache_json(cache: &PromptCache, warmth: Warmth, detail: Det
                 TtlBasis::Assumed => "assumed",
                 TtlBasis::Observed => "observed",
                 TtlBasis::Reported => "reported",
+                TtlBasis::Guessed => "guessed",
             },
         )
         .into_value()
@@ -1906,10 +1908,7 @@ enum Part {
 enum Rank {
     Directory,
     View,
-    // The listing is ordered by activity, so when a row last worked says
-    // less than that waking it would read its whole context again.
     Active,
-    Cache,
     Project,
 }
 
@@ -1961,7 +1960,7 @@ fn fitted(mut parts: Vec<Part>, room: usize) -> String {
             parts.retain(|part| !matches!(part, Part::Optional(given, _) if *given == rank));
         }
     };
-    for rank in [Rank::Directory, Rank::View, Rank::Active, Rank::Cache] {
+    for rank in [Rank::Directory, Rank::View, Rank::Active] {
         give_way(&mut parts, rank, readable);
     }
     give_way(&mut parts, Rank::Project, MIN_TITLE_WIDTH);
@@ -1986,6 +1985,14 @@ fn context_parts(
         (Some(path) != checkout).then(|| super::format::location(path, root))
     };
     let mut context = Vec::new();
+    // First, so that not even the narrowest row cuts it: whoever messages the
+    // session learns the cost nowhere else beforehand.
+    if let Some(tokens) = row.member.cold_context(now) {
+        context.push(Part::Kept(format!(
+            "cache cold ({} tokens)",
+            token_count(tokens)
+        )));
+    }
     if let Some(limit) = row.limit {
         context.push(Part::Kept(stopped_phrase(limit, now)));
     }
@@ -2001,12 +2008,6 @@ fn context_parts(
         && let Some(going) = left_going(row.member, now)
     {
         context.push(Part::Kept(going));
-    }
-    if let Some(tokens) = row.member.cold_context(now) {
-        context.push(Part::Optional(
-            Rank::Cache,
-            format!("cache cold ({} tokens)", token_count(tokens)),
-        ));
     }
     if projects && let Some(project) = &entry.project_name {
         context.push(Part::Optional(

@@ -416,15 +416,15 @@ fn whoami_and_a_channel_list_in_a_bounded_page() {
 }
 
 /// A row with more to say than its line has room for keeps what matters
-/// most: its title is cut while it still reads, then its directory,
-/// activity and cache give way, in that order, then the title is cut
-/// further, and only then its project.
+/// most: its title is cut while it still reads, then its directory and
+/// activity give way, in that order, then the title is cut further, and only
+/// then its project. That a message would find its cache cold always shows.
 #[test]
 fn a_crowded_row_gives_way_by_what_matters_least() {
     let parts = || {
         vec![
+            Part::Kept("cache cold (553k tokens)".into()),
             Part::Kept("stopped: limit".into()),
-            Part::Optional(Rank::Cache, "cache cold (553k tokens)".into()),
             Part::Optional(Rank::Project, "[notes]".into()),
             Part::Optional(Rank::Directory, "/a/long/directory".into()),
             Part::Title("a title that goes on and on and on".into()),
@@ -435,12 +435,12 @@ fn a_crowded_row_gives_way_by_what_matters_least() {
     assert_eq!(fitted(parts(), 200), full);
     assert_eq!(
         fitted(parts(), full.len() - 1),
-        "stopped: limit; cache cold (553k tokens); [notes]; /a/long/directory; \
+        "cache cold (553k tokens); stopped: limit; [notes]; /a/long/directory; \
              \"a title that goes on and on and…\"; active 1 hr ago"
     );
     assert_eq!(
         fitted(parts(), full.len() - 4),
-        "stopped: limit; cache cold (553k tokens); [notes]; \
+        "cache cold (553k tokens); stopped: limit; [notes]; \
              \"a title that goes on and on and on\"; active 1 hr ago"
     );
     let crowded = fitted(parts(), 86);
@@ -449,16 +449,17 @@ fn a_crowded_row_gives_way_by_what_matters_least() {
         "{crowded}"
     );
     assert_eq!(
-        fitted(parts(), 46),
-        "stopped: limit; [notes]; \"a title that goes…\""
+        fitted(parts(), 73),
+        "cache cold (553k tokens); stopped: limit; [notes]; \"a title that goes…\""
     );
     assert_eq!(
-        fitted(parts(), 70),
-        "stopped: limit; [notes]; \"a title that goes on and on and on\""
+        fitted(parts(), 63),
+        "cache cold (553k tokens); stopped: limit; \"a title that goes…\""
     );
-    assert_eq!(
-        fitted(parts(), 40),
-        "stopped: limit; \"a title that goes on…\""
+    let narrowest = fitted(parts(), MIN_CONTEXT_WIDTH);
+    assert!(
+        narrowest.starts_with("cache cold (553k tokens); stopped"),
+        "{narrowest}"
     );
     assert!(unicode_width::UnicodeWidthStr::width(fitted(parts(), 10).as_str()) <= 10);
 }
@@ -750,6 +751,27 @@ fn a_session_with_a_cold_cache_says_so_only_where_it_matters() {
     let mut working = member.clone();
     working.session.state = ActivityState::Working;
     quiet(&working, 2 * HOUR);
+    // Where nothing says how long the provider keeps a cache, an hour without
+    // activity counts, and only JSON tells that it is a guess.
+    let mut untold = member.clone();
+    untold.cache = None;
+    untold.active_at = Some(HOUR);
+    quiet(&untold, 3 * HOUR);
+    untold.context = Some(cagents::agent_execution::directory::ContextUsage {
+        tokens: 131_000,
+        budget: None,
+    });
+    quiet(&untold, 2 * HOUR - 1);
+    assert!(row(&untold, 2 * HOUR).starts_with("cache cold (131k tokens); "));
+    assert_eq!(
+        session_row(&untold, None, Detail::Sparse, 2 * HOUR)["cache"],
+        json!({
+            "cold": true,
+            "expires_at": 7200,
+            "context_tokens": 131_000,
+            "basis": "guessed",
+        })
+    );
     // Selected, it is reported whatever it says.
     assert_eq!(
         session_row(&member, None, Detail::Complete, HOUR / 2)["cache"]["cold"],
