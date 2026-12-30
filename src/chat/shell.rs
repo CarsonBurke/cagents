@@ -188,7 +188,12 @@ fn place_at(line: &str, depth: usize) -> Place {
         && let Some(script) = script(&whole.argv)
     {
         // What the script reads can be a script of its own, as in `sh -c sh`.
-        return if whole.runs_hidden || whole.stdin != Stdin::Unknown {
+        let reads = match &whole.stdin {
+            Stdin::Unknown => false,
+            Stdin::File(path) => path != "/dev/null",
+            Stdin::Text(_) | Stdin::Pipe => true,
+        };
+        return if whole.runs_hidden || reads {
             Place::Unknown
         } else {
             place_at(script, depth + 1)
@@ -1496,6 +1501,11 @@ mod tests {
             ("X=1 npm test 2>&1 | tail -5", Place::Start),
             ("grep -C 3 todo /home/m/shop", Place::Start),
             ("bash -c 'git reset --hard'", Place::Start),
+            ("bash -lc 'npm test' < /dev/null", Place::Start),
+            (
+                "bash -lc 'cd /home/m/shop && npm test' < /dev/null 2>&1",
+                folder("/home/m/shop"),
+            ),
             ("echo $HOME; exit $?", Place::Start),
             (
                 "curl -d '{\"a\": 1, \"b\": 2}' localhost && awk '{print $1, $2}' a",

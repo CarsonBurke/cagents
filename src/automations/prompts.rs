@@ -482,13 +482,17 @@ pub fn also_in(request: &chat::Request) -> Option<std::path::PathBuf> {
     }
 }
 
-/// Whether `command` has `path`, a main checkout, or one in it written out in
-/// full, other than one in another worktree or any of the folders `apart`.
+/// Whether `command` has `path` or one in it written out in full, other than
+/// one in any of the folders `apart`.
 fn names(command: &str, path: &std::path::Path, apart: &[&std::path::Path]) -> bool {
     let goes_on = |c: char| c.is_alphanumeric() || "._-".contains(c);
     let Some(text) = path.to_str().filter(|text| text.len() > 1) else {
         return false;
     };
+    // Any `..` may lead out of a folder again, whatever quotes it is behind.
+    let leaves = command
+        .split(|c: char| !goes_on(c))
+        .any(|part| part == "..");
     command.match_indices(text).any(|(at, _)| {
         let starts = !command[..at].ends_with(|c: char| goes_on(c) || "/~}".contains(c));
         let is_in = |folder: &str| {
@@ -497,19 +501,7 @@ fn names(command: &str, path: &std::path::Path, apart: &[&std::path::Path]) -> b
                 .is_some_and(|rest| !rest.starts_with(goes_on))
         };
         let in_another = |folder: &&std::path::Path| folder.to_str().is_some_and(is_in);
-        // Another worktree in it, unless the path leaves that again.
-        let inside = command[at + text.len()..]
-            .split(|c: char| c.is_whitespace() || "'\"".contains(c))
-            .next()
-            .unwrap_or_default();
-        let worktree = !inside.contains("/..")
-            && ["/.worktrees/", "/.claude/worktrees/"]
-                .iter()
-                .any(|parent| {
-                    let name = inside.strip_prefix(parent);
-                    name.is_some_and(|name| name.starts_with(char::is_alphanumeric))
-                });
-        starts && is_in(text) && !worktree && !apart.iter().any(in_another)
+        starts && is_in(text) && (leaves || !apart.iter().any(in_another))
     })
 }
 

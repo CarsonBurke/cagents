@@ -478,12 +478,12 @@ fn a_command_says_whose_folder_it_runs_in() {
         ("make --directory=/work clean", true),
         ("rm -rf /work/tree/build /work/old", true),
         ("rm -rf /work/tree/build", false),
-        ("rm -rf /work/.worktrees/other/build", false),
-        ("git worktree remove '/work/.claude/worktrees/other'", false),
-        ("rm -rf /work/.worktrees/other /work/src", true),
-        ("rm -rf /work/.worktrees/other/../../src", true),
-        ("rm -rf /work/.worktrees", true),
-        ("rm -rf /work/.worktrees/*", true),
+        ("rm -rf /work/tree/a..b", false),
+        ("rm -rf /work/tree/../src", true),
+        ("rm -rf \"/work/tree\"/../src", true),
+        ("rm -rf \"/work/.worktrees/other\"/../../src", true),
+        ("rm -rf '/work/.worktrees/my copy/../../src'", true),
+        ("rm -rf /work/.worktrees/shared/src", true),
         ("rm -rf /work-old /srv/work ./work ~/work", false),
     ] {
         let main = format!("\n- Also names: /work{MAIN}");
