@@ -170,6 +170,25 @@ class LandTests(unittest.TestCase):
         reader.start()
         self.addCleanup(reader.stop)
 
+        # A refusal can return with GitHub reads still in flight. Keep the
+        # fake gh, its log and the environment in place until they finish.
+        beside = land.beside
+        reads = []
+
+        def start_read(*args):
+            future = beside(*args)
+            reads.append(future)
+            return future
+
+        def finish_reads():
+            # A workflow read can itself start a sentinel read. Wait even
+            # for an expected refusal, without raising it a second time.
+            while reads:
+                reads.pop().exception(timeout=HANGS)
+
+        self.enterContext(patch.object(land, "beside", start_read))
+        self.addCleanup(finish_reads)
+
         self.git(self.root, "init", "-q", "--bare", "-b", "main", str(self.origin))
         self.git(self.root, "clone", "-q", str(self.origin), str(self.repo))
         (self.repo / ".gitignore").write_text("/.worktrees/\n")
@@ -1241,6 +1260,20 @@ unittest.main()
         self.assertIn("is a draft", self.output)
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIsNone(self.merged())
+
+    def test_a_read_that_outlives_the_landing_finishes_in_its_fixture(self):
+        answer = threading.Event()
+        self.addCleanup(answer.set)
+
+        def delayed_read():
+            self.assertTrue(answer.wait(HANGS))
+            return land.beside(lambda: os.environ.get("FIXTURE_ROOT"))
+
+        read = land.beside(delayed_read)
+        self.assertFalse(read.done())
+        self.doCleanups()
+        nested = read.result(timeout=0)
+        self.assertEqual(nested.result(timeout=0), str(self.root))
 
     def test_refuses_dirty_or_unpushed_local_branch(self):
         (self.repo / "feature.txt").write_text("edited\n")
