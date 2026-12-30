@@ -217,6 +217,9 @@ fn shell_expansions_keep_their_dollars_beside_function_notation() {
         "$HOME/${dir}",
         "$PATH:$_HOME",
         "$prefix-$(date)",
+        "$prefix$(date)",
+        "$prefix${suffix}",
+        "$HOME.${ext}",
         "$(cmd)${suffix}",
     ] {
         assert_eq!(

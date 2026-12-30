@@ -61,6 +61,9 @@ class MathReadingTest {
             "\$HOME/\${dir}",
             "\$PATH:\$_HOME",
             "\$prefix-\$(date)",
+            "\$prefix\$(date)",
+            "\$prefix\${suffix}",
+            "\$HOME.\${ext}",
             "\$(cmd)\${suffix}",
         )) {
             assertEquals(emptyList(), math(shell), shell)

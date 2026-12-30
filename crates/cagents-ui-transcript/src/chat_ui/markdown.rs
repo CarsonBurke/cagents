@@ -3102,16 +3102,21 @@ fn parse_with<'a>(
                 // A closing dollar sign straight before a digit is a price, as
                 // in "from $5 to $10" written "$5-$10" (Pandoc's rule), and one
                 // straight before a name is a shell variable, as in
-                // "$PATH:$HOME". Another expansion can start with a brace
-                // or parenthesis. Look for the first expansion or a path
-                // separator so that "$f$(x)" can still call a function.
+                // "$PATH:$HOME". Prefer a shell expansion before a brace
+                // or parenthesis, except for a single-letter function
+                // followed by its argument, as in "$f$(x)".
                 let not_math = delimiters == Delimiters::Dollar
-                    && markdown[source.end..].chars().next().is_some_and(|next| {
-                        next.is_alphanumeric()
-                            || next == '_'
-                            || (matches!(next, '{' | '(')
-                                && (tex.starts_with(['{', '(']) || tex.ends_with(['/', ':', '-'])))
-                    });
+                    && markdown[source.end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|next| match next {
+                            '{' | '_' => true,
+                            '(' => {
+                                !(tex.starts_with(char::is_alphabetic)
+                                    && tex.chars().nth(1).is_none())
+                            }
+                            _ => next.is_alphanumeric(),
+                        });
                 // Alt text is plain text.
                 if not_math || image.is_some() {
                     spans.push(delimiters.around(&tex).into(), attributes, link.clone());

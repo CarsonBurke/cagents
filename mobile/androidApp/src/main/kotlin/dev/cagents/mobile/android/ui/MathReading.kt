@@ -177,12 +177,18 @@ internal fun atomsOf(text: String, lines: Boolean = true): AtomText? {
     return AtomText(out.toString(), atoms)
 }
 
-// Prices and shell variables can look like math. For a brace or parenthesis,
-// look for the first expansion or a path separator so "$f$(x)" stays math.
+// A brace or parenthesis begins another shell expansion, except for a
+// single-letter function followed by its argument, as in "$f$(x)".
 private fun priceOrVariable(text: String, start: Int, end: Int): Boolean {
-    val next = text.getOrNull(end + 1) ?: return false
-    return next.isLetterOrDigit() || next == '_' ||
-        (next in "{(" && (text[start + 1] in "{(" || text[end - 1] in "/:-"))
+    return when (val next = text.getOrNull(end + 1)) {
+        null -> false
+        '{', '_' -> true
+        '(' -> {
+            val first = text.codePointAt(start + 1)
+            !Character.isLetter(first) || start + 1 + Character.charCount(first) != end
+        }
+        else -> next.isLetterOrDigit()
+    }
 }
 
 /** Where the math a dollar sign at [at] opens closes, or null when it opens none. */
