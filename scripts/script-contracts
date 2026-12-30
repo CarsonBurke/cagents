@@ -402,7 +402,7 @@ JOBS = (
               syntax=(("bash", "tests/fixtures/usage-reset-scene.sh"),)),
         Suite("Permission reviewer Codex peer", "tests/codex_permission_review_fixture.py",
               sources=(*CODEX_PEER, "tests/fixtures/codex-permission-review.py", "src/automations/builtin.rs",
-                       "src/automations/prompts.rs")),
+                       "src/agent_execution/mailbox.rs")),
         Suite("Codex busy buttons", "tests/codex_busy_buttons_fixture.py",
               sources=(*FIXTURE_HOME_HELPERS, "tests/fixtures/codex-child-errors.py", "tests/fixtures/fixture-codex.sh",
                        "tests/fixtures/terminal-escape-codex.py"),
