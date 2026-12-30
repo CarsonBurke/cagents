@@ -12,6 +12,9 @@
 //! can end before it is back. The fork's own process is told, and brings it back
 //! once where Codex refuses it as archived. Any other archived chat stays as
 //! the person left it.
+//!
+//! A turn can go on under the next process, on a server that was kept. Codex
+//! doesn't say what access it was given, so that is told as well.
 use super::{Codex, Event, Pending, Step, Value, json};
 
 /// The profile to put back, by its name where that is known, and the
@@ -25,6 +28,16 @@ pub(super) fn told(profile: Option<Option<&str>>, goal: Option<Value>, archived:
     if archived {
         left["unarchive"] = json!(true);
     }
+    left.to_string()
+}
+
+/// `left` with the turns that were [given](super::mode_ahead) access.
+fn with_given(left: String, given: Option<Value>) -> String {
+    let Some(given) = given else {
+        return left;
+    };
+    let mut left = serde_json::from_str(&left).unwrap_or_else(|_| json!({}));
+    left["given"] = given;
     left.to_string()
 }
 
@@ -48,6 +61,7 @@ impl Codex {
             self.goals.take_over(value["goal"].clone());
         }
         self.unarchives = value["unarchive"] == true;
+        self.take_over_given(&value["given"]);
         // Kept as it is until this process has something else to say.
         self.left_told = left.to_owned();
     }
@@ -56,7 +70,7 @@ impl Codex {
     fn left_to_do(&self) -> String {
         let profile = self.confirmed_policy.left_to_put_back();
         let goal = self.goals.left_resting();
-        told(profile, goal, self.unarchives)
+        with_given(told(profile, goal, self.unarchives), self.given_left())
     }
 
     /// Codex refused `asked`, which opens the thread, with `error`. Brings a fork

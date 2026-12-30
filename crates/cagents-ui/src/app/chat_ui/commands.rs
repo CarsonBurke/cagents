@@ -2829,8 +2829,15 @@ impl Runtime {
     pub(super) fn permission_mode_from_next_turn(&self) -> Option<&str> {
         let next = self.chosen_permission_mode()?;
         let snapshot = &self.snapshot;
-        if !snapshot.busy || snapshot.permission_mode.as_deref() == Some(next) {
+        if snapshot.permission_mode.as_deref() == Some(next) {
             return None;
+        }
+        if !snapshot.busy {
+            // A subagent can outlast the turn with more access than the mode.
+            return (snapshot.permission_mode.is_none()
+                && snapshot.next_permission_mode.as_deref() == Some(next)
+                && snapshot.a_subagent_runs())
+            .then_some(next);
         }
         // A turn that a message sent after the choice begins has it already.
         let chosen_in_turn = || {
@@ -2849,6 +2856,11 @@ impl Runtime {
             self.snapshot.permission_mode.as_deref(),
             self.permission_mode_from_next_turn()?,
         )
+    }
+
+    /// Whether the turn under way can be stopped to have the mode chosen at once.
+    pub(super) fn stop_brings_mode(&self) -> bool {
+        self.snapshot.busy && self.turn_keeps_mode().is_some()
     }
 
     /// The reader's own message this window draws in the transcript ahead of

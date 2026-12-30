@@ -562,15 +562,25 @@ fn fast_mode(mode: Option<&chat::FastMode>) -> api::FastMode {
     }
 }
 
-/// The permission mode the running turn keeps while another, which the state
-/// names, follows it, where the person would notice.
-fn mode_until_turn_ends(snapshot: &chat::Snapshot, provider: Provider) -> Option<&str> {
-    let now = snapshot.permission_mode.as_deref()?;
-    let next = snapshot.permission_mode_ahead()?;
-    (snapshot.busy
-        && next != now
-        && chat::permission_mode::turn_keeps(provider, Some(now), next).is_some())
-    .then_some(now)
+/// The permission mode to describe otherwise while something runs in another
+/// than the one the state names, and how, where the person would notice. That is
+/// the mode the running turn keeps, or the one chosen where none stands for what
+/// runs.
+fn mode_until_turn_ends(
+    snapshot: &chat::Snapshot,
+    provider: Provider,
+) -> Option<(&str, Cow<'static, str>)> {
+    let next = snapshot.next_permission_mode.as_deref()?;
+    let now = snapshot.permission_mode.as_deref();
+    let runs = snapshot.busy || now.is_none() && snapshot.a_subagent_runs();
+    if !runs || now == Some(next) {
+        return None;
+    }
+    let keeps = chat::permission_mode::turn_keeps(provider, now, next)?;
+    Some(match now {
+        Some(now) => (now, chat::permission_mode::UNTIL_TURN_ENDS.into()),
+        None => (next, keeps.into()),
+    })
 }
 
 /// What the conversation offers to switch to and run. A list the provider
@@ -601,10 +611,9 @@ pub fn catalog(snapshot: &chat::Snapshot, provider: Provider) -> api::Catalog {
             .map(|mode| api::PermissionMode {
                 id: mode.clone(),
                 label: chat::permission_mode::label(provider, mode).into(),
-                description: if ends == Some(mode.as_str()) {
-                    chat::permission_mode::UNTIL_TURN_ENDS.into()
-                } else {
-                    chat::permission_mode::description(provider, mode).into()
+                description: match &ends {
+                    Some((told, how)) if told == mode => how.to_string(),
+                    _ => chat::permission_mode::description(provider, mode).into(),
                 },
             })
             .collect(),
@@ -1427,7 +1436,7 @@ struct CatalogSource {
     model_selection: bool,
     models: Vec<chat::Model>,
     permission_modes: Vec<String>,
-    mode_until_turn_ends: Option<String>,
+    mode_until_turn_ends: Option<(String, Cow<'static, str>)>,
     commands: Vec<chat::SlashCommand>,
     skills: Vec<chat::Skill>,
 }
@@ -1438,7 +1447,8 @@ impl CatalogSource {
             model_selection: snapshot.capabilities.model_selection,
             models: snapshot.models.clone(),
             permission_modes: snapshot.capabilities.permission_modes.clone(),
-            mode_until_turn_ends: mode_until_turn_ends(snapshot, provider).map(str::to_owned),
+            mode_until_turn_ends: mode_until_turn_ends(snapshot, provider)
+                .map(|(mode, how)| (mode.to_owned(), how)),
             commands: snapshot.commands.clone(),
             skills: snapshot.skills.clone(),
         }
@@ -1449,7 +1459,11 @@ impl CatalogSource {
         self.model_selection == snapshot.capabilities.model_selection
             && self.models == snapshot.models
             && self.permission_modes == snapshot.capabilities.permission_modes
-            && self.mode_until_turn_ends.as_deref() == mode_until_turn_ends(snapshot, provider)
+            && self
+                .mode_until_turn_ends
+                .as_ref()
+                .map(|(mode, how)| (mode.as_str(), how.clone()))
+                == mode_until_turn_ends(snapshot, provider)
             && self.commands == snapshot.commands
             && self.skills == snapshot.skills
     }

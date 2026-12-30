@@ -818,6 +818,7 @@ fn create_inner(
             switch: None,
             settling: None,
             ahead: None,
+            given: Vec::new(),
             next_mode_told: None,
             left_told: String::new(),
             unarchives: false,
@@ -1804,6 +1805,8 @@ struct Codex {
     /// The turn under way, where the person chose a mode during it that allows
     /// more.
     ahead: Option<mode_ahead::Ahead>,
+    /// The turns that were given access beyond their mode.
+    given: Vec<mode_ahead::Given>,
     /// What [`Event::NextPermissionMode`] last said.
     next_mode_told: Option<String>,
     /// What [`Event::LeftToDo`] last said, here or in the process before.

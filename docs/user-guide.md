@@ -3320,8 +3320,9 @@ allows more:
 A subagent's requests are answered the same way if it runs in the mode of the
 turn that started it and you haven't stopped it. Choosing another mode or
 stopping the turn ends this at once, and so does a restart of the daemon;
-requests are then shown again. Network or further access that the turn was
-already given stays until the turn ends. Where the turn still differs from the
+requests are then shown again. Network or further access that the turn or a
+subagent was already given stays until that one's turn ends; the menu says so,
+also after a restart of the daemon and on the phone. Where the turn still differs from the
 mode you chose, the control beside the message box says **Next turn**, and the
 permissions menu says what differs and offers **Stop this turn**.
 A goal stopped by a usage limit goes on when its chat carries on by itself on

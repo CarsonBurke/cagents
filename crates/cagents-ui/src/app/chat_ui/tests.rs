@@ -16052,7 +16052,7 @@ fn a_codex_turn_that_keeps_access_says_so_beside_stop() {
             &mut runtime.permissions_view(true, 520.0, None),
             iced::Size::new(520.0, 1600.0),
         );
-        let keeps = "This turn keeps the access it was given.";
+        let keeps = "Work already given access keeps it until it ends.";
         assert!(shown.iter().any(|text| text == keeps), "{shown:?}");
         assert!(runtime.permission_controls(true).contains(&stop));
     }
@@ -50590,7 +50590,7 @@ fn any_permission_mode_is_taken_in_one_press_during_a_codex_turn() {
         ("yolo", None),
         (
             "workspaceWrite",
-            Some("Commands still ask until this turn ends."),
+            Some("Files can change now. Commands still ask until this turn ends."),
         ),
     ] {
         let (mut app, card, target) = codex_in_a_turn("readOnly");
@@ -50628,6 +50628,31 @@ fn a_message_waiting_with_a_mode_for_the_next_turn_goes_by_itself() {
         waiting_for(&runtime.update_held_prompts(false)),
         [("Go on", HeldFor::Turn)]
     );
+}
+
+/// A subagent can keep what it was given after the turn, when there is no turn
+/// to stop.
+#[test]
+fn a_subagent_with_more_access_than_the_mode_is_told_of_after_the_turn() {
+    let (mut app, card, target) = codex_in_a_turn("readOnly");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.permission_picker = true;
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = false;
+    snapshot.permission_mode = None;
+    snapshot.next_permission_mode = Some("readOnly".into());
+    snapshot.subagents = vec![subagent("child", chat::ToolStatus::Running, Vec::new())];
+    let stop = card_control_id(card, permissions::STOP_TURN_CONTROL);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.turn_keeps_mode().as_deref(),
+        Some("Work already given access keeps it until it ends.")
+    );
+    assert!(!runtime.permission_controls(true).contains(&stop));
+
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.subagents[0].status = chat::ToolStatus::Succeeded;
+    assert_eq!(chat_runtime(&app, card).turn_keeps_mode(), None);
 }
 
 /// During a Codex turn the picker offers every mode, and says what still
