@@ -6,7 +6,7 @@
 //! nothing here can turn one on. Turning it on asks as it does for any bot.
 
 use super::{
-    AUTOMATION_PROVIDERS, COMPACT_HEADER_WIDTH,
+    AUTOMATION_PROVIDERS,
     bot_page::{Fact, first_runs_fact, hides_text, kept_fact_row, permissions_fact},
     formatting::provider_index,
     page,

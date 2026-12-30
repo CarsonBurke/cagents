@@ -569,7 +569,8 @@ pub(super) fn meter<'a>(
         Err(reason) => return titled(dash(reason)),
     };
     let figure = usage_figure(window.used, mode);
-    let mut percent = design::body(percentage(&figure).to_owned()).wrapping(cosmic::iced::widget::text::Wrapping::None);
+    let mut percent = design::body(percentage(&figure).to_owned())
+        .wrapping(cosmic::iced::widget::text::Wrapping::None);
     if dim {
         percent = percent.class(cosmic::theme::Text::Custom(design::faint_text));
     }

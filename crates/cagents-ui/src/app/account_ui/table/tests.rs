@@ -619,10 +619,7 @@ fn a_heading_titles_only_figures_and_adds_no_account() {
     let texts = |app: &Cagents| {
         let (_, layout) = table_layout(&app.account_ui, width);
         assert!(!layout.stacked);
-        rendered_texts(
-            group(app, Provider::Claude, &layout, None),
-            room(width),
-        )
+        rendered_texts(group(app, Provider::Claude, &layout, None), room(width))
     };
     app.account_ui.set_session_usage_fixture(&id, Some(0.4));
     let figures = texts(&app);
@@ -1385,10 +1382,7 @@ fn row_texts(app: &Cagents, id: &AccountId, width: f32) -> Vec<String> {
     let state = &app.account_ui;
     let account = state.account(id).unwrap();
     let layout = layout_of(width, &shown_columns(state, &[account.account.provider]));
-    rendered_texts(
-        row(app, account, &layout, None, None, None),
-        room(width),
-    )
+    rendered_texts(row(app, account, &layout, None, None, None), room(width))
 }
 
 #[test]
@@ -3264,10 +3258,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     let toggle = format!("{} usage history", Provider::Claude.label());
     let texts = |app: &Cagents, width: f32| {
         let (_, layout) = table_layout(&app.account_ui, width);
-        rendered_texts(
-            group(app, Provider::Claude, &layout, None),
-            room(width),
-        )
+        rendered_texts(group(app, Provider::Claude, &layout, None), room(width))
     };
     let account_name = |app: &Cagents| {
         let state = &app.account_ui;
@@ -3440,11 +3431,7 @@ fn only_a_folded_heading_says_what_runs_out_first() {
     );
     let says = |app: &Cagents| {
         let (_, layout) = table_layout(&app.account_ui, 1_200.0);
-        rendered_texts(
-            group(app, Provider::Claude, &layout, None),
-            room(1_200.0),
-        )
-        .contains(&spent)
+        rendered_texts(group(app, Provider::Claude, &layout, None), room(1_200.0)).contains(&spent)
     };
     assert!(!says(&app));
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
