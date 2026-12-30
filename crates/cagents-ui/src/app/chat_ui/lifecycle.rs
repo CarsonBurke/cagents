@@ -813,6 +813,9 @@ impl Cagents {
         if chat_drafts_sending != self.durable.chat_drafts_sending {
             Arc::make_mut(&mut self.durable).chat_drafts_sending = chat_drafts_sending;
         }
+        self.chat_ui
+            .returned_queue_messages
+            .checkpoint(&mut self.durable, &defaults);
         if chat_waiting_messages != self.durable.chat_waiting_messages {
             Arc::make_mut(&mut self.durable).chat_waiting_messages = chat_waiting_messages;
         }
@@ -1977,7 +1980,7 @@ impl Cagents {
         let restored = RestoredWaiting::collect_queues(
             queues,
             delivery,
-            &mut self.chat_ui.returned_queue_messages,
+            Some((card, &mut self.chat_ui.returned_queue_messages)),
             |message| {
                 if receipt.contains(&message.id) {
                     return false;
@@ -2297,7 +2300,7 @@ impl Cagents {
         if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&alias) {
             self.chat_ui.unsent_attachments.insert(canonical, unsent);
         }
-        self.carried.move_unread_attachments(alias, canonical);
+        self.move_draft_recovery(alias, canonical);
         if let Some(draft) = self.chat_ui.drafts.remove(&alias) {
             self.chat_ui.drafts.insert(canonical, draft);
         }
@@ -2393,7 +2396,7 @@ impl Cagents {
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
         let unsent = self.chat_ui.unsent_attachments.remove(&from);
-        self.carried.move_unread_attachments(from, to);
+        self.move_draft_recovery(from, to);
         let aside = self.chat_ui.aside_drafts.remove(&from);
         if aside.is_some() {
             self.carried.note_reopened_aside_origin(from, to);

@@ -4111,7 +4111,7 @@ impl Cagents {
                 }
                 queues.push(QueueForDraft::of(&receipt.source, &receipt.messages));
             }
-            let conversation = kept_draft::QueueConversation::of(&receipt.source);
+            let conversation = QueueConversation::of(&receipt.source);
             self.checkpoint_returned_chat_queue(card, key, card, conversation);
             releases.push((receipt.source.clone(), key, ids));
         }
@@ -4231,7 +4231,7 @@ impl Cagents {
             });
         }
         if !returned && let Some(key) = key {
-            let conversation = kept_draft::QueueConversation::of(session);
+            let conversation = QueueConversation::of(session);
             self.checkpoint_returned_chat_queue(card, key, card, conversation);
         }
         // Save the recovered composer before Ready or a later close can

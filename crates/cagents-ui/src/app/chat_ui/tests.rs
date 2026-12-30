@@ -8659,6 +8659,7 @@ fn disclosure_choices_survive_history_eviction_and_are_bounded() {
 const FIXTURE_DIRECTORY: &str = "/workspace/chat-fixture";
 /// Providers name conversations by UUID; resume refuses anything else.
 pub(super) const KNOWN_THREAD: &str = "0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b";
+const OTHER_THREAD: &str = "0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6c";
 
 #[test]
 fn new_panes_keep_the_selected_channel_when_launch_directory_changes() {
@@ -48351,12 +48352,10 @@ fn a_move_after_a_provider_exit_keeps_edits_and_does_not_put_back_a_removed_file
     assert_eq!(runtime.attachments, [file]);
     runtime.replace_draft(text_editor::Content::with_text("Revised plan"));
     runtime.replace_attachments(Vec::new());
-    let ids = app
-        .chat_ui
-        .returned_queue_messages
-        .for_conversation(QueueConversation::of(&source))
-        .unwrap();
-    assert_eq!(*ids, HashSet::from(["mine".into(), "file".into()]));
+    assert_eq!(
+        app.chat_ui.returned_queue_messages.drafts[&card].ids,
+        ["mine", "file"]
+    );
     let later = provider_message("later", "Now build it");
     let draft = offer_merged_queue(&mut app, card, source, vec![taken, attachment, later]);
     assert_eq!(draft.lines().count(), 2, "{draft}");
@@ -48396,7 +48395,6 @@ fn a_move_after_reclaiming_a_closed_draft_uses_the_confirmed_conversation() {
 /// conversation isn't known.
 #[test]
 fn a_receipt_naming_another_chats_message_ids_is_returned() {
-    const OTHER_THREAD: &str = "0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6c";
     for provider in [Provider::Claude, Provider::Codex] {
         for kept in [false, true] {
             for thread in [Some(OTHER_THREAD), None] {
@@ -48472,9 +48470,112 @@ fn a_restarted_window_knows_which_conversation_a_read_receipt_was_left_in() {
     let known = &app.chat_ui.returned_queue_conversations;
     assert_eq!(
         known.get(&(card, key)),
-        kept_draft::QueueConversation::of(&source).as_ref()
+        QueueConversation::of(&source).as_ref()
     );
     assert_eq!(known.get(&(card, earlier)), None);
+}
+
+/// What crossed a real save and restart, with the same account-move
+/// receipt then arriving under another actor and a different fingerprint.
+#[test]
+fn a_move_after_a_window_restart_preserves_the_edited_open_or_kept_draft() {
+    for kept in [false, true] {
+        let (mut app, original, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, original).session.clone();
+        app.card_state_mut(original).unwrap().kind = CardKind::Chat(source.clone());
+        let text = provider_message("accepted", "Review the plan");
+        let mut file = provider_message("file", "");
+        file.attachments
+            .push(Attachment::file("/project/old-plan.txt"));
+        let pending = provider_message("pending", "Check the links");
+        let mut earlier = source.clone();
+        earlier.id = TerminalId::new();
+        let closed = CardId::new();
+        let queue = chat::ExitedQueue {
+            messages: vec![text.clone(), file.clone(), pending.clone()],
+            account_scope: Some([7; 32]),
+            confirmed_session: source.launch.session_id.clone(),
+        };
+        assert!(app.keep_reopened_queue(closed, &earlier, &queue));
+        app.chat_ui
+            .waiting
+            .entry(original)
+            .or_default()
+            .messages
+            .push(pending.clone());
+        assert!(app.restore_attested_reopened_queues(original, &source, [7; 32]));
+        app.chat_ui.waiting.remove(&original);
+        let runtime = chat_runtime_mut(&mut app, original);
+        assert_eq!(runtime.composer.text().trim(), text.text);
+        assert_eq!(runtime.attachments, file.attachments);
+        runtime.replace_draft(text_editor::Content::with_text("Review the revised plan"));
+        runtime.replace_attachments(Vec::new());
+        if kept {
+            drop(app.begin_chat_close(original));
+            assert!(!app.card_state(original).unwrap().existence.is_open());
+        }
+
+        let saved = app.persistent_workspace();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("saved-queue.sqlite3");
+        let boot = crate::model::BootId::new("saved-queue-fixture");
+        let store = crate::persistence::StateStore::open(&path, boot.clone()).unwrap();
+        store
+            .save_workspace(
+                &saved,
+                crate::persistence::SnapshotBase {
+                    workspace: 0,
+                    cards: &std::collections::BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        drop(store);
+        drop(app);
+
+        let store = crate::persistence::StateStore::open(&path, boot).unwrap();
+        let saved = store.load_workspace(saved.id, None).unwrap().unwrap();
+        assert_eq!(
+            saved.drafted_chat_queues[&original].ids,
+            ["accepted", "file"]
+        );
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.workspace = Cagents::rebuild_workspace(&saved);
+        app.chat_ui = State::for_workspace(&saved);
+        app.durable = Arc::new(saved);
+        let card = if kept {
+            let mut replacement = app.card_state(original).unwrap().clone();
+            replacement.id = CardId::new();
+            replacement.existence = crate::model::Existence::Open;
+            let card = replacement.id;
+            Arc::make_mut(&mut app.durable).cards.push(replacement);
+            app.workspace = Cagents::rebuild_workspace(&app.durable);
+            assert!(app.reclaim_kept_draft(original));
+            app.move_chat_draft(original, card);
+            card
+        } else {
+            original
+        };
+
+        let last = provider_message("later", "Report failures");
+        let draft = offer_merged_queue(&mut app, card, source, vec![text, file, pending, last]);
+        assert_eq!(
+            draft, "Check the links\nReport failures\nReview the revised plan",
+            "kept: {kept}"
+        );
+        let saved = app.persistent_workspace();
+        assert!(!saved.chat_draft_attachments.contains_key(&card));
+        assert_eq!(saved.drafted_chat_queues.len(), 1);
+        assert_eq!(
+            saved.drafted_chat_queues[&card].ids,
+            ["accepted", "file", "pending", "later"]
+        );
+
+        let other = live_chat_for_provider(&mut app, Provider::Claude, Some(OTHER_THREAD));
+        let source = chat_runtime(&app, other).session.clone();
+        let unrelated = provider_message("accepted", "Review a different plan");
+        let draft = offer_merged_queue(&mut app, other, source, vec![unrelated]);
+        assert_eq!(draft, "Review a different plan");
+    }
 }
 
 #[test]
