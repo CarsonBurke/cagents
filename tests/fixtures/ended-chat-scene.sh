@@ -3,9 +3,9 @@
 #
 # Run it in a native-evidence session's steps, from a checkout on the build
 # host, as reboot-scene.sh is (see docs/fixtures.md). It starts one
-# offline agent in a channel of the fixture project, kills every process of the
-# fixture's daemon, opens the window again and shows the chat; then it sends a
-# message there. The agent is ended once more, and its next start fails. Shots:
+# offline agent in a channel of the fixture project, ends it, kills every
+# process of the fixture's daemon, opens the window again and shows the chat;
+# then it sends a message there. The agent is ended once more, and its next start fails. Shots:
 #
 #   ended          the chat, its agent gone, with nothing pressed
 #   ended-replied  after a message sent there
@@ -111,6 +111,9 @@ evidence cli agent spawn --provider claude --model haiku --surface chat \
 sleep 6
 press 'Open channel Tidy the docs'
 
+# An agent whose process is gone is not one the next daemon takes up.
+end_agent agents
+sleep 4
 # The window first: native-evidence takes one that is killed for a failure.
 evidence nested niri msg action close-window >/dev/null
 sleep 2
@@ -122,7 +125,7 @@ evidence drive wait 'Tidy the docs' --timeout 90 >/dev/null
 sleep 8
 press 'Open channel Tidy the docs' || :
 # A window says nothing of a chat it can't reach while its attempts go on.
-sleep 70
+sleep 40
 shot ended
 [ "${1:-}" != end ] || exit 0
 
