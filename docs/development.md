@@ -1,6 +1,7 @@
 # Development
 
 - [Tasks](#tasks)
+- [Android dependency checksums](#android-dependency-checksums)
 - [Prerequisites](#prerequisites)
 - [Feature boundaries](#feature-boundaries)
 - [Development runner](#development-runner)
@@ -150,6 +151,46 @@ The scripts remain the lower-level entry points, documented in the sections
 below, for options a task does not forward, other build profiles, and callers
 that cannot run mise: GitHub CI, `scripts/native-evidence` sessions, and the
 build host's slots.
+
+## Android dependency checksums
+
+Gradle checks the SHA-256 of Android libraries, plugins and their metadata
+against [the reviewed list](../mobile/gradle/verification-metadata.xml).
+This covers the native libraries in RaTeX's AAR. The [Gradle wrapper](../mobile/gradle/wrapper/gradle-wrapper.properties)
+checks its own distribution separately.
+
+When changing a dependency, update the version in
+[`libs.versions.toml`](../mobile/gradle/libs.versions.toml) or the plugin
+declaration. From the repository root, have Gradle propose checksums on the
+build host and bring the file back for review.
+
+```sh
+scripts/gradle-remote --fetch gradle/verification-metadata.xml -- \
+  --write-verification-metadata sha256 help
+git diff -- mobile/gradle/verification-metadata.xml
+```
+
+[Gradle records what it resolves](https://docs.gradle.org/current/userguide/securing_dependencies.html)
+and keeps earlier entries. Check each new artifact against the publisher's
+checksums or an independently obtained copy. Investigate any changed checksum
+for an existing version before trusting it. Remove entries for versions no
+longer used. When upgrading the Android Gradle plugin, check the AAPT2 POM,
+Linux, macOS and Windows JARs and their published SHA-256 files in
+[Google's Maven repository](https://maven.google.com/web/index.html#com.android.tools.build:aapt2).
+Gradle's `help` task misses these, and a Linux build uses only the Linux one.
+
+Run the tests and build each variant with verification on.
+
+```sh
+scripts/gradle-remote -- :shared:jvmTest :androidApp:testDebugUnitTest \
+  :androidApp:assembleDebug :androidApp:assemblePreview :androidApp:assembleRelease
+```
+
+If a task resolves an additional artifact, verify its source, repeat the
+first command with that task in place of `help`, and review the diff again.
+Commit the reviewed file with the dependency change. The
+[release packager](releasing.md#build-and-attach-the-apks) uses the file
+from the commit being packaged.
 
 ## Prerequisites
 
