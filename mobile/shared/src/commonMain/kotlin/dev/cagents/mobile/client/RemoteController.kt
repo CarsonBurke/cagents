@@ -59,6 +59,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -905,6 +906,47 @@ class RemoteController(
     /** Reopens the conversation [session] has, and says which session runs it now. */
     suspend fun reopenConversation(session: String): String =
         answer(Call.ReopenConversation(session)).session ?: throw unexpected("which session it reopened", ErrorCode.OutcomeUnknown)
+
+    /**
+     * Has the computer bring back [session]'s chat, whose agent has ended,
+     * and runs [block] with the session it is in once that takes messages,
+     * which it may do for [within]. That session is followed meanwhile, from
+     * [follow] until [leave]: [open] and [close], unless a screen counts who
+     * else follows it. Brought back already, it is only followed.
+     */
+    suspend fun <T> broughtBack(
+        session: String,
+        within: Duration,
+        follow: (String) -> Unit = ::open,
+        leave: (String) -> Unit = ::close,
+        block: suspend (String) -> T,
+    ): T {
+        val back = reopenConversation(session)
+        // Held, so that it is still followed when the app goes to the background.
+        return holding(back) {
+            // Shown already, it shows the chat as it was before.
+            val before = _state.value.conversations[back]
+            follow(back)
+            try {
+                if (before != null) rewatch(back)
+                val now = withTimeoutOrNull(within) {
+                    _state.mapNotNull { it.conversations[back] }.first { now ->
+                        now !== before && !now.stale && (now.ended != null || (now.loaded && (now.state.exited || now.state.ready || now.state.busy)))
+                    }
+                }
+                val failed = when {
+                    now == null -> "The agent hasn't started yet. Try again in a moment."
+                    now.ended != null -> now.ended
+                    now.state.exited -> now.state.error ?: "The agent stopped as it started."
+                    else -> null
+                }
+                if (failed != null) throw RequestFailed(RemoteError(ErrorCode.StartFailed, failed))
+                block(back)
+            } finally {
+                leave(back)
+            }
+        }
+    }
 
     /** Starts the agent that goes on with [request]'s conversation, and says which it is. */
     suspend fun resumeConversation(request: Call.ResumeConversation): StartedAgent {

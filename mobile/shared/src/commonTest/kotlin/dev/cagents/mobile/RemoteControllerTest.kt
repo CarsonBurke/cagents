@@ -38,6 +38,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.test.fail
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -56,10 +57,12 @@ private fun conversation(
     appends: String = "[]",
     busy: Boolean = true,
     checkpoint: String? = null,
+    ready: Boolean = true,
+    exited: Boolean = false,
 ) =
     """{"type":"event","event":"conversation","data":{"session":"$S","reset":$reset,""" +
         (checkpoint?.let { """"read_checkpoint":"$it",""" } ?: "") +
-        """"state":{"activity":"working","busy":$busy,"ready":true,"exited":false,"has_earlier":false,"loading_earlier":false},""" +
+        """"state":{"activity":"working","busy":$busy,"ready":$ready,"exited":$exited,"has_earlier":false,"loading_earlier":false},""" +
         (order?.let { """"order":$it,""" } ?: "") +
         """"items":$items,"appends":$appends}}"""
 
@@ -747,6 +750,80 @@ class RemoteControllerTest {
         assertNull(controller.state.value.conversations[S])
         controller.open(S)
         assertEquals("conversation.watch", connection.nextRequest().op)
+    }
+
+    @Test
+    fun aMessageToAnEndedChatGoesOnceItsAgentIsBack() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        controller.open(S)
+        connection.ok(connection.expect("conversation.watch"))
+        connection.send(conversation(reset = true, order = "[]", items = "[]", busy = false, exited = true))
+        controller.await { it.conversations[S]?.state?.exited == true }
+
+        val sent = async { controller.broughtBack(S, 30.seconds) { controller.send(it, "Go on", SendMode.Send) } }
+        val reopen = connection.expect("history.reopen")
+        assertEquals(S, reopen.params["session"]!!.jsonPrimitive.content)
+        connection.send("""{"type":"ok","id":${reopen.id},"session":"$S"}""")
+        // What is held shows the chat as it was, so it is read afresh.
+        connection.ok(connection.expect("conversation.watch"))
+        connection.send(conversation(reset = true, order = "[]", items = "[]", busy = false, ready = false))
+        runCurrent()
+        assertTrue(connection.isQuiet(), "sent before the agent takes messages")
+        connection.send(conversation(reset = false, order = null, items = "[]", busy = false))
+        val send = connection.expect("conversation.send")
+        assertEquals("Go on", send.params["text"]!!.jsonPrimitive.content)
+        connection.ok(send)
+        sent.await()
+    }
+
+    @Test
+    fun aMessageToAnEndedChatGoesThoughTheAppLeavesAtOnce() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+
+        val sent = async { controller.broughtBack(S, 30.seconds) { controller.send(it, "Go on", SendMode.Send) } }
+        val reopen = connection.expect("history.reopen")
+        connection.send("""{"type":"ok","id":${reopen.id},"session":"$S"}""")
+        connection.ok(connection.expect("conversation.watch"))
+        connection.send(conversation(reset = true, order = "[]", items = "[]", busy = false, ready = false))
+        runCurrent()
+        controller.setForeground(false)
+        runCurrent()
+        connection.send(conversation(reset = false, order = null, items = "[]", busy = false))
+        // Let go with the app, it would never hear that the agent is ready.
+        val passed = mutableListOf<String>()
+        var request = connection.nextRequest()
+        while (request.op != "conversation.send") {
+            passed += request.op
+            connection.ok(request)
+            request = connection.nextRequest()
+        }
+        assertFalse("conversation.unwatch" in passed, "it is followed until the message is sent")
+        connection.ok(request)
+        sent.await()
+        connection.expect("conversation.unwatch")
+    }
+
+    @Test
+    fun aChatThatCantBeBroughtBackSaysWhyAndSendsNothing() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+
+        val refused = async { runCatching { controller.broughtBack(S, 30.seconds) { fail("nothing may be sent") } } }
+        connection.error(connection.expect("history.reopen"), "start_failed", "Its folder is gone.")
+        assertEquals("Its folder is gone.", assertIs<RequestFailed>(refused.await().exceptionOrNull()).message)
+
+        val stopped = async { runCatching { controller.broughtBack(S, 30.seconds) { fail("nothing may be sent") } } }
+        val reopen = connection.expect("history.reopen")
+        connection.send("""{"type":"ok","id":${reopen.id},"session":"$S"}""")
+        connection.ok(connection.expect("conversation.watch"))
+        connection.send(conversation(reset = true, order = "[]", items = "[]", busy = false, exited = true))
+        assertEquals(ErrorCode.StartFailed, assertIs<RequestFailed>(stopped.await().exceptionOrNull()).code)
+        assertNull(controller.state.value.conversations[S], "it is let go again")
     }
 
     @Test

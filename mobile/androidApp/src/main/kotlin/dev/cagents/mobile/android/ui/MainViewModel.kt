@@ -931,10 +931,22 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         }
     }
 
-    /** Reopens [conversation] where it is open on the computer, its provider having stopped. */
-    internal fun reopen(conversation: SavedConversation) = goOnWith(conversation.id) {
-        val session = controller.reopenConversation(checkNotNull(conversation.session))
-        listed { it.id == session }
+    /** Sends [prompt] to [conversation] where it is open on the computer, its agent having ended. */
+    internal fun goOnInPlace(conversation: SavedConversation, prompt: String) {
+        var sending = false
+        val failed = { e: Exception ->
+            val lost = "The answer was lost, so your message may have arrived. Look in the chat before you send it again."
+            GoingOn(conversation.id, error = if (sending && mayHaveBeenDone(e)) lost else goOnFailure(e), unsent = true)
+        }
+        goOnWith(conversation.id, failed) {
+            val ended = checkNotNull(conversation.session)
+            val session = controller.broughtBack(ended, STARTING_WAIT, follow = ::openConversation, leave = ::closeConversation) { back ->
+                sending = true
+                resumeMessages.send(conversation.id, prompt) { key -> controller.send(back, prompt, SendMode.Send, key = key) }
+                back
+            }
+            listed { it.id == session }
+        }
     }
 
     /** What was gone on with shows, or the person left it. */
@@ -946,7 +958,11 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     private suspend fun listed(matches: (Session) -> Boolean): String? =
         withTimeoutOrNull(STARTING_WAIT) { remote.mapNotNull { state -> state.sessions?.firstOrNull(matches)?.id }.first() }
 
-    private fun goOnWith(conversation: String, block: suspend () -> String?) {
+    private fun goOnWith(
+        conversation: String,
+        failed: (Exception) -> GoingOn = { GoingOn(conversation, error = goOnFailure(it)) },
+        block: suspend () -> String?,
+    ) {
         if (_goingOn.value?.busy == true) return
         _goingOn.value = GoingOn(conversation, busy = true)
         viewModelScope.launch {
@@ -963,7 +979,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
                 // Refused or unsure, it may be open by now: the list then says so.
                 history.again()
                 foundHistory.again()
-                GoingOn(conversation, error = goOnFailure(e))
+                failed(e)
             }
         }
     }
@@ -1050,6 +1066,8 @@ internal data class GoingOn(
     val busy: Boolean = false,
     val error: String? = null,
     val session: String? = null,
+    /** Whether [error] is why the message stayed behind, also once the chat is open again. */
+    val unsent: Boolean = false,
 )
 
 /** A request answered from Attention: a token tells one session's requests apart, not two sessions'. */
