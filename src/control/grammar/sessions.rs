@@ -30,7 +30,9 @@ pub struct SessionsArgs {
     #[arg(long, value_parser = super::agents::parse_provider)]
     pub provider: Option<crate::agent::Provider>,
     /// Show only what is live and needs attention (pending approval or question,
-    /// failed, rate-limited, or running an agent that is waiting or failed).
+    /// failed, rate-limited, or running an agent that is waiting or failed),
+    /// also on linked devices that agents here may use. With --project, those
+    /// are only counted.
     #[arg(long)]
     pub attention: bool,
     /// Re-run the listing every N seconds and refresh when it changes

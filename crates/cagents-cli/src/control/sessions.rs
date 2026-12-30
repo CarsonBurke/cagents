@@ -267,6 +267,9 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         );
     }
     let containing = !arguments.all && arguments.project.is_none();
+    // Whatever waits for the person is listed wherever it runs, unless they
+    // ask about one project.
+    let lists_elsewhere = arguments.all || (filter.attention && containing);
     let (scope, mut again) = if arguments.all {
         (Scope::All, "ls --all".to_owned())
     } else if let Some(project) = arguments.project {
@@ -289,8 +292,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     // says how many.
     let also = if arguments.rollup && super::human_output() {
         AlsoRead::ChannelTitles
-    } else if arguments.all && !arguments.tree && !arguments.rollup && !cagents::device::is_remote()
-    {
+    } else if !arguments.tree && !arguments.rollup && !cagents::device::is_remote() {
         // A tree and a rollup describe one computer's sessions, and a
         // device's own links are not this computer's.
         AlsoRead::Elsewhere
@@ -307,7 +309,10 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         return Err(unexpected_reply());
     };
     let mut directory = listing.context.into_sessions();
-    let elsewhere = Elsewhere::join(devices, &mut directory);
+    let mut elsewhere = Elsewhere::join(devices, &mut directory);
+    if !lists_elsewhere {
+        elsewhere.count_only(&mut directory, filter);
+    }
     let known_channels = if arguments.rollup && super::human_output() {
         directory_channels(&directory)
     } else {
@@ -801,12 +806,23 @@ fn sessions_human(
     // the sessions of automations that answer permission prompts. The count
     // is of those this listing left out, so name its project as theirs.
     let answerers = answerers_left_out(listing.answerers_left_out);
+    let devices = listing.elsewhere.counts();
     let everything = match (&directory.scope, answerers) {
+        (Scope::All, Some(answerers)) if devices => Some(format!(
+            "also lists what runs on linked devices, and {answerers}"
+        )),
         (Scope::All, Some(answerers)) => Some(format!("also lists {answerers}")),
+        (_, Some(answerers)) if devices => Some(format!(
+            "lists every project and linked device, and this project's {answerers}"
+        )),
         (_, Some(answerers)) => Some(format!(
             "lists every project, and this project's {answerers}"
         )),
+        (Scope::Project(_), None) if devices => {
+            Some("lists every project and linked device".to_owned())
+        }
         (Scope::Project(_), None) => Some("lists every project".to_owned()),
+        (_, None) if devices => Some("also lists what runs on linked devices".to_owned()),
         (_, None) => None,
     };
     let mut steps = Vec::new();
