@@ -682,10 +682,7 @@ fn an_unmatched_ended_actor_waits_for_a_restart_rather_than_a_retry() {
     );
     assert_eq!(
         failure.message,
-        format!(
-            "The saved conversation could not be reopened yet, so nothing was restarted or resent. {}",
-            chat::UNPROVEN_OWNER_REFUSAL
-        )
+        chat::unproven_owner_refusal(Provider::Claude, chat::Unproven::Untraceable)
     );
     assert!(host.lock().unwrap().chats.is_empty());
     assert!(host.lock().unwrap().chat_spawning.is_empty());
@@ -721,7 +718,10 @@ fn an_unmatched_ended_actor_waits_for_a_restart_rather_than_a_retry() {
     )
     .expect_err("a daemon restart within the boot proves nothing");
     assert_eq!(refusal.code, ProtocolErrorCode::UnprovenChatOwner);
-    assert_eq!(refusal.message, chat::UNPROVEN_OWNER_REFUSAL);
+    assert_eq!(
+        refusal.message,
+        chat::unproven_owner_refusal(Provider::Claude, chat::Unproven::Untraceable)
+    );
     drop(lease);
     drop(host);
     let restarted = HostSessionProof {
@@ -870,8 +870,15 @@ fn a_chat_without_a_record_is_refused_while_its_agent_may_run() {
         let refusal = prepare(&host, &source).expect_err(why);
         assert_eq!(refusal.code, ProtocolErrorCode::UnprovenChatOwner, "{why}");
         assert!(!refusal.retryable);
-        let named = format!("Process {} (claude) may still be running it", agent.0.id());
-        assert!(refusal.message.contains(&named), "{why}: {refusal:?}");
+        let found = chat::Unproven::Process {
+            pid: agent.0.id() as i32,
+            name: "claude",
+        };
+        assert_eq!(
+            refusal.message,
+            chat::unproven_owner_refusal(Provider::Claude, found),
+            "{why}"
+        );
         assert!(host.lock().unwrap().chats.is_empty());
         agent.0.kill().unwrap();
         agent.0.wait().unwrap();

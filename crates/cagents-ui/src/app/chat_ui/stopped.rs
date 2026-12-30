@@ -363,12 +363,16 @@ impl Runtime {
         let saved_history = self.has_connected_saved_history(snapshot);
         let enabled = self.offer_enabled(transitioning);
         if let Some(reopen) = self.start_blocked {
-            let guidance = reopen.guidance(
-                unresumable,
-                self.is_draft(),
-                self.update_wait,
-                &self.computer(),
-            );
+            let guidance = if self.agent_may_still_run() {
+                blocked_recovery::unproven_guidance("Send again", unresumable, &self.computer())
+            } else {
+                reopen.guidance(
+                    unresumable,
+                    self.is_draft(),
+                    self.update_wait,
+                    &self.computer(),
+                )
+            };
             if reopen == blocked_recovery::Reopen::UpdateRecovery {
                 // The pane reopens, or gets its Send back, by itself once the
                 // daemon says its recovery finished. Until it says so, trying
@@ -974,7 +978,6 @@ impl Runtime {
     /// The card for a chat whose last agent may still run, which nothing was
     /// started beside.
     fn still_running_card(&self, stopped: Stopped) -> Element<'static, Message> {
-        let body = (!stopped.guidance.is_empty()).then(|| failure::card_text(stopped.guidance));
         let fresh = stopped.primary.map(|(label, pressed, enabled)| {
             crate::ui_controls::button::primary(label)
                 .on_press_maybe(enabled.then(|| pressed.message(self.target)))
@@ -983,9 +986,9 @@ impl Runtime {
         self.connection_card(
             blocked_recovery::unproven_headline(
                 self.session.launch.provider,
-                self.composer_has_draft(),
+                self.unsent_by_start.is_some() && self.composer_has_draft(),
             ),
-            body,
+            Some(failure::card_text(stopped.guidance)),
             fresh,
         )
     }

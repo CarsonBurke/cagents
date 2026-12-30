@@ -40,14 +40,21 @@ pub(super) fn unproven_headline(provider: Provider, unsent: bool) -> String {
         provider.label()
     )
 }
-/// The way on from there: what the new chat that is offered gives up, or else
-/// the restart of `computer`, which the chat ran on.
-pub(super) fn unproven_guidance(fresh: bool, computer: &str) -> String {
-    if fresh {
-        "A new chat won't know this conversation.".to_owned()
+/// The way on from there: `again`, the control that asks once more, when the
+/// agent has ended on `computer`, or else what the new chat that is offered
+/// gives up.
+pub(super) fn unproven_guidance(again: &str, fresh: bool, computer: &str) -> String {
+    let place = if computer == crate::app::device_refusals::THIS_COMPUTER {
+        String::new()
     } else {
-        format!("To go on in this chat, restart {computer}.")
-    }
+        format!(" on {computer}")
+    };
+    let fresh = if fresh {
+        ", or start a new chat, which won't know this conversation"
+    } else {
+        ""
+    };
+    format!("{again} once it has ended{place}{fresh}.")
 }
 
 /// Where a pane's new draft is recorded: the window's registry, which is
@@ -230,7 +237,7 @@ impl Reopen {
             (Self::ProjectClosed(_), _) => PROJECT_CLOSED_GUIDANCE.to_owned(),
             (Self::Unproven, true) => FRESH_EXPLANATION.to_owned(),
             (Self::Unproven, false) => CLOSE_GUIDANCE.to_owned(),
-            (Self::AfterRestart, _) => unproven_guidance(fresh, computer),
+            (Self::AfterRestart, _) => unproven_guidance("Retry", fresh, computer),
         }
     }
 

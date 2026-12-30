@@ -652,23 +652,26 @@ pub(super) fn prepare_resume(
 /// Asking again finds the same until that process ends.
 fn unproven_owner(source: &Session, left: &unrecorded::Left) -> ProtocolError {
     let running = match left {
-        unrecorded::Left::Process { pid, name } => Some((pid, name)),
+        unrecorded::Left::Process { pid, .. } => Some(pid),
         _ => None,
     };
     tracing::warn!(
         name: "chat_owner_unproven_no_record",
         chat = %source.id,
         provider = ?source.launch.provider,
-        running = ?running.map(|(pid, _)| pid),
+        running = ?running,
         "a chat's agent was not started again: no record says how its last process ended"
     );
-    let mut reason = chat::UNPROVEN_OWNER_REFUSAL.to_owned();
-    if let Some((pid, name)) = running {
-        reason.push_str(&format!(
-            " Process {pid} ({name}) may still be running it; once that has ended, send again."
-        ));
-    }
-    ProtocolError::new(ProtocolErrorCode::UnprovenChatOwner, reason, false)
+    let found = match left {
+        unrecorded::Left::Process { pid, name } => chat::Unproven::Process { pid: *pid, name },
+        unrecorded::Left::Unread => chat::Unproven::Unread,
+        unrecorded::Left::Nothing | unrecorded::Left::Untraceable => chat::Unproven::Untraceable,
+    };
+    ProtocolError::new(
+        ProtocolErrorCode::UnprovenChatOwner,
+        chat::unproven_owner_refusal(source.launch.provider, found),
+        false,
+    )
 }
 
 fn prepare_resume_source(

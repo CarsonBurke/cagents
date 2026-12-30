@@ -195,7 +195,7 @@ pub fn writer_of(conversation: &Unrecorded<'_>) -> Result<Option<Survivor>, Stri
 
     let uid = crate::daemon::current_uid();
     let patience = Patience::new(PATIENCE);
-    let found = scan(|record| {
+    let look = |record: &Record| -> Result<Option<Survivor>, String> {
         let pid = record.bsd.pbsi_pid;
         if record.bsd.pbsi_status == libc::SZOMB || record.bsd.pbsi_ruid != uid {
             return Ok(None);
@@ -233,8 +233,15 @@ pub fn writer_of(conversation: &Unrecorded<'_>) -> Result<Option<Survivor>, Stri
             folder: folder.as_deref(),
         });
         Ok((writes && !ended()?).then(|| survivor(record, true)))
+    };
+    let mut unread = None;
+    let found = scan(|record| {
+        Ok(look(record).unwrap_or_else(|error| {
+            unread.get_or_insert(error);
+            None
+        }))
     })?;
-    Ok(found.into_iter().next())
+    super::writer_among(found, unread)
 }
 
 fn is_system_program(executable: &Path) -> bool {

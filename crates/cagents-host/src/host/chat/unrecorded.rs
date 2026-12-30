@@ -20,8 +20,10 @@ pub(super) enum Left {
         pid: i32,
         name: String,
     },
-    /// Nothing tells.
-    Untold,
+    /// Some processes couldn't be read.
+    Unread,
+    /// Processes don't tell of this chat.
+    Untraceable,
 }
 
 /// How long processes that can't be read, as they start or end, get to settle.
@@ -46,14 +48,17 @@ pub(super) fn left_of(
         .and_then(|id| uuid::Uuid::parse_str(id).ok());
     // A terminal opened on the chat could write to it as well.
     let (Some(conversation), None) = (conversation, &source.terminal) else {
-        return Ok(Left::Untold);
+        return Ok(Left::Untraceable);
     };
     let Ok(folder) = source.launch.recipe.working_directory.canonicalize() else {
-        return Ok(Left::Untold);
+        return Ok(Left::Untraceable);
     };
     // No start of it can begin while this looks.
     let Ok(_fence) = reserve_unhosted_allocation(host, source, None) else {
-        return Ok(Left::Untold);
+        // Another window's start or close has it.
+        return Err(chat::protocol::SetupError::Unavailable(
+            retained_resume::UNSETTLED_ADMISSION.into(),
+        ));
     };
     retained_resume::require_owners_ended(host, source)?;
     let until = Instant::now() + SETTLES;
@@ -64,7 +69,7 @@ pub(super) fn left_of(
             Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
             Err(error) => {
                 tracing::warn!(chat = %source.id, %error, "cannot tell what is left of a chat's last agent");
-                return Ok(Left::Untold);
+                return Ok(Left::Unread);
             }
         }
     }

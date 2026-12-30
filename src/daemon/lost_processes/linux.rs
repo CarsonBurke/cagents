@@ -5,6 +5,9 @@ use std::{io, path::Path};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stat {
     zombie: bool,
+    /// It is past running anything, though it can stay for as long as what it
+    /// started does, as the first process of a PID namespace.
+    leaving: bool,
     group: i32,
     session: i32,
     start: u64,
@@ -40,6 +43,11 @@ fn read_stat(process: &Path) -> Result<Option<Stat>, String> {
     };
     Ok(Some(Stat {
         zombie: state == "Z" || state == "X",
+        // PF_EXITING, which never clears. Another thread can still run.
+        leaving: field(17) == Some("1")
+            && field(6)
+                .and_then(|flags| flags.parse::<u64>().ok())
+                .is_some_and(|flags| flags & 0x4 != 0),
         group,
         session,
         // A test's synthetic entry may stop after the session.
@@ -166,8 +174,8 @@ pub fn writer_of(conversation: &Unrecorded<'_>) -> Result<Option<Survivor>, Stri
 
 fn writer_in(proc: &Path, conversation: &Unrecorded<'_>) -> Result<Option<Survivor>, String> {
     let uid = crate::daemon::current_uid();
-    let found = scan(proc, |process, pid, stat| {
-        if stat.zombie || !owned_by(process, uid)? {
+    let look = |process: &Path, pid: i32, stat: Stat| -> Result<Option<Survivor>, String> {
+        if stat.zombie || stat.leaving || !owned_by(process, uid)? {
             return Ok(None);
         }
         // `None` for what it hides.
@@ -179,7 +187,10 @@ fn writer_in(proc: &Path, conversation: &Unrecorded<'_>) -> Result<Option<Surviv
             }
         }
         // What a process that has gone since showed doesn't count.
-        let gone = || read_stat(process).map(|now| now.is_none_or(|now| now.start != stat.start));
+        let gone = || {
+            read_stat(process)
+                .map(|now| now.is_none_or(|now| now.leaving || now.start != stat.start))
+        };
         let unread = |error: String| if gone()? { Ok(None) } else { Err(error) };
         let command = match shown(pid, std::fs::read(process.join("cmdline"))) {
             Ok(command) => command.unwrap_or_default(),
@@ -218,8 +229,19 @@ fn writer_in(proc: &Path, conversation: &Unrecorded<'_>) -> Result<Option<Surviv
             folder: folder.as_deref(),
         });
         Ok((writes && !gone()?).then(|| survivor(process, pid, stat, true)))
+    };
+    let mut unread = None;
+    let found = scan(proc, |process, pid, stat| {
+        // Each settles by itself, and one that doesn't leaves the others to
+        // be looked at.
+        Ok(
+            crate::upgrade::settle(|| look(process, pid, stat)).unwrap_or_else(|error| {
+                unread.get_or_insert(error);
+                None
+            }),
+        )
     })?;
-    Ok(found.into_iter().next())
+    super::writer_among(found, unread)
 }
 
 /// The entries of what `/proc/<pid>/environ` holds.
@@ -613,5 +635,53 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    /// One process that can't be read says nothing of the others, and one that
+    /// is past running anything is no writer.
+    #[test]
+    fn a_writer_is_found_past_what_cannot_be_read() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let conversation = uuid::Uuid::new_v4();
+        let writer = || {
+            writer_in(
+                root.path(),
+                &Unrecorded {
+                    provider: Provider::Claude,
+                    conversation,
+                    folder: Path::new("/project"),
+                    authority: None,
+                    given_elsewhere: &|_| false,
+                },
+            )
+        };
+        let blank = root.path().join("200");
+        stat(root.path(), 200, 200, 200, 10);
+        for file in ["cmdline", "environ"] {
+            std::fs::write(blank.join(file), "").unwrap();
+        }
+        assert!(writer().is_err(), "it may be starting");
+
+        stat(root.path(), 300, 300, 300, 20);
+        let agent = root.path().join("300");
+        std::fs::write(
+            agent.join("cmdline"),
+            format!("claude\0--resume\0{conversation}\0"),
+        )
+        .unwrap();
+        std::fs::write(agent.join("environ"), "HOME=/home\0").unwrap();
+        std::os::unix::fs::symlink("/usr/bin/claude", agent.join("exe")).unwrap();
+        assert_eq!(writer().unwrap().map(|found| found.pid), Some(300));
+
+        std::fs::remove_dir_all(agent).unwrap();
+        let (exiting, before, after) = (0x4, "0 0", ["0"; 10].join(" "));
+        for (threads, ended) in [(2, false), (1, true)] {
+            std::fs::write(
+                blank.join("stat"),
+                format!("200 (init) S 1 200 200 {before} {exiting} {after} {threads} 0 10"),
+            )
+            .unwrap();
+            assert_eq!(writer().is_ok(), ended, "{threads}");
+        }
     }
 }

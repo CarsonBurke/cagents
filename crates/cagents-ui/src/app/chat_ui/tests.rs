@@ -38614,10 +38614,7 @@ fn nonretryable_start_refusal_keeps_the_saved_card_until_explicit_recovery() {
 /// being restored and of one being resumed.
 #[test]
 fn a_refusal_a_restart_lifts_says_so_at_the_message_box() {
-    let reason = format!(
-        "The saved conversation could not be reopened yet, so nothing was restarted or resent. {}",
-        chat::UNPROVEN_OWNER_REFUSAL
-    );
+    let reason = chat::unproven_owner_refusal(Provider::Codex, chat::Unproven::Unread);
     for intent in [chat::Intent::Restore, chat::Intent::Resume] {
         let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
         let source = chat_runtime(&app, card).session.clone();
@@ -38646,15 +38643,19 @@ fn a_refusal_a_restart_lifts_says_so_at_the_message_box() {
             "{intent:?}: {labels:?}"
         );
         assert!(
-            labels.iter().any(|label| {
-                *label == blocked_recovery::unproven_guidance(true, "this computer")
+            ["Retry", "Send again"].iter().any(|again| {
+                labels.contains(&blocked_recovery::unproven_guidance(
+                    again,
+                    true,
+                    "this computer",
+                ))
             }),
             "{intent:?}: {labels:?}"
         );
         assert!(
             labels
                 .iter()
-                .all(|label| !label.contains("Retry") && !label.contains("Resume chat")),
+                .all(|label| label != "Retry" && !label.contains("Resume chat")),
             "{intent:?}: {labels:?}"
         );
         drop(app.update(Message::RetryCard(card)));

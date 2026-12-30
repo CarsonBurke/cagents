@@ -522,6 +522,19 @@ pub(crate) fn runs_provider(
     provider_running(executable, &mut arguments.iter().copied()) == Some(provider)
 }
 
+/// Whether an interpreter runs what calls itself `provider` in place of the
+/// arguments it was given; see [`left_running::titled_agent`].
+#[cfg(feature = "host")]
+pub(crate) fn titled_provider(
+    provider: crate::agent::Provider,
+    executable: &Path,
+    arguments: &[&[u8]],
+) -> bool {
+    left_running::titled_agent(executable, arguments.first().copied())
+        .and_then(crate::agent::Provider::from_program)
+        == Some(provider)
+}
+
 /// Whether `arguments`, a process's own name first, open conversation `id` of
 /// `provider`, run by itself or by an interpreter whose own arguments come first.
 #[cfg(feature = "host")]
@@ -547,6 +560,7 @@ fn provider_running<'a>(
 
     let name = executable.file_name()?.to_str()?;
     let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    let name = name_before_update(name);
     arguments.next(); // argv[0] is supplied by the caller, not the kernel.
     match name {
         name if Provider::is_interpreter(name) => match (name, arguments.next()) {
@@ -563,6 +577,8 @@ fn provider_running<'a>(
         | "codex-x86_64-apple-darwin"
         | "codex-aarch64-unknown-linux-musl"
         | "codex-x86_64-unknown-linux-musl" => Some(Provider::Codex),
+        // Meta's launcher, a script, execs this and is gone.
+        name if name.starts_with("muse-bin-") => Some(Provider::Muse),
         ".claude-wrapped" if is_nix_wrapped_image(executable, "claude-code-") => {
             Some(Provider::Claude)
         }
@@ -578,6 +594,17 @@ fn provider_running<'a>(
             Some(Provider::Claude)
         }
         name => Provider::from_executable(&executable.with_file_name(name)),
+    }
+}
+
+/// What a program was called before its own update moved it aside, which it goes
+/// on running as: `agy` for `agy.1796805072752607272.old`, `omp` for
+/// `omp.<process>.<id>.bak`.
+fn name_before_update(name: &str) -> &str {
+    if name.ends_with(".old") || name.ends_with(".bak") {
+        name.split_once('.').map_or(name, |(program, _)| program)
+    } else {
+        name
     }
 }
 
@@ -694,7 +721,7 @@ fn codex_resume_matches<'a>(arguments: impl Iterator<Item = &'a [u8]>, id: uuid:
 /// people away. Only the read that failed is repeated: repeating the whole scan
 /// let several processes that keep re-execing each fail a different attempt.
 /// A process that stays unreadable still fails: unknown is not absent.
-fn settle<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+pub(crate) fn settle<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
     const ATTEMPTS: usize = 4;
     const WAIT: std::time::Duration = if cfg!(any(test, feature = "test-support")) {
         std::time::Duration::from_millis(1)

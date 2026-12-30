@@ -17,8 +17,9 @@
 # With `forgotten` the daemon also loses its record of the agent's process, and
 # the scene stops at `ended-replied`: nothing of the agent runs, so the message
 # starts it again. With `forgotten running` another process still has the
-# conversation open, and `ended-replied` shows the refusal. Three more shots:
+# conversation open, and `ended-replied` shows the refusal. Four more shots:
 #
+#   ended-narrow   the refusal in a narrow window
 #   ended-details  the refusal with its Details open
 #   ended-empty    the refusal without a message in the box
 #   ended-fresh    after pressing Start a new chat
@@ -217,6 +218,11 @@ shot ended-replied
 if [ "${1:-}" = forgotten ]; then
     case ${2:-} in
     running)
+        evidence nested niri msg action set-column-width 640 >/dev/null
+        sleep 2
+        shot ended-narrow
+        evidence nested niri msg action set-column-width '100%' >/dev/null
+        sleep 2
         press 'Show technical details'
         shot ended-details
         press 'Hide technical details'

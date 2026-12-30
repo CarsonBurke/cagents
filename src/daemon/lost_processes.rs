@@ -112,16 +112,19 @@ impl Unrecorded<'_> {
     /// where that is unknown by the folder it works in.
     fn may_be_written_by(&self, seen: &Seen<'_>) -> bool {
         let provider = self.provider;
-        let runs = seen.executable.map_or_else(
-            // One that hides what it runs can still say what it was called.
-            || {
-                seen.arguments
-                    .first()
-                    .and_then(|name| std::str::from_utf8(name).ok())
-                    .is_some_and(|name| Provider::from_program(name) == Some(provider))
-            },
-            |executable| crate::upgrade::runs_provider(provider, executable, seen.arguments),
-        );
+        // One that hides what it runs can still say what it was called.
+        let program = seen.executable.or_else(|| {
+            let name = seen.arguments.first()?;
+            Some(std::path::Path::new(std::str::from_utf8(name).ok()?))
+        });
+        // Claude Code under Node wrote its name over what it was given.
+        let titled = program.is_some_and(|program| {
+            crate::upgrade::titled_provider(provider, program, seen.arguments)
+        });
+        let runs = titled
+            || program.is_some_and(|program| {
+                crate::upgrade::runs_provider(provider, program, seen.arguments)
+            });
         if (runs || seen.executable.is_none())
             && crate::upgrade::opens_conversation(provider, self.conversation, seen.arguments)
         {
@@ -138,15 +141,25 @@ impl Unrecorded<'_> {
                 .strip_prefix(crate::agent_execution::AUTHORITY_ENV.as_bytes())?
                 .strip_prefix(b"=")
         });
-        // A person's own, which names no conversation.
+        let here = seen.folder.is_none_or(|folder| folder == self.folder);
+        // A person's own, which names no conversation or can't say which.
         let Some(given) = given else {
-            return false;
+            return titled && here;
         };
         match std::str::from_utf8(given) {
             Ok(given) if self.authority == Some(given) => true,
             Ok(given) if (self.given_elsewhere)(given) => false,
-            _ => seen.folder.is_none_or(|folder| folder == self.folder),
+            _ => here,
         }
+    }
+}
+
+/// The writer among those `found`, or else that one of the processes `unread`
+/// could be it.
+fn writer_among(found: Vec<Survivor>, unread: Option<String>) -> Result<Option<Survivor>, String> {
+    match (found.into_iter().next(), unread) {
+        (None, Some(unread)) => Err(unread),
+        (writer, _) => Ok(writer),
     }
 }
 
@@ -319,11 +332,21 @@ mod tests {
         environment: Option<&[&str]>,
         folder: Option<&str>,
     ) -> bool {
+        may_be(Provider::Claude, executable, arguments, environment, folder)
+    }
+
+    fn may_be(
+        provider: Provider,
+        executable: Option<&str>,
+        arguments: &[&str],
+        environment: Option<&[&str]>,
+        folder: Option<&str>,
+    ) -> bool {
         let arguments: Vec<&[u8]> = arguments.iter().map(|it| it.as_bytes()).collect();
         let environment: Option<Vec<&[u8]>> =
             environment.map(|it| it.iter().map(|it| it.as_bytes()).collect());
         Unrecorded {
-            provider: Provider::Claude,
+            provider,
             conversation: CONVERSATION.parse().unwrap(),
             folder: Path::new("/project"),
             authority: Some("ours"),
@@ -374,5 +397,47 @@ mod tests {
         let search = ["grep", "--resume", CONVERSATION];
         assert!(!may_write(Some("/usr/bin/grep"), &search, Some(&[]), here));
         assert!(!may_write(None, &["ssh", "host"], None, None));
+    }
+
+    /// What each provider's process is called while it runs, which its
+    /// launcher and its own update decide.
+    #[test]
+    fn a_provider_is_known_by_the_program_it_really_runs() {
+        let ours = format!("{}=ours", crate::agent_execution::AUTHORITY_ENV);
+        let (ours, here) = ([ours.as_str()], Some("/project"));
+        for (provider, program) in [
+            (Provider::Muse, "/home/u/.local/bin/muse-bin-1.5.5"),
+            (
+                Provider::Muse,
+                "/home/u/.local/bin/muse-bin-1.5.5 (deleted)",
+            ),
+            (Provider::Antigravity, "/home/u/.local/bin/agy"),
+            (
+                Provider::Antigravity,
+                "/home/u/.local/bin/agy.1796805072752607272.old (deleted)",
+            ),
+            (Provider::Omp, "/home/u/.local/bin/omp"),
+            (Provider::Omp, "/home/u/.local/bin/omp.77.0a1b2c.bak"),
+            (
+                Provider::Claude,
+                "/home/u/.local/share/claude/versions/2.1.354",
+            ),
+        ] {
+            let runs = |arguments: &[&str], environment: &[&str]| {
+                may_be(provider, Some(program), arguments, Some(environment), here)
+            };
+            assert!(runs(&[program, "acp"], &ours), "{program}");
+            assert!(!runs(&[program], &[]), "{program}");
+        }
+        let muse = Some("/home/u/.local/bin/muse-bin-1.5.5");
+        let resumes = ["muse", "resume", CONVERSATION];
+        assert!(may_be(Provider::Muse, muse, &resumes, Some(&[]), None));
+
+        // Under Node, Claude Code wrote its name over what it was given.
+        let (node, titled) = (Some("/usr/bin/node"), ["claude", "", ""]);
+        assert!(may_write(node, &titled, Some(&ours), here));
+        assert!(may_write(node, &titled, Some(&[]), here));
+        assert!(!may_write(node, &titled, Some(&[]), Some("/elsewhere")));
+        assert!(!may_write(node, &["node", "server.js"], Some(&ours), here));
     }
 }
