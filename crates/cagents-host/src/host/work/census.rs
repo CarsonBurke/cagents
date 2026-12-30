@@ -1486,7 +1486,7 @@ mod tests {
             git(&["config", "splitIndex.maxPercentChange", "0"]);
         }
         for name in ["a", "b", "c"] {
-            fs::write(root.join(name), name).unwrap();
+            fs::write(root.join(name), name.repeat(1024)).unwrap();
         }
         git(&["add", "."]);
         git(&["commit", "-qm", "initial"]);
