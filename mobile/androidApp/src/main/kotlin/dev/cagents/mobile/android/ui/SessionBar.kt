@@ -136,7 +136,7 @@ internal data class SessionHeading(
                     view.providerBeside(state.title).takeUnless { hasProviderMark(provider) },
                 ),
                 worktree = worktree,
-                failed = stopped && failed && !limited && !lost,
+                failed = stopped && (failed || state.standing == AgentStanding.Failed) && !limited && !lost,
                 limited = limited && !lost,
                 background = !state.exited && !lost && saved == null && inBackground(state.activity, state.standing, state.background),
             )
