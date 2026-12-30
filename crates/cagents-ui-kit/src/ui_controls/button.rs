@@ -1012,6 +1012,131 @@ mod tests {
         }
     }
 
+    /// A button that acts on press does so as the mouse goes down on it, and not
+    /// again as it is let go. A finger, the keyboard and assistive technology
+    /// press it as they do any other.
+    #[test]
+    fn a_button_that_acts_on_press_acts_once_however_it_is_pressed() {
+        use cosmic::iced::advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            widget::{Tree, operation::focusable},
+        };
+        use cosmic::iced::{Event, Point, Rectangle, Size, keyboard, touch};
+        use iced_accessibility::accesskit::{Action, ActionRequest, NodeId, TreeId};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 80.0));
+        let id = widget::Id::new("row");
+        let mut element: Element<'_, ()> = widget::button::custom(design::body("Open"))
+            .id(id.clone())
+            .on_press(())
+            .acts_on_press(true)
+            .into();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let over = node.bounds().center();
+        let beside = Point::new(node.bounds().width + 20.0, over.y);
+        let finger = touch::Finger(1);
+        let enter = keyboard::Key::Named(keyboard::key::Named::Enter);
+        for (event, at, presses, what) in [
+            (
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                beside,
+                0,
+                "a press beside it",
+            ),
+            (
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                over,
+                0,
+                "a release of a press beside it",
+            ),
+            (
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                over,
+                1,
+                "a press",
+            ),
+            (
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                over,
+                0,
+                "its release",
+            ),
+            (
+                Event::Touch(touch::Event::FingerPressed {
+                    id: finger,
+                    position: over,
+                }),
+                over,
+                0,
+                "a finger down",
+            ),
+            (
+                Event::Touch(touch::Event::FingerLifted {
+                    id: finger,
+                    position: over,
+                }),
+                over,
+                1,
+                "the finger up",
+            ),
+            (
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: enter.clone(),
+                    modified_key: enter,
+                    physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }),
+                beside,
+                1,
+                "Enter",
+            ),
+            (
+                Event::A11y(
+                    id.clone(),
+                    ActionRequest {
+                        action: Action::Click,
+                        target_tree: TreeId::ROOT,
+                        target_node: NodeId(1),
+                        data: None,
+                    },
+                ),
+                beside,
+                1,
+                "an assistive click",
+            ),
+        ] {
+            if matches!(event, Event::Keyboard(_)) {
+                element.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &mut focusable::focus::<()>(id.clone()),
+                );
+            }
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            assert_eq!(messages.len(), presses, "{what}");
+        }
+    }
+
     /// Tab moves through the buttons that can act and passes a disabled one
     /// over. A button disabled while focused keeps the focus, and Tab moves
     /// on from it. Operations that locate buttons still find a disabled one.

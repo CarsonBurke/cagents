@@ -321,16 +321,17 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
     if fail_retirement {
         fault.execute_batch("CREATE TRIGGER fail_resume_retirement BEFORE DELETE ON agent_authorities BEGIN SELECT RAISE(ABORT, 'fixture resume retirement refusal'); END;").unwrap();
     }
-    let connect = |intent| {
+    let connect_to = |session: &Session, intent| {
         crate::chat::client::ClientHandle::connect(
             crate::device::registry().primary(),
-            requested.clone(),
+            session.clone(),
             intent,
             None,
             false,
             |_| {},
         )
     };
+    let connect = |intent| connect_to(&requested, intent);
     let replaced = name == "named_claude_resume_failure_preserves_replacement_attachment";
     let first = if replaced {
         let (ready, paused) = std::sync::mpsc::sync_channel(1);
@@ -478,11 +479,35 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
         );
     }
 
-    if !fail_retirement {
+    // Every start in a helper registers its actor before its provider runs.
+    let actors = || {
+        registry
+            .lock()
+            .unwrap()
+            .native_actor_ownerships(None, 128)
+            .unwrap()
+            .len()
+    };
+    // `refused` starts nothing beside the conversation's running process.
+    let assert_joined_by_none = |running: &Session, refused: &Session| {
+        let before = actors();
+        let failure = connect_to(refused, chat::Intent::RetryStart).err().unwrap();
+        assert!(
+            failure.message.contains("This exact conversation already"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(actors(), before);
+        let state = host.lock().unwrap();
+        assert_eq!(state.chats.keys().collect::<Vec<_>>(), [&running.id]);
+        assert!(state.native_actor_startups.is_empty());
+    };
+    let prepared = (!fail_retirement).then(|| {
         // The real never-confirmed actor has a valid named issued descriptor
-        // and completed retirement. It is obsolete metadata, not authority to
-        // resume this history. Exercise the both-None confirmation case before
-        // any successful successor exists.
+        // and completed retirement. That proves its end, not that it had this
+        // conversation, so what still runs decides, and nothing does. Exercise
+        // the both-None confirmation case before any successful successor
+        // exists.
         let failed = registry
             .lock()
             .unwrap()
@@ -503,7 +528,15 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
         assert!(source.has_valid_native_continuity());
         assert_eq!(source.launch.session_id, requested.launch.session_id);
         let trace_before = fs::read(root.join("provider-trace.jsonl")).unwrap();
-        assert!(process(&host, 0, ClientRequest::ChatPrepareResume { source }).is_err());
+        let ServerResponse::ChatResumePrepared { session: prepared } =
+            process(&host, 0, ClientRequest::ChatPrepareResume { source }).unwrap()
+        else {
+            panic!("expected a resume beside the failed start")
+        };
+        // Only an allocation: no process, owner or history write comes of it.
+        assert_ne!(prepared.id, requested.id);
+        assert_eq!(prepared.launch, requested.launch);
+        assert_eq!(prepared.proof, None);
         assert_eq!(
             fs::read(root.join("provider-trace.jsonl")).unwrap(),
             trace_before
@@ -511,21 +544,27 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
         assert_eq!(fs::read(&history).unwrap(), history_before);
         assert!(host.lock().unwrap().chats.is_empty());
         assert!(host.lock().unwrap().native_actor_startups.is_empty());
-        assert_eq!(
-            registry
-                .lock()
-                .unwrap()
-                .native_actor_ownerships(None, 128)
-                .unwrap()
-                .len(),
-            2
-        );
-    }
+        assert_eq!(actors(), 2);
+
+        // While the prepared resume runs, even idle, the exact retry of the
+        // failed start gets no second process on the conversation.
+        let running = connect_to(&prepared, chat::Intent::Start).unwrap();
+        assert_eq!(running.session().id, prepared.id);
+        assert_joined_by_none(&prepared, &requested);
+        running.close().unwrap();
+        assert!(host.lock().unwrap().chats.is_empty());
+        assert_eq!(fs::read(&history).unwrap(), history_before);
+        prepared
+    });
 
     // The exact original request is retried only after the real failed owner
     // finishes normal Close, including a previously failed retirement write.
     let client = connect(chat::Intent::RetryStart).unwrap();
     let resumed = client.session();
+    // Nor does the prepared resume get one while the retried start runs.
+    if let Some(prepared) = &prepared {
+        assert_joined_by_none(&requested, prepared);
+    }
     // The adapter does not broadcast daemon change notifications. Wait for
     // normal history loading, then exercise the real Client visibility/read
     // path rather than asserting a potentially still-loading initial body.

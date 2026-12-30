@@ -1832,7 +1832,7 @@ impl Runtime {
     /// fail for it.
     pub(in crate::app::chat_ui) fn reported_errors(&self) -> impl Iterator<Item = &str> {
         self.own_error()
-            .filter(|_| !self.connection_offer_stands())
+            .filter(|_| !self.pane_speaks_for_connection())
             .into_iter()
             .chain(self.snapshot.error.as_deref())
             .filter(|message| !chat::failure::is_notice(message))
@@ -2569,10 +2569,12 @@ impl Runtime {
     const CONTENT_WIDTH: f32 = 500.0;
 
     /// Whether a reader who opened this conversation still waits to see it,
-    /// for the UI trace.
+    /// for the UI trace. One that can be read while its agent connects has
+    /// opened.
     pub(in crate::app) fn content_opening(&self) -> bool {
         self.presentation_evicted
             || self.snapshot.history_loading
+            || (self.nothing_said() && self.page_is_on_its_way())
             || self.opening_pending(None, Self::CONTENT_WIDTH)
     }
 
@@ -3764,11 +3766,7 @@ impl Runtime {
                     placeholder: "Bring this chat's account back to send",
                 })
             })
-            .or_else(|| {
-                self.start_blocked
-                    .filter(|_| !self.comes_back_on_send(fresh_available))
-                    .map(|reopen| reopen.unsendable(fresh_available))
-            });
+            .or_else(|| self.blocked_until(fresh_available));
         // While a plan waits, what is written here asks for changes to it.
         let changes_plan =
             !transitioning && unsendable.is_none() && self.plan_to_change().is_some();

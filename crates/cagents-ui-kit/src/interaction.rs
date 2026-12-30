@@ -5500,6 +5500,17 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     }
                     if visible && !state.tip_open {
                         state.tip_open = true;
+                        // A retained row can outlive the time its tip described.
+                        // Cache dynamic wording only for this opening.
+                        if let Some(Tip {
+                            source: TipSource::Dynamic { built, .. },
+                            content,
+                            ..
+                        }) = &mut self.tip
+                        {
+                            *built = None;
+                            *content = None;
+                        }
                         // A tip focus opened sits beside the control, not
                         // wherever the pointer happens to be.
                         state.tip_pointer = cursor

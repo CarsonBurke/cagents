@@ -390,7 +390,8 @@ fn bot_row(
             .control(grid.rail(chip, badges), bot.selected)
             .id(bot_row_focus_id(bot.id))
             .name(tip.clone())
-            .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open));
+            .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open))
+            .acts_on_press(true);
         return with_bot_context_menu(
             mount(crate::interaction::tooltip_beside(control, tip)),
             bot,
@@ -422,7 +423,8 @@ fn bot_row(
         .control(row_content, bot.selected)
         .id(bot_row_focus_id(bot.id))
         .name(tip.clone())
-        .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open));
+        .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open))
+        .acts_on_press(true);
     with_bot_context_menu(
         mount(beyond_name(
             control,
@@ -934,7 +936,8 @@ fn page_row(
             .control(grid.rail(glyph, badges), selected)
             .id(stable_id(id))
             .name(name.clone())
-            .on_press_maybe(press);
+            .on_press_maybe(press)
+            .acts_on_press(true);
         return grid.mount(crate::interaction::tooltip_beside(control, name));
     }
     let content = grid.content(
@@ -946,7 +949,8 @@ fn page_row(
         .control(content, selected)
         .id(stable_id(id))
         .name(name.clone())
-        .on_press_maybe(press);
+        .on_press_maybe(press)
+        .acts_on_press(true);
     grid.mount(if asks.is_some() {
         crate::interaction::tooltip_beside(control, format!("{waiting} waiting for approval"))
     } else {

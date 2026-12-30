@@ -12,6 +12,9 @@
 //! before. A device whose cagents predates this keeps the per-connection
 //! bridge (#5654).
 //!
+//! What the device says is packed for a window that can unpack it
+//! ([`packed`]).
+//!
 //! The device side passes bytes and reads none of them, so it serves whatever
 //! version of cagents runs at either end. An update of the device ends the
 //! streams whose daemon ended, and leaves the session: the next stream reaches
@@ -30,6 +33,7 @@ use std::{
 };
 
 mod carry;
+mod packed;
 pub(super) use carry::serve_stdio;
 
 /// The one version both sides speak; a device answering another is told
@@ -110,6 +114,8 @@ enum Kind {
     Ping = 9,
     Pong = 10,
     GoAway = 11,
+    /// Part of what the device packed; see [`packed`].
+    Packed = 12,
 }
 
 impl Kind {
@@ -126,6 +132,7 @@ impl Kind {
             9 => Self::Ping,
             10 => Self::Pong,
             11 => Self::GoAway,
+            12 => Self::Packed,
             _ => return None,
         })
     }
@@ -289,38 +296,80 @@ impl Decoder {
     }
 }
 
+/// Adds one frame to `bytes`.
+fn put(bytes: &mut VecDeque<u8>, kind: Kind, stream: u32, payload: &[u8]) {
+    debug_assert!(payload.len() <= MAX_PAYLOAD);
+    bytes.push_back(kind as u8);
+    bytes.extend(stream.to_be_bytes());
+    bytes.extend((payload.len() as u32).to_be_bytes());
+    bytes.extend(payload);
+}
+
 /// Framed bytes waiting for the session's pipe.
 #[derive(Default)]
 struct Outbound {
+    /// What the pipe is given next.
     bytes: VecDeque<u8>,
+    /// Takes what is said, once the other side asked for it packed.
+    packer: Option<packed::Packer>,
 }
 
 impl Outbound {
     fn push(&mut self, kind: Kind, stream: u32, payload: &[u8]) {
-        debug_assert!(payload.len() <= MAX_PAYLOAD);
-        self.bytes.push_back(kind as u8);
-        self.bytes.extend(stream.to_be_bytes());
-        self.bytes.extend((payload.len() as u32).to_be_bytes());
-        self.bytes.extend(payload);
+        match &mut self.packer {
+            Some(packer) => packer.push(kind, stream, payload),
+            None => put(&mut self.bytes, kind, stream, payload),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len() + self.packer.as_ref().map_or(0, packed::Packer::waiting)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     fn full(&self) -> bool {
-        self.bytes.len() >= OUTBOUND_LIMIT
+        self.len() >= OUTBOUND_LIMIT
     }
 
-    /// Writes what the pipe takes now.
+    /// Writes what the pipe takes now. More is packed only once it took the
+    /// rest: the longer a slow link lets it wait, the more is packed together.
     fn flush(&mut self, writer: &mut File) -> io::Result<()> {
-        while !self.bytes.is_empty() {
-            let (front, _) = self.bytes.as_slices();
-            match writer.write(front) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(written) => drop(self.bytes.drain(..written)),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Err(error) => return Err(error),
+        loop {
+            while !self.bytes.is_empty() {
+                let (front, _) = self.bytes.as_slices();
+                match writer.write(front) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(written) => drop(self.bytes.drain(..written)),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+            match &mut self.packer {
+                Some(packer) if packer.waiting() > 0 => packer.pack(&mut self.bytes)?,
+                _ => return Ok(()),
             }
         }
+    }
+
+    /// Packs what is said from now on, for a window that looks that far back.
+    fn pack(&mut self, look_back: u8) -> io::Result<()> {
+        if self.packer.is_none() {
+            self.packer = Some(packed::Packer::new(look_back)?);
+        }
         Ok(())
+    }
+
+    /// Packs what was said until now and no more, so that all there is to
+    /// send is in `bytes`.
+    fn stop_packing(&mut self) -> io::Result<()> {
+        match self.packer.take() {
+            Some(packer) => packer.finish(&mut self.bytes),
+            None => Ok(()),
+        }
     }
 }
 
@@ -762,12 +811,15 @@ fn serve_by(
     };
     loop {
         outbound.flush(&mut output)?;
-        if input_done && outbound.bytes.is_empty() {
+        if input_done && outbound.is_empty() {
             return Ok(None);
         }
         // Whoever goes on can't wait for what a thread of this one opens, and
         // isn't given more to send than a session usually holds.
         if hand_on && greeted && !input_done && opening.is_empty() && !outbound.full() {
+            // It may be a version that doesn't pack. One that does is asked
+            // to by the next ping.
+            outbound.stop_packing()?;
             return Ok(Some(Bridged {
                 input,
                 output,
@@ -786,7 +838,7 @@ fn serve_by(
             ),
             pollfd(
                 output.as_raw_fd(),
-                if outbound.bytes.is_empty() {
+                if outbound.is_empty() {
                     0
                 } else {
                     libc::POLLOUT
@@ -800,9 +852,7 @@ fn serve_by(
             &mut descriptors,
             gone_at.map(|at| at.saturating_duration_since(clock())),
         )?;
-        if descriptors[1].revents & (libc::POLLERR | libc::POLLHUP) != 0
-            && outbound.bytes.is_empty()
-        {
+        if descriptors[1].revents & (libc::POLLERR | libc::POLLHUP) != 0 && outbound.is_empty() {
             // This computer stopped reading: the session is over.
             return Ok(None);
         }
@@ -854,6 +904,9 @@ fn serve_by(
                     }
                     Kind::Ping => {
                         heard.pings = true;
+                        if let Some(look_back) = packed::asked(&frame.payload) {
+                            outbound.pack(look_back)?;
+                        }
                         outbound.push(Kind::Pong, 0, &frame.payload);
                         // Often enough for a session with streams, which is
                         // the only one worth handing on. Said once, it holds
@@ -960,7 +1013,7 @@ struct Ping {
 
 struct Session {
     link: Link,
-    decoder: Decoder,
+    decoder: packed::Unpacker,
     outbound: Outbound,
     /// The carrier diagnostics and the session’s progress.
     status: Arc<StreamStatus>,
@@ -1028,10 +1081,13 @@ impl Session {
             })?;
         let mut outbound = Outbound::default();
         outbound.push(Kind::Hello, 0, &hello());
+        // Only to have the device pack from the start: nobody waits for the
+        // answer.
+        outbound.push(Kind::Ping, 0, &packed::ping(0));
         let _ = outbound.flush(&mut link.input);
         Ok(Self {
             link,
-            decoder: Decoder::default(),
+            decoder: packed::Unpacker::default(),
             outbound,
             status,
             greeting: Greeting::Pending,
@@ -1066,7 +1122,7 @@ impl Session {
     /// Reads what the device sent. Returns connections to send again
     /// elsewhere, as when the device's cagents was replaced.
     fn read(&mut self, device: &Device) -> io::Result<Vec<Waiting>> {
-        let filled = fill(&mut self.link.output, &mut self.decoder)?;
+        let filled = fill(&mut self.link.output, &mut self.decoder.arriving)?;
         self.output_done = filled.ended;
         if filled.received {
             self.heard = Instant::now();
@@ -1157,7 +1213,7 @@ impl Session {
                 Kind::Pong => {
                     if self
                         .ping
-                        .is_some_and(|ping| frame.payload == ping.token.to_be_bytes())
+                        .is_some_and(|ping| frame.payload == packed::ping(ping.token))
                     {
                         self.ping = None;
                     }
@@ -1221,7 +1277,7 @@ impl Session {
     }
 
     fn ask(&mut self, now: Instant, token: u64, within: Duration) {
-        self.outbound.push(Kind::Ping, 0, &token.to_be_bytes());
+        self.outbound.push(Kind::Ping, 0, &packed::ping(token));
         self.ping = Some(Ping {
             token,
             sent: now,
@@ -1810,7 +1866,7 @@ fn run_noticing(
             ));
             layout.push((index, Slot::Output));
             descriptors.push(pollfd(
-                if session.outbound.bytes.is_empty() {
+                if session.outbound.is_empty() {
                     -1
                 } else {
                     session.link.input.as_raw_fd()

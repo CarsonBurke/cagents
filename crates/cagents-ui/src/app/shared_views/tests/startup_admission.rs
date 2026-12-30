@@ -2205,7 +2205,16 @@ fn exact_retained_saved_text_is_data_after_scope_admission_not_a_hosted_waiver()
     assert!(daemon.requests().is_empty());
 }
 
-fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
+/// When a pane goes whose conversation is being found again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retired {
+    /// Its start still stands in the line.
+    BeforeItsTurn,
+    /// The daemon has answered, and the window has yet to hear it.
+    BeforeReady,
+}
+
+fn exercise_canonical_upgrade(refuse_lineage: bool, retired: Option<Retired>) {
     let (mut app, active, hidden, mut pane, identity) = cached_chat();
     let CardKind::Chat(source) = &pane.kind else {
         unreachable!()
@@ -2275,7 +2284,7 @@ fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
         .expect("restoring unmatched ownership needs a seed receipt");
     let receipt = seeded_view(request, &authoritative, &authoritative);
     let admission = app.apply_workspace_model_update(receipt);
-    if !refuse_lineage && !retire_before_ready {
+    if !refuse_lineage && retired.is_none() {
         let before = app.persistent_workspace();
         assert_eq!(
             before
@@ -2292,7 +2301,7 @@ fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
             Some(text)
         );
     }
-    if retire_before_ready {
+    let retire = |app: &mut Cagents| {
         let before = app.workspace_model.clone();
         let mut newer = before.clone();
         let view = newer
@@ -2312,16 +2321,24 @@ fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
         advance_views(&mut newer, scopes);
         let update = observe_views(&before, &newer, edit, view_effects(&before, &newer, scopes));
         let projection = app.apply_workspace_model_update(update);
-        settle(&mut app, projection);
+        settle(app, projection);
         assert!(!app.chat_start_pending(pane.id));
         assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+    };
+    if retired == Some(Retired::BeforeItsTurn) {
+        retire(&mut app);
     }
     let mut ready_seen = false;
     let mut receipt_seen = false;
+    let mut late = None;
     settle_observing(&mut app, admission, |app, message| {
         if matches!(&message, Message::ChatUi(chat_ui::Action::Ready(..))) && !ready_seen {
             ready_seen = true;
-            if !refuse_lineage && !retire_before_ready {
+            if retired == Some(Retired::BeforeReady) {
+                late = Some(message);
+                return None;
+            }
+            if !refuse_lineage && retired.is_none() {
                 assert_eq!(
                     app.persistent_workspace()
                         .cards
@@ -2342,20 +2359,37 @@ fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
         }
         Some(message)
     });
+    if let Some(late) = late {
+        retire(&mut app);
+        settle_observing(&mut app, cosmic::task::message(late), |_, message| {
+            receipt_seen |= matches!(
+                &message,
+                Message::ChatUi(chat_ui::Action::UpgradeCommitted(..))
+            );
+            Some(message)
+        });
+    }
     assert!(ready_seen);
-    assert_eq!(daemon.resolutions(), vec![source.clone()]);
-    assert_eq!(
-        daemon.requests(),
-        if refuse_lineage {
-            Vec::new()
-        } else {
-            vec![canonical.clone()]
-        },
-        "refused lineage cannot fall back to provider activation"
-    );
+    if retired == Some(Retired::BeforeItsTurn) {
+        assert!(
+            daemon.resolutions().is_empty() && daemon.requests().is_empty(),
+            "nobody waits for a conversation whose pane went before its turn"
+        );
+    } else {
+        assert_eq!(daemon.resolutions(), vec![source.clone()]);
+        assert_eq!(
+            daemon.requests(),
+            if refuse_lineage {
+                Vec::new()
+            } else {
+                vec![canonical.clone()]
+            },
+            "refused lineage cannot fall back to provider activation"
+        );
+    }
     assert!(!app.chat_start_pending(pane.id));
     let saved = app.persistent_workspace();
-    if retire_before_ready {
+    if retired.is_some() {
         assert!(
             !receipt_seen,
             "a stale Ready cannot authorize a writer rebind"
@@ -3443,7 +3477,7 @@ fn canonical_upgrade_authenticates_lineage_and_preserves_original_content_throug
     ) {
         return;
     }
-    exercise_canonical_upgrade(false, false);
+    exercise_canonical_upgrade(false, None);
 }
 
 #[test]
@@ -3452,7 +3486,7 @@ fn refused_canonical_upgrade_keeps_the_draft_on_its_pane_without_provider_activa
     {
         return;
     }
-    exercise_canonical_upgrade(true, false);
+    exercise_canonical_upgrade(true, None);
 }
 
 #[test]
@@ -3463,7 +3497,17 @@ fn canonical_retirement_before_upgrade_ready_preserves_source_content_and_ignore
     ) {
         return;
     }
-    exercise_canonical_upgrade(false, true);
+    exercise_canonical_upgrade(false, Some(Retired::BeforeReady));
+}
+
+#[test]
+fn canonical_retirement_before_an_upgrades_turn_preserves_source_content_and_asks_nothing() {
+    if isolated(
+        "canonical_retirement_before_an_upgrades_turn_preserves_source_content_and_asks_nothing",
+    ) {
+        return;
+    }
+    exercise_canonical_upgrade(false, Some(Retired::BeforeItsTurn));
 }
 
 #[test]

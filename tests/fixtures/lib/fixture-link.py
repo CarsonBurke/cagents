@@ -4,12 +4,15 @@ from collections import deque
 import math
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import select
 import signal
 import struct
 import subprocess
 import sys
+from threading import Thread
 import time
+import zlib
 
 
 BUFFER_LIMIT = 256 * 1024
@@ -21,17 +24,23 @@ class LinkLost(Exception):
 
 
 class Direction:
-    def __init__(self, rate, delay, started):
+    def __init__(self, rate, delay, started, compressed):
         self.rate = rate
         self.delay = delay
         self.started = started
         self.sent = 0
         self.size = 0
+        # When, what, and how many bytes of the link each byte of it takes.
         self.chunks = deque()
+        self.compressor = zlib.compressobj(6) if rate and compressed else None
 
     def append(self, chunk, now):
         if chunk:
-            self.chunks.append((now + self.delay, memoryview(chunk)))
+            taken = 1
+            if self.compressor:
+                packed = self.compressor.compress(chunk) + self.compressor.flush(zlib.Z_PARTIAL_FLUSH)
+                taken = len(packed) / len(chunk)
+            self.chunks.append((now + self.delay, memoryview(chunk), taken))
             self.size += len(chunk)
 
     def clear(self):
@@ -42,26 +51,28 @@ class Direction:
         """Bytes in the first chunk eligible to send, and when to check again."""
         if not self.chunks:
             return 0, 200
-        ready_at, chunk = self.chunks[0]
+        ready_at, chunk, taken = self.chunks[0]
         if now < ready_at:
             return 0, math.ceil((ready_at - now) * 1000)
         if not self.rate:
             return len(chunk), 200
-        elapsed = now - self.started
-        # An idle link banks at most one second of bandwidth.
-        self.sent = max(self.sent, int((elapsed - 1) * self.rate))
-        available = int(elapsed * self.rate) - self.sent
+        # Bank a second of bandwidth, or enough to send one byte if
+        # compression makes even that take longer.
+        earned = (now - self.started) * self.rate
+        bank = min(earned - self.sent, max(self.rate, taken))
+        self.sent = earned - bank
+        available = int(bank / taken)
         return min(len(chunk), available), 20 if available <= 0 else 200
 
     def write(self, fd, allowance):
-        ready_at, chunk = self.chunks[0]
+        ready_at, chunk, taken = self.chunks[0]
         sent = os.write(fd, chunk[:allowance])
         self.size -= sent
-        self.sent += sent
+        self.sent += sent * taken
         if sent == len(chunk):
             self.chunks.popleft()
         else:
-            self.chunks[0] = (ready_at, chunk[sent:])
+            self.chunks[0] = (ready_at, chunk[sent:], taken)
         return sent
 
 
@@ -104,27 +115,44 @@ def written(path):
 class Recording:
     """What a link carried, as the window's end saw it: a clock reading, the
     direction (0 to the device, 1 from it), a length and that many bytes for
-    each piece. `scripts/device-traffic` reads it."""
+    each piece. `scripts/device-traffic` reads it. A thread of its own writes
+    it, so that the link never waits for the disk."""
 
     PIECE = struct.Struct(">dBI")
 
     def __init__(self, device):
-        self.file = None
+        self.file = self.writer = None
+        self.pieces = SimpleQueue()
         directory = device / "link-recordings"
         if directory.is_dir():
             name = f"{time.time_ns()}-{os.getpid()}"
             self.file = open(directory / name, "xb", buffering=0)
 
+    def write(self):
+        while piece := self.pieces.get():
+            self.file.write(piece)
+
     def add(self, direction, data):
-        if self.file and data:
-            self.file.write(self.PIECE.pack(time.time(), direction, len(data)) + bytes(data))
+        if not self.file or not data:
+            return
+        if not self.writer:
+            # Not any sooner: starting the link's command forks.
+            self.writer = Thread(target=self.write, daemon=True)
+            self.writer.start()
+        self.pieces.put(self.PIECE.pack(time.time(), direction, len(data)) + bytes(data))
+
+    def close(self):
+        if self.writer:
+            self.pieces.put(None)
+            self.writer.join()
 
 
 class DeviceLink:
-    def __init__(self, device, host):
+    def __init__(self, device, host, compressed=False):
         self.device = device
         self.recording = Recording(device)
         self.host = host
+        self.compressed = compressed
         self.silence = device / "silence-open"
         self.silence_before = written(self.silence)
         self.delay = (number(device / "link-delay-ms") or 0) / 1000
@@ -168,8 +196,8 @@ class DeviceLink:
             os.set_blocking(fd, False)
 
         started = time.monotonic()
-        outbound = Direction(self.up_rate, self.delay, started)
-        inbound = Direction(self.down_rate, self.delay, started)
+        outbound = Direction(self.up_rate, self.delay, started, self.compressed)
+        inbound = Direction(self.down_rate, self.delay, started, self.compressed)
         reading = answering = device_input_open = True
         silenced = False
         while answering or inbound.size:
@@ -319,10 +347,10 @@ def _read_exit_code(status_r, timeout=None):
     return int(text) if text else 255
 
 
-def relay_command(device, host, command):
+def relay_command(device, host, command, compressed):
     """Relay a command after the SSH fixture has validated the login paths."""
     try:
-        link = DeviceLink(Path(device), host)
+        link = DeviceLink(Path(device), host, compressed)
     except (ValueError, OverflowError) as error:
         print(f"fixture-ssh: {error}", file=sys.stderr)
         return 255
@@ -356,6 +384,7 @@ def relay_command(device, host, command):
     finally:
         close_in()
         close_out()
+        link.recording.close()
         if not exited:
             try:
                 os.killpg(pgid, signal.SIGHUP)

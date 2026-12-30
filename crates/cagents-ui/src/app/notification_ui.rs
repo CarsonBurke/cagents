@@ -1384,6 +1384,25 @@ impl Cagents {
         self.sync_notification_presence();
     }
 
+    /// The bot whose run a notice listed here tells of, if its chat is still
+    /// known as the bot's.
+    fn noticed_run_bot(&self, run: RunId) -> Option<uuid::Uuid> {
+        let notices = &self.notification_ui.snapshot.notices;
+        let session = notices
+            .iter()
+            .filter(|notice| notice.event.target == Target::AgentRun(run))
+            .find_map(|notice| notice.event.source_session())?;
+        let agent = self.workspace_model.agents.iter().find(|agent| {
+            let shown = agent.session.as_ref().map(|shown| shown.id());
+            let console = agent.console.as_ref().map(|console| console.id);
+            shown == Some(session) || console == Some(session)
+        })?;
+        match agent.origin {
+            crate::agent_execution::Origin::Automation { id } => Some(id),
+            _ => None,
+        }
+    }
+
     fn can_open_in_automations(&self) -> bool {
         !self.workspace_inputs_blocked()
             && !self.focused_repository_is_saving()
@@ -1749,9 +1768,8 @@ impl Cagents {
                     ));
                     return self.activate_main_window(None);
                 }
-                let open = self.open_bots_page(bot_place::BotPlace::Shared);
-                let read = self.update_automation_ui(crate::automation_ui::Action::InspectRun(run));
-                Task::batch([open, read, self.activate_main_window(None)])
+                let open = self.open_bot_run(run, self.noticed_run_bot(run));
+                Task::batch([open, self.activate_main_window(None)])
             }
             Action::Test => {
                 if std::mem::replace(&mut self.notification_ui.testing, true) {
