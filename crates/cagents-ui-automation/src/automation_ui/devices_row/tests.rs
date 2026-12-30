@@ -686,8 +686,10 @@ fn ticks_that_cannot_be_read_do_not_hold_the_bot_back() {
     }
 }
 
+const NOT_YET: &str = "Saved, but its devices weren’t. Save again to turn it on.";
+
 /// Once the devices are read, the row shows the ticks and saving again saves
-/// them, so it no longer says otherwise.
+/// them. It says so then, and still that the bot is off.
 #[test]
 fn ticks_read_after_a_save_are_saved_by_the_next() {
     let (mut state, mut saved) = unread_form();
@@ -696,7 +698,7 @@ fn ticks_read_after_a_save_are_saved_by_the_next() {
     assert_eq!(state.error.as_deref(), Some(WITH_THOSE_IT_HAD));
     let read = state.devices_to_read().expect("they are read again");
     answer(&mut state, read);
-    assert_eq!(state.error, None);
+    assert_eq!(state.error.as_deref(), Some(NOT_YET));
     assert!(state.draft_dirty());
 
     press_save(&mut state, &mut saved);
@@ -736,12 +738,8 @@ fn each_press_decides_anew_what_becomes_of_the_ticks() {
     press_save(&mut state, &mut saved);
     received(&mut state, &saved);
     state.update(super::super::Action::ReadDevices);
-    assert_eq!(state.error, None);
+    assert_eq!(state.error.as_deref(), Some(NOT_YET));
     press_save(&mut state, &mut saved);
     assert!(received(&mut state, &saved).is_none());
-    let error = state.error.as_deref();
-    assert_eq!(
-        error,
-        Some("Saved, but its devices weren’t. Save again to turn it on.")
-    );
+    assert_eq!(state.error.as_deref(), Some(NOT_YET));
 }

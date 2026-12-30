@@ -515,7 +515,7 @@ impl State {
         let told = draft.devices.told;
         draft.devices.read(result);
         if told && !draft.devices.told {
-            self.unsay_devices_unsaved();
+            self.save_devices_again();
         }
     }
 
@@ -524,16 +524,17 @@ impl State {
             draft.devices.failure = None;
             draft.devices.asked = false;
             if std::mem::take(&mut draft.devices.told) {
-                self.unsay_devices_unsaved();
+                self.save_devices_again();
             }
         }
     }
 
-    /// Takes back what saving again was said to do, which it no longer does.
-    fn unsay_devices_unsaved(&mut self) {
+    /// Saving again no longer goes on without the devices chosen, as the form
+    /// said. It still has to say that the bot is saved, which may have paused it.
+    fn save_devices_again(&mut self) {
         let said = self.error.as_deref();
         if said.is_some_and(|error| error.starts_with(DEVICES_UNSAVED)) {
-            self.clear_error();
+            self.say_devices_unsaved(None, false);
         }
     }
 
