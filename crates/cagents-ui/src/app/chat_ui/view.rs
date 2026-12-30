@@ -845,7 +845,7 @@ fn inline_chip_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
             crate::ui_controls::focus_ring(
                 widget::button::Style {
                     background: (hovered && !keyboard_focused)
-                        .then(|| iced::Background::Color(design::soft_lift_pressed(theme))),
+                        .then(|| iced::Background::Color(design::lift_pressed(theme))),
                     icon_color: Some(if hovered || keyboard_focused {
                         component.on.into()
                     } else {

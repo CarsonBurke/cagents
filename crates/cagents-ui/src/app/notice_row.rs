@@ -775,7 +775,7 @@ impl Cagents {
             .class(if quiet {
                 crate::ui_controls::control_style(false, None)
             } else {
-                crate::ui_controls::button::soft_class()
+                crate::ui_controls::button::secondary_class()
             })
             .height(CONTROL_HEIGHT)
             .padding(Padding::from([0.0, space::XS]))

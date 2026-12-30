@@ -186,18 +186,21 @@ enum Status {
     Disabled,
 }
 
+/// How strongly a field is tinted with its surface's ink.
+const WELL: f32 = 0.04;
+
 /// A field's look in `status`: a well in the surface with a hairline edge.
 fn appearance(status: Status, theme: &cosmic::Theme) -> cosmic::widget::text_input::Appearance {
     let container = theme.current_container();
-    let surface: iced::Color = container.base.into();
     let on: iced::Color = container.on.into();
     let cosmic = theme.cosmic();
     cosmic::widget::text_input::Appearance {
         // A field is a well in the surface rather than a raised control:
-        // it holds the user's text, it is not pressed.
+        // it holds the user's text, it is not pressed. Translucent, so it
+        // shows on a card and in a dialog as on the pane.
         background: iced::Background::Color(match status {
-            Status::Disabled => surface,
-            _ => design::mix(surface, on, 0.04),
+            Status::Disabled => iced::Color::TRANSPARENT,
+            _ => design::ink_tint(theme, WELL),
         }),
         border_radius: design::RADIUS_S.into(),
         border_offset: None,
@@ -286,10 +289,9 @@ fn editor_style(
 /// Text scrolled past either end of a fixed height runs on through the
 /// vertical inset to the edge rather than being cut off at the inset, and
 /// fades into the field across the inset and up to a line into the text, so
-/// the edge line shows there is more at every scroll position (#3044). A
-/// caller that restyles the editor keeps the fade into its own background,
-/// which must be opaque; a transparent editor on another surface names that
-/// surface with [`TextEditor::fade_into_surface`].
+/// the edge line shows there is more at every scroll position (#3044). The
+/// fade is into the editor's background as it looks on the pane; an editor on
+/// a card or in a dialog says so with [`TextEditor::on_surface`].
 pub fn editor<'a, Message: Clone + 'static>(
     name: impl Into<Cow<'a, str>>,
     content: &'a cosmic::iced::widget::text_editor::Content<cosmic::Renderer>,

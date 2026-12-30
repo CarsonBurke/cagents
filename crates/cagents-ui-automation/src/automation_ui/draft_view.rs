@@ -768,6 +768,7 @@ impl Draft {
                         "Command to run first",
                         "Runs as you, outside the agent’s permissions.",
                         crate::ui_controls::field::editor("Command to run first", &self.shell)
+                            .on_surface(crate::design::raised)
                             .on_action(Action::Shell)
                             .on_cursor(Action::ShellCursor)
                             .height(120)
