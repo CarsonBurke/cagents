@@ -5073,6 +5073,7 @@ impl Cagents {
                     }
                     let written_in = view::denial_note_id(target, &request);
                     runtime.denial_notes.insert(request);
+                    runtime.request_cards.show_choices(None);
                     // The box moves the answers, and an Enter pressed twice
                     // must not send the note it opened.
                     runtime.request_cards.moved();
@@ -5123,6 +5124,7 @@ impl Cagents {
             }
             Action::FocusRequest(target) => return self.focus_request(target),
             Action::RefuseRequest(target, serial) => return self.refuse_request(target, serial),
+            Action::RequestChoices(target, open) => return self.show_request_choices(target, open),
             Action::RequestKeyboard(target, serial, focus) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.note_request_keyboard(serial, focus);

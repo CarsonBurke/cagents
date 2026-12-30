@@ -11251,8 +11251,8 @@ fn a_reviewer_answers_with_a_decision_codex_lists() {
     }
 }
 
-/// `Request::declined_by` agrees with the Codex and ACP adapters on opaque
-/// decisions, including Codex `cancel` (stopping the turn) and ACP options
+/// `Request::declined_by` and `Request::answered_by` agree with the Codex and
+/// ACP adapters on opaque decisions, including Codex `cancel` (stopping the turn) and ACP options
 /// whose IDs or labels mislead by themselves.
 #[test]
 fn request_declined_by_matches_codex_and_acp_adapters() {
@@ -11346,6 +11346,9 @@ fn request_declined_by_matches_codex_and_acp_adapters() {
     assert_eq!(shown.declined_by(deny), Some(false));
     assert_eq!(shown.declined_by(always_refuse), Some(true));
     assert_eq!(shown.declined_by(reject_forever), None);
+    use crate::chat::subject::Answered;
+    assert_eq!(shown.answered_by(cancel), Some(Answered::Allowed));
+    assert_eq!(shown.answered_by(reject_forever), Some(Answered::Refused));
     assert!(crate::automations::prompts::outlasts_chat(cancel));
     assert!(!crate::automations::prompts::outlasts_chat(always_refuse));
     assert!(crate::automations::prompts::outlasts_chat(reject_forever));
@@ -11583,6 +11586,13 @@ fn a_reviewer_and_an_agent_answer_each_provider_by_the_id_shown() {
         };
         let (handle, shown) = ask();
         if let Some(lasting) = lasting {
+            // A card files it under the yes it widens.
+            let choice = shown.actions.iter().find(|choice| choice.id == lasting);
+            assert_eq!(
+                choice.and_then(|choice| shown.answered_by(choice)),
+                Some(crate::chat::subject::Answered::Allowed),
+                "{provider:?}"
+            );
             for refused in [
                 handle.answer_reviewed(reviewed_answer(&shown, Some(lasting), false)),
                 handle.answer_by_agent(pending_answer(&shown, lasting).answer),

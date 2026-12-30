@@ -2551,6 +2551,8 @@ struct Grouping<'c> {
     settled_folds: &'c HashSet<String>,
     /// Whether the lead's plan card is pinned over this transcript.
     plan_pinned: bool,
+    /// The steps whose requests wait for an answer.
+    asked_steps: asked_steps::AskedSteps,
     directory: &'c std::path::Path,
 }
 
@@ -2585,6 +2587,12 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     fn helper(&self, agent: &str) -> Option<&'c chat::Subagent> {
         let listed = self.listed(agent).unwrap_or(agent);
         self.subagents.iter().find(|helper| helper.id == listed)
+    }
+    fn asked_about(&self, item: &chat::Item) -> bool {
+        let is_card = self
+            .coordinated(item)
+            .is_some_and(coordination::Coordinated::is_card);
+        self.asked_steps.stands_for(&item.id, is_card)
     }
     fn publishes_plan(&self, item: &chat::Item) -> bool {
         // Claude Code's to-do list is the conversation's plan, whether

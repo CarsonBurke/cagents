@@ -14429,52 +14429,78 @@ fn decisions_with_terms_read_as_words() {
         json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":
             {"action":action,"host":"registry.npmjs.org"}}})
     };
+    use chat::subject::Answered::{Allowed, Refused};
     let cases = [
-        (json!("accept"), "Allow once", ""),
+        (json!("accept"), "Allow once", "", Some(Allowed)),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}}),
             "Always allow “git push”",
             "Allows every command that starts with git push to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            Some(Allowed),
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","commit","-m","two words"]}}),
             "Always allow “git commit -m 'two words'”",
             "Allows every command that starts with git commit -m 'two words' to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            Some(Allowed),
         ),
         (
             network("allow"),
             "Always allow registry.npmjs.org",
             "Allows network access to registry.npmjs.org, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            Some(Allowed),
         ),
         (
             network("deny"),
             "Always deny registry.npmjs.org",
             "Refuses network access to registry.npmjs.org, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            Some(Refused),
         ),
         // Nothing the wording would leave out goes unsaid.
         (
             network("inspect"),
             "Apply network policy amendment",
             "network_policy_amendment:\n  action: inspect\n  host: registry.npmjs.org",
+            None,
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git"],"expires":true}}),
             "Always allow",
             "expires: true\nexecpolicy_amendment:\n  - git",
+            None,
         ),
         (
             json!({"acceptWithNetworkPolicy":{"host":"example.com"}}),
             "Accept with network policy",
             "host: example.com",
+            None,
         ),
         (
             json!({"acceptForFolder":{"path":"/srv"},"notifyOwner":true}),
             "Accept for folder, Notify owner",
             "notifyOwner: true\nacceptForFolder:\n  path: /srv",
+            None,
         ),
     ];
-    for (decision, label, says) in cases {
-        assert_eq!(answer("decision-1", decision), (label.into(), says.into()));
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "asked".into(),
+        title: String::new(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+        subject: None,
+    };
+    for (decision, label, says, way) in cases {
+        let (named, described) = answer("decision-1", decision);
+        assert_eq!((named.as_str(), described.as_str()), (label, says));
+        // One it can't read is neither a yes nor a no.
+        let choice = Choice {
+            id: "decision-1".into(),
+            label: named,
+            description: described,
+        };
+        assert_eq!(request.answered_by(&choice), way, "{label}");
     }
     // The adapter's own decisions grant what the request lists.
     let grant = json!({"permissions":{"network":{"enabled":true}},"scope":"session"});

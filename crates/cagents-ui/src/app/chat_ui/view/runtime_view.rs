@@ -4078,6 +4078,15 @@ impl Runtime {
                             .composer_history(target, redo)
                             .map(text_editor::Binding::Custom);
                     }
+                    // The other answers of a request go before the turn does.
+                    if self.shows_other_answers()
+                        && !menu_open
+                        && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::RequestChoices(target, None),
+                        )));
+                    }
                     // A list or menu open over the box has these keys, however
                     // it was opened, and none of them sends the draft from
                     // under it: see `Cagents::chat_menu_key`.

@@ -82,7 +82,8 @@ mod keycap;
 #[cfg(any(test, feature = "test-support"))]
 pub use keycap::printed_here;
 pub use keycap::{
-    CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height, spoken_chords,
+    CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height, key_hints_width,
+    spoken_chords,
 };
 mod rich_tip;
 pub use rich_tip::{RichTip, TipBody, TipRow, TipTone, find as find_tips};
@@ -461,13 +462,19 @@ impl Operation for LeaveStops {
     }
 }
 
-/// Whether all of `bounds` is in `viewport`, give or take a rounded pixel.
+/// Whether all of `bounds` is in `viewport`, give or take a rounded pixel. What
+/// is taller than that can never be: it is in view once it fills it.
 fn in_view(bounds: Rectangle, viewport: &Rectangle) -> bool {
     const ROUNDING: f32 = 0.5;
+    let (bottom, end) = (bounds.y + bounds.height, viewport.y + viewport.height);
+    let whole = bounds.y >= viewport.y - ROUNDING && bottom <= end + ROUNDING;
+    let fills = viewport.height > 0.0
+        && bounds.height > viewport.height
+        && bounds.y <= viewport.y + ROUNDING
+        && bottom >= end - ROUNDING;
     bounds.x >= viewport.x - ROUNDING
-        && bounds.y >= viewport.y - ROUNDING
         && bounds.x + bounds.width <= viewport.x + viewport.width + ROUNDING
-        && bounds.y + bounds.height <= viewport.y + viewport.height + ROUNDING
+        && (whole || fills)
 }
 
 impl Operation for ChildFocus {
