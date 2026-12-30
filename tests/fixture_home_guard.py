@@ -642,6 +642,28 @@ class FixtureDevice(Home):
         self.assertIn(f"to the device: {len(sent)} bytes", read)
         self.assertRegex(read, r" 2 x probe \(largest 20, 1 distinct\)")
 
+    @unittest.skipIf(sys.version_info < (3, 14), "zstd came with Python 3.14")
+    def test_a_recorded_link_says_what_a_device_packed(self):
+        from compression import zstd
+        recordings = self.device / "link-recordings"
+        recordings.mkdir()
+        frame = lambda kind, stream, body: bytes([kind]) + struct.pack(">II", stream, len(body)) + body
+        ask = lambda request: b"\0\1" + bytes([request]) + b"\0\0\0\5probe" + b"body" * 100
+        message = lambda body: struct.pack(">I", len(body)) + body
+        said = frame(2, 1, b"") + b"".join(frame(5, 1, message(ask(request))) for request in (1, 2, 3))
+        # In pieces that end where they please, by two versions one after the
+        # other.
+        first, second = zstd.ZstdCompressor(), zstd.ZstdCompressor()
+        packed = [first.compress(said[:300], first.FLUSH_BLOCK), first.compress(said[300:700], first.FLUSH_FRAME),
+                  second.compress(said[700:], second.FLUSH_BLOCK)]
+        sent = frame(1, 0, b"cagents-multiplex\1") + b"".join(frame(12, 0, piece) for piece in packed)
+        link = self.open_link("cat")
+        self.assertEqual(link.communicate(sent, timeout=5)[0], sent)
+        read = subprocess.run([sys.executable, "-I", "-B", ROOT / "scripts/device-traffic", recordings],
+                              capture_output=True, text=True, timeout=30, check=True).stdout
+        self.assertIn(f"from the device: {len(sent)} bytes", read)
+        self.assertRegex(read, r" 3 x probe \(largest 416, 1 distinct\)")
+
     def test_only_the_next_link_loses_replies_after_the_prefix(self):
         marker = self.device / "blackhole-next-after-bytes"
         marker.write_text("2\n")

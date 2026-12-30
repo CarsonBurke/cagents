@@ -586,10 +586,11 @@ applies backpressure. The delay and bandwidth settings can be used together.
 To see what a window and the device say to each other, create the directory
 `devices/fixture-device/link-recordings`: each new connection writes what it
 carries there. `scripts/device-traffic DIRECTORY` names the messages and says
-how many there were, how many of them were distinct and how large they are;
-`--timeline` lists them with the time each answer took, and `--from` and
-`--for` pick out a step. A recording holds everything both sides sent, so
-make one only of a fixture.
+how many there were, how many of them were distinct and how large they are,
+and how many bytes crossed the link for them; `--timeline` lists them with the
+time each answer took, and `--from` and `--for` pick out a step. A device packs
+what it says, which takes Python 3.14 to read. A recording holds everything
+both sides sent, so make one only of a fixture.
 
 The status bar shows a fixed processor, memory and disk load, so a machine's
 own doesn't make the two sides' pictures differ: `cpu=18,memory=42,disk=57`,

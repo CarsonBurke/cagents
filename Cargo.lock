@@ -1106,6 +1106,7 @@ dependencies = [
  "unicode-width",
  "url",
  "uuid",
+ "zstd 0.13.3",
 ]
 
 [[package]]
