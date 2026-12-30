@@ -825,8 +825,8 @@ ceditor's Pull requests panel.
 
 ### Merge a pull request
 
-Press **Merge** on an open pull request's page, or on its Work row in the
-inspector. The page shows what stands against merging: a reviewer who asked for
+Press **Merge** on an open pull request's page, or choose **Merge pull request** in
+its Work row's menu in the inspector. The page shows what stands against merging: a reviewer who asked for
 changes, and whether commits came since, and checks that failed or are still
 running. When GitHub hasn't said whether it can be merged, the page says that.
 **Ask about these** under the failed checks quotes their results and links in
@@ -1094,9 +1094,9 @@ none, its source control comes into view. A row stays marked while a pane shows
 its work.
 
 Point at a pull request's row for its buttons: review its changes, from the first
-file you haven't viewed, [merge it](#merge-a-pull-request), open it on GitHub, or
-list its checks beneath the row, the ones most in need of attention first; choose
-a check to open its page. A row's menu copies a pull request's number, link,
+file you haven't viewed, open it on GitHub, or list its checks beneath the row,
+the ones most in need of attention first; choose a check to open its page. A row's
+menu [merges a pull request](#merge-a-pull-request), copies its number, link,
 title or branch, and opens a worktree's folder.
 
 **Source control** shows the changes and files of one worktree and names its

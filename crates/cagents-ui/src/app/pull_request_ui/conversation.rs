@@ -1795,17 +1795,6 @@ fn work_row<'a>(
             .into(),
         );
     }
-    if let Some(row) = work.pull_request().filter(|row| offers_merging(row)) {
-        actions.push(
-            crate::ui_controls::icon_button(
-                Icon::MergedPullRequest,
-                format!("Merge #{}", row.number),
-            )
-            .dense()
-            .on_press(Action::Merge(asked_to_merge(row)))
-            .into(),
-        );
-    }
     if let Some((number, reviewing, browser)) = opens {
         if let Some(reviewing) = reviewing {
             actions.push(
