@@ -53,6 +53,25 @@ class MathReadingTest {
     }
 
     @Test
+    fun shellExpansionsKeepTheirDollarsBesideFunctionNotation() {
+        for (shell in listOf(
+            "\${A}/\${B}",
+            "\$(a)/\$(b)",
+            "\${root}/\$(whoami)",
+            "\$HOME/\${dir}",
+            "\$PATH:\$_HOME",
+            "\$prefix-\$(date)",
+            "\$(cmd)\${suffix}",
+        )) {
+            assertEquals(emptyList(), math(shell), shell)
+            assertEquals(shell, said(shell))
+        }
+        val mixed = "Use \${A}/\${B} to calculate \$f\$(x)."
+        assertEquals(listOf("f"), tex(mixed))
+        assertEquals(mixed, said(mixed))
+    }
+
+    @Test
     fun pricesVariablesCodeAndUnclosedDollarsAreNot() {
         for (text in listOf(
             "It costs \$5 and \$10.",
