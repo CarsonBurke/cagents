@@ -211,8 +211,10 @@ impl Installed {
         #[cfg(target_os = "linux")]
         let image = identity(Path::new("/proc/self/exe"));
         #[cfg(target_os = "macos")]
-        let image = crate::process::current_executable()
-            .and_then(|path| crate::process::mapped_executable_identity(std::process::id(), &path));
+        let image = crate::process::mapped_region_identity(
+            std::process::id(),
+            serve_stdio as *const () as usize as u64,
+        );
         let command = identity(&program).ok();
         let image = image.ok();
         // If a launcher preserved its name, remember that we already
@@ -326,22 +328,23 @@ impl Successor {
             }
             return went_on;
         }
-        let Some(now) = self.installed.other() else {
-            return false;
-        };
+        self.rehearsal = self.try_replacement();
+        false
+    }
+
+    fn try_replacement(&mut self) -> Option<Rehearsal> {
+        let now = self.installed.other()?;
         if self.tried != Some(now) {
             self.tried = Some(now);
             self.pause = RETRY;
         } else if Instant::now() < self.again {
-            return false;
+            return None;
         }
         self.again = Instant::now() + self.pause;
         self.pause = (self.pause * 2).min(LONGEST_RETRY);
-        match self.rehearse() {
-            Ok(rehearsal) => self.rehearsal = Some(rehearsal),
-            Err(error) => tracing::info!(%error, "the installed cagents doesn't start"),
-        }
-        false
+        self.rehearse()
+            .inspect_err(|error| tracing::info!(%error, "the installed cagents doesn't start"))
+            .ok()
     }
 
     /// Lets the program go on with a session that has no streams and whose
@@ -429,6 +432,22 @@ pub(in crate::device) fn serve_stdio(carried: Option<RawFd>) -> io::Result<()> {
         .take_while(|argument| argument != CARRY)
         .collect();
     let mut successor = Successor::new(installed.clone(), arguments);
+    // An Open can arrive before even the first ping. If a launcher
+    // preserved its name, reconnecting would see the same mismatch and
+    // nobody would start the daemon. Hand over the unsent greeting first.
+    // Leave time for the greeting if the replacement doesn't answer, and
+    // never start a rehearsal from a rehearsal.
+    if carried.is_none()
+        && let Some(rehearsal) = successor.try_replacement()
+        && rehearsal
+            .outcome
+            .recv_timeout(CONNECT_TIMEOUT / 3)
+            .unwrap_or(false)
+    {
+        drop(rehearsal);
+        let error = successor.become_with(&session);
+        tracing::warn!(%error, "could not start the installed bridge");
+    }
     let open: Open = Arc::new(move || open_stream(&installed));
     while let Some(going_on) = serve(session, open.clone(), || successor.ready())? {
         session = going_on;

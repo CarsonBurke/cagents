@@ -1168,20 +1168,16 @@ fn a_bridge_notices_an_update_during_startup_once() {
         r#"echo "$$" >> "$HOME/../became"
 exec /bin/bash -c 'exec -a "$0" "$HOME/../bin/cagents" "$@"' "$0" "$@""#,
     );
-    let (mut window, mut bridge) = Window::launch(
-        fixture
-            .process(&fixture.cli)
-            .arg0(installed.path())
-            .arg("--no-start"),
-    );
+    let (mut window, mut bridge) =
+        Window::launch(fixture.process(&fixture.cli).arg0(installed.path()));
+    // The fixture's daemon exits as soon as it is started. A bridge
+    // still waiting for the next ping would instead refuse as stale.
+    window.say(Window::OPEN, 1, &[]);
+    assert_ne!(window.hears(Window::REFUSED), [4]);
+    assert!(root.join("spawned").exists());
     let process = bridge.id().to_string();
     let started = || fs::read_to_string(root.join("became")).unwrap_or_default();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !started().lines().any(|line| line == process) {
-        assert!(Instant::now() < deadline, "missed the installed launcher");
-        window.ping();
-        thread::sleep(Duration::from_millis(20));
-    }
+    assert!(started().lines().any(|line| line == process));
     window.ping();
     drop(window);
     assert!(bridge.wait().unwrap().success());
