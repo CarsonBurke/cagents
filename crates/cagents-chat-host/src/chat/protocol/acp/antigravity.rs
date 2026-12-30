@@ -71,6 +71,7 @@ fn added_directory(launch: &Launch, value: &str) -> Result<PathBuf, &'static str
             .recipe
             .environment
             .get("HOME")
+            .filter(|_| !launch.recipe.unset_environment.contains("HOME"))
             .map(Path::new)
             .filter(|home| home.is_absolute())
             .ok_or("Antigravity needs an absolute HOME to expand ~ in --add-dir")?;
@@ -858,6 +859,9 @@ mod tests {
     fn an_unresolved_added_directory_is_reported_before_launch() {
         for directory in ["~", "~/work"] {
             let mut chat = launch_of(&["--add-dir", directory], None);
+            chat.recipe.unset_environment.insert("HOME".into());
+            assert!(launch(&chat).is_err());
+            chat.recipe.unset_environment.clear();
             chat.recipe.environment.remove("HOME");
             assert!(launch(&chat).is_err());
             chat.recipe
