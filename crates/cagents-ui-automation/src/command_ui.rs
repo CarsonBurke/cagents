@@ -1371,8 +1371,11 @@ impl State {
     }
 
     fn view_layout(&self, size: cosmic::iced::Size, users: &Followers) -> Element<'_, Action> {
-        let side_by_side = size.width >= SIDE_BY_SIDE_WIDTH;
-        let body: Element<'_, Action> = if self.draft.is_some() {
+        let nothing = self.nothing();
+        let side_by_side = size.width >= SIDE_BY_SIDE_WIDTH && nothing.is_none();
+        let body: Element<'_, Action> = if let Some(nothing) = nothing {
+            nothing
+        } else if self.draft.is_some() {
             // The editor takes the whole pane: it has two columns of its own.
             self.detail(size.width, false, users)
         } else if side_by_side {
@@ -1430,6 +1433,29 @@ impl State {
             .into()
     }
 
+    /// What fills the pane while it has no command to list or show.
+    fn nothing(&self) -> Option<Element<'_, Action>> {
+        use crate::ui_controls::{Icon, button, placeholder};
+
+        if self.is_open() || !self.rows.is_empty() || !self.proposals.is_empty() {
+            return None;
+        }
+        Some(match &self.catalog {
+            Catalog::Reading => placeholder("Loading commands…").into(),
+            Catalog::Failed(error) => placeholder("Couldn't load commands")
+                .icon(Icon::Warning.handle())
+                .detail(crate::design::failure_cause(error))
+                .action(button::secondary("Try again").on_press(Action::Reload))
+                .into(),
+            Catalog::Read => placeholder("No commands yet")
+                .icon(Icon::Command.handle())
+                .detail(
+                    "Save instructions you give agents often, then run them from the palette with a pull request, an issue or a few words of input.",
+                )
+                .into(),
+        })
+    }
+
     fn list(&self) -> Element<'_, Action> {
         let busy = self.busy();
         let mut column = widget::column::with_capacity(self.rows.len() + 6).spacing(space::XXS);
@@ -1483,15 +1509,7 @@ impl State {
                 ])
                 .spacing(space::S)
                 .into(),
-                Catalog::Read => widget::column::with_children(vec![
-                    crate::design::body("No commands yet").into(),
-                    crate::design::caption(
-                        "Save instructions you give agents often, then run them from the palette with a pull request, an issue or a few words of input.",
-                    )
-                    .into(),
-                ])
-                .spacing(space::XS)
-                .into(),
+                Catalog::Read => crate::design::caption("No commands yet").into(),
             };
             column = column.push(widget::container(empty).padding(space::M));
         }
@@ -1555,12 +1573,9 @@ impl State {
             self.draft_view(draft, width, users)
         } else {
             match &self.open {
-                Open::Nothing => crate::design::caption(if self.rows.is_empty() {
-                    "Commands you create appear here."
-                } else {
-                    "Choose a command to see how it runs."
-                })
-                .into(),
+                Open::Nothing => {
+                    crate::design::caption("Choose a command to see how it runs.").into()
+                }
                 Open::Reading(_) => crate::design::caption("Loading…").into(),
                 Open::Command(command) => self.command_view(command, width, users),
             }
