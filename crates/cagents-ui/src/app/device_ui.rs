@@ -2693,8 +2693,10 @@ impl Cagents {
             format!("{} is no longer in the device list.", device_label(asked)),
         ));
         self.device_ui.asked_switch = None;
-        self.keep_unsent_changes(LeavingBy::SwitchDevice);
-        self.leave_device_banner()
+        Task::batch([
+            self.keep_unsent_changes(LeavingBy::SwitchDevice),
+            self.leave_device_banner(),
+        ])
     }
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
@@ -2912,13 +2914,18 @@ impl Cagents {
             }
             Action::StayOnDevice => {
                 self.device_ui.asked_switch = None;
-                return self.leave_device_banner();
+                return Task::batch([
+                    self.keep_unsent_changes(LeavingBy::SwitchDevice),
+                    self.leave_device_banner(),
+                ]);
             }
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
                 self.withdraw_switch_refusal();
-                self.keep_unsent_changes(LeavingBy::SwitchDevice);
-                return self.leave_device_banner();
+                return Task::batch([
+                    self.keep_unsent_changes(LeavingBy::SwitchDevice),
+                    self.leave_device_banner(),
+                ]);
             }
             Action::SwitchDestinationChecked {
                 slot,
@@ -2933,12 +2940,13 @@ impl Cagents {
                     return Task::none();
                 };
                 self.device_ui.busy = false;
+                let mut kept = Task::none();
                 match result {
                     Ok(true) => {
                         return self.leave_for_opened_window(opened, source_token);
                     }
                     Ok(false) => {
-                        self.keep_unsent_changes(LeavingBy::SwitchDevice);
+                        kept = self.keep_unsent_changes(LeavingBy::SwitchDevice);
                         self.report_switch_refusal(
                             TransientNotice::warning(
                                 Raised::Asked,
@@ -2962,7 +2970,7 @@ impl Cagents {
                         );
                     }
                 }
-                return self.open_chrome_popup(chrome_ui::Popup::Notices);
+                return Task::batch([kept, self.open_chrome_popup(chrome_ui::Popup::Notices)]);
             }
             Action::Configure => {
                 self.device_ui.connecting_for = None;
@@ -3067,21 +3075,26 @@ impl Cagents {
                 if result.is_ok() {
                     self.device_window_opened(&device);
                 }
-                if replace && !matches!(result, Ok(Some(_))) {
-                    self.keep_unsent_changes(LeavingBy::SwitchDevice);
-                }
+                let kept = if replace && !matches!(result, Ok(Some(_))) {
+                    self.keep_unsent_changes(LeavingBy::SwitchDevice)
+                } else {
+                    Task::none()
+                };
                 match result {
                     Ok(Some(opened)) => {
                         return self.leave_for_opened_window(opened, source_token);
                     }
                     Ok(None) => {}
                     Err(OpenFailure::Needs { need, blocked }) => {
-                        return self.update_device_update(device_update_ui::Action::Offer {
-                            device,
-                            need,
-                            blocked,
-                            replace,
-                        });
+                        return Task::batch([
+                            kept,
+                            self.update_device_update(device_update_ui::Action::Offer {
+                                device,
+                                need,
+                                blocked,
+                                replace,
+                            }),
+                        ]);
                     }
                     Err(OpenFailure::Other(error)) => {
                         self.report_switch_refusal(
@@ -3093,7 +3106,7 @@ impl Cagents {
                         self.open_chrome_popup_by_itself(chrome_ui::Popup::Notices);
                     }
                 }
-                return Task::none();
+                return kept;
             }
             Action::Device(index) | Action::OpenDeviceWindow(index) => {
                 let replace = matches!(action, Action::Device(_));

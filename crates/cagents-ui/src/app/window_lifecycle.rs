@@ -1289,7 +1289,10 @@ impl Cagents {
         self.dialogs.transient_work_close = None;
         Some(if self.awaited_close_failed(&awaited) {
             self.window_exit.reopen_on_exit = false;
-            self.focus_after_closing(ModalLayer::TransientWorkClose)
+            Task::batch([
+                self.keep_unsent_changes(LeavingBy::Close),
+                self.focus_after_closing(ModalLayer::TransientWorkClose),
+            ])
         } else {
             self.request_window_close(window)
         })
@@ -1985,7 +1988,10 @@ impl Cagents {
             DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
             DirtyCloseIntent::Application(_) => {
                 self.window_exit.reopen_on_exit = false;
-                self.keep_unsent_changes(LeavingBy::Close);
+                return Task::batch([
+                    self.keep_unsent_changes(LeavingBy::Close),
+                    self.focus_after_closing(ModalLayer::DirtyRepositoryClose),
+                ]);
             }
             DirtyCloseIntent::Card(_) | DirtyCloseIntent::ProjectPanes(_) => {}
         }

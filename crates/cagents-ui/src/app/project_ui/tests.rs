@@ -2399,6 +2399,7 @@ async fn deleting_a_worktree_gives_up_a_chat_that_has_yet_to_start_in_it() {
         linked.id,
         Deletion {
             row_report: None,
+            closed_editors: Vec::new(),
             started_at: Instant::now(),
             target: target.clone(),
             consent: Answer::clean().consent(false).unwrap(),
@@ -2444,6 +2445,7 @@ fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
         linked.id,
         Deletion {
             row_report: None,
+            closed_editors: Vec::new(),
             target: target.clone(),
             started_at: Instant::now(),
             consent: Answer::clean().consent(false).unwrap(),
@@ -2481,6 +2483,7 @@ fn a_worktree_delete_waiting_on_sessions_releases_only_its_original_attempt() {
             linked.id,
             Deletion {
                 row_report: None,
+                closed_editors: Vec::new(),
                 started_at,
                 target: target.clone(),
                 consent: Answer::clean().consent(false).unwrap(),
@@ -2533,6 +2536,7 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
         linked.id,
         Deletion {
             row_report: None,
+            closed_editors: Vec::new(),
             started_at: Instant::now(),
             target: target.clone(),
             consent: Answer::clean().consent(false).unwrap(),
@@ -3313,7 +3317,7 @@ fn leaving_asks_about_worktrees_whose_candidates_are_still_being_dismissed() {
     assert_eq!(running, [false, false]);
     assert!(app.candidates_selection_ui.confirmed.is_empty());
     assert_eq!(asks(&app), [false; 2]);
-    app.keep_unsent_changes(LeavingBy::Close);
+    drop(app.keep_unsent_changes(LeavingBy::Close));
     assert_eq!(asks(&app), [false; 2]);
     let said = notices(&app);
     assert!(
@@ -3323,7 +3327,7 @@ fn leaving_asks_about_worktrees_whose_candidates_are_still_being_dismissed() {
 
     let (mut app, _directory, worktrees, candidates) = dismissing(true);
     app.give_up_unsent_changes(LeavingBy::Close);
-    app.keep_unsent_changes(LeavingBy::Close);
+    drop(app.keep_unsent_changes(LeavingBy::Close));
     let results = candidates.map(|candidate| (candidate.id, Ok(Box::new(candidate))));
     answer(&mut app, results.into());
     assert!(!worktrees.iter().any(|it| app.project_ui.is_deleting(it.id)));
@@ -3348,7 +3352,7 @@ fn leaving_asks_about_worktrees_whose_candidates_are_still_being_dismissed() {
         assert!(app.candidates_selection_ui.dialog.is_none());
         if candidate.id == first.id {
             app.give_up_unsent_changes(LeavingBy::Close);
-            app.keep_unsent_changes(LeavingBy::Close);
+            drop(app.keep_unsent_changes(LeavingBy::Close));
         }
     }
     for candidate in [first, second] {
@@ -3381,12 +3385,15 @@ fn a_held_deletion_does_not_keep_the_window_open() {
     app.give_up_unsent_changes(LeavingBy::Close);
     assert_eq!(app.unsent_changes_at_close(), None);
 
-    // The window stays after all, as when it can't be saved, and the workspace
-    // comes back. The worktree was given up, so it stays.
-    app.keep_unsent_changes(LeavingBy::Close);
-    app.set_workspace_reopening(None);
-    drop(app.resume_workspace_worktree_deletions());
+    // A cancelled close settles the deletion even if the workspace never
+    // comes back, and doesn't leave anything behind to start on recovery.
+    drop(app.update(Message::CancelTransientWorkClose));
     assert!(!app.project_ui.is_deleting(first.id));
+    assert!(app.project_ui.held_worktree_deletions.is_empty());
+    assert!(!app.project_ui.deletion_running());
+    assert!(app.unsent_changes_at_close().is_none());
+    app.set_workspace_reopening(None);
+    assert_eq!(app.resume_workspace_worktree_deletions().units(), 0);
     let said = notices(&app);
     assert!(
         said.contains("was kept. You chose to close the window first."),
@@ -3405,7 +3412,16 @@ fn a_deletion_given_up_while_a_session_starts_never_begins() {
         .register_worktree_deletion(&target, consent, Cause::Chosen)
         .unwrap();
     app.give_up_unsent_changes(LeavingBy::SwitchDevice);
-    app.keep_unsent_changes(LeavingBy::SwitchDevice);
+    drop(app.update(Message::Device(device_ui::Action::DeviceOpened {
+        device: "fixture-device".into(),
+        replace: true,
+        source_token: None,
+        result: Err(device_ui::OpenFailure::Other(
+            "Could not reach fixture-device.".into(),
+        )),
+    })));
+    assert!(!app.project_ui.is_deleting(first.id));
+    assert!(notices(&app).contains("Could not reach fixture-device."));
     drop(app.handle_project_action(Action::AwaitSessions(target, Box::new(capture))));
     assert!(!app.project_ui.is_deleting(first.id));
     let said = notices(&app);
@@ -3434,7 +3450,7 @@ async fn a_deletion_given_up_while_it_waits_for_its_turn_never_begins() {
 
         app.give_up_unsent_changes(LeavingBy::Close);
         if stays_before_its_turn {
-            app.keep_unsent_changes(LeavingBy::Close);
+            drop(app.keep_unsent_changes(LeavingBy::Close));
         }
         let start = app.project_ui.deletions[&first.id].start.clone();
         assert_eq!(
@@ -3444,7 +3460,8 @@ async fn a_deletion_given_up_while_it_waits_for_its_turn_never_begins() {
         );
     }
 
-    // With its turn it ends, and the window says that the worktree stays.
+    // It ends before there is a free turn. A later answer cannot change
+    // the row or raise the notice a second time.
     let (mut app, _directory, project, [first, _]) = two_worktrees();
     let target = app.project_target(project, Some(first.id)).unwrap();
     let consent = Answer::clean().consent(false).unwrap();
@@ -3453,7 +3470,10 @@ async fn a_deletion_given_up_while_it_waits_for_its_turn_never_begins() {
         .unwrap();
     let mut deletion = running(app.run_worktree_deletion(target, capture));
     app.give_up_unsent_changes(LeavingBy::Close);
-    app.keep_unsent_changes(LeavingBy::Close);
+    drop(app.keep_unsent_changes(LeavingBy::Close));
+    assert!(!app.project_ui.is_deleting(first.id));
+    let reported = notices(&app);
+    assert!(reported.contains("was kept. You chose to close the window first."));
     drop(turns);
     let answer = loop {
         let step = deletion.next().await.expect("the deletion answers");
@@ -3464,9 +3484,129 @@ async fn a_deletion_given_up_while_it_waits_for_its_turn_never_begins() {
     drop(app.update(answer));
     assert!(!app.project_ui.is_deleting(first.id));
     let said = notices(&app);
+    assert_eq!(said, reported);
     assert!(
         said.contains("was kept. You chose to close the window first."),
         "{said}"
+    );
+}
+
+#[test]
+fn a_failed_check_during_close_cannot_reuse_a_given_up_confirmation() {
+    for begun in [false, true] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        let target = app.project_target(project, Some(first.id)).unwrap();
+        let consent = Answer::clean().consent(false).unwrap();
+        let capture = app
+            .register_worktree_deletion(&target, consent, Cause::Dismissal(Vec::new()))
+            .unwrap();
+        if begun {
+            app.project_ui.deletions[&first.id].start.begin().unwrap();
+        }
+        app.give_up_unsent_changes(LeavingBy::Close);
+        drop(app.handle_project_action(Action::Deleted {
+            target,
+            capture: Box::new(capture),
+            result: Err(Failure::retry("The service is busy.")),
+        }));
+        drop(app.keep_unsent_changes(LeavingBy::Close));
+        let failure = app.project_ui.deletions[&first.id]
+            .failure
+            .as_ref()
+            .unwrap();
+        if begun {
+            assert_eq!(failure.reason, "The service is busy.");
+            assert!(!failure.reconfirm);
+        } else {
+            assert_eq!(failure.reason, "You chose to close the window first.");
+            drop(app.handle_project_action(Action::RetryDelete(first.id)));
+            assert!(app.project_ui.dialog.is_some());
+            assert!(!app.project_ui.is_deleting(first.id));
+        }
+    }
+}
+
+/// An unstarted deletion can be confirmed again at exactly the same path
+/// before its original task wakes up. Neither kind of reply is the retry's.
+#[test]
+fn replies_to_a_given_up_deletion_do_not_touch_its_retry() {
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    let target = app.project_target(project, Some(first.id)).unwrap();
+    let consent = Answer::clean().consent(false).unwrap();
+    let old = app
+        .register_worktree_deletion(&target, consent.clone(), Cause::Chosen)
+        .unwrap();
+    app.give_up_unsent_changes(LeavingBy::Close);
+    drop(app.keep_unsent_changes(LeavingBy::SwitchDevice));
+    assert!(
+        app.project_ui.is_deleting(first.id),
+        "another decision is still pending"
+    );
+    drop(app.keep_unsent_changes(LeavingBy::Close));
+    assert!(!app.project_ui.is_deleting(first.id));
+    let retry = app
+        .register_worktree_deletion(&target, consent, Cause::Chosen)
+        .unwrap();
+    assert_eq!(
+        app.handle_project_action(Action::AwaitSessions(target.clone(), Box::new(old.clone())))
+            .units(),
+        0
+    );
+    assert_eq!(
+        app.handle_project_action(Action::Deleted {
+            target: target.clone(),
+            capture: Box::new(old),
+            result: Err(Failure::reconfirm("That attempt stayed behind.")),
+        })
+        .units(),
+        0
+    );
+    assert!(app.project_ui.is_deleting(first.id));
+    assert!(!notices(&app).contains("That attempt stayed behind."));
+    drop(app.handle_project_action(Action::Deleted {
+        target,
+        capture: Box::new(retry),
+        result: Err(Failure::retry("Git is busy.")),
+    }));
+    assert!(!app.project_ui.is_deleting(first.id));
+    assert!(notices(&app).contains("Git is busy."));
+}
+
+#[test]
+fn cancelling_a_close_settles_only_the_unstarted_part_of_a_batch() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    drop(app.ask_candidates_deletion(clearable(&worktrees)));
+    for tree in &worktrees {
+        app.project_ui.answer_deletion_check(tree.id, pushed());
+    }
+    drop(app.update_candidates_selection(Group::Confirm));
+    let [begun, waiting] = worktrees.map(|tree| tree.id);
+    let started = app.project_ui.deletions[&begun].start.clone();
+    started.begin().unwrap();
+    app.give_up_unsent_changes(LeavingBy::Close);
+    drop(app.keep_unsent_changes(LeavingBy::Close));
+    assert!(app.project_ui.is_deleting(begun));
+    assert!(app.project_ui.deletion_lost_by(LeavingBy::Close));
+    assert!(!app.project_ui.is_deleting(waiting));
+    assert!(app.project_ui.batch.holds(Some(begun)));
+    assert!(!app.project_ui.batch.holds(Some(waiting)));
+    assert!(!notices(&app).contains("Kept 1 worktree."));
+    let target = app.project_ui.deletions[&begun].target.clone();
+    drop(app.handle_project_action(Action::Deleted {
+        capture: Box::new(app.capture_worktree_removal(&target)),
+        target,
+        result: Ok(Box::default()),
+    }));
+    assert!(!app.project_ui.deletion_running());
+    let said = notices(&app);
+    assert!(
+        said.contains("Deleted 1 worktree. Kept 1 worktree."),
+        "{said}"
+    );
+    assert_eq!(
+        said.matches("You chose to close the window first.").count(),
+        1
     );
 }
 
@@ -3478,7 +3618,7 @@ fn a_begun_deletion_is_given_up_only_for_the_leaving_it_was_asked_for() {
     start.give_up(LeavingBy::Close);
     assert!(start.given_up(LeavingBy::Close));
     assert!(!start.given_up(LeavingBy::SwitchDevice));
-    start.keep(LeavingBy::Close);
+    assert_eq!(start.keep(LeavingBy::Close), None);
     assert!(!start.given_up(LeavingBy::Close));
 }
 
@@ -4196,6 +4336,7 @@ fn stalled_worktree_deletion_becomes_retryable() {
         linked.id,
         Deletion {
             row_report: None,
+            closed_editors: Vec::new(),
             target: target.clone(),
             started_at: Instant::now() - Duration::from_secs(46),
             consent: Answer::clean().consent(false).unwrap(),

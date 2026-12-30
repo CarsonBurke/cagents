@@ -1787,9 +1787,9 @@ impl Cagents {
                 self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 self.dialogs.update_losing_changes = None;
-                self.keep_unsent_changes(LeavingBy::Close);
+                let kept = self.keep_unsent_changes(LeavingBy::Close);
                 if self.dialogs.close_save_error.take().is_some() {
-                    return self.focus_after_dialog();
+                    return Task::batch([kept, self.focus_after_dialog()]);
                 }
                 let target = if self.automation_ui.draft_dialog_open() {
                     crate::automation_ui::draft_dialog_focus_id()
@@ -1800,9 +1800,9 @@ impl Cagents {
                 } else if self.device_ui.open && self.device_ui.dirty() {
                     device_ui::file_editor_id()
                 } else {
-                    return self.focus_after_dialog();
+                    return Task::batch([kept, self.focus_after_dialog()]);
                 };
-                iced::widget::operation::focus(target).map(cosmic::Action::App)
+                Task::batch([kept, iced::widget::operation::focus(target).map(cosmic::Action::App)])
             }
             Message::ReturnToAutomationBeforeClose => {
                 if self.dialogs.transient_work_close.is_none()
@@ -1816,6 +1816,7 @@ impl Cagents {
                     self.automation_ui.update(action);
                 }
                 Task::batch([
+                    self.keep_unsent_changes(LeavingBy::Close),
                     self.open_automations(),
                     iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
                         .map(cosmic::Action::App),
@@ -1846,6 +1847,7 @@ impl Cagents {
                 self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 Task::batch([
+                    self.keep_unsent_changes(LeavingBy::Close),
                     self.show_commands(),
                     iced::widget::operation::focus(crate::command_ui::name_id())
                         .map(cosmic::Action::App),
@@ -1874,7 +1876,7 @@ impl Cagents {
                 }
                 self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
-                self.return_to_feedback()
+                Task::batch([self.keep_unsent_changes(LeavingBy::Close), self.return_to_feedback()])
             }
             Message::DiscardFeedbackAndClose(generation) => {
                 if generation != self.dialogs.automation_close_generation {
@@ -1932,6 +1934,7 @@ impl Cagents {
                 }
                 self.device_ui.open = true;
                 Task::batch([
+                    self.keep_unsent_changes(LeavingBy::Close),
                     self.update_device(device_ui::Action::BackToFile),
                     iced::widget::operation::focus(device_ui::file_editor_id())
                         .map(cosmic::Action::App),
