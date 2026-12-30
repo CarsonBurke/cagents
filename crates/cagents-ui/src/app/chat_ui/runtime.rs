@@ -3826,6 +3826,10 @@ impl Runtime {
             self.withdraw_declined_send();
         }
     }
+    pub(in crate::app) fn account_picker_is_open(&self) -> bool {
+        self.account_picker
+    }
+
     /// Close the account picker and forget its search, so nothing reads a
     /// query the popup no longer shows.
     pub(in crate::app) fn close_account_picker(&mut self) {

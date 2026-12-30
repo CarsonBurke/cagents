@@ -4458,6 +4458,67 @@ fn figures_that_land_while_forecasting_are_forecast_again() {
     assert!(app.account_ui.forecasting);
 }
 
+/// The account choice of a composer says where each account is heading, which
+/// is worked out only while it is open.
+#[test]
+fn an_open_account_choice_is_forecast() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.cache = Some(Cache::at(directory.path()));
+    let id = app.account_ui.add_managed_fixture(Provider::Claude, 911);
+    let unread = app.account_ui.add_managed_fixture(Provider::Claude, 912);
+    app.account_ui.set_session_usage_fixture(&id, Some(0.4));
+    let recipe = recipe_on(&app, &id);
+    let card = crate::app::chat_ui::tests::draft_chat_for_provider(&mut app, Provider::Claude);
+    let _ = app.refresh_forecasts();
+    assert!(!app.account_ui.forecasting, "nothing shows a forecast");
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        unreachable!("a draft is a chat");
+    };
+    let target = runtime.target;
+    let _ = app.update(Message::ChatUi(crate::app::chat_ui::Action::AccountPicker(
+        target, true,
+    )));
+    assert!(app.account_ui.forecasting);
+
+    let resets_at = now_ms() / 1_000 + 4 * 3_600;
+    let mut forecasts = forecast::Forecasts::default();
+    forecasts.accounts.insert(
+        id.clone(),
+        forecast::AccountForecast {
+            weekly: None,
+            session: Some(WindowForecast {
+                kind: WindowKind::Session,
+                left: 0.6,
+                observed_at: now_ms() / 1_000,
+                resets_at: Some(resets_at),
+                period: 5 * 3_600,
+                pace: cagents_ui_accounts::forecast::Pace::Rough(0.2),
+                verdict: cagents_ui_accounts::forecast::Verdict::RunsOut {
+                    at: resets_at - 2 * 3_600,
+                    earliest: resets_at - 2 * 3_600,
+                    latest: None,
+                    resets_at: Some(resets_at),
+                },
+            }),
+            chart: None,
+        },
+    );
+    let _ = app.update(Message::AccountUi(Action::Forecasted(Arc::new(forecasts))));
+    let choices = app
+        .chat_accounts(Provider::Claude, &recipe)
+        .unwrap()
+        .choices;
+    let choice = |id: &AccountId| choices.iter().find(|choice| choice.id == id).unwrap();
+    let outlook = choice(&id).outlook().unwrap();
+    assert!(outlook.runs_out.unwrap().starts_with("out in "));
+    assert_eq!(choice(&id).unread, None);
+    // One nothing is known of says why its ring is empty.
+    assert_eq!(choice(&unread).usage_fraction, None);
+    assert!(choice(&unread).unread.is_some());
+    assert_eq!(choice(&unread).outlook(), None);
+}
+
 fn claude_report(used: f64) -> LiveReport {
     LiveReport::Claude(
         account::claude::parse_rate_limit_event(&serde_json::json!({

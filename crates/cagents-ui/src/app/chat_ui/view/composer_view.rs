@@ -1557,17 +1557,22 @@ impl Runtime {
                 .enumerate()
                 .map(|(rank, (index, choice))| {
                     let mut row: Vec<Element<'a, Message>> = Vec::new();
-                    match choice.usage_fraction {
-                        Some(fraction) => row.push(crate::ui_controls::budget_radial_toned(
+                    let outlook = choice.outlook();
+                    let ring = match choice.usage_fraction {
+                        Some(fraction) => crate::ui_controls::budget_radial_toned(
                             fraction,
                             choice.tone.ring_tone(),
-                        )),
-                        None => row.push(
-                            iced::widget::Space::new()
-                                .width(design::RADIAL_GAUGE_SIZE)
-                                .into(),
                         ),
-                    }
+                        None => crate::ui_controls::unknown_radial(),
+                    };
+                    let about = choice
+                        .unread
+                        .map(str::to_owned)
+                        .or_else(|| Some(outlook.as_ref()?.detail.clone()));
+                    row.push(match about {
+                        Some(about) => crate::interaction::tooltip_above(ring, about),
+                        None => ring,
+                    });
                     let mut text: Vec<Element<'a, Message>> =
                         vec![crate::ui_controls::fade_text(choice.label).into()];
                     let mut captions: Vec<Element<'a, Message>> = Vec::new();
@@ -1578,7 +1583,17 @@ impl Runtime {
                                 .into(),
                         );
                     }
-                    if let Some(resets_in) = choice.resets_in {
+                    // One that won't last says when it runs out in place of
+                    // when it resets, which its tip says too.
+                    if let Some((runs_out, detail)) =
+                        outlook.and_then(|outlook| Some((outlook.runs_out?, outlook.detail)))
+                    {
+                        captions.push(crate::interaction::tooltip_above(
+                            design::caption(runs_out)
+                                .class(cosmic::theme::Text::Custom(design::muted_text)),
+                            detail,
+                        ));
+                    } else if let Some(resets_in) = choice.resets_in {
                         // Whichever limit leads, the week or not, the tip
                         // names it.
                         captions.push(crate::interaction::tooltip_above(

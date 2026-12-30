@@ -697,6 +697,32 @@ fn basis(forecast: &WindowForecast) -> String {
     }
 }
 
+/// Where a limit is heading, beside an account to choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::app) struct Outlook {
+    /// When it runs out, if it does before its reset: `out in ≈ 3 h`.
+    pub runs_out: Option<String>,
+    pub detail: String,
+}
+
+/// What `forecast` adds, as of `now`, to a row that says how much is left. A
+/// limit that is spent, or whose pace isn't known, has nothing to add.
+pub(in crate::app) fn outlook(forecast: &WindowForecast, now: u64) -> Option<Outlook> {
+    let runs_out = match forecast.verdict {
+        Verdict::Unknown { .. } | Verdict::Exhausted { .. } => return None,
+        Verdict::RunsOut { at, .. } if at <= now => Some("out now".to_owned()),
+        Verdict::RunsOut { at, .. } => Some(format!(
+            "out {}",
+            cagents_ui_accounts::forecast::approximate_moment(at, now)
+        )),
+        _ => None,
+    };
+    Some(Outlook {
+        runs_out,
+        detail: verdict_words(forecast, now)?.detail,
+    })
+}
+
 /// `forecast`'s verdict in words as of `now`, Unix seconds, or `None` when
 /// it has none worth stating, such as for an old reading, whose age the
 /// table states.
