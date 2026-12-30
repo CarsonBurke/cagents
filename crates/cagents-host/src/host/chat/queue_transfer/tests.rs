@@ -401,7 +401,8 @@ fn a_lost_close_reply_does_not_make_the_exact_receipt_unreadable() {
         postcard::from_bytes::<ExitedQueue>(&prior.bytes).unwrap(),
         queue
     );
-    host.lock().unwrap().remove_chat(source.id);
+    let removed = host.lock().unwrap().remove_chat(source.id);
+    drop(removed);
 
     assert!(
         super::super::completed_queue_page(&host, 8, &source, Some(Uuid::new_v4()))

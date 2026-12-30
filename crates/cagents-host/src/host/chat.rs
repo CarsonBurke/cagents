@@ -4366,6 +4366,7 @@ pub(super) fn detach_stopped_automation_chats(
         .collect()
 }
 
+#[must_use = "drop the record only after unlocking the host"]
 fn remove_closed_chat(state: &mut HostState, chat_id: TerminalId) -> Option<Record> {
     state.inventory_changed();
     let record = state.remove_chat(chat_id);

@@ -81,7 +81,8 @@ fn a_provider_that_ends_at_work_leaves_its_chat_crashed() {
     fixture.handle.command(Command::Refresh).unwrap();
     let crashed = [(fixture.id, "crashed".to_owned())];
     wait_until(|| fixture.left() == crashed);
-    fixture.host.lock().unwrap().remove_chat(fixture.id);
+    let removed = fixture.host.lock().unwrap().remove_chat(fixture.id);
+    drop(removed);
     assert_eq!(fixture.left(), crashed);
 }
 
@@ -606,7 +607,8 @@ fn a_crashed_agent_is_called_so_once_nothing_of_it_runs() {
     chat.works();
     chat.reports(|script| script.exited = true);
     assert_eq!(chat.standing(), Standing::Failed(Failure::Crashed));
-    chat.host.lock().unwrap().remove_chat(chat.source.id);
+    let removed = chat.host.lock().unwrap().remove_chat(chat.source.id);
+    drop(removed);
     assert_eq!(chat.standing(), Standing::Failed(Failure::Crashed));
     // Work lists the agents that run, and is told of no other.
     let live = crate::host::agent_execution::live_sessions(&chat.host);
@@ -784,7 +786,8 @@ fn a_stopped_chat_stays_stopping_and_unfailed_across_a_daemon_restart() {
     // `stopped` survives and keeps the reattached turn stopping.
     let chat = stopped_before_restart(&[]);
     chat.unfinished.exit_confirmed();
-    chat.host.lock().unwrap().remove_chat(chat.source.id);
+    let removed = chat.host.lock().unwrap().remove_chat(chat.source.id);
+    drop(removed);
     let chat = chat.restarts(|script| {
         script.activity = Some(ActivityState::Working);
         script.busy = true;
@@ -1167,7 +1170,8 @@ fn left_after(exit: impl FnOnce(&mut HostState)) -> Vec<String> {
     exit(&mut fixture.host.lock().unwrap());
     // Its provider ends with it.
     fixture.handle.close().unwrap();
-    fixture.host.lock().unwrap().remove_chat(fixture.id);
+    let removed = fixture.host.lock().unwrap().remove_chat(fixture.id);
+    drop(removed);
     drop(fixture.writer.take());
     let (unfinished, _writer) =
         Unfinished::at(&fixture.directory.path().join("chats.sqlite3")).unwrap();

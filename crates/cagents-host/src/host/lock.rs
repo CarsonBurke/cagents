@@ -813,14 +813,19 @@ impl<T: Send + 'static> HostMutex<T> {
         leaves: Option<Arc<LeafWatchSet>>,
         limit: Duration,
     ) -> std::io::Result<StallWatch> {
-        self.watch_with(leaves, limit, || std::process::abort())
+        self.watch_with(leaves, limit, |stall| {
+            // The trace of the stall is written by another thread, which the
+            // abort outruns, and holds no lock name. Keep the reason first.
+            crate::diagnostics::record_lock_stall(stall.lock, stall.holder);
+            std::process::abort()
+        })
     }
 
     fn watch_with(
         self: &Arc<Self>,
         leaves: Option<Arc<LeafWatchSet>>,
         limit: Duration,
-        stalled: impl FnOnce() + Send + 'static,
+        stalled: impl FnOnce(Stall) + Send + 'static,
     ) -> std::io::Result<StallWatch> {
         let host = Arc::downgrade(self);
         let leaves_for_thread = leaves.clone();
@@ -833,17 +838,17 @@ impl<T: Send + 'static> HostMutex<T> {
                     Some(interval) => thread::park_timeout(interval),
                     None => thread::park(),
                 };
-                if let Some((lock, holder)) =
+                if let Some(stall) =
                     watch_for_stall(&host, leaves_for_thread.as_deref(), limit, &stop, park)
                 {
                     tracing::error!(
                         limit_seconds = limit.as_secs(),
-                        lock,
-                        %holder,
+                        lock = stall.lock,
+                        holder = %stall.holder.map_or_else(|| "unknown".into(), ToString::to_string),
                         "a daemon mutex has been held without release while another thread \
                          waits; aborting so the next daemon can adopt the hosted sessions"
                     );
-                    stalled();
+                    stalled(stall);
                 }
             })?;
         let _ = self.watcher.set(watcher.thread().clone());
@@ -865,6 +870,14 @@ impl<T: Send + 'static> HostMutex<T> {
 
 /// How many times one hold must be observed before it counts as a stall.
 const STALL_SAMPLES: u32 = 8;
+
+/// A hold that outlasted the watcher's limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stall {
+    lock: &'static str,
+    /// Where the holder took the lock.
+    holder: Option<&'static Location<'static>>,
+}
 
 /// Per-lock suspect progress tracked by [`watch_for_stall`].
 struct Suspect {
@@ -898,7 +911,7 @@ impl Suspect {
     }
 }
 
-/// Returns `(lock_name, holder_site)` once a single hold on `host` or any leaf
+/// Returns the stall once a single hold on `host` or any leaf
 /// lock in `leaves` has outlasted `limit`, and `None` when the watch is stopped
 /// or its mutex is gone.
 fn watch_for_stall<T>(
@@ -907,7 +920,7 @@ fn watch_for_stall<T>(
     limit: Duration,
     stopped: &AtomicBool,
     mut park: impl FnMut(Option<Duration>),
-) -> Option<(&'static str, String)> {
+) -> Option<Stall> {
     let sample_spacing = limit / STALL_SAMPLES;
     let interval = sample_spacing.max(Duration::from_millis(1));
     let mut host_suspect: Option<Suspect> = None;
@@ -923,12 +936,10 @@ fn watch_for_stall<T>(
         match (held, &mut host_suspect) {
             (Some(acquisition), Some(suspect)) if acquisition == suspect.acquisition => {
                 if suspect.observe(now, limit, sample_spacing) {
-                    return Some((
-                        mutex.slot.name,
-                        mutex
-                            .site()
-                            .map_or_else(|| "unknown".into(), ToString::to_string),
-                    ));
+                    return Some(Stall {
+                        lock: mutex.slot.name,
+                        holder: mutex.site(),
+                    });
                 }
             }
             (Some(acquisition), _) => host_suspect = Some(Suspect::new(acquisition, now)),
@@ -951,11 +962,10 @@ fn watch_for_stall<T>(
                 match (held, leaf_suspects.get_mut(&slot.id)) {
                     (Some(acquisition), Some(suspect)) if acquisition == suspect.acquisition => {
                         if suspect.observe(now, limit, sample_spacing) {
-                            return Some((
-                                slot.name,
-                                slot.site()
-                                    .map_or_else(|| "unknown".into(), ToString::to_string),
-                            ));
+                            return Some(Stall {
+                                lock: slot.name,
+                                holder: slot.site(),
+                            });
                         }
                     }
                     (Some(acquisition), _) => {
@@ -1066,7 +1076,7 @@ mod tests {
         let host = Arc::new(HostMutex::new(()));
         let (stalled, reported) = mpsc::channel();
         let _watch = host
-            .watch_with(None, Duration::from_millis(80), move || {
+            .watch_with(None, Duration::from_millis(80), move |_| {
                 let _ = stalled.send(());
             })
             .unwrap();
@@ -1090,7 +1100,7 @@ mod tests {
         let _waiting = host.register_waiter();
         let (stalled, reported) = mpsc::channel();
         let _watch = host
-            .watch_with(None, Duration::from_millis(80), move || {
+            .watch_with(None, Duration::from_millis(80), move |_| {
                 let _ = stalled.send(());
             })
             .unwrap();
@@ -1157,7 +1167,7 @@ mod tests {
         let host = Arc::new(HostMutex::new(0_u64));
         let (stalled, reported) = mpsc::channel();
         let _watch = host
-            .watch_with(None, Duration::from_secs(2), move || {
+            .watch_with(None, Duration::from_secs(2), move |_| {
                 let _ = stalled.send(());
             })
             .unwrap();
@@ -1262,7 +1272,7 @@ mod tests {
         ));
         let (stalled, reported) = mpsc::channel();
         let _watch = host
-            .watch_with(Some(leaves), Duration::from_millis(80), move || {
+            .watch_with(Some(leaves), Duration::from_millis(80), move |_| {
                 let _ = stalled.send(());
             })
             .unwrap();

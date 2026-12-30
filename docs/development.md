@@ -528,6 +528,10 @@ Records omit formatted messages and field values, which can contain prompts
 or other private data. Look up the source location at the recorded build
 version for the full diagnostic text.
 
+A daemon that stops itself because a lock was never released first writes a
+`lock_stall` record there, with the lock's name and the source location that
+took it.
+
 The adjacent `diagnostics/cagentsd.0.jsonl` lifecycle log includes recovered
 panic locations. Run `cagents diagnostics` to summarize those lifecycle records.
 
