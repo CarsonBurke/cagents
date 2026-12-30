@@ -26434,11 +26434,25 @@ fn sending_to_a_chat_that_ended_resumes_it_and_delivers() {
     assert!(runtime.composer.text().trim().is_empty());
     assert!(!runtime.commands.is_idle(), "the message went");
 
-    let (mut app, card, target) = stopped(Some("Claude Code exited: exit status: 3"));
+    // How a crashed agent ended is said until a message brings it back.
+    let crashed = format!("{}exit status: 3", chat::failure::PROVIDER_EXITED);
+    let (mut app, card, target) = stopped(Some(&crashed));
+    let ended = |app: &Cagents| {
+        let notes = &chat_runtime(app, card).failures;
+        notes.iter().any(|note| note.text == crashed)
+    };
+    assert!(ended(&app));
     let said = visible_text(&app, card);
     assert!(said.iter().all(|text| text != "Retry"), "{said:?}");
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-    let _live = finish_parked_resume(&mut app, card, true);
+    let live = finish_parked_resume(&mut app, card, true);
+    republish(&live, |snapshot| {
+        snapshot.exited = false;
+        snapshot.error = None;
+    });
+    let back = chat_runtime(&app, card).target;
+    drop(app.handle_chat_ui(Action::Wake(back, Wake::Changed)));
+    assert!(!ended(&app));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.composer.text().trim().is_empty());
     assert_eq!(

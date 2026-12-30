@@ -2652,6 +2652,12 @@ impl Runtime {
     }
 }
 
+/// Whether `error` only says how the chat's agent ended.
+pub(super) fn says_agent_ended(error: &str) -> bool {
+    error.starts_with(chat::failure::PROVIDER_EXITED)
+        || error.starts_with(chat::failure::PROVIDER_OUT_OF_MEMORY)
+}
+
 /// A line of a [`Runtime::failure_card`]'s body.
 pub(super) fn card_text(text: String) -> Element<'static, Message> {
     design::caption(text).width(Length::Fill).into()

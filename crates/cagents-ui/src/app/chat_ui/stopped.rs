@@ -496,10 +496,10 @@ impl Runtime {
         }
         if self.session.owns_codex_listener() {
             // The notice above says how it ended, where that is known.
-            let ended = snapshot.error.as_deref().is_some_and(|error| {
-                error.starts_with(chat::failure::PROVIDER_EXITED)
-                    || error.starts_with(chat::failure::PROVIDER_OUT_OF_MEMORY)
-            });
+            let ended = snapshot
+                .error
+                .as_deref()
+                .is_some_and(failure::says_agent_ended);
             return Stopped {
                 guidance: if ended {
                     format!("{provider} stopped. {kept}")
