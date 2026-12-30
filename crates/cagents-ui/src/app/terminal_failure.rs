@@ -1139,10 +1139,7 @@ impl Cagents {
         // An explicitly filed card can name its known worktree. A launch
         // directory alone does not invent ownership or a diagnostic identity.
         if let Some(scope) = self.durable.card_scopes.get(&card) {
-            details.worktree = self
-                .sidebar_model
-                .worktree_at(scope)
-                .map(|key| key.worktree_id);
+            details.worktree = self.worktree_at(scope).map(|key| key.worktree_id);
         }
         Some(details)
     }

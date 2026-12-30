@@ -21,28 +21,31 @@ impl Cagents {
                 .file_name()
                 .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned())
         };
+        // The first project that lists the folder, as a worktree ahead of as
+        // its repository.
+        let worktree = self.first_worktree_at(directory);
         let listed = self
-            .place_index
-            .listed(&self.sidebar_model.projects, directory);
-        let label = match &listed {
-            Some(Listed {
-                project,
-                branch: Some(branch),
-            }) => format!("{branch} · {project}"),
-            Some(Listed {
-                project,
-                branch: None,
-            }) => format!("{} · {project}", folder()),
-            None => folder(),
-        };
-        let (project, branch) = match listed {
-            Some(listed) => (Some(listed.project), listed.branch),
-            None => (Some(folder()), None),
+            .sidebar_model
+            .projects
+            .iter()
+            .find_map(|project| match worktree {
+                Some((owner, worktree)) if owner.id == project.id => {
+                    Some((project, worktree.branch.clone()))
+                }
+                _ => (project.repository == directory).then_some((project, None)),
+            });
+        let (label, project, branch) = match listed {
+            Some((project, branch)) => {
+                let place = branch.clone().unwrap_or_else(folder);
+                let label = format!("{place} · {}", project.name);
+                (label, project.name.clone(), branch)
+            }
+            None => (folder(), folder(), None),
         };
         Place {
             label,
             path,
-            project,
+            project: Some(project),
             branch,
         }
     }
@@ -56,80 +59,6 @@ pub(super) struct Place {
     pub(super) project: Option<String>,
     /// The branch checked out there, when Projects lists it as a worktree.
     pub(super) branch: Option<String>,
-}
-
-/// The project, and the branch when it is one of its worktrees, of each
-/// folder Projects lists, built again only when Projects changes: every
-/// inspector draws its pane's place on every frame, so scanning each
-/// project's worktrees there would cost the whole list per pane per frame.
-#[derive(Debug, Default)]
-pub(super) struct PlaceIndex {
-    places: std::cell::RefCell<Option<Places>>,
-    #[cfg(test)]
-    builds: std::cell::Cell<usize>,
-}
-
-#[derive(Debug)]
-struct Places {
-    /// The [`sidebar::SharedRevisioned`] revision of the projects it was built from.
-    revision: u64,
-    folders: HashMap<PathBuf, Listed>,
-}
-
-#[derive(Debug, Clone)]
-struct Listed {
-    project: String,
-    branch: Option<String>,
-}
-
-impl PlaceIndex {
-    /// Where `directory` is listed in `projects`: the first project, in
-    /// Projects' order, that has it as a worktree or as its repository, a
-    /// worktree ahead of a repository within each project.
-    fn listed(
-        &self,
-        projects: &sidebar::SharedRevisioned<Vec<sidebar::SidebarProject>>,
-        directory: &Path,
-    ) -> Option<Listed> {
-        let revision = sidebar::SharedRevisioned::revision(projects);
-        let mut places = self.places.borrow_mut();
-        if places
-            .as_ref()
-            .is_none_or(|places| places.revision != revision)
-        {
-            *places = Some(Places {
-                revision,
-                folders: folders(projects),
-            });
-            #[cfg(test)]
-            self.builds.set(self.builds.get() + 1);
-        }
-        places.as_ref()?.folders.get(directory).cloned()
-    }
-
-    /// How many times it has been built.
-    #[cfg(test)]
-    pub(super) fn builds(&self) -> usize {
-        self.builds.get()
-    }
-}
-
-fn folders(projects: &[sidebar::SidebarProject]) -> HashMap<PathBuf, Listed> {
-    let mut folders = HashMap::new();
-    for project in projects {
-        let rows = project
-            .worktrees
-            .iter()
-            .map(|worktree| (&worktree.path, worktree.branch.clone()))
-            .chain([(&project.repository, None)]);
-        for (path, branch) in rows {
-            folders.entry(path.clone()).or_insert_with(|| Listed {
-                project: project.name.clone(),
-                branch,
-            });
-        }
-    }
-    folders
 }
 
 #[cfg(test)]
@@ -147,56 +76,71 @@ mod tests {
         app.pane_place(terminal).label
     }
 
-    #[test]
-    fn a_panes_place_is_looked_up_in_an_index_built_again_only_when_projects_change() {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        app.sidebar_model = crate::sidebar::test_support::panel_model();
-
-        assert_eq!(
-            place_in(&mut app, "/repo/fix-sidebar"),
-            "fix-sidebar · cagents"
-        );
-        // Every frame draws it again; none of them scans Projects.
-        for _ in 0..3 {
-            assert_eq!(
-                place_in(&mut app, "/repo/fix-sidebar"),
-                "fix-sidebar · cagents"
-            );
+    /// Checks places before the update that indexes what Projects lists, and
+    /// after it.
+    fn assert_places(app: &mut Cagents, places: &[(&str, &str)]) {
+        for indexed in [false, true] {
+            if indexed {
+                app.refresh_worktree_owners(None);
+            }
+            for (directory, place) in places {
+                assert_eq!(place_in(app, directory), *place, "indexed: {indexed}");
+            }
         }
-        // The repository itself, and a folder Projects doesn't list.
-        assert_eq!(place_in(&mut app, "/repo/cagents"), "cagents · cagents");
-        assert_eq!(place_in(&mut app, "/elsewhere/scratch"), "scratch");
-        assert_eq!(app.place_index.builds(), 1);
-
-        // A change to Projects is seen at the next draw.
-        app.sidebar_model.projects[0].name = "renamed".into();
-        assert_eq!(
-            place_in(&mut app, "/repo/fix-sidebar"),
-            "fix-sidebar · renamed"
-        );
-        assert_eq!(place_in(&mut app, "/repo/main"), "main · renamed");
-        assert_eq!(app.place_index.builds(), 2);
     }
 
     #[test]
-    fn a_folder_listed_twice_is_placed_as_the_scan_placed_it() {
+    fn a_panes_place_is_its_branch_and_project_or_its_folder() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        app.sidebar_model = crate::sidebar::test_support::panel_model();
+        assert_places(
+            &mut app,
+            &[
+                ("/repo/fix-sidebar", "fix-sidebar · cagents"),
+                // The repository itself, and a folder Projects doesn't list.
+                ("/repo/cagents", "cagents · cagents"),
+                ("/elsewhere/scratch", "scratch"),
+            ],
+        );
+
+        // A change to Projects is seen at the next draw.
+        app.sidebar_model.projects[0].name = "renamed".into();
+        app.sidebar_model.projects[0].worktrees[1].branch = None;
+        assert_places(
+            &mut app,
+            &[
+                ("/repo/main", "main · renamed"),
+                ("/repo/fix-sidebar", "fix-sidebar · renamed"),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_first_project_to_list_a_folder_places_it() {
         let project = |name: &str, repository: &str, worktrees: &[(&str, &str)]| {
-            let mut project = crate::sidebar::test_support::panel_model().projects[0].clone();
-            project.name = name.into();
-            project.repository = repository.into();
-            let template = project.worktrees[0].clone();
-            project.worktrees = worktrees
+            let worktrees = worktrees
                 .iter()
                 .map(|(path, branch)| {
-                    let mut worktree = template.clone();
-                    worktree.path = (*path).into();
+                    let mut worktree = sidebar::SidebarWorktree::from_durable(
+                        crate::model::WorktreeId::new(),
+                        path.into(),
+                        None,
+                    );
                     worktree.branch = Some((*branch).into());
                     worktree
                 })
                 .collect();
-            project
+            sidebar::SidebarProject::new(
+                ProjectId::new(),
+                crate::repository::RepositoryId::new(),
+                name.into(),
+                repository.into(),
+                worktrees,
+                Vec::new(),
+            )
         };
-        let folders = folders(&[
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        *app.sidebar_model.projects = vec![
             project("first", "/shared", &[("/first/wt", "one")]),
             project(
                 "second",
@@ -204,15 +148,15 @@ mod tests {
                 &[("/shared", "two"), ("/first/wt", "three")],
             ),
             project("third", "/third", &[("/third", "main")]),
-        ]);
-        let at = |path: &str| {
-            let listed = &folders[Path::new(path)];
-            (listed.project.as_str(), listed.branch.as_deref())
-        };
-        // The first project to list a folder keeps it.
-        assert_eq!(at("/shared"), ("first", None));
-        assert_eq!(at("/first/wt"), ("first", Some("one")));
-        // Within a project, its worktree comes ahead of its repository.
-        assert_eq!(at("/third"), ("third", Some("main")));
+        ];
+        assert_places(
+            &mut app,
+            &[
+                ("/shared", "shared · first"),
+                ("/first/wt", "one · first"),
+                // Within a project, its worktree comes ahead of its repository.
+                ("/third", "main · third"),
+            ],
+        );
     }
 }

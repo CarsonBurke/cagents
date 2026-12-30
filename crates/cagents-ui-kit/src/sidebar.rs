@@ -748,7 +748,6 @@ impl SidebarModel {
     /// a terminal running in a subdirectory of a worktree is not the worktree,
     /// and resolving symlinks here would be filesystem I/O inside the view.
     pub fn worktree_at(&self, path: &Path) -> Option<ActiveWorktreeKey> {
-        // Asked for each pane and row, among every worktree of every project.
         let is_path = same_path_as(path);
         self.projects.iter().find_map(|project| {
             if is_path(&project.repository) {
@@ -3345,7 +3344,7 @@ pub enum SidebarFocus {
 
 impl SidebarFocus {
     /// The directory this focus names, if any.
-    fn path(&self) -> Option<&Path> {
+    pub fn path(&self) -> Option<&Path> {
         match self {
             Self::None | Self::Removed => None,
             Self::Repository { worktree } => Some(worktree),
@@ -4711,7 +4710,7 @@ pub struct SidebarState {
     parked_views: VecDeque<(PathBuf, WorktreeView)>,
     /// A worktree the panel shows in place of the one focus names, such as
     /// the one chosen in the context inspector.
-    panel_pin: Option<PathBuf>,
+    panel_pin: Option<ActiveWorktreeKey>,
     /// Compact mode only: whether the source-control popover is showing.
     panel_open: bool,
     /// Whether a failed Git command's whole output is spelled out beneath it.

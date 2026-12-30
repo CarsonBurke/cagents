@@ -319,7 +319,7 @@ impl Cagents {
             }
             (project, main)
         } else {
-            match self.sidebar_model.worktree_at(root) {
+            match self.worktree_at(root) {
                 Some(key) => {
                     let project = self.sidebar_model.project(key.project_id)?;
                     (project, main_checkout(project))

@@ -861,7 +861,7 @@ impl Cagents {
         let holding = own.and_then(|own| self.listed_checkout_holding(own));
         match self.work_summary(card).scope {
             WorkScope::Worktree { path, label } => {
-                let own = holding.is_some() && holding == self.sidebar_model.worktree_at(&path);
+                let own = holding.is_some() && holding == self.worktree_at(&path);
                 Some((path, (!own).then_some(label)))
             }
             WorkScope::Focus | WorkScope::Removed(_) => {
@@ -888,7 +888,7 @@ impl Cagents {
         // A later press asks for something else.
         self.pull_request_inspector.unread_review = None;
         let focused = self.workspace.focused();
-        let Some(worktree) = self.sidebar_model.worktree_at(&path) else {
+        let Some(worktree) = self.worktree_at(&path) else {
             let label = self
                 .pull_request_inspector
                 .conversation(card)
@@ -1450,7 +1450,6 @@ impl Cagents {
             && self.work_summary(focused).scope == WorkScope::Focus
             && let Some(directory) = self.inspected_directory(focused)
             && self
-                .sidebar_model
                 .worktree_at(directory)
                 .is_some_and(|key| !self.folder_scope(&key))
         {

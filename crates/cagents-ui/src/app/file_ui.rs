@@ -901,8 +901,7 @@ impl Cagents {
             })
             .or_else(|| {
                 scope.as_deref().and_then(|scope| {
-                    self.sidebar_model
-                        .worktree_at(scope)
+                    self.worktree_at(scope)
                         .map(|key| key.project_id)
                         .or_else(|| {
                             self.sidebar_model
