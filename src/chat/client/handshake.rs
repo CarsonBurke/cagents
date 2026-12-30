@@ -1311,6 +1311,10 @@ pub(super) fn resume_retained(
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(mut failure) => {
+            // Its reason says what may still run, and what to do.
+            if failure.recovery == crate::chat::Recovery::AfterRestart {
+                return Err(failure);
+            }
             // "Yet" only where a later attempt can succeed.
             failure.message = format!(
                 "The saved conversation could not be reopened{}, so nothing was restarted or resent. {}",

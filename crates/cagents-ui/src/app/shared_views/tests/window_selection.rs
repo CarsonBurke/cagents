@@ -94,6 +94,7 @@ fn workspace_element(app: &Cagents) -> Element<'_, Message> {
             reads_on_scroll: |_| false,
             rests_on: None,
             withheld: workspace_widget::ShortcutSet::EMPTY,
+            keeps: |_| false,
         },
     )
 }

@@ -196,6 +196,8 @@ impl Runtime {
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
         if changed && visible {
             self.forget_heard_limit();
+            // An open viewer reads its picture again.
+            self.read_pictures = self.image_viewer.is_some();
         }
         if !visible {
             self.drop_kept_place();
@@ -403,6 +405,14 @@ impl Runtime {
         self.visible.load(Ordering::Relaxed) || self.warm.is_some()
     }
 
+    /// Whether the widgets of this chat's pane stay while the strip doesn't
+    /// show it. They are costly to build, and go when the chat goes cold. Those
+    /// of a chat with pictures go at once: they would hold on to the pixels
+    /// that hiding it gives back.
+    pub(in crate::app) fn keeps_pane(&self) -> bool {
+        self.presents() && !self.read_pictures
+    }
+
     /// Whether hiding this chat may keep its disposable presentation. A
     /// frozen source owns its one projected window; other chats also need
     /// their client to retain the body they can refresh.
@@ -415,11 +425,12 @@ impl Runtime {
             && self.warm_bytes() <= warm::CHAT_BYTES
     }
 
-    /// The heap this chat holds while warm: its transcript, and what was
-    /// prepared from it, with parsed documents estimated from their size
-    /// (see [`warm::NODE_BYTES`]). Constant work per item.
+    /// The heap this chat holds while warm: its widgets, its transcript, and
+    /// what was prepared from it, with parsed documents estimated from their
+    /// size (see [`warm::NODE_BYTES`]). Constant work per item.
     pub(in crate::app) fn warm_bytes(&self) -> usize {
-        self.snapshot.transcript_bytes()
+        warm::WIDGET_BYTES
+            + self.snapshot.transcript_bytes()
             + self
                 .cache
                 .values()
@@ -527,6 +538,7 @@ impl Runtime {
         self.presentation_revision = self.presentation_revision.wrapping_add(1);
         self.find_navigation.changed_document();
         self.presentation_evicted = true;
+        self.evictions += 1;
         // An open viewer keeps only the image it shows.
         images::sync_viewer(self);
     }

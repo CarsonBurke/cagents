@@ -1662,7 +1662,7 @@ fn a_connected_reply_with_matching_proofs_is_accepted() {
 
 #[test]
 fn unproven_owner_recovery_depends_on_the_code() {
-    use super::super::{Recovery, UNPROVEN_OWNER_REFUSAL};
+    use super::super::Recovery;
     use ipc::{ProtocolError, ProtocolErrorCode};
 
     let failure = start_failure(ProtocolError::new(
@@ -1679,7 +1679,7 @@ fn unproven_owner_recovery_depends_on_the_code() {
     assert_eq!(
         start_failure(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
-            UNPROVEN_OWNER_REFUSAL,
+            "An earlier process may still run.",
             false,
         ))
         .recovery,
@@ -4190,7 +4190,7 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
 /// keeps its kind and the daemon's exact words.
 #[test]
 fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
-    use super::super::{Recovery, UNPROVEN_OWNER_REFUSAL};
+    use super::super::Recovery;
     for (code, message, retryable, recovery) in [
         (
             ipc::ProtocolErrorCode::TerminalUnavailable,
@@ -4200,7 +4200,7 @@ fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
         ),
         (
             ipc::ProtocolErrorCode::UnprovenChatOwner,
-            UNPROVEN_OWNER_REFUSAL,
+            "An earlier process may still run.",
             false,
             Recovery::AfterRestart,
         ),

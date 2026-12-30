@@ -3381,7 +3381,7 @@ impl Cagents {
                 }
                 self.update_resume(action)
             }
-            Message::AutomationUi(action) => self.update_automation_ui(action),
+            Message::AutomationUi(action) => self.act_on_bots_page(action),
             Message::BotsExported(result) => self.bots_exported(result),
             Message::BotsRead(result) => self.bots_read(result),
             Message::BotInspector(action) => self.handle_bot_inspector(action),

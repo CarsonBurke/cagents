@@ -4368,6 +4368,7 @@ pub(super) fn adapter() -> Codex {
         switch: None,
         settling: None,
         ahead: None,
+        given: Vec::new(),
         next_mode_told: None,
         left_told: String::new(),
         unarchives: false,

@@ -465,6 +465,45 @@ fn a_device_that_says_it_was_replaced_is_reached_by_another_session() {
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
 }
 
+/// All that a device says after its greeting reaches the window packed, and
+/// none of it reads differently.
+#[test]
+fn a_session_is_packed_from_its_start() {
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let noted = said.clone();
+    let bridge = Bridge::start(move |_| {
+        let noted = noted.clone();
+        link(move |input, mut output| {
+            let (told, mut heard) = UnixStream::pair().unwrap();
+            thread::spawn(move || {
+                let mut buffer = [0; 4096];
+                while let Ok(count @ 1..) = heard.read(&mut buffer) {
+                    noted.lock().unwrap().extend(&buffer[..count]);
+                    if output.write_all(&buffer[..count]).is_err() {
+                        return;
+                    }
+                }
+            });
+            let session = Bridged::new(input, file(told));
+            let _ = serve(session, Arc::new(echo_daemon), || false);
+        })
+    });
+    let message = (0..100_000_u64)
+        .map(|index| ((index * index) >> 9) as u8)
+        .collect::<Vec<_>>();
+    let mut stream = bridge.connect();
+    for _ in 0..3 {
+        round_trip(&mut stream, &message);
+    }
+
+    let mut decoder = Decoder::default();
+    decoder.extend(&said.lock().unwrap());
+    let mut kinds = std::iter::from_fn(|| decoder.next().unwrap()).map(|frame| frame.kind);
+    assert_eq!(kinds.next(), Some(Kind::Hello));
+    assert_eq!(kinds.next(), Some(Kind::Packed));
+    assert!(kinds.all(|kind| kind == Kind::Packed));
+}
+
 /// What an update does to a device: the daemon behind the session is another
 /// one, and the session with the window stays.
 #[test]
@@ -2302,14 +2341,14 @@ fn a_closed_window_never_leaves_its_service_waiting() {
 /// only the test moves.
 pub(super) struct Attended {
     pub(super) window: UnixStream,
-    decoder: Decoder,
+    pub(super) decoder: packed::Unpacker,
     daemons: mpsc::Receiver<UnixStream>,
     ahead: Arc<Mutex<Duration>>,
     pub(super) session: thread::JoinHandle<io::Result<()>>,
 }
 
 impl Attended {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         Self::served(|session, open, clock| serve_by(session, open, || false, clock).map(drop))
     }
 
@@ -2340,7 +2379,7 @@ impl Attended {
         });
         let mut attended = Self {
             window,
-            decoder: Decoder::default(),
+            decoder: packed::Unpacker::default(),
             daemons,
             ahead,
             session,
@@ -2366,7 +2405,7 @@ impl Attended {
             }
             match self.window.read(&mut buffer) {
                 Ok(0) => return None,
-                Ok(count) => self.decoder.extend(&buffer[..count]),
+                Ok(count) => self.decoder.arriving.extend(&buffer[..count]),
                 Err(error) => assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}"),
             }
         }

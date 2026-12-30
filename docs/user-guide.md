@@ -2156,9 +2156,9 @@ told whether that folder is a worktree or the project's main checkout, and which
 its files are on. For a command, the folder is the one it runs in. Where that isn't
 certain, as when the command goes to a folder it doesn't write out in full, the run is
 told so and that it can be the project's main checkout. A folder in `git -C` is given
-too. A file changed after the agent read it isn't read again before the allowed command
-runs. It isn't given what was said there, so it doesn't know what you
-ruled out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s
+too, and so is the main checkout when the command names a path in it. A file changed
+after the agent read it isn't read again before the allowed command runs. It isn't
+given what was said there, so it doesn't know what you ruled out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s
 prompt tells it when to; say so in your own if you want that. The command doesn't work
 in Codex's **Read only** mode. A request that Codex marks as one a person has to decide is
 always left for you, as is a Codex request of a kind cagents doesn't know, and one that
@@ -3331,8 +3331,9 @@ allows more:
 A subagent's requests are answered the same way if it runs in the mode of the
 turn that started it and you haven't stopped it. Choosing another mode or
 stopping the turn ends this at once, and so does a restart of the daemon;
-requests are then shown again. Network or further access that the turn was
-already given stays until the turn ends. Where the turn still differs from the
+requests are then shown again. Network or further access that the turn or a
+subagent was already given stays until that one's turn ends; the menu says so,
+also after a restart of the daemon and on the phone. Where the turn still differs from the
 mode you chose, the control beside the message box says **Next turn**, and the
 permissions menu says what differs and offers **Stop this turn**.
 A goal stopped by a usage limit goes on when its chat carries on by itself on
@@ -3506,8 +3507,9 @@ with **Retry**. No message is sent again. One that was queued goes before the ne
 you send; one that may already have arrived is left out, and offers **Send again**.
 
 If the chat can't be brought back, it says what went wrong and keeps your message; **Retry**
-sends it. When cagents can't tell whether the agent is still running, it doesn't start it a
-second time: **Start a new chat** opens one with your message in it, without the earlier
+sends it. When the agent may still be running, cagents doesn't start it a second time.
+**Details** names the process that may be it, where it is known; once that has ended, send
+your message again. Or **Start a new chat**, with your message in it but without the earlier
 conversation. An agent that crashed says what happened until you send your next message.
 
 In a long chat, use **Load earlier history** to go back and **New activity**, shown
@@ -3600,7 +3602,9 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   point at the row for the rest. Tabs, the **Alt+Tab** list, the palette and the
   narrow sidebar use the same marks:
   - A **yellow mark**: an agent waits for you, with a question, an approval or
-    a plan.
+    a plan, or is out of usage and won't continue by itself.
+  - A **grey hourglass**: an agent is out of usage and continues by itself. The
+    row's tooltip says when, if that is known.
   - A **red mark**: a chat's last turn failed, crashed or was cut off. A row
     with both shows the yellow one. A turn you stopped yourself is never marked.
   - A **small dot**: something finished, and you haven't looked at it. The

@@ -335,6 +335,15 @@ impl Runtime {
                 .is_some_and(|view| matches!(view.state, LimitWaitState::Waiting))
     }
 
+    /// How every view marks this conversation while a usage limit holds it.
+    pub(super) fn limit_state(&self) -> crate::sidebar::AttentionState {
+        if self.goes_on_after_limit() {
+            crate::sidebar::AttentionState::UsageWait
+        } else {
+            crate::sidebar::AttentionState::Limited
+        }
+    }
+
     /// Whose usage the line in view says is gone, if it says that of an
     /// account rather than of one model.
     pub(in crate::app) fn said_out_of_usage(&self) -> Option<SaidOut> {
@@ -593,10 +602,7 @@ impl Runtime {
         buttons.extend(incident.map(|incident| self.diagnostics_toggle(incident)));
         let mut rows: Vec<Element<'static, Message>> = vec![
             widget::row::with_children(vec![
-                crate::sidebar::attention_mark(
-                    crate::sidebar::AttentionState::Limited,
-                    design::COMPACT_ICON_SIZE,
-                ),
+                crate::sidebar::attention_mark(self.limit_state(), design::COMPACT_ICON_SIZE),
                 widget::column::with_children(vec![
                     design::body(said.what)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)

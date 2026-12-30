@@ -168,6 +168,7 @@ icons! {
     Undo => "undo",
     Update => "update",
     UsageLimit => "usage-limit",
+    UsageWait => "usage-wait",
     Users => "users",
     Utilities => "utilities",
     Warning => "warning",

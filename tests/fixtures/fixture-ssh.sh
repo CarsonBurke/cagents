@@ -3,8 +3,9 @@
 # device on this computer, with its own home, data and runtime directory, so a
 # device window reaches a second daemon over the same bridge a real one uses.
 # It runs the command as a noninteractive SSH login would, from an empty
-# environment, with the window's matched cagents first on PATH. Any other
-# host does not resolve. See docs/fixtures.md#a-device.
+# environment, with the window's matched cagents first on PATH, unless the
+# device has another installed. Any other host does not resolve. See
+# docs/fixtures.md#a-device.
 set -eu
 
 fixture=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -14,12 +15,14 @@ require_fixture_home HOME
 
 control=
 forward=
+compressed=
 while [ "$#" -gt 0 ]; do
     case $1 in
         --) shift; break ;;
         -O) control=$2; shift 2 ;;
         -W) forward=$2; shift 2 ;;
-        -o | -p | -l | -i | -F | -E) shift 2 ;;
+        -o) [ "$2" != Compression=yes ] || compressed=1; shift 2 ;;
+        -p | -l | -i | -F | -E) shift 2 ;;
         -*) shift ;;
         *) break ;;
     esac
@@ -112,12 +115,24 @@ session_runtime=$fixture_home_resolved
 require_fixture_path_in XDG_RUNTIME_DIR "$session_runtime/dev-$host" "$session_runtime"
 runtime=$fixture_home_resolved
 
-# The window or command that runs ssh has the matched cagents beside it.
-caller=$(readlink "/proc/$PPID/exe" 2>/dev/null || true)
-products=${caller%/*}
-if [ -z "$caller" ] || [ ! -x "$products/cagents" ]; then
-    echo "ssh: the fixture device runs the caller's matched cagents, and none is beside ${caller:-it}" >&2
-    exit 255
+# The window or command that runs ssh has the matched cagents beside it. An
+# `installed` link beside the device's home names the executables of another
+# version instead, as on a device updated sooner or later than the window. The
+# link itself is on PATH, so that pointing it elsewhere is an update that an
+# open session notices.
+if [ -L "$device/installed" ]; then
+    products=$device/installed
+    if [ ! -x "$products/cagents" ]; then
+        echo "ssh: no cagents in $(readlink -- "$device/installed"), which the fixture device has installed" >&2
+        exit 255
+    fi
+else
+    caller=$(readlink "/proc/$PPID/exe" 2>/dev/null || true)
+    products=${caller%/*}
+    if [ -z "$caller" ] || [ ! -x "$products/cagents" ]; then
+        echo "ssh: the fixture device runs the caller's matched cagents, and none is beside ${caller:-it}" >&2
+        exit 255
+    fi
 fi
 # Short, private and inside the task's runtime directory, which the
 # evidence tool's cleanup owns, as does the marker below.
@@ -147,8 +162,8 @@ exec env CAGENTS_FIXTURE_DEVICE_OF="$fixture" /usr/bin/python3 -I -c '
 import runpy, sys
 
 relay_command = runpy.run_path(sys.argv[1])["relay_command"]
-sys.exit(relay_command(sys.argv[2], sys.argv[3], sys.argv[4:]))
-' "$fixture/bin/lib/fixture-link.py" "$device" "$host" env -i \
+sys.exit(relay_command(sys.argv[2], sys.argv[3], sys.argv[5:], bool(sys.argv[4])))
+' "$fixture/bin/lib/fixture-link.py" "$device" "$host" "$compressed" env -i \
     HOME="$home" \
     USER="${USER:-fixture}" LOGNAME="${LOGNAME:-fixture}" \
     SHELL=/bin/sh \

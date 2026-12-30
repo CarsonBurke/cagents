@@ -127,6 +127,7 @@ pub(in crate::host) mod transcript_flush;
 mod transcript_retention_tests;
 #[cfg(test)]
 mod unfinished_tests;
+mod unrecorded;
 #[cfg(test)]
 mod unserved_resume_tests;
 pub(super) mod upgrade_resolution;

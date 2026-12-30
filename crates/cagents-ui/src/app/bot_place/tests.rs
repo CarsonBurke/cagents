@@ -897,39 +897,133 @@ fn a_bots_row_says_what_the_chats_in_its_place_do() {
     assert_eq!(row(1, 0), (Some(End::WaitsForInput), false));
 }
 
-/// The place isn't known until the run is read.
-#[test]
-fn a_run_opened_from_a_notification_is_shown_in_its_bots_place() {
-    use crate::notifications::Target;
-    let root = tempfile::tempdir().unwrap();
-    let (mut app, ..) = on_a_channel(root.path());
-    let bot = bot("One");
-    list(&mut app, std::slice::from_ref(&bot));
-    let mut automation = automation();
-    automation.id = bot.id;
+/// Clicks the notification of a run whose chat is in `session`.
+fn open_noticed_run(
+    app: &mut Cagents,
+    session: Option<crate::model::TerminalId>,
+) -> crate::model::RunId {
+    use crate::notifications::{Event, Evidence, Kind, Notice, Snapshot, Target};
     let run = crate::model::RunId::new();
-    drop(app.update_notifications(notification_ui::Action::Activated(Target::AgentRun(run))));
-    assert_eq!(app.shown_bot_place(), Some(BotPlace::Shared));
+    let notice = Notice {
+        id: Uuid::new_v4(),
+        event: Event {
+            target: Target::AgentRun(run),
+            source_session: session,
+            provider: None,
+            directory: None,
+            destination: None,
+            evidence: Evidence {
+                key: run.to_string(),
+                kind: Kind::Succeeded,
+            },
+            content: None,
+        },
+        delivered: true,
+        acknowledged: false,
+        window: None,
+    };
+    drop(
+        app.update_notifications(notification_ui::Action::Snapshot(Snapshot {
+            notices: vec![notice],
+            diagnostic: None,
+        })),
+    );
+    let click = notification_ui::Action::Activated(Target::AgentRun(run));
+    drop(app.update(Message::NotificationUi(click)));
+    // The page reads the run, not a bot in its stead.
+    assert_eq!(app.automation_ui.page_bot(), None);
+    run
+}
 
+/// Answers the page's read of `run`, a run of `bot`, or fails it.
+fn answer_run(app: &mut Cagents, run: crate::model::RunId, bot: Option<Uuid>) {
     let read = app.automation_ui.update(Action::InspectRun(run));
     let Some(Effect::Request { sequence, .. }) = read else {
         panic!("the run is read");
     };
-    let detail = crate::automations::RunDetail {
-        firing: crate::automation_ui::test_support::firing(&automation),
-        definition: automation.definition,
-        agent: None,
-        run: None,
-        chat_detached: false,
-        prompt: None,
-    };
+    let result = bot.map(|bot| {
+        let mut automation = automation();
+        automation.id = bot;
+        Response::Detail(Box::new(crate::automations::RunDetail {
+            firing: crate::automation_ui::test_support::firing(&automation),
+            definition: automation.definition,
+            agent: None,
+            run: None,
+            chat_detached: false,
+            prompt: None,
+        }))
+    });
     drop(app.update(Message::AutomationReceived {
         sequence,
-        result: Arc::new(Ok(Response::Detail(Box::new(detail)))),
+        result: Arc::new(result.ok_or_else(|| "The background service didn't answer".into())),
         receipt_source: None,
         open_from: None,
     }));
-    assert_eq!(app.shown_bot_place(), Some(BotPlace::Bot(bot.id)));
-    assert_eq!(shown(&app), [page(&app)]);
-    assert_eq!(marked(&app), [bot.id]);
+}
+
+#[test]
+fn a_run_opened_from_a_notification_is_shown_in_its_bots_place() {
+    // Its chat tells whose it is, unless the person took that over or it is
+    // no longer known; then the run does, once it is read.
+    for (known, taken) in [(true, false), (true, true), (false, false)] {
+        let (mut app, mut runs, ..) = Runs::new();
+        let bot = runs.bot.id;
+        let card = runs.start(&mut app);
+        let session = runs.model.agents.last().unwrap().session.as_ref();
+        let session = session.map(|session| session.id()).filter(|_| known);
+        if taken {
+            runs.take_over(&mut app, card);
+        }
+        assert_eq!(app.shown_bot_place(), None);
+
+        let run = open_noticed_run(&mut app, session);
+        let place = if known && !taken {
+            BotPlace::Bot(bot)
+        } else {
+            BotPlace::Shared
+        };
+        assert_eq!(app.shown_bot_place(), Some(place));
+        let page = page(&app);
+        assert_eq!(app.workspace.focused(), Some(page));
+
+        answer_run(&mut app, run, Some(bot));
+        assert_eq!(app.shown_bot_place(), Some(BotPlace::Bot(bot)));
+        assert_eq!(app.workspace.focused(), Some(page));
+        assert_eq!(app.automation_ui.page_bot(), Some(bot));
+    }
+}
+
+#[test]
+fn a_run_that_could_not_be_read_is_read_again_in_its_bots_place() {
+    let (mut app, mut runs, ..) = Runs::new();
+    let bot = runs.bot.id;
+    runs.start(&mut app);
+    let session = runs.model.agents.last().unwrap().session.as_ref();
+    let session = session.map(|session| session.id());
+    let run = open_noticed_run(&mut app, session);
+    for _ in 0..2 {
+        answer_run(&mut app, run, None);
+        assert_eq!(app.shown_bot_place(), Some(BotPlace::Bot(bot)));
+        assert!(app.automation_ui.shows_all_history());
+
+        drop(app.update(Message::AutomationUi(Action::Refresh)));
+        assert_eq!(app.shown_bot_place(), Some(BotPlace::Bot(bot)));
+        assert!(!app.automation_ui.shows_all_history());
+        assert_eq!(app.automation_ui.page_bot(), None);
+    }
+
+    // What concerns every bot isn't shown in the place of one.
+    answer_run(&mut app, run, None);
+    drop(app.update(Message::AutomationUi(Action::AllHistory)));
+    assert_eq!(app.shown_bot_place(), Some(BotPlace::Shared));
+    drop(app.update(Message::AutomationUi(Action::Refresh)));
+    assert_eq!(app.shown_bot_place(), Some(BotPlace::Shared));
+
+    // One left there isn't gone back to.
+    let run = open_noticed_run(&mut app, session);
+    answer_run(&mut app, run, None);
+    assert!(app.bot_places.unread_run.is_some());
+    drop(app.show_bot_place(BotPlace::Shared));
+    settle(&mut app);
+    assert_eq!(app.bot_places.unread_run, None);
 }
