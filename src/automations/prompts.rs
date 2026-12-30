@@ -828,10 +828,14 @@ fn is_unread(sentence: &str) -> bool {
     after_any(sentence, UNREAD).is_some_and(|rest| {
         let sure = after_any(sentence, &["I'm", "I am"])
             .is_some_and(|rest| after_any(rest, SURE).is_some());
+        // "A risk assessment" can be the thing the reviewer couldn't read.
+        // Only accept the complete reassurance, not an article before WRONG.
+        let no_problem = after_words(sentence, "I don't see a problem")
+            .is_some_and(|rest| rest.is_empty() || rest == "." || rest.starts_with(". "));
         let found_nothing = after_any(rest, FIND)
-            .and_then(|rest| after_any(rest, &["anything", "any", "a"]))
+            .and_then(|rest| after_any(rest, &["anything", "any"]))
             .is_some_and(|rest| after_any(rest, WRONG).is_some());
-        !(sure || found_nothing) || is_hedged(rest)
+        !(sure || no_problem || found_nothing) || is_hedged(rest)
     })
 }
 
