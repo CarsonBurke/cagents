@@ -1064,13 +1064,15 @@ impl Window {
 
     /// Starts `program` as a bridge, with `options` before the command.
     fn on(fixture: &Fixture, program: &Path, options: &[&str]) -> (Self, Child) {
+        Self::launch(fixture.process(program).args(options))
+    }
+
+    fn launch(command: &mut std::process::Command) -> (Self, Child) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
         // The builder holds the bridge's end of the session until it is gone.
-        let bridge = fixture
-            .process(program)
-            .args(options)
+        let bridge = command
             .args(["daemon", "bridge", "--multiplex"])
             .stdin(OwnedFd::from(theirs.try_clone().unwrap()))
             .stdout(OwnedFd::from(theirs))
@@ -1146,6 +1148,48 @@ impl Installed<'_> {
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
         self.becomes(&program);
     }
+}
+
+/// Start the old executable under the name that already leads to the new
+/// one. This is exactly what the bridge sees when the link changes after
+/// exec but before main. The replacement preserves the command name, so
+/// comparing only the mapped executable would hand the session on forever.
+#[test]
+fn a_bridge_notices_an_update_during_startup_once() {
+    use std::os::unix::process::CommandExt;
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let installed = Installed(root);
+    installed.becomes_script(
+        "launcher",
+        r#"echo "$$" >> "$HOME/../became"
+exec /bin/bash -c 'exec -a "$0" "$HOME/../bin/cagents" "$@"' "$0" "$@""#,
+    );
+    let (mut window, mut bridge) = Window::launch(
+        fixture
+            .process(&fixture.cli)
+            .arg0(installed.path())
+            .arg("--no-start"),
+    );
+    let process = bridge.id().to_string();
+    let started = || fs::read_to_string(root.join("became")).unwrap_or_default();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !started().lines().any(|line| line == process) {
+        assert!(Instant::now() < deadline, "missed the installed launcher");
+        window.ping();
+        thread::sleep(Duration::from_millis(20));
+    }
+    window.ping();
+    drop(window);
+    assert!(bridge.wait().unwrap().success());
+    assert_eq!(
+        started().lines().count(),
+        2,
+        "one rehearsal and one handover"
+    );
 }
 
 /// An update of a device repoints the command its bridges were started as. A

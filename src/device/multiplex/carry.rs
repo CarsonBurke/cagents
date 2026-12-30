@@ -55,6 +55,9 @@ struct Note {
     pings: bool,
     greeted: bool,
     streams: Vec<Stream>,
+    /// The file the previous bridge tried. A launcher can run another
+    /// executable under its own name, so their inodes need not agree.
+    tried: Option<Identity>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -73,7 +76,7 @@ struct Stream {
 
 impl Bridged {
     /// Writes down the session, whose descriptors keep their numbers.
-    fn write_down(&self) -> io::Result<File> {
+    fn write_down(&self, tried: Option<Identity>) -> io::Result<File> {
         debug_assert!(self.outbound.packer.is_none(), "it isn't all in `bytes`");
         let streams = self.relays.iter().map(|(&id, relay)| Stream {
             id,
@@ -91,6 +94,7 @@ impl Bridged {
             pings: self.pings,
             greeted: self.greeted,
             streams: streams.collect(),
+            tried,
         };
         let words = serde_json::to_vec(&note)?;
         let waiting = note.streams.iter().map(|stream| stream.arrived);
@@ -116,7 +120,11 @@ impl Bridged {
     /// # Safety
     ///
     /// The descriptors it names belong to nothing else in this process.
-    unsafe fn read_back(mut file: File, input: File, output: File) -> io::Result<Self> {
+    unsafe fn read_back(
+        mut file: File,
+        input: File,
+        output: File,
+    ) -> io::Result<(Self, Option<Identity>)> {
         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
         let mut take = |count: usize| {
             if count > NOTE_LIMIT {
@@ -155,15 +163,18 @@ impl Bridged {
                 },
             );
         }
-        Ok(Self {
-            input,
-            output,
-            decoder,
-            outbound,
-            relays,
-            greeted: note.greeted,
-            pings: note.pings,
-        })
+        Ok((
+            Self {
+                input,
+                output,
+                decoder,
+                outbound,
+                relays,
+                greeted: note.greeted,
+                pings: note.pings,
+            },
+            note.tried,
+        ))
     }
 }
 
@@ -194,12 +205,24 @@ struct Installed {
 }
 
 impl Installed {
-    fn new(program: PathBuf) -> Self {
-        // Just then an update may be changing it. What runs is known anyway.
-        let running = identity(&program)
-            .or_else(|_| identity(Path::new("/proc/self/exe")))
-            .or_else(|_| identity(&std::env::current_exe()?))
-            .ok();
+    fn new(program: PathBuf, tried: Option<Identity>) -> Self {
+        // An update may already have replaced the command by the time we
+        // first look. Start with the image the kernel actually loaded.
+        #[cfg(target_os = "linux")]
+        let image = identity(Path::new("/proc/self/exe"));
+        #[cfg(target_os = "macos")]
+        let image = crate::process::current_executable()
+            .and_then(|path| crate::process::mapped_executable_identity(std::process::id(), &path));
+        let command = identity(&program).ok();
+        let image = image.ok();
+        // If a launcher preserved its name, remember that we already
+        // handed the session to it. A launcher that used the executable's
+        // own name needs no such exception.
+        let running = if command == image && image.is_some() {
+            image
+        } else {
+            tried.or(image).or(command)
+        };
         Self { program, running }
     }
 
@@ -335,7 +358,7 @@ impl Successor {
             .command(libc::STDERR_FILENO)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(session.write_down()?)
+            .stderr(session.write_down(self.tried)?)
             .spawn()?;
         Rehearsal::watch(child)
     }
@@ -356,7 +379,7 @@ impl Successor {
         if self.installed.other() != self.tried {
             return io::Error::other("it was replaced again since it was tried");
         }
-        let file = match session.write_down() {
+        let file = match session.write_down(self.tried) {
             Ok(file) => file,
             Err(error) => return error,
         };
@@ -390,17 +413,17 @@ pub(in crate::device) fn serve_stdio(carried: Option<RawFd>) -> io::Result<()> {
     let input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     // stdout carries frames only; nothing else in this process writes it.
     let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-    let mut session = match carried {
+    let (mut session, tried) = match carried {
         // SAFETY: the version that started this one passed them on for this,
         // and nothing here has used any before.
         Some(descriptor) => unsafe { Bridged::read_back(note(descriptor)?, input, output)? },
-        None => Bridged::new(input, output),
+        None => (Bridged::new(input, output), None),
     };
     // The command the window runs, as it would find it now: an upgrade that
     // repoints a link to a new version is seen as well as one that replaces
     // the file.
     let program = invoked_executable().map_or_else(std::env::current_exe, Ok)?;
-    let installed = Arc::new(Installed::new(program));
+    let installed = Arc::new(Installed::new(program, tried));
     let arguments = std::env::args_os()
         .skip(1)
         .take_while(|argument| argument != CARRY)
