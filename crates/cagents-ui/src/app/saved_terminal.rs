@@ -1232,7 +1232,7 @@ impl Cagents {
                 "Opening another folder or terminal does not change this saved command."
             }
         };
-        let content = widget::column::with_children(vec![
+        let mut content: Vec<Element<'_, Message>> = vec![
             design::title("Saved terminal").into(),
             design::caption(description).into(),
             design::caption(directory_notice).into(),
@@ -1241,11 +1241,16 @@ impl Cagents {
                 display_path(&entry.source.launch.working_directory)
             ))
             .into(),
-            widget::flex_row(controls).spacing(space::S as u16).into(),
-            diagnostics.into(),
-        ])
-        .spacing(space::M)
-        .width(Length::Fill);
+        ];
+        content.extend(
+            self.unreachable_transcript(card)
+                .map(|reason| design::caption(reason).into()),
+        );
+        content.push(widget::flex_row(controls).spacing(space::S as u16).into());
+        content.push(diagnostics.into());
+        let content = widget::column::with_children(content)
+            .spacing(space::M)
+            .width(Length::Fill);
         Some(crate::ui_controls::owned(
             (
                 request,

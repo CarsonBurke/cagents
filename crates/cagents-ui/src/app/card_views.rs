@@ -660,6 +660,12 @@ impl Cagents {
         });
 
         let retry_label = super::card_chrome::retry_label(browser_session.is_some());
+        // A chat the workspace blocks has its own details to copy.
+        let terminal_diagnostics = self.blocked_details_source(id).is_none()
+            && (matches!(
+                self.cards.get(&id),
+                Some(CardRuntime::Failed(terminal_failure::Failure::Terminal(_)))
+            ) || self.terminal_creation_failed(id));
         let waiting_for_chat_start = self.failed_card_retry_waits_for_workspace(id);
         let fresh_waits_for_registry = matches!(self.cards.get(&id), Some(CardRuntime::Failed(_)))
             && self.fresh_conversation_waits_for_registry(id)
@@ -806,7 +812,7 @@ impl Cagents {
                                 .into(),
                         ])
                         .spacing(space::L),
-                    super::notices::FAILED_SURFACE_MAX_WIDTH,
+                        super::notices::FAILED_SURFACE_MAX_WIDTH,
                     ),
                 )
                 .center(Length::Fill)
@@ -826,8 +832,8 @@ impl Cagents {
                 .expect("a disconnected console's pane has its own state"),
             Some(CardRuntime::Failed(message)) => widget::container(
                 super::notices::pane_card(
-                    widget::column::with_children(vec![
-                        widget::row::with_children(vec![
+                    widget::column::with_children([
+                        Some(widget::row::with_children(vec![
                             if self.update_restore_wait(id).is_some() {
                                 // Under way, not failed: it reopens by itself.
                                 crate::ui_controls::activity_spinner(
@@ -856,8 +862,8 @@ impl Cagents {
                         ])
                         .align_y(Alignment::Center)
                         .spacing(space::S)
-                        .into(),
-                        widget::selectable_text(if browser_session.is_some() {
+                        .into()),
+                        Some(widget::selectable_text(if browser_session.is_some() {
                             if let Some(reason) = self.browser_failure_reason(message) {
                                 reason
                             } else if cfg!(target_os = "linux") {
@@ -884,16 +890,19 @@ impl Cagents {
                             )
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .width(Length::Fill)
-                            .into(),
+                            .into()),
                         if self.blocked_details_source(id).is_some() {
-                            self.chat_start_diagnostics(id)
+                            Some(self.chat_start_diagnostics(id))
                         } else if matches!(message, terminal_failure::Failure::Terminal(_)) {
                             self.terminal_diagnostic_summary(id)
                         } else {
-                            iced::widget::Space::new().into()
+                            None
                         },
-                        self.account_recovery_controls(id)
-                            .unwrap_or_else(|| iced::widget::Space::new().into()),
+                        terminal_diagnostics
+                            .then(|| self.unreachable_transcript(id))
+                            .flatten()
+                            .map(|reason| design::caption(reason).into()),
+                        self.account_recovery_controls(id),
                         (waiting_for_chat_start || fresh_waits_for_registry)
                             .then(|| chat_ui::WAITING_FOR_WORKSPACE.to_owned())
                             .or_else(|| self.blocked_failure_guidance(id))
@@ -902,9 +911,8 @@ impl Cagents {
                             .or_else(|| message.creation_guidance().map(str::to_owned))
                             .map(|guidance| design::caption(guidance)
                                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                                .into())
-                            .unwrap_or_else(|| iced::widget::Space::new().into()),
-                        widget::row::with_children({
+                                .into()),
+                        Some(widget::row::with_children({
                             let lead = self.failed_pane_lead(id);
                             let mut controls = if lead == FailedPaneLead::Nothing {
                                 // The recovery guidance above says why the
@@ -1050,21 +1058,18 @@ impl Cagents {
                                         .into()
                                 },
                             );
-                            if self.blocked_details_source(id).is_none()
-                                && (matches!(message, terminal_failure::Failure::Terminal(_))
-                                    || self.terminal_creation_failed(id))
-                            {
-                                controls.push(iced::widget::Space::new().width(Length::Fill).into());
+                            if terminal_diagnostics {
                                 controls.push(self.terminal_diagnostic_controls(id));
                             }
                             controls
                         })
                         .spacing(space::S)
                         .align_y(Alignment::Center)
-                        .into(),
-                    ])
+                        .wrap()
+                        .into()),
+                    ].into_iter().flatten())
                     .spacing(space::L),
-                super::notices::FAILED_SURFACE_MAX_WIDTH,
+                    super::notices::FAILED_SURFACE_MAX_WIDTH,
                 ),
             )
             .center(Length::Fill)
@@ -1085,7 +1090,7 @@ impl Cagents {
                             .into(),
                         ])
                         .spacing(space::M),
-                    super::notices::STATUS_SURFACE_MAX_WIDTH,
+                        super::notices::STATUS_SURFACE_MAX_WIDTH,
                     ),
                 )
                 .center(Length::Fill)
@@ -1107,7 +1112,7 @@ impl Cagents {
                     }))
                     .align_x(Alignment::Center)
                     .spacing(space::M),
-                super::notices::STATUS_SURFACE_MAX_WIDTH,
+                    super::notices::STATUS_SURFACE_MAX_WIDTH,
                 ),
             )
             .center(Length::Fill)

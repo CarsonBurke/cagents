@@ -558,6 +558,7 @@ pub(super) fn ended_terminal_footer_view<'a>(
         actions.push(super::terminal_failure::terminal_diagnostic_controls_view(
             card,
             &action_props.diagnostics,
+            super::terminal_failure::DiagnosticsEnd::Trailing,
         ));
     }
     if let Some(intent) = props.output_intent.clone().map(Box::new) {
@@ -609,6 +610,13 @@ pub(super) fn ended_terminal_footer_view<'a>(
         .align_y(Alignment::Center)
         .into(),
     ];
+    if let Some(reason) = props
+        .actions
+        .as_ref()
+        .and_then(|actions| actions.diagnostics.unreachable.clone())
+    {
+        rows.push(design::caption(reason).into());
+    }
     if props.left_running {
         rows.push(
             design::caption(format!(
