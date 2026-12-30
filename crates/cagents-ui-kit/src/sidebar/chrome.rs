@@ -1503,6 +1503,56 @@ pub(super) fn search_text(
         )
 }
 
+/// What a row draws of its name, for a tooltip that says only what the row
+/// leaves out: the name itself only where the row has no room for all of it.
+#[derive(Clone, Default)]
+pub(super) struct NameShown(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl NameShown {
+    /// For a row that draws no name, as the rail's rows do.
+    pub(super) fn none() -> Self {
+        Self(std::rc::Rc::new(std::cell::Cell::new(true)))
+    }
+
+    pub(super) fn text(
+        &self,
+        text: crate::ui_controls::FadeText<'static>,
+    ) -> crate::ui_controls::FadeText<'static> {
+        text.reports_cut(self.0.clone())
+    }
+
+    /// `tip` without the `name` it starts with, where the row shows that.
+    pub(super) fn beyond<'a>(&self, tip: &'a str, name: &str) -> &'a str {
+        if self.0.get() {
+            return tip;
+        }
+        match tip.strip_prefix(name) {
+            Some(rest)
+                if rest.is_empty() || rest.starts_with(['\n']) || rest.starts_with(" · ") =>
+            {
+                rest.trim_start_matches([' ', '·', '\n'])
+            }
+            _ => tip,
+        }
+    }
+}
+
+/// A row's tooltip: beside the sidebar, clear of the rows around it, and only
+/// what the row leaves out of `tip`, which starts with its `name`.
+pub(super) fn beyond_name(
+    control: impl Into<Element<'static, SidebarAction>>,
+    shown: NameShown,
+    name: String,
+    tip: String,
+    description: String,
+) -> Element<'static, SidebarAction> {
+    crate::interaction::tooltip_beside_worded_on_open(
+        control,
+        move || shown.beyond(&tip, &name).to_owned().into(),
+        description,
+    )
+}
+
 /// [`search_text`] filling its row.
 pub(super) fn search_label(
     label: &str,

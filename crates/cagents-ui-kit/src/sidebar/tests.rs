@@ -5076,6 +5076,47 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
     );
 }
 
+/// A row's tip leaves out the name the row shows, and says it where the row
+/// has no room for all of it.
+#[test]
+fn a_rows_tip_says_only_what_the_row_leaves_out() {
+    let lay_out = |width: f32| {
+        let shown = NameShown::default();
+        let mut label: Element<'static, SidebarAction> = shown
+            .text(search_text(
+                "Weekly dependency check",
+                "",
+                14.0,
+                theme::Text::Default,
+                TitleWeight::Row,
+            ))
+            .width(Length::Fill)
+            .into();
+        let mut tree = cosmic::iced::advanced::widget::Tree::new(&label);
+        label.as_widget_mut().layout(
+            &mut tree,
+            &headless_renderer(),
+            &cosmic::iced::advanced::layout::Limits::new(
+                cosmic::iced::Size::ZERO,
+                cosmic::iced::Size::new(width, 32.0),
+            ),
+        );
+        shown
+    };
+    let name = "Weekly dependency check";
+    let roomy = lay_out(400.0);
+    let tip = format!("{name} · Every project");
+    assert_eq!(roomy.beyond(&tip, name), "Every project");
+    assert_eq!(roomy.beyond(&format!("{name}\nOn main"), name), "On main");
+    assert_eq!(roomy.beyond(name, name), "");
+    assert_eq!(
+        roomy.beyond("Weekly dependency checks", name),
+        "Weekly dependency checks"
+    );
+    assert_eq!(lay_out(60.0).beyond(&tip, name), tip);
+    assert_eq!(NameShown::none().beyond(&tip, name), tip);
+}
+
 /// Resting on one of a row's actions opens that action's tooltip alone.
 /// Beside it, the row's own opens.
 #[test]
@@ -6810,12 +6851,26 @@ fn a_worktree_being_deleted_still_tells_its_sessions_news() {
     };
     let news = "2 agents working\nConsole disconnected\n\
                 Waiting for a background command: cargo build";
-    let kept = worktree_tooltip(&row, false, None, &state).plain();
+    let kept = worktree_tooltip(&row, false, None, &state);
     assert!(kept.ends_with(news), "{kept}");
     row.deletion = Some(RowDeletion::Deleting);
     assert_eq!(
-        worktree_tooltip(&row, false, None, &state).plain(),
+        project_list::deletion_tooltip(
+            &worktree_tooltip(&row, false, None, &state),
+            row.deletion.as_ref()
+        )
+        .plain(),
         format!("{kept}\nDeleting…")
+    );
+}
+
+#[test]
+fn a_row_words_how_long_ago_its_chats_were_active() {
+    let now = 1_790_000_000_000;
+    let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
+    assert_eq!(
+        project_list::last_active_line(now - 5 * 60_000, &calendar).unwrap(),
+        "Last active 5 min ago"
     );
 }
 
@@ -14389,7 +14444,14 @@ fn a_highlighted_title_keeps_its_width_and_its_place_gives_way() {
     let width = natural + 40.0;
     for query in ["", "review"] {
         let texts = drawn_texts(
-            titled_label(title, Some(place), query, RowInk::Full, TitleWeight::Row),
+            titled_label(
+                title,
+                Some(place),
+                query,
+                RowInk::Full,
+                TitleWeight::Row,
+                &NameShown::default(),
+            ),
             width,
         );
         let (_, bounds) = texts

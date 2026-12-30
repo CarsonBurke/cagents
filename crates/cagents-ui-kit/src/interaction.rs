@@ -1220,6 +1220,33 @@ pub fn tooltip_described<'a, Message: 'a>(
     )
 }
 
+/// [`tooltip_beside`], described as [`tooltip_described`] is, whose tip is
+/// worded as it opens: one that says how long ago something was then needs no
+/// redraw as time passes. Worded as nothing, it doesn't show.
+pub fn tooltip_beside_worded_on_open<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Fn() -> TipBody<'static> + 'a,
+    description: impl Into<Cow<'a, str>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Tooltip,
+        tip: Some(Tip {
+            source: TipSource::Dynamic {
+                generation: Box::new(|| 0),
+                build: Box::new(label),
+                built: None,
+            },
+            placement: TipPlacement::Beside,
+            explains_disabled: false,
+            spoken: Some(description.into()),
+            content: None,
+        }),
+        on_focused_key: None,
+    }
+    .into()
+}
+
 /// [`tooltip_described`], placed as [`tooltip_above`] is.
 pub(crate) fn tooltip_above_described<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -3802,6 +3829,14 @@ impl<'a, Message: 'a> Tip<'a, Message> {
         }
     }
 
+    /// Whether the tip, as worded now, has anything to show.
+    fn says_anything(&mut self) -> bool {
+        if self.source.refresh() {
+            self.content = None;
+        }
+        !self.source.body().is_empty()
+    }
+
     /// Refreshes a dynamic tip immediately before layout so `content`,
     /// `tip_tree`, and the returned layout node always belong to the same
     /// generation.
@@ -4376,6 +4411,9 @@ impl<'a, Message: 'a> Effect<'a, Message> {
         let Some(tip) = self.tip.as_mut() else {
             return;
         };
+        if !tip.says_anything() {
+            return;
+        }
         // A scrollable lays its content out where it would be unscrolled,
         // and surfaces are placed in the window's coordinates.
         let bounds = layout.bounds() - layout.virtual_offset();
@@ -5614,7 +5652,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             return None;
         }
         // A host's tips are shown on surfaces of their own.
-        let tip_open = tree.state.downcast_ref::<State>().tip_open && !surface_tip::hosted();
+        let tip_open = tree.state.downcast_ref::<State>().tip_open
+            && !surface_tip::hosted()
+            && self.tip.as_mut().is_some_and(Tip::says_anything);
         if let Some(tip) = self.tip.as_mut().filter(|_| tip_open) {
             tip.ensure_initialized(&mut tree.children);
         }

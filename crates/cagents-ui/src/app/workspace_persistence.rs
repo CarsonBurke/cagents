@@ -740,6 +740,9 @@ impl Cagents {
         {
             self.observe_agent_update_for_card(card);
         }
+        if went_on && has_finished {
+            self.came_to_rest(card);
+        }
         // A turn that ends has often pushed a branch or opened a pull request;
         // one that stops to ask for permission has not finished anything.
         let finished = went_on && !next.is_some_and(crate::agent::ActivityState::is_unfinished);

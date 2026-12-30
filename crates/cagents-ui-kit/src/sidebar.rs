@@ -1341,6 +1341,9 @@ pub struct SidebarChannel {
     /// What the channel's resting agents left running; see
     /// [`background_line`].
     pub background: Option<String>,
+    /// When the channel's chats were last at work, in Unix milliseconds, once
+    /// none is.
+    pub last_active: Option<u64>,
     /// The Git branch of this channel's checkout, shown in the row's tooltip
     /// and accessible name when the channel's title does not already name it.
     pub branch: Option<String>,
@@ -1416,6 +1419,12 @@ impl SidebarChannel {
     pub fn with_background(mut self, background: Option<String>) -> Self {
         self.background = background;
         self.describe();
+        self
+    }
+
+    /// When the channel's chats were last at work; see [`Self::last_active`].
+    pub fn with_last_active(mut self, last_active: Option<u64>) -> Self {
+        self.last_active = last_active;
         self
     }
 
@@ -1532,6 +1541,7 @@ impl SidebarChannel {
             scheduled: None,
             unfinished: None,
             background: None,
+            last_active: None,
             branch: None,
             members: ChannelMembers::default(),
             chats,
@@ -4059,6 +4069,9 @@ struct NavigationListState {
     /// What each row outside the channels says its resting chats left
     /// running; see [`background_line`].
     row_backgrounds: BTreeMap<ChatRow, Arc<str>>,
+    /// When the chats of each row outside the channels were last at work, in
+    /// Unix milliseconds, once none is.
+    row_last_active: BTreeMap<ChatRow, u64>,
     /// Worktrees holding at least one open pane. Derived by the application
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.
@@ -4348,6 +4361,7 @@ impl NavigationListState {
                 .row_backgrounds
                 .get(&ChatRow::Worktree(project, worktree))
                 .cloned(),
+            last_active: self.row_last_active(ChatRow::Worktree(project, worktree)),
         }
     }
 
@@ -4456,6 +4470,11 @@ impl NavigationListState {
     /// What `row`'s stopped chats left unfinished, if anything.
     fn row_unfinished(&self, row: ChatRow) -> Option<&Unfinished> {
         self.row_unfinished.get(&row)
+    }
+
+    /// When `row`'s chats were last at work, once none is.
+    fn row_last_active(&self, row: ChatRow) -> Option<u64> {
+        self.row_last_active.get(&row).copied()
     }
 
     /// What `row`'s resting chats left running, if anything.
