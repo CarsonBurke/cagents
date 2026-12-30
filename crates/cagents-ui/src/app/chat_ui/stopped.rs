@@ -364,7 +364,9 @@ impl Runtime {
         let enabled = self.offer_enabled(transitioning);
         if let Some(reopen) = self.start_blocked {
             let guidance = if self.agent_may_still_run() {
-                blocked_recovery::unproven_guidance("Send again", unresumable, &self.computer())
+                let again =
+                    (reopen == blocked_recovery::Reopen::RecheckOwner).then_some("Send again");
+                blocked_recovery::unproven_guidance(again, unresumable, &self.computer())
             } else {
                 reopen.guidance(
                     unresumable,
@@ -776,7 +778,9 @@ impl Runtime {
     /// Whether this chat wasn't started again because its last agent may still
     /// run, which its card at the message box says. Sending looks again.
     pub(super) fn agent_may_still_run(&self) -> bool {
-        self.start_blocked == Some(blocked_recovery::Reopen::AfterRestart) && !self.is_draft()
+        self.start_blocked
+            .is_some_and(blocked_recovery::Reopen::agent_may_still_run)
+            && !self.is_draft()
     }
 
     /// What an empty message box says stands in a message's way, where this

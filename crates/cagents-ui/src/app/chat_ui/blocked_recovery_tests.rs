@@ -129,12 +129,16 @@ fn blocked_app_with(
     let view = app.chat_runtime_mut(target).unwrap();
     view.session = source.clone();
     view.start_blocked = Some(reopen);
-    let unproven = chat::unproven_owner_refusal(Provider::Codex, chat::Unproven::Unread);
-    let refusal = if reopen == blocked_recovery::Reopen::AfterRestart {
-        unproven.as_str()
-    } else {
-        "Daemon proof changed"
+    let refusal = match reopen {
+        blocked_recovery::Reopen::RecheckOwner => {
+            chat::unproven_owner_refusal(Provider::Codex, chat::Unproven::Unread)
+        }
+        blocked_recovery::Reopen::AfterRestart => {
+            chat::unproven_owner_refusal(Provider::Codex, chat::Unproven::Untraceable)
+        }
+        _ => "Daemon proof changed".to_owned(),
     };
+    let refusal = refusal.as_str();
     view.error = Some(refusal.into());
     view.replace_draft(text_editor::Content::with_text("Keep this unsent note."));
     if !runtime {
@@ -1865,7 +1869,9 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
 /// so the headline and the caption name the one the chat ran on.
 #[test]
 fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
-    use blocked_recovery::{Reopen, unproven_guidance, unproven_headline};
+    use blocked_recovery::{Reopen, unproven_headline};
+    assert_eq!(Reopen::AfterRestart.reopen_label(), "Retry after restart");
+    assert_eq!(Reopen::RecheckOwner.reopen_label(), "Retry");
     for runtime in [false, true] {
         let (mut app, card) = blocked_app_with(true, false, runtime, Reopen::AfterRestart);
         let computer = if runtime {
@@ -1890,8 +1896,7 @@ fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
         }
         let headline = unproven_headline(Provider::Codex, false);
         assert!(said.contains(&headline), "{said:?}");
-        let again = if runtime { "Send again" } else { "Retry" };
-        let guidance = unproven_guidance(again, false, computer);
+        let guidance = format!("Restart {computer} to continue this chat.");
         assert!(said.contains(&guidance), "{said:?}");
         assert!(
             said.iter().all(|label| !label.contains("this computer")),
@@ -1911,8 +1916,8 @@ fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
     let here = "this computer";
     let provider = Provider::Codex;
     let restart = unproven_headline(provider, false);
-    let fresh_restart = unproven_guidance("Retry", true, here);
-    let close_restart = unproven_guidance("Retry", false, here);
+    let fresh_restart = "Restart this computer to continue this chat, or start a new chat, which won't know this conversation.";
+    let close_restart = "Restart this computer to continue this chat.";
     for (recovery, reopen, headline, fresh, close_only) in [
         (
             chat::Recovery::Blocked,
@@ -1925,8 +1930,15 @@ fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
             chat::Recovery::AfterRestart,
             Reopen::AfterRestart,
             restart.as_str(),
-            fresh_restart.as_str(),
-            close_restart.as_str(),
+            fresh_restart,
+            close_restart,
+        ),
+        (
+            chat::Recovery::RecheckOwner,
+            Reopen::RecheckOwner,
+            restart.as_str(),
+            "Retry once it has ended, or start a new chat, which won't know this conversation.",
+            "Retry once it has ended.",
         ),
     ] {
         assert_eq!(Reopen::of(recovery), Some(reopen));
@@ -1954,13 +1966,13 @@ fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
                     }
                     let mut labels = labels(&tree);
                     let mut caption = caption.to_owned();
-                    if runtime && reopen == Reopen::AfterRestart {
+                    if runtime && reopen == Reopen::RecheckOwner {
                         // Its card is the one at the message box.
-                        caption = unproven_guidance("Send again", valid_recipe, here);
+                        caption = unproven_guidance(Some("Send again"), valid_recipe, here);
                     }
                     // A runtime puts any other on its failure incident.
                     let incident_tree;
-                    if runtime && reopen != Reopen::AfterRestart {
+                    if runtime && !reopen.agent_may_still_run() {
                         let target = chat_runtime(&app, card).target;
                         let runtime = app.chat_runtime_mut(target).unwrap();
                         runtime.refresh_failure_ui();
@@ -2205,7 +2217,7 @@ fn an_agent_that_may_still_run_offers_a_new_chat_beside_its_pane() {
 fn an_agent_that_may_still_run_is_told_of_by_one_card() {
     use blocked_recovery::{Reopen, unproven_guidance, unproven_headline};
     for resumed in [false, true] {
-        let (mut app, card) = blocked_app_with(true, true, true, Reopen::AfterRestart);
+        let (mut app, card) = blocked_app_with(true, true, true, Reopen::RecheckOwner);
         let runtime = chat_runtime_mut(&mut app, card);
         runtime.set_disconnected(!resumed);
         runtime.resume_failed = resumed;
@@ -2234,7 +2246,7 @@ fn an_agent_that_may_still_run_is_told_of_by_one_card() {
                     "{labels:?}"
                 );
             }
-            let guidance = unproven_guidance("Send again", true, "this computer");
+            let guidance = unproven_guidance(Some("Send again"), true, "this computer");
             assert!(labels.contains(&guidance.as_str()), "{labels:?}");
             assert!(
                 labels
@@ -2261,7 +2273,7 @@ fn an_agent_that_may_still_run_is_told_of_by_one_card() {
 fn sending_looks_again_whether_the_agent_still_runs() {
     for resumed in [false, true] {
         let (mut app, card) =
-            blocked_app_with(true, true, true, blocked_recovery::Reopen::AfterRestart);
+            blocked_app_with(true, true, true, blocked_recovery::Reopen::RecheckOwner);
         let target = chat_runtime(&app, card).target;
         let runtime = chat_runtime_mut(&mut app, card);
         // Its pane couldn't connect, or a resume of it failed.
@@ -2279,7 +2291,7 @@ fn sending_looks_again_whether_the_agent_still_runs() {
             attempt,
             Err(chat::StartFailure {
                 message: chat::unproven_owner_refusal(Provider::Codex, chat::Unproven::Unread),
-                recovery: chat::Recovery::AfterRestart,
+                recovery: chat::Recovery::RecheckOwner,
             }),
         );
         let runtime = chat_runtime(&app, card);
@@ -2878,6 +2890,7 @@ fn a_refused_conversation_lets_its_message_be_written_on() {
     };
     for reopen in [
         blocked_recovery::Reopen::Unproven,
+        blocked_recovery::Reopen::RecheckOwner,
         blocked_recovery::Reopen::AfterRestart,
         blocked_recovery::Reopen::UpdateRecovery,
         blocked_recovery::Reopen::UpdateStopped,

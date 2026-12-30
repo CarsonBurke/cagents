@@ -3065,7 +3065,8 @@ Additive features leave `PROTOCOL_VERSION`, the numeric snapshots,
 `proven_at` and the update-source lists alone.
 
 Between two releases the newer side speaks the older one's number. A daemon
-serves every client from `OLDEST_PROTOCOL` on in the client's. A daemon that
+serves every client from `OLDEST_PROTOCOL` on in the client's, except for
+withdrawn numbers (see `speaks_protocol`). A daemon that
 refuses a newer greeting says its own number and reads another greeting on the
 same connection, and a client that still speaks that number greets once more in
 it (`Greeting` in `src/terminal/ipc/client_session.rs`) and goes on in it, so
@@ -3078,6 +3079,13 @@ in `src/terminal/ipc/wire_contract.rs`), and a variant added to a nested enum is
 sent to it as one it knows. `every_protocol_in_the_range_is_read_in_both_directions`
 checks this. A named operation's payload is the same in every protocol. Raise
 `OLDEST_PROTOCOL` along with `PROTOCOL_VERSION` only while no release speaks it.
+
+For example, protocol 334 added `UntraceableChatOwner` to distinguish a chat
+that requires a new boot. Protocol 332 clients still receive
+`UnprovenChatOwner`, including inside a reply that returns a queued draft.
+A window talking to a 332 daemon keeps the earlier guidance without guessing
+from the diagnostic. Both sides skip 333, whose incompatible removal plan
+was withdrawn before release. Its historical snapshot stays reserved.
 
 A change to the baseline takes a fresh `PROTOCOL_VERSION`. Run
 `scripts/check-protocol-contract --record`, record the numeric wire format,

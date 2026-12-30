@@ -1,4 +1,5 @@
 use super::*;
+use crate::terminal_ipc::OLDEST_PROTOCOL;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 struct Fake {
@@ -281,6 +282,13 @@ fn a_compatible_device_is_left_alone() {
     let mut stopped = remote;
     stopped.protocol = Some(PROTOCOL_VERSION);
     assert_eq!(action(&stopped, &Daemon::Stopped), Action::Nothing);
+    stopped.protocol = Some(OLDEST_PROTOCOL);
+    assert_eq!(action(&stopped, &Daemon::Stopped), Action::Nothing);
+    stopped.protocol = Some(333);
+    assert!(matches!(
+        action(&stopped, &Daemon::Stopped),
+        Action::Install { .. }
+    ));
     stopped.protocol = Some(OLDEST_PROTOCOL - 1);
     assert!(matches!(
         action(&stopped, &Daemon::Stopped),

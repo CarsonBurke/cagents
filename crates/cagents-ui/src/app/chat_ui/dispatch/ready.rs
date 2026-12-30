@@ -1290,6 +1290,7 @@ impl Cagents {
                     chat::Recovery::Retry
                         | chat::Recovery::DaemonLost
                         | chat::Recovery::UpdateStopped
+                        | chat::Recovery::RecheckOwner
                         | chat::Recovery::AfterRestart
                 ) && !account_removed
                     && attempt.shared_attachment.is_none()
@@ -1340,6 +1341,7 @@ impl Cagents {
                             failure.recovery,
                             chat::Recovery::Fresh
                                 | chat::Recovery::Blocked
+                                | chat::Recovery::RecheckOwner
                                 | chat::Recovery::AfterRestart
                                 | chat::Recovery::Account(_)
                                 | chat::Recovery::AccountSwitchSourceClosed

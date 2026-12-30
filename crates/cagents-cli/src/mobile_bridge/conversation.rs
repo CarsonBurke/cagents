@@ -2105,6 +2105,7 @@ pub fn refused(error: &ProtocolError) -> api::Error {
         | ProtocolErrorCode::AccountRegistryBusy
         | ProtocolErrorCode::AccountLifecycleBusy
         | ProtocolErrorCode::UnprovenChatOwner
+        | ProtocolErrorCode::UntraceableChatOwner
         | ProtocolErrorCode::TerminalCloseSourceConflict => api::ErrorCode::BadRequest,
         ProtocolErrorCode::Internal
         | ProtocolErrorCode::UnsupportedVersion

@@ -638,7 +638,10 @@ pub(super) fn prepare_resume(
     prepare_resume_source(host, source, origin, queue, require_open).inspect_err(|refusal| {
         // Its words can name a folder or an account; its code can't. An
         // unproven owner was logged with its reason where that was found.
-        if refusal.code != ProtocolErrorCode::UnprovenChatOwner {
+        if !matches!(
+            refusal.code,
+            ProtocolErrorCode::UnprovenChatOwner | ProtocolErrorCode::UntraceableChatOwner
+        ) {
             tracing::warn!(
                 name: "chat_resume_refused",
                 %chat,
@@ -652,7 +655,7 @@ pub(super) fn prepare_resume(
 }
 
 /// Refuses a chat whose last process, which left no record, may still run.
-/// Asking again finds the same until that process ends.
+/// Some conversations can only be proved free on a later boot.
 fn unproven_owner(source: &Session, left: &unrecorded::Left) -> ProtocolError {
     let running = match left {
         unrecorded::Left::Process { pid, .. } => Some(pid),
@@ -670,11 +673,18 @@ fn unproven_owner(source: &Session, left: &unrecorded::Left) -> ProtocolError {
         unrecorded::Left::Unread => chat::Unproven::Unread,
         unrecorded::Left::Nothing | unrecorded::Left::Untraceable => chat::Unproven::Untraceable,
     };
-    ProtocolError::new(
-        ProtocolErrorCode::UnprovenChatOwner,
-        chat::unproven_owner_refusal(source.launch.provider, found),
-        false,
-    )
+    owner_refusal(source.launch.provider, found)
+}
+
+/// Both an absent record and one without an end can leave the same uncertainty.
+pub(super) fn owner_refusal(provider: Provider, found: chat::Unproven<'_>) -> ProtocolError {
+    let code = match found {
+        chat::Unproven::Untraceable => ProtocolErrorCode::UntraceableChatOwner,
+        chat::Unproven::Process { .. } | chat::Unproven::Unread => {
+            ProtocolErrorCode::UnprovenChatOwner
+        }
+    };
+    ProtocolError::new(code, chat::unproven_owner_refusal(provider, found), false)
 }
 
 fn prepare_resume_source(

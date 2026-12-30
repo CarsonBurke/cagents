@@ -8,7 +8,6 @@ use crate::{
     daemon::holder_registry::{OriginalRole, Record},
     host::model::{ActorCensus, ArchivedHistory, NativeActorOwnership, NativeActorRetirement},
     model::HostSessionProof,
-    terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
 
 struct Evidence<'a> {
@@ -490,13 +489,9 @@ fn abandoned_for_start(
                 "a chat's agent was not started again: its last process was launched otherwise"
             );
         }
-        return Err(SetupError::Refused(ProtocolError::new(
-            ProtocolErrorCode::UnprovenChatOwner,
-            crate::chat::unproven_owner_refusal(
-                source.launch.provider,
-                crate::chat::Unproven::Untraceable,
-            ),
-            false,
+        return Err(SetupError::Refused(super::commands::owner_refusal(
+            source.launch.provider,
+            crate::chat::Unproven::Untraceable,
         )));
     }
     if !Handle::inspect_abandoned_actor(ownership.owner(), proof)
