@@ -2402,6 +2402,13 @@ fn foreground_launcher_recovers_the_native_childs_exact_identity() {
 #[cfg(feature = "host")]
 #[test]
 fn terminal_account_settings_cover_credentials_and_routes_without_pinning_the_launcher() {
+    for name in [
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "BETA_TRACING_ENDPOINT",
+    ] {
+        assert!(!terminal_account_setting(Provider::Claude, name));
+    }
     for provider in Provider::ALL {
         for &name in crate::account::credential_overrides(provider) {
             assert!(

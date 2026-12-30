@@ -72,7 +72,7 @@ impl Account {
         hash.finalize()
     }
 
-    fn verify(&self, environment: &Environment) -> Result<(), ProtocolError> {
+    fn verify(&self, provider: Provider, environment: &Environment) -> Result<(), ProtocolError> {
         for (name, expected) in &self.settings {
             if environment
                 .get(name)
@@ -85,10 +85,15 @@ impl Account {
                 {
                     name
                 } else {
-                    "the account setting"
+                    "account setting"
+                };
+                let alternative = if crate::account::Account::PROVIDERS.contains(&provider) {
+                    " You can also switch accounts."
+                } else {
+                    ""
                 };
                 return Err(retryable_unavailable(format!(
-                    "This conversation needs the same {setting} it used in the terminal. Restore it for cagents and retry, or switch accounts."
+                    "This conversation needs the same {setting} it used in the terminal. Restore that setting and restart the cagents daemon.{alternative}"
                 )));
             }
         }
@@ -96,8 +101,16 @@ impl Account {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Evidence {
+    Verified,
+    Attachment,
+    FirstResume,
+}
+
 fn record(
     host: &SharedHost,
+    evidence: Evidence,
     id: &[u8; 32],
     provider: Provider,
     environment: &Environment,
@@ -110,7 +123,15 @@ fn record(
                 account.settings.insert(name.clone(), tag.into());
             }
         }
-        registry.record_terminal_account(id, &account.settings)
+        let saved = registry.record_terminal_account(
+            id,
+            &account.settings,
+            matches!(evidence, Evidence::Verified),
+        )?;
+        if !saved && matches!(evidence, Evidence::FirstResume) {
+            return Err("Terminal account changed during resume".to_owned());
+        }
+        Ok(())
     })
 }
 
@@ -126,7 +147,32 @@ pub(super) fn remember(
             "Cannot verify the terminal's conversation yet.",
         ));
     };
-    record(host, &key.storage_id(), launch.provider, environment)
+    record(
+        host,
+        Evidence::Verified,
+        &key.storage_id(),
+        launch.provider,
+        environment,
+    )
+}
+
+/// A shared Codex socket can prove the conversation without exposing the
+/// server's credentials. Never replace a verified record with this hint.
+pub(super) fn attached(
+    host: &SharedHost,
+    launch: &chat::Launch,
+    environment: &Environment,
+) -> Result<(), ProtocolError> {
+    if let Some(key) = TerminalConversationKey::for_launch(launch) {
+        record(
+            host,
+            Evidence::Attachment,
+            &key.storage_id(),
+            launch.provider,
+            environment,
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) struct Resume {
@@ -158,11 +204,12 @@ impl Resume {
             // The terminal recipe itself, or an exact live environment, can
             // supply settings too. Check after applying credential exclusions.
             self.filter(&mut process.recipe.environment);
-            account.verify(&process.recipe.environment)
+            account.verify(process.provider, &process.recipe.environment)
         } else {
             // This can be the first takeover of a terminal that exited on its own.
             record(
                 host,
+                Evidence::FirstResume,
                 &self.id,
                 process.provider,
                 &process.recipe.environment,

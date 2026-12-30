@@ -609,7 +609,7 @@ fn start_publishing_inner(
                 record.execution_instance(),
             );
             drop(state);
-            terminal_origin::remember(
+            terminal_origin::attached(
                 host,
                 &session.launch,
                 &attachment.1.execution_environment().0,
@@ -1520,11 +1520,10 @@ fn start_publishing_inner(
                     }
                 }
             } else if source_fresh.is_none() {
-                terminal_origin::remember(
-                    host,
-                    &session.launch,
-                    &process_launch.recipe.environment,
-                )?;
+                let shared = current_execution.unwrap_or_else(|| {
+                    crate::model::agent_recovery::settings_shared_with(&current_process)
+                });
+                terminal_origin::attached(host, &session.launch, &shared)?;
             }
         }
         if source_fresh.is_some() && pending_fresh.is_none() {

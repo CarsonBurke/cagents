@@ -31,16 +31,19 @@ impl Registry {
         &self,
         conversation: &[u8; 32],
         account: &TerminalAccount,
-    ) -> Result<(), String> {
+        replace: bool,
+    ) -> Result<bool, String> {
         let settings = serde_json::to_string(account).map_err(|error| error.to_string())?;
         self.db
             .prepare_cached(
                 "INSERT INTO terminal_conversations (conversation, settings) VALUES (?1, ?2)
                  ON CONFLICT (conversation) DO UPDATE SET settings = excluded.settings
-                 WHERE settings != excluded.settings",
+                 WHERE ?3 OR settings = excluded.settings",
             )
-            .and_then(|mut statement| statement.execute(rusqlite::params![conversation, settings]))
-            .map(|_| ())
+            .and_then(|mut statement| {
+                statement.execute(rusqlite::params![conversation, settings, replace])
+            })
+            .map(|changed| changed == 1)
             .map_err(|error| error.to_string())
     }
 

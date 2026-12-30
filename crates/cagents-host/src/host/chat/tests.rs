@@ -7485,8 +7485,10 @@ fn terminal_origin_requires_the_same_key_and_route_after_a_restart() {
         ("OPENAI_BASE_URL", "https://login.example"),
     ] {
         terminal_origin::remember(&host, &session.launch, &original).unwrap();
+        terminal_origin::attached(&host, &session.launch, &BTreeMap::new()).unwrap();
         let refusal = process(&host, 1, request(&session)).unwrap_err();
         assert!(refusal.message.contains(name), "{}", refusal.message);
+        assert!(!refusal.message.contains("switch accounts"));
         assert!(!refusal.message.contains("a-terminal-key"));
         assert!(!refusal.message.contains("https://terminal.example"));
         assert!(!host.lock().unwrap().chats.contains_key(&session.id));

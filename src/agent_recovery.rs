@@ -1684,7 +1684,9 @@ pub fn terminal_account_setting(provider: Provider, name: &str) -> bool {
     {
         return true;
     }
-    if !provider_setting_environment_key(provider, name) {
+    if documented_claude_setting(provider, name)
+        || !provider_setting_environment_key(provider, name)
+    {
         return false;
     }
     credential_environment_key(name)
