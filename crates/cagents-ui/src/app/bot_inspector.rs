@@ -662,9 +662,9 @@ impl Cagents {
         cached: Option<&'a Automation>,
         summary: Option<&'a Summary>,
     ) -> Element<'a, Message> {
-        let mut column = widget::column::with_capacity(5)
+        let mut column = widget::column::with_capacity(4)
             .spacing(space::XS)
-            .padding([space::XXS, design::list::GUTTER])
+            .padding([space::XXS, design::list::GUTTER + design::list::INSET])
             .width(Length::Fill);
 
         if let Some(automation) = cached {
@@ -715,13 +715,15 @@ impl Cagents {
             // Named, so that what comes and goes beside it leaves the keyboard
             // on it.
             let switch = widget::id_container(switch, widget::Id::new("bot.inspector.switch.cell"));
+            let line = widget::row::with_children([says, switch.into()])
+                .spacing(space::S)
+                .align_y(iced::Alignment::Center)
+                .width(Length::Fill);
             column = column.push(
-                widget::row::with_children([says, switch.into()])
-                    .spacing(space::S)
-                    .align_y(iced::Alignment::Center)
-                    .width(Length::Fill),
+                widget::column::with_capacity(2)
+                    .push(line)
+                    .push_maybe(about.map(design::caption)),
             );
-            column = column.push_maybe(about.map(design::caption));
         } else if !self.bot_inspector.errors.contains_key(&bot_id) {
             column = column.push(design::caption("Loading the bot…"));
         }
@@ -754,7 +756,8 @@ impl Cagents {
                         .into(),
                     design::body(why).class(tone).width(Length::Fill).into(),
                 ])
-                .spacing(space::XS),
+                .spacing(space::XS)
+                .align_y(iced::Alignment::Center),
             );
         }
         column.into()
