@@ -76,6 +76,8 @@ const CANCELLATION_REQUESTED: &str =
 const ANSWERING: &str = "Answering the prompts waiting for you.";
 /// Said after saving an automation that is paused, and only while it is.
 const SAVED_PAUSED: &str = "Saved. It’s paused until you enable it.";
+/// Follows what was said of a save that went on without the devices chosen.
+const DEVICES_KEPT: &str = "Your choice of devices wasn’t applied.";
 /// Leads why a new automation's save failed when it couldn't be read either.
 const SAVE_UNKNOWN: &str =
     "Couldn’t tell whether this bot was saved. What you wrote is still here.";
@@ -591,6 +593,8 @@ enum Pending {
     EnableSaved {
         /// It was on before the edit, which paused it.
         was_on: bool,
+        /// It was saved without the devices chosen in the form.
+        dropped_devices: bool,
     },
     /// Has the daemon look at an automation's folder again before it is
     /// confirmed, so another one put there since the button was drawn is told
@@ -2387,6 +2391,15 @@ fn explained<'a>(
     }
 }
 
+/// `saved`, and that the devices chosen weren't, if so.
+fn saved_notice(saved: &str, dropped_devices: bool) -> String {
+    if dropped_devices {
+        format!("{saved} {DEVICES_KEPT}")
+    } else {
+        saved.to_owned()
+    }
+}
+
 impl State {
     /// What the pane shows (#7937).
     pub fn section(&self) -> Section {
@@ -3278,10 +3291,12 @@ impl State {
         self.history_next = None;
         self.requested_run = None;
         let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
+        let dropped_devices = draft.as_ref().is_some_and(Draft::dropped_devices);
         if let Some(draft) = draft.filter(|draft| !enabled && draft.turns_on()) {
             return self.enable_saved(&draft);
         }
-        self.notice = Some(if enabled { "Saved." } else { SAVED_PAUSED }.into());
+        let saved = if enabled { "Saved." } else { SAVED_PAUSED };
+        self.notice = Some(saved_notice(saved, dropped_devices));
         None
     }
 
@@ -3293,7 +3308,8 @@ impl State {
         let shown_command = match looked.and_then(|()| draft.agreed_command.clone()) {
             Ok(shown) => shown,
             Err(why) => {
-                self.set_error(format!("{SAVED_STILL_PAUSED}\n{why}"), true);
+                let paused = saved_notice(SAVED_STILL_PAUSED, draft.dropped_devices());
+                self.set_error(format!("{paused}\n{why}"), true);
                 return None;
             }
         };
@@ -3307,6 +3323,7 @@ impl State {
         self.request(
             Pending::EnableSaved {
                 was_on: draft.enabled,
+                dropped_devices: draft.dropped_devices(),
             },
             request,
         )
@@ -4728,11 +4745,14 @@ impl State {
                 Err(error) => {
                     let error = match pending {
                         Pending::ResumeFolder(_) => self.stays_paused(&error),
-                        Pending::EnableSaved { .. } => {
+                        Pending::EnableSaved {
+                            dropped_devices, ..
+                        } => {
                             // Its runs are still to be read.
                             self.changed = true;
                             let why = crate::design::failure_cause(&error);
-                            format!("{SAVED_STILL_PAUSED}\n{why}")
+                            let paused = saved_notice(SAVED_STILL_PAUSED, dropped_devices);
+                            format!("{paused}\n{why}")
                         }
                         _ => error,
                     };
@@ -4887,15 +4907,17 @@ impl State {
                         if let Some(turns_on) = self.saved(draft) {
                             return Some(turns_on);
                         }
-                    } else if let Pending::EnableSaved { was_on } = pending {
-                        self.notice = Some(
-                            if was_on {
-                                "Saved."
-                            } else {
-                                "Saved and enabled."
-                            }
-                            .into(),
-                        );
+                    } else if let Pending::EnableSaved {
+                        was_on,
+                        dropped_devices,
+                    } = pending
+                    {
+                        let saved = if was_on {
+                            "Saved."
+                        } else {
+                            "Saved and enabled."
+                        };
+                        self.notice = Some(saved_notice(saved, dropped_devices));
                     } else if let (Pending::SaveFolder(press), Some(saved)) =
                         (pending, &self.selected)
                     {
@@ -4917,7 +4939,10 @@ impl State {
                             }
                             .into(),
                         );
-                    } else if self.notice.as_deref() == Some(SAVED_PAUSED)
+                    } else if self
+                        .notice
+                        .as_deref()
+                        .is_some_and(|notice| notice.starts_with(SAVED_PAUSED))
                         && self.selected.as_ref().is_some_and(|read| read.enabled)
                     {
                         // Enabled from another window or the command line.
@@ -5511,6 +5536,7 @@ impl State {
                     .take()
                     .and(draft.base)
                     .map(|(_, revision)| (revision, Ok(())));
+                draft.settle_devices();
                 return self.save();
             }
             Action::ReadCommand => {

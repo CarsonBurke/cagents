@@ -129,7 +129,46 @@ fn one_not_covered_is_added_to_every_device() {
         assert_eq!(row.uncovered(), "");
         assert_eq!(left_out(&row), [false; 3]);
         assert_eq!(choice(&row), saves(true, "laptop office", "office"));
+        // Pressed again, it is as it was.
+        assert!(row.exclude(&Place::Device("office".into())));
+        assert_eq!(row.chosen, Chosen::All);
+        assert_eq!(left_out(&row), [false, false, true]);
+        assert_eq!(choice(&row), None);
     }
+}
+
+/// The name comes from the window's own device, chosen as its process starts.
+#[test]
+fn the_bot_is_on_the_device_of_the_window() {
+    if cagents_ui_kit::repository_widget::test_support::isolated_test(
+        "automation_ui::devices_row::tests::the_bot_is_on_the_device_of_the_window",
+    ) {
+        return;
+    }
+    assert_eq!(host(), None);
+    crate::device::save(crate::device::Device {
+        name: "media-box".into(),
+        host: "media-box".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("media-box")).unwrap();
+    assert_eq!(host(), Some("media-box"));
+
+    // What that computer says of itself is told by its name.
+    let (mut state, _) = form();
+    let refusal = crate::automations::prompts::devices::not_linked("office");
+    state.say_devices_unsaved(Some(&refusal), false);
+    assert_eq!(
+        state.error.as_deref(),
+        Some("Saved, but its devices weren’t. Save again.\noffice is not linked to media-box.")
+    );
+    state.draft.as_mut().unwrap().devices.new = true;
+    state.say_devices_unsaved(None, true);
+    assert_eq!(
+        state.error.as_deref(),
+        Some("Saved, but its devices weren’t. Save again for media-box only.")
+    );
 }
 
 /// A window can show another device, whose bots decide there.
@@ -366,6 +405,35 @@ fn saving_chooses_the_devices_before_the_bot_is_on() {
     assert!(!state.has_draft());
 }
 
+/// A new bot answered no other device before.
+#[test]
+fn a_new_bot_goes_on_for_this_computer_only() {
+    for (on, next) in [
+        (false, "Save again for this computer only."),
+        (
+            true,
+            "Save and enable again to turn it on for this computer only.",
+        ),
+    ] {
+        let (mut state, mut saved) = form();
+        choose(&mut state, &["office"]);
+        saved.enabled = false;
+        state.selected = Some(saved);
+        let draft = state.draft.as_mut().unwrap();
+        draft.devices.left = draft.devices.unsent();
+        draft.devices.row = None;
+        draft.devices.failure = Some("No answer".into());
+        draft.base = None;
+        draft.enabled = false;
+        draft.enables = on;
+        assert!(state.keeps_unread_devices());
+        assert_eq!(
+            state.error,
+            Some(format!("Saved, but its devices weren’t. {next}\nNo answer"))
+        );
+    }
+}
+
 /// What it says to do next is so for the buttons there are.
 #[test]
 fn devices_that_were_not_saved_say_what_turns_the_bot_on() {
@@ -376,7 +444,7 @@ fn devices_that_were_not_saved_say_what_turns_the_bot_on() {
         saved.enabled = stays_on;
         state.selected = Some(saved);
         state.draft.as_mut().unwrap().enables = press;
-        state.say_devices_unsaved(None);
+        state.say_devices_unsaved(None, false);
         state.error.unwrap()
     };
     let says = |next| format!("Saved, but its devices weren’t. {next}");
@@ -411,14 +479,7 @@ fn devices_left_as_they_were_are_not_saved() {
 #[test]
 fn only_a_bot_for_every_project_has_devices() {
     let (mut state, _) = form();
-    let shows = |state: &State| {
-        state
-            .draft
-            .as_ref()
-            .unwrap()
-            .devices_setting(None)
-            .is_some()
-    };
+    let shows = |state: &State| state.draft.as_ref().unwrap().devices_setting().is_some();
     let drops = |state: &State| state.draft.as_ref().unwrap().drops_devices();
     assert!(shows(&state) && drops(&state).is_none());
     choose(&mut state, &["laptop", "office"]);
@@ -499,10 +560,14 @@ fn ticks_that_came_back_are_not_dropped_by_an_early_save() {
         again.pending = Some((again.sequence, Pending::Save));
         saved.revision += 1;
         assert!(received(&mut again, &saved).is_none());
-        let why = if failed { "\nNo answer" } else { "" };
+        let next = if failed {
+            "Save again to keep the devices it had.\nNo answer"
+        } else {
+            "Save again."
+        };
         assert_eq!(
             again.error,
-            Some(format!("Saved, but its devices weren’t. Save again.{why}"))
+            Some(format!("Saved, but its devices weren’t. {next}"))
         );
         assert!(again.notice.is_none() && again.draft_dirty());
         // They are read again, and there to be saved.
@@ -511,4 +576,172 @@ fn ticks_that_came_back_are_not_dropped_by_an_early_save() {
         let kept = again.draft.as_ref().unwrap().devices_choice().unwrap();
         assert_eq!(kept.devices, ["laptop", "office"]);
     }
+}
+
+/// A form of the bot with office ticked beside laptop before the window went,
+/// where the devices can't be read now.
+fn unread_form() -> (State, Automation) {
+    let (mut state, saved) = form();
+    choose(&mut state, &["laptop", "office"]);
+    let unsent = state.unsent();
+    let mut again = State {
+        selected: Some(saved.clone()),
+        ..State::default()
+    };
+    again.restore_unsent(unsent);
+    again.update(super::super::Action::Edit);
+    cannot_read(&mut again);
+    (again, saved)
+}
+
+fn cannot_read(state: &mut State) {
+    let read = state.devices_to_read().expect("they are read again");
+    state.update(super::super::Action::DevicesRead {
+        form: read.form,
+        result: Arc::new(Err("Couldn't read your devices.\nNo answer".into())),
+    });
+}
+
+/// Presses Save and lets the daemon look at the folder, where it is asked to:
+/// the bot is being saved then, which pauses it.
+fn press_save(state: &mut State, saved: &mut Automation) {
+    let mut sent = state.update(super::super::Action::Save);
+    if let Some(Effect::Request {
+        sequence,
+        request: super::super::Request::SetEnabled {
+            confirmed: false, ..
+        },
+    }) = sent
+    {
+        sent = state.update(super::super::Action::Received {
+            sequence,
+            result: Arc::new(Err(crate::automations::CONFIRM_ENABLING.into())),
+        });
+    }
+    let Some(Effect::Request {
+        request: super::super::Request::Edit { .. },
+        ..
+    }) = sent
+    else {
+        panic!("it is saved: {:?}", state.error);
+    };
+    saved.revision += 1;
+    saved.enabled = false;
+}
+
+fn turns_on(effect: Option<&Effect>) -> bool {
+    matches!(
+        effect,
+        Some(Effect::Request {
+            request: super::super::Request::SetEnabled {
+                enabled: true,
+                confirmed: true,
+                ..
+            },
+            ..
+        })
+    )
+}
+
+const WITH_THOSE_IT_HAD: &str = "Saved, but its devices weren’t. Save again to turn it on with \
+                                 the devices it had.\nNo answer";
+
+/// A form whose ticks came back while the devices can't be read is finished by
+/// saving again, as it said: the bot is on with the devices it had. So it is if
+/// they are read before that save is answered.
+#[test]
+fn ticks_that_cannot_be_read_do_not_hold_the_bot_back() {
+    for read_meanwhile in [false, true] {
+        let (mut state, mut saved) = unread_form();
+        press_save(&mut state, &mut saved);
+        assert!(received(&mut state, &saved).is_none());
+        assert_eq!(state.error.as_deref(), Some(WITH_THOSE_IT_HAD));
+        let read = state.devices_to_read().expect("they are read again");
+        press_save(&mut state, &mut saved);
+        if read_meanwhile {
+            answer(&mut state, read);
+        }
+        let effect = received(&mut state, &saved);
+        assert!(turns_on(effect.as_ref()), "{:?}", state.error);
+        assert!(!state.has_draft());
+
+        // That they weren't saved is said whether or not that works.
+        let (sequence, pending) = state.pending.unwrap();
+        state.update(super::super::Action::Received {
+            sequence,
+            result: Arc::new(Err("Couldn't change bots.\nNo answer".into())),
+        });
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Saved, but it’s paused. Your choice of devices wasn’t applied.\nNo answer")
+        );
+        state.pending = Some((sequence, pending));
+        saved.enabled = true;
+        saved.revision += 1;
+        received(&mut state, &saved);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("Saved. Your choice of devices wasn’t applied.")
+        );
+    }
+}
+
+/// Once the devices are read, the row shows the ticks and saving again saves
+/// them, so it no longer says otherwise.
+#[test]
+fn ticks_read_after_a_save_are_saved_by_the_next() {
+    let (mut state, mut saved) = unread_form();
+    press_save(&mut state, &mut saved);
+    assert!(received(&mut state, &saved).is_none());
+    assert_eq!(state.error.as_deref(), Some(WITH_THOSE_IT_HAD));
+    let read = state.devices_to_read().expect("they are read again");
+    answer(&mut state, read);
+    assert_eq!(state.error, None);
+    assert!(state.draft_dirty());
+
+    press_save(&mut state, &mut saved);
+    let Some(Effect::ChooseDevices { request, .. }) = received(&mut state, &saved) else {
+        panic!("the devices are saved: {:?}", state.error);
+    };
+    let laptop_and_office = Request::Choose {
+        automation: saved.id,
+        every: false,
+        devices: vec!["laptop".into(), "office".into()],
+        again: vec!["office".into()],
+    };
+    assert_eq!(request, laptop_and_office);
+    assert!(turns_on(chosen_reply(&mut state, Ok(())).as_ref()));
+    saved.enabled = true;
+    saved.revision += 1;
+    received(&mut state, &saved);
+    assert_eq!(state.notice.as_deref(), Some("Saved."));
+}
+
+/// A second save that is refused leaves the ticks. If they are read by then,
+/// the next press saves them. So does one after "Try again".
+#[test]
+fn each_press_decides_anew_what_becomes_of_the_ticks() {
+    let (mut state, mut saved) = unread_form();
+    press_save(&mut state, &mut saved);
+    received(&mut state, &saved);
+    let read = state.devices_to_read().expect("they are read again");
+    press_save(&mut state, &mut saved);
+    answer(&mut state, read);
+    state.pending = None;
+    press_save(&mut state, &mut saved);
+    let effect = received(&mut state, &saved);
+    assert!(matches!(effect, Some(Effect::ChooseDevices { .. })));
+
+    let (mut state, mut saved) = unread_form();
+    press_save(&mut state, &mut saved);
+    received(&mut state, &saved);
+    state.update(super::super::Action::ReadDevices);
+    assert_eq!(state.error, None);
+    press_save(&mut state, &mut saved);
+    assert!(received(&mut state, &saved).is_none());
+    let error = state.error.as_deref();
+    assert_eq!(
+        error,
+        Some("Saved, but its devices weren’t. Save again to turn it on.")
+    );
 }

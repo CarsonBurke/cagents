@@ -973,6 +973,17 @@ fn a_choice_that_ended_here_is_never_taken_up_again() {
     assert_eq!(say(vec![reviewer()]), Reply::Stopped(vec![id]));
     device.gives_nothing(&approval);
 
+    // Nor if its computer had let it go by then, and only says now that it was
+    // chosen again before the stop.
+    let let_go = Decider {
+        choice: Uuid::from_u128(34),
+        ..reviewer()
+    };
+    assert_eq!(say(vec![let_go.clone()]), Reply::Set);
+    device.set(Vec::new());
+    device.stop(laptop);
+    assert_eq!(say(vec![let_go]), Reply::Stopped(vec![id]));
+
     // Not along with one that is new, nor under another name.
     let renamed = Decider {
         name: "Renamed".into(),

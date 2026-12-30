@@ -313,6 +313,58 @@ fn the_latest_ended_choices_of_a_computer_are_kept() {
     assert!((2..=MAX_ENDED + 1).all(ended));
 }
 
+/// A computer that let a bot go, and whose person chose it again before someone
+/// stopped that computer here, only says so afterwards. The stop holds.
+#[test]
+fn a_stop_also_ends_what_a_computer_let_go_before() {
+    let (_directory, path) = store();
+    let peer = uuid::Uuid::new_v4();
+    register(&path, peer, key(5));
+    let decider = |automation, choice| Decider {
+        automation: uuid::Uuid::from_u128(automation),
+        name: "Permission reviewer".into(),
+        choice: uuid::Uuid::from_u128(choice),
+    };
+    let (one, other) = (decider(1, 10), decider(2, 20));
+    let change = |act: &dyn Fn(&mut StoredPeer)| {
+        let mut store = Store::load(&path).unwrap();
+        act(&mut store.peers[0]);
+        store.save(&path).unwrap();
+    };
+    let ended = |decider: &Decider| {
+        let store = Store::load(&path).unwrap();
+        !store.peers[0]
+            .ended(std::slice::from_ref(decider))
+            .is_empty()
+    };
+    change(&|peer| peer.let_answer(vec![one.clone(), other.clone()]));
+    change(&|peer| peer.let_answer(vec![other.clone()]));
+    assert!(!ended(&one), "it may take it up again");
+    change(&|peer| peer.let_answer(Vec::new()));
+    let kept = std::fs::read_to_string(&path).unwrap();
+    assert!(kept.contains(&one.choice.to_string()));
+    assert!(!kept.contains(&one.name), "nor what it is called: {kept}");
+    change(&|peer| peer.let_answer(vec![one.clone(), other.clone()]));
+    change(&|peer| peer.let_answer(vec![other.clone()]));
+    change(&StoredPeer::stop_answering);
+    assert!(ended(&one) && ended(&other));
+
+    // So does another choice for the same bot, which leaves the rest.
+    let (third, fourth) = (decider(1, 11), decider(1, 12));
+    change(&|peer| peer.let_answer(vec![third.clone()]));
+    change(&|peer| peer.let_answer(Vec::new()));
+    change(&|peer| peer.let_answer(vec![fourth.clone()]));
+    assert!(ended(&third) && !ended(&fourth));
+
+    // However many it let go, a stop ends each that is kept.
+    let many: Vec<_> = (100..200).map(|id| decider(id, id)).collect();
+    for next in &many {
+        change(&|peer| peer.let_answer(vec![next.clone()]));
+    }
+    change(&StoredPeer::stop_answering);
+    assert!(many[100 - MAX_LET_GO..].iter().all(ended));
+}
+
 /// A store too large to be read again would take every link with it.
 #[test]
 fn a_store_that_could_not_be_read_again_is_not_written() {

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     agent_execution::{Authority, Lineage, Origin, permission::Ceiling},
-    automations::prompts::remote::{Answerer, Decider},
+    automations::prompts::remote::{Answerer, Decider, MAX_DECIDERS},
     device_trust::{
         CAPABILITY_LIFETIME, Claim, LinkId, LinkKey, LinkStatus, Reply, Request, SECRET_BYTES,
     },
@@ -40,6 +40,9 @@ const MAX_PEERS: usize = 64;
 const MAX_LABEL_CHARS: usize = 64;
 /// How many ended choices of one linked computer are kept.
 const MAX_ENDED: usize = 32;
+/// How many choices one let go of itself are kept. All of them and those that
+/// answer fit among the ended, so that a stop forgets none it ends.
+const MAX_LET_GO: usize = MAX_ENDED - MAX_DECIDERS;
 /// What a linked computer is called where its link's label can't be read.
 const ANOTHER_COMPUTER: &str = "another computer";
 
@@ -661,6 +664,27 @@ struct StoredPeer {
     /// not knowing. One it let go itself isn't among them: it may ask again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prompt_choices_ended: Vec<uuid::Uuid>,
+    /// Those its computer let go itself, the latest last and one at most of each
+    /// automation. It may ask for one again, unless a person stops it first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prompt_choices_let_go: Vec<LetGo>,
+}
+
+/// A choice of this device that its computer let go. Its automation answers
+/// nothing here, so what that is called isn't kept.
+#[derive(Serialize, Deserialize)]
+struct LetGo {
+    automation: uuid::Uuid,
+    choice: uuid::Uuid,
+}
+
+impl From<Decider> for LetGo {
+    fn from(decider: Decider) -> Self {
+        Self {
+            automation: decider.automation,
+            choice: decider.choice,
+        }
+    }
 }
 
 impl StoredPeer {
@@ -685,20 +709,29 @@ impl StoredPeer {
     /// and keeps which choices others took the place of.
     fn let_answer(&mut self, deciders: Vec<Decider>) {
         let before = std::mem::replace(&mut self.prompt_deciders, deciders);
-        let replaced = |old: &Decider| {
+        let mut let_go = std::mem::take(&mut self.prompt_choices_let_go);
+        let_go.extend(before.into_iter().map(LetGo::from));
+        let mut ended = Vec::new();
+        let_go.retain(|old| {
             let mut now = self.prompt_deciders.iter();
-            now.any(|to| to.automation == old.automation && to.choice != old.choice)
-        };
-        let ended = before.iter().filter(|old| replaced(old));
-        let ended = ended.map(|old| old.choice).collect();
+            let now = now.find(|to| to.automation == old.automation);
+            if now.is_some_and(|now| now.choice != old.choice) {
+                ended.push(old.choice);
+            }
+            now.is_none()
+        });
+        let_go.drain(..let_go.len().saturating_sub(MAX_LET_GO));
+        self.prompt_choices_let_go = let_go;
         self.end(ended);
     }
 
     /// Lets none of its automations answer the prompts here, nor again by the
-    /// choices they had.
+    /// choices they had. That goes for one it let go too: it may have been
+    /// chosen again there before this, and only say so later.
     fn stop_answering(&mut self) {
-        let stopped = std::mem::take(&mut self.prompt_deciders);
-        self.end(stopped.into_iter().map(|decider| decider.choice).collect());
+        let mut stopped = std::mem::take(&mut self.prompt_choices_let_go);
+        stopped.extend(self.prompt_deciders.drain(..).map(LetGo::from));
+        self.end(stopped.into_iter().map(|old| old.choice).collect());
     }
 
     fn end(&mut self, choices: Vec<uuid::Uuid>) {
@@ -865,6 +898,7 @@ impl Store {
                     linked_at: now(),
                     prompt_deciders: Vec::new(),
                     prompt_choices_ended: ended.unwrap_or_default(),
+                    prompt_choices_let_go: Vec::new(),
                 });
                 (Reply::Registered, true)
             }
@@ -1219,14 +1253,15 @@ pub(in crate::host) fn stop_prompt_deciders(peer: uuid::Uuid) -> Result<bool, Pr
     let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
     let mut store = Store::load(&path).map_err(store_failed)?;
     let mut peers = store.peers.iter_mut();
-    let Some(stored) =
-        peers.find(|stored| stored.peer == peer && !stored.prompt_deciders.is_empty())
-    else {
+    let Some(stored) = peers.find(|stored| stored.peer == peer) else {
         return Ok(false);
     };
-    stored.stop_answering();
-    store.save(&path).map_err(store_failed)?;
-    Ok(true)
+    let any = !stored.prompt_deciders.is_empty();
+    if any || !stored.prompt_choices_let_go.is_empty() {
+        stored.stop_answering();
+        store.save(&path).map_err(store_failed)?;
+    }
+    Ok(any)
 }
 
 /// Records that `peer` may answer the prompts here with exactly `deciders`,

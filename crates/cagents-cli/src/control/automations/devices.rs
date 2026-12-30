@@ -7,6 +7,7 @@ use cagents::{
         When,
         prompts::devices::{
             Device, Devices, Linked, ONLY_EVERY_PROJECT, Reply, Request as Ask, Standing,
+            not_linked,
         },
     },
     chat::permission_mode,
@@ -32,7 +33,14 @@ pub(super) fn execute(
     client
         .authenticate(context.authority.clone())
         .map_err(protocol_error)?;
-    let mut ask = |request| match client.prompt_devices(request).map_err(protocol_error)? {
+    let named = match &choice {
+        Choice::Every(named) | Choice::These(named) => named.clone(),
+        Choice::Read | Choice::None => Vec::new(),
+    };
+    let mut ask = |request| match client
+        .prompt_devices(request)
+        .map_err(|error| with_devices_hint(protocol_error(error), &named))?
+    {
         Some(Reply::Devices(devices)) => Ok(devices),
         Some(Reply::Linked(_)) => Err(AppError::new(
             "protocol",
@@ -104,6 +112,19 @@ pub(super) fn execute(
         }),
         human,
     })
+}
+
+/// `error`, and how to see which devices are linked if one of `named` isn't.
+fn with_devices_hint(mut error: AppError, named: &[String]) -> AppError {
+    const HINT: &str = "`cagents device list` shows the devices that are.";
+    let mut named = named.iter();
+    // A daemon from before says it itself.
+    if named.any(|device| error.message.contains(&not_linked(device)))
+        && !error.message.contains(HINT)
+    {
+        error.message = format!("{} {HINT}", error.message);
+    }
+    error
 }
 
 /// What choosing a device for the bot `name` agrees to.
@@ -250,6 +271,18 @@ mod tests {
             decides("Reviewer", true, None),
             "Reviewer is paused. Once on, it decides permission prompts on this computer, with permissions: its agent's default"
         );
+    }
+
+    #[test]
+    fn one_not_linked_says_how_to_see_which_are() {
+        let told = |message: &str| {
+            let error = AppError::new("protocol", message);
+            with_devices_hint(error, &["laptop".into(), "elsewhere".into()]).message
+        };
+        let hinted = "elsewhere is not linked to this computer. `cagents device list` shows the devices that are.";
+        assert_eq!(told("elsewhere is not linked to this computer."), hinted);
+        assert_eq!(told(hinted), hinted);
+        assert_eq!(told("The store is busy."), "The store is busy.");
     }
 
     #[test]
