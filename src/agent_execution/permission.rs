@@ -1974,7 +1974,6 @@ fn terminal_options(provider: Provider, arguments: &[String]) -> Option<Vec<(&st
         },
         Provider::OpenCode => match flag {
             "--version" | "-v" | "--help" | "-h" => Some(Switch),
-            "--variant" => Some(Value),
             _ => None,
         },
     })?;

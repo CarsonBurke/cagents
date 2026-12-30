@@ -107,6 +107,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     value_options: &[
         "-m",
         "--model",
+        "--variant",
         "--agent",
         "--prompt",
         "--log-level",
