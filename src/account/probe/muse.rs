@@ -42,7 +42,10 @@ pub(super) async fn probe_muse(
     let path = search_path.and_then(OsStr::to_str).unwrap_or_default();
     let program = PathBuf::from(Provider::Muse.subcommand_program(program, Path::new("/"), path));
     let mut command = super::command_with_path(account, &program, search_path);
-    command.args(["usage", "--json"]).stderr(Stdio::piped());
+    command
+        .args(["usage", "--json"])
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .stderr(Stdio::piped());
     let mut group = Group::spawn(command).await?;
     let stdout = group.stdout()?;
     let stderr = group.child.stderr.take();
@@ -95,13 +98,17 @@ fn usage(
     observed_at: u64,
     catalog: Option<CatalogObservation>,
 ) -> Result<Probed, String> {
-    if String::from_utf8_lossy(complaint).contains(NOT_LOGGED_IN) {
+    let stderr = String::from_utf8_lossy(complaint);
+    if stderr.contains(NOT_LOGGED_IN) {
         return Ok(Probed::state(
             UsageStatus::NeedsLogin,
             "Signed out of Muse",
             observed_at,
             catalog,
         ));
+    }
+    if let Some(diagnostic) = crate::agent::muse::wrapper_diagnostic(&stderr) {
+        return Err(diagnostic.to_owned());
     }
     let report: Value = serde_json::from_slice(output)
         .map_err(|_| "Muse could not report its sign-in just now".to_owned())?;
@@ -264,6 +271,23 @@ mod tests {
         // Anything else is not a sign-in state at all.
         assert!(usage(b"", b"network unreachable", 7, None).is_err());
         assert!(usage(b"{}", b"", 7, None).is_err());
+        let missing_upstream = usage(
+            b"",
+            b"/home/user/.local/bin/muse: exec: muse-upstream: not found\n",
+            7,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            missing_upstream.contains("muse-upstream"),
+            "{missing_upstream}"
+        );
+        let bad_wrapper =
+            usage(b"", b"error: unexpected argument 'usage' found\n", 7, None).unwrap_err();
+        assert!(
+            bad_wrapper.contains("before the subcommand"),
+            "{bad_wrapper}"
+        );
         let other = br#"{"allowance":{"remaining":3},"reason":null,"schemaVersion":1}"#;
         // An allowance of a shape not yet seen is a working login of
         // unknown limits, which keeps the account shown.

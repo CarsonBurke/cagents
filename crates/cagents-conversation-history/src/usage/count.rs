@@ -37,7 +37,10 @@ pub struct Sweep<'a> {
 fn kept_as(transcript: &Transcript) -> (Option<OsString>, Option<String>) {
     (
         transcript.path.file_name().map(OsStr::to_owned),
-        find::claude_conversation(&transcript.path).map(str::to_owned),
+        match transcript.provider {
+            Provider::Muse => find::muse_conversation(&transcript.path).map(str::to_owned),
+            _ => find::claude_conversation(&transcript.path).map(str::to_owned),
+        },
     )
 }
 

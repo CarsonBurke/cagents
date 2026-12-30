@@ -214,6 +214,11 @@ enum Parser {
         session: memmem::Finder<'static>,
         parent: Option<String>,
     },
+    Muse {
+        finders: [memmem::Finder<'static>; 6],
+        session: Option<String>,
+        index: Option<MuseIndexRow>,
+    },
 }
 
 impl Parser {
@@ -237,7 +242,23 @@ impl Parser {
                 session: finder("\"session\""),
                 parent: omp_parent(path),
             },
-            // ACP providers keep no transcript with figures in it.
+            Provider::Muse => {
+                let session = super::find::muse_conversation(path).map(str::to_owned);
+                let index = session.as_deref().and_then(|id| muse_index_row(path, id));
+                Self::Muse {
+                    finders: [
+                        finder("\"model_completed\""),
+                        finder("\"runtime.session.metadata\""),
+                        finder("\"session_start_intake"),
+                        finder("\"model_request_configured\""),
+                        finder("\"provider_request_options_configured\""),
+                        finder("\"retained_frame\""),
+                    ],
+                    session,
+                    index,
+                }
+            }
+            // Other ACP providers keep no transcript with figures in it.
             _ => return None,
         })
     }
@@ -264,6 +285,29 @@ impl Parser {
                     usage.find(line)?;
                 }
                 omp(state, parse(line)?, parent.as_deref())
+            }
+            Self::Muse {
+                finders,
+                session,
+                index,
+            } => {
+                finders.iter().find(|finder| finder.find(line).is_some())?;
+                let value: serde_json::Value = parse(line)?;
+                if value["retained_frame"].is_string() {
+                    let mut out = None;
+                    for child in value["children"].as_array().into_iter().flatten() {
+                        if let Some(raw) = child["record_json"].as_str()
+                            && let Ok(record) = serde_json::from_str::<serde_json::Value>(raw)
+                            && let Some(used) =
+                                muse(state, &record, session.as_deref(), index.as_ref())
+                        {
+                            out = Some(used);
+                        }
+                    }
+                    out
+                } else {
+                    muse(state, &value, session.as_deref(), index.as_ref())
+                }
             }
         }
     }
@@ -741,6 +785,212 @@ fn omp(state: &mut State, record: OmpRecord, parent: Option<&str>) -> Option<Use
             .map(|cost| (cost.total * 1_000_000.0).round() as u64)
             .filter(|microusd| *microusd > 0),
     })
+}
+
+/// Optional metadata from Muse's `session-index.db` used only as a fallback
+/// when a session log omits `model_id` or `workspace_root`.
+#[derive(Debug, Clone, Default)]
+struct MuseIndexRow {
+    directory: Option<PathBuf>,
+    model: Option<String>,
+    parent: Option<String>,
+}
+
+/// Reads optional fallback metadata for `session_id` from Muse's sibling
+/// `session-index.db` (`<muse_root>/session-index.db`), read-only without
+/// following symlinks. Silently returns `None` when absent, locked, or corrupt.
+fn muse_index_row(log_path: &Path, session_id: &str) -> Option<MuseIndexRow> {
+    // `<muse_root>/sessions/YYYY/MM/DD/<uuid>/session.jsonl` -> 6th ancestor is `<muse_root>`.
+    let muse_root = log_path
+        .ancestors()
+        .find(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("sessions"))?
+        .parent()?;
+    let index_path = muse_root.join("session-index.db");
+    if !std::fs::symlink_metadata(&index_path).is_ok_and(|meta| meta.file_type().is_file()) {
+        return None;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = rusqlite::Connection::open_with_flags(&index_path, flags).ok()?;
+    let _ = db.busy_timeout(std::time::Duration::from_millis(50));
+    let row = db
+        .query_row(
+            "SELECT workspace_root, model_id, msp_parent_session_id FROM sessions WHERE session_id = ?1 LIMIT 1",
+            [session_id],
+            |row| {
+                let workspace: Option<String> = row.get(0)?;
+                let model: Option<String> = row.get(1)?;
+                let parent: Option<String> = row.get(2)?;
+                Ok((workspace, model, parent))
+            },
+        )
+        .ok()?;
+    Some(MuseIndexRow {
+        directory: row.0.map(PathBuf::from).filter(|path| path.is_absolute()),
+        model: row.1.filter(|model| !model.trim().is_empty()),
+        parent: row.2.filter(|parent| !parent.trim().is_empty()),
+    })
+}
+
+fn muse(
+    state: &mut State,
+    record: &serde_json::Value,
+    expected_session: Option<&str>,
+    index: Option<&MuseIndexRow>,
+) -> Option<Used> {
+    if record["record_type"] != "event" || record["stream"]["kind"] != "session" {
+        return None;
+    }
+    let stream_id = record["stream"]["id"].as_str()?;
+    if stream_id.is_empty() {
+        return None;
+    }
+    if let Some(expected) = expected_session
+        && !stream_id.eq_ignore_ascii_case(expected)
+    {
+        return None;
+    }
+    if state.conversation.is_none() {
+        state.conversation = Some(stream_id.to_owned());
+        if let Some(index) = index {
+            if state.directory.as_os_str().is_empty()
+                && let Some(dir) = &index.directory
+            {
+                state.directory.clone_from(dir);
+            }
+            if state.model.is_empty()
+                && let Some(model) = &index.model
+            {
+                state.model.clone_from(model);
+            }
+            if state.parent.is_none() {
+                state.parent.clone_from(&index.parent);
+            }
+        }
+    }
+    let payload = &record["payload"];
+    match record["payload_type"].as_str()? {
+        "runtime.session.metadata" if payload["kind"] == "metadata" => {
+            let meta = &payload["record"];
+            if let Some(dir) = meta["workspace_root"]
+                .as_str()
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+            {
+                state.directory = dir;
+            }
+            if let Some(model) = meta["model_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                state.model = model.to_owned();
+            }
+            if state.parent.is_none()
+                && let Some(parent) = meta["parent_session_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|parent| !parent.is_empty())
+            {
+                state.parent = Some(parent.to_owned());
+            }
+            None
+        }
+        "runtime.session"
+            if payload["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("session_start_intake")) =>
+        {
+            let meta = &payload["payload"]["session_metadata"];
+            if let Some(dir) = meta["workspace_root"]
+                .as_str()
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+            {
+                state.directory = dir;
+            }
+            if let Some(model) = meta["model_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                state.model = model.to_owned();
+            }
+            None
+        }
+        "runtime.session" if payload["kind"] == "run" => {
+            let event = &payload["event"];
+            if let Some(model) = event["model"]
+                .as_str()
+                .or_else(|| event["model_id"].as_str())
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                state.model = model.to_owned();
+            }
+            if event["kind"] != "model_completed" {
+                return None;
+            }
+            let usage = &event["usage"];
+            if !usage.is_object() {
+                return None;
+            }
+            let input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
+            let output_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
+            let cached_tokens = usage["cached_tokens"]
+                .as_u64()
+                .or_else(|| usage["cache_read_tokens"].as_u64())
+                .unwrap_or(0);
+            let cache_write_tokens = usage["cache_write_tokens"].as_u64().unwrap_or(0);
+            // Muse reports cached/written tokens as subsets of `input_tokens`
+            // and `reasoning_tokens` as a subset of `output_tokens`.
+            let tokens = Response {
+                input: input_tokens
+                    .saturating_sub(cached_tokens.saturating_add(cache_write_tokens)),
+                cached: cached_tokens,
+                written: cache_write_tokens,
+                written_long: 0,
+                output: output_tokens,
+            };
+            if tokens.is_empty() {
+                return None;
+            }
+            let recorded_at_us = record["recorded_at"].as_i64()?;
+            if recorded_at_us <= 0 {
+                return None;
+            }
+            let at_ms = recorded_at_us / 1_000;
+            let conversation = state.conversation.clone()?;
+            let event_key = record["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .or_else(|| {
+                    payload["source_run_record_id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                })
+                .map(str::to_owned)
+                .or_else(|| {
+                    record["sequence"]
+                        .as_u64()
+                        .map(|sequence| format!("seq:{sequence}"))
+                })?;
+            Some(Used {
+                id: identity(&[b"muse", conversation.as_bytes(), event_key.as_bytes()]),
+                at_ms,
+                conversation: state.parent.clone().unwrap_or(conversation),
+                directory: state.directory.clone(),
+                model: state.model.clone(),
+                speed: Speed::Standard,
+                context: Context::of(tokens.prompt()),
+                helper: state.parent.is_some(),
+                tokens,
+                reported: None,
+            })
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

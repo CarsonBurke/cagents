@@ -791,39 +791,68 @@ impl Acp {
                 } else {
                     Role::Assistant
                 };
-                // The reader's own message is shown when it is sent; an agent
-                // that echoes it during the turn would show it twice.
-                if role == Role::User && live {
-                    return;
-                }
-                if live {
-                    self.went_on();
-                    self.at_work(&mut events);
-                    // The first words of a model response: one that began
-                    // after a steer has read it. Words of the response last
-                    // written go on with it and read nothing: a steer joins
-                    // the transcript between responses, never inside one.
-                    let message = update["messageId"].as_str();
-                    let goes_on = message.is_some() && message == self.response_message.as_deref();
-                    if !self.responding && !goes_on {
-                        self.read_steered(&mut events);
-                    }
-                    self.responding = true;
-                    self.response_message = message.map(str::to_owned);
-                    self.generating = true;
-                }
-                let voice = match kind {
-                    "agent_thought_chunk" if self.profile.thoughts_narrate => Voice::Narration,
-                    "agent_thought_chunk" => Voice::Reasoning,
-                    _ => Voice::Message,
-                };
-                self.chunk(role, voice, update, &mut events);
-                if live
-                    && events
-                        .iter()
-                        .any(|event| matches!(event, Event::Item(_) | Event::TextDelta { .. }))
+                if role == Role::User
+                    && self.profile.provider == crate::agent::Provider::Muse
+                    && let Some(delivery) = self.muse_subagent_result(update, live, &mut events)
                 {
-                    self.observe_prompt_work(&mut step.events);
+                    self.segment = None;
+                    let id = self.item_id();
+                    events.push(Event::Item(Item {
+                        started_at: None,
+                        id,
+                        role: Role::User,
+                        content: delivery,
+                        at: None,
+                    }));
+                } else {
+                    // The reader's own message is shown when it is sent; an agent
+                    // that echoes it during the turn would show it twice.
+                    if role == Role::User && live {
+                        return;
+                    }
+                    if live {
+                        self.went_on();
+                        self.at_work(&mut events);
+                        // The first words of a model response: one that began
+                        // after a steer has read it. Words of the response last
+                        // written go on with it and read nothing: a steer joins
+                        // the transcript between responses, never inside one.
+                        let message = update["messageId"].as_str();
+                        let goes_on =
+                            message.is_some() && message == self.response_message.as_deref();
+                        if !self.responding && !goes_on {
+                            self.read_steered(&mut events);
+                        }
+                        self.responding = true;
+                        self.response_message = message.map(str::to_owned);
+                        self.generating = true;
+                    }
+                    let voice = match kind {
+                        "agent_thought_chunk" if self.profile.thoughts_narrate => Voice::Narration,
+                        "agent_thought_chunk" => Voice::Reasoning,
+                        _ => Voice::Message,
+                    };
+                    self.chunk(role, voice, update, &mut events);
+                    if live
+                        && events
+                            .iter()
+                            .any(|event| matches!(event, Event::Item(_) | Event::TextDelta { .. }))
+                    {
+                        self.observe_prompt_work(&mut step.events);
+                    }
+                }
+            }
+            "subagent_result" if self.profile.provider == crate::agent::Provider::Muse => {
+                if let Some(delivery) = self.muse_subagent_result(update, live, &mut events) {
+                    self.segment = None;
+                    let id = self.item_id();
+                    events.push(Event::Item(Item {
+                        started_at: None,
+                        id,
+                        role: Role::User,
+                        content: delivery,
+                        at: None,
+                    }));
                 }
             }
             "tool_call" | "tool_call_update" => {
@@ -1192,6 +1221,41 @@ impl Acp {
                 at: None,
             })
         });
+    }
+
+    /// Recognizes a pushed Muse `subagent_result` event or `<subagent_result>`
+    /// envelope, correlates its sender with any tracked subagent row, and
+    /// settles that subagent when delivered live.
+    fn muse_subagent_result(
+        &mut self,
+        update: &Value,
+        live: bool,
+        events: &mut Vec<Event>,
+    ) -> Option<ItemContent> {
+        let text = update["content"]["text"]
+            .as_str()
+            .or_else(|| update["result"].as_str())
+            .or_else(|| update["text"].as_str())
+            .unwrap_or_default();
+        let meta = if update["_meta"].is_object() {
+            Some(&update["_meta"])
+        } else if update["source"].is_string() || update["sessionUpdate"] == "subagent_result" {
+            Some(update)
+        } else {
+            None
+        };
+        let mut delivery = crate::agent::muse::subagent_result_delivery(text, meta)?;
+        if self.profile.subagents
+            && let ItemContent::Delivery { sender, .. } = &mut delivery
+            && !sender.is_empty()
+        {
+            let (listed, settled) = self.subagents.report_delivered(sender, live);
+            if let Some(listed) = listed {
+                *sender = listed;
+            }
+            events.extend(settled);
+        }
+        Some(delivery)
     }
 }
 

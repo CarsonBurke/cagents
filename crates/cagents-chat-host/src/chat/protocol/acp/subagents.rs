@@ -172,6 +172,10 @@ pub(super) struct Subagents {
     /// finished, latest last, so that a streamed tool ending afterwards does
     /// not list one ended over how it finished.
     settled: VecDeque<String>,
+    /// Muse subagent aliases (`subagent_id` / `agent_path`) mapped to the
+    /// listed subagent ID (`tool:<call_id>`) from `subagent_spawn` output.
+    muse_aliases: HashMap<String, String>,
+    muse_alias_order: VecDeque<String>,
 }
 
 /// The child session a tool call ID names, where it is a subagent's.
@@ -206,6 +210,7 @@ impl Subagents {
         let failed = status == Some("failed");
         let begun = matches!(status, Some("in_progress" | "completed"));
         if let Some((_, started)) = self.invocations.iter_mut().find(|(known, _)| known == id) {
+            self.record_muse_aliases(id, update);
             // A call that reported its subagent started cannot take that
             // back: a later failure, delivered out of order, says less.
             if *started {
@@ -219,9 +224,28 @@ impl Subagents {
             }
             return events;
         }
-        if update["name"].as_str() != Some("invoke_subagent")
-            && update["title"].as_str() != Some(INVOKE_TITLE)
-        {
+        let name = update["name"].as_str().unwrap_or_default();
+        let title = update["title"].as_str().unwrap_or_default();
+        if name == "subagent_cancel" && status == Some("completed") {
+            let input = &update["rawInput"];
+            let target = input["subagent_id"]
+                .as_str()
+                .or_else(|| input["agent_path"].as_str())
+                .map(str::trim)
+                .filter(|target| !target.is_empty());
+            if let Some(target) = target
+                && let Some(subagent) = self.listed_as(target).map(str::to_owned)
+                && self.is_live(&subagent)
+            {
+                self.live.retain(|live| live != &subagent);
+                events.push(ended(subagent, ToolStatus::Stopped));
+            }
+            return events;
+        }
+        let is_antigravity = name == "invoke_subagent" || title == INVOKE_TITLE;
+        let is_muse =
+            name == "subagent_spawn" || title == "Run subagent_spawn" || title == "subagent_spawn";
+        if !is_antigravity && !is_muse {
             return events;
         }
         if self.invocations.len() == MAX_INVOCATIONS
@@ -233,16 +257,38 @@ impl Subagents {
         }
         self.invocations
             .push_back((id.to_owned(), status == Some("completed")));
+        self.record_muse_aliases(id, update);
         // The step shows `rawInput`, and so does the step that links to it.
         let input = &update["rawInput"];
         let text = |field: &str| input[field].as_str().map(str::trim).unwrap_or_default();
-        let listing = Listing {
-            subagent: listed(id),
-            role: bounded(text("Role")),
-            prompt: bounded(text("Prompt")),
-            model: Some(text("Model"))
-                .filter(|model| !model.is_empty() && *model != "inherit")
-                .map(str::to_owned),
+        let listing = if is_muse {
+            let role = ["subagent_type", "task_name", "name"]
+                .into_iter()
+                .map(text)
+                .find(|value| !value.is_empty())
+                .unwrap_or_default();
+            let prompt = ["objective", "prompt", "description"]
+                .into_iter()
+                .map(text)
+                .find(|value| !value.is_empty())
+                .unwrap_or_default();
+            Listing {
+                subagent: listed(id),
+                role: bounded(role),
+                prompt: bounded(prompt),
+                model: Some(text("model"))
+                    .filter(|model| !model.is_empty() && *model != "inherit")
+                    .map(str::to_owned),
+            }
+        } else {
+            Listing {
+                subagent: listed(id),
+                role: bounded(text("Role")),
+                prompt: bounded(text("Prompt")),
+                model: Some(text("Model"))
+                    .filter(|model| !model.is_empty() && *model != "inherit")
+                    .map(str::to_owned),
+            }
         };
         self.roles
             .insert(listing.subagent.clone(), listing.role.clone());
@@ -332,11 +378,13 @@ impl Subagents {
                 .and_then(|index| self.evicted.remove(index))
                 .map(|(_, subagent)| subagent);
             let new = known.is_none();
-            let recorded = if new && !self.invocations.is_empty() {
-                self.recorded_invocation(session, &child)
-            } else {
-                None
-            };
+            let recorded = self.muse_aliases.get(&child).cloned().or_else(|| {
+                if new && !self.invocations.is_empty() {
+                    self.recorded_invocation(session, &child)
+                } else {
+                    None
+                }
+            });
             let prior = recorded
                 .as_deref()
                 .is_some_and(|id| self.started_invocation(id) && !self.is_live(id));
@@ -469,7 +517,16 @@ impl Subagents {
         let ItemContent::Tool { name, input, .. } = content else {
             return;
         };
-        if !matches!(antigravity_tool(name), "send_message" | "manage_subagents") {
+        let is_antigravity = matches!(antigravity_tool(name), "send_message" | "manage_subagents");
+        let is_muse = matches!(
+            name.as_str(),
+            "subagent_send_message"
+                | "subagent_wait"
+                | "subagent_read_result"
+                | "subagent_status"
+                | "subagent_cancel"
+        );
+        if !is_antigravity && !is_muse {
             return;
         }
         let Ok(mut value) = serde_json::from_str::<Value>(input) else {
@@ -482,8 +539,11 @@ impl Subagents {
         let agents = fields
             .iter_mut()
             .flat_map(|(field, value)| match (field.as_str(), value) {
-                ("Recipient", agent) => std::slice::from_mut(agent),
-                ("ConversationIds", Value::Array(agents)) => agents.as_mut_slice(),
+                ("Recipient", agent) if is_antigravity => std::slice::from_mut(agent),
+                ("ConversationIds", Value::Array(agents)) if is_antigravity => {
+                    agents.as_mut_slice()
+                }
+                ("subagent_id" | "agent_path", agent) if is_muse => std::slice::from_mut(agent),
                 _ => &mut [],
             });
         for agent in agents {
@@ -504,10 +564,15 @@ impl Subagents {
     }
 
     /// What the conversation `child` is listed under.
-    fn listed_as(&self, child: &str) -> Option<&str> {
-        self.children
+    pub fn listed_as(&self, child: &str) -> Option<&str> {
+        self.muse_aliases
             .get(child)
-            .map(|known| known.subagent.as_str())
+            .map(String::as_str)
+            .or_else(|| {
+                self.children
+                    .get(child)
+                    .map(|known| known.subagent.as_str())
+            })
             .or_else(|| {
                 self.watch
                     .iter()
@@ -520,6 +585,63 @@ impl Subagents {
                     .find(|(evicted, _)| evicted == child)
                     .map(|(_, listed)| listed.as_str())
             })
+    }
+
+    /// Settles a Muse subagent when a pushed `subagent_result` report arrives
+    /// for `sender` (`subagent_id` or `agent_path`), returning its listed ID if
+    /// matched and any subagent lifecycle events to emit.
+    pub fn report_delivered(&mut self, sender: &str, live: bool) -> (Option<String>, Vec<Event>) {
+        let Some(listed_id) = self.listed_as(sender).map(str::to_owned) else {
+            return (None, Vec::new());
+        };
+        let mut events = Vec::new();
+        if live && self.is_live(&listed_id) {
+            self.live.retain(|id| id != &listed_id);
+            events.push(ended(listed_id.clone(), ToolStatus::Succeeded));
+        }
+        (Some(listed_id), events)
+    }
+
+    /// Records Muse `subagent_id` and `agent_path` aliases from a
+    /// `subagent_spawn` call's `rawOutput` or JSON text content.
+    fn record_muse_aliases(&mut self, call_id: &str, update: &Value) {
+        let listed_id = listed(call_id);
+        let mut candidates = Vec::new();
+        let mut collect = |value: &Value| {
+            for key in ["subagent_id", "agent_path"] {
+                if let Some(alias) = value[key]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|alias| !alias.is_empty())
+                {
+                    candidates.push(alias.to_owned());
+                }
+            }
+        };
+        if update["rawOutput"].is_object() {
+            collect(&update["rawOutput"]);
+        }
+        if let Some(content) = update["content"].as_array() {
+            for block in content {
+                if let Some(text) = block["content"]["text"].as_str()
+                    && let Ok(parsed) = serde_json::from_str::<Value>(text.trim())
+                    && parsed.is_object()
+                {
+                    collect(&parsed);
+                }
+            }
+        }
+        for alias in candidates {
+            if !self.muse_aliases.contains_key(&alias) {
+                while self.muse_alias_order.len() >= MAX_INVOCATIONS * 2 {
+                    if let Some(oldest) = self.muse_alias_order.pop_front() {
+                        self.muse_aliases.remove(&oldest);
+                    }
+                }
+                self.muse_alias_order.push_back(alias.clone());
+            }
+            self.muse_aliases.insert(alias, listed_id.clone());
+        }
     }
 
     fn recorded_invocation(&self, session: Option<&str>, child: &str) -> Option<String> {
