@@ -24,7 +24,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
-use super::table_layout::{Face, Measure};
+use super::table_layout::{Face, Measure, Run as TableRun};
 use super::{image_preview, math, pull_request_links};
 use crate::document_link::{EXTENSIONLESS_FILES, file_extension, names_host, written_position};
 use crate::ui_controls::ReferenceState;
@@ -1524,11 +1524,28 @@ impl Text {
 
     /// How much room this text wants as a table's cell.
     pub fn measure(&self) -> Measure {
-        Measure::of_runs(
+        let mut formulas = self
+            .spans
+            .inlines
+            .iter()
+            .flat_map(|inlines| inlines.formulas.iter())
+            .peekable();
+        Measure::of_spans(
             &self.spans.text,
-            self.spans.runs.iter().map(|run| {
-                let Attributes { code, strong, .. } = run.attributes;
-                (run.end, Face { code, strong })
+            self.spans.runs.iter().enumerate().map(|(index, run)| {
+                let width = if let Some((_, formula)) = formulas.next_if(|(at, _)| *at == index) {
+                    // The table can scroll like a display formula, so give
+                    // even inline math the same lower bound on its scale.
+                    let advance = formula.advance() * 100.0;
+                    TableRun::Inline {
+                        advance: advance.ceil() as u32,
+                        minimum: (advance * math::DISPLAY_MIN_SCALE).ceil() as u32,
+                    }
+                } else {
+                    let Attributes { code, strong, .. } = run.attributes;
+                    TableRun::Text(Face { code, strong })
+                };
+                (run.end, width)
             }),
         )
     }
