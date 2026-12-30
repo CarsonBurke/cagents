@@ -445,7 +445,7 @@ impl State {
             triggers::purpose(&selected.definition)
                 .map(|purpose| crate::design::body(purpose).into())
         } else {
-            self.before_enabling(&selected.definition)
+            self.before_enabling(selected)
                 .map(|allows| crate::design::body(allows).into())
         });
         if builtin.is_some_and(|it| {

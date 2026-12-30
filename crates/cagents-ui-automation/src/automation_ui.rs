@@ -255,6 +255,12 @@ pub enum Action {
         form: Uuid,
         result: std::sync::Arc<Result<Devices, String>>,
     },
+    /// The linked devices whose prompts `automation` answers; see
+    /// [`State::answers_to_read`].
+    AnswersRead {
+        automation: Uuid,
+        result: std::sync::Arc<Result<Devices, String>>,
+    },
     /// Reads those again after they couldn't be read.
     ReadDevices,
     /// What the reader does in the list of devices.
@@ -416,6 +422,7 @@ impl Action {
             Self::Received { .. }
                 | Self::CommandRead { .. }
                 | Self::DevicesRead { .. }
+                | Self::AnswersRead { .. }
                 | Self::DevicesChosen { .. }
                 | Self::Tick
                 | Self::More
@@ -2260,6 +2267,9 @@ pub struct State {
     instructions_open: Option<Uuid>,
     /// The trigger being written on an automation's page.
     trigger_form: Option<TriggerForm>,
+    /// The computers whose prompts each paused bot answers, if not only its
+    /// own, and the revision of the bot they were read for.
+    answers: HashMap<Uuid, (u64, Option<String>)>,
     draft: Option<Draft>,
     /// The file being imported, over whatever else is open.
     import: Option<import_review::ImportReview>,
@@ -4558,6 +4568,10 @@ impl State {
         }
         if let Action::DevicesRead { form, result } = action {
             self.devices_read(form, std::sync::Arc::unwrap_or_clone(result));
+            return None;
+        }
+        if let Action::AnswersRead { automation, result } = action {
+            self.answers_read(automation, std::sync::Arc::unwrap_or_clone(result));
             return None;
         }
         if let Action::DevicesChosen { sequence, result } = action {

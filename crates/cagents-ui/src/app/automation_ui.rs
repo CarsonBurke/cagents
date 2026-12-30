@@ -1118,6 +1118,34 @@ impl Cagents {
         })
     }
 
+    /// Reads which devices' prompts `automation` answers, for what is said before
+    /// it is turned on, unless that is known.
+    pub(super) fn read_answered_devices(
+        &mut self,
+        automation: &crate::automations::Automation,
+    ) -> Task<Message> {
+        use crate::automations::prompts::devices::Request;
+        if !self.automation_ui.answers_to_read(automation) {
+            return Task::none();
+        }
+        let id = automation.id;
+        let activity = super::request_failure::Activity::ReadBotDevices;
+        on_connection(activity, move |client| {
+            client
+                .prompt_devices(Request::Read { automation: id })
+                .map(Option::unwrap_or_default)
+        })
+        .map(move |result| {
+            if let Err(error) = &result {
+                tracing::warn!(bot_id = %id, %error, "couldn't read the devices a bot answers");
+            }
+            cosmic::Action::App(Message::AutomationUi(Action::AnswersRead {
+                automation: id,
+                result: Arc::new(result),
+            }))
+        })
+    }
+
     /// Applies a daemon's reply. One that shows a run on an account added
     /// elsewhere has the accounts read again, so that it can be named.
     pub(super) fn automation_received(
@@ -1239,7 +1267,12 @@ impl Cagents {
         if let Some(automation) = self.automation_ui.take_opened() {
             self.acknowledge_automation_pauses(automation);
             self.resolve_notice(NoticeKey::BotRunMissed(automation));
+            // They may have been chosen elsewhere since.
+            self.automation_ui.forget_answers(automation);
         }
+        let selected = self.automation_ui.selected_automation().cloned();
+        let reads_answers =
+            selected.map_or_else(Task::none, |selected| self.read_answered_devices(&selected));
         let listed = self.automation_ui.take_listed_runs();
         if !listed.is_empty() {
             self.acknowledge_listed_failures(&listed);
@@ -1430,13 +1463,14 @@ impl Cagents {
                     self.synchronize_workspace_scroll(),
                 ])
             };
-            Task::batch([focus, task, refresh_inspector, reads_form, bot_channels])
+            Task::batch([focus, task, refresh_inspector, reads_form, reads_answers, bot_channels])
         } else {
             Task::batch([
                 task,
                 next_focus,
                 refresh_inspector,
                 reads_form,
+                reads_answers,
                 bot_channels,
             ])
         }

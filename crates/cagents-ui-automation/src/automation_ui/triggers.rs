@@ -199,12 +199,14 @@ pub(super) fn purpose(definition: &Definition) -> Option<&'static str> {
 /// What a person agrees to by having a bot on that `triggers` start in
 /// `project`: what it decides, merges or runs for them. `first_runs` says that
 /// a command comes before each run, and `prompt` is what its agent is told.
+/// `computers` are those whose prompts it answers, if not only this one.
 /// The inspector, the bot's page and its form all say it with this.
 pub(super) fn allows<'a>(
     triggers: impl Iterator<Item = &'a When> + Clone,
     project: &str,
     first_runs: bool,
     prompt: &str,
+    computers: Option<String>,
 ) -> Option<String> {
     use crate::candidates::steward::Mode::Merge;
     let mut said: Vec<String> = Vec::with_capacity(3);
@@ -213,7 +215,11 @@ pub(super) fn allows<'a>(
         let everywhere = std::iter::once(first)
             .chain(asked)
             .any(|when| when.scope() == Some(PromptScope::Everywhere));
-        let place = if everywhere { "every project" } else { project };
+        let place = match computers {
+            Some(computers) if everywhere => format!("every project on {computers}"),
+            None if everywhere => "every project".to_owned(),
+            _ => project.to_owned(),
+        };
         said.push(format!(
             "Allows or denies what agents ask permission for, in {place}."
         ));
@@ -262,15 +268,17 @@ fn starts(when: &When, calendar: &Calendar) -> String {
 }
 
 impl State {
-    /// What is read before `definition` is turned on, unless its triggers and
+    /// What is read before `automation` is turned on, unless its triggers and
     /// its place say all of it.
-    pub fn before_enabling(&self, definition: &Definition) -> Option<String> {
+    pub fn before_enabling(&self, automation: &Automation) -> Option<String> {
+        let definition = &automation.definition;
         let project = folder_name(self.main_checkout(&definition.agent.target.repository));
         let allows = allows(
             definition.all_triggers(),
             &project,
             definition.precheck.is_some(),
             &definition.prompt,
+            self.answered_on(automation.id),
         );
         // What answering is needs no telling twice.
         let purpose = purpose(definition).filter(|_| !definition.has_permission_prompt());
@@ -400,7 +408,12 @@ mod tests {
         let state = State::default();
         let mut bot = super::super::test_support::automation().definition;
         bot.agent.target.repository = "/work/cagents".into();
-        let said = |bot: &Definition| state.before_enabling(bot);
+        let said = |bot: &Definition| {
+            state.before_enabling(&Automation {
+                definition: bot.clone(),
+                ..super::super::test_support::automation()
+            })
+        };
         assert_eq!(said(&bot), None);
         bot.bot.extra_triggers = vec![command(60)];
         let command_runs = "Runs its command as you, outside the agent's permissions.";

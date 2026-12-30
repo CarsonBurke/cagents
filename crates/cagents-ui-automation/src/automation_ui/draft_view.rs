@@ -271,6 +271,7 @@ impl Draft {
             project,
             self.precheck,
             &prompt,
+            self.answered_on(),
         )
     }
 

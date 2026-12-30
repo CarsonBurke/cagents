@@ -440,12 +440,13 @@ impl Cagents {
                     Ok(automation) => {
                         self.bot_inspector.cache.insert(id, automation.clone());
                         self.bot_inspector.errors.remove(&id);
+                        self.read_answered_devices(automation)
                     }
                     Err(error) => {
                         self.bot_inspector.errors.insert(id, error.clone());
+                        Task::none()
                     }
                 }
-                Task::none()
             }
             Action::TogglePin { id, pinned } => {
                 if self.refuse_workspace_write() || self.bot_inspector.mutating.contains(&id) {
@@ -555,6 +556,7 @@ impl Cagents {
                         // a form or question open there stays as it is.
                         self.automations_changed(true);
                         self.sync_sidebar_bots();
+                        return self.read_answered_devices(updated);
                     }
                     Ok(None) => {
                         self.bot_inspector.errors.remove(&id);
@@ -669,7 +671,7 @@ impl Cagents {
             // What is agreed to by turning it on is read beside the switch,
             // until it is on.
             let allows = (!automation.enabled)
-                .then(|| self.automation_ui.before_enabling(&automation.definition))
+                .then(|| self.automation_ui.before_enabling(automation))
                 .flatten();
             let (says, about): (Element<'_, Message>, _) = if let Some(allows) = allows {
                 let follows = automation.definition.command.as_ref().map(|command| {
