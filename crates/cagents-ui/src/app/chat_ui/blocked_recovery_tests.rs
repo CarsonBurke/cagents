@@ -2237,8 +2237,11 @@ fn an_agent_that_may_still_run_is_told_of_by_one_card() {
             let guidance = unproven_guidance("Send again", true, "this computer");
             assert!(labels.contains(&guidance.as_str()), "{labels:?}");
             assert!(
-                labels.iter().all(|label| !label.contains("restart")),
-                "it is under Details: {labels:?}"
+                labels
+                    .iter()
+                    .filter(|label| !label.starts_with("Show technical details"))
+                    .all(|label| !label.contains("restart")),
+                "a restart is only spoken of under Details: {labels:?}"
             );
             let offered = buttons(&app, card);
             let named = |name: &str| offered.iter().any(|(label, _)| label == name);
