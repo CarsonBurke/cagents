@@ -4377,6 +4377,12 @@ impl Runtime {
                                 submission_waits
                                     .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
                             )
+                            .chain(self.reopen_wait_note().map(|why| {
+                                design::caption(why)
+                                    .live(Live::Polite)
+                                    .width(Length::Fill)
+                                    .into()
+                            }))
                             .chain(self.composer_note_view(
                                 provider_note.map(|text| ProviderNote {
                                     text,

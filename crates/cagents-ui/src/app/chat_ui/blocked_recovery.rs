@@ -883,7 +883,7 @@ impl Cagents {
                 runtime.note_attempt(refusal);
                 return Task::none();
             }
-            if !runtime.commands.is_idle() {
+            if runtime.command_holds_reopen() {
                 return Task::none();
             }
             runtime.release_start_block();

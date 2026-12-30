@@ -113,6 +113,8 @@ pub(super) enum Cause {
     Recalling,
     /// The held follow-up with this id is being sent.
     Sending(u64),
+    /// An earlier command must settle before the chat can reconnect.
+    Reopening(u64),
     /// The provider isn't running.
     ProviderStopped,
     /// Earlier messages are being loaded to find the reader's own in.
@@ -749,6 +751,10 @@ impl Runtime {
             }
             Cause::Recalling => self.awaits_recall(),
             Cause::Sending(id) => self.followup_sending(id),
+            Cause::Reopening(id) => self
+                .commands
+                .pending_change()
+                .is_some_and(|pending| pending.id == id),
             Cause::ProviderStopped => self.provider_stopped(),
             Cause::FindingOwnMessage => self.loads_for_own_message(),
             Cause::StartingEdited => self.starting_edited(),

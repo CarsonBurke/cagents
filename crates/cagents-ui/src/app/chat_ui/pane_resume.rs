@@ -141,7 +141,12 @@ impl Cagents {
                     runtime.note_attempt(refusal);
                     continue;
                 }
-                if resume.intent != chat::Intent::Resume && !runtime.commands.only_reads_history() {
+                // Resume can bring back an actor with commands put off until
+                // it returns. It must still wait for a live request that
+                // reached the actor while we published its identity.
+                if (resume.intent != chat::Intent::Resume || runtime.commands.awaits_outcome())
+                    && runtime.command_holds_reopen()
+                {
                     continue;
                 }
                 tasks.push(self.start_chat(card, resume.session, resume.intent, None, false));

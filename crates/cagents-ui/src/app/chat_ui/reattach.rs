@@ -3664,6 +3664,95 @@ pub(super) mod tests {
         assert_eq!(text(&app), ">Dont!");
     }
 
+    #[test]
+    fn reopen_explains_an_unanswered_action_until_its_own_reply() {
+        for (command, note) in [
+            (
+                Command::Prompt {
+                    text: "Check the build".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+                "Wait for confirmation that your message went through, then try again.",
+            ),
+            (
+                Command::SetModel {
+                    model: "other".into(),
+                    reasoning: None,
+                },
+                "Wait for confirmation of your settings change, then try again.",
+            ),
+        ] {
+            let mut app = test_app();
+            let card = working_chat_quietly_lost(&mut app, Instant::now());
+            make_attempt(&mut app, card);
+            end_the_silence(&mut app);
+            refuse(&mut app, card, chat::Recovery::DaemonLost);
+            write(&mut app, card, "This draft stays here");
+            let runtime = chat_runtime_mut(&mut app, card);
+            let pending = commands::PendingCommand::new(42, &command);
+            assert!(
+                runtime
+                    .commands
+                    .push(pending, command, &runtime.snapshot)
+                    .is_some()
+            );
+            assert_eq!(runtime.reopen_wait_note(), Some(note));
+            assert_eq!(
+                runtime.stopped(false, false).primary,
+                Some((
+                    blocked_recovery::REOPEN_LABEL,
+                    stopped::Press::Reopen,
+                    false,
+                ))
+            );
+            runtime.note_attempt("An unrelated warning");
+            // A click may already be on the way as Retry becomes disabled.
+            drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+            assert!(!app.chat_start_pending(card));
+            let runtime = chat_runtime_mut(&mut app, card);
+            assert_eq!(runtime.composer_note(), Some("An unrelated warning"));
+            assert_eq!(runtime.reopen_wait_note(), Some(note));
+            assert!(runtime.commands.finish(42).is_some());
+            assert_eq!(runtime.composer_note(), Some("An unrelated warning"));
+            assert_eq!(runtime.reopen_wait_note(), None);
+            assert_eq!(runtime.composer.text().trim_end(), "This draft stays here");
+            drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+            assert!(app.chat_start_pending(card));
+            assert!(chat_runtime(&app, card).commands.is_idle());
+            assert_eq!(
+                chat_runtime(&app, card).composer.text().trim_end(),
+                "This draft stays here"
+            );
+        }
+    }
+
+    #[test]
+    fn reopening_can_leave_an_unanswered_history_read_behind() {
+        for command in [Command::LoadEarlier, Command::Seek { index: 42 }] {
+            let mut app = test_app();
+            let card = working_chat_quietly_lost(&mut app, Instant::now());
+            make_attempt(&mut app, card);
+            end_the_silence(&mut app);
+            refuse(&mut app, card, chat::Recovery::DaemonLost);
+            let runtime = chat_runtime_mut(&mut app, card);
+            let pending = commands::PendingCommand::new(1, &command);
+            assert!(
+                runtime
+                    .commands
+                    .push(pending, command, &runtime.snapshot)
+                    .is_some()
+            );
+            assert_eq!(runtime.reopen_wait_note(), None);
+            assert_eq!(
+                runtime.stopped(false, false).primary,
+                Some((blocked_recovery::REOPEN_LABEL, stopped::Press::Reopen, true,))
+            );
+            drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+            assert!(app.chat_start_pending(card));
+        }
+    }
+
     /// Reopen chat waits for a file that is being chosen or read, and says so
     /// rather than doing nothing.
     #[test]

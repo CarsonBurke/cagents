@@ -27390,6 +27390,8 @@ fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
         "closed",
         "attachment chooser",
         "attachment load",
+        "unconfirmed setting",
+        "history read",
         "fresh refusal",
     ] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -27456,6 +27458,31 @@ fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
         };
         match outcome {
             "confirmed" => drop(app.apply_workspace_model_update(acknowledge)),
+            "unconfirmed setting" => {
+                drop(app.chat_send(
+                    target,
+                    Command::SetModel {
+                        model: "other".into(),
+                        reasoning: None,
+                    },
+                    false,
+                ));
+                drop(app.apply_workspace_model_update(acknowledge));
+                let runtime = chat_runtime_mut(&mut app, card);
+                assert_eq!(runtime.target, target);
+                let id = runtime.commands.pending_change().unwrap().id;
+                assert_eq!(
+                    runtime.composer_note(),
+                    Some("Wait for confirmation of your settings change, then try again.")
+                );
+                assert!(runtime.commands.finish(id).is_some());
+                assert_eq!(runtime.composer_note(), None);
+            }
+            "history read" => {
+                drop(app.chat_send(target, Command::LoadEarlier, false));
+                assert!(!chat_runtime(&app, card).commands.is_idle());
+                drop(app.apply_workspace_model_update(acknowledge));
+            }
             "attachment chooser" => {
                 let work = chat_runtime_mut(&mut app, card)
                     .begin_attachment_choice()
@@ -27542,7 +27569,7 @@ fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
             _ => unreachable!(),
         }
         assert!(app.chat_ui.deferred_pane_resumes.is_empty(), "{outcome}");
-        if outcome == "confirmed" {
+        if matches!(outcome, "confirmed" | "history read") {
             let attempt = app
                 .chat_ui
                 .attempt(card)
