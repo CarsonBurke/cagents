@@ -86,8 +86,9 @@ pub(super) struct State {
     news: HashMap<Uuid, crate::sidebar::AttentionSummary>,
     /// The model whose newest runs were last filed with their bots.
     filed: Option<(Uuid, u64)>,
-    /// The bot of the run its page is being told to read.
-    reads_run_of: Option<Uuid>,
+    /// The run last opened in its bot's place, and the bot; see
+    /// [`Cagents::unread_run_here`].
+    unread_run: Option<(crate::model::RunId, Uuid)>,
 }
 
 impl State {
@@ -249,12 +250,10 @@ impl Cagents {
 
     /// The place of what the page shows.
     fn page_place(&self) -> BotPlace {
-        if let Some(bot) = self.bot_places.reads_run_of {
-            return BotPlace::Bot(bot);
-        }
         self.automation_ui
             .page_bot()
             .filter(|&bot| !self.bot_is_gone(bot))
+            .or_else(|| self.unread_run_here().map(|(_, bot)| bot))
             .map_or(BotPlace::Shared, BotPlace::Bot)
     }
 
@@ -276,27 +275,43 @@ impl Cagents {
         Task::batch([shown, page])
     }
 
-    /// Opens the page of `bot` at `run`. Which bot a run is of is told only by
-    /// the run, so without that the page opens among all bots, and goes to the
-    /// bot once it has read it.
+    /// Opens the page at `run`, in the place of `bot` if it is known. Otherwise
+    /// the page opens among all bots, and goes to the bot once it has read the
+    /// run, which says whose it is.
     pub(super) fn open_bot_run(
         &mut self,
         run: crate::model::RunId,
         bot: Option<Uuid>,
     ) -> Task<Message> {
-        let place = bot
-            .filter(|&bot| !self.bot_is_gone(bot))
-            .map_or(BotPlace::Shared, BotPlace::Bot);
-        let open = self.open_bots_page(place);
-        // The page names no bot until it has read the run, and would leave.
-        // One that unsaved changes kept elsewhere isn't at the bot.
-        self.bot_places.reads_run_of = match self.shown_bot_place() {
-            Some(BotPlace::Bot(shown)) if Some(shown) == bot => bot,
-            _ => None,
-        };
-        let read = self.update_automation_ui(crate::automation_ui::Action::InspectRun(run));
-        self.bot_places.reads_run_of = None;
+        let bot = bot.filter(|&bot| !self.bot_is_gone(bot));
+        let open = self.open_bots_page(bot.map_or(BotPlace::Shared, BotPlace::Bot));
+        self.bot_places.unread_run = bot.map(|bot| (run, bot));
+        let read = self.update_automation_ui(Action::InspectRun(run));
         Task::batch([open, read])
+    }
+
+    /// The run opened in the place on screen, and its bot, while the page
+    /// hasn't read it and so can't say whose it is.
+    fn unread_run_here(&self) -> Option<(crate::model::RunId, Uuid)> {
+        self.bot_places.unread_run.filter(|&(_, bot)| {
+            self.automation_ui.page_bot().is_none()
+                && self.shown_bot_place() == Some(BotPlace::Bot(bot))
+        })
+    }
+
+    /// Does what the person chose on the page. A run that couldn't be read is
+    /// read again where it was opened; anything else leaves it.
+    pub(super) fn act_on_bots_page(&mut self, action: Action) -> Task<Message> {
+        if !action.background() {
+            let unread = self.unread_run_here();
+            self.bot_places.unread_run = None;
+            if let Some((run, bot)) = unread
+                && matches!(action, Action::Refresh)
+            {
+                return self.open_bot_run(run, Some(bot));
+            }
+        }
+        self.update_automation_ui(action)
     }
 
     /// Opens the page for a bot to be made on, or a file of them to be
@@ -632,6 +647,8 @@ impl Cagents {
             self.bot_places.asked_list = false;
             let asked = &mut self.bot_places.asked_chat;
             *asked = asked.filter(|&bot| shown == Some(BotPlace::Bot(bot)));
+            let unread = &mut self.bot_places.unread_run;
+            *unread = unread.filter(|&(_, bot)| shown == Some(BotPlace::Bot(bot)));
             self.sync_sidebar_bots();
         }
         let Some(place) = shown else {
@@ -660,7 +677,7 @@ impl Cagents {
         }
         // After a restart the list says first whether there is such a bot.
         if arrived
-            && self.automation_ui.page_bot() != Some(id)
+            && self.page_place() != place
             && !self.automation_ui.list_known()
             && self.automation_ui.list_failure().is_none()
         {
@@ -694,7 +711,7 @@ impl Cagents {
         let page_here = self.page_is_here();
         if arrived && page_here {
             // Another bot may have had it since, or none after a restart.
-            if self.automation_ui.page_bot() != Some(id)
+            if self.page_place() != place
                 && !self.page_is_written_on()
                 && self.automation_ui.can_open_run()
             {

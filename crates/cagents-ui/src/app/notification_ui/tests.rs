@@ -353,13 +353,6 @@ fn completed_run_activation_opens_history_without_mounting_a_provider() {
     // notification activation reaches the UI.
     drop(app.update_automation_ui(crate::automation_ui::Action::Refresh));
     drop(app.update_notifications(Action::Activated(Target::AgentRun(run))));
-    drop(app.update_notifications(Action::RunBotFound {
-        run,
-        bot: None,
-        generation: app.notification_ui.activation_generation,
-        view: app.workspace_view_generation,
-        focused: app.workspace.focused(),
-    }));
     assert!(
         app.durable
             .cards
