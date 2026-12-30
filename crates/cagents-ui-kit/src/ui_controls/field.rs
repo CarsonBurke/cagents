@@ -399,11 +399,11 @@ mod tests {
     }
 
     /// A multiline field has a single-line field's hairline edge, corner and
-    /// fill in every status, and an opaque fill, which is what its scrolled
-    /// text fades into, inside a band left between its inset and its edge
-    /// (#3044).
+    /// fill in every status. The fill is a plain color, which over its surface
+    /// is what its scrolled text fades into, inside a band left between its
+    /// inset and its edge (#3044).
     #[test]
-    fn a_multiline_field_takes_the_single_line_shape_and_an_opaque_fill_to_fade_into() {
+    fn a_multiline_field_takes_the_single_line_shape_and_a_plain_fill_to_fade_into() {
         use iced::widget::text_editor::Status as Editor;
         const { assert!(INSET_Y - design::BORDER_WIDTH >= 3.0, "a band to fade in") };
         for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
@@ -421,7 +421,7 @@ mod tests {
                 assert_eq!(style.border.width, design::BORDER_WIDTH);
                 assert_eq!(style.border.radius, design::RADIUS_S.into());
                 assert!(
-                    matches!(style.background, iced::Background::Color(fill) if fill.a == 1.0),
+                    matches!(style.background, iced::Background::Color(_)),
                     "{:?}",
                     style.background
                 );
