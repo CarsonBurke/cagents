@@ -1261,6 +1261,10 @@ class OtherChats:
         return result
 
 
+class UpdateRefused(RuntimeError):
+    """The old service itself reported why it couldn't hand off."""
+
+
 class Proof(torture.TortureRun):
     include_extra_providers = False  # OtherChats manages non-Claude providers separately here.
     patience = 30.0  # for a switch, in seconds
@@ -1268,6 +1272,8 @@ class Proof(torture.TortureRun):
 
     def give_up(self):
         """It failed in the middle. Nobody waits for it."""
+
+    background_turn = None
 
     def __init__(self, options):
         self.versions = parse_versions(options.version)
@@ -1342,7 +1348,7 @@ class Proof(torture.TortureRun):
         """How long a switch may take before timing out."""
         return self.patience
 
-    def hold_turns(self, kill_index, *, with_agents=False):
+    def hold_turns(self, kill_index):
         """Give every chat a turn that is still going when the service changes."""
         extra = self.leg_hold_extra(kill_index)
         self.last_hold_extra = extra
@@ -1355,18 +1361,12 @@ class Proof(torture.TortureRun):
         self.others.hold(kill_index, steps, longest)
         # Of different lengths, so that some end while no service is there to see it.
         shortest = (hold + self.installer_hold + extra) / 2 / steps
-        prompts = {name: f"steps={steps} sleep={round(self.rng.uniform(shortest, longest), 2)}" for name in targets}
-        if with_agents:
-            named = next((name for name in targets if self.chats[name]["provider"] == "claude"), None)
-            if not named:
-                raise RuntimeError("no available Claude chat for background agents")
-            prompts[named] = f"steps={steps} sleep={round(longest, 2)} agents=yes"
-        self.held = self.send_all("hold", prompts, kill_index)
-        if with_agents:
-            if named not in self.held:
-                raise RuntimeError(f"{named} didn't accept the turn with background agents")
-            self.background_turn = BackgroundTurn(self, named, self.held[named])
-            self.background_turn.started()
+        self.held = self.send_all("hold", {
+            name: f"steps={steps} sleep={round(self.rng.uniform(shortest, longest), 2)}" for name in targets
+        }, kill_index)
+        if kill_index == 1 and self.background_turn:
+            self.background_turn.start(steps, longest)
+            self.to_work += 1
         deadline = time.monotonic() + 45.0
         while time.monotonic() < deadline:
             started = {e.get("token") for e in self._read_ledger() if e.get("event") == "prompt_start"}
@@ -1462,7 +1462,10 @@ class Proof(torture.TortureRun):
 
     def _read_ledger(self):
         """What torture-restart holds its own chats against."""
-        return [e for e in self.whole_ledger() if e.get("provider") not in counting.PROVIDERS]
+        # BackgroundTurn checks its own prompt, including a possible
+        # interruption the person knew about before confirming.
+        return [e for e in self.whole_ledger() if e.get("provider") not in counting.PROVIDERS
+                and not (self.background_turn and e.get("token") == self.background_turn.token)]
 
     def drive_steady_work(self, kill_index):
         # Before the next question is asked: a prompt behind an open one waits, as it should.
@@ -1488,6 +1491,8 @@ class Proof(torture.TortureRun):
         """Note when the old service went, and whose turns it left."""
         leg["ended_at"] = time.time() - (time.monotonic() - monotonic)
         tokens = [*self.held.values(), *self.others.held.values()]
+        if leg["leg"] == 1 and self.background_turn:
+            tokens.append(self.background_turn.token)
         working = turns_in_hand(self.whole_ledger(), tokens, leg["ended_at"])
         leg["turns_in_hand"] = len(working)
         leg["chats_to_work"] = self.to_work
@@ -1795,7 +1800,7 @@ class Proof(torture.TortureRun):
                 now, why = self.goes_on(old) or (True, None)
                 if under_way and not now:
                     if why:
-                        raise RuntimeError(f"the old service goes on: {why}")
+                        raise UpdateRefused(f"the old service goes on: {why}")
                     # One that was put off gives no reason. Whoever still wants it asks again.
                     if self.asks_itself and not (installer and installer.worked(asked, time.monotonic())):
                         raise RuntimeError("the old service goes on: the switch was put off, and nobody was in its way")
@@ -2001,13 +2006,30 @@ def manual_schedule():
 
 
 class BackgroundTurn:
-    """Two Claude tasks in one of the turns already spanning the update."""
+    """A Claude chat with two background tasks, spanning the first update."""
 
-    def __init__(self, proof, name, token):
-        self.proof, self.name, self.token = proof, name, token
-        self.run = proof.accepted_prompts[token]["run_id"]
-        self.agent = proof.chats[name]["id"]
+    name = "check-build"
+
+    def __init__(self, proof):
+        self.proof = proof
+        self.token = proof.next_token("background")
         self.report = {}
+
+    def start(self, steps, pause):
+        # A dedicated chat can be interrupted with notice. Every ordinary
+        # prompt must still succeed, including those sent during the switch.
+        self.prompt = (f"Check the build [torture-prompt: {self.token} steps={steps} "
+                       f"sleep={round(pause, 2)} agents=yes]")
+        _, answer, _, _ = self.proof.cli("agent", "spawn", "--provider", "claude", "--model", "haiku",
+                                        "--surface", "chat", "--project", str(self.proof.project),
+                                        "--name", self.name, "--idempotency-key", f"ik-{self.token}", self.prompt)
+        self.run = answer["data"]["run"]["id"]
+        self.agent = answer["data"]["agent"]["id"]
+        self.proof.launches_besides += 1
+        expected = len(torture.BACKGROUND_AGENTS)
+        if not comes_true(lambda: self.count() == expected, 30.0) or self.state() != "running":
+            raise RuntimeError(f"{self.name} didn't start a turn with {expected} background agents")
+        self.report["before"] = expected
 
     def count(self):
         # The read-only restart review counts every live subagent, even when
@@ -2019,17 +2041,9 @@ class BackgroundTurn:
         return count
 
     def state(self):
-        # The traffic around the switch queues later prompts in this same chat.
-        # Its latest run needn't be this one.
         with closing(sqlite3.connect(f"{self.proof.workspace_db_path.as_uri()}?mode=ro", uri=True)) as db:
             row = db.execute("SELECT state FROM agent_runs WHERE id=? AND agent=?", (self.run, self.agent)).fetchone()
             return row[0] if row else None
-
-    def started(self):
-        expected = len(torture.BACKGROUND_AGENTS)
-        if not comes_true(lambda: self.count() == expected, 8.0) or self.state() != "running":
-            raise RuntimeError(f"{self.name} didn't start a turn with {expected} background agents")
-        self.report["before"] = expected
 
     def carried(self, leg, visible):
         leg["background_agents"] = self.report
@@ -2055,6 +2069,14 @@ class BackgroundTurn:
                                   + ("" if warned else " with no warning that the turn would stop"))
 
     def settled(self):
+        state = self.report["final"] = self.state()
+        result = outcome(self.proof.whole_ledger(), self.token)
+        if state == "succeeded" and result == "finished":
+            for issue in conversation_issues(self.proof.conversation(self.agent), [self.prompt]):
+                self.proof.record_failure("background_chat_differs", "chats", issue)
+        elif not (state == "interrupted" and self.report.get("stop_announced") and result in ("cut", "stopped")):
+            self.proof.record_failure("background_turn_unfinished", "chats",
+                                      f"{self.name}: the run is {state or 'missing'}, its provider says {result}")
         remaining = self.report["remaining"] = self.count()
         if remaining:
             self.proof.record_failure("background_agents_stuck", "chats",
@@ -2195,7 +2217,6 @@ class InstalledProof(Proof):
     terminal_close_retried = False
     bot = None  # one that goes on in one chat, which the window shows
     waiting_bot = None
-    background_turn = None
     github = None  # what both versions take for github.com
 
     def __init__(self, options):
@@ -2600,8 +2621,9 @@ class InstalledProof(Proof):
             self.waiting_bot = WaitingBot(self)
             self.waiting_bot.seed()
         # Older releases have no read-only count of the tasks the service owns.
-        with_agents = bool(self.bot and kill_index == 1 and (release_number(self.version) or ()) >= (0, 2, 20))
-        super().hold_turns(kill_index, with_agents=with_agents)
+        if self.bot and kill_index == 1 and all((release_number(v) or ()) >= (0, 2, 20) for v in self.route):
+            self.background_turn = BackgroundTurn(self)
+        super().hold_turns(kill_index)
 
     def replace_service(self, kill_index, pinned_pid, pinned_fd):
         target = self.route[kill_index]
@@ -2908,6 +2930,7 @@ class InstalledProof(Proof):
         def rows(kind, *command):
             _, out, _, _ = self.cli(*command, timeout=30.0)
             return out["data"][kind]
+        background = (self.background_turn.name,) if self.background_turn else ()
         return {
             "agent": {row["id"]: row.get("name") for row in rows("agents", "agent", "list")},
             "channel": {row["id"]: row.get("title") for row in rows("channels", "channel", "list")},
@@ -2915,7 +2938,7 @@ class InstalledProof(Proof):
                     for row in rows("automations", "automation", "list")},
             "conversation": {name: [(entry.get("kind"), entry.get("text") or entry.get("output"))
                                     for entry in self.conversation(name)]
-                             for name in (*self.chats, *self.others.chats)},
+                             for name in (*self.chats, *self.others.chats, *background)},
         }
 
     def restart_after_update(self):
@@ -3819,6 +3842,9 @@ def carry_out(proof):
         proof.setup()
         proof.run_kills()
         proof.settle_and_verify_end()
+    except UpdateRefused as error:
+        proof.record_failure("update_failed", "switch", str(error))
+        proof.give_up()
     except Exception as error:
         traceback.print_exc(file=sys.stderr)
         proof.record_failure("harness_exception", "harness", repr(error))

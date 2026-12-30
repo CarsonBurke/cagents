@@ -960,6 +960,14 @@ class Switching(unittest.TestCase):
         (served, _), leg = self.run_on([(False, None), (False, None), (True, None), None], asks_itself=False)
         self.assertEqual((served, "put_off" in leg), (7.0, False))
 
+    def test_the_service_naming_why_it_refused_is_an_update_failure(self):
+        failures = []
+        run = SimpleNamespace(setup=lambda: None, give_up=lambda: None,
+                              run_kills=lambda: self.run_on([(True, None), (False, "background work")], asks_itself=False),
+                              record_failure=lambda *args: failures.append(args))
+        proof.carry_out(run)
+        self.assertEqual(failures, [("update_failed", "switch", "the old service goes on: background work")])
+
     def test_a_service_asks_again_by_itself_for_what_a_command_wants(self):
         _, leg = self.run_on([(True, None), (False, None), (True, None)], asks_itself=False)
         self.assertEqual((leg["put_off"], leg["presses"]), (1, 1))
@@ -1227,13 +1235,17 @@ class BackgroundTurn(unittest.TestCase):
         self.errors = []
 
         def cli(*command):
+            if command[:2] == ("agent", "spawn"):
+                self.assertIn("agents=yes", command[-1])
+                return 0, {"data": {"agent": {"id": "a"}, "run": {"id": "original"}}}, "", ""
             self.assertEqual(command, ("daemon", "restart", "--check"))
             return 0, {"data": {"background_subagents": self.count}}, "", ""
 
         run = SimpleNamespace(workspace_db_path=self.store, cli=cli, whole_ledger=lambda: self.events,
-                              accepted_prompts={"held": {"run_id": "original"}}, chats={"chat-1": {"id": "a"}},
+                              project=folder.name, launches_besides=0, next_token=lambda _: "held",
                               record_failure=lambda kind, area, detail: self.errors.append((kind, area)))
-        self.turn = proof.BackgroundTurn(run, "chat-1", "held")
+        self.turn = proof.BackgroundTurn(run)
+        self.turn.run, self.turn.agent = "original", "a"
         self.leg = {"ended_at": 3}
 
     def state(self, state):
@@ -1241,20 +1253,37 @@ class BackgroundTurn(unittest.TestCase):
             db.execute("UPDATE agent_runs SET state = ? WHERE id='original'", (state,))
 
     def test_carries_the_original_run_and_does_not_leave_work_running(self):
-        self.turn.started()
+        self.turn.start(2, 1)
         self.turn.carried(self.leg, ())
         self.count = 0
+        self.state("succeeded")
+        self.events.append({"event": "prompt_done", "token": "held", "at": 4})
+        self.turn.proof.conversation = lambda _: [said("user", self.turn.prompt), said("tool", "step-1-held"),
+                                                   said("tool", "step-2-held"), said("assistant", "Completed held")]
         self.turn.settled()
         self.assertEqual(self.errors, [])
         self.assertEqual(self.leg["background_agents"], {"before": 2, "remaining": 0, "run_after": "running",
-                                                        "stop_announced": False})
+                                                        "stop_announced": False, "final": "succeeded"})
+
+    def test_when_a_chat_is_already_waiting_and_the_other_idle_both_keep_their_work(self):
+        run = object.__new__(proof.Proof)
+        run.options, run.installer_hold = SimpleNamespace(hold=12), 0
+        run.chats, run.pending_approvals, run.idle = {"one": {}, "two": {}}, {"one": {}}, {"two"}
+        run.others = SimpleNamespace(chats={}, hold=lambda *_: None)
+        run.send_all = lambda kind, prompts, kill: self.assertFalse(prompts) or {}
+        run.whole_ledger = lambda: self.events + [{"event": "prompt_start", "token": "ordinary"}]
+        run.background_turn = self.turn
+        run.hold_turns(1)
+        self.assertEqual(run.to_work, 1)
+        self.assertEqual([row["token"] for row in run._read_ledger()], ["ordinary"])
+        self.assertEqual((run.pending_approvals, run.idle), ({"one": {}}, {"two"}))
 
     def test_a_different_active_run_and_another_chats_warning_do_not_cover_the_loss(self):
         self.state("interrupted")
-        self.turn.carried(self.leg, ["chat-10: its current turn stops"])
+        self.turn.carried(self.leg, ["check-build-2: its current turn stops"])
         self.assertEqual(self.errors, [("background_turn_lost", "chats")])
         self.errors.clear()
-        self.turn.carried(self.leg, ["chat-1: its current turn and both tasks stop"])
+        self.turn.carried(self.leg, ["check-build: its current turn and both tasks stop"])
         self.assertFalse(self.errors)
         self.turn.settled()
         self.assertEqual(self.errors, [("background_agents_stuck", "chats")])
@@ -1272,7 +1301,7 @@ class BackgroundTurn(unittest.TestCase):
         with patch.object(proof, "comes_true", lambda met, seconds: met()):
             for self.count in (0, 1, None):
                 with self.subTest(count=self.count), self.assertRaises(RuntimeError):
-                    self.turn.started()
+                    self.turn.start(2, 1)
 
 
 class WaitingBot(unittest.TestCase):
@@ -1354,7 +1383,7 @@ class WaitingBot(unittest.TestCase):
 
     def test_it_waits_at_the_first_switch_after_preparation_and_never_starts_a_second_run(self):
         run = self.bot.proof
-        run.version = "0.2.24"
+        run.route = ["0.2.23", "0.2.24"]
         with patch.object(proof.Proof, "hold_turns"), patch.object(proof, "WaitingBot") as waiting:
             run.hold_turns(1)
             waiting.assert_not_called()
