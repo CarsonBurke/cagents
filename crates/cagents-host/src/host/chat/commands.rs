@@ -890,7 +890,8 @@ fn prepare_resume_source(
                     Err(()) => false,
                 }
         };
-    // No record says how its last process ended, so what still runs decides.
+    // No record ties an ended process to the conversation, so what still runs
+    // decides.
     let closed = closed
         || if retained_resume::uses_retained_resume(&source) {
             match unrecorded::left_of(host, &source).map_err(setup_error)? {
@@ -899,7 +900,7 @@ fn prepare_resume_source(
                         name: "chat_owner_gone_without_record",
                         chat = %source.id,
                         provider = ?source.launch.provider,
-                        "nothing is left of a chat's last agent, which had no record"
+                        "nothing is left of a chat's last agent, which no record ties to the conversation"
                     );
                     true
                 }
