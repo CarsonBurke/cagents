@@ -1232,7 +1232,7 @@ pub(super) fn try_writing(path: &Path) -> Result<(), String> {
                 head: None,
                 dirty: Dirty::default(),
             };
-            store.keep_statuses(repository, std::slice::from_ref(&status), &[], false)?;
+            store.keep_statuses(repository, std::slice::from_ref(&status), &[], false, false)?;
             if store.statuses(repository)? != [status] {
                 return Err("a status isn't kept".into());
             }
@@ -1259,7 +1259,7 @@ pub(super) fn try_writing(path: &Path) -> Result<(), String> {
         store.forget_ticket(reference)?;
     }
     for repository in &repositories {
-        store.keep_statuses(repository, &[], &[], true)?;
+        store.keep_statuses(repository, &[], &[], true, false)?;
     }
     // Everything older than what was recorded above.
     store.record_session_activity(&[], 3)
@@ -2970,6 +2970,8 @@ struct Scanner {
     /// The statuses the store has, and when they were last brought up to date.
     kept: HashMap<ProjectId, KeptStatuses>,
     kept_at: Option<Instant>,
+    /// It still has a worktree as clean that was [edited](Shared::edited).
+    edited: bool,
 }
 
 /// Which statuses of one project have been written down.
@@ -3235,7 +3237,7 @@ impl Scanner {
     fn keep_statuses(&mut self, handle: &Handle) {
         self.kept_at = Some(Instant::now());
         let mut shared = handle.shared();
-        shared.edited = false;
+        self.edited |= std::mem::take(&mut shared.edited);
         let scanned = shared
             .projects
             .iter()
@@ -3247,6 +3249,7 @@ impl Scanner {
         drop(shared);
         self.kept
             .retain(|id, _| scanned.iter().any(|(_, project, ..)| project == id));
+        let edited = std::mem::take(&mut self.edited);
         for (repository, id, scan, local) in scanned {
             let before = self.kept.get(&id);
             if before.is_some_and(|before| before.scan == scan) {
@@ -3274,10 +3277,12 @@ impl Scanner {
             let all = before.is_none();
             let saved = (!all && read.is_empty() && gone.is_empty())
                 || handle
-                    .store(|store| store.keep_statuses(&repository, &read, &gone, all))
+                    .store(|store| store.keep_statuses(&repository, &read, &gone, all, edited))
                     .is_some();
             if saved {
                 self.kept.insert(id, KeptStatuses { scan, asked_at });
+            } else {
+                self.edited = edited;
             }
         }
     }
