@@ -978,7 +978,9 @@ impl Cagents {
             return self.show_commands();
         }
         if let Action::OpenChat(id) = action {
-            return self.find_bot_chat(id, super::bot_chat::Sought::Page);
+            // The page stays where no chat can be opened.
+            let close = self.apply_automation_ui(Action::Menu(false), None, None);
+            return Task::batch([close, self.find_bot_chat(id, super::bot_chat::Sought::Page)]);
         }
         if let Action::Pin { id, pinned } = action {
             // It closes the menu it was chosen in, and the page stays.
