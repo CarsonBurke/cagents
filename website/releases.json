@@ -1,5 +1,26 @@
 [
   {
+    "tag": "v0.2.25",
+    "date": "2026-12-30",
+    "headline": "Bots work like channels, permission reviewers answer in plain words, and chats and the sidebar open faster.",
+    "new": [
+      "A bot is a place of its own: pressing it shows its chat and nothing of the channel you came from. Bot chats you had open in a channel move to their bot at the first start.",
+      "Permission reviewers answer in plain words, in an ordinary chat, and no longer get questions, forms or plans: those always come to you. The built-in one now runs with full access; edit its permission mode to change that.",
+      "See what a bot is set to do beside its chat, and turn it on or run it there. A bot can have several triggers, answer the prompts of linked computers you choose, and be exported, imported or duplicated.",
+      "Start a new chat with the agent's commands and skills, on your phone too.",
+      "Another computer's chats show sooner and use far less of the connection."
+    ],
+    "fixed": [
+      "A chat whose agent has ended just takes your next message, without Reopen or Resume first.",
+      "Every account uses your own instructions and skills, also the ones you added earlier.",
+      "Any permission mode can be picked while Codex works; the message box says when it applies from the next turn.",
+      "Clicking a pane that is already in view no longer moves the others."
+    ],
+    "install": [
+      "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
+    ]
+  },
+  {
     "tag": "v0.2.24",
     "date": "2026-12-28",
     "headline": "Web pages open in every cagents window, a tab's close button works again, and words you type while the background service restarts are kept.",
