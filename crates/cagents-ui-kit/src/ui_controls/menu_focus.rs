@@ -15,8 +15,10 @@ use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
     widget::{Id, Operation, Tree, operation, tree},
 };
-use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse, touch};
+use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse};
 use cosmic::{Element, Renderer, Theme};
+
+use super::pointed::Pointer;
 
 /// `rows`, a menu's or a picker's rows, whose keyboard focus the pointer
 /// moves while one of them has it: the row the pointer comes over takes it
@@ -27,6 +29,9 @@ use cosmic::{Element, Renderer, Theme};
 /// as a checkbox, an inline button or a row's own pop-out, is left to the
 /// keyboard, so hovering it never rings it. Nor does the pointer take the
 /// keyboard to a row that can't be pressed, where no row would show it.
+///
+/// A list that opens beneath a resting pointer keeps the keyboard where it
+/// opened, and the row under the pointer shows nothing until that moves.
 ///
 /// Whichever last moved, the pointer or the keyboard, is the one the rows
 /// show: after a key, the row under a resting pointer is drawn as though the
@@ -47,10 +52,10 @@ struct PointerFocus<'a, Message> {
 }
 
 /// Whether a key other than a modifier has been pressed since the pointer
-/// last moved.
-#[derive(Default)]
+/// last moved, or it has yet to move since the list opened, and where it is.
 struct Driver {
     keyboard: bool,
+    pointer: Pointer,
 }
 
 /// Every focusable control in order: its bounds and whether the keyboard
@@ -153,7 +158,10 @@ impl<Message> Widget<Message, Theme, Renderer> for PointerFocus<'_, Message> {
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(Driver::default())
+        tree::State::new(Driver {
+            keyboard: true,
+            pointer: Pointer::default(),
+        })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -214,6 +222,10 @@ impl<Message> Widget<Message, Theme, Renderer> for PointerFocus<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let driver = tree.state.downcast_mut::<Driver>();
+        // A list that opens beneath the pointer leaves the keyboard where it
+        // opened, until the pointer moves.
+        let moved = driver.pointer.moved(event);
         match event {
             // A modifier alone moves nothing, and is often held for a
             // click on the row under the pointer.
@@ -229,12 +241,11 @@ impl<Message> Widget<Message, Theme, Renderer> for PointerFocus<'_, Message> {
                     )
                 ) =>
             {
-                tree.state.downcast_mut::<Driver>().keyboard = true;
+                driver.keyboard = true;
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. })
-            | Event::Touch(touch::Event::FingerMoved { .. }) => {
+            _ if moved => {
                 // The hover a key hid shows again.
-                if std::mem::take(&mut tree.state.downcast_mut::<Driver>().keyboard) {
+                if std::mem::take(&mut driver.keyboard) {
                     shell.request_redraw();
                 }
                 if let Some(position) = cursor.position_over(layout.bounds())
@@ -442,6 +453,11 @@ mod tests {
 
         focus(&mut element, &mut tree, Some(&rows[0]));
         assert_eq!(
+            move_to(&mut element, &mut tree, 74.0),
+            Some(rows[0].clone()),
+            "the list opened beneath it"
+        );
+        assert_eq!(
             move_to(&mut element, &mut tree, 75.0),
             Some(rows[2].clone())
         );
@@ -508,9 +524,14 @@ mod tests {
                 repeat: false,
             })
         };
-        let moved = Event::Mouse(mouse::Event::CursorMoved { position });
+        let at = |x| {
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(x, 10.0),
+            })
+        };
 
-        assert!(!send(moved.clone()), "the pointer drives at first");
+        assert!(send(at(10.0)), "the list opened beneath it");
+        assert!(!send(at(11.0)), "moving, the pointer drives");
         assert!(
             !send(press(keyboard::key::Named::Shift)),
             "a modifier held for a click leaves the pointer driving"
@@ -519,6 +540,6 @@ mod tests {
             send(press(keyboard::key::Named::ArrowDown)),
             "a key takes over from the resting pointer"
         );
-        assert!(!send(moved), "moving the pointer gives it back");
+        assert!(!send(at(12.0)), "moving the pointer gives it back");
     }
 }

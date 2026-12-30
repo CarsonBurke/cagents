@@ -55,9 +55,6 @@ pub(super) struct State {
     pages: u64,
     /// Where the results are scrolled, and how tall their view is.
     results: crate::interaction::ListScroll,
-    /// Where over a result the pointer was last heard, on this page. The
-    /// first word of it is where it rests as the palette opens beneath it.
-    pointer: Option<(usize, iced::Point)>,
     /// Whether the search field has just answered an Enter, which it
     /// captures as every focused widget does. The press reaches the window
     /// after the field's message, and is the palette's own to act on; any
@@ -94,7 +91,6 @@ impl State {
         self.returning = None;
         self.query = Some(query);
         self.results.reset();
-        self.pointer = None;
         self.pages = self.pages.wrapping_add(1);
     }
 
@@ -238,11 +234,8 @@ pub enum Action {
         offset: f32,
         viewport: f32,
     },
-    /// The pointer is at `at` over a result that isn't the highlighted one.
-    Pointed {
-        index: usize,
-        at: iced::Point,
-    },
+    /// The pointer moved over a result that isn't the highlighted one.
+    Pointed(usize),
     /// Enter pressed in the search field; see [`State::query_entered`].
     QueryEntered,
     Run(MessageBox),
@@ -1213,13 +1206,9 @@ impl Cagents {
                 self.palette.results.reported(offset, viewport);
                 Task::none()
             }
-            Action::Pointed { index, at } => {
-                // Moving, it highlights the row it is over, so what a click
-                // takes and what Enter takes are one row.
-                let rested = self.palette.pointer.replace((index, at));
-                if rested.is_some_and(|rested| rested != (index, at)) {
-                    self.select_palette_row(index);
-                }
+            Action::Pointed(index) => {
+                // What a click takes and what Enter takes are one row.
+                self.select_palette_row(index);
                 Task::none()
             }
             Action::Run(MessageBox(message)) => self.run_palette_command(*message),
@@ -3513,10 +3502,10 @@ impl Cagents {
             ),
             _ => None,
         };
-        let mut pointed = widget::mouse_area(button);
-        if !is_selected {
-            pointed = pointed.on_move(move |at| Message::Palette(Action::Pointed { index, at }));
-        }
+        let pointed = crate::ui_controls::pointed(
+            button,
+            (!is_selected).then_some(Message::Palette(Action::Pointed(index))),
+        );
         row::owned(
             identity,
             crate::ui_controls::listbox::option_of(pointed, is_selected, index, count),

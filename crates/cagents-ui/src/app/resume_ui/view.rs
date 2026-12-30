@@ -464,8 +464,10 @@ impl Cagents {
             button.into()
         };
         crate::ui_controls::listbox::option_of(
-            iced::widget::mouse_area(row_view)
-                .on_enter(Message::ResumeConversation(Action::Point(index, row.card))),
+            crate::ui_controls::pointed(
+                row_view,
+                (!selected).then_some(Message::ResumeConversation(Action::Point(index, row.card))),
+            ),
             selected,
             index,
             self.resume_ui.visible.len(),
