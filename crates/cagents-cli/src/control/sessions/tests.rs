@@ -249,8 +249,8 @@ fn a_large_state_lists_in_a_bounded_page() {
             "\n+131 more chats and terminals (idle 130, exited 1; bitlearn 22, dotfiles 22, notes 22, \
                  redact 22 and 2 more projects)\n\
                  (not run in an open project, so listing all of them)\n\n\
-                 ACCOUNT              LEFT          RESETS\n\
-                 person0@example.com  0% of Weekly  in 3 days\n"
+                 ACCOUNT       LEFT          RESETS\n\
+                 person0@exa…  0% of Weekly  in 3 days\n"
         ),
         "{human}"
     );
@@ -322,11 +322,8 @@ fn long_account_labels_give_way_beside_a_shells_whole_id() {
         assert!(fits(line, bounds.width), "{line}\n{human}");
     }
     // The rows and the account table name the account alike.
-    assert!(human.contains("  person0@example.com-…  \""), "{human}");
-    assert!(
-        human.contains("\nperson0@example.com-…  0% of Weekly"),
-        "{human}"
-    );
+    assert!(human.contains("  person0@exa…  \""), "{human}");
+    assert!(human.contains("\nperson0@exa…  0% of Weekly"), "{human}");
     // Accounts whose cut labels would read alike keep their keys, which
     // differ early, as random ones do.
     for member in directory.caller.iter_mut().chain(&mut directory.sessions) {
