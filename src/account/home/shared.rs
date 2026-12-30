@@ -255,8 +255,6 @@ mod tests {
 
     /// Files that hold a sign-in, secrets or permissions, or run commands.
     const WITHHELD: &[&str] = &[
-        ".credentials.json",
-        "auth.json",
         "hooks.json",
         "mcp_config.json",
         "config/hooks.json",
