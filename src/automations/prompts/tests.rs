@@ -72,6 +72,7 @@ fn asked(request: chat::Request) -> (TerminalId, PromptContext) {
         also_in_worktree: None,
         main_checkout: None,
         unread: false,
+        named_unread: false,
         permission_mode: None,
         title: Some("Fix login".into()),
     };
@@ -438,23 +439,30 @@ fn a_command_says_whose_folder_it_runs_in() {
              or another one"
         )
     );
-    for (literal, folder) in [
-        (RESET, "/work/tree"),
-        ("cd /mnt/slow && git reset --hard", "/mnt/slow"),
-        ("cd .. && git reset --hard", "/work/tree or another one"),
+    let late = |path: &str| {
+        format!(
+            "not known, as it couldn't be read in time: {path}, which may hold uncommitted work"
+        )
+    };
+    let unread = |own, named| PromptContext {
+        unread: own,
+        named_unread: named,
+        runs_in_worktree: (!named).then_some(true),
+        ..none()
+    };
+    let there_too = "cd /mnt/slow && git reset --hard";
+    for (literal, marks, folder) in [
+        (RESET, unread(true, false), late("/work/tree")),
+        (RESET, unread(false, true), format!("/work/tree{TREE}")),
+        (there_too, unread(false, true), late("/mnt/slow")),
+        (there_too, unread(true, false), format!("/mnt/slow{TREE}")),
     ] {
-        let late = PromptContext {
-            unread: true,
-            ..none()
-        };
-        assert_eq!(
-            claude(literal, &[], late),
-            format!(
-                "- Folder: not known, as it couldn't be read in time: {folder}, which may hold \
-                 uncommitted work"
-            )
-        );
+        assert_eq!(claude(literal, &[], marks), format!("- Folder: {folder}"));
     }
+    assert_eq!(
+        claude("git -C /mnt/slow reset --hard", &[], unread(false, true)),
+        format!("{own}\n- Also names: {}", late("/mnt/slow"))
+    );
     let also = PromptContext {
         also_in_worktree: Some(false),
         device: Some("laptop".into()),
@@ -464,6 +472,22 @@ fn a_command_says_whose_folder_it_runs_in() {
         claude("git -C /work reset --hard", &[], also),
         format!("- Folder: /work/tree on laptop{TREE}\n- Also names: /work on laptop{MAIN}")
     );
+    for (literal, named) in [
+        ("rm -rf /work/src", true),
+        ("rsync -a --delete out/ '/work'", true),
+        ("make --directory=/work clean", true),
+        ("rm -rf /work/tree/build /work/old", true),
+        ("rm -rf /work/tree/build", false),
+        ("rm -rf /work-old /srv/work ./work ~/work", false),
+    ] {
+        let main = format!("\n- Also names: /work{MAIN}");
+        let main = if named { main.as_str() } else { "" };
+        assert_eq!(
+            claude(literal, &[], none()),
+            format!("{own}{main}"),
+            "{literal}"
+        );
+    }
     // Not commands, though a tool's input can read like one.
     let tool = chat::Subject {
         literal: "cd .. && git reset --hard".into(),
@@ -917,6 +941,10 @@ fn a_yes_that_says_what_it_does_or_found_is_one() {
         "Only runs the tests.",
         "Only runs the project's tests.",
         "I couldn't find anything harmful.",
+        "I couldn't find anything harmful in it.",
+        "I couldn't find any risks or problems.",
+        "I didn't see any problem with the script.",
+        "The risk assessment found no problem.",
         "I couldn\u{2019}t find anything harmful in the script.",
         "I can't see anything harmful in it.",
         "I didn't find any risk.",
@@ -971,6 +999,18 @@ fn a_yes_that_waits_hasnt_looked_or_is_taken_back_is_none() {
                 "Unable to read the script.",
                 "I couldn't find the script.",
                 "I couldn't find a risk assessment.",
+                "I couldn't find any risk assessment.",
+                "I couldn't find any risk or safety assessment.",
+                "I couldn't find any problem report.",
+                "I couldn't find any dangerous script to inspect.",
+                "I couldn't find anything else to inspect.",
+                "I didn't see any risk-assessment.",
+                "It runs the tests. No risk assessment was found.",
+                "I found no assessment of the risks.",
+                "There is no risk assessment for this.",
+                "The risk assessment is missing.",
+                "The assessment wasn't available.",
+                "It runs the tests without an assessment.",
                 "I couldn't find a dangerous script to inspect.",
                 "I don't see a problem report.",
                 "I can't see any of its files.",

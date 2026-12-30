@@ -14,10 +14,7 @@ use crate::{
 use shared::RunsIn;
 use std::{
     path::PathBuf,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    sync::{Mutex, PoisonError, mpsc},
     time::Duration,
 };
 
@@ -60,11 +57,16 @@ pub(in crate::host::automations) fn waiting_prompts(
         .collect()
 }
 
-/// How long reading whose the folders of a prompt are may take. The agent
-/// chose them, so one can be on a mount that doesn't answer.
+/// How long reading whose a prompt's folders are may take. One can be on a
+/// mount that doesn't answer.
 const FOLDERS_LIMIT: Duration = Duration::from_secs(1);
-/// The most reads left behind on such mounts. Past it none is started.
+/// The most reads of a kind left behind on such mounts. Past it none is
+/// started.
 const MOST_STUCK: usize = 4;
+/// The reads of sessions' own folders. Apart from those of the folders an
+/// agent names, which it can choose so that they never end.
+static OWN: Reads = Reads::new();
+static NAMED: Reads = Reads::new();
 
 /// Whose the folders are that a prompt's command can act in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -73,7 +75,8 @@ pub(super) struct Folders {
     runs_in_worktree: Option<bool>,
     also_in_worktree: Option<bool>,
     main_checkout: Option<PathBuf>,
-    pub(super) unread: bool,
+    unread: bool,
+    named_unread: bool,
 }
 
 impl Folders {
@@ -81,12 +84,13 @@ impl Folders {
     pub(super) fn unread() -> Self {
         Self {
             unread: true,
+            named_unread: true,
             ..Default::default()
         }
     }
 
     /// Reads them for `request`, which `session` waits on, for
-    /// [`FOLDERS_LIMIT`] at most. Not for a caller that holds a lock or the
+    /// [`FOLDERS_LIMIT`] at most for its own and again for those named. Not for a caller that holds a lock or the
     /// control admission.
     pub(super) fn read(host: &SharedHost, session: TerminalId, request: &chat::Request) -> Self {
         let (provider, directory) = {
@@ -102,46 +106,114 @@ impl Folders {
             _ => None,
         };
         let also_in = shared::also_in(request);
-        static STUCK: AtomicUsize = AtomicUsize::new(0);
-        within(FOLDERS_LIMIT, &STUCK, move || Self {
-            worktree: in_linked_worktree(&directory),
-            runs_in_worktree: runs_in.as_deref().and_then(in_linked_worktree),
-            also_in_worktree: also_in.as_deref().and_then(in_linked_worktree),
-            main_checkout: main_checkout(&directory),
-            unread: false,
-        })
-        .unwrap_or_else(Self::unread)
+        let own = OWN.within(FOLDERS_LIMIT, vec![directory], |folders| {
+            let [directory] = folders else { unreachable!() };
+            (in_linked_worktree(directory), main_checkout(directory))
+        });
+        let unread = own.is_none();
+        let (worktree, main_checkout) = own.unwrap_or_default();
+        let which = (runs_in.is_some(), also_in.is_some());
+        let named: Vec<PathBuf> = runs_in.into_iter().chain(also_in).collect();
+        let marks = if named.is_empty() {
+            Some(Vec::new())
+        } else {
+            NAMED.within(FOLDERS_LIMIT, named, |folders| {
+                folders
+                    .iter()
+                    .map(|path| in_linked_worktree(path))
+                    .collect()
+            })
+        };
+        let named_unread = marks.is_none();
+        let mut marks = marks.unwrap_or_default().into_iter();
+        let mut next = |named: bool| named.then(|| marks.next().flatten()).flatten();
+        Self {
+            worktree,
+            main_checkout,
+            unread,
+            runs_in_worktree: next(which.0),
+            also_in_worktree: next(which.1),
+            named_unread,
+        }
     }
 }
 
-/// What `read` finds, unless it takes longer than `limit`. It is then left to
-/// end by itself, counted in `running`.
-fn within<T: Send + 'static>(
-    limit: Duration,
-    running: &'static AtomicUsize,
-    read: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    struct Running(&'static AtomicUsize);
-    impl Drop for Running {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::AcqRel);
+/// Reads of folders that may never end, each on a thread of its own.
+struct Reads(Mutex<Vec<Stuck>>);
+
+/// A read left to end by itself.
+struct Stuck {
+    of: std::thread::ThreadId,
+    folders: Vec<PathBuf>,
+}
+
+impl Reads {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn stuck(&self) -> std::sync::MutexGuard<'_, Vec<Stuck>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What `read` finds of `folders`, unless it takes longer than `limit`.
+    /// It is then left behind, and until it ends no other of the same folder
+    /// is started, so that one mount takes one place of [`MOST_STUCK`].
+    fn within<T: Send + 'static>(
+        &'static self,
+        limit: Duration,
+        folders: Vec<PathBuf>,
+        read: impl FnOnce(&[PathBuf]) -> T + Send + 'static,
+    ) -> Option<T> {
+        /// Gives the read's place back, also when it panics.
+        struct Ends(&'static Reads);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                let of = std::thread::current().id();
+                self.0.stuck().retain(|stuck| stuck.of != of);
+            }
         }
+        {
+            let stuck = self.stuck();
+            let is_stuck = |folder| stuck.iter().any(|stuck| stuck.folders.contains(folder));
+            if stuck.len() >= MOST_STUCK || folders.iter().any(is_stuck) {
+                return None;
+            }
+        }
+        let (found, wait) = mpsc::sync_channel(1);
+        let reads = folders.clone();
+        let thread = std::thread::Builder::new()
+            .name("prompt-folders".into())
+            .spawn(move || {
+                // Its place goes once `found` has, which tells whether it ended.
+                let _ends = Ends(self);
+                let found = found;
+                let _ = found.send(read(&reads));
+            })
+            .inspect_err(|error| tracing::warn!(%error, "cannot read the folders of a prompt"))
+            .ok()?;
+        if let Ok(found) = wait.recv_timeout(limit) {
+            return Some(found);
+        }
+        let mut stuck = self.stuck();
+        // It may have ended just now, and then its place isn't given back again.
+        match wait.try_recv() {
+            Ok(found) => return Some(found),
+            Err(mpsc::TryRecvError::Disconnected) => return None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        tracing::warn!(
+            ?folders,
+            stuck = stuck.len() + 1,
+            most = MOST_STUCK,
+            "the folders of a prompt couldn't be read in time, so its automation isn't told whose they are"
+        );
+        stuck.push(Stuck {
+            of: thread.thread().id(),
+            folders,
+        });
+        None
     }
-    let before = running.fetch_add(1, Ordering::AcqRel);
-    let counted = Running(running);
-    if before >= MOST_STUCK {
-        return None;
-    }
-    let (found, wait) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("prompt-folders".into())
-        .spawn(move || {
-            let read = read();
-            drop(counted);
-            let _ = found.send(read);
-        })
-        .ok()?;
-    wait.recv_timeout(limit).ok()
 }
 
 /// What the automation is told about `request`, which `session` waits on, with
@@ -174,6 +246,7 @@ pub(super) fn context(
         also_in_worktree: folders.also_in_worktree,
         main_checkout: folders.main_checkout,
         unread: folders.unread,
+        named_unread: folders.named_unread,
         permission_mode,
         title,
     })
@@ -443,27 +516,36 @@ mod tests {
     use super::*;
 
     /// A read that never ends holds up nobody for longer than its limit, and
-    /// only so many are left behind.
+    /// takes a place of its own kind only, once for each folder.
     #[test]
     fn a_folder_that_doesnt_answer_is_given_up() {
-        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        static NAMED: Reads = Reads::new();
+        static OWN: Reads = Reads::new();
         const LONG: Duration = Duration::from_secs(30);
-        assert_eq!(within(LONG, &RUNNING, || 7), Some(7));
-        assert_eq!(RUNNING.load(Ordering::Acquire), 0);
+        let folder = |name: &str| vec![PathBuf::from(name)];
+        let reads = |reads: &'static Reads, name: &str| reads.within(LONG, folder(name), |_| 7);
+        assert_eq!(reads(&NAMED, "/a"), Some(7));
 
-        let (mounts, mut waits) = (0..MOST_STUCK)
-            .map(|_| mpsc::channel::<()>())
-            .unzip::<_, _, Vec<_>, Vec<_>>();
-        for wait in waits.drain(..) {
-            let read = within(Duration::from_millis(1), &RUNNING, move || wait.recv());
+        let mut mounts = Vec::new();
+        for at in 0..MOST_STUCK {
+            assert_eq!(NAMED.stuck().len(), at);
+            let (mount, wait) = mpsc::channel::<()>();
+            mounts.push(mount);
+            let name = format!("/{at}");
+            let read = NAMED.within(Duration::from_millis(1), folder(&name), move |_| {
+                wait.recv()
+            });
             assert!(read.is_none());
+            assert_eq!(reads(&NAMED, &name), None, "it isn't tried again");
         }
-        assert_eq!(within(LONG, &RUNNING, || 7), None, "none is started");
-        assert_eq!(RUNNING.load(Ordering::Acquire), MOST_STUCK);
+        assert_eq!(NAMED.stuck().len(), MOST_STUCK);
+        assert_eq!(reads(&NAMED, "/a"), None, "none is started");
+        assert_eq!(reads(&OWN, "/a"), Some(7), "the other kind goes on");
+
         drop(mounts);
-        while RUNNING.load(Ordering::Acquire) > 0 {
+        while !NAMED.stuck().is_empty() {
             std::thread::yield_now();
         }
-        assert_eq!(within(LONG, &RUNNING, || 7), Some(7));
+        assert_eq!(reads(&NAMED, "/0"), Some(7));
     }
 }
