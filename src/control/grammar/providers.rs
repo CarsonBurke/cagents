@@ -5,6 +5,7 @@ use crate::agent::Provider;
 #[command(defer = true)]
 pub enum ProviderCommand {
     /// Show installed versions, install methods and the last update result.
+    #[command(visible_aliases = ["list", "ls"])]
     Status,
     /// Check for a new release and update a managed provider CLI.
     Update {

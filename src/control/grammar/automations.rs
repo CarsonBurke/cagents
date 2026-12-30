@@ -143,6 +143,7 @@ pub enum AutomationCommand {
         request_id: Option<Uuid>,
     },
     /// List definitions, ordered by ID.
+    #[command(visible_alias = "ls")]
     List {
         #[arg(long)]
         #[arg(help = "Continue after the last automation UUID in the previous page.")]

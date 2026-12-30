@@ -11,6 +11,7 @@ use uuid::Uuid;
 #[command(defer = true)]
 pub enum CommandCommand {
     /// List saved commands.
+    #[command(visible_alias = "ls")]
     List {
         /// Continue after the last command ID in the previous page.
         #[arg(long)]

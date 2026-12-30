@@ -44,6 +44,7 @@ pub enum CandidateCommand {
         description: Description,
     },
     /// List filed candidates, including candidates whose worktree is gone or whose chat ended.
+    #[command(visible_alias = "ls")]
     List {
         /// Show only candidates filed in this project's root directory.
         #[arg(long, value_name = "PATH")]

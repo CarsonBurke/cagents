@@ -337,7 +337,7 @@ pub enum TopCommand {
     /// channel's with --channel.
     #[command(
         visible_alias = "ls",
-        aliases = ["session", "ps"],
+        aliases = ["session", "ps", "list"],
         after_help = "Shows at most 20, one line each: those that need attention first, then the most recently active, and counts the rest. --limit 0 shows them all. Use --fields id,context to see context tokens, the compaction budget and the fraction used."
     )]
     Sessions(SessionsArgs),
@@ -883,6 +883,7 @@ pub enum DaemonCommand {
 #[command(defer = true)]
 pub enum TerminalCommand {
     /// List running terminals with their observed state and title.
+    #[command(visible_alias = "ls")]
     List {
         /// Include retained terminals that are not running.
         #[arg(long, conflicts_with = "exited")]
@@ -959,6 +960,7 @@ pub enum ProjectCommand {
         path: Option<PathBuf>,
     },
     /// List shared projects in the order the sidebar shows them.
+    #[command(visible_alias = "ls")]
     List,
     /// Move a project in every window's sidebar: before or after another
     /// open project, or to the top or bottom. A person's later drag replaces
@@ -1039,6 +1041,7 @@ pub enum ChannelCommand {
         checkout: Option<PathBuf>,
     },
     /// List shared channels, newest first.
+    #[command(visible_alias = "ls")]
     List {
         /// Only list channels in this repository, or in the project named by
         /// a key `project list` prints.
@@ -1452,6 +1455,46 @@ mod tests {
         ] {
             assert!(parse(refused).is_err(), "{refused:?}");
         }
+    }
+
+    /// `ls` and `list` mean the same wherever something is listed.
+    #[test]
+    fn every_listing_takes_both_verbs() {
+        fn check(command: &clap::Command, path: &str) {
+            let answers = |verb: &str| {
+                command.get_subcommands().find(|subcommand| {
+                    subcommand.get_name() == verb
+                        || subcommand.get_all_aliases().any(|alias| alias == verb)
+                })
+            };
+            assert_eq!(
+                answers("list").map(clap::Command::get_name),
+                answers("ls").map(clap::Command::get_name),
+                "{path}"
+            );
+            for subcommand in command.get_subcommands() {
+                check(subcommand, &format!("{path} {}", subcommand.get_name()));
+            }
+        }
+        check(&Cli::grammar(), "cagents");
+
+        for group in ["provider", "device"] {
+            for verb in ["list", "ls"] {
+                assert!(
+                    Cli::try_parse_from(["cagents", group, verb]).is_ok(),
+                    "{group} {verb}"
+                );
+            }
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["cagents", "mobile", "ls"]),
+            Ok(Cli {
+                command: TopCommand::Mobile {
+                    command: mobile_notify::MobileCommand::Phones
+                },
+                ..
+            })
+        ));
     }
 
     /// A deferred command applies its arguments' own metadata once it is

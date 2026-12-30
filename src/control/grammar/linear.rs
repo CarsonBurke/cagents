@@ -62,6 +62,7 @@ pub enum Operation {
     },
     /// List issues with optional team, state, assignee, and priority filters.
     #[command(visible_alias = "list-issues")]
+    #[command(visible_alias = "ls")]
     List {
         #[command(flatten)]
         page: Page,
@@ -214,6 +215,7 @@ pub fn priority(value: &str) -> Result<u8, String> {
 #[command(defer = true)]
 pub enum TeamCommand {
     /// List teams in the selected workspace.
+    #[command(visible_alias = "ls")]
     List {
         #[command(flatten)]
         page: Page,
@@ -244,6 +246,7 @@ pub enum TeamCommand {
 #[command(defer = true)]
 pub enum ProjectCommand {
     /// List projects in the selected workspace.
+    #[command(visible_alias = "ls")]
     List {
         #[command(flatten)]
         page: Page,

@@ -4,6 +4,7 @@ use clap::{Subcommand, ValueEnum};
 #[command(defer = true)]
 pub enum MobileCommand {
     /// List the phones set up on this computer and what each may do.
+    #[command(visible_aliases = ["list", "ls"])]
     Phones,
     /// Allow a phone to act for you here: read your chats, code and
     /// pull requests, message your agents, approve what they ask, start agents
