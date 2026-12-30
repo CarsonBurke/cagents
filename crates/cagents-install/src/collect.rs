@@ -192,8 +192,18 @@ fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
 /// whoever wonders why old versions stay has to find it.
 fn unseen(process: &PinnedProcess, error: &io::Error) -> io::Error {
     let name = process.command_name().unwrap_or_default();
-    let (pid, name) = (process.pid(), String::from_utf8_lossy(&name));
-    let message = format!("can't tell which version process {pid} ({name}) runs from: {error}");
+    unseen_process(process.pid(), &name, error)
+}
+
+fn unseen_process(pid: u32, name: &[u8], error: &io::Error) -> io::Error {
+    let name = String::from_utf8_lossy(name);
+    let process = match name.trim() {
+        "" => format!("process {pid}"),
+        name => format!("process {pid} ({name})"),
+    };
+    let message = format!(
+        "can't tell which version {process} runs from: {error}. Old versions stay until that process ends."
+    );
     io::Error::new(error.kind(), message)
 }
 
@@ -411,6 +421,19 @@ mod tests {
             !name.is_empty() && error.to_string().contains(&named),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_unreadable_process_name_leaves_just_the_pid_and_why_versions_stay() {
+        let cause = io::Error::new(ErrorKind::PermissionDenied, "permission denied");
+        for name in [b"".as_slice(), b"  "] {
+            let error = unseen_process(123, name, &cause);
+            assert_eq!(error.kind(), cause.kind());
+            assert_eq!(
+                error.to_string(),
+                "can't tell which version process 123 runs from: permission denied. Old versions stay until that process ends."
+            );
+        }
     }
 
     fn in_use_with(fixture: &Fixture, mut child: Child) -> BTreeSet<PathBuf> {
