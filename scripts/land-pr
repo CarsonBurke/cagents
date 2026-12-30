@@ -1199,9 +1199,10 @@ class RedScripts(NamedTuple):
     passed: str | None  # The one that passed before it, if it is among those read.
     lines: list  # What failed.
     newer: dict | None  # A run that goes on.
+    report: concurrent.futures.Future  # The sentinel issue, read alongside the logs.
 
 
-def red_scripts(repository):
+def red_scripts(repository, deadline):
     """The RedScripts of main, or None when its newest finished run passed. GitHub is asked, as the sentinel writes its issue minutes after a run ends, and #11861
     landed in between."""
     workflow = Path(sentinel.github_runs.SCRIPTS).name
@@ -1211,9 +1212,10 @@ def red_scripts(repository):
     streak = list(itertools.takewhile(lambda run: run["conclusion"] != "success", judged))
     if not streak:
         return None
+    report = beside(lambda: read_sentinel(repository, "--script-contracts", timeout=max(0, deadline - clock())))
     return RedScripts(streak[0], streak[-1]["head_sha"], judged[len(streak)]["head_sha"] if len(judged) > len(streak) else None,
                       failed_scripts(repository, streak[0]),
-                      next((run for run in runs if run["status"] != "completed"), None))
+                      next((run for run in runs if run["status"] != "completed"), None), report)
 
 
 def check_script_contracts(root, repository, number, description, head, main, reading, deadline, suites_of, allow_red_main):
@@ -1230,7 +1232,10 @@ def check_script_contracts(root, repository, number, description, head, main, re
         return f"whether {BASE}'s script contracts pass could not be read: {why}", []
     if red is None:
         return "", []
-    report = read_sentinel(repository, "--script-contracts", timeout=max(1, deadline - clock()))
+    try:
+        report = red.report.result(max(0, deadline - clock()))
+    except TimeoutError:
+        report = {"error": f"GitHub took over {SCRIPTS_SECONDS} s"}
     issue, snapshot = report.get("issue"), report.get("snapshot") or {}
     listed = git(root, "log", "--format=%h %s", f"{red.passed}..{red.first}", check=False) if red.passed else None
     commits = listed.stdout.splitlines() if listed and not listed.returncode else []
@@ -1242,8 +1247,17 @@ def check_script_contracts(root, repository, number, description, head, main, re
               + f", last at {red.run['head_sha'][:12]}, {red.run['html_url']}:"
               + "".join(f"\n  {line}" for line in [*red.lines[:FAILURES_SHOWN], *more])
               + (f"\nGitHub is running them again at {red.newer['head_sha'][:12]}" if red.newer else ""))
+    if error := report.get("error"):
+        notice += f"\ncould not read the script contracts issue: {error}"
+    failed = {re.sub(r" \d+/\d+$", "", found[1]) for line in red.lines
+              if (found := sentinel.github_runs.FAILED_SUITE.match(line))}
+    planned = suites_of() if issue or (failed and not allow_red_main) else None
+    every = planned and planned.get("every")
+    touched = sorted(failed.intersection(planned["suites"])) if planned else []
+    if not (every or touched):
+        return notice, []
     if issue:
-        # First, and whatever suites the plan has: the squash message must say so for the next landings.
+        # A repair can run every suite. An unrelated change can merely mention the issue.
         suspects = suspected(root, snapshot.get("likely", []), red.run["head_sha"])
         messages = git(root, "log", "--format=%B", f"{main}..{head}").stdout
         for text in (messages, description or ""):
@@ -1251,11 +1265,7 @@ def check_script_contracts(root, repository, number, description, head, main, re
                 return f"{notice}\n#{number} says it repairs that", [issue] if text is not messages else []
         if repair := next(repairs_since(root, repository, (issue,), red.run["head_sha"], main, suspects), None):
             return f"{notice}\n{repair[:12]} on {BASE} says it repairs that, and awaits a run", []
-    failed = {re.sub(r" \d+/\d+$", "", found[1]) for line in red.lines
-              if (found := sentinel.github_runs.FAILED_SUITE.match(line))}
-    planned = suites_of() if failed and not allow_red_main else None
-    touched = sorted(failed & set(planned["suites"])) if planned and not planned.get("every") else []
-    if not touched:
+    if every or allow_red_main:
         return notice, []
     repairs = f'if this PR is the fix, add "Repairs #{issue}" to its description; ' if issue else "if this PR is the fix, or "
     raise Stop(REFUSED, f"{notice}\n#{number} changes what {lane_list(touched)} tests, where nobody would see what else it "
@@ -1810,7 +1820,8 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
     superseded = set()
     fixes = []
     # Read beside the other checks, so that no landing takes longer for it.
-    reading, deadline = beside(red_scripts, repository), clock() + SCRIPTS_SECONDS
+    deadline = clock() + SCRIPTS_SECONDS
+    reading = beside(red_scripts, repository, deadline)
     with landing_lock(root, repository, number), last_words() as last, refusals.told():
         for attempt in range(SYNC_ROUNDS):
             pr = settled(repository, number)
