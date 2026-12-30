@@ -244,9 +244,14 @@ fn news_mark(news: rail::News) -> Element<'static, SidebarAction> {
 }
 
 /// What a row is and how it stands, in one line for its tip and its name.
-fn bot_tooltip(bot: &SidebarBot) -> String {
+/// The tip of a row that `shows_paused` leaves that out.
+fn bot_tooltip(bot: &SidebarBot, shows_paused: bool) -> String {
     let mut parts = vec![bot.name.as_str()];
-    parts.extend(Some(bot.facts.as_str()).filter(|facts| !facts.is_empty()));
+    parts.extend(
+        bot.facts
+            .split(" · ")
+            .filter(|fact| !fact.is_empty() && !(shows_paused && *fact == "Paused")),
+    );
     if bot.working {
         parts.push("Running");
     }
@@ -365,7 +370,7 @@ fn bot_row(
     };
     let badges = bot_rail_badges(bot);
     let muted = bot.end == Some(End::Paused) && badges.news.is_none();
-    let tip = bot_tooltip(bot);
+    let tip = bot_tooltip(bot, false);
     if compact {
         let chip = bot_chip(&bot.name, BOT_CHIP_RAIL, muted);
         let control = grid
@@ -374,7 +379,7 @@ fn bot_row(
             .name(tip.clone())
             .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open));
         return with_bot_context_menu(
-            mount(crate::interaction::tooltip(control, tip)),
+            mount(crate::interaction::tooltip_beside(control, tip)),
             bot,
             modal_open,
         );
@@ -387,13 +392,17 @@ fn bot_row(
     } else {
         RowInk::Idle
     };
-    let label = search_label(
-        &bot.name,
-        query,
-        child_row_text_size(),
-        ink.text_class(),
-        TitleWeight::Row,
-    );
+    let shown = NameShown::default();
+    let label = shown
+        .text(search_text(
+            &bot.name,
+            query,
+            child_row_text_size(),
+            ink.text_class(),
+            TitleWeight::Row,
+        ))
+        .width(Length::Fill)
+        .into();
     let chip = bot_chip(&bot.name, BOT_CHIP_EXPANDED, muted);
     let row_content = grid.content(chip, Some(label), bot_end(bot, modal_open));
     let control = grid
@@ -402,7 +411,13 @@ fn bot_row(
         .name(tip.clone())
         .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open));
     with_bot_context_menu(
-        mount(crate::interaction::tooltip(control, tip)),
+        mount(beyond_name(
+            control,
+            shown,
+            bot.name.clone(),
+            bot_tooltip(bot, bot.end == Some(End::Paused)),
+            String::new(),
+        )),
         bot,
         modal_open,
     )
@@ -484,7 +499,7 @@ pub(super) fn section(
                 .id(bots_more_focus_id())
                 .name(label.clone())
                 .on_press_maybe(gated(SidebarAction::EnterBotMode, modal_open));
-            cells.push(grid.mount(crate::interaction::tooltip(more, label)));
+            cells.push(grid.mount(crate::interaction::tooltip_beside(more, label)));
         }
         return Some(rail::group(
             widget::column::with_children(cells)
@@ -633,7 +648,7 @@ pub(super) fn section(
                 .name(name)
                 .on_press_maybe(gated(SidebarAction::EnterBotMode, modal_open));
             col = col.push(grid.mount(match look {
-                Some(look) => crate::interaction::tooltip(more, look),
+                Some(look) => crate::interaction::tooltip_beside(more, look),
                 None => more.into(),
             }));
         }
@@ -887,7 +902,7 @@ fn page_row(
             .id(stable_id(id))
             .name(name.clone())
             .on_press_maybe(press);
-        return grid.mount(crate::interaction::tooltip(control, name));
+        return grid.mount(crate::interaction::tooltip_beside(control, name));
     }
     let content = grid.content(
         icon.handle().icon().size(CHILD_ROW_ICON_SIZE),
@@ -900,7 +915,7 @@ fn page_row(
         .name(name.clone())
         .on_press_maybe(press);
     grid.mount(if asks.is_some() {
-        crate::interaction::tooltip(control, name)
+        crate::interaction::tooltip_beside(control, format!("{waiting} waiting for approval"))
     } else {
         control.into()
     })
@@ -963,6 +978,11 @@ fn request_row(
         "{} · {} · An agent asked for this bot",
         request.name, request.place
     );
+    let shown = if compact {
+        NameShown::none()
+    } else {
+        NameShown::default()
+    };
     let content = if compact {
         grid.rail(
             Icon::Question.handle().icon().size(rail::CHILD_GLYPH),
@@ -974,13 +994,18 @@ fn request_row(
     } else {
         grid.content(
             Icon::Question.handle().icon().size(CHILD_ROW_ICON_SIZE),
-            Some(search_label(
-                &request.name,
-                query,
-                child_row_text_size(),
-                RowInk::Full.text_class(),
-                TitleWeight::Row,
-            )),
+            Some(
+                shown
+                    .text(search_text(
+                        &request.name,
+                        query,
+                        child_row_text_size(),
+                        RowInk::Full.text_class(),
+                        TitleWeight::Row,
+                    ))
+                    .width(Length::Fill)
+                    .into(),
+            ),
             None,
         )
     };
@@ -992,7 +1017,13 @@ fn request_row(
             SidebarAction::Bots(BotsAction::Review(request.id)),
             modal_open,
         ));
-    grid.mount(crate::interaction::tooltip(control, tip))
+    grid.mount(beyond_name(
+        control,
+        shown,
+        request.name.to_string(),
+        tip,
+        String::new(),
+    ))
 }
 
 /// Full scrollable bot list rendered in place of the Projects list when the
@@ -1217,7 +1248,7 @@ pub(super) fn bot_mode_list(
             rows.push((
                 Row::Builtin(key),
                 grid.mount(if list.takes_builtins {
-                    crate::interaction::tooltip(control, format!("{name} · {desc}"))
+                    crate::interaction::tooltip_beside(control, desc)
                 } else {
                     crate::interaction::disabled_tooltip(control, "Open a project for it to run in")
                 }),
