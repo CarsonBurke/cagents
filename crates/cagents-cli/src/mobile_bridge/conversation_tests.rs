@@ -446,13 +446,19 @@ fn an_ended_chat_keeps_the_reason_for_a_failed_start_until_a_retry_succeeds() {
     let start = (gone.id, OpenFor::Restart("resumable"));
     let reason = api_error(
         api::ErrorCode::NotAllowed,
-        "Claude is signed out of this account.",
+        "Provider exited with exit status: 1",
     );
-    let (watch, _daemon, lines, _) = follow_from(
+    let stopped = chat::Snapshot {
+        error: Some("Provider exited with signal: 9 (SIGKILL)".into()),
+        ..ended()
+    };
+    let (reading, mut still_stopped) = link();
+    let (watch, mut daemon, lines, shown) = follow_from(
         &gone,
-        ended(),
+        stopped.clone(),
         vec![
-            (start, Err(reason.clone())),
+            (start, Err(reason)),
+            ((gone.id, OpenFor::Read), Ok((gone.clone(), reading))),
             (start, Ok((successor.clone(), bridge))),
         ],
         Start {
@@ -460,12 +466,34 @@ fn an_ended_chat_keeps_the_reason_for_a_failed_start_until_a_retry_succeeds() {
             ..Start::default()
         },
     );
+    assert_eq!(
+        shown.state.error.as_deref(),
+        Some("Claude Code was force-stopped")
+    );
+    assert_eq!(shown.state.standing, Some(api::Standing::Failed));
     let key = uuid::Uuid::new_v4();
     assert!(watch.send(message(2, "Try again", key)));
     let failed = change(&lines);
+    let reason = api_error(
+        api::ErrorCode::NotAllowed,
+        "The agent couldn't start. Your message wasn't sent. Send it again to retry.",
+    );
     assert_eq!(failed.state.error.as_ref(), Some(&reason.message));
+    assert_eq!(failed.state.standing, Some(api::Standing::Failed));
     assert!(failed.state.ready && !failed.state.exited);
     assert_eq!(answer(&lines, 2).unwrap_err(), reason);
+
+    // A change notification can reattach to the old provider. The phone
+    // must not revert to the reason it stopped or announce that it's idle.
+    daemon.notify(ServerMessage::MobileChanged {
+        topic: MobileWatch::Conversation(gone.id),
+    });
+    still_stopped.attach(&gone, stopped);
+    assert!(matches!(
+        still_stopped.receive().request,
+        ClientRequest::ChatRead { .. }
+    ));
+    assert!(lines.outgoing.try_recv().is_err());
 
     assert!(watch.send(message(3, "Try again", key)));
     resumed.attach(
@@ -476,7 +504,9 @@ fn an_ended_chat_keeps_the_reason_for_a_failed_start_until_a_retry_succeeds() {
             ..Default::default()
         },
     );
-    assert_eq!(change(&lines).state.error, None);
+    let restarted = change(&lines);
+    assert_eq!(restarted.state.error, None);
+    assert_ne!(restarted.state.standing, Some(api::Standing::Failed));
     let sent = resumed.receive();
     assert!(matches!(
         &sent.request,
@@ -484,6 +514,67 @@ fn an_ended_chat_keeps_the_reason_for_a_failed_start_until_a_retry_succeeds() {
     ));
     resumed.respond(&sent, ServerResponse::Accepted);
     answer(&lines, 3).unwrap();
+}
+
+#[test]
+fn a_refused_restart_preserves_recovery_advice_and_distinguishes_settings_from_messages() {
+    let gone = session();
+    let start = (gone.id, OpenFor::Restart("resumable"));
+    let mut stopped = ended();
+    stopped.capabilities.fast_mode = true;
+    let revoked = super::super::not_allowed("start work");
+    let (watch, _daemon, lines, _) = follow_from(
+        &gone,
+        stopped,
+        vec![
+            (start, Err(revoked.clone())),
+            (
+                start,
+                Err(api_error(
+                    api::ErrorCode::NotAllowed,
+                    "Not logged in Please run /login",
+                )),
+            ),
+            (
+                start,
+                Err(api_error(
+                    api::ErrorCode::NotAllowed,
+                    "Provider exited with exit status: 1",
+                )),
+            ),
+        ],
+        Start {
+            starts_work: true,
+            ..Start::default()
+        },
+    );
+    for (id, expected) in [
+        (2, revoked),
+        (
+            3,
+            api_error(
+                api::ErrorCode::NotAllowed,
+                "Claude isn't signed in. Sign in to the account on your computer to continue.",
+            ),
+        ),
+        (
+            4,
+            api_error(
+                api::ErrorCode::NotAllowed,
+                "The agent couldn't start. Try again or open this chat on your computer.",
+            ),
+        ),
+    ] {
+        assert!(watch.send(Command::Chat {
+            id,
+            command: chat::Command::SetFastMode { enabled: true },
+            key: None,
+        }));
+        let failed = change(&lines);
+        assert_eq!(failed.state.error.as_ref(), Some(&expected.message));
+        assert_eq!(failed.state.standing, Some(api::Standing::Failed));
+        assert_eq!(answer(&lines, id).unwrap_err(), expected);
+    }
 }
 
 /// No opening is offered, so asking the daemon to resume it would fail here.
@@ -503,7 +594,10 @@ fn a_phone_that_may_not_start_work_is_told_so_when_it_writes_to_an_ended_agent()
     let (watch, mut daemon, lines, shown) = follow(&gone, snapshot, Vec::new());
     assert!(!shown.state.exited && shown.state.ready);
     assert!(watch.send(message(2, "Go on", uuid::Uuid::new_v4())));
+    let failed = change(&lines);
     let refused = answer(&lines, 2).unwrap_err();
+    assert_eq!(failed.state.standing, Some(api::Standing::Failed));
+    assert_eq!(failed.state.error.as_ref(), Some(&refused.message));
     assert_eq!(refused.code, api::ErrorCode::NotAllowed);
     assert!(refused.message.contains("start work"), "{refused:?}");
 
