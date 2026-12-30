@@ -1069,6 +1069,7 @@ fn heading<'a>(
     // Folded, there is no history in view for the control to show or hide.
     if !missing && !collapsed && state.forecasts.providers.contains_key(&provider) {
         let shown = app.shows_usage_history(provider);
+        let empty = !app.has_usage_history(provider);
         controls.push(
             crate::ui_controls::icon_button(
                 Icon::History,
@@ -1081,7 +1082,12 @@ fn heading<'a>(
             .name(format!("{} usage history", provider.label()))
             .compact()
             .pressed(shown)
-            .on_press(action(Action::History(provider)))
+            .disabled_reason(if state.forecasts.history_unavailable {
+                "Usage history isn't available from this device"
+            } else {
+                "Nothing to chart yet"
+            })
+            .on_press_maybe((!empty).then(|| action(Action::History(provider))))
             .into(),
         );
     }
