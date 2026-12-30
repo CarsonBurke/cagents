@@ -13027,6 +13027,16 @@ fn an_answer_that_lasts_waits_for_the_owed_mode_whoever_gives_it() {
         let named = AgentId::from_uuid(id.as_uuid());
         super::super::control(&chat.host, &Authority::default(), named, command).map(drop)
     };
+    let desktop = ClientRequest::ChatCommand {
+        chat_id: id,
+        command: Command::Answer {
+            request_id: request_id.clone(),
+            action: "allow_session".into(),
+            answers: Vec::new(),
+        },
+    };
+    let error = process_request(&chat.host, WINDOW, desktop).unwrap_err();
+    assert!(error.message.contains(&not_in_plan()), "{error:?}");
     let error = answer("allow_session").unwrap_err();
     assert!(error.contains(&not_in_plan()), "{error}");
     answer("allow").unwrap();
