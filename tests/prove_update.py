@@ -1180,7 +1180,7 @@ class WaitingBot(unittest.TestCase):
         proof_run.record_failure = lambda *args, **kw: self.fail(str(args))
         self.enabled = True
         self.definition = {"agent": {"permission_mode": None}, "prompt": "Check tests"}
-        self.run_row = {"id": "run", "state": "waiting", "agent": "owner"}
+        self.run_row = {"id": "run", "state": "waiting", "agent": "owner", "run": "execution"}
         self.events = ["sched_start", "approval_asked"]
         self.answers = []
         self.firings = [self.run_row]
@@ -1244,6 +1244,24 @@ class WaitingBot(unittest.TestCase):
         self.enabled = False
         with self.assertRaisesRegex(RuntimeError, "turned.*off"):
             self.bot.verify()
+
+    def test_it_waits_at_the_first_switch_after_preparation_and_never_starts_a_second_run(self):
+        run = self.bot.proof
+        with patch.object(proof.Proof, "hold_turns"), patch.object(proof, "WaitingBot") as waiting:
+            run.hold_turns(1)
+            waiting.assert_not_called()
+            run.bot = {"id": "the continuing bot"}
+            run.hold_turns(1)
+            run.hold_turns(2)
+            waiting.assert_called_once_with(run)
+            waiting.return_value.seed.assert_called_once_with()
+
+    def test_the_same_agent_and_execution_must_stay_through_restart(self):
+        self.bot.finish()
+        for field, different in (("agent", None), ("run", "another")):
+            with self.subTest(field=field), patch.dict(self.run_row, {field: different}):
+                with self.assertRaisesRegex(RuntimeError, "agent or execution changed"):
+                    self.bot.verify()
 
     def test_an_unanswered_command_cannot_succeed(self):
         self.run_row.update(state="succeeded")

@@ -1961,6 +1961,7 @@ class WaitingBot:
     def __init__(self, proof):
         self.proof = proof
         self.token = proof.next_token("waiting-bot")
+        self.agent = self.execution = None
         self.answered = False
         self.result = None
 
@@ -1974,7 +1975,10 @@ class WaitingBot:
         rows = self.ask("automation", "history", self.bot, "--limit", "10")["history"]["firings"]
         if [row["id"] for row in rows] != [self.firing]:
             raise RuntimeError("the bot no longer has just its original run")
-        return rows[0]
+        row = rows[0]
+        if self.agent and (row.get("agent"), row.get("run")) != (self.agent, self.execution):
+            raise RuntimeError("the bot's original agent or execution changed")
+        return row
 
     def request(self, run):
         if run["state"] != "waiting" or not run.get("agent"):
@@ -2007,7 +2011,9 @@ class WaitingBot:
 
         if not (run := comes_true(waiting, 60.0)):
             raise RuntimeError("the bot never waited for its command to be approved")
-        self.agent = run["agent"]
+        self.agent, self.execution = run["agent"], run["run"]
+        if not self.execution:
+            raise RuntimeError("the waiting bot has no execution")
 
     def check_settings(self):
         def kept(before, after):
@@ -2036,8 +2042,6 @@ class WaitingBot:
             raise RuntimeError("the run neither ended nor offered its command for approval")
         run, request = found
         if request:
-            if run["agent"] != self.agent:
-                raise RuntimeError("the approval moved to a different agent")
             pending = {"kind": request["kind"], "token": self.token}
             self.answered = self.proof._answer_once(self.agent, request, pending, kill_index=None)
             if not self.answered:
@@ -2051,8 +2055,6 @@ class WaitingBot:
 
         if not (run := comes_true(settled, 60.0)):
             raise RuntimeError("the bot's run did not settle")
-        if self.answered and run.get("agent") != self.agent:
-            raise RuntimeError("the approved run changed agent")
         self.result = run["state"]
         if self.answered and self.result != "succeeded":
             raise RuntimeError(f"the bot's run {self.result} after approval")
@@ -2264,8 +2266,6 @@ class InstalledProof(Proof):
         if self.windows:
             if self.options.restart:
                 self.seed_bot()
-                self.waiting_bot = WaitingBot(self)
-                self.waiting_bot.seed()
             # The window has only heard of the agents so far. Now it shows one, as whoever started it would.
             self.opened = self.open_chat()
             self.leave_draft()
@@ -2482,6 +2482,14 @@ class InstalledProof(Proof):
                         raise
                     time.sleep(1.5)
             self.windows.wait_for(lambda titles: any(title.startswith("sh · ") for title in titles), "terminal in the window")
+
+    def hold_turns(self, kill_index):
+        # Start it after preparation and the wait for quiet, with the other work
+        # the first switch must find still going.
+        if self.bot and not self.waiting_bot:
+            self.waiting_bot = WaitingBot(self)
+            self.waiting_bot.seed()
+        super().hold_turns(kill_index)
 
     def replace_service(self, kill_index, pinned_pid, pinned_fd):
         target = self.route[kill_index]
