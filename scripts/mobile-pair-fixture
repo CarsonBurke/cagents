@@ -60,6 +60,7 @@
 # directory and --name, what its pairing code calls it. Without
 # --evidence-task, a fixture has a daemon, projects and the offline Claude of
 # its own under its HOME; `cli` runs its cagents there, as in
+#   cli project open "$CAGENTS_PAIR_FIXTURE/home/project"
 #   cli agent spawn --provider claude --model haiku --surface chat \
 #       --repository "$CAGENTS_PAIR_FIXTURE/home/project" --prompt 'Plan it.'
 # pause ends its connections and refuses new ones, as when it sleeps.

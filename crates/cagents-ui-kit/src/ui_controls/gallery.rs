@@ -416,8 +416,9 @@ impl GalleryState {
                         .into(),
                     effort,
                     widget::container(
-                        field::compact_toggle(self.fast_mode)
+                        field::toggle(self.fast_mode)
                             .label("Fast mode".to_owned())
+                            .text_size(design::text_description())
                             .width(Length::Fill)
                             .on_toggle(GalleryMessage::FastMode),
                     )
@@ -618,8 +619,8 @@ impl GalleryState {
                 .label("Checkbox")
                 .on_toggle(GalleryMessage::Checkbox)
                 .into(),
-            field::compact_toggle(self.toggle_on)
-                .label("Compact toggle".to_owned())
+            field::toggle(self.toggle_on)
+                .label("Switch".to_owned())
                 .on_toggle(GalleryMessage::Toggle)
                 .into(),
             badge("Open", Tone::Themed(design::success_color)),

@@ -3398,6 +3398,7 @@ impl Cagents {
         let said = self.limit_line_shown(id) || self.channel_row_marks_limit(id);
         sidebar::AttentionSummary {
             limited: if said { 0 } else { attention.limited },
+            usage_wait: if said { 0 } else { attention.usage_wait },
             ..attention
         }
     }
@@ -3419,7 +3420,13 @@ impl Cagents {
                 .flat_map(|project| &project.channels)
                 .any(|row| {
                     row.id == channel.id
-                        && row.attention.state() == Some(sidebar::AttentionState::Limited)
+                        && matches!(
+                            row.attention.state(),
+                            Some(
+                                sidebar::AttentionState::Limited
+                                    | sidebar::AttentionState::UsageWait
+                            )
+                        )
                 });
             // A search lists its matches in folded projects too, and
             // nothing else. Only then is the whole list worth filtering.
@@ -3558,6 +3565,7 @@ impl Cagents {
             if attention.limited != marked.limited {
                 let limited = sidebar::AttentionSummary {
                     limited: attention.limited,
+                    usage_wait: attention.usage_wait,
                     ..Default::default()
                 };
                 unsaid.push(Cow::Owned(limited.pane_description()));

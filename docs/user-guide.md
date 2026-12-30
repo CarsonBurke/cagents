@@ -2479,7 +2479,8 @@ hold credentials. cagents doesn't delete it.
 and requests for attention. Alerts are suppressed while their pane is focused,
 unless **Also for the chat I’m looking at** is enabled; a pane the pointer only rests on
 does not count as focused. By default, they name the agent and
-folder without copying prompts or output. **Show what was said** optionally
+folder, and whether it has a question, a plan or an approval for you, without
+copying prompts or output. **Show what was said** optionally
 adds bounded message context. **Send**, beside **Test notification**, reports
 whether cagents could send it to your desktop (on macOS it is handed to Script
 Editor, which does not report if System Settings hid it); your desktop's
@@ -3591,7 +3592,9 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   point at the row for the rest. Tabs, the **Alt+Tab** list, the palette and the
   narrow sidebar use the same marks:
   - A **yellow mark**: an agent waits for you, with a question, an approval or
-    a plan.
+    a plan, or is out of usage and won't continue by itself.
+  - A **grey hourglass**: an agent is out of usage and continues by itself. The
+    row's tooltip says when, if that is known.
   - A **red mark**: a chat's last turn failed, crashed or was cut off. A row
     with both shows the yellow one. A turn you stopped yourself is never marked.
   - A **small dot**: something finished, and you haven't looked at it. The

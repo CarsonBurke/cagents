@@ -600,38 +600,25 @@ impl StripStep {
         }
     }
 
-    /// The step as a button filling `width`, or as its glyph and count alone
-    /// where it stands beside a more pressing one.
-    fn button(self, width: Length, modal_open: bool) -> Element<'static, SidebarAction> {
-        let mut content = widget::row::with_capacity(3)
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .push(self.glyph(ROW_ICON_SIZE));
-        if width == Length::Fill {
-            content =
-                content.push(crate::ui_controls::FadeText::heading(self.label).width(Length::Fill));
-        }
-        if self.count > 0 || width != Length::Fill {
-            content = content.push(design::heading(rail::count_label(self.count)));
-        }
+    /// The step as one of the list's rows: its glyph and label on their
+    /// columns, and the count where a row's own mark goes.
+    fn row(self, modal_open: bool) -> Element<'static, SidebarAction> {
+        let grid = RowGrid::child(false);
+        let count = (self.count > 0).then(|| design::caption(rail::count_label(self.count)).into());
+        let content = grid.content(
+            self.glyph(ROW_ICON_SIZE),
+            Some(crate::ui_controls::row_label(self.label)),
+            count,
+        );
         crate::interaction::tooltip(
-            widget::button::custom(
-                widget::container(content)
-                    .class(design::transparent())
-                    .width(width)
-                    .center_y(Length::Fill),
-            )
-            .class(crate::ui_controls::button::secondary_class())
-            .padding([0.0, space::S])
-            .width(width)
-            .height(design::DENSE_ROW_HEIGHT)
-            .id(self.id)
-            .name(self.name)
-            .on_press_maybe(
-                (self.count > 0)
-                    .then_some(self.action)
-                    .and_then(|action| gated(action, modal_open)),
-            ),
+            grid.control(content, false)
+                .id(self.id)
+                .name(self.name)
+                .on_press_maybe(
+                    (self.count > 0)
+                        .then_some(self.action)
+                        .and_then(|action| gated(action, modal_open)),
+                ),
             self.tip,
         )
     }
@@ -684,35 +671,27 @@ fn decision_strip(
         .padding([space::XS, 0.0])
         .into();
     }
-    // Something waiting comes first; what failed is beside it as its mark
-    // and a count, and has the strip to itself once nothing waits.
-    let beside = decision.is_some();
-    let steps = widget::row::with_children(
+    // Something waiting comes first.
+    let mut rows = widget::column::with_children(
         decision
-            .map(|step| step.button(Length::Fill, modal_open))
             .into_iter()
-            .chain(failed.map(|step| {
-                step.button(
-                    if beside { Length::Shrink } else { Length::Fill },
-                    modal_open,
-                )
-            }))
+            .chain(failed)
+            .map(|step| step.row(modal_open))
             .collect::<Vec<_>>(),
     )
-    .spacing(space::XS)
     .width(Length::Fill);
-    let mut rows = widget::column::with_capacity(2)
-        .spacing(space::XXS)
-        .width(Length::Fill)
-        .push(steps);
     if bar.has_caption {
-        rows = rows.push(design::caption(if decisions.needs_refresh == 0 {
-            "All decisions current".to_owned()
-        } else if decisions.pending > 0 {
-            format!("{} disconnected, refresh needed", decisions.needs_refresh)
-        } else {
-            "Connection lost, so these may have changed".to_owned()
-        }));
+        rows = rows.push(
+            widget::container(design::caption(if decisions.needs_refresh == 0 {
+                "All decisions current".to_owned()
+            } else if decisions.pending > 0 {
+                format!("{} disconnected, refresh needed", decisions.needs_refresh)
+            } else {
+                "Connection lost, so these may have changed".to_owned()
+            }))
+            // On the rows' label column.
+            .padding(Padding::ZERO.left(ROW_GUTTER + design::list::TEXT_INDENT)),
+        );
     }
     widget::container(rows)
         .class(theme::Container::Primary)
@@ -3749,6 +3728,8 @@ pub(super) struct WorktreeRowState {
     pub(super) unfinished: Option<Unfinished>,
     /// What its chats left running while they do nothing themselves.
     pub(super) background: Option<Arc<str>>,
+    /// When its chats were last at work, once none is.
+    pub(super) last_active: Option<u64>,
 }
 
 impl WorktreeRowState {
@@ -4292,8 +4273,48 @@ pub(super) fn rail_deletion_badges(
     }
 }
 
+/// `control` with its row's tooltip, and when the row's chats were last at
+/// work, which is worded as the tip opens.
+fn row_tooltip(
+    control: impl Into<Element<'static, SidebarAction>>,
+    tooltip: String,
+    last_active: Option<u64>,
+    new_slot: bool,
+    deletion: Option<&RowDeletion>,
+    description: String,
+) -> Element<'static, SidebarAction> {
+    let tip = move |tooltip: &str, deletion: Option<&RowDeletion>| {
+        deletion_tooltip(
+            &with_new_slot_hint(Cow::Borrowed(tooltip), new_slot),
+            deletion,
+        )
+    };
+    let Some(at) = last_active else {
+        return crate::interaction::tooltip_described(
+            control,
+            tip(&tooltip, deletion),
+            description,
+        );
+    };
+    let deletion = deletion.cloned();
+    crate::interaction::tooltip_worded_on_open(
+        control,
+        move || match last_active_line(at, &crate::ui_controls::Calendar::now()) {
+            Some(line) => tip(&format!("{tooltip}\n{line}"), deletion.as_ref()),
+            None => tip(&tooltip, deletion.as_ref()),
+        },
+        description,
+    )
+}
+
+/// When a row's chats were last at work: `Last active 2 days ago`.
+pub(super) fn last_active_line(at: u64, calendar: &crate::ui_controls::Calendar) -> Option<String> {
+    let at = crate::ui_controls::timestamp_ms(at)?;
+    Some(format!("Last active {}", calendar.recent(at).in_sentence()))
+}
+
 /// A row's tooltip, with the deletion its mark stands for.
-fn deletion_tooltip(
+pub(super) fn deletion_tooltip(
     tooltip: &str,
     deletion: Option<&RowDeletion>,
 ) -> crate::interaction::TipBody<'static> {
@@ -4517,14 +4538,14 @@ pub(super) fn channel_view(
         )]
     });
     let action = with_end_controls(
-        crate::interaction::tooltip_described(
+        row_tooltip(
             action,
-            deletion_tooltip(
-                &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), offers.new_slot),
-                deletion,
-            ),
+            channel.tooltip.to_string(),
+            channel.last_active,
+            offers.new_slot,
+            deletion,
             // The name says all the tip does; so for a pane's row too.
-            "",
+            String::new(),
         ),
         controls,
         grid,
@@ -4721,7 +4742,6 @@ pub(super) fn card_view(
         tip.push_str(&scheduled_line(scheduled));
     }
     let new_slot = nav.opens_in_new_slot(SelectionRow::Card(card.id));
-    let tip = with_new_slot_hint(Cow::Owned(tip), new_slot).into_owned();
     let control = grid
         .control(content, drawn_followed_card == Some(card.id))
         .id(card.open_id.clone())
@@ -4733,7 +4753,14 @@ pub(super) fn card_view(
         .acts_on_press(true);
     RowInteraction::selectable(
         grid.mount(card_context_controls(
-            crate::interaction::tooltip_described(control, tip, ""),
+            row_tooltip(
+                control,
+                tip,
+                nav.row_last_active(ChatRow::Card(card.id)),
+                new_slot,
+                None,
+                String::new(),
+            ),
             card.id,
             modal_open,
             unfinished.is_some_and(|left| left.settles),
@@ -5480,7 +5507,7 @@ pub(super) fn worktree_tooltip(
     primary: bool,
     failure: Option<&str>,
     row_state: &WorktreeRowState,
-) -> crate::interaction::TipBody<'static> {
+) -> String {
     let news = worktree_news(row_state);
     let mut tooltip = if failure.is_some() {
         worktree.unavailable_tooltip()
@@ -5506,7 +5533,7 @@ pub(super) fn worktree_tooltip(
         tooltip.push('\n');
         tooltip.push_str(&line);
     }
-    deletion_tooltip(&tooltip, worktree.deletion.as_ref())
+    tooltip
 }
 
 /// What a worktree's own state contributes to an indicator, as inputs rather
@@ -5661,9 +5688,12 @@ pub(super) fn worktree_view(
     } else {
         chrome.description.to_string()
     };
-    let action = crate::interaction::tooltip_described(
+    let action = row_tooltip(
         action,
         worktree_tooltip(worktree, primary, failure, &row_state),
+        row_state.last_active,
+        false,
+        deletion,
         description,
     );
     let controls = failed_deletion_controls(

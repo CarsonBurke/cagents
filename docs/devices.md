@@ -244,6 +244,12 @@ one while it runs. A session beyond that limit is refused by the connection
 and SSH connects it on its own, as before; raise `MaxSessions` on the device
 to share more.
 
+What the device sends is compressed, and both ends remember the last 16 MiB of
+it, so a chat at work takes little more than what is new in it. This needs
+cagents 0.2.25 or later on both computers, and about 18 MB of memory on each for
+every session. With an older version at either end only SSH's own compression is
+left, which looks back 32 KB.
+
 A session outlasts an update of the device. Its background service is replaced
 behind it, and what the window opens next reaches the new one. The device's end
 of the session then becomes the installed cagents too, with its connections

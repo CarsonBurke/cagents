@@ -1411,7 +1411,7 @@ impl OwedModes {
     }
 
     /// The mode a process of `conversation` had that counts as chosen.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn confirmed(&self, conversation: &str) -> Option<String> {
         let state = self.state();
         let confirmed = state.confirmed.get(conversation)?;

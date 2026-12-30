@@ -206,7 +206,7 @@ impl DeviceNotices {
         let post = wanted
             .into_iter()
             .filter_map(|(id, (claim, notice, event))| {
-                let quotes = policy.message_previews && event.content.is_some();
+                let quotes = policy.message_previews && event.quotes();
                 if let Some(current) = self
                     .posted
                     .get_mut(&id)
