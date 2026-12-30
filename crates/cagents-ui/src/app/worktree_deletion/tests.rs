@@ -90,10 +90,10 @@ fn the_ordinary_merged_worktree_takes_one_line() {
             lost: Vec::new(),
         }
     );
-    // A group's list still says which are merged.
+    // In a group's list its name is enough.
     assert_eq!(
-        consequences(&merged, Telling::Listed).kept,
-        ["Its work is merged in #12. The branch feature is kept."]
+        consequences(&merged, Telling::Listed),
+        Consequences::default()
     );
 }
 
@@ -328,7 +328,7 @@ fn unsaved_work_is_named_with_where_it_goes() {
     assert_eq!(
         consequences(&review, Telling::Listed).kept,
         [
-            "The branch feature is kept, with 1 commit not pushed.",
+            "1 commit isn't pushed.",
             "Saved in a Git snapshot first: 1 staged change, 2 changed files and 1 new file.",
         ]
     );
@@ -363,7 +363,7 @@ fn what_no_snapshot_keeps_is_called_lost() {
         said.lost,
         ["The Git repository inside it, vendor/tool, can't be saved and will be lost."]
     );
-    assert_eq!(said.kept, ["The branch feature is kept."]);
+    assert!(said.kept.is_empty(), "{said:?}");
     assert!(review.loses_content());
 }
 
@@ -778,6 +778,23 @@ fn what_was_saved_remembers_the_ignored_files_it_lacks() {
     );
 }
 
+/// Those a review doesn't list are counted, also where it lists nothing but
+/// what tools make again, which isn't said.
+#[test]
+fn ignored_files_that_are_not_listed_are_counted() {
+    let review = inspected(|_, inspection| {
+        inspection.ignored = vec![IgnoredEntry {
+            path: "node_modules/".into(),
+            directory: true,
+        }];
+        inspection.ignored_total = 13;
+    });
+    assert_eq!(
+        consequences(&review, Telling::Listed).lost,
+        ["12 ignored files will be lost."]
+    );
+}
+
 /// Whatever the snapshot is for, a restored worktree lacks its ignored files.
 #[test]
 fn a_snapshot_of_commits_moved_away_from_remembers_the_ignored_files_too() {
@@ -835,13 +852,8 @@ fn discarded_files_kept_for_undo_are_told_as_lost() {
         },
     ] {
         assert_eq!(
-            consequences(&review, telling),
-            Consequences {
-                kept: vec!["The branch feature is kept.".into()],
-                lost: vec![
-                    "It keeps 1 discarded file, draft, which can't be put back afterwards.".into()
-                ],
-            }
+            consequences(&review, telling).lost,
+            ["It keeps 1 discarded file, draft, which can't be put back afterwards."]
         );
     }
     let answer = Answer::Reviewed(Arc::new(review));
@@ -893,8 +905,8 @@ fn many_are_deleted_without_those_that_hold_the_last_copy() {
     assert!(keeps_from_many(&Answer::Kept("A candidate is still open in it.".into())).is_some());
 }
 
-/// The total never promises a branch to commits that have none, and never
-/// passes over a folder that may only be on a disk that isn't connected.
+/// Commits that no branch keeps are told as saved, not as unpushed, and a
+/// folder that may only be on a disk that isn't connected is never passed over.
 #[test]
 fn a_group_totals_what_each_member_loses() {
     let unpushed = |branch: Option<&str>| {
@@ -926,19 +938,15 @@ fn a_group_totals_what_each_member_loses() {
         total(&[unpushed(Some("feature")), unpushed(None), ignoring]),
         Consequences {
             kept: vec![
-                "1 of these worktrees has commits not pushed, which stay on its branch.".into(),
+                "1 of these worktrees has commits that aren't pushed.".into(),
                 "1 of these worktrees has unsaved work, which Git snapshots save first.".into(),
             ],
-            lost: vec![
-                "1 of these worktrees has ignored files that will be lost, named above.".into()
-            ],
+            lost: vec!["1 of these worktrees has ignored files that will be lost.".into()],
         }
     );
     assert_eq!(
         total(&[with_discards()]).lost,
-        [
-            "1 of these worktrees has discarded files that Undo can't put back afterwards, named above."
-        ]
+        ["1 of these worktrees has discarded files that Undo can't put back afterwards."]
     );
     assert_eq!(
         total(&[missing.clone(), missing.clone()]).lost,
@@ -949,7 +957,7 @@ fn a_group_totals_what_each_member_loses() {
     );
     assert_eq!(
         group_consequences([].into_iter(), 2).lost,
-        ["2 of these worktrees have work still open as a candidate, named above."]
+        ["2 of these worktrees have work still open as a candidate."]
     );
     assert!(
         consequences(&missing, Telling::Listed)

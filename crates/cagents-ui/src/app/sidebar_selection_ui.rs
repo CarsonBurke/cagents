@@ -1900,9 +1900,14 @@ impl Cagents {
                 .collect::<Vec<_>>(),
         )
         .spacing(space::S);
+        let mut rows: Vec<Element<'_, Message>> = vec![design::title(title).into()];
+        if let SelectionRow::Worktree(..) = kind {
+            rows.push(super::notice_detail(worktree_deletion::branches_stay(
+                count > 1,
+            )));
+        }
         // What stops the deletion comes before the members, so a short window
         // that scrolls the rest still shows why Delete is unavailable.
-        let mut rows: Vec<Element<'_, Message>> = vec![design::title(title).into()];
         let blocked = blockers.iter().filter(|blocker| blocker.is_some()).count();
         if blocked > 0 {
             let verb = match kind {
@@ -1932,15 +1937,11 @@ impl Cagents {
         if let SelectionRow::Worktree(..) = kind {
             // What a deletion would lose says nothing while it cannot run.
             if blocked == 0 {
-                rows.extend(
-                    self.listed_worktree_deletion_rows(
-                        &dialog
-                            .worktrees()
-                            .map(|(_, worktree, path)| (worktree, path))
-                            .collect::<Vec<_>>(),
-                        dialog.targets.len(),
-                    ),
-                );
+                let worktrees = dialog
+                    .worktrees()
+                    .map(|(_, worktree, path)| (worktree, path))
+                    .collect::<Vec<_>>();
+                rows.extend(self.listed_worktree_deletion_rows(&worktrees, count, count));
             }
         } else {
             let working = dialog

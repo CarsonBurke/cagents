@@ -871,7 +871,7 @@ pub(super) fn keeps_from_many(answer: &Answer) -> Option<String> {
         }
     };
     let Some(inspection) = review.inspection() else {
-        return Some("Its folder isn't there, so nobody can tell what was in it.".into());
+        return Some("Its folder isn't there, so it can't be checked.".into());
     };
     if review.working() > 0 {
         return Some("An agent is still working in it.".into());
@@ -887,11 +887,11 @@ pub(super) fn keeps_from_many(answer: &Answer) -> Option<String> {
             uncommitted: true,
             unreachable: true,
             ..
-        } => has("changes nobody committed, and commits that are on no branch"),
+        } => has("uncommitted changes, and commits that are on no branch"),
         Verdict::Unsaved {
             unreachable: true, ..
         } => has("commits that are on no branch"),
-        Verdict::Unsaved { .. } => has("changes nobody committed"),
+        Verdict::Unsaved { .. } => has("uncommitted changes"),
         Verdict::Landed => None,
         Verdict::CommitsKept if review.merged_pull_request.is_some() => None,
         Verdict::CommitsKept => match review.unpushed {
@@ -910,8 +910,18 @@ pub(super) enum Telling {
     /// In the question about it alone, which keeps what stays to one line.
     /// `branch_offered` leaves the branch to the control that asks about it.
     Alone { branch_offered: bool },
-    /// In a group's list, which tells the worktrees apart.
+    /// In a group's list, beneath [`branches_stay`]: only what tells this
+    /// worktree from one that can go without a second thought.
     Listed,
+}
+
+/// What a question about a group of worktrees says once, for all of them.
+pub(super) fn branches_stay(several: bool) -> &'static str {
+    if several {
+        "Their branches stay."
+    } else {
+        "Its branch stays."
+    }
 }
 
 pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
@@ -919,12 +929,14 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
     let inspection = match &review.content {
         Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => inspection,
         Content::Missing { branch, .. } | Content::Disconnected { branch, .. } => {
-            said.kept.push(match branch {
-                Some(branch) => format!(
+            said.kept.push(match (branch, telling) {
+                (Some(branch), Telling::Alone { .. }) => format!(
                     "Its folder isn't there. This removes Git's record of it and keeps the \
                      branch {branch}."
                 ),
-                None => "Its folder isn't there. This removes Git's record of it.".to_owned(),
+                (None, _) | (_, Telling::Listed) => {
+                    "Its folder isn't there. This removes Git's record of it.".to_owned()
+                }
             });
             said.lost.push(
                 if matches!(review.content, Content::Disconnected { .. }) {
@@ -939,17 +951,17 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
             return said;
         }
     };
-    let landed = (inspection.verdict == Verdict::Landed)
-        .then(
-            || match (review.merged_pull_request, &inspection.landed_in) {
-                (Some(number), _) => Some(format!("merged in #{number}")),
-                (None, Some(target)) => Some(format!("already in {}", short_ref(target))),
-                (None, None) => None,
-            },
-        )
-        .flatten();
     match telling {
         Telling::Alone { branch_offered } => {
+            let landed = (inspection.verdict == Verdict::Landed)
+                .then(
+                    || match (review.merged_pull_request, &inspection.landed_in) {
+                        (Some(number), _) => Some(format!("merged in #{number}")),
+                        (None, Some(target)) => Some(format!("already in {}", short_ref(target))),
+                        (None, None) => None,
+                    },
+                )
+                .flatten();
             // What a snapshot keeps that the branch doesn't.
             let saved = match inspection.verdict {
                 Verdict::Unsaved { unreachable, .. } => {
@@ -981,22 +993,12 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
             });
         }
         Telling::Listed => {
-            let unpushed = review
-                .unpushed
-                .filter(|commits| *commits > 0 && landed.is_none())
-                .map(|commits| count(commits as usize, "commit", "commits"));
-            said.kept
-                .extend(match (&inspection.branch, landed, unpushed) {
-                    (Some(branch), Some(landed), _) => Some(format!(
-                        "Its work is {landed}. The branch {branch} is kept."
-                    )),
-                    (Some(branch), None, Some(commits)) => Some(format!(
-                        "The branch {branch} is kept, with {commits} not pushed."
-                    )),
-                    (Some(branch), None, None) => Some(format!("The branch {branch} is kept.")),
-                    (None, Some(landed), _) => Some(format!("Its work is {landed}.")),
-                    (None, None, _) => None,
+            if leaves_unpushed(review, inspection) {
+                said.kept.push(match review.unpushed {
+                    Some(1) => "1 commit isn't pushed.".to_owned(),
+                    commits => format!("{} commits aren't pushed.", commits.unwrap_or_default()),
                 });
+            }
             if let Verdict::Unsaved { unreachable, .. } = inspection.verdict {
                 let mut saved = [
                     (inspection.staged, "staged change", "staged changes"),
@@ -1043,6 +1045,14 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
     said
 }
 
+/// Whether its branch keeps commits that are on no remote and have landed
+/// nowhere. Without a branch to stay on, they are part of what is saved.
+fn leaves_unpushed(review: &Review, inspection: &crate::worktree_content::Inspection) -> bool {
+    inspection.verdict != Verdict::Landed
+        && inspection.branch.is_some()
+        && review.unpushed.is_some_and(|commits| commits > 0)
+}
+
 /// The ignored files a person may have made, leaving out folders that tools
 /// fill again.
 fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<String> {
@@ -1056,7 +1066,7 @@ fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<S
     if notable.is_empty() && unlisted > 0 {
         return Some(format!(
             "{} will be lost.",
-            count(unlisted, "more ignored file", "more ignored files")
+            count(unlisted, "ignored file", "ignored files")
         ));
     }
     (!notable.is_empty())
@@ -1122,12 +1132,7 @@ pub(super) fn group_consequences<'a>(
             continue;
         };
         saved += usize::from(Saved::from_review(review, None).is_some());
-        // Without a branch to stay on, commits are part of what is saved.
-        unpushed += usize::from(
-            inspection.verdict != Verdict::Landed
-                && inspection.branch.is_some()
-                && review.unpushed.is_some_and(|commits| commits > 0),
-        );
+        unpushed += usize::from(leaves_unpushed(review, inspection));
         ignored += usize::from(notable_ignored(inspection).is_some());
         discarded += usize::from(matches!(review.content, Content::WithDiscards { .. }));
     }
@@ -1150,32 +1155,25 @@ pub(super) fn group_consequences<'a>(
     }
     if ignored > 0 {
         said.lost.push(format!(
-            "{} that will be lost, named above.",
+            "{} that will be lost.",
             has(ignored, "ignored files")
         ));
     }
     if shared > 0 {
         said.lost.push(format!(
-            "{}, named above.",
+            "{}.",
             has(shared, "work still open as a candidate")
         ));
     }
     if discarded > 0 {
         said.lost.push(format!(
-            "{} that Undo can't put back afterwards, named above.",
+            "{} that Undo can't put back afterwards.",
             has(discarded, "discarded files")
         ));
     }
     if unpushed > 0 {
-        said.kept.push(format!(
-            "{}, which stay on {}.",
-            has(unpushed, "commits not pushed"),
-            if unpushed == 1 {
-                "its branch"
-            } else {
-                "their branches"
-            }
-        ));
+        said.kept
+            .push(format!("{}.", has(unpushed, "commits that aren't pushed")));
     }
     if saved > 0 {
         said.kept.push(format!(
@@ -1205,9 +1203,9 @@ pub(super) fn stopped_agents(names: &[&str], working: usize) -> Option<String> {
 /// The sessions a deletion closes.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct ClosedSessions {
+    /// What closes, where a terminal does, whose program stops with it. Chats
+    /// alone lose nothing, and one at work is named among what stops.
     pub(super) closed: Option<String>,
-    /// Whether terminals are among them, whose programs stop with them.
-    pub(super) terminals: bool,
     /// The agents among them it stops in the middle of a turn.
     pub(super) stopped: Option<String>,
 }
@@ -1238,12 +1236,7 @@ impl Cagents {
 
     /// What a deletion closes: the sessions the daemon hosts there, and the
     /// chats and terminals this window shows there without one.
-    pub(super) fn deletion_sessions(
-        &self,
-        paths: &[&Path],
-        reviews: &[&Review],
-        place: &str,
-    ) -> ClosedSessions {
+    pub(super) fn deletion_sessions(&self, paths: &[&Path], reviews: &[&Review]) -> ClosedSessions {
         let mut sessions = self.worktree_card_sessions(paths);
         let mut working = HashSet::new();
         for session in reviews.iter().flat_map(|review| &review.sessions) {
@@ -1254,25 +1247,18 @@ impl Cagents {
         }
         let of = |kind| sessions.values().filter(|other| **other == kind).count();
         let (chats, terminals) = (of(SessionKind::Chat), of(SessionKind::Terminal));
-        let mut parts = Vec::new();
-        if terminals > 0 {
-            parts.push(count(terminals, "terminal", "terminals"));
-        }
-        if chats > 0 {
-            parts.push(count(chats, "chat", "chats"));
-        }
+        let closed = (terminals > 0).then(|| {
+            let mut parts = vec![count(terminals, "terminal", "terminals")];
+            if chats > 0 {
+                parts.push(count(chats, "chat", "chats"));
+            }
+            format!("This closes {}.", listed(parts))
+        });
         let names = self.open_card_titles(|card| {
-            let session = match &card.kind {
-                CardKind::Terminal(session) => session.id,
-                CardKind::Chat(session) => session.id,
-                _ => return false,
-            };
-            working.contains(&session)
+            project_ui::card_session(card).is_some_and(|(session, _)| working.contains(&session))
         });
         ClosedSessions {
-            closed: (!parts.is_empty())
-                .then(|| format!("This closes {} in {place}.", listed(parts))),
-            terminals: terminals > 0,
+            closed,
             stopped: stopped_agents(&names, working.len()),
         }
     }
@@ -1280,15 +1266,17 @@ impl Cagents {
 
 /// What a device from before reviews keeps and loses, which its check
 /// doesn't detail.
-pub(super) fn older_device_note(several: bool) -> String {
+pub(super) fn older_device_note(several: bool, telling: Telling) -> String {
     format!(
         "Ignored files such as .env will be lost. {} keeps a worktree with uncommitted changes \
-         or new files. Branches are kept, and terminals and chats in {} are closed.",
+         or new files. {}",
         project_ui::device_label(),
-        if several {
-            "these worktrees"
-        } else {
-            "this worktree"
+        match (several, telling) {
+            (true, _) => "Terminals and chats in these worktrees are closed.",
+            (false, Telling::Listed) => "Terminals and chats in this worktree are closed.",
+            (false, Telling::Alone { .. }) => {
+                "Its branch is kept, and terminals and chats in this worktree are closed."
+            }
         }
     )
 }
