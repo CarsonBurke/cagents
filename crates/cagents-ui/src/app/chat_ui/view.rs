@@ -1510,41 +1510,46 @@ pub(super) fn message_actions<'a>(
     )
 }
 
-/// Where the actions of the reader's own message go: before its bubble, or
-/// over the bubble's lower corner, clear of the chevron of one that `folds`.
-/// A step may follow the bubble closely.
+/// Where the actions of the reader's own message go: before its bubble, or in
+/// a narrow pane over the blank middle of the "Show more" line of one that
+/// `folds`, and above any other. A step may follow the bubble closely.
 fn prompt_actions(folds: bool) -> super::hover::Place {
-    super::hover::Place::Before {
+    use super::hover::{Otherwise, Place};
+    Place::Before {
         foot: step::GAP_S,
-        clear: if folds {
-            step::GAP_M + ROW_CHEVRON_ROOM
+        otherwise: if folds {
+            Otherwise::Corner(step::GAP_M + ROW_CHEVRON_ROOM)
         } else {
-            0.0
+            // The inspector toggle is above the end of a chat's first message.
+            Otherwise::Above(design::PRIMARY_CONTROL_SIZE + step::GAP_XS)
         },
     }
 }
+// Above a message that opens an exchange, the pill stays off what precedes it.
+const _: () = assert!(MESSAGE_ACTION_GAP + MESSAGE_ACTION_HEIGHT <= step::GAP_L);
 
 /// What the chevron at the end of a row takes, with the space around it.
 const ROW_CHEVRON_ROOM: f32 = 2.0 * step::GAP_S + design::COMPACT_ICON_SIZE as f32;
 
 /// [`message_actions`] for a row of the timeline, which has no room beneath
-/// it: at the end of its first line, before the chevron of one that
-/// `discloses`.
+/// it: at the end of its first line. The words of a row end before them, and
+/// those of one that `discloses` show in full once it is open, so there they
+/// stand before its chevron, which stays put.
 fn row_actions<'a>(
     row: Element<'a, Message>,
     actions: Element<'a, Message>,
     discloses: bool,
     pinned: bool,
 ) -> Element<'a, Message> {
-    let end = if discloses {
-        ROW_CHEVRON_ROOM
-    } else {
-        step::GAP_S
-    };
+    let actions = widget::container(action_pill(actions));
+    if !discloses {
+        let actions = actions.padding(iced::Padding::from([2.0, step::GAP_S]).left(step::GAP_XS));
+        return super::hover::over_end(row, actions, pinned);
+    }
     super::hover::over_pinned(
         row,
-        widget::container(action_pill(actions))
-            .padding(iced::Padding::from([2.0, end]).left(0.0))
+        actions
+            .padding(iced::Padding::from([2.0, ROW_CHEVRON_ROOM]).left(0.0))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End)
