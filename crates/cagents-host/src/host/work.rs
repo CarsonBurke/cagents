@@ -8,16 +8,19 @@
 //! it moved. A worktree whose files are not watched is polled only while
 //! something may be changing it, and read once when a window starts watching
 //! the board with its status long unread. A project whose bookkeeping cannot
-//! be watched at all is polled. A separate forge thread polls
-//! GitHub with bounded `gh` calls, so a slow forge delays no local scan.
-//! Requests assemble a board from the latest facts without spawning a
-//! process unless they ask for a fresh one. A publisher thread sends windows
-//! that watch the board each changed board as soon as a scan, poll, pin or
-//! session changes it. One more thread measures how much each branch would
-//! land, which a board doesn't wait for, and another reads what each session's
-//! conversation did to pull requests and branches, so a card can say who holds
-//! it. Where the person handed the work over, one more tells that session's
-//! agent of conflicts, failed checks and reviews that ask for changes.
+//! be watched at all is polled. What Git said of each worktree is written down,
+//! so that the next daemon's first scan reads only those that changed since.
+//!
+//! A separate forge thread polls GitHub with bounded `gh` calls, so a slow
+//! forge delays no local scan. Requests assemble a board from the latest facts
+//! without spawning a process unless they ask for a fresh one. A publisher
+//! thread sends windows that watch the board each changed board as soon as a
+//! scan, poll, pin or session changes it. One more thread measures how much
+//! each branch would land, which a board doesn't wait for, and another reads
+//! what each session's conversation did to pull requests and branches, so a
+//! card can say who holds it. Where the person handed the work over, one more
+//! tells that session's agent of conflicts, failed checks and reviews that ask
+//! for changes.
 mod board;
 mod census;
 mod conversations;
@@ -43,7 +46,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, Weak,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -61,7 +64,7 @@ use crate::{
     model::{ProjectId, ProjectKind, WorktreeId},
     repository::CancellationToken,
     terminal_ipc::ServerMessage,
-    work::{Board, Column, Forge, Item, Request, Response, Scope},
+    work::{Board, Column, Dirty, Forge, Item, Request, Response, Scope},
     workspace_model::ModelProject,
 };
 
@@ -108,6 +111,11 @@ const LIVE_SESSION: Duration = Duration::from_secs(2 * SESSION_SAMPLE.as_secs())
 const LIVE_EDIT: Duration = Duration::from_secs(2 * IDLE_POLL.as_secs());
 /// How often an agent's work in one worktree is written down.
 const SESSION_STAMP: Duration = Duration::from_secs(60);
+/// How often the statuses read since are written down. An update ends a daemon
+/// before it has written the last of them. The older ones still have the next
+/// daemon read those worktrees again, unless one that was clean was edited,
+/// which is why that is written down [at once](Shared::edited).
+const STATUS_STAMP: Duration = Duration::from_secs(60);
 /// Checkpoint an open checkout's forge activity in case the daemon exits
 /// before the scanner sees it close.
 const FORGE_ACTIVITY_STAMP: Duration = Duration::from_secs(60 * 60);
@@ -206,6 +214,9 @@ impl Signal {
 struct Job {
     repository: PathBuf,
     id: ProjectId,
+    /// Whether this daemon has not scanned the project yet.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    first: bool,
     previous: Option<Arc<scan::Local>>,
     change: git_watch::Change,
     full: bool,
@@ -301,6 +312,9 @@ struct Tracked {
     ordinal: u32,
     name: String,
     local: Option<Arc<scan::Local>>,
+    /// The statuses an earlier daemon read, until the first scan has compared
+    /// them with the checkouts.
+    kept: Option<Arc<scan::Local>>,
     scan_error: Option<String>,
     /// Scans handed to a worker, and the latest of them that completed. A
     /// fresh request waits for one that started after it asked.
@@ -315,8 +329,8 @@ struct Tracked {
     /// A request asked for this scan and waits on it.
     urgent: bool,
     last_scan: Option<Instant>,
-    /// When someone last came to look at the board, by the time [since
-    /// boot](since_boot), until every worktree that was stale then has been
+    /// When someone last came to look at the board, by the [steady
+    /// clock](steady_now), until every worktree that was stale then has been
     /// read.
     looked_at: Option<Duration>,
     /// When a scan that re-read every worktree last finished. Most scans
@@ -388,6 +402,7 @@ impl Tracked {
             ordinal,
             name,
             local: None,
+            kept: None,
             scan_error: None,
             scans_started: 0,
             scans: 0,
@@ -574,6 +589,29 @@ impl Tracked {
         }
     }
 
+    /// Takes over what an earlier daemon wrote down.
+    fn restore(&mut self, restored: Restored) {
+        if let Some((at, snapshot)) = restored.forge {
+            self.restore_snapshot(at, snapshot);
+        }
+        if !restored.statuses.is_empty() {
+            self.kept = Some(Arc::new(scan::Local::kept(restored.statuses)));
+            // So the first scan need not read every worktree.
+            self.full = false;
+        }
+    }
+
+    /// What the next scan starts from, and what may have changed since.
+    fn begin_scan(&mut self) -> (Option<Arc<scan::Local>>, git_watch::Change) {
+        let mut change = self.pending.take().unwrap_or_default();
+        if self.local.is_none() && self.kept.is_some() {
+            // Any of it may have changed while no daemon ran.
+            change.rescan = true;
+            return (self.kept.clone(), change);
+        }
+        (self.local.clone(), change)
+    }
+
     fn restore_snapshot(&mut self, synced_at_unix_ms: u64, snapshot: forge::Snapshot) {
         self.memory.seed_from_snapshot(&snapshot);
         self.memory.restore_merged(&snapshot);
@@ -649,6 +687,14 @@ fn full_change() -> git_watch::Change {
     }
 }
 
+/// What earlier daemons wrote down of one project.
+#[derive(Default)]
+struct Restored {
+    /// GitHub's listing, and when it was read.
+    forge: Option<(u64, forge::Snapshot)>,
+    statuses: Vec<store::Status>,
+}
+
 struct Shared {
     projects: BTreeMap<PathBuf, Tracked>,
     /// True once `refresh_projects` has loaded the open project list at least once.
@@ -661,6 +707,9 @@ struct Shared {
     sizes: Arc<sizes::Sizes>,
     /// Worktrees a live session runs in now, whose files are watched first.
     in_use: Arc<BTreeSet<PathBuf>>,
+    /// A worktree that was clean no longer is, and the statuses haven't been
+    /// written down since.
+    edited: bool,
     /// Resolved Linear tickets by reference: a linked issue's id or a branch
     /// name's identifier.
     tickets: BTreeMap<String, store::Ticket>,
@@ -684,14 +733,14 @@ impl Shared {
         repository: &Path,
         name: &str,
         ordinal: u32,
-        restored: Option<(u64, forge::Snapshot)>,
+        restored: Option<Restored>,
     ) -> &mut Tracked {
         use std::collections::btree_map::Entry;
 
         let create = || {
             let mut tracked = Tracked::new(name.to_owned(), ordinal, self.listings.clone());
-            if let Some((at, snapshot)) = restored {
-                tracked.restore_snapshot(at, snapshot);
+            if let Some(restored) = restored {
+                tracked.restore(restored);
             }
             tracked
         };
@@ -893,12 +942,14 @@ impl Shared {
 
     /// Adds the next worktrees that were stale when someone came to look to
     /// each project's pending change, and says whether there were any. As in
-    /// [`queue_polls`](Self::queue_polls), a project still scanning waits.
+    /// [`queue_polls`](Self::queue_polls), a project still scanning waits, and
+    /// so does one whose first scan is to come: it may go by statuses that are
+    /// stale.
     fn queue_stale(&mut self) -> bool {
         let stale = self
             .projects
             .iter()
-            .filter(|(_, tracked)| !tracked.scanning)
+            .filter(|(_, tracked)| !tracked.scanning && tracked.local.is_some())
             .filter_map(|(repository, tracked)| {
                 Some((repository.clone(), self.stale(tracked, tracked.looked_at?)))
             })
@@ -1143,6 +1194,7 @@ pub(super) fn try_out(path: &Path) -> Result<(), String> {
     store.pins()?;
     store.session_activity()?;
     store.tickets()?;
+    store.statuses(Path::new("/try-out/1"))?;
     Ok(())
 }
 
@@ -1172,6 +1224,18 @@ pub(super) fn try_writing(path: &Path) -> Result<(), String> {
         for repository in &repositories {
             // Only its age ever deletes this one.
             store.save_forge_snapshot(repository, at, "{}")?;
+            let status = store::Status {
+                worktree: repository.join("worktree"),
+                asked_at_unix_ms: at,
+                evidence: at,
+                branch: Some("try-out".into()),
+                head: None,
+                dirty: Dirty::default(),
+            };
+            store.keep_statuses(repository, std::slice::from_ref(&status), &[], false)?;
+            if store.statuses(repository)? != [status] {
+                return Err("a status isn't kept".into());
+            }
         }
         store.record_session_activity(&repositories.clone().map(|path| (path, at)), 0)?;
         let (pinned, named, active) = (store.pins()?, store.tickets()?, store.session_activity()?);
@@ -1193,6 +1257,9 @@ pub(super) fn try_writing(path: &Path) -> Result<(), String> {
     }
     for reference in tickets {
         store.forget_ticket(reference)?;
+    }
+    for repository in &repositories {
+        store.keep_statuses(repository, &[], &[], true)?;
     }
     // Everything older than what was recorded above.
     store.record_session_activity(&[], 3)
@@ -1391,6 +1458,16 @@ fn now_unix_ms() -> u64 {
 /// None passed where it can't be read.
 fn since_boot() -> Duration {
     crate::process::clock::since_boot().unwrap_or_default()
+}
+
+/// The time since the Unix epoch, for ages that go on from one daemon to the
+/// next. It counts sleep, and setting the computer's clock doesn't move it
+/// while the daemon runs.
+fn steady_now() -> Duration {
+    static STARTED: OnceLock<(Duration, Duration)> = OnceLock::new();
+    let boot = since_boot();
+    let (at, started) = *STARTED.get_or_init(|| (Duration::from_millis(now_unix_ms()), boot));
+    at + boot.saturating_sub(started)
 }
 
 /// The longest a rate limit may pause a project's polls. GitHub's primary
@@ -1673,6 +1750,7 @@ impl Handle {
             session_activity: HashMap::new(),
             sizes: Arc::default(),
             in_use: Arc::default(),
+            edited: false,
             tickets: BTreeMap::new(),
             linear_unavailable: None,
             refresh_tickets: false,
@@ -1728,29 +1806,32 @@ impl Handle {
             .ok()
     }
 
-    fn restore_snapshots<'a>(
-        &self,
-        missing: &[&'a Path],
-    ) -> BTreeMap<&'a Path, (u64, forge::Snapshot)> {
+    /// What the store has of each project in `missing`.
+    fn restore<'a>(&self, missing: &[&'a Path]) -> BTreeMap<&'a Path, Restored> {
         let rows = self
             .store(|store| {
                 Ok(missing
                     .iter()
-                    .filter_map(|&repository| match store.forge_snapshot(repository) {
-                        Ok(row) => row.map(|row| (repository, row)),
-                        Err(error) => {
+                    .map(|&repository| {
+                        let snapshot = store.forge_snapshot(repository).unwrap_or_else(|error| {
                             tracing::warn!(%error, "the Work board forge snapshot could not be read");
                             None
-                        }
+                        });
+                        let statuses = store.statuses(repository).unwrap_or_else(|error| {
+                            tracing::warn!(%error, "the Work board statuses could not be read");
+                            Vec::new()
+                        });
+                        (repository, snapshot, statuses)
                     })
                     .collect::<Vec<_>>())
             })
             .unwrap_or_default();
         rows.into_iter()
-            .filter_map(|(repository, (at, snapshot))| {
+            .map(|(repository, snapshot, statuses)| {
                 // A listing written in an older format is polled again.
-                let snapshot = serde_json::from_str(&snapshot).ok()?;
-                Some((repository, (at, snapshot)))
+                let forge = snapshot
+                    .and_then(|(at, snapshot)| Some((at, serde_json::from_str(&snapshot).ok()?)));
+                (repository, Restored { forge, statuses })
             })
             .collect()
     }
@@ -1891,15 +1972,15 @@ impl Handle {
                 let mut restored = BTreeMap::new();
                 if !missing.is_empty() {
                     drop(shared);
-                    restored = self.restore_snapshots(&missing);
+                    restored = self.restore(&missing);
                     shared = self.shared();
                     if self.project_generation() != before {
                         continue;
                     }
                     self.0.scanner.notify();
                 }
-                // Install a snapshot only when creating a project. Another
-                // request may already have tracked it while we read the store.
+                // Restore only when creating a project. Another request may
+                // already have tracked it while we read the store.
                 for project in &selected {
                     shared.track(
                         &project.repository,
@@ -2177,7 +2258,7 @@ impl Handle {
             let mut shared = self.shared();
             shared.set_watching(true);
             shared.retry_failed_polls();
-            shared.read_stale(since_boot())
+            shared.read_stale(steady_now())
         };
         if stale {
             self.0.scanner.notify();
@@ -2416,7 +2497,7 @@ impl Handle {
                 let common = git_directory(&job.repository)?;
                 crate::worktree_cleanup::recover(&common);
                 #[cfg(target_os = "linux")]
-                self.0.dead_locks.clear(&common, job.previous.is_none());
+                self.0.dead_locks.clear(&common, job.first);
                 scan::scan(scan::Input {
                     id: job.id,
                     repository: &job.repository,
@@ -2442,6 +2523,10 @@ impl Handle {
     /// Makes a scan's result the project's, then forgets the pins of cards it
     /// proves gone once Git and the forge both answered.
     fn publish(&self, job: Job, result: Result<scan::Local, String>) {
+        let edited = match (&job.previous, &result) {
+            (Some(before), Ok(local)) => local.edited_since(before),
+            _ => false,
+        };
         let mut shared = self.shared();
         // A project closed, or closed and reopened, while it was scanned.
         let Some(tracked) = shared
@@ -2472,6 +2557,7 @@ impl Handle {
                     tracing::warn!(%error, project = %tracked.name, "the Work board could not plan which files to watch");
                 }
                 tracked.local = Some(Arc::new(local));
+                tracked.kept = None;
                 if job.change.directories {
                     tracked.directories_scan = job.sequence;
                 }
@@ -2496,6 +2582,7 @@ impl Handle {
                 tracked.forge,
                 Forge::Synced { error: None, .. } | Forge::NotGitHub
             );
+        shared.edited |= edited;
         let tracked = &shared.projects[&job.repository];
         let stale = if settled {
             shared
@@ -2564,6 +2651,7 @@ impl Handle {
             // thousands of files costs one pass per floor, not one per batch.
             std::thread::sleep(TICK_FLOOR.saturating_sub(started.elapsed()));
         }
+        scanner.keep_statuses(self);
     }
 
     fn forge_loop(&self) {
@@ -2879,6 +2967,17 @@ struct Scanner {
     settings_checked: Option<Instant>,
     project_generation: u64,
     project_retry: Option<Instant>,
+    /// The statuses the store has, and when they were last brought up to date.
+    kept: HashMap<ProjectId, KeptStatuses>,
+    kept_at: Option<Instant>,
+}
+
+/// Which statuses of one project have been written down.
+struct KeptStatuses {
+    /// The scan they are from.
+    scan: u64,
+    /// When each was asked for.
+    asked_at: HashMap<PathBuf, Duration>,
 }
 
 struct ConfiguredWatch {
@@ -2928,6 +3027,9 @@ impl Scanner {
             self.sampled = Some(now);
             self.sample(handle, host);
         }
+        if self.owes_statuses(handle) {
+            self.keep_statuses(handle);
+        }
         self.dispatch(handle);
         self.configure(handle);
         self.next(handle)
@@ -2973,7 +3075,8 @@ impl Scanner {
                     .chain(closed.iter().map(PathBuf::as_path)),
                 now_unix_ms(),
             )?;
-            store.prune_forge_snapshots(active.iter().map(PathBuf::as_path))
+            store.prune_forge_snapshots(active.iter().map(PathBuf::as_path))?;
+            store.prune_statuses(active.iter().map(PathBuf::as_path))
         });
         // A request may already have adopted a new name or project. The
         // committed change still needs to reach the board and conversations.
@@ -3017,7 +3120,8 @@ impl Scanner {
                 change.coverage = None;
                 change.error = None;
                 // The first registration names every worktree, but the first
-                // scan has read them. An edit in one whose files the plan
+                // scan has read them, or compared them with an earlier
+                // daemon's read. An edit in one whose files the plan
                 // doesn't ask to watch goes unseen a moment later too, so
                 // only a moved index, `HEAD` or configuration, which the
                 // rescan compares, is worth reading it again for.
@@ -3120,6 +3224,64 @@ impl Scanner {
         }
     }
 
+    /// Whether the statuses are to be written down now.
+    fn owes_statuses(&self, handle: &Handle) -> bool {
+        self.kept_at
+            .is_none_or(|kept| kept.elapsed() >= STATUS_STAMP)
+            || handle.shared().edited
+    }
+
+    /// Writes down the statuses read since this last did, for the next daemon.
+    fn keep_statuses(&mut self, handle: &Handle) {
+        self.kept_at = Some(Instant::now());
+        let mut shared = handle.shared();
+        shared.edited = false;
+        let scanned = shared
+            .projects
+            .iter()
+            .filter_map(|(repository, tracked)| {
+                let local = tracked.local.clone()?;
+                Some((repository.clone(), tracked.id, tracked.scans, local))
+            })
+            .collect::<Vec<_>>();
+        drop(shared);
+        self.kept
+            .retain(|id, _| scanned.iter().any(|(_, project, ..)| project == id));
+        for (repository, id, scan, local) in scanned {
+            let before = self.kept.get(&id);
+            if before.is_some_and(|before| before.scan == scan) {
+                continue;
+            }
+            let mut asked_at = HashMap::with_capacity(local.worktrees.len());
+            let mut read = Vec::new();
+            for worktree in &local.worktrees {
+                let kept = before.and_then(|before| before.asked_at.get(&worktree.path));
+                if kept != Some(&worktree.status_asked_at) {
+                    let Some(status) = local.status(worktree) else {
+                        continue;
+                    };
+                    read.push(status);
+                }
+                asked_at.insert(worktree.path.clone(), worktree.status_asked_at);
+            }
+            let gone = before
+                .iter()
+                .flat_map(|before| before.asked_at.keys())
+                .filter(|worktree| !asked_at.contains_key(*worktree))
+                .cloned()
+                .collect::<Vec<_>>();
+            // An earlier daemon may have kept some that this one never saw.
+            let all = before.is_none();
+            let saved = (!all && read.is_empty() && gone.is_empty())
+                || handle
+                    .store(|store| store.keep_statuses(&repository, &read, &gone, all))
+                    .is_some();
+            if saved {
+                self.kept.insert(id, KeptStatuses { scan, asked_at });
+            }
+        }
+    }
+
     /// Hands due scans to the workers. A project already scanning keeps its
     /// changes pending for the next one.
     fn dispatch(&mut self, handle: &Handle) {
@@ -3143,11 +3305,13 @@ impl Scanner {
                     tracked.scanning = true;
                     tracked.urgent = false;
                     tracked.scans_started += 1;
+                    let (previous, change) = tracked.begin_scan();
                     Job {
                         repository: repository.clone(),
                         id: tracked.id,
-                        previous: tracked.local.clone(),
-                        change: tracked.pending.take().unwrap_or_default(),
+                        first: tracked.local.is_none(),
+                        previous,
+                        change,
                         full: std::mem::take(&mut tracked.full),
                         in_use: in_use.clone(),
                         hints: tracked.hints.clone(),
@@ -3253,6 +3417,8 @@ impl Scanner {
     }
 }
 
+#[cfg(test)]
+mod restart_tests;
 #[cfg(test)]
 mod sample_tests;
 #[cfg(test)]

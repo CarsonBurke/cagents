@@ -22,12 +22,16 @@
 # board, as a window coming into view does: it counts what the daemon reads
 # again for that, and how long a commit made meanwhile in an Active worktree
 # takes to reach them. Status is read again for that once it is 2 minutes old,
-# so let SECONDS be more than 120. Last, 2 minutes later, a worktree nobody
-# works in is removed, which takes a directory the daemon watches away, and it
-# counts the same again. For that the daemon reads every worktree made or
-# changed in the last three hours, here all of them. To see a board of older
-# ones, let its clock run HOURS (default 0) ahead: 4 will do. The fixture's
-# processes, setup commits included, read no Git configuration outside it.
+# so let SECONDS be more than 120. 2 minutes later a worktree nobody works in is
+# removed, which takes a directory the daemon watches away, and it counts the
+# same again. For that the daemon reads every worktree made or changed in the
+# last three hours, here all of them. To see a board of older ones, let its
+# clock run HOURS (default 0) ahead: 4 will do. For someone looking, the status
+# of most of those worktrees then stays fresh for 12 minutes rather than 2.
+# Last, the daemon is stopped and started again: it reports how soon someone
+# looking has the whole board back, and what the new daemon reads.
+# The fixture's processes, setup commits included, read no Git configuration
+# outside it.
 set -euo pipefail
 
 if [ "${CAGENTS_AGENT_AUTHORITY+x}" ]; then
@@ -35,7 +39,7 @@ if [ "${CAGENTS_AGENT_AUTHORITY+x}" ]; then
     exit 77
 fi
 if [ $# -lt 1 ] || [ $# -gt 6 ]; then
-    sed -n '2,30p' "$0" >&2
+    sed -n '2,34p' "$0" >&2
     exit 2
 fi
 bin=$(realpath "$1")
@@ -143,22 +147,18 @@ if command -v systemd-run >/dev/null && systemd-run --user --scope --quiet true 
 else
     "${fixture_command[@]}" "$bin/cagents" project open "$project" >/dev/null
 fi
-daemon=$(fixture_processes | while read -r pid; do
-    if [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = cagentsd ]; then echo "$pid"; fi
-done | head -n 1)
-[ -n "$daemon" ] || { printf '%s\n' 'The fixture daemon is not running' >&2; exit 1; }
 printf 'worktrees=%s active=%s content_directories=%s\n' \
     "$worktrees" "$active" "$directories"
 # Who looks at the board below: a phone this daemon was told to let follow it.
 ssh-keygen -q -t ed25519 -N '' -C fixture -f "$root/phone"
 phone=$(ssh-keygen -lf "$root/phone.pub" | cut -d' ' -f2)
 "${fixture_command[@]}" "$bin/cagents" mobile allow "$phone" --follow-only >/dev/null
-"${fixture_command[@]}" /usr/bin/python3 -I - "$daemon" "$seconds" "$((worktrees + 1))" \
+"${fixture_command[@]}" /usr/bin/python3 -I - "$seconds" "$((worktrees + 1))" \
     "$root/trace" "$bin/cagents" "$phone" "$project" "$active" <<'EOF'
 import collections, glob, json, os, queue, subprocess, sys, threading, time
 
-daemon, seconds, checkouts, trace = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
-cagents, phone, project, active = *sys.argv[5:8], int(sys.argv[8])
+seconds, checkouts, trace = float(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+cagents, phone, project, active = *sys.argv[4:7], int(sys.argv[7])
 ticks = os.sysconf("SC_CLK_TCK")
 # Watch planning's own commands: a worktree's Git paths and its index.
 PLAN = {"rev-parse", "ls-files"}
@@ -167,6 +167,22 @@ PLAN = {"rev-parse", "ls-files"}
 known = {}
 others = collections.Counter()
 seen = set()
+
+
+def running():
+    """The process of the fixture's daemon."""
+    ours = f"XDG_RUNTIME_DIR={os.environ['XDG_RUNTIME_DIR']}".encode()
+    for process in glob.glob("/proc/[0-9]*"):
+        try:
+            with open(f"{process}/comm") as name, open(f"{process}/environ", "rb") as variables:
+                if name.read().strip() == "cagentsd" and ours in variables.read().split(b"\0"):
+                    return os.path.basename(process)
+        except OSError:
+            pass
+    sys.exit("The fixture daemon is not running")
+
+
+daemon = running()
 
 
 def times():
@@ -443,8 +459,7 @@ def reads_for(label, watcher, act, branch):
     second later on `branch`, unless it is None, takes to reach the board: the
     event must not wait for every read. Returns when the last status was read."""
     collect()
-    before = set(known)
-    own, children = times()
+    before = set(known), *times()
     acted = time.time()
     act()
     time.sleep(1)
@@ -456,6 +471,13 @@ def reads_for(label, watcher, act, branch):
         arrived = watcher.until(lambda line: line.get("event") == "work" and uncommitted(line, branch) == 0)
         print(f"{label}: a commit reached the board after "
               + (f"{time.time() - committed:.2f} s" if arrived else "more than 300 s"))
+    return settled(label, acted, *before)
+
+
+def settled(label, acted, before, own, children):
+    """Reports what the daemon has run since it had run `before` and used the CPU
+    time `own` and `children`, once it runs no more. Returns when it read the
+    last status."""
     while True:
         time.sleep(1)
         collect()
@@ -491,5 +513,22 @@ if idle > active:
     reads_for("removal", watcher,
               lambda: git("-C", project, "worktree", "remove", "--force", f"{project}/.worktrees/w{idle}"),
               "w2" if active > 1 else None)
+
+# Who comes back sees the board as it was.
+shown = len(watcher.latest()["data"]["items"])
+watcher.bridge.stdin.close()
+subprocess.run([cagents, "--no-start", "daemon", "stop"], check=True, stdout=subprocess.DEVNULL)
+collect()
+before = set(known)
+started = time.time()
+subprocess.run([cagents, "daemon", "start"], check=True, stdout=subprocess.DEVNULL)
+daemon = running()
+watcher = Watcher()
+items = len(watcher.watch()["data"]["items"])
+print(f"restart: first board after {time.time() - started:.2f} s, {items} of {shown} items")
+if items < shown:
+    whole = watcher.until(lambda line: line.get("event") == "work" and len(line["data"]["items"]) >= shown)
+    print(f"restart: {'whole' if whole else 'not the whole'} board after {time.time() - started:.2f} s")
+settled("restart", started, before, 0, 0)
 watcher.bridge.stdin.close()
 EOF

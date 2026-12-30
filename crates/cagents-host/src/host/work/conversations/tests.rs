@@ -3044,8 +3044,12 @@ fn a_changed_poll_publishes_while_the_store_is_busy_and_rechecks_the_checkout() 
     let json = serde_json::to_string(snapshot.as_ref()).unwrap();
     store.save_forge_snapshot(&repository, 1, &json).unwrap();
     let work = Handle::load(std::sync::Weak::new(), Some(store), 7);
+    let restored = || super::super::Restored {
+        forge: Some((1, (*snapshot).clone())),
+        ..Default::default()
+    };
     work.shared()
-        .track(&repository, "repo", 0, Some((1, (*snapshot).clone())))
+        .track(&repository, "repo", 0, Some(restored()))
         .local = Some(Arc::default());
     let mut changed = (*snapshot).clone();
     changed.pull_requests.clear();
@@ -3077,7 +3081,7 @@ fn a_changed_poll_publishes_while_the_store_is_busy_and_rechecks_the_checkout() 
                     .pull_requests
                     .is_empty()
             );
-            shared.track(repository, "repo", 1, Some((1, (*snapshot).clone())));
+            shared.track(repository, "repo", 1, Some(restored()));
             reopened.send(()).unwrap();
         });
         let result = done.recv_timeout(Duration::from_secs(5));
@@ -3238,6 +3242,7 @@ fn a_project_whose_git_directory_is_gone_for_a_while_keeps_what_is_known_of_it()
         let job = Job {
             repository: folder.clone(),
             id,
+            first: true,
             previous: None,
             change: Default::default(),
             full: true,

@@ -111,7 +111,7 @@ impl Watcher for WatchFixture {
     }
 }
 
-fn git(root: &Path, arguments: &[&str]) -> String {
+pub(super) fn git(root: &Path, arguments: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -132,7 +132,7 @@ fn fixture_handle() -> Handle {
     Handle::idle(Weak::new())
 }
 
-fn wait_until(timeout_message: &str, mut ready: impl FnMut() -> bool) {
+pub(super) fn wait_until(timeout_message: &str, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !ready() {
         assert!(Instant::now() < deadline, "{timeout_message}");
@@ -140,7 +140,7 @@ fn wait_until(timeout_message: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-fn complete_scan(scanner: &mut Scanner, handle: &Handle) {
+pub(super) fn complete_scan(scanner: &mut Scanner, handle: &Handle) {
     complete_scan_at(scanner, handle, now_unix_ms());
 }
 
@@ -267,8 +267,8 @@ fn the_first_registration_rereads_only_worktrees_that_may_have_moved_since_the_s
 
     // The board reads what it can't have seen once someone looks at it, and
     // not what it has only just read.
-    assert!(!handle.shared().read_stale(since_boot()));
-    assert!(handle.shared().read_stale(since_boot() + STALE_SOONEST));
+    assert!(!handle.shared().read_stale(steady_now()));
+    assert!(handle.shared().read_stale(steady_now() + STALE_SOONEST));
     rescan(&mut scanner);
     assert_eq!(dirty(&read(&idle)), 1);
 }
@@ -983,7 +983,7 @@ fn a_worktree_made_while_another_cannot_be_planned_is_polled() {
             .worktrees
             .contains(&made)
     );
-    assert!(shared.read_stale(since_boot() + STALE_SOONEST));
+    assert!(shared.read_stale(steady_now() + STALE_SOONEST));
     assert_eq!(
         shared.projects[&repository]
             .pending

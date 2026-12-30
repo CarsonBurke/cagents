@@ -258,7 +258,7 @@ fn work_settings_snapshot_follows_replacement_and_deletion() {
     assert!(preference.cached.is_none());
 }
 
-fn test_project(repository: &str) -> ModelProject {
+pub(super) fn test_project(repository: &str) -> ModelProject {
     ModelProject {
         repository: repository.into(),
         name: "repo".into(),
@@ -305,6 +305,7 @@ fn scan_fully(handle: &Handle, repository: &Path) {
         Job {
             repository: repository.to_owned(),
             id: tracked.id,
+            first: tracked.local.is_none(),
             previous: tracked.local.clone(),
             change: full_change(),
             full: true,
@@ -1264,12 +1265,12 @@ fn polled_worktree(path: &str, read: Instant, modified: Option<u64>) -> scan::Wo
         link: None,
         error: None,
         status_read_at: Some(read),
-        status_asked_at: since_boot(),
+        status_asked_at: steady_now(),
     }
 }
 
-/// One whose status was last asked for at `asked`, by the time since boot. By
-/// the clock that stops while the computer sleeps, that was only just now.
+/// One whose status was last asked for at `asked`, by the steady clock. By the
+/// one that stops while the computer sleeps, that was only just now.
 fn asked_worktree(path: &str, asked: Duration, modified: Option<u64>) -> scan::Worktree {
     scan::Worktree {
         status_asked_at: asked,
@@ -1441,7 +1442,7 @@ fn an_unwatched_worktree_polls_only_while_something_may_change_it() {
 fn a_window_watching_the_board_reads_long_unread_worktrees_once() {
     let handle = polling_handle();
     let mut shared = handle.shared();
-    let start = since_boot();
+    let start = steady_now();
     let long_unread = asked_worktree("/repo/long-unread", start, None);
     let recent = asked_worktree("/repo/recent", start + STALE_SOONEST, None);
     let watched = asked_worktree("/repo/watched", start, None);
@@ -1466,7 +1467,7 @@ fn a_window_watching_the_board_reads_long_unread_worktrees_once() {
 fn someone_looking_while_a_watch_is_restored_has_stale_worktrees_read() {
     let handle = polling_handle();
     let mut shared = handle.shared();
-    let start = since_boot();
+    let start = steady_now();
     let stale = asked_worktree("/repo/stale", start, None);
     let recent = asked_worktree("/repo/recent", start + STALE_SOONEST, None);
     track_polled(&mut shared, vec![stale.clone(), recent], Instant::now()).watched_until =
@@ -1486,7 +1487,7 @@ fn a_worktree_left_alone_is_read_again_less_often_when_someone_looks() {
     const HOUR: Duration = Duration::from_secs(60 * 60);
     let handle = polling_handle();
     let mut shared = handle.shared();
-    let start = since_boot();
+    let start = steady_now();
     let ago = |time: Duration| Some(now_unix_ms() - u64::try_from(time.as_millis()).unwrap());
     let day = 24 * HOUR;
     let edited = asked_worktree("/repo/edited", start, ago(day));
@@ -1532,7 +1533,7 @@ fn a_worktree_left_alone_is_read_again_less_often_when_someone_looks() {
 #[test]
 fn someone_looking_has_stale_worktrees_read_a_few_at_a_time_until_they_leave() {
     let handle = polling_handle();
-    let start = since_boot();
+    let start = steady_now();
     // Each last edited a minute before the one after it in the list, and none
     // so lately that it is polled.
     let count = 3 * STALE_READS;
@@ -1612,7 +1613,7 @@ fn someone_looking_has_stale_worktrees_read_a_few_at_a_time_until_they_leave() {
 fn a_stale_worktree_that_cannot_be_read_is_tried_once_for_someone_who_looks() {
     let handle = polling_handle();
     let mut shared = handle.shared();
-    let start = since_boot();
+    let start = steady_now();
     let broken = asked_worktree("/repo/broken", start, None);
     track_polled(&mut shared, vec![broken.clone()], Instant::now()).unwatched =
         Some(BTreeSet::from([broken.id]));
@@ -1637,7 +1638,7 @@ fn a_stale_worktree_that_cannot_be_read_is_tried_once_for_someone_who_looks() {
 fn a_project_scanning_when_someone_looks_reads_its_stale_worktrees_after() {
     let handle = polling_handle();
     let mut shared = handle.shared();
-    let start = since_boot();
+    let start = steady_now();
     let stale = asked_worktree("/repo/stale", start, None);
     let tracked = track_polled(&mut shared, vec![stale.clone()], Instant::now());
     tracked.unwatched = Some(BTreeSet::from([stale.id]));
@@ -1788,6 +1789,7 @@ fn pre_fetch_in_flight_full_scan_does_not_mark_last_full_scan_fresh() {
     let job = |sequence| Job {
         repository: repository.clone(),
         id,
+        first: true,
         previous: None,
         change: git_watch::Change::default(),
         full: true,

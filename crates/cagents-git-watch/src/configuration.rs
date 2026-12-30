@@ -68,7 +68,7 @@ impl Parsed {
 
 /// The settings that can change what status says in a checkout of one branch:
 /// those all worktrees share, and that branch's own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Bearing {
     shared: u64,
     branch: Option<u64>,
