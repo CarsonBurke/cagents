@@ -401,9 +401,11 @@ fn hash_value<T: Hash + ?Sized>(value: &T) -> u64 {
 }
 
 impl Runtime {
-    /// Nothing has been said here yet, and nothing has gone wrong.
-    pub(super) fn nothing_said(&self) -> bool {
+    /// Nothing has been said here yet, and nothing has gone wrong. A request
+    /// may stand for the only step so far, and is something said.
+    pub(in crate::app::chat_ui) fn nothing_said(&self) -> bool {
         self.turns.is_empty()
+            && self.snapshot.requests.is_empty()
             && self.local_prompt().is_none()
             && !self.closed_elsewhere
             && !self.failure_ui.incidents.iter().any(unanchored_incident)
