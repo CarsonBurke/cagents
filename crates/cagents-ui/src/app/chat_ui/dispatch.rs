@@ -1345,9 +1345,11 @@ impl Cagents {
             }
             Action::ReopeningReady(target, ready) => {
                 let result = ready.0.lock().ok().and_then(|mut ready| ready.take());
-                return result.map_or_else(Task::none, |result| {
+                let task = result.map_or_else(Task::none, |result| {
                     self.finish_reopening_chat(target, result)
                 });
+                self.advance_start_line();
+                return task;
             }
             Action::Ready(target, ready) => {
                 let task = self.handle_chat_ready(target, ready);

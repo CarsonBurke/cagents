@@ -65,7 +65,8 @@ const DELAYS: [Duration; 5] = [
 /// again or the computer waking asks at once.
 const WHILE_AWAY: Duration = Duration::from_secs(60);
 /// How many conversations attach at once. A restarted daemon may start a
-/// provider for each, and a window can hold many more than it shows.
+/// provider for each, and a window can hold many more than it shows. The ones
+/// in view go even when others hold every place.
 const CONCURRENT: usize = 4;
 /// How long a restored connection has to hold before losing it again starts
 /// the delays over. A connection that drops sooner continues where they
@@ -958,7 +959,7 @@ impl Cagents {
         // attach to it, however often it asks. The daemon's banner says what
         // to do, and the daemon that answers after it is asked again.
         let mut tasks = Vec::new();
-        for (_, _, card) in due {
+        for (hidden, _, card) in due {
             let incompatible = self.card_service_incompatible(card);
             let session = match self.reattach_readiness(card) {
                 Readiness::Now(session) if !incompatible => session,
@@ -980,7 +981,9 @@ impl Cagents {
                     continue;
                 }
             };
-            if attaching >= CONCURRENT {
+            // Those that lost their connection a moment earlier may hold every
+            // place only to stand in the line behind the ones on screen.
+            if hidden && attaching >= CONCURRENT {
                 continue;
             }
             let coming_up = self
@@ -3111,15 +3114,13 @@ pub(super) mod tests {
         assert_eq!(schedule(&app, beyond), before[2]);
     }
 
-    /// A window can hold far more conversations than a daemon should be
-    /// asked to attach at once, and the ones on screen go first.
-    #[test]
-    fn attempts_are_bounded_in_number_and_start_with_the_visible_chats() {
+    /// A window too narrow for the chats it holds, looking at the last ones:
+    /// all of them, and the ones in view.
+    fn narrow_window() -> (Cagents, Vec<CardId>, Vec<CardId>) {
         let mut app = test_app();
         let cards = (0..CONCURRENT + 4)
             .map(|_| live_chat(&mut app, Some("thread")))
             .collect::<Vec<_>>();
-        // A window too narrow for all of them, looking at the last ones.
         let narrow = app.workspace.resize_viewport(900.0);
         drop(app.apply_viewport(narrow, false, DurableChange::None));
         let end = app.workspace.native_scroll(f32::MAX, 900.0);
@@ -3135,6 +3136,43 @@ pub(super) mod tests {
             visible.len(),
             cards.len()
         );
+        (app, cards, visible)
+    }
+
+    /// Chats notice moments apart that their link went, so hidden ones can take
+    /// every place first. They may then wait for the ones on screen, which must
+    /// not wait for them.
+    #[test]
+    fn a_visible_chat_attaches_even_when_hidden_ones_hold_every_place() {
+        let (mut app, cards, visible) = narrow_window();
+        let lost = Instant::now() - DELAYS[0];
+        let due = lost + DELAYS[0];
+        let hidden = cards.iter().filter(|card| !visible.contains(card));
+        let (first, later) = hidden
+            .copied()
+            .enumerate()
+            .partition::<Vec<_>, _>(|(place, _)| *place < CONCURRENT);
+        for (_, card) in &first {
+            lose(&mut app, *card, lost);
+        }
+        drop(app.pump_reattach(due));
+        assert!(first.iter().all(|(_, card)| attempt(&app, *card).is_some()));
+
+        for card in later.iter().map(|(_, card)| card).chain(&visible) {
+            lose(&mut app, *card, lost);
+        }
+        drop(app.pump_reattach(due));
+        for card in &visible {
+            assert!(attempt(&app, *card).is_some(), "it takes no place");
+        }
+        assert!(later.iter().all(|(_, card)| attempt(&app, *card).is_none()));
+    }
+
+    /// A window can hold far more conversations than a daemon should be
+    /// asked to attach at once, and the ones on screen go first.
+    #[test]
+    fn attempts_are_bounded_in_number_and_start_with_the_visible_chats() {
+        let (mut app, cards, visible) = narrow_window();
         let lost = Instant::now() - DELAYS[0];
         for card in &cards {
             lose(&mut app, *card, lost);

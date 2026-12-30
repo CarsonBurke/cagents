@@ -4400,11 +4400,9 @@ impl Cagents {
         let initially_visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
         self.chat_ui.deferred_pane_resumes.remove(&card);
         self.chat_ui.completed_queues.remove(&card);
-        let (behind, turn) = if shared_attachment.is_some() {
-            (None, None)
-        } else {
-            self.line_up_chat(card, &session, intent).unzip()
-        };
+        let (behind, turn) = self
+            .line_up_chat(card, &session, intent, shared_attachment.as_ref())
+            .unzip();
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
             card,
@@ -4432,9 +4430,7 @@ impl Cagents {
                 None => (None, false),
                 Some(turn) => match turn.come().await {
                     start_line::Come::Slot(slot) => (Some(slot), false),
-                    start_line::Come::LetThrough(because) => {
-                        (None, because == start_line::Because::Shown)
-                    }
+                    start_line::Come::Shown => (None, true),
                     start_line::Come::GivenUp => {
                         let failure = chat::StartFailure::retry(start_line::GIVEN_UP);
                         let ready = Ready(Arc::new(Mutex::new(Some(Err(failure)))));
