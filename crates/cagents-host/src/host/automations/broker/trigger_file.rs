@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use super::{
     Checks, CommandTrigger, CommandTriggerKey, CommandTriggers, Held, TriggerCommand, TriggerId,
-    TriggerOutput,
+    TriggerOutput, TriggerTime,
 };
 
 pub(super) const NAME: &str = "automation-triggers.json";
@@ -32,9 +32,9 @@ pub(super) struct TriggerFile {
 }
 
 impl TriggerFile {
-    pub(super) fn open(path: PathBuf, now: Instant, now_ms: u64) -> (Self, CommandTriggers) {
+    pub(super) fn open(path: PathBuf, now: TriggerTime, now_ms: u64) -> (Self, CommandTriggers) {
         let read = read_or_set_aside(&path, now, now_ms);
-        let unread = read.is_err().then(|| now + KEEP_TRYING);
+        let unread = read.is_err().then(|| now.awake + KEEP_TRYING);
         let triggers = read.unwrap_or_else(|error| {
             tracing::warn!(%error, "cannot read when bots' trigger commands last ran");
             CommandTriggers::new()
@@ -85,7 +85,11 @@ fn millis(time: Duration) -> u64 {
     u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 
-pub(super) fn encode(triggers: &CommandTriggers, now: Instant, now_ms: u64) -> io::Result<Vec<u8>> {
+pub(super) fn encode(
+    triggers: &CommandTriggers,
+    now: TriggerTime,
+    now_ms: u64,
+) -> io::Result<Vec<u8>> {
     let triggers = triggers
         .iter()
         .map(|(&(bot, execution_revision, id), trigger)| SavedTrigger {
@@ -95,7 +99,7 @@ pub(super) fn encode(triggers: &CommandTriggers, now: Instant, now_ms: u64) -> i
             wait_ms: if trigger.checking {
                 0
             } else {
-                millis(trigger.due.saturating_duration_since(now))
+                millis(trigger.due.since(now))
             },
             checks: trigger.checks.clone(),
             note: trigger.note.clone(),
@@ -120,7 +124,7 @@ pub(super) fn encode(triggers: &CommandTriggers, now: Instant, now_ms: u64) -> i
 /// it was, when it can't be read now.
 pub(super) fn read_or_set_aside(
     path: &Path,
-    now: Instant,
+    now: TriggerTime,
     now_ms: u64,
 ) -> io::Result<CommandTriggers> {
     let (triggers, whole) = read(path, now, now_ms)?;
@@ -158,7 +162,11 @@ pub(super) fn join(triggers: &mut CommandTriggers, read: CommandTriggers) {
 }
 
 /// The triggers of `path` that make sense, and whether that is all of them.
-pub(super) fn read(path: &Path, now: Instant, now_ms: u64) -> io::Result<(CommandTriggers, bool)> {
+pub(super) fn read(
+    path: &Path,
+    now: TriggerTime,
+    now_ms: u64,
+) -> io::Result<(CommandTriggers, bool)> {
     let file = match crate::secure_file::open_existing_private_file(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok((CommandTriggers::new(), true));
@@ -198,12 +206,12 @@ pub(super) fn read(path: &Path, now: Instant, now_ms: u64) -> io::Result<(Comman
 
 fn read_trigger(
     saved: serde_json::Value,
-    now: Instant,
+    now: TriggerTime,
     passed: u64,
 ) -> io::Result<(CommandTriggerKey, CommandTrigger)> {
     let saved: SavedTrigger = serde_json::from_value(saved)?;
     let wait = Duration::from_millis(saved.wait_ms.saturating_sub(passed));
-    let mut trigger = CommandTrigger::new(now.checked_add(wait).unwrap_or(now));
+    let mut trigger = CommandTrigger::new(now.after(wait));
     trigger.checks = saved.checks;
     trigger.note = saved.note;
     if let Some(held) = saved.held {

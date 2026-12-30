@@ -4783,7 +4783,7 @@ fn poll_triggers(handle: &Handle, host: &SharedHost, bot: Uuid) {
 /// what comes of that. Returns how many runs the bot has had.
 fn check_command(handle: &Handle, host: &SharedHost, bot: Uuid) -> usize {
     for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
-        trigger.due = Instant::now();
+        trigger.due = TriggerTime::now();
     }
     poll_triggers(handle, host, bot);
     runs_of(handle, bot).len()
@@ -4936,13 +4936,19 @@ fn only_a_bot_with_an_external_trigger_takes_text_from_outside() {
     assert!(bot.definition.accepts_external_trigger(&carries));
 }
 
+/// Move both readings back, even on a computer just started.
+fn earlier(at: &mut TriggerTime, by: Duration) {
+    at.awake = at.awake.checked_sub(by).unwrap();
+    at.boot = at.boot.and_then(|up| up.checked_sub(by));
+}
+
 /// Lets `time` pass since the last run of each trigger was seen to be over.
 fn let_pass(handle: &Handle, time: Duration) {
     for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
         let ended = trigger.started.as_mut().unwrap().ended.as_mut().unwrap();
-        *ended = ended.checked_sub(time).unwrap();
+        earlier(ended, time);
         if let Some(since) = &mut trigger.quiet_since {
-            *since = since.checked_sub(time).unwrap();
+            earlier(since, time);
         }
     }
 }
@@ -5042,7 +5048,13 @@ fn a_command_whose_output_always_changes_rests_after_several_runs() {
     let news = folder.join("news");
     let rests = || {
         let timers = handle.0.command_triggers.lock().unwrap();
-        timers.values().next().unwrap().due > Instant::now() + REST / 2
+        timers
+            .values()
+            .next()
+            .unwrap()
+            .due
+            .since(TriggerTime::now())
+            > REST / 2
     };
     for run in 1..=RUNS_IN_A_ROW as usize {
         std::fs::write(&news, run.to_string()).unwrap();
@@ -5078,7 +5090,7 @@ fn a_command_whose_output_always_changes_rests_after_several_runs() {
     // Time without a run does.
     for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
         let since = trigger.quiet_since.as_mut().unwrap();
-        *since = since.checked_sub(REST * 2).unwrap();
+        earlier(since, REST * 2);
     }
     for run in 9..=10 {
         std::fs::write(&news, run.to_string()).unwrap();
@@ -5167,7 +5179,7 @@ fn command_of(bot: &crate::automations::Automation) -> TriggerCommand {
 fn ask_again(handle: &Handle, host: &SharedHost, bot: Uuid) -> usize {
     for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
         if let Some(held) = &mut trigger.held {
-            held.retry = Instant::now();
+            held.retry = TriggerTime::now();
         }
     }
     poll_triggers(handle, host, bot);
@@ -5609,6 +5621,84 @@ fn changing_one_trigger_leaves_when_the_others_are_next_checked() {
 }
 
 #[test]
+fn a_day_asleep_counts_towards_a_check_and_a_retry_without_running_the_command_twice() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    assert_eq!(handle.poll_command_triggers(&host), None);
+    let (bot, folder) = command_bot(
+        directory.path(),
+        &handle,
+        automation.definition,
+        "echo checked >> checks; echo news",
+    );
+    let day = Duration::from_secs(24 * 60 * 60);
+    let key = (bot.id, bot.execution_revision, 1);
+    let due = TriggerTime::now().after(day);
+    handle
+        .0
+        .command_triggers
+        .lock()
+        .unwrap()
+        .insert(key, CommandTrigger::new(due));
+    assert_eq!(handle.poll_command_triggers(&host), Some(RECHECK_CLOCK));
+    assert!(!folder.join("checks").exists());
+
+    // The boot clock has passed the deadline but the awake clock hasn't.
+    let overdue = TriggerTime {
+        boot: Some(Duration::ZERO),
+        ..due
+    };
+    handle
+        .0
+        .command_triggers
+        .lock()
+        .unwrap()
+        .get_mut(&key)
+        .unwrap()
+        .due = overdue;
+    let control = Arc::clone(host.control_gate());
+    let exclusive = control.exclusive();
+    poll_triggers(&handle, &host, bot.id);
+    drop(exclusive);
+    assert!(holds(&handle));
+    assert!(runs_of(&handle, bot.id).is_empty());
+    {
+        let mut timers = handle.0.command_triggers.lock().unwrap();
+        let held = timers.get_mut(&key).unwrap().held.as_mut().unwrap();
+        assert_eq!(held.refusals, 1);
+        held.retry = overdue;
+    }
+    poll_triggers(&handle, &host, bot.id);
+    assert_eq!(runs_of(&handle, bot.id).len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(folder.join("checks")).unwrap(),
+        "checked\n"
+    );
+}
+
+#[test]
+fn saving_a_trigger_counts_a_sleep_once_even_if_the_daemon_just_woke_up() {
+    let hour = Duration::from_secs(3600);
+    let now = TriggerTime {
+        boot: Some(hour),
+        awake: Instant::now(),
+    };
+    let due = now.after(hour * 24);
+    let key = (Uuid::new_v4(), 1, 1);
+    let commands = CommandTriggers::from([(key, CommandTrigger::new(due))]);
+    // Awake time stands still through a 23-hour sleep.
+    let woke = TriggerTime {
+        boot: Some(hour * 24),
+        ..now
+    };
+    let bytes = trigger_file::encode(&commands, woke, 100_000_000).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved["triggers"][0]["wait_ms"], 3_600_000);
+    // Without a boot reading on either end, there is still an ordinary timer.
+    assert_eq!(due.since(TriggerTime { boot: None, ..woke }), hour * 24);
+    assert_eq!(TriggerTime { boot: None, ..due }.since(woke), hour * 24);
+}
+
+#[test]
 fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
     let (directory, host, handle, automation) = manual_precheck_fixture();
     let (bot, folder) = command_bot(
@@ -5626,7 +5716,9 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
     let restart = |later: u64| {
         let now = service::now().unwrap() + later;
         *handle.0.command_triggers.lock().unwrap() =
-            trigger_file::read(&path, Instant::now(), now).unwrap().0;
+            trigger_file::read(&path, TriggerTime::now(), now)
+                .unwrap()
+                .0;
         poll_triggers(&handle, &host, bot.id);
         handle.save_triggers();
         let checks = std::fs::read_to_string(folder.join("checks")).unwrap();
@@ -5643,7 +5735,7 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
     assert_eq!(restart(0), 1);
     assert_eq!(restart(hours(23)), 1);
     let due = handle.0.command_triggers.lock().unwrap()[&key].due;
-    let left = due.saturating_duration_since(Instant::now());
+    let left = due.since(TriggerTime::now());
     assert!(left <= hour && left > hour / 2, "{left:?}");
     assert_eq!(restart(hours(24)), 2);
 
@@ -5655,10 +5747,10 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
     checking(true);
     handle.save_triggers();
     checking(false);
-    let read = trigger_file::read(&path, Instant::now(), service::now().unwrap())
+    let read = trigger_file::read(&path, TriggerTime::now(), service::now().unwrap())
         .unwrap()
         .0;
-    assert!(read[&key].due <= Instant::now());
+    assert!(read[&key].due.since(TriggerTime::now()).is_zero());
 
     // A check that the daemon's end cut short is made again.
     handle.take_up_check(&host, key, hour * 24, from(), Err(TriggerFailure::Stopped));
@@ -5675,7 +5767,7 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
         timers[&key].held.as_ref().map(|held| held.request)
     };
     let before = request(&handle).unwrap();
-    let read = trigger_file::read(&path, Instant::now(), 0).unwrap().0;
+    let read = trigger_file::read(&path, TriggerTime::now(), 0).unwrap().0;
     assert_eq!(read[&key].held.as_ref().unwrap().request, before);
     assert_eq!(restart(0), 3);
     assert_eq!(runs_of(&handle, bot.id).len(), 1);
@@ -5696,14 +5788,14 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
     saved["triggers"].as_array_mut().unwrap().insert(0, other);
     let broken = serde_json::to_vec(&saved).unwrap();
     std::fs::write(&path, &broken).unwrap();
-    let read = trigger_file::read_or_set_aside(&path, Instant::now(), 1).unwrap();
+    let read = trigger_file::read_or_set_aside(&path, TriggerTime::now(), 1).unwrap();
     assert!(read.len() == 1 && read[&key].held.is_some());
     let aside = |at| std::fs::read(trigger_file::set_aside(&path, at)).unwrap();
     assert_eq!(aside(1), broken);
 
     // Another one leaves the first.
     crate::secure_file::replace_private_file(&path, b"{").unwrap();
-    let read = trigger_file::read_or_set_aside(&path, Instant::now(), 2).unwrap();
+    let read = trigger_file::read_or_set_aside(&path, TriggerTime::now(), 2).unwrap();
     assert!(read.is_empty() && !path.exists());
     assert_eq!((aside(1), aside(2)), (broken, b"{".to_vec()));
 }
@@ -5732,7 +5824,7 @@ fn a_trigger_file_that_cannot_be_read_yet_is_not_written_over() {
     // Something else is in its place, so reading it fails.
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    let (file, read) = TriggerFile::open(path.clone(), Instant::now(), 0);
+    let (file, read) = TriggerFile::open(path.clone(), TriggerTime::now(), 0);
     assert!(file.unread.is_some() && read.is_empty());
     *handle.0.trigger_file.lock().unwrap() = Some(file);
     *handle.0.command_triggers.lock().unwrap() = read;
@@ -5750,7 +5842,7 @@ fn a_trigger_file_that_cannot_be_read_yet_is_not_written_over() {
     };
     let both = BTreeSet::from(["kept".to_owned(), "new".to_owned()]);
     assert_eq!(texts(&handle.0.command_triggers.lock().unwrap()), both);
-    let read = trigger_file::read(&path, Instant::now(), 0).unwrap().0;
+    let read = trigger_file::read(&path, TriggerTime::now(), 0).unwrap().0;
     assert_eq!(texts(&read), both);
 }
 
@@ -5762,7 +5854,7 @@ fn a_trigger_file_that_never_can_be_read_is_set_aside_after_a_while() {
     let path = directory.path().join(trigger_file::NAME);
     std::fs::create_dir(&path).unwrap();
     std::fs::write(path.join("inside"), "a person's").unwrap();
-    let (mut file, _) = TriggerFile::open(path.clone(), Instant::now(), 0);
+    let (mut file, _) = TriggerFile::open(path.clone(), TriggerTime::now(), 0);
     let give_up = file.unread.unwrap();
     assert!(give_up > Instant::now() + trigger_file::KEEP_TRYING / 2);
     file.unread = Some(Instant::now());
@@ -5775,7 +5867,7 @@ fn a_trigger_file_that_never_can_be_read_is_set_aside_after_a_while() {
     let key = (bot.id, bot.execution_revision, 1);
     let hour = Duration::from_secs(60 * 60);
     handle.take_up_check(&host, key, hour, command_of(&bot), Ok(output));
-    let read = trigger_file::read(&path, Instant::now(), 0).unwrap().0;
+    let read = trigger_file::read(&path, TriggerTime::now(), 0).unwrap().0;
     assert_eq!(read[&key].held.as_ref().unwrap().output.text, "new");
     let aside = std::fs::read_dir(directory.path())
         .unwrap()

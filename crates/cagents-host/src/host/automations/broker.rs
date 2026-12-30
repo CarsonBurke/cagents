@@ -149,9 +149,53 @@ const WAITS_FOR_RUN: &str = "What it found waits for the run under way to end.";
 const WAITS_FOR_DAEMON: &str = "What it found waits until cagents has finished updating.";
 const WAITS_FOR_BOT: &str = "It holds what its command found before it was paused, and starts a run with it when turned on.";
 
+/// A command's intervals and waits count time the computer spends asleep.
+/// Read the boot clock alongside an ordinary instant. The latter keeps the
+/// checks going even when the boot clock can't be read on either occasion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TriggerTime {
+    boot: Option<Duration>,
+    awake: Instant,
+}
+
+impl TriggerTime {
+    fn now() -> Self {
+        Self {
+            boot: crate::process::clock::since_boot().ok(),
+            awake: Instant::now(),
+        }
+    }
+
+    fn after(self, wait: Duration) -> Self {
+        let Some(awake) = self.awake.checked_add(wait) else {
+            // A wait from a damaged file is due now.
+            return self;
+        };
+        Self {
+            boot: self.boot.and_then(|up| up.checked_add(wait)),
+            awake,
+        }
+    }
+
+    fn since(self, earlier: Self) -> Duration {
+        match (self.boot, earlier.boot) {
+            (Some(now), Some(then)) => now.saturating_sub(then),
+            _ => self.awake.saturating_duration_since(earlier.awake),
+        }
+    }
+
+    fn later(self, other: Self) -> Self {
+        if self.since(other).is_zero() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// A shell command trigger between its checks.
 struct CommandTrigger {
-    due: Instant,
+    due: TriggerTime,
     /// What `due` is the time of, once its bot was seen to have it.
     checks: Option<Checks>,
     started: Option<StartedRun>,
@@ -160,7 +204,7 @@ struct CommandTrigger {
     /// that ends meanwhile leaves that check to the next one.
     checking: bool,
     /// Since when no run of its own has counted against `in_a_row`.
-    quiet_since: Option<Instant>,
+    quiet_since: Option<TriggerTime>,
     /// Why it starts nothing, for its bot to say.
     note: Option<String>,
     /// What its command found, until a run takes it up: the command may have
@@ -196,14 +240,14 @@ struct Held {
     from: TriggerCommand,
     source: String,
     refusals: u32,
-    retry: Instant,
+    retry: TriggerTime,
 }
 
 impl Held {
     const FIRST: Duration = Duration::from_secs(5);
     const LONGEST: Duration = Duration::from_secs(5 * 60);
 
-    fn new(output: TriggerOutput, from: TriggerCommand, source: String, now: Instant) -> Self {
+    fn new(output: TriggerOutput, from: TriggerCommand, source: String, now: TriggerTime) -> Self {
         Self {
             request: Uuid::new_v4(),
             run: None,
@@ -215,21 +259,23 @@ impl Held {
         }
     }
 
-    fn refused(&mut self, now: Instant) {
-        self.retry = now
-            + Self::FIRST
+    fn refused(&mut self, now: TriggerTime) {
+        self.retry = now.after(
+            Self::FIRST
                 .saturating_mul(1 << self.refusals.min(16))
-                .min(Self::LONGEST);
+                .min(Self::LONGEST),
+        );
         self.refusals = self.refusals.saturating_add(1);
     }
 
     /// As [`Self::refused`], where asking left a failed run in the history, so
     /// it is asked for as seldom as output that hasn't changed.
-    fn failed(&mut self, now: Instant) {
-        self.retry = now
-            + UNCHANGED_WAIT
+    fn failed(&mut self, now: TriggerTime) {
+        self.retry = now.after(
+            UNCHANGED_WAIT
                 .saturating_mul(1 << self.refusals.min(16))
-                .min(UNCHANGED_WAIT_MOST);
+                .min(UNCHANGED_WAIT_MOST),
+        );
         self.refusals = self.refusals.saturating_add(1);
     }
 }
@@ -269,22 +315,21 @@ struct StartedRun {
     /// How many runs before it the same output started.
     repeats: u32,
     /// When it was first seen to be over.
-    ended: Option<Instant>,
+    ended: Option<TriggerTime>,
 }
 
 impl StartedRun {
     /// Whether its output may start another run, though it hasn't changed.
-    fn may_repeat(&self, now: Instant) -> bool {
+    fn may_repeat(&self, now: TriggerTime) -> bool {
         let wait = UNCHANGED_WAIT
             .saturating_mul(2_u32.saturating_pow(self.repeats))
             .min(UNCHANGED_WAIT_MOST);
-        self.ended
-            .is_some_and(|ended| now.saturating_duration_since(ended) >= wait)
+        self.ended.is_some_and(|ended| now.since(ended) >= wait)
     }
 }
 
 impl CommandTrigger {
-    fn new(due: Instant) -> Self {
+    fn new(due: TriggerTime) -> Self {
         Self {
             due,
             checks: None,
@@ -298,7 +343,7 @@ impl CommandTrigger {
     }
 
     /// Takes up which run its bot has under way, if any.
-    fn seen_with(&mut self, active: Option<Uuid>, now: Instant) {
+    fn seen_with(&mut self, active: Option<Uuid>, now: TriggerTime) {
         if let Some(started) = &mut self.started {
             if active == Some(started.run) {
                 // Its bot was read before it began.
@@ -312,16 +357,16 @@ impl CommandTrigger {
                 // The command isn't even run while it rests, so that one that
                 // takes what it prints from somewhere loses nothing.
                 if self.in_a_row >= RUNS_IN_A_ROW {
-                    self.due = self.due.max(now + REST);
+                    self.due = self.due.later(now.after(REST));
                     self.note = Some(RESTS.into());
                 }
             }
         }
         while self.in_a_row > 0
             && let Some(since) = &mut self.quiet_since
-            && now.saturating_duration_since(*since) >= REST
+            && now.since(*since) >= REST
         {
-            *since += REST;
+            *since = since.after(REST);
             self.in_a_row -= 1;
         }
     }
@@ -341,7 +386,7 @@ impl CommandTrigger {
         &mut self,
         found: &Result<TriggerOutput, TriggerFailure>,
         skipped: bool,
-        now: Instant,
+        now: TriggerTime,
     ) -> bool {
         let lost = self.note.take().filter(|note| note == MAY_BE_LOST);
         if skipped {
@@ -376,7 +421,7 @@ impl CommandTrigger {
     }
 
     /// Settles what it holds by what became of the run asked for with it.
-    fn settle(&mut self, asked: Asked, now: Instant) {
+    fn settle(&mut self, asked: Asked, now: TriggerTime) {
         let Some(held) = &mut self.held else {
             return;
         };
@@ -639,6 +684,9 @@ fn tell_windows(host: &SharedHost) {
 /// precheck worker, whose retries no other event announces.
 const OWNED_WORK_RECHECK: Duration = Duration::from_secs(60);
 
+/// How often to check for a sleep or a clock change while waiting on a timer.
+const RECHECK_CLOCK: Duration = Duration::from_secs(60);
+
 fn warn_slot_retry(firing: Uuid, error: &str) {
     let diagnostic: String = error
         .chars()
@@ -683,7 +731,8 @@ impl Broker {
             warn_history_maintenance(&error);
         }
         let trigger_file = root.with_file_name(trigger_file::NAME);
-        let (trigger_file, command_triggers) = TriggerFile::open(trigger_file, Instant::now(), now);
+        let (trigger_file, command_triggers) =
+            TriggerFile::open(trigger_file, TriggerTime::now(), service::now()?);
         let handle = Handle(Arc::new(Inner {
             host: Arc::downgrade(host),
             registry,
@@ -1324,7 +1373,7 @@ impl Handle {
     fn poll_command_triggers(&self, host: &SharedHost) -> Option<Duration> {
         struct DueTrigger {
             key: CommandTriggerKey,
-            due: Instant,
+            overdue: Duration,
             interval: Duration,
             /// Whether its last output still waits for a run.
             holds: bool,
@@ -1351,7 +1400,7 @@ impl Handle {
         self.read_triggers_again();
         let mut told = self.settle_held();
         self.carry_triggers();
-        let now = Instant::now();
+        let now = TriggerTime::now();
         let mut live_keys = BTreeSet::new();
         let mut due_candidates = Vec::new();
         let mut next_delay: Option<Duration> = None;
@@ -1397,23 +1446,18 @@ impl Handle {
                     told |= timer.note != noted;
                     let holds = timer.held.is_some();
                     let due = timer.held.as_ref().map_or(timer.due, |held| held.retry);
-                    if bot.active_firing.is_some() {
-                        // Keep the timer entry alive while a firing is in progress
-                        // so completing a run does not cause an immediate re-poll.
-                        if due > now {
-                            let rem = due.saturating_duration_since(now);
-                            next_delay = Some(next_delay.map_or(rem, |d| d.min(rem)));
-                        }
+                    let wait = due.since(now);
+                    if !wait.is_zero() {
+                        next_delay = Some(next_delay.map_or(wait, |d| d.min(wait)));
                         continue;
                     }
-                    if due > now {
-                        let rem = due.saturating_duration_since(now);
-                        next_delay = Some(next_delay.map_or(rem, |d| d.min(rem)));
+                    // An active run's end will wake the scheduler.
+                    if bot.active_firing.is_some() {
                         continue;
                     }
                     due_candidates.push(DueTrigger {
                         key,
-                        due,
+                        overdue: now.since(due),
                         interval,
                         holds,
                         timeout: Duration::from_secs(u64::from(*timeout_seconds)),
@@ -1443,12 +1487,13 @@ impl Handle {
 
         // Sort oldest due triggers first so more than MAX_CONCURRENT_PRECHECKS
         // triggers do not starve later bots.
-        due_candidates.sort_by_key(|candidate| (candidate.due, candidate.key));
+        due_candidates
+            .sort_by_key(|candidate| (std::cmp::Reverse(candidate.overdue), candidate.key));
 
         for candidate in due_candidates {
             let DueTrigger {
                 key,
-                due: _,
+                overdue: _,
                 interval,
                 holds,
                 timeout,
@@ -1484,7 +1529,7 @@ impl Handle {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 if let Some(trigger) = timers.get_mut(&key) {
-                    trigger.due = now + interval;
+                    trigger.due = now.after(interval);
                     trigger.checking = true;
                 }
             }
@@ -1538,7 +1583,9 @@ impl Handle {
                 }
             }
         }
-        next_delay
+        // The condition variable counts only awake time. Recheck a long
+        // wait within a minute of waking, as for a calendar schedule.
+        next_delay.map(|delay| delay.min(RECHECK_CLOCK))
     }
 
     fn is_stopping(&self) -> bool {
@@ -1623,7 +1670,7 @@ impl Handle {
                 };
                 settled |= !matches!(asked, Asked::UnderWay(_));
                 let noted = trigger.note.clone();
-                trigger.settle(asked, Instant::now());
+                trigger.settle(asked, TriggerTime::now());
                 told |= trigger.note != noted;
             }
         }
@@ -1713,7 +1760,7 @@ impl Handle {
                 .command_triggers
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let now = Instant::now();
+            let now = TriggerTime::now();
             for (key, place) in moved {
                 let Some(place) = place else {
                     changed |= timers.remove(&key).is_some();
@@ -1748,7 +1795,7 @@ impl Handle {
                     there.note = trigger.note;
                     if place.unchanged {
                         // What found this was its latest check.
-                        there.due = there.due.max(trigger.due);
+                        there.due = there.due.later(trigger.due);
                     }
                 }
             }
@@ -1777,7 +1824,7 @@ impl Handle {
                 .unwrap_or_else(|p| p.into_inner())
                 .get_mut(&key)
             {
-                trigger.due = Instant::now();
+                trigger.due = TriggerTime::now();
                 trigger.checking = false;
             }
             self.save_triggers();
@@ -1794,7 +1841,7 @@ impl Handle {
                 .started_by(output)
         });
         let skipped = before.is_some_and(|run| self.was_skipped(run));
-        let now = Instant::now();
+        let now = TriggerTime::now();
         let (told, holds) = {
             let mut timers = self
                 .0
@@ -1812,7 +1859,7 @@ impl Handle {
                 return;
             };
             trigger.checking = false;
-            trigger.due = trigger.due.max(now + interval);
+            trigger.due = trigger.due.later(now.after(interval));
             let noted = trigger.note.clone();
             if trigger.checked(&found, skipped, now)
                 && let Ok(output) = found
@@ -1892,7 +1939,7 @@ impl Handle {
                 return;
             };
             let noted = trigger.note.clone();
-            let now = Instant::now();
+            let now = TriggerTime::now();
             if let Some(settled) = settled {
                 trigger.settle(settled, now);
             } else {
@@ -1945,10 +1992,10 @@ impl Handle {
             // During an update the daemon of the other version writes it too.
             let lock = crate::secure_file::open_private_append_file(&path.with_extension("lock"))?;
             let _lock = crate::instance::owned_file_lock(lock, libc::LOCK_EX)?;
-            let now = service::now().map_err(std::io::Error::other)?;
             // What it has is taken up before it is written over.
             if let Some(give_up) = file.unread {
-                let read = match trigger_file::read_or_set_aside(path, Instant::now(), now) {
+                let now = service::now().map_err(std::io::Error::other)?;
+                let read = match trigger_file::read_or_set_aside(path, TriggerTime::now(), now) {
                     Ok(read) => read,
                     // Said once, when it was opened.
                     Err(_) if Instant::now() < give_up => return Ok(()),
@@ -1975,7 +2022,9 @@ impl Handle {
                     .command_triggers
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                trigger_file::encode(&timers, Instant::now(), now)?
+                // Sample both clocks together after any wait for the file.
+                let now = service::now().map_err(std::io::Error::other)?;
+                trigger_file::encode(&timers, TriggerTime::now(), now)?
             };
             crate::secure_file::replace_private_file(path, &bytes).map(drop)
         };
@@ -2639,9 +2688,8 @@ impl Handle {
         // A real calendar schedule is rechecked at least once a minute, so a
         // wall-clock change or a suspend is noticed. With nothing scheduled
         // there is no clock wake at all.
-        let automation_delay = automation_deadline.map(|due| {
-            Duration::from_millis(due.saturating_sub(now).max(50)).min(Duration::from_secs(60))
-        });
+        let automation_delay = automation_deadline
+            .map(|due| Duration::from_millis(due.saturating_sub(now).max(50)).min(RECHECK_CLOCK));
         let history_delay = match history_deadline {
             Ok(None) => None,
             Ok(Some(deadline)) if deadline > now => {
