@@ -688,14 +688,16 @@ impl Cagents {
                     if stopped_in_place || offered_again {
                         restored_waiting |= runtime.restore_confirmed_queue(
                             &snapshot,
-                            &waiting,
+                            &[QueueForDraft::of(&runtime.session, &waiting)],
                             RecoveredDelivery::Uncertain,
+                            &mut self.chat_ui.returned_queue_messages,
                         );
                     } else {
                         runtime.restore_waiting(waiting);
                     }
                     if !completed_here {
-                        restored_waiting |= runtime.restore_exited_queue();
+                        restored_waiting |=
+                            runtime.restore_exited_queue(&mut self.chat_ui.returned_queue_messages);
                     }
                 }
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) {

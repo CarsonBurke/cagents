@@ -1233,12 +1233,17 @@ impl Cagents {
             let snapshot = runtime.latest_snapshot();
             let waiting = unaccounted(&snapshot, saved.messages);
             if saved.stopped {
-                runtime.restore_confirmed_queue(&snapshot, &waiting, RecoveredDelivery::Uncertain);
+                runtime.restore_confirmed_queue(
+                    &snapshot,
+                    &[QueueForDraft::of(source, &waiting)],
+                    RecoveredDelivery::Uncertain,
+                    &mut self.chat_ui.returned_queue_messages,
+                );
             } else {
                 runtime.restore_waiting(waiting);
             }
         }
-        runtime.restore_exited_queue();
+        runtime.restore_exited_queue(&mut self.chat_ui.returned_queue_messages);
     }
 
     pub(in crate::app) fn chat_awaiting_admission(&self, card: CardId) -> bool {

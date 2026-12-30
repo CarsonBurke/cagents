@@ -4061,10 +4061,10 @@ impl Cagents {
             .unwrap_or_default();
 
         let complete_current = current_attached && receipts.iter().any(|receipt| receipt.current);
-        let mut messages = Vec::new();
+        let mut queues = Vec::new();
         let mut releases = Vec::new();
         let mut delivery = RecoveredDelivery::Undelivered;
-        for receipt in receipts {
+        for receipt in &receipts {
             let Some(key) = receipt.key else {
                 continue;
             };
@@ -4085,18 +4085,17 @@ impl Cagents {
                 .collect();
             let returned = self.returned_chat_queue(card, key)
                 || self.settle_queue_under_other_ids(card, &receipt.source, key);
-            let unreturned = self.take_unreturned_messages(&receipt.source, receipt.messages);
-            if !returned && !unreturned.is_empty() {
+            if !returned {
                 if RecoveredDelivery::for_provider_exit(receipt.source.launch.provider)
                     == RecoveredDelivery::Uncertain
                 {
                     delivery = RecoveredDelivery::Uncertain;
                 }
-                messages.extend(unreturned);
+                queues.push(QueueForDraft::of(&receipt.source, &receipt.messages));
             }
             let conversation = kept_draft::QueueConversation::of(&receipt.source);
             self.checkpoint_returned_chat_queue(card, key, card, conversation);
-            releases.push((receipt.source, key, ids));
+            releases.push((receipt.source.clone(), key, ids));
         }
 
         let runtime = match self.cards.get_mut(&card) {
@@ -4105,10 +4104,15 @@ impl Cagents {
         };
         if let Some(runtime) = runtime {
             let snapshot = runtime.latest_snapshot();
-            runtime.restore_confirmed_queue(&snapshot, &messages, delivery);
+            runtime.restore_confirmed_queue(
+                &snapshot,
+                &queues,
+                delivery,
+                &mut self.chat_ui.returned_queue_messages,
+            );
             runtime.complete_exit_queue |= complete_current;
         } else {
-            self.restore_saved_exit_queue(card, source, &messages, delivery);
+            self.restore_saved_exit_queue(card, source, &queues, delivery);
         }
         if complete_current {
             self.chat_ui.settle_waiting(card, |id| {
@@ -4176,6 +4180,7 @@ impl Cagents {
         let returned = key.is_some_and(|key| self.returned_chat_queue(card, key));
         let complete = messages.iter().all(|message| message.editable);
         let delivery = RecoveredDelivery::for_provider_exit(session.launch.provider);
+        let queue = [QueueForDraft::of(session, messages)];
         let runtime = match self.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get_mut(&card),
@@ -4186,11 +4191,16 @@ impl Cagents {
             }
             if !returned {
                 let snapshot = runtime.latest_snapshot();
-                runtime.restore_confirmed_queue(&snapshot, messages, delivery);
+                runtime.restore_confirmed_queue(
+                    &snapshot,
+                    &queue,
+                    delivery,
+                    &mut self.chat_ui.returned_queue_messages,
+                );
             }
             runtime.complete_exit_queue |= complete || returned;
         } else if !returned {
-            self.restore_saved_exit_queue(card, source, messages, delivery);
+            self.restore_saved_exit_queue(card, source, &queue, delivery);
         }
         if complete || returned {
             self.chat_ui

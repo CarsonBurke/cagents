@@ -990,10 +990,11 @@ impl Runtime {
 
     /// Only a provider-confirmed exit ends the queue. A disconnected owner
     /// can still be running, even while the pane offers to reconnect.
-    pub(in crate::app) fn restore_exited_queue(&mut self) -> bool {
+    pub(super) fn restore_exited_queue(&mut self, returned: &mut ReturnedQueueMessages) -> bool {
         let snapshot = self.latest_snapshot();
         if self.complete_exit_queue
             || !snapshot.exited
+            || snapshot.queued_messages.is_empty()
             || self.session.closes_without_hosted_actor()
         {
             return false;
@@ -1001,8 +1002,9 @@ impl Runtime {
 
         self.restore_confirmed_queue(
             &snapshot,
-            &snapshot.queued_messages,
+            &[QueueForDraft::of(&self.session, &snapshot.queued_messages)],
             RecoveredDelivery::for_provider_exit(self.session.launch.provider),
+            returned,
         )
     }
 
@@ -1011,14 +1013,14 @@ impl Runtime {
     pub(super) fn restore_confirmed_queue(
         &mut self,
         snapshot: &Snapshot,
-        queue: &[chat::QueuedMessage],
+        queues: &[QueueForDraft<'_>],
         delivery: RecoveredDelivery,
+        returned: &mut ReturnedQueueMessages,
     ) -> bool {
-        if queue.is_empty() {
+        if queues.iter().all(|queue| queue.messages.is_empty()) {
             return false;
         }
         let source = self.session.id;
-        let mut restored = Vec::new();
         let mut receipt_changed = false;
         if self
             .restored_queue
@@ -1027,31 +1029,29 @@ impl Runtime {
         {
             self.restored_queue = None;
         }
-        for message in queue {
+        let restored = RestoredWaiting::collect_queues(queues, delivery, returned, |message| {
             // The conversation also shows a message that may not have gone,
             // which it can't keep: the draft can.
             let doubted = chat::may_not_have_gone_id(&message.id);
-            if !self.queue_taken_back(&message.id)
+            let wanted = !self.queue_taken_back(&message.id)
                 && (!queue_message_in_history(snapshot, message)
-                    || snapshot.items.iter().any(|item| item.id == doubted))
-            {
-                restored.push(message.clone());
+                    || snapshot.items.iter().any(|item| item.id == doubted));
+            if message.editable {
+                let receipt = self.restored_queue.get_or_insert_with(|| RestoredQueue {
+                    source,
+                    ids: Vec::new(),
+                });
+                receipt_changed |= receipt.remember(&message.id);
             }
-            if !message.editable {
-                continue;
-            }
-            let receipt = self.restored_queue.get_or_insert_with(|| RestoredQueue {
-                source,
-                ids: Vec::new(),
-            });
-            receipt_changed |= receipt.remember(&message.id);
-        }
-        let changed = receipt_changed || !restored.is_empty();
-        if let Some((text, attachments, notice)) = RestoredWaiting::collect(&restored, delivery) {
+            wanted
+        });
+        if let Some((text, attachments, notice)) = restored {
             self.insert_recovered_queue(&text, attachments);
             self.restored_waiting = Some(notice.including(self.restored_waiting.take()));
+            true
+        } else {
+            receipt_changed
         }
-        changed
     }
 
     /// Puts away what the composer says of a stopped chat's queue. A message
@@ -1617,10 +1617,13 @@ impl Runtime {
     /// The messages asked back whose text has not returned, in the order they
     /// waited. What the provider last said comes first: an answer, or that it
     /// ended with its queue, returns the text to the draft here.
-    pub(super) fn unanswered_take_backs(&mut self) -> Vec<chat::QueuedMessage> {
+    pub(super) fn unanswered_take_backs(
+        &mut self,
+        returned: &mut ReturnedQueueMessages,
+    ) -> Vec<chat::QueuedMessage> {
         let last = self.latest_snapshot();
         self.settle_recalls(&last);
-        self.restore_exited_queue();
+        self.restore_exited_queue(returned);
         let mut unanswered: Vec<_> = self
             .recalling
             .iter()
