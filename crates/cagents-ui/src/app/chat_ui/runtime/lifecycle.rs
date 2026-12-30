@@ -310,7 +310,7 @@ impl Runtime {
     /// Whether something the person sent or chose has yet to leave this window
     /// because it waits: for an account, for a look at what its start would
     /// use, for an attachment or the last dictated words, or for its chat's
-    /// provider (including a permission mode or provider command). It goes by
+    /// provider (including a provider command). It goes by
     /// itself wherever the chat is, but not without this window. A message
     /// edited while its provider comes up no longer goes.
     pub(in crate::app) fn send_under_way(&self) -> bool {
@@ -324,18 +324,12 @@ impl Runtime {
 
     /// Whether something the person asked of the chat goes once the start
     /// under way has brought its provider up: a message (unless edited
-    /// meanwhile), a permission mode, or a provider command.
+    /// meanwhile), or a provider command.
     fn action_waits_for_provider(&self) -> bool {
         self.send_waits_for_provider()
             || matches!(
                 self.idle_resume,
-                Some((
-                    _,
-                    IdleResumeAction::PermissionMode { .. }
-                        | IdleResumeAction::AllowEdits
-                        | IdleResumeAction::Command(_)
-                        | IdleResumeAction::Edit(_)
-                ))
+                Some((_, IdleResumeAction::Command(_) | IdleResumeAction::Edit(_)))
             )
     }
 
@@ -991,13 +985,7 @@ impl Runtime {
                 Some(
                     if matches!(
                         self.idle_resume,
-                        Some((
-                            _,
-                            IdleResumeAction::PermissionMode { .. }
-                                | IdleResumeAction::AllowEdits
-                                | IdleResumeAction::Command(_)
-                                | IdleResumeAction::Edit(_)
-                        ))
+                        Some((_, IdleResumeAction::Command(_) | IdleResumeAction::Edit(_)))
                     ) {
                         "Wait for the pending chat command to finish first."
                     } else {

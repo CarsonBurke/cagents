@@ -146,7 +146,9 @@ impl Runtime {
                 anchor,
                 held_for: if followup.restored == Some(Restored::Doubtful) {
                     HeldFor::Check
-                } else if self.followups_stopped {
+                } else if self.followups_stopped || !self.held_choices.is_empty() {
+                    // A setting held for them isn't saved, and they don't go
+                    // by themselves under another.
                     HeldFor::Reader
                 } else if holds || followup.held_for_update {
                     HeldFor::Update

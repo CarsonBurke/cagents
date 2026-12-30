@@ -2,7 +2,7 @@ use super::*;
 
 /// What Resume says when the folder it needs is still gone.
 const FOLDER_STILL_MISSING: &str =
-    "That folder still isn't there. Restore it, then press Resume chat again.";
+    "That folder still isn't there. Restore it, then press Retry again.";
 
 /// Whether a same-service `ChatAttach` refusal means the background service
 /// no longer hosts that chat at all, as opposed to an explicit close
@@ -877,9 +877,30 @@ impl Cagents {
                     self.chat_card_runtime_mut(target)
                         .and_then(Runtime::take_stop_on_return)
                 };
+                // What waited for the chat's return waits for this one.
+                if !disconnected
+                    && let Some(runtime) = self.chat_card_runtime_mut(target)
+                    && let Some((waits_for @ None, _)) = &mut runtime.idle_resume
+                {
+                    *waits_for = Some(target);
+                }
+                // It is back with its agent ended, which the message was to
+                // start all the same.
+                let starts_agent = if confirmed || disconnected {
+                    None
+                } else {
+                    self.message_starting_agent(target, attempt.intent)
+                };
                 if !confirmed {
-                    self.end_idle_resume(target);
-                } else if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                    if starts_agent.is_none() {
+                        self.end_idle_resume(target);
+                    }
+                } else if let Some(runtime) = self.chat_card_runtime_mut(target)
+                    // What was chosen meanwhile is set first.
+                    && runtime.held_choices.is_empty()
+                    // Until it is ready, its provider can still fail to come.
+                    && (runtime.snapshot.ready || runtime.silently_parked())
+                {
                     runtime.followups_connected();
                 }
                 let mut idle_resume_action = None;
@@ -935,6 +956,11 @@ impl Cagents {
                     self.handle_chat_ui(Action::Submit(target, mode))
                 } else if let Some(pending) = idle_resume_action {
                     self.dispatch_idle_resume(target, pending)
+                } else if let Some(pending) = starts_agent {
+                    match pending {
+                        Some(pending) => self.wake_parked_chat(target, pending),
+                        None => self.wake_for_messages(target),
+                    }
                 } else {
                     Task::none()
                 };
@@ -1274,7 +1300,9 @@ impl Cagents {
                 // saved, was reached: that failure stays the pane's own.
                 if matches!(
                     failure.recovery,
-                    chat::Recovery::Retry | chat::Recovery::DaemonLost
+                    chat::Recovery::Retry
+                        | chat::Recovery::DaemonLost
+                        | chat::Recovery::UpdateStopped
                 ) && !account_removed
                     && attempt.shared_attachment.is_none()
                     && !attempt.upgrade_unsaved

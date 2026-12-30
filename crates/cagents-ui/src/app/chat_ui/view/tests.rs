@@ -896,7 +896,7 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
         "missing-CLI error must appear once while waiting for account home: {drawn:?}"
     );
     assert!(
-        button_bounds(&accessible, "Try again").is_none(),
+        button_bounds(&accessible, "Retry").is_none(),
         "blocked retry stays hidden while waiting for account home"
     );
     let install = button_bounds(&accessible, "Install Claude Code")
@@ -943,10 +943,10 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
         "missing-CLI error stays visible once installed while waiting for account home: {drawn:?}"
     );
     assert!(button_bounds(&accessible, "Open Accounts").is_some());
-    assert!(button_bounds(&accessible, "Try again").is_none());
+    assert!(button_bounds(&accessible, "Retry").is_none());
 
     // Waiting for a workspace keeps the missing-CLI error and install action
-    // visible while replacing Try again with the workspace wait notice.
+    // visible while replacing Retry with the workspace wait notice.
     let mut element = view(false, true, MissingCliAction::Install { installing: false });
     let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
     let accessible =
@@ -961,10 +961,10 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
     );
     assert!(
         drawn.iter().any(|line| line == WAITING_FOR_WORKSPACE),
-        "workspace wait caption replaces Try again: {drawn:?}"
+        "workspace wait caption replaces Retry: {drawn:?}"
     );
     assert!(button_bounds(&accessible, "Install Claude Code").is_some());
-    assert!(button_bounds(&accessible, "Try again").is_none());
+    assert!(button_bounds(&accessible, "Retry").is_none());
 
     // Outside those holds, normal missing-CLI controls offer Install and Try
     // again without duplicating the error text in the transcript (#10711).
@@ -985,7 +985,7 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
         "normal missing-CLI view renders the error once without transcript duplication: {drawn:?}"
     );
     assert!(button_bounds(&accessible, "Install Claude Code").is_some());
-    assert!(button_bounds(&accessible, "Try again").is_some());
+    assert!(button_bounds(&accessible, "Retry").is_some());
 }
 
 #[test]
@@ -15076,7 +15076,7 @@ fn an_empty_refused_composer_says_why_it_cannot_send() {
         (
             Reopen::UpdateStopped,
             false,
-            "Reopen this chat to send a message",
+            "Press Retry to send a message",
         ),
         (Reopen::Unproven, true, "Start a new chat to send a message"),
         (Reopen::Unproven, false, "This chat can't take new messages"),

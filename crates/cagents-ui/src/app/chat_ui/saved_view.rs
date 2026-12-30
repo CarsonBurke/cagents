@@ -97,22 +97,20 @@ pub(super) enum EmptyPage {
     Starting,
     /// Its saved conversation is opening.
     OpeningSaved,
-    /// It has a saved conversation that only connecting can show.
+    /// It has a saved conversation that only its agent can show.
     NeedsConnection,
     /// It is opening, and most do before there is a need to say so.
     Quiet,
 }
 
 impl EmptyPage {
-    pub(super) fn says(self, provider: &str) -> Cow<'static, str> {
+    pub(super) fn says(self) -> &'static str {
         match self {
-            Self::Unbegun => "Your chat appears here. Send a message to begin.".into(),
-            Self::Starting => "This chat is starting.".into(),
-            Self::OpeningSaved => "Opening the saved chat.".into(),
-            Self::NeedsConnection => {
-                format!("Your chat appears here once {provider} connects.").into()
-            }
-            Self::Quiet => "".into(),
+            Self::Unbegun => "Your chat appears here. Send a message to begin.",
+            Self::Starting => "This chat is starting.",
+            Self::OpeningSaved => "Opening the saved chat.",
+            Self::NeedsConnection => "Earlier messages appear here once you send a new one.",
+            Self::Quiet => "",
         }
     }
 }
@@ -242,13 +240,13 @@ impl Runtime {
             && self.is_visible()
             && !self.closed_elsewhere
             && !self.is_draft()
-            && !matches!(
-                self.rejoin,
-                reattach::Rejoin::Quiet
-                    | reattach::Rejoin::Rejoining
-                    | reattach::Rejoin::OutOfReach
-                    | reattach::Rejoin::DaemonStopped
-            )
+            && match self.rejoin {
+                reattach::Rejoin::Left | reattach::Rejoin::Lingering => true,
+                // One that was connected is back with its own page in a
+                // moment.
+                reattach::Rejoin::Quiet => self.handle().is_none(),
+                reattach::Rejoin::OutOfReach | reattach::Rejoin::DaemonStopped => false,
+            }
             && self.session.launch.opens_saved_history()
     }
 
@@ -258,8 +256,11 @@ impl Runtime {
             EmptyPage::OpeningSaved | EmptyPage::Starting if self.page_is_quiet() => {
                 EmptyPage::Quiet
             }
-            // It hasn't been asked for yet.
-            EmptyPage::NeedsConnection if matches!(self.page_wait, Some((_, PageWait::Answer))) => {
+            // It hasn't been asked for yet, or is back by itself.
+            EmptyPage::NeedsConnection
+                if self.reconnects_quietly()
+                    || matches!(self.page_wait, Some((_, PageWait::Answer))) =>
+            {
                 EmptyPage::Quiet
             }
             page => page,
@@ -366,7 +367,26 @@ impl Cagents {
         (action.reads_page()
             || ((action.writes_draft() || action.changes_held_queue())
                 && !self.chat_composer_read_only(card)))
-            && self.chat_opens_to_page(card)
+            && (self.chat_opens_to_page(card) || self.start_carries_message(card))
+    }
+
+    /// Whether `card`'s agent is starting for a message sent there, which the
+    /// transcript shows. The box is free meanwhile, and a message sent from it
+    /// goes along.
+    pub(in crate::app) fn start_carries_message(&self, card: CardId) -> bool {
+        let starts = match self.chat_ui.phases.get(&card) {
+            Some(Phase::Starting(attempt)) => {
+                attempt.recovery.is_none() && attempt.shared_attachment.is_none()
+            }
+            Some(Phase::SavingHistoryResume(_)) => true,
+            _ => false,
+        };
+        starts
+            && matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime)) if runtime.holds_until_connected()
+            )
+            && !self.chat_awaiting_admission(card)
     }
 
     /// Whether the reader writes on in `card`'s message box under the start
@@ -377,6 +397,7 @@ impl Cagents {
     /// sent, nor where the chat's page is what its agent is resumed from.
     pub(in crate::app) fn start_keeps_draft(&self, card: CardId) -> bool {
         self.chat_rejoins_quietly(card)
+            || self.start_carries_message(card)
             || (self
                 .page_under_start(card)
                 .is_some_and(|(attempt, runtime)| {
@@ -811,7 +832,7 @@ mod tests {
     use super::super::tests::{
         answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut,
         close_tab_of_sending_chat, fixture_handle, found_before_the_window, item, live_app_for,
-        presentation_text, publish, republish, settle, text, texts, visible_text, write,
+        presentation_text, publish, republish, settle, text, visible_text, write,
     };
     use super::*;
     use crate::workspace_widget::WorkspaceViewportEvent;
@@ -916,8 +937,8 @@ mod tests {
         visible_text(app, card).join("\n")
     }
 
-    /// The page is there to read, one line says how to go on, and the
-    /// technical reason waits under Details.
+    /// The page is there to read, and nothing is said of an agent that the
+    /// next message brings back.
     #[test]
     fn a_chat_that_was_never_reached_shows_its_saved_conversation() {
         for provider in [Provider::Claude, Provider::Codex] {
@@ -947,33 +968,14 @@ mod tests {
             assert!(runtime.composer_submit_available());
 
             let said = shown(&app, card);
-            let line = format!(
-                "{} isn't connected. Send a message to continue.",
-                provider.label()
-            );
-            assert_eq!(said.matches(&line).count(), 1, "{said}");
+            for absent in ["isn't connected", "Reconnect", "Retry", "Details"] {
+                assert!(!said.contains(absent), "{absent}: {said}");
+            }
             // Message bodies are rich text, which reports no words here; what
             // leads the page shows that it is drawn.
             assert!(said.contains("Load earlier history"), "{said}");
             assert!(!said.contains(REASON), "{said}");
             assert!(!said.contains("Finished with error"), "{said}");
-
-            let key = chat_runtime(&app, card)
-                .failure_ui
-                .incidents
-                .iter()
-                .find(|incident| incident.active_recovery)
-                .expect("the reason")
-                .key
-                .clone();
-            drop(app.update(Message::ChatUi(Action::ToggleFailure(target, key.clone()))));
-            let said = texts(app.chat_view(card), iced::Size::new(900.0, 980.0)).join("\n");
-            assert!(said.contains("Hide details"), "{said}");
-            // Drawn as rich text too.
-            let (preview, _) = chat_runtime(&app, card)
-                .failure_preview(&key)
-                .expect("the opened reason");
-            assert!(preview.contains(REASON), "{preview}");
         }
     }
 
@@ -1043,9 +1045,9 @@ mod tests {
     }
 
     /// A new window shows what was said and typed in a chat that stopped with
-    /// its service, beside Reopen, which is what starts it again.
+    /// its service, and nothing about its agent.
     #[test]
-    fn a_chat_that_stopped_shows_its_saved_conversation_beside_reopen() {
+    fn a_chat_that_stopped_shows_its_saved_conversation() {
         for provider in [Provider::Claude, Provider::Codex] {
             let (mut app, card, _) = refused(
                 provider,
@@ -1062,10 +1064,7 @@ mod tests {
             assert!(runtime.disconnected);
             assert_eq!(runtime.snapshot.items.len(), 2);
             assert_eq!(runtime.composer.text().trim_end(), "Kept words");
-            assert_eq!(
-                runtime.stopped(false, false).primary,
-                Some((blocked_recovery::REOPEN_LABEL, stopped::Press::Reopen, true))
-            );
+            assert!(runtime.comes_back_on_send(false));
             let session = runtime.session.clone();
             assert!(app.chat_ui.attempt(card).is_none());
 
@@ -1122,13 +1121,10 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(matches!(runtime.saved_view, Some(SavedView::Unavailable)));
         assert_eq!(runtime.empty_page(), EmptyPage::NeedsConnection);
-        // While disconnected and showing the recovery notice below, the empty
-        // transcript omits the contradictory "once ... connects" caption.
         let said = shown(&app, card);
-        assert!(
-            !said.contains("appears here once"),
-            "disconnected empty chat must not say 'appears here once ... connects': {said}"
-        );
+        let line = "Earlier messages appear here once you send a new one.";
+        assert_eq!(said.matches(line).count(), 1, "{said}");
+        assert!(!said.contains("connect"), "{said}");
         // It isn't asked for again until the chat has tried to connect again.
         drop(app.open_saved_views());
         assert!(matches!(
@@ -1315,10 +1311,6 @@ mod tests {
         assert!(!runtime.commands.is_idle(), "the page is on its way");
         assert!(runtime.composer_submit_available());
         assert_eq!(runtime.send_refusal(false), None);
-        assert!(matches!(
-            runtime.stopped(false, false).primary,
-            Some((_, stopped::Press::Reconnect, true))
-        ));
 
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
         let attempt = chat_runtime_attempt(&app, card);
@@ -1345,8 +1337,8 @@ mod tests {
             1,
             "{said}"
         );
-        assert!(said.contains("Nothing was sent."), "{said}");
-        assert!(said.contains("Reconnect"), "{said}");
+        assert!(said.contains("Your message is kept."), "{said}");
+        assert_eq!(said.matches("Retry").count(), 1, "{said}");
         assert!(!said.contains("isn't connected"), "{said}");
         assert!(!said.contains(REASON), "{said}");
     }
@@ -1908,7 +1900,7 @@ mod tests {
     }
 
     /// Nobody pressed anything, so a reopened chat whose agent doesn't come
-    /// says no more than that it isn't connected.
+    /// looks like any other: sending is what brings it back.
     #[test]
     fn a_reopened_chat_that_does_not_connect_stays_quiet_about_it() {
         let (mut app, card, attempt) = reopened(Provider::Claude);
@@ -1919,14 +1911,10 @@ mod tests {
         answer(&mut app, view, Ok(handle));
         preparation::drain_fixture(chat_runtime_mut(&mut app, card));
         let said = shown(&app, card);
-        let line = "Claude Code isn't connected. Send a message to continue.";
-        assert_eq!(said.matches(line).count(), 1, "{said}");
-        assert!(!said.contains("didn't connect"), "{said}");
-        // Sending isn't the only way on.
-        assert!(matches!(
-            chat_runtime(&app, card).stopped(false, false).primary,
-            Some(("Reconnect", stopped::Press::Reconnect, true))
-        ));
+        for absent in ["connect", "Retry", "reached", "stopped"] {
+            assert!(!said.contains(absent), "{absent}: {said}");
+        }
+        assert_eq!(chat_runtime(&app, card).send_refusal(false), None);
         assert_eq!(
             chat_runtime(&app, card).composer.text().trim_end(),
             "Kept words"
@@ -1955,7 +1943,7 @@ mod tests {
             assert_eq!(runtime.composer.text().trim_end(), "Kept words");
             let said = shown(&app, card);
             assert!(said.contains("Claude Code didn't connect"), "{said}");
-            assert!(said.contains("Nothing was sent."), "{said}");
+            assert!(said.contains("Your message is kept."), "{said}");
         }
     }
 
@@ -2103,22 +2091,21 @@ mod tests {
         assert!(kept.contains("and more"), "{kept}");
     }
 
-    /// Messages wait for the agent in the queue over the box, which stays
-    /// free for the next one, and go together, in order, once it is there.
+    /// Messages show as sent while the agent connects. The box stays free for
+    /// the next one, and they go together, in order, once it is there.
     #[test]
-    fn messages_sent_while_the_agent_connects_wait_in_the_queue() {
+    fn messages_sent_while_the_agent_connects_show_as_sent() {
         let (mut app, card, attempt, target) = resumed_to_page(Provider::Claude);
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
         assert_eq!(queued(&app, card), ["Kept words"]);
         assert!(!app.chat_composer_read_only(card));
         assert!(chat_runtime(&app, card).composer.is_empty());
         assert!(chat_runtime(&app, card).send_under_way());
-        assert_eq!(
-            chat_runtime(&app, card).queue_title(1),
-            "Queued · 1 · goes once Claude Code connects"
-        );
         let said = shown(&app, card);
-        assert!(!said.contains("Your message is sent once"), "{said}");
+        assert_eq!(said.matches("Kept words").count(), 1, "{said}");
+        for absent in ["Your message is sent once", "ueued"] {
+            assert!(!said.contains(absent), "{said}");
+        }
 
         write(&mut app, card, "And the roof");
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
@@ -2126,7 +2113,8 @@ mod tests {
         assert_eq!(chat_runtime_attempt(&app, card), attempt, "no second start");
         assert_eq!(sent(&app, card), None);
         let said = shown(&app, card);
-        assert!(said.contains("2 queued"), "{said}");
+        assert!(said.contains("And the roof"), "{said}");
+        assert!(!said.contains("ueued"), "{said}");
 
         let handle = fixture_handle(&app, card, Some(THREAD));
         answer_start(&mut app, attempt, Ok(handle));
@@ -2293,8 +2281,8 @@ mod tests {
             1,
             "{said}"
         );
-        assert!(said.contains("Nothing was sent."), "{said}");
-        assert!(said.contains("Reconnect"), "{said}");
+        assert!(said.contains("Your message is kept."), "{said}");
+        assert_eq!(said.matches("Retry").count(), 1, "{said}");
         assert!(!said.contains("Connecting to"), "{said}");
     }
 

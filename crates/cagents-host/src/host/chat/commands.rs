@@ -631,6 +631,30 @@ pub(super) fn prepare_resume(
     queue: Option<&mut Option<chat::ExitedQueue>>,
     require_open: bool,
 ) -> Result<Session, ProtocolError> {
+    let (chat, provider) = (source.id, source.launch.provider);
+    prepare_resume_source(host, source, origin, queue, require_open).inspect_err(|refusal| {
+        // Its words can name a folder or an account; its code can't. An
+        // unproven owner was logged with its reason where that was found.
+        if refusal.code != ProtocolErrorCode::UnprovenChatOwner {
+            tracing::warn!(
+                name: "chat_resume_refused",
+                %chat,
+                ?provider,
+                code = ?refusal.code,
+                retryable = refusal.retryable,
+                "a chat's agent was not started again"
+            );
+        }
+    })
+}
+
+fn prepare_resume_source(
+    host: &SharedHost,
+    source: Session,
+    origin: Option<&crate::terminal_ipc::PaneResumeOrigin>,
+    queue: Option<&mut Option<chat::ExitedQueue>>,
+    require_open: bool,
+) -> Result<Session, ProtocolError> {
     if let Some(origin) = origin {
         let registry = resume_registry(host, Some(origin))?;
         let mut store = registry.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -838,6 +862,22 @@ pub(super) fn prepare_resume(
                 }
         };
     if !closed {
+        // No record says how its last process ended, and nothing here ever
+        // will. Only another boot proves that one gone, by the proof the chat
+        // was saved with.
+        if retained_resume::uses_retained_resume(&source) {
+            tracing::warn!(
+                name: "chat_owner_unproven_no_record",
+                chat = %source.id,
+                provider = ?source.launch.provider,
+                "a chat's agent was not started again: no record says how its last process ended"
+            );
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::UnprovenChatOwner,
+                chat::UNPROVEN_OWNER_REFUSAL,
+                false,
+            ));
+        }
         return Err(retryable_unavailable(
             "The old provider owner has no confirmed close receipt. Restore its original pane and close it before reopening; no replacement was started.",
         ));

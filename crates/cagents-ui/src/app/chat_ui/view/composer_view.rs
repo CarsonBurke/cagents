@@ -253,11 +253,7 @@ impl Runtime {
         } else if self.provider_stopped() {
             format!("{} isn't running.", self.session.launch.provider.label()).into()
         } else if self.disconnected && !self.reconnects_quietly() {
-            if self.rejoin.follows() {
-                "Reconnecting to this chat. Stop is available once it's back.".into()
-            } else {
-                "This chat isn't connected. Reconnect to stop this turn.".into()
-            }
+            "Stop is available once this chat is reached again.".into()
         } else {
             "This chat isn't ready to stop right now.".into()
         }
@@ -815,63 +811,89 @@ impl Runtime {
             .selected(open)
             .on_press(action(Action::ComposerActions(target, !open)));
         let popup = open.then(|| {
-            let content: Element<'_, Message> = if self.branch_picker {
-                // Until the fork points are listed, the ones shown are the
-                // last listing's, and nothing forks while that is asked.
-                let enabled = self.can_fork(transitioning, waiting_for_workspace);
-                let mut choices: Vec<Element<'_, Message>> = Vec::new();
-                let codex = self.session.launch.provider == Provider::Codex;
-                choices.push(design::heading("Fork chat").into());
-                if waiting_for_workspace {
-                    choices.push(design::caption(WAITING_FOR_WORKSPACE).into());
-                }
-                choices.push(
-                    design::caption(if codex {
-                        "Start a new chat after a completed turn, or copy the whole chat."
-                    } else {
-                        "Start a new chat before a prompt, then edit or resend its draft."
-                    })
-                    .into(),
-                );
-                if codex {
+            let content: Element<'_, Message> =
+                if self.branch_picker {
+                    // Until the fork points are listed, the ones shown are the
+                    // last listing's, and nothing forks while that is asked.
+                    let enabled = self.can_fork(transitioning, waiting_for_workspace);
+                    let mut choices: Vec<Element<'_, Message>> = Vec::new();
+                    let codex = self.session.launch.provider == Provider::Codex;
+                    choices.push(design::heading("Fork chat").into());
+                    if waiting_for_workspace {
+                        choices.push(design::caption(WAITING_FOR_WORKSPACE).into());
+                    }
                     choices.push(
-                        crate::ui_controls::button::secondary("Fork entire chat")
-                            .width(Length::Fill)
-                            .on_press_maybe(enabled.then(|| {
-                                action(Action::Command(target, Command::Branch { id: None }))
-                            }))
+                        design::caption(if codex {
+                            "Start a new chat after a completed turn, or copy the whole chat."
+                        } else {
+                            "Start a new chat before a prompt, then edit or resend its draft."
+                        })
+                        .into(),
+                    );
+                    if codex {
+                        choices.push(
+                            crate::ui_controls::button::secondary("Fork entire chat")
+                                .width(Length::Fill)
+                                .on_press_maybe(enabled.then(|| {
+                                    action(Action::Command(target, Command::Branch { id: None }))
+                                }))
+                                .into(),
+                        );
+                    }
+                    for point in &snapshot.branch_points {
+                        choices.push(crate::interaction::tooltip(
+                            crate::ui_controls::button::secondary(point.label.as_str())
+                                .limit(36)
+                                .name(point.label.as_str())
+                                .width(Length::Fill)
+                                .on_press_maybe(enabled.then(|| {
+                                    action(Action::Command(
+                                        target,
+                                        Command::Branch {
+                                            id: Some(point.id.clone()),
+                                        },
+                                    ))
+                                })),
+                            point.label.as_str(),
+                        ));
+                    }
+                    if snapshot.branch_points.is_empty() && self.goes_by_returning() {
+                        // Only the agent can list them, and opening this starts
+                        // none.
+                        let provider = self.session.launch.provider.label();
+                        let listing = matches!(
+                            &self.idle_resume,
+                            Some((_, IdleResumeAction::Command(Command::ListBranches)))
+                        );
+                        choices.push(
+                            design::caption(format!(
+                                "Showing where to fork starts {provider} again, as a message would."
+                            ))
+                            .into(),
+                        );
+                        choices.push(
+                            crate::ui_controls::button::secondary("Show where to fork")
+                                .instead("Loading…", listing)
+                                .id(card_control_id(target.card, "chat-fork-list"))
+                                .width(Length::Fill)
+                                .on_press_maybe((enabled && !listing).then(|| {
+                                    action(Action::Command(target, Command::ListBranches))
+                                }))
+                                .into(),
+                        );
+                    }
+                    choices.push(
+                        crate::ui_controls::button::secondary("Back")
+                            .id(card_control_id(target.card, FORK_BACK_CONTROL))
+                            .on_press(action(Action::BranchPicker(target, false)))
                             .into(),
                     );
-                }
-                for point in &snapshot.branch_points {
-                    choices.push(crate::interaction::tooltip(
-                        crate::ui_controls::button::secondary(point.label.as_str())
-                            .limit(36)
-                            .name(point.label.as_str())
-                            .width(Length::Fill)
-                            .on_press_maybe(enabled.then(|| {
-                                action(Action::Command(
-                                    target,
-                                    Command::Branch {
-                                        id: Some(point.id.clone()),
-                                    },
-                                ))
-                            })),
-                        point.label.as_str(),
-                    ));
-                }
-                choices.push(
-                    crate::ui_controls::button::secondary("Back")
-                        .id(card_control_id(target.card, FORK_BACK_CONTROL))
-                        .on_press(action(Action::BranchPicker(target, false)))
-                        .into(),
-                );
-                widget::column::with_children(choices)
-                    .spacing(step::GAP_S)
-                    .into()
-            } else {
-                self.composer_menu_view(transitioning, waiting_for_workspace)
-            };
+                    widget::column::with_children(choices)
+                        .spacing(step::GAP_S)
+                        .into()
+                } else {
+                    self.composer_menu_view(transitioning, waiting_for_workspace)
+                };
             widget::container(content)
                 .id(card_control_id(target.card, COMPOSER_MENU))
                 .width(COMPOSER_MENU_WIDTH)
@@ -1699,12 +1721,7 @@ impl Runtime {
     ) -> Element<'a, Message> {
         let target = self.target;
         let open = self.model_picker.is_some();
-        let label = if self
-            .snapshot
-            .fast_mode
-            .as_ref()
-            .is_some_and(|mode| mode.enabled())
-        {
+        let label = if self.fast_mode_on() {
             Cow::Owned(format!("{label} · Fast"))
         } else {
             label
@@ -1866,16 +1883,16 @@ impl Runtime {
             ));
         }
         if own && let Some(mode) = &self.snapshot.fast_mode {
-            let parked = self.can_send_after_idle_resume();
-            let available = !self.disconnected
-                && (!self.provider_stopped() || parked)
+            let held = self.holds_choices();
+            let available = (!self.disconnected || held)
+                && (!self.provider_stopped() || held)
                 && self.queued.is_none()
-                && (self.snapshot.ready || parked)
+                && (self.snapshot.ready || held)
                 && self.snapshot.capabilities.fast_mode
                 && self.snapshot.read_only_reason.is_none()
                 && mode.changeable();
             let target = self.target;
-            let enabled = mode.enabled();
+            let enabled = self.fast_mode_on();
             let label = match mode.state {
                 crate::chat::FastModeState::Cooldown => "Fast mode · cooling down",
                 _ => "Fast mode",

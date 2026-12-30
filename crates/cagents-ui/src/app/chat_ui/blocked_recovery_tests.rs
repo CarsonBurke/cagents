@@ -1860,7 +1860,7 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
 /// so the headline and the caption name the one the chat ran on.
 #[test]
 fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
-    use blocked_recovery::{Reopen, restart_guidance, restart_headline};
+    use blocked_recovery::{Reopen, unproven_guidance, unproven_headline};
     for runtime in [false, true] {
         let (mut app, card) = blocked_app_with(true, true, runtime, Reopen::AfterRestart);
         let computer = if runtime {
@@ -1889,12 +1889,10 @@ fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
             // it waits for that instead.
             said.extend(app.blocked_failure_guidance(card));
         }
-        assert!(said.contains(&restart_headline(computer)), "{said:?}");
-        let guidance = restart_guidance(computer);
-        assert!(
-            said.iter().any(|label| label.starts_with(&guidance)),
-            "{said:?}"
-        );
+        let headline = unproven_headline(Provider::Codex);
+        assert!(said.contains(&headline), "{said:?}");
+        let guidance = unproven_guidance(true, computer);
+        assert!(said.contains(&guidance), "{said:?}");
         assert!(
             said.iter().all(|label| !label.contains("this computer")),
             "{said:?}"
@@ -1908,14 +1906,13 @@ fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
 #[test]
 fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
     use blocked_recovery::{
-        CLOSE_GUIDANCE, FRESH_EXPLANATION, HEADLINE, RESTART_CLOSE_TRADEOFF,
-        RESTART_FRESH_TRADEOFF, Reopen, restart_guidance, restart_headline,
+        CLOSE_GUIDANCE, FRESH_EXPLANATION, HEADLINE, Reopen, unproven_guidance, unproven_headline,
     };
     let here = "this computer";
-    let restart = restart_headline(here);
-    let guidance = restart_guidance(here);
-    let fresh_restart = format!("{guidance} {RESTART_FRESH_TRADEOFF}");
-    let close_restart = format!("{guidance} {RESTART_CLOSE_TRADEOFF}");
+    let provider = Provider::Codex;
+    let restart = unproven_headline(provider);
+    let fresh_restart = unproven_guidance(true, here);
+    let close_restart = unproven_guidance(false, here);
     for (recovery, reopen, headline, fresh, close_only) in [
         (
             chat::Recovery::Blocked,
@@ -1933,10 +1930,8 @@ fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
         ),
     ] {
         assert_eq!(Reopen::of(recovery), Some(reopen));
-        assert_eq!(reopen.headline(here), headline);
-        // Waiting is the way back only after a restart; no button then
-        // stands out as the next step.
-        assert_eq!(reopen.waits(), reopen == Reopen::AfterRestart);
+        assert_eq!(reopen.headline(provider), headline);
+        assert!(!reopen.waits(), "its first button is the next step");
         for (valid_recipe, caption) in [(true, fresh), (false, close_only)] {
             for runtime in [false, true] {
                 for (width, inspector) in [(900.0, false), (1280.0, false), (1280.0, true)] {
@@ -2160,6 +2155,43 @@ fn a_blocked_agent_pane_offers_close_but_not_fresh() {
             );
         }
     }
+}
+
+/// An agent that may still run keeps its pane. The new chat opens beside it,
+/// with the unsent message, and starts nothing by itself.
+#[test]
+fn an_agent_that_may_still_run_offers_a_new_chat_beside_its_pane() {
+    let (mut app, card) =
+        blocked_app_with(true, true, true, blocked_recovery::Reopen::AfterRestart);
+    let source = app.chat_return_session(card).unwrap();
+    app.workspace_model
+        .agents
+        .push(crate::app::channel_ui::close_tests::agent(&source));
+    let offered = buttons(&app, card);
+    assert!(
+        offered.contains(&("Start a new chat".to_owned(), true)),
+        "{offered:?}"
+    );
+    let before = app.cards.keys().copied().collect::<HashSet<_>>();
+    drop(app.handle_chat_ui(Action::StartFresh(card)));
+    let opened = app
+        .cards
+        .keys()
+        .copied()
+        .filter(|card| !before.contains(card))
+        .collect::<Vec<_>>();
+    let [new] = opened[..] else {
+        panic!("{} new panes", opened.len());
+    };
+    let fresh = chat_runtime(&app, new);
+    assert!(fresh.is_draft());
+    assert_ne!(fresh.session.id, source.id);
+    assert_eq!(fresh.session.launch.session_id, None);
+    assert_eq!(fresh.composer.text().trim_end(), "Keep this unsent note.");
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert!(!app.workspace_model.agents[0].closed);
 }
 
 /// A pane that explains why its conversation couldn't open does not also
@@ -2490,7 +2522,7 @@ fn a_conversation_refused_by_the_update_restore_says_which_and_reopens_after_it(
                 .any(|l| *l == UpdateWait::Unconfirmed.guidance(false)),
             "runtime={runtime}: {labels:?}"
         );
-        let retry = if runtime { "Try again" } else { "Retry Chat" };
+        let retry = if runtime { "Retry" } else { "Retry Chat" };
         assert!(
             buttons(&app, card)
                 .iter()
@@ -3008,7 +3040,7 @@ fn an_agent_whose_project_closed_reopens_it_and_starts_again() {
 /// saved conversation, and the unsent message stays.
 #[test]
 fn a_conversation_the_update_stopped_offers_reopen_and_reopens_on_request() {
-    use blocked_recovery::{REOPEN_LABEL, Reopen, STOPPED_GUIDANCE, STOPPED_HEADLINE};
+    use blocked_recovery::{REOPEN_LABEL, Reopen, STOPPED_HEADLINE};
     assert_eq!(
         Reopen::of(chat::Recovery::UpdateStopped),
         Some(Reopen::UpdateStopped)
@@ -3024,13 +3056,9 @@ fn a_conversation_the_update_stopped_offers_reopen_and_reopens_on_request() {
             labels.iter().any(|l| l == STOPPED_HEADLINE),
             "{case}: {labels:?}"
         );
-        assert!(
-            labels.iter().any(|l| l == STOPPED_GUIDANCE),
-            "{case}: {labels:?}"
-        );
         let buttons = buttons(&app, card);
         assert!(
-            buttons.iter().all(|(label, _)| !label.starts_with("Retry")
+            buttons.iter().all(|(label, _)| label != "Retry Chat"
                 && label != "Try again"
                 && label != "Start a new chat"),
             "{case}: {buttons:?}"
@@ -3079,6 +3107,36 @@ fn a_conversation_the_update_stopped_offers_reopen_and_reopens_on_request() {
     }
 }
 
+/// One the update stopped, or its service lost, looks like any other chat: a
+/// message reopens it and goes, and Reopen isn't asked for first.
+#[test]
+fn a_stopped_conversation_is_reopened_by_the_message_sent_to_it() {
+    use blocked_recovery::{REOPEN_LABEL, Reopen, STOPPED_HEADLINE};
+    for reopen in [Reopen::UpdateStopped, Reopen::DaemonLost] {
+        let (mut app, card) = blocked_app_with(true, true, true, reopen);
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target).unwrap().disconnected = true;
+        app.chat_runtime_mut(target).unwrap().refresh_failure_ui();
+        let labels = labels(&frame(app.card_view(card, true, false), 1200.0, None).0).join("\n");
+        for absent in [REOPEN_LABEL, STOPPED_HEADLINE, "Retry", "Close"] {
+            assert!(!labels.contains(absent), "{reopen:?}: {labels}");
+        }
+        assert_eq!(chat_runtime(&app, card).send_refusal(false), None);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let attempt = app.chat_ui.attempt(card).expect("the message reopens it");
+        assert_eq!(
+            attempt.session.launch.session_id.as_deref(),
+            Some(KNOWN_THREAD)
+        );
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.start_blocked, None, "{reopen:?}");
+        assert!(
+            runtime.idle_resume.is_some() || !runtime.followups.is_empty(),
+            "{reopen:?}: the message waits for it"
+        );
+    }
+}
+
 /// A refused conversation keeps its message box for the unsent draft, and
 /// its Send says why it sends nothing instead of naming a chord (#2905).
 /// Pressing it says so at the composer and keeps the draft (#5237).
@@ -3089,7 +3147,7 @@ fn blocked_send_says_why_it_cannot_send() {
             blocked_recovery::Reopen::AfterRestart,
             true,
             true,
-            blocked_recovery::UNSENDABLE_UNTIL_RESTART,
+            blocked_recovery::UNSENDABLE_UNTIL_FRESH,
         ),
         (
             blocked_recovery::Reopen::Unproven,
@@ -3103,18 +3161,12 @@ fn blocked_send_says_why_it_cannot_send() {
             true,
             blocked_recovery::UNSENDABLE,
         ),
-        // An update's refusals offer no new conversation in its place.
+        // An update's refusal offers no new conversation in its place.
         (
             blocked_recovery::Reopen::UpdateRecovery,
             true,
             true,
             blocked_recovery::UNSENDABLE_UNTIL_RESTART,
-        ),
-        (
-            blocked_recovery::Reopen::UpdateStopped,
-            true,
-            true,
-            blocked_recovery::UNSENDABLE_UNTIL_REOPENED,
         ),
     ] {
         let (mut app, card) = blocked_app_with(named, valid_recipe, true, reopen);

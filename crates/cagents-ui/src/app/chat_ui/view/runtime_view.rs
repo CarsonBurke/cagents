@@ -1310,18 +1310,26 @@ impl Runtime {
                 && !self.goes_on_after_limit()
                 && !self.followups.is_empty() =>
             {
-                queued("waiting for the agent to run again")
+                self.waits_to_come_back()
             }
             _ if self.followups_wait_for_usage(&self.snapshot)
                 || self.goes_on_after_limit() && !self.followups.is_empty() =>
             {
                 queued("waiting for usage")
             }
-            _ if self.provider_stopped() && !self.followups.is_empty() => {
-                queued("waiting for the agent to run again")
-            }
+            _ if self.provider_stopped() && !self.followups.is_empty() => self.waits_to_come_back(),
             _ => ("Queued", None),
         }
+    }
+
+    /// What waits here for a chat whose agent has ended.
+    fn waits_to_come_back(&self) -> (&'static str, Option<String>) {
+        let waits = if self.returns_on_send() {
+            "goes with your next message"
+        } else {
+            "waiting for this chat to be back"
+        };
+        ("Queued", Some(waits.to_owned()))
     }
 
     /// Why what is queued can't be sent now, while Send now is under way, was
@@ -3367,9 +3375,9 @@ impl Runtime {
         if (transitioning || connecting_to_page)
             && connecting.is_none()
             && self.queued.is_none()
-            && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
-            && !(matches!(transition, ViewTransition::Connecting { .. })
-                && (says_opening || self.says_reconnecting()))
+            && (!matches!(transition, ViewTransition::Resuming)
+                || self.comes_back_on_send(fresh_available))
+            && !(matches!(transition, ViewTransition::Connecting { .. }) && says_opening)
             && !(matches!(transition, ViewTransition::FirstStart) && says_starting)
         {
             content.push(transition_status(transition, target.card));
@@ -3430,9 +3438,11 @@ impl Runtime {
         } else if !waiting_for_account_home
             // Its line above says that it is on its way.
             && !connecting_to_page
+            && !self.comes_back_on_send(fresh_available)
+            // Its daemon is still saying whether a message starts it again.
+            && self.after_stop != AfterStop::Asked
             && (self.start_blocked.is_some()
-                || (((self.disconnected && !self.reconnects_quietly())
-                    || (self.provider_stopped() && !self.silently_parked()))
+                || ((self.disconnected || self.provider_stopped())
                     && self.auth_error().is_none()))
         {
             content.push(self.stopped_controls(
@@ -3732,6 +3742,7 @@ impl Runtime {
             })
             .or_else(|| {
                 self.start_blocked
+                    .filter(|_| !self.comes_back_on_send(fresh_available))
                     .map(|reopen| reopen.unsendable(fresh_available))
             });
         // While a plan waits, what is written here asks for changes to it.

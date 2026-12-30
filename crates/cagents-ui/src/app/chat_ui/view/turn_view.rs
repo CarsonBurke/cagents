@@ -1917,6 +1917,9 @@ impl Runtime {
             });
         }
         for followup in &self.followups {
+            if self.shown_as_sent(followup) {
+                continue;
+            }
             let entry = QueueEntry::Local(followup.id);
             let sending = self.followup_sending(followup.id);
             rows.push(QueueRow {
@@ -2382,7 +2385,29 @@ impl Runtime {
             .commands
             .iter()
             .any(|pending| pending.queued == Some(super::super::QueuedStep::Prompt));
-        self.local_prompt_view(&queued.prompt, status, Some(!sending))
+        let take_back = (!sending).then_some(Action::CancelQueued(self.target));
+        self.local_prompt_view(&queued.prompt, status, Some(take_back))
+    }
+
+    /// The held message `id`, sent to a chat whose agent comes up for it.
+    pub(super) fn sent_ahead_view(
+        &self,
+        id: u64,
+        local: &super::super::prompt::LocalPrompt,
+    ) -> Element<'static, Message> {
+        let provider = family_label(self.session.launch.provider);
+        let status = if self.followup_sending(id) {
+            "Sending…".to_owned()
+        } else if self.disconnected {
+            format!("Connecting to {provider}…")
+        } else {
+            format!("Starting {provider}…")
+        };
+        let take_back = (!self.followup_sending(id)).then_some(Action::TakeBackQueued(
+            self.target,
+            Some(QueueEntry::Local(id)),
+        ));
+        self.local_prompt_view(local, LocalStatus::Waiting(status), Some(take_back))
     }
 
     /// A message of the reader's this window holds until its conversation
@@ -2392,13 +2417,13 @@ impl Runtime {
     /// It is drawn where it will be once sent, as the reader's own message,
     /// with what it is waiting on under it: sending it cleared the composer,
     /// and a message that vanished until the provider answered would read
-    /// as lost. `take_back` offers to return it to the composer, enabled or
-    /// not, where that can be done.
+    /// as lost. `take_back` offers to return it to the composer where that can
+    /// be done, with what does it while it still can.
     pub(super) fn local_prompt_view(
         &self,
         local: &super::super::prompt::LocalPrompt,
         status: LocalStatus,
-        take_back: Option<bool>,
+        take_back: Option<Option<Action>>,
     ) -> Element<'static, Message> {
         // One message is prepared at a time; another, rarely, reads plain
         // until its turn.
@@ -2584,11 +2609,11 @@ impl Runtime {
             ),
         ));
         status.extend(controls);
-        if let Some(enabled) = take_back {
+        if let Some(press) = take_back {
             status.push(
                 crate::ui_controls::icon_button(Icon::Undo, "Take the message back to edit it")
                     .compact()
-                    .on_press_maybe(enabled.then(|| action(Action::CancelQueued(self.target))))
+                    .on_press_maybe(press.map(action))
                     .into(),
             );
         }

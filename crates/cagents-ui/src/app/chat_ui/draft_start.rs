@@ -1916,7 +1916,9 @@ impl Cagents {
         press: stopped::Press,
     ) -> Task<Message> {
         match press {
-            stopped::Press::Reconnect => self.handle_chat_ui(Action::Reconnect(target)),
+            stopped::Press::Reconnect | stopped::Press::Retry => {
+                self.handle_chat_ui(Action::Reconnect(target))
+            }
             stopped::Press::ResumeSaved => self.handle_chat_ui(Action::ResumeSaved(target)),
             stopped::Press::Reopen => self.reopen_stopped(target.card),
             stopped::Press::StartFresh | stopped::Press::SendAgain | stopped::Press::Close => {
@@ -2058,6 +2060,13 @@ impl Cagents {
         if !runtime.commands.is_idle() || runtime.disconnected || runtime.resume_failed {
             return Task::none();
         }
+        // What the person chose is set before what they wrote goes.
+        if let Some(choosing) = self.apply_held_choice(target) {
+            return choosing;
+        }
+        let Some(runtime) = self.chat_card_runtime_mut(target) else {
+            return Task::none();
+        };
         let latest = handle.snapshot();
         if latest.ready
             && !latest.busy
@@ -3155,6 +3164,13 @@ impl Cagents {
         target: Target,
         pending: IdleResumeAction,
     ) -> Task<Message> {
+        if let IdleResumeAction::Submit { revision, mode } = pending
+            && self
+                .chat_runtime(target)
+                .is_some_and(|runtime| runtime.revision == revision && runtime.sends_words(mode))
+        {
+            return self.send_by_returning(target, mode);
+        }
         if self.chat_opens_to_page(target.card) {
             // The start it needs is already on its way.
             if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -3195,56 +3211,108 @@ impl Cagents {
         reconnect
     }
 
-    /// Sends what is written in `target`'s chat, which isn't connected, by
-    /// connecting it. A chat that opens to its page meanwhile lists the
-    /// message in its queue, and leaves the box free for the next one.
-    pub(super) fn send_once_connected(
+    /// Takes the message that waited for a start with `intent`, which brought
+    /// back `target`'s chat without its agent, where starting the agent is
+    /// what sending does there. `Some(None)` is for one the transcript shows
+    /// already, which waits on where it is. The start that follows is never one of these,
+    /// so it is asked for once.
+    pub(super) fn message_starting_agent(
         &mut self,
         target: Target,
-        mode: PromptMode,
-    ) -> Task<Message> {
+        intent: chat::Intent,
+    ) -> Option<Option<IdleResumeAction>> {
+        let runtime = self.chat_card_runtime_mut(target)?;
+        let starts = match intent {
+            chat::Intent::Restore | chat::Intent::RestoreExisting | chat::Intent::OpenHistory => {
+                runtime.sends_by_resuming_saved()
+                    || (runtime.resumes_in_place() && runtime.can_send_after_idle_resume())
+            }
+            chat::Intent::RetryStart => {
+                runtime.resumes_in_place() && runtime.can_send_after_idle_resume()
+            }
+            chat::Intent::Start | chat::Intent::Resume => false,
+        };
+        if !starts {
+            return None;
+        }
+        let pending = runtime.take_idle_resume(target);
+        (pending.is_some() || runtime.holds_until_connected()).then_some(pending)
+    }
+
+    /// Sends what is written in `target`'s chat, whose agent isn't there, by
+    /// bringing it back. The transcript shows the message as sent meanwhile,
+    /// and the box is free for the next one.
+    pub(super) fn send_by_returning(&mut self, target: Target, mode: PromptMode) -> Task<Message> {
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
         };
-        // Only the agent knows its commands, and it reads one only where a
-        // message begins. It goes from the box, to be read as one then.
-        let command = may_be_command(&runtime.composer.text());
-        if command && !runtime.followups.is_empty() {
+        if may_be_command(&runtime.composer.text())
+            && (runtime.holds_until_connected()
+                || (runtime.sends_by_reconnecting() && !runtime.followups.is_empty()))
+        {
             return self.decline_send(
                 target,
                 SendRefusal::SubmissionRejected,
                 "Send or remove the messages waiting here first, then use this command.",
             );
         }
-        // So does any message to a chat that is back in a moment, as its pane
-        // says nothing of having lost it.
-        if command || runtime.reconnects_quietly() {
+        if !runtime.sends_words(mode) {
             let revision = runtime.revision;
             return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
         }
-        let connecting = if self.chat_start_pending(target.card) {
-            Task::none()
-        } else {
-            self.handle_chat_ui(Action::Reconnect(target))
-        };
-        let opens_to_page = self.chat_opens_to_page(target.card);
-        let Some(runtime) = self.chat_runtime_mut(target) else {
-            return connecting;
-        };
-        if !opens_to_page {
-            let revision = runtime.revision;
-            self.run_once_started(target, IdleResumeAction::Submit { revision, mode }, true);
-            return connecting;
+        let returning = self.bring_back_for_message(target);
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.clear_stop_on_return();
+            runtime.queue_written(true);
         }
-        runtime.clear_stop_on_return();
-        runtime.connect.ask();
-        runtime.queue_written(true);
         self.persist();
+        self.message_goes_or_returns(target);
         Task::batch([
-            connecting,
+            returning,
             self.update_resume_continued(target.card),
             self.follow_sent_message(target),
         ])
+    }
+
+    /// Starts `target`'s agent again for the messages that wait for it here.
+    pub(super) fn wake_for_messages(&mut self, target: Target) -> Task<Message> {
+        let returning = self.bring_back_for_message(target);
+        self.message_goes_or_returns(target);
+        returning
+    }
+
+    /// Brings `target`'s agent back for a message, unless that is under way.
+    fn bring_back_for_message(&mut self, target: Target) -> Task<Message> {
+        let card = target.card;
+        if self.chat_reconnects_quietly(card) {
+            return self.reattach_for_message(card, Instant::now());
+        }
+        let returning = if self.chat_start_pending(card) {
+            Task::none()
+        } else {
+            let saved = self
+                .chat_runtime(target)
+                .is_some_and(Runtime::sends_by_resuming_saved);
+            self.handle_chat_ui(if saved {
+                Action::ResumeSaved(target)
+            } else {
+                Action::Reconnect(target)
+            })
+        };
+        if self.chat_opens_to_page(card)
+            && let Some(runtime) = self.chat_runtime_mut(target)
+        {
+            runtime.connect.ask();
+        }
+        returning
+    }
+
+    /// Gives `target`'s waiting messages back, and says so, where nothing
+    /// brings its agent up after all.
+    fn message_goes_or_returns(&mut self, target: Target) {
+        if !self.start_carries_message(target.card) && !self.chat_reconnects_quietly(target.card) {
+            self.end_idle_resume(target);
+        }
     }
 
     /// Runs `pending` once the start now under way for `target` has its
@@ -3277,6 +3345,27 @@ impl Cagents {
         target: Target,
         pending: IdleResumeAction,
     ) -> Task<Message> {
+        // What was chosen meanwhile is set first, and this goes after it.
+        let pending = {
+            let Some(runtime) = self.chat_runtime_mut(target) else {
+                return Task::none();
+            };
+            if runtime.held_choices.is_empty() {
+                pending
+            } else {
+                runtime.idle_resume = Some((Some(target), pending));
+                if let Some(choosing) = self.apply_held_choice(target) {
+                    return choosing;
+                }
+                let Some(pending) = self
+                    .chat_runtime_mut(target)
+                    .and_then(|runtime| runtime.take_idle_resume(target))
+                else {
+                    return Task::none();
+                };
+                pending
+            }
+        };
         match pending {
             IdleResumeAction::Submit { revision, mode } => {
                 match self
@@ -3306,23 +3395,6 @@ impl Cagents {
                 }
             }
             IdleResumeAction::RetrySideQuestion => self.retry_side_question(target),
-            IdleResumeAction::PermissionMode { mode, remember } => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.mode_to_remember = remember.then(|| mode.clone());
-                }
-                self.chat_send(target, Command::SetPermissionMode { mode }, false)
-            }
-            IdleResumeAction::AllowEdits => {
-                // The chat may be back in another mode than it was left in.
-                if !self.edits_still_offered(target) {
-                    return Task::none();
-                }
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.mode_to_remember = None;
-                }
-                let mode = EDITING_MODE.to_owned();
-                self.chat_send(target, Command::SetPermissionMode { mode }, false)
-            }
             IdleResumeAction::Edit(edited) => self.ask_edited(target, edited),
             IdleResumeAction::Command(command) => {
                 self.handle_chat_ui(Action::Command(target, command))
@@ -3365,9 +3437,9 @@ impl Cagents {
         }
         if self
             .chat_runtime(target)
-            .is_some_and(Runtime::can_send_after_idle_resume)
+            .is_some_and(Runtime::holds_choices)
         {
-            return self.wake_parked_chat(target, IdleResumeAction::Command(command));
+            return self.hold_choice(target, command, held_choice::Terms::Plain);
         }
         self.chat_send(target, command, false)
     }
@@ -3391,9 +3463,10 @@ impl Cagents {
                 "Your first message is still being sent. Change {what} after it."
             ));
         }
-        if runtime.disconnected
-            || runtime.handle().is_none()
-            || (permissions && runtime.provider_stopped() && !runtime.can_send_after_idle_resume())
+        if !runtime.holds_choices()
+            && (runtime.disconnected
+                || runtime.handle().is_none()
+                || (permissions && runtime.provider_stopped()))
         {
             let fresh = self.chat_offers_fresh_conversation(target.card);
             return Some(match runtime.way_back("choose again", fresh) {
@@ -3681,6 +3754,12 @@ impl Cagents {
                 forget_evicted_position,
             );
         }
+        if let Some(choosing) = self.held_choice_gates(target) {
+            return choosing;
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
         let snapshot = runtime.snapshot.clone();
         if let Some(device) = elsewhere
             && runtime.commands.next_carries_attachments(&snapshot)
@@ -3836,7 +3915,7 @@ impl Cagents {
 
 /// Whether `text` begins as a command does, for an agent that has yet to say
 /// which ones it has. A path has another slash in its first word.
-fn may_be_command(text: &str) -> bool {
+pub(super) fn may_be_command(text: &str) -> bool {
     text.trim_start()
         .strip_prefix('/')
         .and_then(|rest| rest.split(char::is_whitespace).next())

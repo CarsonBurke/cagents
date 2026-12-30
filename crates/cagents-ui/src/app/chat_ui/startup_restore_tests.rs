@@ -166,9 +166,9 @@ fn initial_canonical_upgrade_keeps_existing_only_for_the_authoritative_successor
 }
 
 /// An initial pane only attaches, and the daemon refuses that for a
-/// conversation the update stopped. The pane keeps no retry of it; the
-/// reader's Reopen conversation is an explicit start, which lifts that rule and
-/// starts it again on its saved conversation.
+/// conversation the update stopped. The pane looks like any other chat's and
+/// keeps no retry of it; reopening it is an explicit start, which lifts that
+/// rule and starts it again on its saved conversation.
 #[test]
 fn reopening_a_conversation_the_update_stopped_leaves_the_attach_only_restore() {
     let (mut app, card, session) = initial_chat();
@@ -184,17 +184,16 @@ fn reopening_a_conversation_the_update_stopped_leaves_the_attach_only_restore() 
             recovery: chat::Recovery::UpdateStopped,
         }))))),
     )));
-    assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("its saved conversation is there to read");
+    };
+    assert!(runtime.comes_back_on_send(false));
     assert!(app.chat_retry_blocked(card));
-    assert!(
-        app.blocked_failure(card)
-            .is_some_and(|blocked| blocked.reopen.reopens())
-    );
     assert!(
         app.status
             .as_ref()
             .is_none_or(|notice| !notice.message.contains("Could not")),
-        "the pane says what stopped it; no error notice repeats it"
+        "nothing is said of it until it is needed"
     );
     drop(app.handle_chat_ui(Action::ReopenStopped(card)));
     let (_, intent) = scheduled(&app, card);

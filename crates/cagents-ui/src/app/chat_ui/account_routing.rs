@@ -523,8 +523,7 @@ impl Cagents {
         let card = runtime.target.card;
         let mut controls = runtime.permission_controls(
             !self.chat_start_pending(card)
-                && !runtime.disconnected
-                && (!runtime.snapshot.exited || runtime.can_send_after_idle_resume())
+                && (!(runtime.disconnected || runtime.snapshot.exited) || runtime.holds_choices())
                 && runtime.queued.is_none(),
         );
         // The default stands below the modes, and is new chats' rather than

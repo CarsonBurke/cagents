@@ -464,7 +464,8 @@ fn abandoned_for_start(
     proof: &HostSessionProof,
 ) -> Result<(), SetupError> {
     let issued = ownership.source();
-    if !ran_exactly(ownership, source)
+    let same_launch = ran_exactly(ownership, source);
+    if !same_launch
         || issued
             .terminal
             .as_deref()
@@ -472,6 +473,21 @@ fn abandoned_for_start(
         || source.terminal.is_some()
     {
         // A paired CLI view can still hold the conversation.
+        if same_launch {
+            tracing::warn!(
+                name: "chat_owner_unproven_paired_terminal",
+                chat = %source.id,
+                provider = ?source.launch.provider,
+                "a chat's agent was not started again: a terminal was paired with its last process"
+            );
+        } else {
+            tracing::warn!(
+                name: "chat_owner_unproven_other_launch",
+                chat = %source.id,
+                provider = ?source.launch.provider,
+                "a chat's agent was not started again: its last process was launched otherwise"
+            );
+        }
         return Err(SetupError::Refused(ProtocolError::new(
             ProtocolErrorCode::UnprovenChatOwner,
             crate::chat::UNPROVEN_OWNER_REFUSAL,

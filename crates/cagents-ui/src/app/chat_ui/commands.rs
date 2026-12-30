@@ -259,6 +259,12 @@ impl PendingCommand {
         self.outgoing.take().filter(|outgoing| !outgoing.arrived)
     }
 
+    /// This command as it last went.
+    #[cfg(test)]
+    pub(super) fn went(&self) -> Option<&Command> {
+        self.went.as_ref()
+    }
+
     /// Takes the message this command carried, with the command that sent
     /// it, unless the conversation already shows it.
     pub(super) fn take_message(&mut self) -> Option<(Outgoing, Command)> {
@@ -328,6 +334,46 @@ fn acts_on_turn(command: &Command) -> bool {
             ..
         } | Command::Interrupt
     )
+}
+
+/// Whether `command` has the agent work, which it does on the model and in the
+/// mode it has then.
+pub(super) fn works(command: &Command) -> bool {
+    match command {
+        Command::Prompt { .. }
+        | Command::Slash { .. }
+        | Command::Compact
+        | Command::StartQueued { .. }
+        | Command::SendQueuedNow
+        | Command::RunScheduled { .. }
+        | Command::RunMissed(_)
+        | Command::ResumeAfterLogin { .. }
+        | Command::Branch { .. }
+        | Command::RevisePlan { .. }
+        | Command::SideQuestion(_) => true,
+        // An answer goes to work that is under way already.
+        Command::Answer { .. }
+        | Command::Interrupt
+        | Command::StopSubagent { .. }
+        | Command::StopScheduled(_)
+        | Command::ShowSchedule(_)
+        | Command::LoadEarlier
+        | Command::LoadLater
+        | Command::Refresh
+        | Command::Seek { .. }
+        | Command::LoadFileChanges { .. }
+        | Command::LoadFileChangePatches { .. }
+        | Command::ReadTextCopy { .. }
+        | Command::ListBranches
+        | Command::SetModel { .. }
+        | Command::SetFastMode { .. }
+        | Command::SetPermissionMode { .. }
+        | Command::RefreshPermissions
+        | Command::UpdatePermissionSettings { .. }
+        | Command::DismissPermissionDenial { .. }
+        | Command::SetInterruptMode { .. }
+        | Command::RemoveQueued { .. } => false,
+    }
 }
 
 /// A setting a command chooses, shown as chosen while the provider takes it.
@@ -1246,6 +1292,40 @@ impl Commands {
         self.waiting.push_back((pending, command));
     }
 
+    /// Whether something waiting has the agent work once it goes.
+    pub(super) fn works_next(&self) -> bool {
+        self.waiting.iter().any(|(_, command)| works(command))
+    }
+
+    /// Moves the command `id`, where it waits, before what has the agent work.
+    pub(super) fn put_before_work(&mut self, id: u64) {
+        let Some(work) = self.waiting.iter().position(|(_, command)| works(command)) else {
+            return;
+        };
+        let mut waiting = self.waiting.iter();
+        let at = waiting.position(|(pending, _)| pending.id == id);
+        if let Some(at) = at.filter(|at| *at > work)
+            && let Some(command) = self.waiting.remove(at)
+        {
+            self.waiting.insert(work, command);
+        }
+    }
+
+    /// Whether a command here changes the setting that `command` does.
+    pub(super) fn sets_as(&self, command: &Command) -> bool {
+        self.iter()
+            .filter_map(|pending| pending.repeat.as_ref())
+            .any(|given| std::mem::discriminant(given) == std::mem::discriminant(command))
+    }
+
+    /// Drops what waits to change the setting that `command`, chosen since,
+    /// changes.
+    pub(super) fn supersede(&mut self, command: &Command) {
+        self.waiting.retain(|(_, waiting)| {
+            std::mem::discriminant(waiting) != std::mem::discriminant(command)
+        });
+    }
+
     /// Adds a command to the end of the line. Returns it to be sent now when
     /// nothing is ahead of it and it can go, as [`Self::next`] says.
     #[cfg(test)]
@@ -1650,6 +1730,16 @@ impl Commands {
             followups,
             schedule_stop: false,
         }
+    }
+
+    /// Takes out the waiting messages that may have arrived when they went
+    /// before.
+    fn withdraw_doubted(&mut self) -> Vec<(PendingCommand, Command)> {
+        let (doubted, waiting) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|(pending, _)| pending.is_doubted() && pending.message().is_some());
+        self.waiting = waiting;
+        Vec::from(doubted)
     }
 
     pub(super) fn withdraw_messages_for_source(
@@ -2586,6 +2676,30 @@ impl Runtime {
         true
     }
 
+    /// Returns every message still in line to the composer, to go when the
+    /// reader sends it. One that may have arrived before stays where it was
+    /// going, as not confirmed. Whether there was any.
+    pub(super) fn take_back_waiting(&mut self) -> bool {
+        let doubted = self.commands.withdraw_doubted();
+        let mut any = !doubted.is_empty();
+        for (mut pending, command) in doubted {
+            pending.went = Some(command);
+            if let Some((outgoing, command)) = pending.take_message() {
+                self.commands.hold_unconfirmed(outgoing, command);
+            }
+            self.let_go_as_unconfirmed(&mut pending);
+        }
+        let withdrawn = self.commands.withdraw_blocked_prompts();
+        any |= withdrawn.unconfirmed || !withdrawn.outgoing.is_empty();
+        if !withdrawn.outgoing.is_empty() {
+            self.take_back_lined_up(withdrawn.outgoing);
+        }
+        if any {
+            self.prepare_local_prompt();
+        }
+        any
+    }
+
     /// Returns `messages` the provider did not take to the composer with the
     /// held follow-ups, all in the order they were written, ahead of
     /// whatever has been written since. Neither goes on without the other:
@@ -2654,7 +2768,7 @@ impl Runtime {
     /// The model and effort the reader last chose for this conversation,
     /// whether or not the provider has confirmed them yet.
     pub(super) fn chosen_model(&self) -> ChosenModel<'_> {
-        match self.commands.chosen_model() {
+        match self.held_model().or_else(|| self.commands.chosen_model()) {
             Some((id, reasoning)) => ChosenModel {
                 id: Some(id),
                 reasoning,
@@ -2704,8 +2818,8 @@ impl Runtime {
 
     /// The permission mode the reader last chose, as [`Self::chosen_model`].
     pub(super) fn chosen_permission_mode(&self) -> Option<&str> {
-        self.commands
-            .chosen_permission_mode()
+        self.held_permission_mode()
+            .or_else(|| self.commands.chosen_permission_mode())
             .or(self.snapshot.permission_mode_ahead())
     }
 
@@ -2740,17 +2854,25 @@ impl Runtime {
                     .find(|outgoing| outgoing.in_transcript())
                     .map(|outgoing| &outgoing.prompt)
             })
+            .or_else(|| self.sent_ahead().next().map(|(_, prompt)| prompt))
     }
 
     pub(super) fn local_prompt_mut(&mut self) -> Option<&mut prompt::LocalPrompt> {
-        match &mut self.queued {
-            Some(queued) => Some(&mut queued.prompt),
-            None => self
-                .commands
-                .outgoing_mut()
-                .find(|outgoing| outgoing.in_transcript())
-                .map(|outgoing| &mut outgoing.prompt),
+        let ahead = self.sent_ahead().next().map(|(id, _)| id);
+        if let Some(queued) = &mut self.queued {
+            return Some(&mut queued.prompt);
         }
+        self.commands
+            .outgoing_mut()
+            .find(|outgoing| outgoing.in_transcript())
+            .map(|outgoing| &mut outgoing.prompt)
+            .or_else(|| {
+                self.followups
+                    .iter_mut()
+                    .find(|followup| Some(followup.id) == ahead)?
+                    .sent
+                    .as_mut()
+            })
     }
 
     /// Lets go of how the reader's local messages are drawn, which a hidden
@@ -2764,6 +2886,13 @@ impl Runtime {
         }
         for unconfirmed in &mut self.commands.unconfirmed {
             unconfirmed.outgoing.prompt.presentation = prompt::LocalPresentation::default();
+        }
+        for sent in self
+            .followups
+            .iter_mut()
+            .filter_map(|held| held.sent.as_mut())
+        {
+            sent.presentation = prompt::LocalPresentation::default();
         }
     }
 
@@ -2784,6 +2913,7 @@ impl Runtime {
                     .iter()
                     .map(|unconfirmed| &unconfirmed.outgoing.prompt),
             )
+            .chain(self.followups.iter().filter_map(|held| held.sent.as_ref()))
             .find(|prompt| source.as_ptr() == Arc::as_ptr(&prompt.source))
     }
 }
@@ -6692,10 +6822,6 @@ mod tests {
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.commands.accepted().count(), 1);
         assert_eq!(runtime.composer.text().trim_end(), "Second prompt");
-        assert_eq!(
-            chat_runtime(&app, card).stopped(false, false).primary,
-            Some(("Reconnect now", stopped::Press::Reconnect, true))
-        );
         assert!(app.chat_ui.reattach.waits(card));
 
         // Case 2: prompt 1 is still in flight and prompt 2 waits behind it
@@ -6723,10 +6849,6 @@ mod tests {
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.commands.accepted().count(), 1);
         assert_eq!(runtime.composer.text().trim_end(), "Second prompt");
-        assert_eq!(
-            chat_runtime(&app, card).stopped(false, false).primary,
-            Some(("Reconnect now", stopped::Press::Reconnect, true))
-        );
     }
 
     /// On a same-boot daemon restart, a non-retained provider died with the

@@ -2227,7 +2227,7 @@ impl Runtime {
             if self.is_draft() {
                 reopen.draft_headline().to_owned()
             } else {
-                reopen.headline(&self.computer()).into_owned()
+                reopen.headline(self.session.launch.provider).into_owned()
             }
         } else {
             summary
@@ -2652,11 +2652,10 @@ impl Runtime {
     }
 }
 
-/// The room a [`Runtime::diagnostics_toggle`] takes, where one may come.
-pub(super) fn diagnostics_room() -> Element<'static, Message> {
-    crate::ui_controls::button::quiet("Details")
-        .keep_room_for(["Details", "Hide details"])
-        .into()
+/// Whether `error` only says how the chat's agent ended.
+pub(super) fn says_agent_ended(error: &str) -> bool {
+    error.starts_with(chat::failure::PROVIDER_EXITED)
+        || error.starts_with(chat::failure::PROVIDER_OUT_OF_MEMORY)
 }
 
 /// A line of a [`Runtime::failure_card`]'s body.

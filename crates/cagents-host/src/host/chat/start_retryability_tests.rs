@@ -746,6 +746,39 @@ fn an_unmatched_ended_actor_waits_for_a_restart_rather_than_a_retry() {
     assert!(host.lock().unwrap().chats.is_empty());
 }
 
+/// A chat whose last process left no record can't be proved ended this boot,
+/// however often the person asks, so the refusal offers no other try.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_chat_whose_agent_left_no_record_is_not_offered_another_try() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated("a_chat_whose_agent_left_no_record_is_not_offered_another_try")
+    else {
+        return;
+    };
+    let (host, proof) = setup(&root, "no-record");
+    let source = retained_claude_source(&root, &proof);
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let refusal = process_inner(
+        &host,
+        0,
+        ClientRequest::ChatPrepareResume {
+            source: source.clone(),
+        },
+    )
+    .expect_err("nothing says how the chat's last process ended");
+    assert_eq!(refusal.code, ProtocolErrorCode::UnprovenChatOwner);
+    assert_eq!(refusal.message, chat::UNPROVEN_OWNER_REFUSAL);
+    assert!(!refusal.retryable);
+    assert!(host.lock().unwrap().chats.is_empty());
+}
+
 /// Only the ended actor's own record names the terminal that was paired with
 /// it. Reopen refuses that chat, so a window isn't told that it stopped.
 #[test]

@@ -1,0 +1,207 @@
+#!/bin/bash
+# A chat whose agent is gone, and what sending in it does.
+#
+# Run it in a native-evidence session's steps, from a checkout on the build
+# host, as reboot-scene.sh is (see docs/fixtures.md). It starts one
+# offline agent in a channel of the fixture project, ends it, kills every
+# process of the fixture's daemon, opens the window again and shows the chat;
+# then it sends a message there. The agent is ended once more, and its next
+# start fails. Shots:
+#
+#   ended          the chat, its agent gone, with nothing pressed
+#   ended-sent     right after a message is sent there
+#   ended-replied  once that had time to be answered
+#   ended-failed   after a message whose start failed
+#   ended-retried  after pressing Retry, where that is offered
+#
+# With `forgotten` the daemon also loses its record of the agent's process, so
+# it refuses the window the chat. It then can't prove that the process is gone
+# and refuses the message's start too: `ended-replied` shows that refusal, and
+# the scene stops there.
+#
+# With `abort` only the daemon goes, by the signal its stall watchdog ends it
+# with, while one chat is idle and another works, and is back three seconds
+# later. The window stays open throughout. The agents' helper processes live on,
+# unless `abort helpers` has them go the same way. Shots:
+#
+#   abort-idle, abort-working    each chat 15 seconds after that
+#   abort-idle-replied, abort-working-replied    after a message sent there
+#
+# With `end` it stops at the first, for a phone paired with the fixture
+# (scripts/mobile-pair-fixture) to go on from. With `end-again` it only ends
+# the agents that run now, their daemon staying.
+#
+# What the window showed goes to logs/ended-SIDE.txt in the task.
+set -euo pipefail
+trap 'echo "ended-chat-scene: line $LINENO failed" >&2' ERR
+here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+. "$here/lib/fixture-home.sh"
+export CAGENTS_EVIDENCE_TOOL=${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}
+evidence() { "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" "$@"; }
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
+fx=$CAGENTS_EVIDENCE_TASK/fixture
+require_fixture_home CLAUDE_CONFIG_DIR "$fx/home/.claude"
+frames=$fx/home/.claude/fixture-frames.jsonl
+project=$fx/home/project
+said=$CAGENTS_EVIDENCE_TASK/logs/ended-${SIDE:-side}.txt
+: >"$said"
+
+shot() {
+    evidence drive hover 1,1 >/dev/null
+    sleep 1
+    printf '== %s\n' "$1" >>"$said"
+    evidence drive --observer a11y observe >>"$said" 2>/dev/null || :
+    evidence shot "$1"
+}
+
+# press PATTERN: presses the last control whose accessible name matches, which
+# is in the rightmost pane. Fails where there is none.
+press() {
+    local at
+    at=$(evidence drive --observer a11y observe 2>/dev/null | python3 -I -c 'import re,sys
+at = ""
+for line in sys.stdin:
+    m = re.search(r"\[a\d+\]\s+(\d+),\s+(\d+)\s+(\d+)x(\d+)\s+(.*)$", line)
+    if m and re.match(sys.argv[1], m[5]):
+        x, y, w, h = map(int, m.groups()[:4])
+        at = f"{x + w // 2},{y + h // 2}"
+print(at)' "$1")
+    [ -n "$at" ] || { printf 'nothing to press for %s\n' "$1" >>"$said"; return 1; }
+    evidence drive click "$at" --settle 2 >/dev/null
+}
+
+# send TEXT [SHOT]: sends it, and shows the chat as it is at once as SHOT.
+send() {
+    press Message
+    evidence drive type "$1" >/dev/null
+    sleep 1
+    evidence drive key Return >/dev/null
+    [ -z "${2:-}" ] || evidence shot "$2"
+    sleep 8
+}
+
+# reply TEXT: what the agent says to every message from here on.
+reply() {
+    jq -cn --arg said "$1" '{type:"assistant",uuid:"ended-say-@TURN@",message:{id:"ended-say-@TURN@",role:"assistant",content:[{type:"text",text:$said}]}},
+        {type:"result",uuid:"ended-end-@TURN@",subtype:"success",is_error:false},{_end:true}' >"$frames"
+}
+
+# end_agent WHICH: kills the fixture's processes that descend from its daemon
+# for `agents`, the daemon and all of them for `all`, and aborts the daemon
+# alone for `daemon`, or with its agents' helpers for `helpers`.
+end_agent() {
+    local pids
+    read -ra pids <<<"$(python3 -I - "$CAGENTS_EVIDENCE_TASK/rt" "$1" <<'PY'
+import os, sys
+runtime = f"XDG_RUNTIME_DIR={sys.argv[1]}".encode()
+parents, daemons = {}, set()
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        stat = open(f"/proc/{pid}/stat").read()
+        environ = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+        exe = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+    except OSError:
+        continue
+    parents[int(pid)] = int(stat.rpartition(")")[2].split()[1])
+    if exe == "cagentsd" and runtime in environ:
+        daemons.add(int(pid))
+found = set(daemons)
+while more := {pid for pid, parent in parents.items() if parent in found} - found:
+    found |= more
+alone = {pid for pid in daemons if parents[pid] not in daemons}
+print(*sorted({"all": found, "agents": found - daemons, "daemon": alone, "helpers": daemons}[sys.argv[2]]))
+PY
+)"
+    [ "${#pids[@]}" -gt 0 ] || { echo 'nothing to end in this session' >&2; exit 1; }
+    case $1 in
+    daemon | helpers)
+        # A core takes longer to write than the daemon is to be away: the
+        # kernel leaves out one limited to a byte.
+        for pid in "${pids[@]}"; do prlimit --pid "$pid" --core=1; done
+        kill -ABRT "${pids[@]}"
+        ;;
+    *) kill -KILL "${pids[@]}" ;;
+    esac
+}
+
+if [ "${1:-}" = end-again ]; then
+    end_agent agents
+    exit
+fi
+
+reply 'The documentation is tidy. Two pages had old links, and both are fixed.'
+evidence cli project open "$project" >/dev/null
+channel=$(evidence cli --json channel spawn --repository "$project" --title 'Tidy the docs' |
+    jq -r 'first(.. | objects | (.channel_id // .id) | strings)')
+evidence cli agent spawn --provider claude --model haiku --surface chat \
+    --repository "$project" --channel "$channel" --name docs \
+    --prompt 'Tidy the documentation' >/dev/null
+sleep 6
+press 'Open channel Tidy the docs'
+
+if [ "${1:-}" = abort ]; then
+    jq -cn '{type:"assistant",uuid:"ended-work-@TURN@",message:{id:"ended-work-@TURN@",role:"assistant",content:[{type:"text",text:"I am reading the pages one by one."}]}},
+        {_sleep:600},{type:"result",uuid:"ended-work-end-@TURN@",subtype:"success",is_error:false},{_end:true}' >"$frames"
+    busy=$(evidence cli --json channel spawn --repository "$project" --title 'Check the pages' |
+        jq -r 'first(.. | objects | (.channel_id // .id) | strings)')
+    evidence cli agent spawn --provider claude --model haiku --surface chat \
+        --repository "$project" --channel "$busy" --name pages \
+        --prompt 'Check every page' >/dev/null
+    sleep 6
+    press 'Open channel Check the pages'
+    end_agent "${2:-daemon}"
+    sleep 3
+    evidence cli daemon start >>"$said" 2>&1
+    sleep 15
+    shot abort-working
+    reply 'All the pages are in order.'
+    press 'Open channel Tidy the docs'
+    shot abort-idle
+    send 'Check the links once more'
+    shot abort-idle-replied
+    press 'Open channel Check the pages'
+    send 'What did you find?'
+    shot abort-working-replied
+    exit
+fi
+
+# An agent whose process is gone is not one the next daemon takes up.
+end_agent agents
+sleep 4
+# The window first: native-evidence takes one that is killed for a failure.
+evidence nested niri msg action close-window >/dev/null
+sleep 2
+end_agent all
+sleep 1
+if [ "${1:-}" = forgotten ]; then
+    python3 -I - "$fx/data" <<'PY'
+import pathlib, sqlite3, sys
+store, = pathlib.Path(sys.argv[1]).rglob("workspace-model.sqlite3")
+with sqlite3.connect(store) as db:
+    for table in ("native_actor_cursors", "native_actor_ownerships"):
+        db.execute(f"DELETE FROM {table}")
+PY
+fi
+nohup "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" relaunch \
+    </dev/null >"$CAGENTS_EVIDENCE_TASK/logs/ended-relaunch-${SIDE:-side}.log" 2>&1 &
+evidence drive wait 'Tidy the docs' --timeout 90 >/dev/null
+sleep 8
+press 'Open channel Tidy the docs' || :
+# A window says nothing of a chat it can't reach while its attempts go on.
+sleep 40
+shot ended
+[ "${1:-}" != end ] || exit 0
+
+reply 'I checked the links again. All of them work.'
+send 'Check the links once more' ended-sent
+shot ended-replied
+[ "${1:-}" != forgotten ] || exit 0
+
+end_agent agents
+sleep 4
+touch "$fx/home/.claude/fixture-fail-resume"
+send 'And the images'
+shot ended-failed
+press Retry || press 'Try again' || press Reconnect || :
+sleep 8
+shot ended-retried

@@ -92,6 +92,7 @@ pub(super) enum RowBuild {
     LocalUnconfirmed(usize),
     LocalAccepted(usize),
     LocalUnsent(usize),
+    SentAhead(usize),
     ClosingActivity,
 }
 
@@ -160,6 +161,7 @@ struct SuffixKey {
     local_unconfirmed: usize,
     local_accepted: usize,
     local_unsent: usize,
+    sent_ahead: usize,
     local_prompts_hash: u64,
     closing_activity: Option<(TurnStateGlyph, String, u64)>,
 }
@@ -813,11 +815,11 @@ impl Runtime {
         }
         let empty_state = self.nothing_said().then(|| {
             let page = self.empty_page();
-            // When the disconnected recovery notice below already explains how
-            // to continue, omit a second contradictory empty-page caption
-            // ("once Codex connects" / "Send a message to begin").
+            // Where the line above the composer already explains how to
+            // continue, omit a second contradictory empty-page caption
+            // ("once you send a new one" / "Send a message to begin").
             if self.disconnected
-                && !self.reconnects_quietly()
+                && !self.comes_back_on_send(self.offers_fresh_conversation())
                 && matches!(
                     page,
                     super::super::saved_view::EmptyPage::NeedsConnection
@@ -1108,7 +1110,22 @@ impl Runtime {
             });
             local_unsent += 1;
         }
-        if local_unconfirmed + local_accepted + local_unsent > 0 {
+        let mut sent_ahead = 0;
+        for (id, prompt) in self.sent_ahead() {
+            hash_local_prompt(prompt, &mut local_hasher);
+            (self.followup_sending(id), self.disconnected).hash(&mut local_hasher);
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::SentAhead(sent_ahead),
+            });
+            sent_ahead += 1;
+        }
+        if local_unconfirmed + local_accepted + local_unsent + sent_ahead > 0 {
             self.thumbnails.version().hash(&mut local_hasher);
         }
         let local_prompts_hash = local_hasher.finish();
@@ -1181,6 +1198,7 @@ impl Runtime {
             local_unconfirmed,
             local_accepted,
             local_unsent,
+            sent_ahead,
             local_prompts_hash,
             closing_activity,
         };
@@ -2004,7 +2022,7 @@ impl Runtime {
                 disabled,
             } => earlier_history_view(self.target, *paging_earlier, *disabled),
             RowBuild::EmptyState { page } => widget::container(
-                design::transcript(page.says(self.session.launch.provider.label()))
+                design::transcript(page.says())
                     .class(cosmic::theme::Text::Custom(design::muted_text)),
             )
             .center_x(Length::Fill)
@@ -2081,6 +2099,11 @@ impl Runtime {
                         None,
                     )
                 })
+                .unwrap_or_else(|| widget::Space::new().into()),
+            RowBuild::SentAhead(nth) => self
+                .sent_ahead()
+                .nth(*nth)
+                .map(|(id, prompt)| self.sent_ahead_view(id, prompt))
                 .unwrap_or_else(|| widget::Space::new().into()),
             RowBuild::ClosingActivity => {
                 let tasks = self.task_lines();

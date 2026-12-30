@@ -2985,12 +2985,14 @@ impl Cagents {
                 // Only an unknown permanent refusal needs a named saved source.
                 (source.launch.session_id.is_some() || !self.chat_retry_blocked(card))
                     && source.fresh_start().is_some()
-                    && !self.chat_runs_as_open_agent(card, &source)
+                    && (!self.chat_runs_as_open_agent(card, &source)
+                        || self.agent_may_still_run(card))
             })
     }
     /// An open agent's pane belongs to that agent: closing its conversation
     /// retires the agent and removes the pane, so Fresh has no card to start
-    /// in. Close is that pane's recovery.
+    /// in. Close is that pane's recovery, except where the agent may still
+    /// run: a new chat then opens beside it (see `start_beside_agent`).
     pub(super) fn chat_runs_as_open_agent(&self, card: CardId, source: &chat::Session) -> bool {
         self.open_agent(card, source).is_some()
     }

@@ -648,6 +648,7 @@ fn a_first_message_goes_again_before_its_draft_is_back() {
             chat.says_nothing();
         } else {
             // An attempt that is out decides whether there is a chat.
+            make_attempt(&mut chat.app, chat.card);
             end_the_silence(&mut chat.app);
             assert!(chat.runtime().queued.is_some());
             nobody_is_there(&mut chat.app, chat.card);
@@ -658,10 +659,10 @@ fn a_first_message_goes_again_before_its_draft_is_back() {
     }
 }
 
-/// Another device's service is waited for once it said that it gives way to
-/// the next.
+/// Another device's service is waited for, whether or not it said that it
+/// gives way to the next.
 #[test]
-fn a_remote_chat_reconnects_quietly_once_its_service_left() {
+fn a_remote_chat_reconnects_quietly() {
     for leaves in [true, false] {
         let mut chat = Chat::open();
         crate::app::device_keys::place_card_on(
@@ -676,7 +677,7 @@ fn a_remote_chat_reconnects_quietly_once_its_service_left() {
             handle.disconnect_for_test();
         }
         chat.connection_ends();
-        assert_eq!(chat.runtime().reconnects_quietly(), leaves);
+        assert!(chat.runtime().reconnects_quietly(), "{leaves}");
     }
 }
 
@@ -769,4 +770,52 @@ fn a_stop_pressed_meanwhile_joins_the_one_that_was_caught() {
     settle(&mut chat.app, chat.card, Ok(()));
     chat.publish(|snapshot| snapshot.busy = false);
     chat.says_nothing();
+}
+
+/// A message cut off by a lost connection goes again only once the mode chosen
+/// meanwhile is set, and not at all where that is refused.
+#[test]
+fn a_message_goes_again_after_the_mode_chosen_meanwhile() {
+    let plan = Command::SetPermissionMode {
+        mode: "plan".into(),
+    };
+    for (fate, refused) in CAUGHT
+        .into_iter()
+        .flat_map(|fate| [(fate, false), (fate, true)])
+    {
+        let case = format!("{fate:?}, refused: {refused}");
+        let mut chat = Chat::open();
+        chat.publish(|snapshot| {
+            snapshot.capabilities.permission_modes = vec!["default".into(), "plan".into()];
+            snapshot.permission_mode = Some("default".into());
+        });
+        chat.say("Go on");
+        let key = chat.going()[0].1;
+        chat.service_goes(fate, true);
+        let target = chat.target();
+        chat.update(Action::PermissionMode(target, "plan".into(), false));
+        assert!(!chat.runtime().held_choices.is_empty(), "{case}");
+
+        chat.is_back(|_| {});
+        assert!(chat.goes(&plan), "{case}: {:?}", chat.going());
+        if refused {
+            settle(&mut chat.app, chat.card, Err("Not in this folder.".into()));
+            assert!(chat.runtime().commands.is_idle(), "{case}");
+            // One that may have arrived isn't offered as if it hadn't.
+            let returned = chat.runtime().composer.text().trim() == "Go on";
+            let doubtful = !chat.runtime().commands.unconfirmed().is_empty();
+            assert_eq!(
+                (returned, doubtful),
+                (fate == Fate::NotTaken, fate == Fate::Unknown)
+            );
+        } else {
+            settle(&mut chat.app, chat.card, Ok(()));
+            let going = chat.going();
+            assert!(
+                matches!(&going[..], [(Command::Prompt { text, .. }, again)]
+                    if text == "Go on" && *again == key),
+                "{case}: {going:?}"
+            );
+        }
+    }
 }

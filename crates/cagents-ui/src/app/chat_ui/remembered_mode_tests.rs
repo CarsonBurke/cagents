@@ -1,6 +1,6 @@
 //! A new conversation starts in the permission mode last chosen for its
 //! provider, as it starts on the model last chosen (#6600).
-use super::tests::{chat_runtime, draft_chat_for_provider, live_chat_for_provider, settle};
+use super::tests::{chat_runtime, draft_chat_for_provider, live_chat_for_provider, settle, write};
 use super::*;
 
 /// Chooses `mode` in `card`'s mode menu.
@@ -285,8 +285,8 @@ fn allowing_edits_checks_the_mode_it_is_pressed_in() {
     }
 }
 
-/// A press that wakes a parked chat goes once its provider is back, by when
-/// the chat may be in another mode.
+/// Pressed in a chat at rest, it goes with the next message, by when the chat
+/// may be in another mode. The message then stays unsent.
 #[test]
 fn allowing_edits_checks_the_mode_a_parked_chat_wakes_in() {
     for (mode, goes) in [
@@ -309,9 +309,12 @@ fn allowing_edits_checks_the_mode_a_parked_chat_wakes_in() {
         assert!(chat_runtime(&app, card).can_send_after_idle_resume());
 
         allow_edits(&mut app, card);
-        let held = chat_runtime(&app, card).idle_resume.clone();
-        assert!(matches!(held, Some((_, IdleResumeAction::AllowEdits))));
-        assert!(chat_runtime(&app, card).commands.is_idle());
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.chosen_permission_mode(), Some(EDITING_MODE));
+        assert!(runtime.idle_resume.is_none() && runtime.commands.is_idle());
+        assert!(!app.chat_start_pending(card), "choosing starts nothing");
+        write(&mut app, card, "Fix it");
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
 
         let attempt = app.chat_ui.attempt(card).expect("the parked chat wakes");
         let (attempted, session) = (attempt.target, attempt.session.clone());
@@ -324,8 +327,9 @@ fn allowing_edits_checks_the_mode_a_parked_chat_wakes_in() {
         super::tests::answer_start(&mut app, attempted, Ok(handle));
 
         let runtime = chat_runtime(&app, card);
-        assert!(runtime.idle_resume.is_none(), "{mode}");
+        assert_eq!(runtime.holds_until_connected(), goes, "{mode}");
         assert_eq!(!runtime.commands.is_idle(), goes, "{mode}");
+        assert_eq!(runtime.composer.text().trim().is_empty(), goes, "{mode}");
         let expected = if goes { EDITING_MODE } else { mode };
         assert_eq!(runtime.chosen_permission_mode(), Some(expected));
         assert_eq!(runtime.composer_note().is_none(), goes, "{mode}");
