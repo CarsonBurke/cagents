@@ -72,7 +72,7 @@ mod platform;
 
 #[cfg(target_os = "macos")]
 pub use platform::listener_providers;
-pub use platform::{census, listener_census, provider_given};
+pub use platform::{census, listener_census, provider_given, writer_of};
 
 /// Whether a process with this `environment` was started with `authority`, as
 /// a provider is and everything that it starts.
@@ -81,6 +81,73 @@ fn has_authority<'a>(environment: impl IntoIterator<Item = &'a [u8]>, authority:
     environment
         .into_iter()
         .any(|entry| entry == given.as_bytes())
+}
+
+/// A saved conversation whose last process left no record of itself.
+pub struct Unrecorded<'a> {
+    pub provider: Provider,
+    pub conversation: uuid::Uuid,
+    /// The folder the conversation runs in, which its provider never leaves.
+    pub folder: &'a std::path::Path,
+    /// What its last provider was given to act for it, where that is known.
+    pub authority: Option<&'a str>,
+    /// Whether another conversation's provider was given this.
+    pub given_elsewhere: &'a dyn Fn(&str) -> bool,
+}
+
+/// What one of this user's processes shows of itself. What it hides is `None`.
+struct Seen<'a> {
+    executable: Option<&'a std::path::Path>,
+    /// Its own name first.
+    arguments: &'a [&'a [u8]],
+    environment: Option<&'a [&'a [u8]]>,
+    folder: Option<&'a std::path::Path>,
+}
+
+impl Unrecorded<'_> {
+    /// Whether the process `seen` may write to this conversation: it names it,
+    /// or it is a provider cagents started that isn't known to be another
+    /// conversation's. A conversation can change its ID while it runs, so one
+    /// that names another conversation still counts by what it was given, or
+    /// where that is unknown by the folder it works in.
+    fn may_be_written_by(&self, seen: &Seen<'_>) -> bool {
+        let provider = self.provider;
+        let runs = seen.executable.map_or_else(
+            // One that hides what it runs can still say what it was called.
+            || {
+                seen.arguments
+                    .first()
+                    .and_then(|name| std::str::from_utf8(name).ok())
+                    .is_some_and(|name| Provider::from_program(name) == Some(provider))
+            },
+            |executable| crate::upgrade::runs_provider(provider, executable, seen.arguments),
+        );
+        if (runs || seen.executable.is_none())
+            && crate::upgrade::opens_conversation(provider, self.conversation, seen.arguments)
+        {
+            return true;
+        }
+        if !runs {
+            return false;
+        }
+        let Some(environment) = seen.environment else {
+            return true;
+        };
+        let given = environment.iter().find_map(|entry| {
+            entry
+                .strip_prefix(crate::agent_execution::AUTHORITY_ENV.as_bytes())?
+                .strip_prefix(b"=")
+        });
+        // A person's own, which names no conversation.
+        let Some(given) = given else {
+            return false;
+        };
+        match std::str::from_utf8(given) {
+            Ok(given) if self.authority == Some(given) => true,
+            Ok(given) if (self.given_elsewhere)(given) => false,
+            _ => seen.folder.is_none_or(|folder| folder == self.folder),
+        }
+    }
 }
 
 /// Whether a process with this `environment` is a command that `provider` ran.
@@ -235,4 +302,77 @@ fn wait_for_exit(mut pinned: Vec<Pinned>, limit: Duration) -> Result<Vec<Pinned>
         pinned = remaining;
     }
     Ok(pinned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const CONVERSATION: &str = "2f0c4a52-7a5e-4b0e-9a53-0d5c0ac5b3a1";
+    const ANOTHER: &str = "9b2f6a10-1c3d-4e5f-8a7b-6c5d4e3f2a1b";
+
+    /// Whether a process may write to the conversation, by what it shows.
+    fn may_write(
+        executable: Option<&str>,
+        arguments: &[&str],
+        environment: Option<&[&str]>,
+        folder: Option<&str>,
+    ) -> bool {
+        let arguments: Vec<&[u8]> = arguments.iter().map(|it| it.as_bytes()).collect();
+        let environment: Option<Vec<&[u8]>> =
+            environment.map(|it| it.iter().map(|it| it.as_bytes()).collect());
+        Unrecorded {
+            provider: Provider::Claude,
+            conversation: CONVERSATION.parse().unwrap(),
+            folder: Path::new("/project"),
+            authority: Some("ours"),
+            given_elsewhere: &|given| given == "theirs",
+        }
+        .may_be_written_by(&Seen {
+            executable: executable.map(Path::new),
+            arguments: &arguments,
+            environment: environment.as_deref(),
+            folder: folder.map(Path::new),
+        })
+    }
+
+    #[test]
+    fn only_a_provider_that_may_be_the_conversations_writes_to_it() {
+        let claude = Some("/usr/bin/claude");
+        let given = |by: &str| format!("{}={by}", crate::agent_execution::AUTHORITY_ENV);
+        let (ours, theirs, unknown) = (given("ours"), given("theirs"), given("unknown"));
+        let (ours, theirs, unknown) = ([ours.as_str()], [theirs.as_str()], [unknown.as_str()]);
+        let (here, elsewhere) = (Some("/project"), Some("/elsewhere"));
+        let resumes = ["claude", "--print", "--resume", CONVERSATION];
+        let another = ["claude", "--print", "--resume", ANOTHER];
+
+        // It names the conversation, whoever started it and wherever it is.
+        for environment in [&ours, &theirs, &unknown] {
+            assert!(may_write(claude, &resumes, Some(environment), elsewhere));
+        }
+        assert!(may_write(claude, &resumes, Some(&[]), here));
+        assert!(may_write(None, &resumes, None, None));
+        // It names another, which the conversation may have been called.
+        assert!(may_write(claude, &another, Some(&ours), here));
+        assert!(!may_write(claude, &another, Some(&theirs), here));
+        assert!(may_write(claude, &another, Some(&unknown), here));
+        assert!(may_write(claude, &another, Some(&unknown), None));
+        assert!(!may_write(claude, &another, Some(&unknown), elsewhere));
+        // A provider that hides what it was given.
+        assert!(may_write(claude, &["claude"], None, elsewhere));
+        assert!(may_write(None, &["claude"], None, None));
+        // A person's own, and what an agent left running.
+        assert!(!may_write(claude, &["claude"], Some(&["HOME=/home"]), here));
+        let server = ["python3", "-m", "http.server"];
+        assert!(!may_write(
+            Some("/usr/bin/python3"),
+            &server,
+            Some(&ours),
+            here
+        ));
+        let search = ["grep", "--resume", CONVERSATION];
+        assert!(!may_write(Some("/usr/bin/grep"), &search, Some(&[]), here));
+        assert!(!may_write(None, &["ssh", "host"], None, None));
+    }
 }

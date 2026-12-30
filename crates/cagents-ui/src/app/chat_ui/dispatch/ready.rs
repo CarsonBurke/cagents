@@ -1303,6 +1303,7 @@ impl Cagents {
                     chat::Recovery::Retry
                         | chat::Recovery::DaemonLost
                         | chat::Recovery::UpdateStopped
+                        | chat::Recovery::AfterRestart
                 ) && !account_removed
                     && attempt.shared_attachment.is_none()
                     && !attempt.upgrade_unsaved

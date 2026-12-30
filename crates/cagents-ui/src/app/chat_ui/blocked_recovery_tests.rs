@@ -129,12 +129,16 @@ fn blocked_app_with(
     let view = app.chat_runtime_mut(target).unwrap();
     view.session = source.clone();
     view.start_blocked = Some(reopen);
-    view.error = Some("Daemon proof changed".into());
+    let refusal = if reopen == blocked_recovery::Reopen::AfterRestart {
+        chat::UNPROVEN_OWNER_REFUSAL
+    } else {
+        "Daemon proof changed"
+    };
+    view.error = Some(refusal.into());
     view.replace_draft(text_editor::Content::with_text("Keep this unsent note."));
     if !runtime {
         app.chat_forget(card);
-        app.cards
-            .insert(card, CardRuntime::Failed("Daemon proof changed".into()));
+        app.cards.insert(card, CardRuntime::Failed(refusal.into()));
         app.chat_ui.blocked_starts.insert(
             card,
             blocked_recovery::BlockedStart {
@@ -1862,7 +1866,7 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
 fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
     use blocked_recovery::{Reopen, unproven_guidance, unproven_headline};
     for runtime in [false, true] {
-        let (mut app, card) = blocked_app_with(true, true, runtime, Reopen::AfterRestart);
+        let (mut app, card) = blocked_app_with(true, false, runtime, Reopen::AfterRestart);
         let computer = if runtime {
             chat_runtime_mut(&mut app, card).files_elsewhere = Some("studio".into());
             "studio"
@@ -1878,20 +1882,14 @@ fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
         };
         let (tree, _) = frame(app.card_view(card, true, false), 900.0, None);
         let mut said: Vec<String> = labels(&tree).into_iter().map(str::to_owned).collect();
-        if runtime {
-            let runtime = chat_runtime_mut(&mut app, card);
-            runtime.refresh_failure_ui();
-            let incident = runtime.failure_ui.incidents.last().unwrap();
-            let (tree, _) = frame(runtime.failure_view(incident), 900.0, None);
-            said.extend(labels(&tree).into_iter().map(str::to_owned));
-        } else {
+        if !runtime {
             // Until this window has read what is shared, the pane says that
             // it waits for that instead.
             said.extend(app.blocked_failure_guidance(card));
         }
-        let headline = unproven_headline(Provider::Codex);
+        let headline = unproven_headline(Provider::Codex, runtime);
         assert!(said.contains(&headline), "{said:?}");
-        let guidance = unproven_guidance(true, computer);
+        let guidance = unproven_guidance(false, computer);
         assert!(said.contains(&guidance), "{said:?}");
         assert!(
             said.iter().all(|label| !label.contains("this computer")),
@@ -1910,7 +1908,8 @@ fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
     };
     let here = "this computer";
     let provider = Provider::Codex;
-    let restart = unproven_headline(provider);
+    let restart = unproven_headline(provider, false);
+    let unsent = unproven_headline(provider, true);
     let fresh_restart = unproven_guidance(true, here);
     let close_restart = unproven_guidance(false, here);
     for (recovery, reopen, headline, fresh, close_only) in [
@@ -1953,9 +1952,14 @@ fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
                         );
                     }
                     let mut labels = labels(&tree);
-                    // A runtime puts the headline on its failure incident.
+                    let mut headline = headline;
+                    if runtime && reopen == Reopen::AfterRestart {
+                        // Its card is the one at the message box.
+                        headline = unsent.as_str();
+                    }
+                    // A runtime puts any other on its failure incident.
                     let incident_tree;
-                    if runtime {
+                    if runtime && reopen != Reopen::AfterRestart {
                         let target = chat_runtime(&app, card).target;
                         let runtime = app.chat_runtime_mut(target).unwrap();
                         runtime.refresh_failure_ui();
@@ -2192,6 +2196,87 @@ fn an_agent_that_may_still_run_offers_a_new_chat_beside_its_pane() {
     assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
     assert!(app.chat_ui.attempt(card).is_none());
     assert!(!app.workspace_model.agents[0].closed);
+}
+
+/// The refusal is one card at the message box: nothing in the transcript, no
+/// line of warning and no Close. What it says of the message is as the box is.
+#[test]
+fn an_agent_that_may_still_run_is_told_of_by_one_card() {
+    use blocked_recovery::{Reopen, unproven_headline};
+    for resumed in [false, true] {
+        let (mut app, card) = blocked_app_with(true, true, true, Reopen::AfterRestart);
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.set_disconnected(!resumed);
+        runtime.resume_failed = resumed;
+        runtime.refresh_failure_ui();
+        assert!(
+            runtime
+                .failure_ui
+                .incidents
+                .iter()
+                .all(|it| it.active_recovery)
+        );
+        let provider = runtime.session.launch.provider;
+        for unsent in [true, false] {
+            if !unsent {
+                chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::new());
+            }
+            let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
+            let labels = labels(&tree);
+            for (said, times) in [(unsent, 1), (!unsent, 0)] {
+                let headline = unproven_headline(provider, said);
+                assert_eq!(
+                    labels.iter().filter(|label| **label == headline).count(),
+                    times,
+                    "{labels:?}"
+                );
+            }
+            assert!(
+                labels.iter().all(|label| !label.contains("restart")),
+                "it is under Details: {labels:?}"
+            );
+            let offered = buttons(&app, card);
+            let named = |name: &str| offered.iter().any(|(label, _)| label == name);
+            assert!(named("Start a new chat"), "{offered:?}");
+            assert!(!named("Close") && !named("Retry"), "{offered:?}");
+        }
+        assert!(
+            chat_runtime(&app, card).blocked_until(true).is_none(),
+            "the empty box takes a message, which looks again"
+        );
+    }
+}
+
+/// The agent can have ended since, so sending asks again. Refused once more,
+/// the message is back in the box and the card says why.
+#[test]
+fn sending_looks_again_whether_the_agent_still_runs() {
+    let (mut app, card) =
+        blocked_app_with(true, true, true, blocked_recovery::Reopen::AfterRestart);
+    let target = chat_runtime(&app, card).target;
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime.set_disconnected(true);
+    runtime.connect.fail();
+    assert_eq!(app.composer_send_refusal(target), None);
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let attempt = tests::chat_runtime_attempt(&app, card);
+    assert_eq!(chat_runtime(&app, card).start_blocked, None);
+    tests::answer_start(
+        &mut app,
+        attempt,
+        Err(chat::StartFailure {
+            message: chat::UNPROVEN_OWNER_REFUSAL.into(),
+            recovery: chat::Recovery::AfterRestart,
+        }),
+    );
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.agent_may_still_run());
+    assert_eq!(runtime.composer.text().trim_end(), "Keep this unsent note.");
+    assert_eq!(runtime.composer_note(), None);
+    assert!(
+        app.chat_ui.attempt(card).is_none(),
+        "nothing asks by itself"
+    );
 }
 
 /// A pane that explains why its conversation couldn't open does not also
@@ -3143,12 +3228,6 @@ fn a_stopped_conversation_is_reopened_by_the_message_sent_to_it() {
 #[test]
 fn blocked_send_says_why_it_cannot_send() {
     for (reopen, named, valid_recipe, expected) in [
-        (
-            blocked_recovery::Reopen::AfterRestart,
-            true,
-            true,
-            blocked_recovery::UNSENDABLE_UNTIL_FRESH,
-        ),
         (
             blocked_recovery::Reopen::Unproven,
             true,

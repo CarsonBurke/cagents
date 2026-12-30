@@ -540,9 +540,9 @@ impl Recovery {
 /// closing a process that didn't open it, and for a step that overruns.
 pub const ACCOUNT_SWITCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(55);
 
-/// The daemon's refusal of a retained conversation whose earlier
-/// process ended without recording its close. Only a later boot proves that
-/// process gone.
+/// The daemon's refusal of a retained conversation whose earlier process left
+/// no record of its end, and may still run. A later boot proves that process
+/// gone, by the proof every such conversation is saved with.
 pub const UNPROVEN_OWNER_REFUSAL: &str = "This conversation's earlier process ended without recording its close, and cagents cannot prove that nothing else still holds the conversation, so nothing was started in its place. It can be reopened after you restart the computer it runs on.";
 
 /// How the daemon's refusal begins for a conversation whose restart after an

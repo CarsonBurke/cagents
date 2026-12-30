@@ -1,4 +1,4 @@
-use super::{PinnedProcess, Process, Provider, Survivor, command_for_display};
+use super::{PinnedProcess, Process, Provider, Seen, Survivor, Unrecorded, command_for_display};
 use std::{io, path::Path};
 
 /// What `/proc/<pid>/stat` says of one process.
@@ -155,6 +155,71 @@ pub fn provider_given(provider: Provider, authority: &str) -> Result<bool, Strin
         Ok(Some(survivor(process, pid, stat, true)))
     })?;
     Ok(!providers.is_empty())
+}
+
+/// A process that may still write to `conversation`, whose last process left
+/// no record. `Ok(None)` proves that none does. An error is a process that
+/// couldn't be read, which can be one that was just starting or ending.
+pub fn writer_of(conversation: &Unrecorded<'_>) -> Result<Option<Survivor>, String> {
+    writer_in(Path::new("/proc"), conversation)
+}
+
+fn writer_in(proc: &Path, conversation: &Unrecorded<'_>) -> Result<Option<Survivor>, String> {
+    let uid = crate::daemon::current_uid();
+    let found = scan(proc, |process, pid, stat| {
+        if stat.zombie || !owned_by(process, uid)? {
+            return Ok(None);
+        }
+        // `None` for what it hides.
+        fn shown<T>(pid: i32, read: io::Result<T>) -> Result<Option<T>, String> {
+            match read {
+                Ok(read) => Ok(Some(read)),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+                Err(error) => Err(format!("Cannot read process {pid}: {error}")),
+            }
+        }
+        // What a process that has gone since showed doesn't count.
+        let gone = || read_stat(process).map(|now| now.is_none_or(|now| now.start != stat.start));
+        let unread = |error: String| if gone()? { Ok(None) } else { Err(error) };
+        let command = match shown(pid, std::fs::read(process.join("cmdline"))) {
+            Ok(command) => command.unwrap_or_default(),
+            Err(error) => return unread(error),
+        };
+        let environment = match shown(pid, std::fs::read(process.join("environ"))) {
+            Ok(environment) => environment,
+            Err(error) => return unread(error),
+        };
+        if command.is_empty() && environment.as_ref().is_some_and(Vec::is_empty) {
+            // A process that execs shows neither of them for a moment, and
+            // neither does one on its way out.
+            return unread(format!("Process {pid} is still starting"));
+        }
+        let executable = match shown(pid, std::fs::read_link(process.join("exe"))) {
+            Ok(executable) => executable,
+            Err(error) => return unread(error),
+        };
+        // One whose folder was removed says so after its name.
+        let folder = std::fs::read_link(process.join("cwd"))
+            .ok()
+            .filter(|folder| {
+                !folder
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .ends_with(b" (deleted)")
+            });
+        let arguments: Vec<&[u8]> =
+            entries(command.strip_suffix(b"\0").unwrap_or(&command)).collect();
+        let environment: Option<Vec<&[u8]>> =
+            environment.as_deref().map(|it| entries(it).collect());
+        let writes = conversation.may_be_written_by(&Seen {
+            executable: executable.as_deref(),
+            arguments: &arguments,
+            environment: environment.as_deref(),
+            folder: folder.as_deref(),
+        });
+        Ok((writes && !gone()?).then(|| survivor(process, pid, stat, true)))
+    })?;
+    Ok(found.into_iter().next())
 }
 
 /// The entries of what `/proc/<pid>/environ` holds.

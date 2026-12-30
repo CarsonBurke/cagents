@@ -746,37 +746,197 @@ fn an_unmatched_ended_actor_waits_for_a_restart_rather_than_a_retry() {
     assert!(host.lock().unwrap().chats.is_empty());
 }
 
-/// A chat whose last process left no record can't be proved ended this boot,
-/// however often the person asks, so the refusal offers no other try.
+/// Asks for the resume of `source`, as sending to its ended chat does.
+fn prepare(
+    host: &SharedHost,
+    source: &Session,
+) -> Result<Session, crate::terminal_ipc::ProtocolError> {
+    match process_inner(
+        host,
+        0,
+        ClientRequest::ChatPrepareResume {
+            source: source.clone(),
+        },
+    )? {
+        ServerResponse::ChatResumePrepared { session } => Ok(session),
+        _ => panic!("a resume answers with what it prepared"),
+    }
+}
+
+/// A chat whose agent left no record. Its conversation is its own, as every
+/// process of this user counts, those of other tests included.
+fn unrecorded_claude_source(root: &Path, proof: &HostSessionProof) -> Session {
+    let mut source = retained_claude_source(root, proof);
+    source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    source
+}
+
+/// A process that runs as Claude in the project, with `arguments`, and
+/// `authority` as what it was given to act for its chat.
+fn claude(root: &Path, arguments: &[&str], authority: Option<&str>) -> FixtureServer {
+    let program = root.join("bin/claude");
+    if !program.exists() {
+        fs::copy("/bin/sh", &program).unwrap();
+    }
+    let mut command = Command::new(program);
+    command
+        .args(["-c", "read line", "claude", "--print"])
+        .args(arguments)
+        .current_dir(root.join("project"))
+        .env_remove(crate::agent_execution::AUTHORITY_ENV)
+        .stdin(std::process::Stdio::piped())
+        .process_group(0);
+    if let Some(authority) = authority {
+        command.env(crate::agent_execution::AUTHORITY_ENV, authority);
+    }
+    FixtureServer(command.spawn().unwrap())
+}
+
+/// Nothing of a chat's last agent runs, which left no record of itself: the
+/// chat goes on.
 #[test]
 #[cfg_attr(
     target_os = "macos",
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
-fn a_chat_whose_agent_left_no_record_is_not_offered_another_try() {
+fn a_chat_without_a_record_goes_on_once_nothing_of_its_agent_runs() {
     if crate::retained_fixture::run_isolated() {
         return;
     }
-    let Some(root) = isolated("a_chat_whose_agent_left_no_record_is_not_offered_another_try")
+    let Some(root) = isolated("a_chat_without_a_record_goes_on_once_nothing_of_its_agent_runs")
     else {
         return;
     };
     let (host, proof) = setup(&root, "no-record");
-    let source = retained_claude_source(&root, &proof);
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
-    let refusal = process_inner(
-        &host,
-        0,
-        ClientRequest::ChatPrepareResume {
-            source: source.clone(),
-        },
-    )
-    .expect_err("nothing says how the chat's last process ended");
-    assert_eq!(refusal.code, ProtocolErrorCode::UnprovenChatOwner);
-    assert_eq!(refusal.message, chat::UNPROVEN_OWNER_REFUSAL);
-    assert!(!refusal.retryable);
+    let source = unrecorded_claude_source(&root, &proof);
+    let session = prepare(&host, &source).unwrap();
+    assert_ne!(session.id, source.id);
+    assert_eq!(session.launch, source.launch);
     assert!(host.lock().unwrap().chats.is_empty());
+}
+
+/// A chat's last agent left no record and still runs. It is never joined by a
+/// second one, and the refusal names it. Once it has ended the chat goes on.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_chat_without_a_record_is_refused_while_its_agent_may_run() {
+    use crate::agent_execution::HostedSession;
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated("a_chat_without_a_record_is_refused_while_its_agent_may_run") else {
+        return;
+    };
+    let (host, proof) = setup(&root, "no-record-live");
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let source = unrecorded_claude_source(&root, &proof);
+    let given = |session: &Session| {
+        super::super::agent_execution::registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .fresh_agent_authority(&HostedSession::Chat(session.clone()))
+            .unwrap()
+            .token()
+            .unwrap()
+            .to_owned()
+    };
+    let own = given(&source);
+    let theirs = given(&unrecorded_claude_source(&root, &proof));
+    let other = uuid::Uuid::new_v4().to_string();
+
+    let conversation = source.launch.session_id.clone().unwrap();
+    let may_be_it: [(&str, &[&str], Option<&str>); 3] = [
+        (
+            "it names the conversation",
+            &["--resume", &conversation],
+            None,
+        ),
+        ("it was given what the chat's agent was", &[], Some(&own)),
+        (
+            "nothing says whose it is",
+            &["--resume", &other],
+            Some("unknown"),
+        ),
+    ];
+    for (why, arguments, authority) in may_be_it {
+        let mut agent = claude(&root, arguments, authority);
+        let refusal = prepare(&host, &source).expect_err(why);
+        assert_eq!(refusal.code, ProtocolErrorCode::UnprovenChatOwner, "{why}");
+        assert!(!refusal.retryable);
+        let named = format!("Process {} (claude) may still be running it", agent.0.id());
+        assert!(refusal.message.contains(&named), "{why}: {refusal:?}");
+        assert!(host.lock().unwrap().chats.is_empty());
+        agent.0.kill().unwrap();
+        agent.0.wait().unwrap();
+    }
+
+    let _another = claude(&root, &["--resume", &other], Some(&theirs));
+    let _persons = claude(&root, &[], None);
+    prepare(&host, &source).expect("neither is this chat's agent");
+}
+
+/// A helper's discovery file outlived it, and its PID now names another
+/// process, which isn't the helper.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_reused_pid_is_not_taken_for_a_chats_agent() {
+    use crate::daemon::holder_registry::{self, Kind, Process};
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated("a_reused_pid_is_not_taken_for_a_chats_agent") else {
+        return;
+    };
+    let (host, proof) = setup(&root, "no-record-reused");
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let source = unrecorded_claude_source(&root, &proof);
+    let now = claude(&root, &[], None);
+    let current = Process::read(now.0.id() as i32).unwrap();
+    let earlier = Process {
+        start: current.start - 1,
+        ..current.clone()
+    };
+    let directory = holder_registry::directory(Kind::Native).unwrap();
+    crate::secure_file::prepare_private_directory(&directory).unwrap();
+    let record = |process: &Process| holder_registry::Record {
+        version: 4,
+        build: Some(holder_registry::BuildIdentity {
+            version: "fixture".into(),
+            commit: None,
+            capabilities: vec![holder_registry::RETAINED_CLAUDE_CAPABILITY.into()],
+        }),
+        kind: Kind::Native,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot: proof.boot_id.clone(),
+        terminal: source.id,
+        holder: process.clone(),
+        root: process.clone(),
+    };
+    record(&earlier).create(&directory).unwrap();
+    assert!(matches!(
+        unrecorded::left_of(&host, &source),
+        Ok(unrecorded::Left::Nothing)
+    ));
+
+    // The same PID as the helper it was recorded for is the helper.
+    std::fs::remove_file(holder_registry::socket(&directory, source.id).with_extension("json"))
+        .unwrap();
+    record(&current).create(&directory).unwrap();
+    assert!(matches!(
+        unrecorded::left_of(&host, &source),
+        Ok(unrecorded::Left::Process { pid, .. }) if pid == current.pid
+    ));
 }
 
 /// Only the ended actor's own record names the terminal that was paired with

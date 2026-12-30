@@ -1,4 +1,4 @@
-use super::{PinnedProcess, Process, Provider, Survivor, command_for_display};
+use super::{PinnedProcess, Process, Provider, Seen, Survivor, Unrecorded, command_for_display};
 use crate::process::table::{self, Record};
 use std::{io, os::unix::ffi::OsStrExt, path::Path};
 
@@ -182,6 +182,72 @@ pub fn provider_given(provider: Provider, authority: &str) -> Result<bool, Strin
         Ok(Some(survivor(record, true)))
     })?;
     Ok(!providers.is_empty())
+}
+
+/// A process that may still write to `conversation`; see the Linux scan. One
+/// that hides its environment, or wrote over what it was started with, counts
+/// where it runs the provider.
+pub fn writer_of(conversation: &Unrecorded<'_>) -> Result<Option<Survivor>, String> {
+    use crate::process::{
+        ending::{PATIENCE, Patience, Stage},
+        inspect,
+    };
+
+    let uid = crate::daemon::current_uid();
+    let patience = Patience::new(PATIENCE);
+    let found = scan(|record| {
+        let pid = record.bsd.pbsi_pid;
+        if record.bsd.pbsi_status == libc::SZOMB || record.bsd.pbsi_ruid != uid {
+            return Ok(None);
+        }
+        let ended = || {
+            table::stage(pid as i32, &patience)
+                .map(|stage| stage == Stage::Ended)
+                .map_err(|error| read_error(pid as i32, error))
+        };
+        let executable = Process {
+            pid: pid as i32,
+            start: record.start.unwrap_or_default(),
+        }
+        .executable()
+        .ok();
+        let invocation = match inspect::arguments(pid) {
+            Ok(invocation) => invocation,
+            // The system's own programs can refuse to say. No provider is one.
+            Err(_) if executable.as_deref().is_some_and(is_system_program) => return Ok(None),
+            Err(error) => {
+                return if ended()? {
+                    Ok(None)
+                } else {
+                    Err(read_error(pid as i32, error))
+                };
+            }
+        };
+        let folder = inspect::working_directory(pid).ok();
+        let arguments: Vec<&[u8]> = invocation.arguments.iter().map(Vec::as_slice).collect();
+        let environment: Vec<&[u8]> = invocation.environment.iter().map(Vec::as_slice).collect();
+        let writes = conversation.may_be_written_by(&Seen {
+            executable: executable.as_deref(),
+            arguments: &arguments,
+            environment: (!environment.is_empty()).then_some(environment.as_slice()),
+            folder: folder.as_deref(),
+        });
+        Ok((writes && !ended()?).then(|| survivor(record, true)))
+    })?;
+    Ok(found.into_iter().next())
+}
+
+fn is_system_program(executable: &Path) -> bool {
+    [
+        "/System/",
+        "/usr/libexec/",
+        "/usr/sbin/",
+        "/usr/bin/",
+        "/sbin/",
+        "/bin/",
+    ]
+    .iter()
+    .any(|directory| executable.starts_with(directory))
 }
 
 fn still_proves(record: &Record, original: &Process, before: Leader) -> Result<bool, String> {

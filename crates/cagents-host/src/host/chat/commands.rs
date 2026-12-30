@@ -648,6 +648,29 @@ pub(super) fn prepare_resume(
     })
 }
 
+/// Refuses a chat whose last process, which left no record, may still run.
+/// Asking again finds the same until that process ends.
+fn unproven_owner(source: &Session, left: &unrecorded::Left) -> ProtocolError {
+    let running = match left {
+        unrecorded::Left::Process { pid, name } => Some((pid, name)),
+        _ => None,
+    };
+    tracing::warn!(
+        name: "chat_owner_unproven_no_record",
+        chat = %source.id,
+        provider = ?source.launch.provider,
+        running = ?running.map(|(pid, _)| pid),
+        "a chat's agent was not started again: no record says how its last process ended"
+    );
+    let mut reason = chat::UNPROVEN_OWNER_REFUSAL.to_owned();
+    if let Some((pid, name)) = running {
+        reason.push_str(&format!(
+            " Process {pid} ({name}) may still be running it; once that has ended, send again."
+        ));
+    }
+    ProtocolError::new(ProtocolErrorCode::UnprovenChatOwner, reason, false)
+}
+
 fn prepare_resume_source(
     host: &SharedHost,
     source: Session,
@@ -861,23 +884,25 @@ fn prepare_resume_source(
                     Err(()) => false,
                 }
         };
+    // No record says how its last process ended, so what still runs decides.
+    let closed = closed
+        || if retained_resume::uses_retained_resume(&source) {
+            match unrecorded::left_of(host, &source).map_err(setup_error)? {
+                unrecorded::Left::Nothing => {
+                    tracing::info!(
+                        name: "chat_owner_gone_without_record",
+                        chat = %source.id,
+                        provider = ?source.launch.provider,
+                        "nothing is left of a chat's last agent, which had no record"
+                    );
+                    true
+                }
+                left => return Err(unproven_owner(&source, &left)),
+            }
+        } else {
+            false
+        };
     if !closed {
-        // No record says how its last process ended, and nothing here ever
-        // will. Only another boot proves that one gone, by the proof the chat
-        // was saved with.
-        if retained_resume::uses_retained_resume(&source) {
-            tracing::warn!(
-                name: "chat_owner_unproven_no_record",
-                chat = %source.id,
-                provider = ?source.launch.provider,
-                "a chat's agent was not started again: no record says how its last process ended"
-            );
-            return Err(ProtocolError::new(
-                ProtocolErrorCode::UnprovenChatOwner,
-                chat::UNPROVEN_OWNER_REFUSAL,
-                false,
-            ));
-        }
         return Err(retryable_unavailable(
             "The old provider owner has no confirmed close receipt. Restore its original pane and close it before reopening; no replacement was started.",
         ));
