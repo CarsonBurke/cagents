@@ -1590,9 +1590,11 @@ async fn trash_keeps_the_file(folder: &Path, file: &str) -> Result<(), FileIoErr
     eprintln!("trash {}: {answer:?}", source.display());
     if answer.is_ok() {
         assert!(!source.exists());
-        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         // SAFETY: getuid has no preconditions.
         let user = unsafe { libc::getuid() };
+        // The system's Trash is in the account's home, not in the one that
+        // HOME gives this test process.
+        let home = cagents::test_fixture::account_home(user).unwrap();
         let places = [
             home.join(".Trash"),
             folder.join(format!(".Trashes/{user}")),

@@ -373,7 +373,8 @@ fn resolve_protected(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-pub(crate) fn account_home(uid: libc::uid_t) -> io::Result<PathBuf> {
+/// The home the system has for `uid`, whatever `HOME` says.
+pub fn account_home(uid: libc::uid_t) -> io::Result<PathBuf> {
     let mut buffer = vec![0_u8; 16 * 1024];
     loop {
         let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
