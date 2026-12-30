@@ -16668,8 +16668,8 @@ fn every_providers_default_names_the_model_it_resolves_to() {
         },
     ];
     let renderer = crate::app::tests::headless_renderer();
-    // Each provider's models are listed as the rail shows them, one
-    // provider at a time under its heading.
+    // Each provider's models are listed as the toolbar over them shows them,
+    // one provider at a time; the toolbar names the provider.
     let texts_for = |browsing: Provider| {
         let (mut list, _) = model_list(
             Target {
@@ -16686,34 +16686,42 @@ fn every_providers_default_names_the_model_it_resolves_to() {
         let texts = operated(&mut list, &mut tree, &node, &renderer, Texts(Vec::new()));
         texts.0
     };
-    let texts: Vec<String> = offers
+    let texts: Vec<Vec<String>> = offers
         .iter()
-        .flat_map(|offer| texts_for(offer.provider))
+        .map(|offer| texts_for(offer.provider))
         .collect();
-    let after = |heading: &str| {
-        let at = texts.iter().position(|text| text == heading).unwrap();
-        texts[at + 1..].iter().take(2).cloned().collect::<Vec<_>>()
+    let first = |provider: Provider| {
+        let at = offers
+            .iter()
+            .position(|offer| offer.provider == provider)
+            .unwrap();
+        texts[at].iter().take(2).cloned().collect::<Vec<_>>()
     };
-    assert_eq!(after("Codex"), ["GPT-5.5", "Default"], "{texts:?}");
-    assert_eq!(after("Claude"), ["Opus 5.5", "Default"], "{texts:?}");
+    assert_eq!(first(Provider::Codex), ["GPT-5.5", "Default"], "{texts:?}");
     assert_eq!(
-        after("Antigravity"),
+        first(Provider::Claude),
+        ["Opus 5.5", "Default"],
+        "{texts:?}"
+    );
+    assert_eq!(
+        first(Provider::Antigravity),
         ["Gemini 4 Neon", "Default"],
         "{texts:?}"
     );
     assert_eq!(
-        after("Other models"),
+        first(Provider::Omp),
         ["Default model", "Whichever its settings choose"],
         "{texts:?}"
     );
     assert_eq!(
-        after("Muse"),
+        first(Provider::Muse),
         ["Default model", "Its models are listed once it has run"],
         "{texts:?}"
     );
     assert!(
         !texts
             .iter()
+            .flatten()
             .any(|text| text.contains("would choose itself")),
         "{texts:?}"
     );
