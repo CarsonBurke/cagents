@@ -324,8 +324,9 @@ count, so with a popup or a second window open this is an upper bound.
 step of a launch: the window lease, the daemon's answer, the saved workspace,
 the application's start, its window, its first frame and the first in which
 nothing in view is still loading, and once for every conversation that
-connects. The first launch of a native evidence session also counts the
-harness's wait before the executable replaces it, so compare later launches.
+connects. `fonts read` comes from a thread beside these: the first text to be
+shaped waits for it. The first launch of a native evidence session also counts
+the harness's wait before the executable replaces it, so compare later launches.
 `ui-trace latency first conversations shown MS`, `channel shown MS` and
 `comparison shown MS` run from asking for a view to the first frame where
 nothing in the visible panes is still loading; opening another view first

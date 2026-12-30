@@ -1564,6 +1564,7 @@ dependencies = [
  "crossbeam-channel",
  "directories",
  "foldhash 0.2.0",
+ "fontconfig-parser",
  "glob",
  "hayro",
  "iced_accessibility",

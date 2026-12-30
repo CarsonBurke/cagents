@@ -102,6 +102,10 @@ shlex = "2.0.1"
 # Named for what the application turns on, as `phf` is.
 wayland-client = { workspace = true, features = ["system"] }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# Says where the fonts are; already in the resolved graph through fontdb.
+fontconfig-parser = { version = "0.5.8", default-features = false }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Moves a file or folder to the Trash; winit already links these versions.
 objc2 = "0.6.4"

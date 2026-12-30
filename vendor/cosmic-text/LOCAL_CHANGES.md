@@ -74,6 +74,12 @@ and src/font/system/fallback_choice_tests.rs that every fallback choice over
 the repository fonts, for each family, weight, style and script, is the one
 upstream made.
 
+Installed fonts from the caller
+
+FontSystem::new_with_installed_fonts is new_with_fonts for a caller that puts
+the installed fonts into the database itself, because it knows what they say
+without opening them all (crates/cagents-ui-kit/src/installed_fonts.rs).
+
 Line strut
 
 Every visual line reserves at least the ascent and descent of its line's
