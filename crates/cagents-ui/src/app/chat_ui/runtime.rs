@@ -933,6 +933,15 @@ impl Runtime {
             .map_or_else(|| Arc::clone(&self.snapshot), |handle| handle.snapshot())
     }
 
+    /// The messages that are here, of which a new connection to the
+    /// conversation is sent only what changed: those the last one left, or
+    /// else the page's.
+    pub(in crate::app) fn kept_snapshot(&self) -> Arc<Snapshot> {
+        self.handle()
+            .and_then(|handle| handle.resident_snapshot_with_clock())
+            .map_or_else(|| Arc::clone(&self.snapshot), |(snapshot, _)| snapshot)
+    }
+
     pub(in crate::app) fn waiting_messages_in(
         &self,
         snapshot: &Snapshot,

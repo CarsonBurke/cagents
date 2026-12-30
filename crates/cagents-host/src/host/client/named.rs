@@ -14,24 +14,25 @@ use crate::terminal_ipc::named::{
     CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
     ChatAutomations, ChatBranchBefore, ChatBranchBeforeReply, ChatChildren, ChatContinueOn,
     ChatFind, ChatFindReply, ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply,
-    ChatOwnWindow, ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime,
-    ChatRequestTimes, ChatRequestTimesReply, ChatResumesAfterStop, ChatResumesAfterStopReply,
-    ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop,
-    ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished, ChatUnfinishedReply,
-    ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, CommandJson, CommandJsonReply,
-    DaemonShutdownWaiting, DaemonShutdownWaitingReply, DeviceAnswerers, DeviceAnswerersReply,
-    DevicePrompts, DevicePromptsReply, HostedChat, InterruptAgent, LimitWaitChange, LimitWaits,
-    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
-    ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply,
-    PromptDevices, PromptDevicesReply, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
-    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
-    WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    ChatOwnWindow, ChatPendingRequests, ChatPendingRequestsReply, ChatReattach, ChatReattachReply,
+    ChatReopens, ChatRequestTime, ChatRequestTimes, ChatRequestTimesReply, ChatResumesAfterStop,
+    ChatResumesAfterStopReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
+    ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatTaskStop, ChatTaskStopReply,
+    ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
+    CommandJson, CommandJsonReply, DaemonShutdownWaiting, DaemonShutdownWaitingReply,
+    DeviceAnswerers, DeviceAnswerersReply, DevicePrompts, DevicePromptsReply, HostedChat,
+    InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest, MergePullRequestReply,
+    MobileSession, MobileSessions, MobileSessionsV2, ModelCatalog, ModelCatalogReply,
+    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
+    PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, PromptDevices,
+    PromptDevicesReply, Recorded, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
+    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce,
+    SessionListing, SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent,
+    StartAgentReply, StartAttached, StartAttachedReply, StartUpdate, StartUpdateReply,
+    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus,
+    UpdateStatusReply, UsageReport, UsageReportReply, WatchFiles, WorkFetch, WorkHolders,
+    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -109,8 +110,11 @@ pub(super) fn serve(
             Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
         };
     }
-    let replay =
-        (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
+    let replay = match capability {
+        Some(AttachCheckedTerminal::CAPABILITY) => Some(delivery.replay_hold()),
+        Some(ChatReattach::CAPABILITY) => Some(delivery.chat_attach_hold()),
+        _ => None,
+    };
     let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY)
         || capability == Some(crate::device_service::worktree_removal::Request::CAPABILITY)
         || capability == Some(crate::worktree_deletion::Request::CAPABILITY)
@@ -169,7 +173,10 @@ pub(super) fn serve(
                         replay
                             .push(ServerEnvelope {
                                 version: PROTOCOL_VERSION,
-                                request_id: None,
+                                // An answer that follows the reply is to the
+                                // same request.
+                                request_id: matches!(message, ServerMessage::Response { .. })
+                                    .then_some(frame.request_id),
                                 proof: proof.clone(),
                                 message,
                             })
@@ -344,6 +351,7 @@ fn dispatch(
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
         Some(ChatOwnWindow::CAPABILITY) => chats::own_window(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
+        Some(ChatReattach::CAPABILITY) => chats::reattach(host, client_id, stream, frame, proof),
         Some(terminals::EndCodexForChat::CAPABILITY) => {
             terminals::end_codex_for_chat(host, client_id, frame, proof)
         }
@@ -808,6 +816,10 @@ fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
         Some(ChatStop::CAPABILITY) => payload::<ChatStop>(frame).map_or(Needs::Nothing, |stop| {
             Needs::Session(Kind::Native, stop.chat)
         }),
+        Some(ChatReattach::CAPABILITY) => payload::<ChatReattach>(frame)
+            .map_or(Needs::Nothing, |attach| {
+                Needs::Session(Kind::Native, attach.session.id)
+            }),
         Some(LimitWaits::CAPABILITY) => {
             payload::<LimitWaits>(frame).map_or(Needs::Nothing, limit_waits_needs)
         }

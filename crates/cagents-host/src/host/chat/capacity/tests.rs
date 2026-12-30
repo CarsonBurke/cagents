@@ -500,6 +500,73 @@ fn a_finished_run_opens_at_its_end_and_a_parked_chat_where_it_was_left() {
     assert_eq!(handle.snapshot(None).unwrap().items, page(172..300).items);
 }
 
+/// A lost link ends a window's connection and leaves the window the messages,
+/// so that these don't have to come over the link again.
+#[test]
+fn a_window_that_attaches_again_is_sent_the_messages_it_lacks() {
+    use crate::chat::client::{ClientHandle, Reconnect};
+    use std::{
+        io::{Read, Write},
+        net::Shutdown,
+        os::unix::net::UnixStream,
+    };
+
+    let handle = Handle::fixture_ended_showing(ended_window(20..148), None);
+    let (host, mut source, _) = host_ended(&handle, BTreeMap::new());
+    source.proof = Some(host.proof().clone());
+    // The conversation as a window with the messages `held` has it once it is
+    // attached, and what the daemon sent for that.
+    let attach = |held: Option<chat::Snapshot>| {
+        let (window, mut near) = UnixStream::pair().unwrap();
+        let (mut far, daemon) = UnixStream::pair().unwrap();
+        let mut asked = near.try_clone().unwrap();
+        let mut asks = far.try_clone().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                crate::host::client::serve_fixture_user(daemon, 1, Arc::clone(&host));
+            });
+            scope.spawn(move || {
+                let _ = std::io::copy(&mut asked, &mut asks);
+                let _ = asks.shutdown(Shutdown::Write);
+            });
+            let sent = scope.spawn(move || {
+                let mut sent = Vec::new();
+                let mut piece = [0; 4096];
+                while let Ok(length @ 1..) = far.read(&mut piece) {
+                    sent.extend_from_slice(&piece[..length]);
+                    let _ = near.write_all(&piece[..length]);
+                }
+                sent
+            });
+            let client = ClientHandle::fixture_restore_on(
+                window,
+                Reconnect {
+                    session: source.clone(),
+                    held: held.map(Arc::new),
+                },
+                |_| {},
+            )
+            .unwrap();
+            let shown = client.snapshot();
+            drop(client);
+            (shown, sent.join().unwrap())
+        })
+    };
+    let says = |sent: &[u8], words: &str| {
+        sent.windows(words.len())
+            .any(|piece| piece == words.as_bytes())
+    };
+
+    let (first, sent) = attach(None);
+    assert_eq!(first.items, ended_window(20..148).items);
+    assert!(says(&sent, "Message 50") && says(&sent, "Message 120"));
+
+    let (again, sent) = attach(Some(ended_window(0..100)));
+    assert_eq!(again.items, first.items);
+    assert_eq!(again.history, first.history);
+    assert!(!says(&sent, "Message 50") && says(&sent, "Message 120"));
+}
+
 /// A window that stayed attached has only its commands to reach the result by.
 #[test]
 fn a_reader_who_was_far_up_as_a_chat_ended_reaches_its_end_and_comes_back() {

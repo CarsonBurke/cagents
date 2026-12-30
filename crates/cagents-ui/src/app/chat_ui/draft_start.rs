@@ -18,7 +18,7 @@ impl Cagents {
         Self::connect_chat_actor_with_environment(
             admission,
             endpoint,
-            session,
+            session.into(),
             intent,
             source,
             terminate_source,
@@ -34,7 +34,7 @@ impl Cagents {
     pub(super) fn connect_chat_actor_with_environment(
         _admission: super::super::workspace_model_sync::WorkspaceWriteAdmission,
         endpoint: super::super::device_keys::PaneEndpoint,
-        session: chat::Session,
+        conversation: chat::client::Reconnect,
         intent: chat::Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
@@ -56,29 +56,48 @@ impl Cagents {
             match attachment {
                 SharedChatAttachment::Upgrade(canonical) => {
                     ClientHandle::connect_upgrade_with_intent(
-                        endpoint, session, canonical, intent, wake,
+                        endpoint,
+                        conversation,
+                        canonical,
+                        intent,
+                        wake,
                     )
                 }
                 SharedChatAttachment::Reissued(canonical) => {
-                    ClientHandle::connect_exact_existing(endpoint, canonical, wake)
+                    let conversation = chat::client::Reconnect {
+                        session: canonical,
+                        ..conversation
+                    };
+                    ClientHandle::connect_exact_existing(endpoint, conversation, wake)
                 }
             }
         } else if let Some(pane) = pane_start {
-            ClientHandle::connect_in_pane(endpoint, pane, session, wake)
+            ClientHandle::connect_in_pane(endpoint, pane, conversation.session, wake)
         } else if let Some(origin) = resume_origin {
             if withhold_window_environment {
                 ClientHandle::resume_in_pane_without_window_environment(
-                    endpoint, origin, session, intent, wake,
+                    endpoint,
+                    origin,
+                    conversation.session,
+                    intent,
+                    wake,
                 )
             } else {
-                ClientHandle::resume_in_pane(endpoint, origin, session, intent, wake)
+                ClientHandle::resume_in_pane(endpoint, origin, conversation.session, intent, wake)
             }
         } else if let Some(recreate_reader) = attach_history_resume {
-            history_resume::attach(endpoint, session, recreate_reader, wake)
+            history_resume::attach(endpoint, conversation, recreate_reader, wake)
         } else if withhold_window_environment && source.is_none() && !terminate_source {
-            ClientHandle::connect_without_window_environment(endpoint, session, intent, wake)
+            ClientHandle::connect_without_window_environment(endpoint, conversation, intent, wake)
         } else {
-            ClientHandle::connect(endpoint, session, intent, source, terminate_source, wake)
+            ClientHandle::connect(
+                endpoint,
+                conversation,
+                intent,
+                source,
+                terminate_source,
+                wake,
+            )
         }
     }
 

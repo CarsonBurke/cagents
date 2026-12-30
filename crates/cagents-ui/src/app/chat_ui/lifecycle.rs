@@ -4425,6 +4425,13 @@ impl Cagents {
         let sender = self.chat_ui.sender.clone();
         let endpoint = self.card_endpoint(card);
         let withhold_window_environment = self.chat_ui.terminal_origin_cards.contains(&card);
+        let conversation = chat::client::Reconnect {
+            session,
+            held: match self.cards.get(&card) {
+                Some(CardRuntime::Chat(runtime)) => Some(runtime.kept_snapshot()),
+                _ => None,
+            },
+        };
         cosmic::task::future(async move {
             let retired = Arc::new(Mutex::new(None));
             let collected = Arc::clone(&retired);
@@ -4461,7 +4468,7 @@ impl Cagents {
                         Self::connect_chat_actor_with_environment(
                             admission,
                             endpoint,
-                            session,
+                            conversation,
                             intent,
                             source,
                             terminate_source,

@@ -671,6 +671,39 @@ fn resume_hosted(
     Ok(resumed)
 }
 
+/// Attaches as the plain request does. The answer to that follows the reply,
+/// without the messages the client still has.
+pub(super) fn reattach(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatReattach { session, held } = payload::<ChatReattach>(frame)?;
+    let attached = process_wire_request(
+        host,
+        client_id,
+        ClientRequest::ChatAttach { session },
+        Some(stream),
+        None,
+    );
+    // It can let retained work go, as the plain request can.
+    crate::daemon::wake();
+    let (response, extras, _) = attached.map_err(WireFailure::reply)?;
+    let mut response = response
+        .decode()
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error, false))?;
+    let places = match &mut response {
+        ServerResponse::ChatAttached { snapshot, .. } => held.leave_out(snapshot, frame.version),
+        _ => Default::default(),
+    };
+    let follows = std::iter::once(ServerMessage::Response { response })
+        .chain(extras)
+        .collect();
+    reply::<ChatReattach>(frame, proof, ChatReattachReply(places), follows)
+}
+
 pub(super) fn open_history(
     host: &SharedHost,
     client_id: ClientId,
