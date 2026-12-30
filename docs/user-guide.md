@@ -1685,8 +1685,8 @@ and **Show it here** moves it as it is.
 
 cagents calls an automation a bot. Choose **Bots** in the sidebar to list them
 all there, with **Run history** and **Commands** below them. Choose a bot to open
-its latest chat, or its page if it has none; the chat's inspector leads to the
-page too.
+its latest chat, or its page if it has none or there is something new about the
+bot; the chat's inspector leads to the page too.
 
 To make one, choose **+** above the list, say what the agent should do, when, and
 in which project or worktree, then choose **Save and enable**, or **Save** to leave it paused. With
@@ -1808,7 +1808,9 @@ leaves out is skipped, and one it repeats runs once.
 You get a notification on this computer when a scheduled run is skipped, or fails
 before its agent starts, at most one a day for each automation. It opens the
 automation, whose history says why, and where **Run now** makes up for it. A run
-that its own first command turned down sends none.
+that its own first command turned down sends none. After a skipped run the bot
+also has a small dot in the sidebar, and choosing it there opens the automation
+the first time.
 
 **A command succeeds** runs a shell command of yours again and again,
 outside the agent's permissions. Each time it exits with zero, a run starts and is

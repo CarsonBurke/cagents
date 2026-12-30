@@ -87,8 +87,6 @@ pub enum CountTone {
     /// How many there are, and nothing more.
     #[default]
     Neutral,
-    /// Some of them want looking at, such as warnings.
-    Warning,
     /// Some of them are failures, such as errors.
     Danger,
     /// On an accent-filled control, such as a primary button, whose fill it
@@ -262,13 +260,6 @@ fn count_badge_paint(theme: &Theme, tone: CountTone) -> (iced::Color, Option<ice
         // Its figure is no louder than the muted name beside it.
         CountTone::Neutral => (wash(on, 0.12), Some(design::muted_color(theme))),
         // A light wash keeps the tone's ink readable on grey surfaces too.
-        CountTone::Warning => {
-            let color = design::warning_color(theme);
-            (
-                wash(color, 0.12),
-                Some(design::tone_text_color_on_wash(theme, color, 0.12)),
-            )
-        }
         CountTone::Danger => {
             let color = design::destructive_color(theme);
             (wash(color, 0.12), Some(color))

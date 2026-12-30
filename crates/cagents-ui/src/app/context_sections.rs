@@ -432,6 +432,18 @@ const SECTION_GAP: f32 = space::S;
 /// count it is.
 type Count = (String, crate::ui_controls::CountTone);
 
+/// What a section's header says of it after its name: `description`, or else
+/// its bare count.
+fn spoken_state<'a>(
+    description: Option<&'a str>,
+    count: &'a Option<Count>,
+) -> impl Iterator<Item = &'a str> {
+    description
+        .or(count.as_ref().map(|(count, _)| count.as_str()))
+        .into_iter()
+        .flat_map(|said| [", ", said])
+}
+
 pub(super) struct Pane<'a> {
     pub(super) section: Section,
     pub(super) title: Cow<'a, str>,
@@ -444,7 +456,8 @@ pub(super) struct Pane<'a> {
     /// What the section is about, after its title: the work whose changes
     /// or files it shows, and its glyph.
     pub(super) scope: Option<(widget::icon::Handle, String)>,
-    /// Spoken after the title, for what the count and its tone mean.
+    /// Spoken after the title: what the count and its tone mean, or a state
+    /// that no count shows.
     pub(super) description: Option<String>,
     pub(super) controls: Vec<Element<'a, Message>>,
     /// A control shown before the grip while the pointer is on the header
@@ -1325,16 +1338,13 @@ impl Cagents {
         );
         let heading: Element<'a, Message> =
             crate::ui_controls::FadeText::heading(pane.title).into();
+        name.extend(spoken_state(pane.description.as_deref(), &pane.count));
         let label = match pane.count {
-            Some((count, tone)) => {
-                name.push_str(", ");
-                name.push_str(pane.description.as_deref().unwrap_or(&count));
-                crate::ui_controls::trailing(
-                    heading,
-                    crate::ui_controls::count_badge(count, tone),
-                    space::XS,
-                )
-            }
+            Some((count, tone)) => crate::ui_controls::trailing(
+                heading,
+                crate::ui_controls::count_badge(count, tone),
+                space::XS,
+            ),
             None => heading,
         };
         let fold = if self.workspace_folds_in_pane(card) {
@@ -1470,16 +1480,13 @@ impl Cagents {
             Some(tip) => crate::interaction::tooltip(heading, tip),
             None => heading.into(),
         };
+        name.extend(spoken_state(description.as_deref(), &count));
         label.push(match count {
-            Some((count, tone)) => {
-                name.push_str(", ");
-                name.push_str(description.as_deref().unwrap_or(&count));
-                crate::ui_controls::trailing(
-                    heading,
-                    crate::ui_controls::count_badge(count, tone),
-                    space::XS,
-                )
-            }
+            Some((count, tone)) => crate::ui_controls::trailing(
+                heading,
+                crate::ui_controls::count_badge(count, tone),
+                space::XS,
+            ),
             None => heading,
         });
         let has_scope = scope.is_some();
@@ -1830,18 +1837,11 @@ impl Cagents {
             title: "Agents".into(),
             tip: None,
             spoken: None,
-            count: count.as_ref().map(|(count, attention, _)| {
-                (
-                    count.to_string(),
-                    if *attention {
-                        CountTone::Warning
-                    } else {
-                        CountTone::Neutral
-                    },
-                )
-            }),
+            count: count
+                .as_ref()
+                .map(|(count, _)| (count.to_string(), CountTone::Neutral)),
             scope: None,
-            description: count.map(|(_, _, description)| description),
+            description: count.map(|(_, description)| description),
             controls: Vec::new(),
             revealed: None,
             head: None,
@@ -2373,7 +2373,6 @@ impl Cagents {
             let count = lsp.attachment.results.diagnostics.len();
             let tone = match inspector::worst_severity(lsp) {
                 Some(crate::lsp::LspSeverity::Error) => CountTone::Danger,
-                Some(crate::lsp::LspSeverity::Warning) => CountTone::Warning,
                 _ => CountTone::Neutral,
             };
             panes.push(Pane {
@@ -2422,9 +2421,8 @@ impl Cagents {
 }
 
 /// The collapsed Source Control section header's badge and accessible
-/// description: keeps the numeric change count in the badge, colors it by
-/// severity for unresolved conflicts or in-progress Git operations, and
-/// carries the conflict and operation words in the accessible description.
+/// description: how many files changed, in the danger tone while some
+/// conflict, and in words those conflicts and a Git operation in progress.
 fn source_control_header_count(
     indicators: Option<sidebar::WorktreeIndicators<'_>>,
     source: Option<&sidebar::SourceControlModel>,
@@ -2466,7 +2464,9 @@ fn source_control_header_count(
             description.push_str(dirty);
         }
         return (
-            Some((dirty_count.unwrap_or(0).to_string(), CountTone::Warning)),
+            dirty_count
+                .filter(|count| *count > 0)
+                .map(|count| (count.to_string(), CountTone::Neutral)),
             Some(description),
         );
     }
@@ -3454,7 +3454,7 @@ pub(super) mod tests {
         drop(pane);
 
         // 3. In-progress rebase with 0 remaining conflicts and 0 dirty files
-        // (ready to continue): numeric warning badge and accessible
+        // (ready to continue): nothing to count, so no badge, and accessible
         // announcement of the rebase, without repeating it in the tooltip.
         let mut rebase_ready = test_support::snapshot();
         rebase_ready.status.dirty = DirtyState::default();
@@ -3474,7 +3474,7 @@ pub(super) mod tests {
             &rebase_ready,
         ));
         let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
-        assert_eq!(pane.count, Some(("0".into(), CountTone::Warning)));
+        assert_eq!(pane.count, None);
         assert_eq!(pane.description.as_deref(), Some("Rebase in progress"));
         assert!(
             pane.tip
@@ -3492,8 +3492,8 @@ pub(super) mod tests {
             "collapsed section toggle must announce in-progress rebase: {names:?}"
         );
 
-        // 4. In-progress rebase with 0 conflicts and 2 dirty files: keeps
-        // numeric "2" in Warning tone.
+        // 4. In-progress rebase with 0 conflicts and 2 dirty files: counts
+        // them as it would without the rebase.
         let mut rebase_dirty = test_support::snapshot();
         rebase_dirty.status.dirty = DirtyState {
             staged: 1,
@@ -3531,7 +3531,7 @@ pub(super) mod tests {
             &rebase_dirty,
         ));
         let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
-        assert_eq!(pane.count, Some(("2".into(), CountTone::Warning)));
+        assert_eq!(pane.count, Some(("2".into(), CountTone::Neutral)));
         assert_eq!(
             pane.description.as_deref(),
             Some("Rebase in progress, 2 changes")

@@ -23,7 +23,7 @@ use super::{
     rows::{self, Fold, Group, Line, Row},
 };
 use crate::{
-    agent::Provider,
+    agent::{Provider, standing::Standing as Doing},
     candidates::{
         Candidate, CommentOutcome,
         steward::{Mode, State as Stage},
@@ -1054,6 +1054,19 @@ impl<'a> View<'a> {
             .collect()
     }
 
+    /// What `row` says most stands in the work's way, and its color.
+    #[cfg(test)]
+    pub(super) fn hindered(
+        &self,
+        row: &'a Row,
+        calendar: &Calendar,
+        theme: &Theme,
+    ) -> Option<(String, iced::Color)> {
+        let halt = self.state.halt(row).map(|(_, halt)| halt);
+        let (said, class) = self.words(&self.entry(row), halt, calendar)?.also?;
+        Some((said.into_owned(), class(theme).color?))
+    }
+
     /// Everything a row says, looked up.
     fn entry(&self, row: &'a Row) -> Entry<'a> {
         let state = self.state;
@@ -1173,7 +1186,12 @@ impl<'a> View<'a> {
             })
             // Its status mark says so beside any of the others.
             .or_else(|| {
-                (entry.unpushed()).then(|| (UNPUSHED.into(), design::warning_text as TextClass))
+                let class: TextClass = if entry.left_behind() {
+                    design::warning_text
+                } else {
+                    design::muted_text
+                };
+                entry.unpushed().then(|| (UNPUSHED.into(), class))
             });
         let comment = entry
             .item
@@ -1649,7 +1667,7 @@ impl<'a> Entry<'a> {
     }
 
     /// Whether its worktree has commits its open pull request lacks, so that
-    /// what is reviewed isn't all there is.
+    /// what is reviewed isn't all there is and merging leaves them out.
     fn unpushed(&self) -> bool {
         self.pull_request.is_some()
             && self.item.is_some_and(|item| {
@@ -1657,6 +1675,17 @@ impl<'a> Entry<'a> {
                     && item
                         .head_comparison
                         .is_some_and(|comparison| comparison.unpushed())
+            })
+    }
+
+    /// Whether those are left for the person to push: no agent there may yet do
+    /// so, whether at work or once there is usage again. A draft isn't about to
+    /// be merged without them.
+    fn left_behind(&self) -> bool {
+        self.unpushed()
+            && (self.pull_request.as_ref()).is_some_and(|known| known.pull_request.ready())
+            && !(self.item.into_iter().flat_map(|item| &item.sessions)).any(|session| {
+                session.is_agent() && (session.at_work() || session.doing() == Doing::Limited)
             })
     }
 
@@ -1770,7 +1799,14 @@ impl<'a> Entry<'a> {
         } else {
             match self.checks_summary().map(|checks| checks.worst) {
                 Some(worst) if unsettled(worst) => Some(ui_controls::check_state_look(worst)),
-                _ if self.unpushed() => Some((Icon::Push, design::warning_color as Toned)),
+                _ if self.unpushed() => Some((
+                    Icon::Push,
+                    if self.left_behind() {
+                        design::warning_color as Toned
+                    } else {
+                        design::muted_icon_color
+                    },
+                )),
                 _ if self.uncommitted().is_some() => {
                     Some((Icon::Changes, design::muted_icon_color as Toned))
                 }

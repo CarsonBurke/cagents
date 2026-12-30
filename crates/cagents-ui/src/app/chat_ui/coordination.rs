@@ -1240,13 +1240,14 @@ fn rollup(states: Vec<RowStatus>) -> RowStatus {
 }
 
 /// Each state among `states` with how many stand so, those that need the
-/// reader first.
+/// reader first, then those not over yet.
 fn counted(states: Vec<RowStatus>) -> Vec<(RowStatus, usize)> {
     let rank = |state: &RowStatus| match (state.tone, state.live) {
         (Tone::Error, _) => 0,
         (Tone::Warning, _) => 1,
         (Tone::Plain, true) => 2,
-        (Tone::Plain, false) => 3,
+        (Tone::Plain, false) if state.mark == Some(disclosure::Mark::Pending) => 3,
+        (Tone::Plain, false) => 4,
     };
     let mut counted: Vec<(RowStatus, usize)> = Vec::new();
     for state in states {
@@ -1275,19 +1276,25 @@ fn left_run(reading: &Coordination) -> Option<&Run> {
     reading.outcome.run.as_ref().filter(|_| reading.cli)
 }
 
+/// How a message stands that went, but whose answer hadn't come when the wait
+/// for it ended, and `why`. A late answer comes as a message of its own, so
+/// the row asks nothing of anyone.
+fn no_answer_yet(why: impl Into<String>) -> RowStatus {
+    RowStatus {
+        detail: Some(why.into()),
+        ..RowStatus::plain("No answer yet", disclosure::Mark::Pending)
+    }
+}
+
 /// How `run` stands once the command that waited on it failed: as the run
 /// does, but for one still at work, on which only the wait ended.
 fn after_wait(run: &Run, reading: &Coordination) -> RowStatus {
     match run.state {
-        Some(State::Accepted | State::Running) => RowStatus {
-            detail: Some("The wait ended before the agent answered; its work goes on.".to_owned()),
-            ..RowStatus::warning("No answer yet")
-        },
+        Some(State::Accepted | State::Running) => {
+            no_answer_yet("The wait ended before the agent answered; its work goes on.")
+        }
         // The background service was lost, perhaps with the agent's turn.
-        None => RowStatus {
-            detail: Some("The wait ended before the agent answered.".to_owned()),
-            ..RowStatus::warning("No answer yet")
-        },
+        None => no_answer_yet("The wait ended before the agent answered."),
         Some(State::Failed) => RowStatus {
             detail: Some(match reading.outcome.error.as_deref() {
                 Some(error) => error.to_owned(),
@@ -1314,16 +1321,15 @@ fn message_state(
         (ToolStatus::Running, _) if message.waits => RowStatus::live("Waiting for an answer"),
         (ToolStatus::Running, _) => RowStatus::live("Sending"),
         // An ask that timed out was still sent; only the answer is late.
-        (ToolStatus::Failed, Some(receipt)) if message.waits => RowStatus {
-            detail: Some(format!(
-                "{}. No answer yet; it will arrive as a message.",
-                arrival(receipt.arrival)
-            )),
-            ..RowStatus::warning("No answer yet")
-        },
+        (ToolStatus::Failed, Some(receipt)) if message.waits => no_answer_yet(format!(
+            "{}. No answer yet; it will arrive as a message.",
+            arrival(receipt.arrival)
+        )),
         // An ask prints its receipt only once its wait ends, so one
         // stopped while waiting was sent without saying so.
-        (ToolStatus::Stopped, _) if message.waits => RowStatus::warning("Stopped waiting"),
+        (ToolStatus::Stopped, _) if message.waits => {
+            RowStatus::plain("Stopped waiting", disclosure::Mark::Stopped)
+        }
         (ToolStatus::Stopped, None) => RowStatus {
             detail: Some("Stopped before it confirmed sending.".to_owned()),
             ..RowStatus::warning("Not confirmed")
@@ -2226,7 +2232,7 @@ fn run_status(run: &Run) -> RowStatus {
         }
         Some(state @ State::Failed) => RowStatus::error(state_phrase(state)).quiet(),
         Some(state @ (State::Interrupted | State::Cancelled)) => {
-            RowStatus::warning(state_phrase(state))
+            RowStatus::plain(state_phrase(state), disclosure::Mark::Stopped)
         }
         Some(state @ State::Running) => RowStatus::live(state_phrase(state)).quiet(),
         Some(state @ State::Waiting) => RowStatus::live(state_phrase(state)),

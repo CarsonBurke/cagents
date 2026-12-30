@@ -1133,16 +1133,7 @@ impl Cagents {
             if let Some(daemon) = &preview.daemon {
                 // Beside the summary: it changes when every row below happens.
                 body.extend(daemon.task_wait_notice().map(notice_body));
-                if let Some(attention) = attention_summary(daemon) {
-                    body.push(
-                        widget::selectable_text(attention)
-                            .size(design::text_body())
-                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                            .width(Length::Fill)
-                            .class(cosmic::theme::Text::Custom(design::warning_text))
-                            .into(),
-                    );
-                }
+                body.extend(attention_summary(daemon).map(notice_body));
                 // Keep genuine active blockers, then what needs a hand afterwards,
                 // before parkable idle sessions and ordinary outcomes.
                 let mut sessions: Vec<_> = daemon.sessions.iter().collect();

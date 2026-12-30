@@ -661,7 +661,7 @@ pub(super) struct Memo {
     /// The agents the conversation started, as last listed.
     activity: Arc<crate::app::chat_activity::Listing>,
     order: Order,
-    count: Option<(usize, bool, String)>,
+    count: Option<(usize, String)>,
     /// Each entry's [`Entry::key`], by its index in [`Sources`].
     keys: Vec<String>,
     /// Where each entry is, by its key, built when the pointer first holds
@@ -711,7 +711,7 @@ impl Memo {
 
 /// The Agents section's count and what it means; see
 /// [`Runtime::agents_count`].
-fn count(sources: Sources<'_>) -> Option<(usize, bool, String)> {
+fn count(sources: Sources<'_>) -> Option<(usize, String)> {
     let live = sources.entries().filter(|entry| entry.is_live()).count();
     let attention = sources
         .entries()
@@ -723,17 +723,15 @@ fn count(sources: Sources<'_>) -> Option<(usize, bool, String)> {
         (0, 0) => None,
         (0, attention) => Some((
             attention,
-            true,
             format!(
                 "{attention} {} {} attention",
                 agents(attention),
                 need(attention)
             ),
         )),
-        (live, 0) => Some((live, false, format!("{live} {} running", agents(live)))),
+        (live, 0) => Some((live, format!("{live} {} running", agents(live)))),
         (live, attention) => Some((
             live,
-            true,
             format!(
                 "{live} {} running, {attention} {} attention",
                 agents(live),
@@ -1013,9 +1011,9 @@ impl Runtime {
     }
 
     /// The Agents section's count and what it means: how many subagents are
-    /// live, in the attention tone while one needs the reader, or, with none
-    /// live, how many need the reader. Nothing once all of them are over.
-    pub(in crate::app) fn agents_count(&self) -> Option<(usize, bool, String)> {
+    /// live or, with none live, how many need the reader. Nothing once all of
+    /// them are over.
+    pub(in crate::app) fn agents_count(&self) -> Option<(usize, String)> {
         let mut memo = self.agents_memo.borrow_mut();
         memo.refresh(self);
         memo.count.clone()

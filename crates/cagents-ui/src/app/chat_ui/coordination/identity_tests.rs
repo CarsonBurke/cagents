@@ -1170,12 +1170,9 @@ fn a_run_its_command_left_accepted_reads_as_one_with_no_state() {
     );
 }
 
-/// #8210: every state a row tells in words also has a mark, or is a
-/// failure, which the row's leading glyph marks. A narrow row keeps only
-/// the mark, so a state without one would leave its slot empty, as a
-/// queued message's did.
-#[test]
-fn every_state_a_row_words_keeps_a_mark_where_the_words_give_way() {
+/// How a message can have arrived, and a run or a provider's own agent can
+/// stand.
+fn every_state() -> Vec<RowStatus> {
     let arrivals = [
         Arrival::WhenIdle,
         Arrival::Steered,
@@ -1220,14 +1217,22 @@ fn every_state_a_row_words_keeps_a_mark_where_the_words_give_way() {
         state: Some(state),
         ..Run::default()
     };
-    let told: Vec<RowStatus> = arrivals
+    arrivals
         .into_iter()
         .map(received)
         .chain(states.into_iter().map(|state| run_status(&run(state))))
         .chain([run_status(&Run::default())])
         .chain(background.into_iter().map(BackgroundState::status))
-        .collect();
-    for state in told {
+        .collect()
+}
+
+/// #8210: every state a row tells in words also has a mark, or is a
+/// failure, which the row's leading glyph marks. A narrow row keeps only
+/// the mark, so a state without one would leave its slot empty, as a
+/// queued message's did.
+#[test]
+fn every_state_a_row_words_keeps_a_mark_where_the_words_give_way() {
+    for state in every_state() {
         let trailing = state.trailing(None);
         assert!(
             trailing.mark.is_some() || state.tone == Tone::Error,
@@ -1235,6 +1240,20 @@ fn every_state_a_row_words_keeps_a_mark_where_the_words_give_way() {
             state.text
         );
     }
+}
+
+/// A run that was cancelled or cut off stays in the conversation, with nothing
+/// for anyone to do about it there. Yellow is for what waits on the person, and
+/// for a message that may be lost.
+#[test]
+fn only_what_asks_for_the_person_is_yellow() {
+    let states = every_state();
+    let yellow: Vec<_> = states
+        .iter()
+        .filter(|state| state.tone == Tone::Warning)
+        .map(|state| state.text.as_ref())
+        .collect();
+    assert_eq!(yellow, ["Not confirmed", "Waiting"]);
 }
 
 /// #8210: "resumed" and "answered" say more than that a message went -
@@ -1323,21 +1342,21 @@ fn a_waited_prompt_whose_wait_fails_still_reads_as_sent() {
         (
             format!("{run} Running (wait timed out)"),
             "No answer yet",
-            Tone::Warning,
+            Tone::Plain,
         ),
         (
             format!(
                 "{run} Running\n\nMessages arrived while waiting:\n\nab12  from the user\n  hi"
             ),
             "No answer yet",
-            Tone::Warning,
+            Tone::Plain,
         ),
         (
             format!("{run} Waiting"),
             "Waiting for an answer",
             Tone::Plain,
         ),
-        (lost.clone(), "No answer yet", Tone::Warning),
+        (lost.clone(), "No answer yet", Tone::Plain),
         (
             format!(
                 "cagents: The background service didn't answer, so {}. Check with its recipient before you send it again. (an older background service took over)",
@@ -1478,6 +1497,13 @@ fn a_message_groups_state_counts_what_its_verb_does_not_and_fits_its_row() {
     assert!(many.text.chars().count() <= disclosure::STATUS_CHARS);
     assert_eq!(many.text, "1 not confirmed · 1 queued");
     assert_eq!(many.trailing(None).mark, Some(disclosure::Mark::Attention));
+    // What isn't over comes before what is, so it is not what is cut.
+    let waited = rollup(vec![
+        RowStatus::plain("Answered", disclosure::Mark::Finished),
+        no_answer_yet("Its work goes on."),
+    ]);
+    assert_eq!(waited.text, "1 no answer yet · 1 answered");
+    assert_eq!(waited.trailing(None).mark, Some(disclosure::Mark::Pending));
 }
 
 /// A folded group's messages share their words, so its Copy takes them once,
@@ -1550,17 +1576,12 @@ fn a_prompt_that_waited_says_how_its_run_stood() {
         (
             ToolStatus::Stopped,
             "Accepted agent 1a2b3c4d run 5e6f7a8b\n",
-            RowStatus::warning("Stopped waiting"),
+            RowStatus::plain("Stopped waiting", disclosure::Mark::Stopped),
         ),
         (
             ToolStatus::Failed,
             running,
-            RowStatus {
-                detail: Some(
-                    "The wait ended before the agent answered; its work goes on.".to_owned(),
-                ),
-                ..RowStatus::warning("No answer yet")
-            },
+            no_answer_yet("The wait ended before the agent answered; its work goes on."),
         ),
         (
             ToolStatus::Failed,

@@ -161,8 +161,6 @@ impl Offers {
 /// needs nobody is the rule and says nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
-    /// The system paused it and nobody has looked at that yet.
-    UnseenPause,
     /// Its run asks something and waits for the answer, which one started by
     /// hand does under a paused bot as well.
     WaitsForInput,
@@ -175,13 +173,10 @@ pub enum End {
 }
 
 impl End {
-    pub fn of(row: &Summary, unseen_pause: bool) -> Option<Self> {
+    pub fn of(row: &Summary) -> Option<Self> {
         // One held back before it started says what for in its row's tip.
         let last = row.last_state.filter(|_| row.waiting.is_none());
         match last {
-            // A pause the system made and nobody has looked at is what the
-            // sidebar counts: it is marked until the bot is opened.
-            _ if !row.enabled && unseen_pause => Some(Self::UnseenPause),
             Some(FiringState::Waiting) => Some(Self::WaitsForInput),
             _ if !row.enabled => Some(Self::Paused),
             _ if row.waiting.is_some() && waits_for_person(row).is_none() => {
@@ -229,20 +224,15 @@ pub fn place(row: &Summary) -> Cow<'_, str> {
 }
 
 /// What tells `row` apart from another of its name, and how it stands: where,
-/// how its last run went, and when it runs next or what starts it. The row
-/// itself says `end`. Of several triggers it names the first and counts the
-/// rest, which [`trigger_words`] has for a search.
-pub fn facts(row: &Summary, end: Option<End>, calendar: &Calendar) -> String {
+/// whether it is paused, how its last run went, and when it runs next or what
+/// starts it. Of several triggers it names the first and counts the rest,
+/// which [`trigger_words`] has for a search.
+pub fn facts(row: &Summary, calendar: &Calendar) -> String {
     let started_by_hand = !row.enabled && row.waiting.is_some();
     let others = row.trigger_count.saturating_sub(1);
     [
         Some(place(row).into_owned()),
-        match end {
-            Some(End::UnseenPause) => Some("Paused until you act".to_owned()),
-            Some(End::Paused) => Some("Paused".to_owned()),
-            Some(End::WaitsForInput) if !row.enabled => Some("Paused".to_owned()),
-            _ => None,
-        },
+        (!row.enabled).then(|| "Paused".to_owned()),
         last_label(row).map(str::to_owned),
         // An event says what starts it; a schedule, when. Pausing ends the run
         // that waits then, so one waiting under a paused bot was started by

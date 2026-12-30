@@ -694,7 +694,7 @@ fn a_run_waiting_for_its_account_reads_as_waiting() {
     // Only a run started by hand can wait while the automation is paused.
     state.rows[0].enabled = false;
     let row = &state.rows[0];
-    let facts = cagents_ui_kit::bot::facts(row, None, &Calendar::now());
+    let facts = cagents_ui_kit::bot::facts(row, &Calendar::now());
     assert!(
         facts.contains("Waiting for usage · Started by hand"),
         "{facts}"
@@ -717,7 +717,7 @@ fn a_row_counts_its_other_triggers_and_is_found_by_each() {
     bot.definition.when = When::PullRequestMerged {
         scope: PromptScope::Everywhere,
     };
-    let said = |bot: &Automation| facts(&bot.summary(None), None, &Calendar::now());
+    let said = |bot: &Automation| facts(&bot.summary(None), &Calendar::now());
     assert!(said(&bot).ends_with("When a pull request merges"));
     bot.definition.bot.extra_triggers = vec![When::PermissionPrompt {
         scope: PromptScope::Everywhere,
@@ -1528,7 +1528,7 @@ fn saved_confirmation_retires_only_after_edit_enters_a_draft() {
 }
 
 #[test]
-fn opening_a_bot_with_an_unseen_pause_is_reported_once() {
+fn opening_a_bot_is_reported_once() {
     let paused = automation();
     let mut enabled = automation();
     enabled.enabled = true;
@@ -1538,7 +1538,6 @@ fn opening_a_bot_with_an_unseen_pause_is_reported_once() {
         list_status: ListStatus::Loaded,
         ..Default::default()
     };
-    state.set_unseen_pauses(BTreeSet::from([paused.id]));
     let show = |state: &mut State, action: Action, result: Result<Response, String>| {
         let Some(Effect::Request {
             sequence,

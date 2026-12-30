@@ -306,11 +306,10 @@ five Agent calls before its answer: Scout keeps working in the background,
 Planner hits a rate limit in the background, Builder fails, and two unnamed
 Explore agents finish. Open the pane's inspector: its Agents section lists
 Planner and Builder under what needs attention, then Scout, then the two
-Explore agents, each with its state's glyph, and its count reads 2 in the
-attention tone. Hovering a row shows its state and task; pressing it opens
-that agent's transcript under a header whose "Back to the conversation"
-(or Escape) returns. A live agent's Stop, on its row or its header, ends
-just that agent.
+Explore agents, each with its state's glyph, and its count reads 2. Hovering
+a row shows its state and task; pressing it opens that agent's transcript
+under a header whose "Back to the conversation" (or Escape) returns. A live
+agent's Stop, on its row or its header, ends just that agent.
 
 Select Builder from its row. The first turn stays busy, so stop it before
 sending another prompt: because Stop also ends Scout and Planner, the first

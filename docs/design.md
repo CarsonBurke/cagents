@@ -23,6 +23,9 @@ build custom ones where they don't.
 - Use words where there is room, and an icon alone only in a bar, with a tooltip.
 - End a list row in one mark at most, the most pressing, with no words beside it.
   Its tooltip and accessible name say the rest.
+- Keep yellow for what can't go on without the person, and for a loss to weigh
+  before they confirm. Counts, work under way and states that ask nothing are
+  quiet.
 
 ## Try the whole flow
 

@@ -447,7 +447,6 @@ pub fn stale_notice<'a, Message: Clone + 'a>(
             design::COMPACT_ICON_SIZE,
         ),
         design::caption(text)
-            .class(cosmic::theme::Text::Custom(design::warning_text))
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
             .into(),

@@ -24388,7 +24388,7 @@ fn a_review_steps_through_its_group_in_panel_order_after_a_file_leaves_it() {
 }
 
 /// Bots counts the bots that stopped, wait or skipped a run,
-/// which no channel row can show, in its badge and its name, in either sidebar
+/// which no channel row can show, in its name and tooltip, in either sidebar
 /// mode, and says nothing at zero.
 #[test]
 fn automations_counts_the_automations_that_need_a_look() {
@@ -24410,7 +24410,7 @@ fn automations_counts_the_automations_that_need_a_look() {
             named.contains(&"Bots, 2 need a look".to_owned()),
             "{mode:?}: {named:?}"
         );
-        // The pill only repeats the name's count, so it adds no node of its
+        // Its mark stands for what the name says, so it adds no node of its
         // own: only the control's name changes.
         let renamed: Vec<_> = named
             .iter()
@@ -25711,8 +25711,6 @@ fn bots_section_renders_pinned_bots_and_switches_into_bot_mode() {
             pinned: true,
             enabled: true,
             working: false,
-            attention: false,
-            unread: 0,
             warning: None,
             trigger_summary: "Trigger: wacli-ai".into(),
             ..Default::default()
@@ -25724,8 +25722,7 @@ fn bots_section_renders_pinned_bots_and_switches_into_bot_mode() {
             pinned: false,
             enabled: true,
             working: false,
-            attention: true,
-            unread: 1,
+            end: Some(crate::bot::End::WaitsForInput),
             warning: None,
             trigger_summary: "Daily at 09:00".into(),
             ..Default::default()
@@ -25834,8 +25831,6 @@ fn a_bot_whose_last_run_failed_is_marked_as_a_failed_agent_is() {
         pinned: true,
         enabled: true,
         working: false,
-        attention: true,
-        unread: 0,
         warning: None,
         trigger_summary: "Daily at 09:00".into(),
         ..Default::default()
@@ -25852,6 +25847,181 @@ fn a_bot_whose_last_run_failed_is_marked_as_a_failed_agent_is() {
     }
 }
 
+/// One that cagents paused is marked until that is seen to. One the person
+/// paused themselves only while there is something new about it.
+#[test]
+fn a_paused_bot_is_marked_only_for_what_there_is_to_see() {
+    use crate::bot::End;
+    use rail::News;
+    let news = |bot: &SidebarBot| bots::bot_rail_badges(bot).news;
+    let mut bot = paused_bot();
+    assert_eq!(news(&bot), None);
+    bot.notice = Some("Scheduled run skipped".into());
+    assert_eq!(news(&bot), Some(News::Unread));
+    // Not over the work it is at, which its row opens.
+    bot.working = true;
+    assert_eq!(news(&bot), None);
+    bot.working = false;
+
+    bot.warning = Some(BotWarning {
+        reason: "Its project was closed.".into(),
+        failed: false,
+    });
+    for notice in [Some("Automation paused".to_owned()), None] {
+        bot.notice = notice;
+        assert_eq!(news(&bot), Some(News::Warning), "{:?}", bot.notice);
+    }
+    // A run started by hand since then asks something.
+    bot.end = Some(End::WaitsForInput);
+    assert_eq!(news(&bot), Some(News::Agent(AttentionState::Waiting)));
+}
+
+/// Each row says what its bot needs, so the heading does only while they are
+/// folded away or may be scrolled out of sight, with the most pressing one's
+/// own mark, or where a notice tells of more.
+#[test]
+fn the_bots_heading_marks_only_what_no_row_beneath_it_says() {
+    use crate::bot::End;
+    use rail::News;
+    let bot = |end, failed: Option<bool>| SidebarBot {
+        end: Some(end),
+        warning: failed.map(|failed| BotWarning {
+            reason: "Last run failed".into(),
+            failed,
+        }),
+        ..SidebarBot::default()
+    };
+    let failed = bot(End::Failed, Some(true));
+    let waits = bot(End::WaitsForInput, None);
+    let paused_by_cagents = SidebarBot {
+        notice: Some("Automation paused".into()),
+        ..bot(End::Paused, Some(false))
+    };
+    let paused_by_the_person = bot(End::Paused, None);
+
+    let all = [waits, paused_by_cagents, failed];
+    let listed: Vec<_> = all.iter().collect();
+    // What one waits for isn't among the things noticed.
+    assert_eq!(bots::heading_news(&all, &listed, false, 2), None);
+    assert_eq!(
+        bots::heading_news(&all, &listed, false, 3),
+        Some(News::Unread)
+    );
+    // One bot may have two of them: a run it missed, then one that failed.
+    let mut both = all[2].clone();
+    both.notice = Some("Scheduled run skipped".into());
+    assert_eq!(bots::heading_news(&[both], &[], false, 2), None);
+    // The first of a list too long to see at once.
+    let long = [vec![all[1].clone()], vec![paused_by_the_person.clone(); 6]].concat();
+    let listed: Vec<_> = long.iter().collect();
+    assert_eq!(
+        bots::heading_news(&long, &listed, false, 0),
+        Some(News::Warning)
+    );
+    for (from, news) in [
+        News::Agent(AttentionState::Waiting),
+        News::Warning,
+        News::Agent(AttentionState::Failed),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(bots::heading_news(&all[from..], &[], true, 3), Some(news));
+    }
+    // One the person paused asks for nothing, so what a notice says is of
+    // another.
+    let left = std::slice::from_ref(&paused_by_the_person);
+    for folded in [false, true] {
+        assert_eq!(bots::heading_news(left, &[], folded, 0), None);
+        assert_eq!(bots::heading_news(left, &[], folded, 1), Some(News::Unread));
+    }
+}
+
+/// A bot that only has news, as that it missed a run, says so where its row is
+/// pointed at. As with a chat, that alone doesn't list it under Attention.
+#[test]
+fn a_bots_news_is_told_by_its_row_and_not_under_attention() {
+    let missed = "Scheduled run skipped: This computer was asleep.";
+    let bot = SidebarBot {
+        id: uuid::Uuid::from_u128(31),
+        name: "Nightly Triage".into(),
+        pinned: true,
+        enabled: true,
+        facts: "~/project · Finished".into(),
+        notice: Some(missed.into()),
+        ..SidebarBot::default()
+    };
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    model.set_bots(vec![bot]);
+    let mut state = SidebarState::default();
+    let names = |state: &SidebarState| {
+        accessible_names(
+            &headless_renderer(),
+            view(
+                &model,
+                state,
+                SidebarMode::Expanded,
+                DEFAULT_EXPANDED_WIDTH,
+                false,
+            ),
+        )
+    };
+    let row = format!("Nightly Triage · ~/project · Finished · {missed}");
+    let listed = names(&state);
+    assert!(listed.contains(&row), "{listed:?}");
+
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    let listed = names(&state);
+    assert!(!listed.contains(&row), "{listed:?}");
+}
+
+/// What leads to the bots the sidebar doesn't list says how many of them need
+/// a look, as nothing else does. The pinned ones say it themselves.
+#[test]
+fn what_leads_to_the_other_bots_says_how_many_need_a_look() {
+    use crate::bot::End;
+    let bot = |id, pinned, end| SidebarBot {
+        id: uuid::Uuid::from_u128(id),
+        name: format!("Bot {id}"),
+        enabled: true,
+        pinned,
+        end,
+        ..SidebarBot::default()
+    };
+    let state = SidebarState::default();
+    let quiet = [bot(1, true, None), bot(2, false, None)];
+    let pinned_asks = [bot(1, true, Some(End::WaitsForInput)), bot(2, false, None)];
+    let other_asks = [bot(1, true, None), bot(2, false, Some(End::WaitsForInput))];
+    for (mode, says) in [
+        (
+            SidebarMode::Expanded,
+            [
+                "1 more bot, switch sidebar to Bots",
+                "1 more bot, switch sidebar to Bots",
+                "1 more bot, 1 needs a look, switch sidebar to Bots",
+            ],
+        ),
+        (
+            SidebarMode::Compact,
+            [
+                "All bots (1 more)",
+                "All bots (1 more)",
+                "Bots, 1 needs a look",
+            ],
+        ),
+    ] {
+        for (bots, row) in [&quiet, &pinned_asks, &other_asks].into_iter().zip(says) {
+            let mut model = SidebarModel::ready(mode, vec![project()]);
+            model.set_bots(bots.to_vec());
+            let names = accessible_names(
+                &headless_renderer(),
+                view(&model, &state, mode, DEFAULT_EXPANDED_WIDTH, false),
+            );
+            assert!(names.iter().any(|name| name == row), "{row}: {names:?}");
+        }
+    }
+}
+
 #[test]
 fn normal_sidebar_search_filters_bots_and_hides_section_when_zero_match() {
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
@@ -25863,8 +26033,6 @@ fn normal_sidebar_search_filters_bots_and_hides_section_when_zero_match() {
             pinned: true,
             enabled: true,
             working: false,
-            attention: false,
-            unread: 0,
             warning: None,
             trigger_summary: "Trigger: wacli-ai".into(),
             ..Default::default()
@@ -25876,8 +26044,6 @@ fn normal_sidebar_search_filters_bots_and_hides_section_when_zero_match() {
             pinned: false,
             enabled: true,
             working: false,
-            attention: false,
-            unread: 0,
             warning: None,
             trigger_summary: "Daily at 09:00".into(),
             ..Default::default()
@@ -26443,6 +26609,16 @@ fn a_press_stays_with_its_bot_and_paused_is_a_button_of_its_own() {
     crate::interaction::outwait_double_click();
     let sent = bot_mode_presses([(&both, "Issue triage"), (&one, "Test runner")], &state);
     assert!(sent.is_empty(), "{sent:?}");
+
+    // The first press of a double click opens what a bot is marked for, and
+    // with that seen, the second would open its chat instead.
+    let mut marked = first.to_vec();
+    marked[0].notice = Some("Scheduled run skipped".into());
+    let (marked, _) = bot_mode(marked, loaded());
+    crate::interaction::outwait_double_click();
+    let [opened, stray] = [&marked, &both]
+        .map(|model| bot_mode_presses([(model, "Issue triage"), (model, "Issue triage")], &state));
+    assert_eq!((opened.len(), stray.len()), (1, 0), "{opened:?} {stray:?}");
 
     let mut paused = paused_bot();
     paused.revision = 7;

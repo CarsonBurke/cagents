@@ -69,6 +69,8 @@ fn latest_chat(
 
 impl Cagents {
     /// Opens a bot chosen in the sidebar: its latest chat, or else its page.
+    /// While its row is marked for what a notice says, such as that a run was
+    /// skipped, the page comes first: it tells of that, and no chat does.
     pub(super) fn open_bot(&mut self, id: Uuid) -> Task<Message> {
         // One still looked for is no longer what they want.
         self.bot_chat_sought = None;
@@ -76,7 +78,14 @@ impl Cagents {
             return Task::none();
         }
         let load_inspector = self.ensure_bot_loaded(id);
-        let open = if self.bot_chats_are_known(id) {
+        let marked_for_notice = self
+            .sidebar_model
+            .bots
+            .iter()
+            .any(|bot| bot.id == id && bot.marked_for_notice());
+        let open = if marked_for_notice {
+            Some(self.open_automation(id))
+        } else if self.bot_chats_are_known(id) {
             self.open_known_bot_chat(id)
         } else {
             None
@@ -279,6 +288,52 @@ mod tests {
         assert!(app.bot_chat_sought.is_some());
         drop(app.open_bot(Uuid::new_v4()));
         assert_eq!(app.bot_chat_sought, None);
+    }
+
+    /// The page tells more of what a notice says, as why a run was skipped.
+    /// What is more pressing than that is in the chat.
+    #[test]
+    fn a_bot_marked_for_its_notice_opens_its_page() {
+        use crate::sidebar::{BotWarning, SidebarBot};
+        use cagents_ui_kit::bot::End;
+        let missed = Some("Scheduled run skipped");
+        for (notice, end, failed, working, opens_page) in [
+            (missed, None, None, false, true),
+            (
+                Some("Automation paused"),
+                Some(End::Paused),
+                Some(false),
+                false,
+                true,
+            ),
+            (missed, None, None, true, false),
+            (missed, Some(End::WaitsForInput), None, false, false),
+            (missed, Some(End::Failed), Some(true), false, false),
+            // It has been looked at.
+            (None, Some(End::Paused), Some(false), false, false),
+        ] {
+            let (mut app, model, pane, _) =
+                crate::app::workspace_model_sync::tests::mounted_automation_chat();
+            let crate::agent_execution::Origin::Automation { id } = model.agents[0].origin else {
+                unreachable!("an automation started it");
+            };
+            app.sidebar_model.set_bots(vec![SidebarBot {
+                id,
+                notice: notice.map(str::to_owned),
+                end,
+                warning: failed.map(|failed| BotWarning {
+                    reason: "Why".into(),
+                    failed,
+                }),
+                working,
+                ..SidebarBot::default()
+            }]);
+            drop(app.open_bot(id));
+            let page = app.utility_card(&CardKind::Automations);
+            assert_eq!(page.is_some(), opens_page, "{notice:?} {end:?} {working}");
+            let shown = page.unwrap_or(pane.id);
+            assert_eq!(app.workspace.focused(), Some(shown), "{notice:?} {end:?}");
+        }
     }
 
     #[test]

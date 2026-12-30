@@ -248,7 +248,6 @@ impl Cagents {
         if let Some(failure) = &account.usage().failure {
             footer.push(
                 design::caption(format!("Last check failed: {failure}"))
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                     .into(),
             );

@@ -497,7 +497,6 @@ mod tests {
         let mut cache = frame(&state, 900.0, cache, &mut renderer);
         state.set_labels(Vec::new(), true);
         state.set_turned_off(BTreeSet::new());
-        state.set_unseen_pauses(BTreeSet::new());
         for _ in 0..3 {
             cache = frame(&state, 900.0, cache, &mut renderer);
         }

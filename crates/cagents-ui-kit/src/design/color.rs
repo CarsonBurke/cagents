@@ -724,9 +724,10 @@ pub fn activity_color(theme: &Theme) -> Color {
 
 /// Something needs the user before it can go on: an agent waiting for
 /// permission, an answer or input, or stopped by a usage limit; or a caution
-/// the user should weigh. A failure is [`destructive_color`]. Never routine
-/// progress or a durable fact such as uncommitted changes. The stock themes
-/// paint it yellow, an amber on a light theme (`settings::shell_palette`).
+/// the user should weigh. A failure is [`destructive_color`]. Never a count,
+/// routine progress or a durable fact such as uncommitted changes. The stock
+/// themes paint it yellow, an amber on a light theme
+/// (`settings::shell_palette`).
 ///
 /// This is the tone at the strength of a mark: a glyph, a frame or a gauge.
 /// Text in it takes [`warning_text`], which keeps it legible.
