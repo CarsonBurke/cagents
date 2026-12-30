@@ -13,7 +13,7 @@
     "fixed": [
       "Write to a chat whose agent has ended and it continues; no need to press Reopen or Resume first.",
       "Your own instructions and skills for Claude, Codex and Antigravity now reach every account, also accounts you added earlier.",
-      "cagents writes far less to your disk while chats are busy, and when it checks many worktrees.",
+      "cagents reads and writes far less on your disk to keep track of many worktrees.",
       "Some JavaScript in a chat no longer leaves every chat stuck at Loading chat…"
     ],
     "install": [
