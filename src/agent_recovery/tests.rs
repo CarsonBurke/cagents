@@ -2398,3 +2398,48 @@ fn foreground_launcher_recovers_the_native_childs_exact_identity() {
     assert!(observation.hint.is_none());
     assert!(!no_agent, "nothing could be read");
 }
+
+#[cfg(feature = "host")]
+#[test]
+fn terminal_account_settings_cover_credentials_and_routes_without_pinning_the_launcher() {
+    for provider in Provider::ALL {
+        for &name in crate::account::credential_overrides(provider) {
+            assert!(
+                terminal_account_setting(provider, name),
+                "{provider:?} {name}"
+            );
+        }
+        for name in ["PATH", "LANG", "HOME", "DISPLAY", "SSH_AUTH_SOCK"] {
+            assert!(
+                !terminal_account_setting(provider, name),
+                "{provider:?} {name}"
+            );
+        }
+    }
+    for (provider, name) in [
+        (Provider::Omp, "OPENAI_API_KEY"),
+        (Provider::Omp, "OPENROUTER_API_KEY"),
+        (Provider::Omp, "XDG_CONFIG_HOME"),
+        (Provider::Muse, "XDG_CONFIG_HOME"),
+        (Provider::Claude, "ANTHROPIC_BASE_URL"),
+        (Provider::Claude, "ANTHROPIC_CUSTOM_HEADERS"),
+        (Provider::Claude, "AWS_PROFILE"),
+        (Provider::Claude, "AWS_ACCESS_KEY_ID"),
+        (Provider::Claude, "GOOGLE_APPLICATION_CREDENTIALS"),
+        (Provider::Codex, "OPENAI_BASE_URL"),
+        (Provider::Codex, "OPENAI_ORG_ID"),
+    ] {
+        assert!(
+            terminal_account_setting(provider, name),
+            "{provider:?} {name}"
+        );
+    }
+    assert!(!terminal_account_setting(
+        Provider::Codex,
+        "CODEX_MANAGED_BY_NPM"
+    ));
+    assert!(!terminal_account_setting(
+        Provider::Claude,
+        "ANTHROPIC_MODEL"
+    ));
+}

@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 
 // Each case has its own daemon wake pipe, child reaper, and fixture home.
 fn isolated_chat_case(marker: &str) -> bool {
+    isolated_chat_case_with(marker, &[])
+}
+
+fn isolated_chat_case_with(marker: &str, variables: &[(&str, &str)]) -> bool {
     const AUTH_PRESENT: &str = "CAGENTS_COMPLETION_WAKE_AUTH_PRESENT";
     if std::env::var_os(marker).is_some() {
         assert_eq!(
@@ -27,7 +31,11 @@ fn isolated_chat_case(marker: &str) -> bool {
     let thread = thread::current();
     let name = thread.name().unwrap();
     let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
-    let command = fixture_test::private_paths(command, root, root)
+    let mut command = fixture_test::private_paths(command, root, root);
+    for &(key, value) in variables {
+        command = command.env(key, value);
+    }
+    let command = command
         .env(marker, "1")
         .env(
             AUTH_PRESENT,
@@ -7276,4 +7284,274 @@ for line in sys.stdin:
         Some("window-override-key")
     );
     standalone_handle.close().unwrap();
+}
+
+/// A fresh pane from Resume has neither an old card nor an attached terminal.
+#[test]
+fn terminal_origin_outlives_the_pane_and_daemon_but_never_saves_the_key() {
+    use crate::host::{model::Registry, state::TerminalConversationOrigin};
+
+    if isolated_chat_case_with(
+        "CAGENTS_TERMINAL_ORIGIN_TEST",
+        &[
+            ("OPENAI_API_KEY", "new-daemon-key"),
+            ("OPENAI_BASE_URL", "https://inherited.example"),
+        ],
+    ) {
+        return;
+    }
+    let (directory, first, saved) = upgrade_fixture();
+    let path = directory.path().join("workspace.sqlite3");
+    let open = |host: &SharedHost| {
+        assert!(
+            host.lock()
+                .unwrap()
+                .install_model(Registry::at(&path).unwrap())
+        );
+    };
+    open(&first);
+    let mut session = saved.source;
+    session.proof = None;
+    let home = directory.path().join("home");
+    let alias = directory.path().join("alias");
+    std::fs::create_dir(&home).unwrap();
+    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    session
+        .launch
+        .recipe
+        .environment
+        .insert("HOME".into(), home.to_string_lossy().into_owned());
+    session.launch.recipe.environment.insert(
+        "XDG_DATA_HOME".into(),
+        home.join("data").to_string_lossy().into_owned(),
+    );
+    let environment =
+        crate::terminal_ipc::ChatExecutionEnvironment(session.launch.recipe.environment.clone());
+    first.lock().unwrap().record_terminal_conversation_origin(
+        session.launch.provider,
+        session.launch.session_id.as_deref().unwrap(),
+        &session.launch.recipe,
+        TerminalConversationOrigin::Exact(environment),
+    );
+    let resume = |host: &SharedHost, session: &Session| {
+        process(
+            host,
+            1,
+            ClientRequest::ChatStart {
+                session: session.clone(),
+                source: None,
+                terminate_source: false,
+                execution_environment: crate::terminal_ipc::ChatExecutionEnvironment(
+                    BTreeMap::from([("OPENAI_API_KEY".into(), "another-windows-key".into())]),
+                ),
+            },
+        )
+        .unwrap();
+        let handle = host.lock().unwrap().chats[&session.id].handle().clone();
+        let environment = handle.execution_environment().0;
+        handle.close().unwrap();
+        environment
+    };
+    assert!(!resume(&first, &session).contains_key("OPENAI_API_KEY"));
+    drop(first);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let (count, key): (usize, Vec<u8>) = db
+        .query_row(
+            "SELECT count(*), conversation FROM terminal_conversations",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(key.len(), 32);
+    drop(db);
+
+    // The terminal's exact environment has gone. A provider listing in a new
+    // window may seed the recipe as well as the execution environment.
+    let (_unused, second, _) = upgrade_fixture();
+    open(&second);
+    session.id = TerminalId::new();
+    session.launch.recipe.environment.extend([
+        ("HOME".into(), alias.to_string_lossy().into_owned()),
+        (
+            "XDG_DATA_HOME".into(),
+            alias.join("data").to_string_lossy().into_owned(),
+        ),
+        (
+            "OPENAI_BASE_URL".into(),
+            "https://another-window.example".into(),
+        ),
+        ("PATH".into(), "/another-window".into()),
+    ]);
+    let resumed = resume(&second, &session);
+    assert!(!resumed.contains_key("OPENAI_API_KEY"));
+    assert!(!resumed.contains_key("OPENAI_BASE_URL"));
+    assert!(
+        !resumed
+            .get("PATH")
+            .is_some_and(|path| path.contains("/another-window"))
+    );
+
+    let empty = BTreeMap::new();
+    let mut other = session.launch.clone();
+    other.recipe.environment.remove("XDG_DATA_HOME");
+    other.recipe.environment.insert(
+        "HOME".into(),
+        directory
+            .path()
+            .join("other")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    assert!(
+        terminal_origin::for_resume(&second, &other, &empty)
+            .unwrap()
+            .is_none()
+    );
+    other = session.launch.clone();
+    other.session_id = Some("22345678-1234-4234-8234-123456789abc".into());
+    assert!(
+        terminal_origin::for_resume(&second, &other, &empty)
+            .unwrap()
+            .is_none()
+    );
+    other = session.launch.clone();
+    other.provider = Provider::Claude;
+    assert!(
+        terminal_origin::for_resume(&second, &other, &empty)
+            .unwrap()
+            .is_none()
+    );
+
+    // One writer suffices. With neither available a resume can't guess at the
+    // account, and a handoff must not stop its terminal.
+    let workspace = second.services().workspace_registry();
+    second.services().set_workspace_registry(None);
+    assert!(
+        terminal_origin::for_resume(&second, &session.launch, &empty)
+            .unwrap()
+            .is_some()
+    );
+    let execution = second.services().take_execution_registry();
+    assert!(terminal_origin::for_resume(&second, &session.launch, &empty).is_err());
+    assert!(terminal_origin::remember(&second, &session.launch, &empty).is_err());
+    second.services().set_execution_registry(execution);
+    second.services().set_workspace_registry(workspace);
+    terminal_origin::switched(&second, &session.launch);
+    assert!(
+        terminal_origin::for_resume(&second, &session.launch, &empty)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn terminal_origin_requires_the_same_key_and_route_after_a_restart() {
+    use crate::host::model::Registry;
+
+    if isolated_chat_case_with(
+        "CAGENTS_TERMINAL_ACCOUNT_TEST",
+        &[
+            ("OPENAI_API_KEY", "login-key"),
+            ("OPENAI_BASE_URL", "https://login.example"),
+        ],
+    ) {
+        return;
+    }
+    let (directory, host, saved) = upgrade_fixture();
+    let path = directory.path().join("workspace.sqlite3");
+    assert!(
+        host.lock()
+            .unwrap()
+            .install_model(Registry::at(&path).unwrap())
+    );
+    let mut session = saved.source;
+    session.proof = None;
+    let mut original: BTreeMap<String, String> = BTreeMap::from([
+        ("OPENAI_API_KEY".into(), "a-terminal-key".into()),
+        ("OPENAI_BASE_URL".into(), "https://terminal.example".into()),
+    ]);
+    let request = |session: &Session| ClientRequest::ChatStart {
+        session: session.clone(),
+        source: None,
+        terminate_source: false,
+        execution_environment: crate::terminal_ipc::ChatExecutionEnvironment(BTreeMap::from([(
+            "OPENAI_API_KEY".into(),
+            "window-key".into(),
+        )])),
+    };
+    for (name, restored) in [
+        ("OPENAI_API_KEY", "login-key"),
+        ("OPENAI_BASE_URL", "https://login.example"),
+    ] {
+        terminal_origin::remember(&host, &session.launch, &original).unwrap();
+        let refusal = process(&host, 1, request(&session)).unwrap_err();
+        assert!(refusal.message.contains(name), "{}", refusal.message);
+        assert!(!refusal.message.contains("a-terminal-key"));
+        assert!(!refusal.message.contains("https://terminal.example"));
+        assert!(!host.lock().unwrap().chats.contains_key(&session.id));
+        original.insert(name.to_owned(), restored.to_owned());
+    }
+    terminal_origin::remember(&host, &session.launch, &original).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let settings: String = db
+        .query_row("SELECT settings FROM terminal_conversations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(settings.contains("OPENAI_API_KEY"));
+    assert!(!settings.contains("login-key"));
+    assert!(!settings.contains("https://login.example"));
+    drop(db);
+    drop(host);
+
+    let (_unused, restarted, _) = upgrade_fixture();
+    assert!(
+        restarted
+            .lock()
+            .unwrap()
+            .install_model(Registry::at(&path).unwrap())
+    );
+    session.id = TerminalId::new();
+    process(&restarted, 1, request(&session)).unwrap();
+    let handle = restarted.lock().unwrap().chats[&session.id]
+        .handle()
+        .clone();
+    let received = handle.execution_environment().0;
+    assert_eq!(received["OPENAI_API_KEY"], "login-key");
+    assert_eq!(received["OPENAI_BASE_URL"], "https://login.example");
+    handle.close().unwrap();
+}
+
+#[test]
+fn terminal_origin_follows_a_home_supplied_by_the_window() {
+    use crate::host::model::Registry;
+
+    let (directory, host, saved) = upgrade_fixture();
+    let path = directory.path().join("workspace.sqlite3");
+    assert!(
+        host.lock()
+            .unwrap()
+            .install_model(Registry::at(&path).unwrap())
+    );
+    let mut launch = saved.launch;
+    launch.provider = Provider::Codex;
+    let selected = BTreeMap::from([(
+        "CODEX_HOME".to_owned(),
+        directory
+            .path()
+            .join("account")
+            .to_string_lossy()
+            .into_owned(),
+    )]);
+    launch.recipe.environment = selected.clone();
+    terminal_origin::remember(&host, &launch, &BTreeMap::new()).unwrap();
+    launch.recipe.environment.clear();
+    let found = terminal_origin::for_resume(&host, &launch, &selected)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.launch.recipe.environment, selected);
+    let mut daemon = BTreeMap::from([("OPENAI_API_KEY".to_owned(), "unrelated".to_owned())]);
+    found.filter(&mut daemon);
+    assert!(daemon.is_empty());
 }
