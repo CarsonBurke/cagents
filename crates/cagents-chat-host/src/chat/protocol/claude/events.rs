@@ -14,6 +14,7 @@ impl Claude {
     pub(super) fn task_ended(&mut self, task: &str, status: ToolStatus) {
         if status != ToolStatus::Waiting {
             self.started_tasks.retain(|known| known != task);
+            self.moved_commands.retain(|known| known != task);
         }
     }
 
@@ -422,6 +423,7 @@ impl Claude {
                 agent_order,
                 report_tasks,
                 foreground_tasks,
+                moved_commands,
                 task_outcomes,
                 history_outcomes,
                 evicted_launches,

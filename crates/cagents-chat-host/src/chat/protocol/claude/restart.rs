@@ -802,6 +802,7 @@ impl Claude {
                 command_tasks,
                 subagent_tasks,
                 foreground_tasks,
+                moved_commands,
                 launches,
                 waiting_agents,
                 background_level,

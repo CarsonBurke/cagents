@@ -2003,6 +2003,10 @@ struct Claude {
     /// reaches the model. Moving it to the background makes it a background
     /// task like any other.
     foreground_tasks: VecDeque<ForegroundCommand>,
+    /// The tasks of the commands cagents asked to move during this turn. A
+    /// Stop still ends them with it; once the turn is over they are background
+    /// commands like any other.
+    moved_commands: Vec<String>,
     /// How each background task a call started ended, by that call, oldest
     /// first: its status, the exit status its summary gave, and the summary.
     /// A replayed launch acknowledgement is settled from it.

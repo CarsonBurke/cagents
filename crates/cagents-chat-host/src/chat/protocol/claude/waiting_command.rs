@@ -73,6 +73,9 @@ impl Claude {
         if !self.moves_commands
             || !self.ready
             || !self.activity.is_busy()
+            // A run ends with its turn, and may close the chat and the
+            // command with it, so a run's turn waits for its commands.
+            || self.execution.is_active()
             || self.activity.is_compacting()
             || self.compaction.pending()
             || self.interruption.is_some()
@@ -132,16 +135,37 @@ impl Claude {
     }
 
     /// Asks Claude Code to move the command once a message has waited long
-    /// enough. Its answer needs no handling: the command's own frames say that
+    /// enough. Its answer is not waited for: the command's own frames say that
     /// it moved, and if it did not, the message waits as it would have.
     pub(super) fn move_awaited_command(&mut self, now: Instant) -> Option<Step> {
         let (command, _) = self.command_move().filter(|(_, due)| *due <= now)?;
         let command = &mut self.foreground_tasks[command];
         command.asked = true;
         let call = command.call.clone()?;
-        self.control(json!({
-            "subtype":"background_tasks", "tool_use_id":call, "_cagents_automatic":true,
-        }))
-        .ok()
+        self.moved_commands.push(command.task.clone());
+        Some(Step {
+            writes: vec![unanswered(
+                json!({"subtype":"background_tasks", "tool_use_id":call}),
+            )],
+            ..Step::default()
+        })
     }
+
+    /// Ends the commands cagents moved during the turn being stopped. Stop
+    /// spares background work, but these would have ended with the turn had
+    /// cagents left them alone. Claude Code takes requests in order, so one
+    /// written right after the move finds the command as well.
+    pub(super) fn stop_moved_commands(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.moved_commands)
+            .into_iter()
+            .map(|task| unanswered(json!({"subtype":"stop_task", "task_id":task})))
+            .collect()
+    }
+}
+
+/// A request whose answer changes nothing. It is not kept among the pending
+/// ones, so that an answer that never comes does not keep the chat from
+/// closing; one that does come is passed over.
+fn unanswered(request: Value) -> Value {
+    json!({"type":"control_request", "request_id":uuid::Uuid::new_v4().to_string(), "request":request})
 }

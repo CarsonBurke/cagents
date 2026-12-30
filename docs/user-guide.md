@@ -2917,8 +2917,10 @@ older one they wait and are sent together when the turn ends.
 
 From Claude Code 2.1.354, a message sent this way doesn't wait for one long shell
 command either: after a few seconds the command goes on in the background, Claude
-reads the message, and it hears when the command ends. Claude Code stops a command
-that runs in the background for 30 minutes.
+reads the message, and it hears when the command ends. **Stop** during that turn ends
+the command too, and Claude Code stops one that runs in the background for 30 minutes.
+In a run, such as a bot's or the first task of an agent another agent started, the
+command stays where it is and the message waits.
 
 Everything waiting is listed in the queue above the composer, one line per
 message: its pictures, the start of its text, how many other files it carries and

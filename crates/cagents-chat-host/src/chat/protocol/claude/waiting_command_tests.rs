@@ -103,6 +103,40 @@ fn answer(adapter: &mut Claude, request: &Value, response: Value) -> Step {
         .unwrap()
 }
 
+/// Claude Code moved the command and gave the turn its result.
+fn backgrounded(adapter: &mut Claude) -> Step {
+    adapter
+        .receive(
+            json!({"type":"system","subtype":"task_updated","task_id":"task-bash",
+            "patch":{"is_backgrounded":true}}),
+        )
+        .unwrap();
+    assert!(adapter.background_tasks() > 0, "it keeps the chat open");
+    adapter
+        .receive(json!({"type":"user","uuid":"r","message":{"role":"user","content":[{
+            "type":"tool_result","tool_use_id":"bash","content":"Command was manually backgrounded by user with ID: task-bash. Output is being written to: /tmp/task-bash.output."}]},
+            "tool_use_result":{"stdout":"","stderr":"","interrupted":false,
+            "backgroundTaskId":"task-bash","backgroundedByUser":true}}))
+        .unwrap()
+}
+
+fn end_turn(adapter: &mut Claude) {
+    adapter
+        .receive(json!({"type":"result","uuid":"done","subtype":"success",
+            "is_error":false,"result":"Done"}))
+        .unwrap();
+    assert!(!adapter.activity.is_busy());
+}
+
+/// The tasks a Stop asks Claude Code to end besides the turn.
+fn stopped_tasks(step: &Step) -> Vec<&str> {
+    step.writes
+        .iter()
+        .filter(|write| write["request"]["subtype"] == "stop_task")
+        .map(|write| string(&write["request"], "task_id"))
+        .collect()
+}
+
 fn row(step: &Step) -> Option<&ItemContent> {
     step.events.iter().rev().find_map(|event| match event {
         Event::Item(item) if item.id == "bash" => Some(&item.content),
@@ -173,7 +207,13 @@ fn only_a_message_for_this_turn_moves_a_command() {
 
 #[test]
 fn a_release_it_was_not_tried_with_is_left_alone() {
-    for (version, moves) in [("2.1.353", 0), ("2.1.354", 1), ("2.2.0", 1)] {
+    for (version, moves) in [
+        ("2.1.353", 0),
+        ("2.1.354-beta", 0),
+        ("2.1.354", 1),
+        ("2.1.355-beta", 1),
+        ("2.2.0", 1),
+    ] {
         let mut adapter = on_version(version);
         run(&mut adapter, "bash");
         queue(&mut adapter, "And the docs?", PromptMode::Steer, true);
@@ -259,24 +299,13 @@ fn a_moved_command_runs_on_while_the_message_is_read_and_then_reports() {
     let mut adapter = waiting_on_command();
     let message = queue(&mut adapter, "And the docs?", PromptMode::Steer, true);
     let asked = moved(&mut adapter, 8 * SECOND);
-    adapter
-        .receive(
-            json!({"type":"system","subtype":"task_updated","task_id":"task-bash",
-            "patch":{"is_backgrounded":true}}),
-        )
-        .unwrap();
     let answered = answer(
         &mut adapter,
         &asked[0],
         json!({"subtype":"success","response":{"backgrounded":true}}),
     );
     assert!(answered.writes.is_empty() && answered.events.is_empty());
-    let step = adapter
-        .receive(json!({"type":"user","uuid":"r","message":{"role":"user","content":[{
-            "type":"tool_result","tool_use_id":"bash","content":"Command was manually backgrounded by user with ID: task-bash. Output is being written to: /tmp/task-bash.output."}]},
-            "tool_use_result":{"stdout":"","stderr":"","interrupted":false,
-            "backgroundTaskId":"task-bash","backgroundedByUser":true}}))
-        .unwrap();
+    let step = backgrounded(&mut adapter);
     assert!(
         matches!(
             row(&step),
@@ -294,6 +323,10 @@ fn a_moved_command_runs_on_while_the_message_is_read_and_then_reports() {
     // A second message has nothing left to move.
     queue(&mut adapter, "And the tests?", PromptMode::Steer, true);
     assert!(moved(&mut adapter, 60 * MINUTE).is_empty());
+
+    // The chat stays open for it once the turn is over.
+    end_turn(&mut adapter);
+    assert!(adapter.background_tasks() > 0);
 
     // Claude Code stops what it moved after 30 minutes in the background.
     let step = adapter
@@ -383,4 +416,136 @@ fn a_command_from_before_a_restart_is_not_asked_for() {
     queue(&mut adapter, "And the docs?", PromptMode::Steer, true);
     assert_eq!(adapter.outcome_deadline(), None);
     assert!(moved(&mut adapter, 60 * MINUTE).is_empty());
+}
+
+/// A run ends with its turn, and with a bot's run the chat may close and take
+/// the command along.
+#[test]
+fn a_runs_command_is_left_alone() {
+    let mut adapter = Claude {
+        ready: true,
+        ..Default::default()
+    };
+    adapter.receive(init("2.1.354")).unwrap();
+    let sent = adapter
+        .command_for_run(
+            crate::model::RunId::new(),
+            Command::Prompt {
+                text: "Build it".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+        )
+        .unwrap();
+    adapter
+        .receive(
+            json!({"type":"command_lifecycle","command_uuid":sent.writes[0]["uuid"],
+            "state":"started"}),
+        )
+        .unwrap();
+    for event in [
+        json!({"type":"message_start","message":{"id":"m"}}),
+        json!({"type":"message_stop"}),
+    ] {
+        adapter
+            .receive(json!({"type":"stream_event","event":event}))
+            .unwrap();
+    }
+    run(&mut adapter, "bash");
+    courier(&mut adapter, "I rebased main");
+    queue(&mut adapter, "And the docs?", PromptMode::Steer, true);
+    assert!(moved(&mut adapter, 60 * MINUTE).is_empty());
+
+    // It is the run that keeps the command where it is.
+    adapter.execution.take().expect("the run goes on");
+    assert_eq!(moved(&mut adapter, 60 * MINUTE).len(), 1);
+}
+
+#[test]
+fn send_now_in_flight_leaves_the_command_to_it() {
+    let mut adapter = waiting_on_command();
+    queue(&mut adapter, "And the docs?", PromptMode::Steer, true);
+    let asked = adapter.command(Command::SendQueuedNow).unwrap();
+    assert!(
+        asked
+            .writes
+            .iter()
+            .any(|w| w["request"]["send_now"] == true)
+    );
+    assert_eq!(adapter.command_move_deadline(), None);
+}
+
+/// Claude Code never answers: the request holds nothing up, and an answer
+/// after all changes nothing.
+#[test]
+fn an_unanswered_request_does_not_hold_the_chat_open() {
+    let mut adapter = waiting_on_command();
+    queue(&mut adapter, "And the docs?", PromptMode::Steer, true);
+    let asked = moved(&mut adapter, 8 * SECOND);
+    assert_eq!(asked.len(), 1);
+    assert!(!adapter.control_pending());
+    finish(&mut adapter, "bash");
+    let step = answer(
+        &mut adapter,
+        &asked[0],
+        json!({"subtype":"error","error":"Too late"}),
+    );
+    assert!(step.writes.is_empty() && step.events.is_empty(), "{step:?}");
+}
+
+/// Without the move, Stop would have ended the command with the turn.
+#[test]
+fn stop_ends_a_command_moved_during_the_turn() {
+    for already_moved in [false, true] {
+        let mut adapter = waiting_on_command();
+        queue(&mut adapter, "Wrong folder", PromptMode::Steer, true);
+        assert_eq!(moved(&mut adapter, 8 * SECOND).len(), 1);
+        if already_moved {
+            backgrounded(&mut adapter);
+        }
+        let step = adapter.interrupt_by_reader().unwrap();
+        assert_eq!(stopped_tasks(&step), ["task-bash"], "{already_moved}");
+        let interrupt = step
+            .writes
+            .iter()
+            .position(|write| write["request"]["subtype"] == "interrupt");
+        assert!(interrupt.is_some_and(|at| at + 1 < step.writes.len()));
+        for _ in 0..3 {
+            let again = adapter.interrupt_by_reader().unwrap();
+            assert!(stopped_tasks(&again).is_empty(), "asked once");
+        }
+    }
+}
+
+#[test]
+fn stop_spares_every_other_background_command() {
+    // Claude moved it itself.
+    let mut adapter = waiting_on_command();
+    backgrounded(&mut adapter);
+    let step = adapter.interrupt_by_reader().unwrap();
+    assert!(stopped_tasks(&step).is_empty());
+
+    // The turn it was moved in is over.
+    let mut adapter = waiting_on_command();
+    queue(&mut adapter, "And the docs?", PromptMode::Steer, true);
+    moved(&mut adapter, 8 * SECOND);
+    backgrounded(&mut adapter);
+    end_turn(&mut adapter);
+    confirm_courier_turn(&mut adapter);
+    let step = adapter.interrupt_by_reader().unwrap();
+    assert!(stopped_tasks(&step).is_empty());
+
+    // It has ended.
+    let mut adapter = waiting_on_command();
+    queue(&mut adapter, "And the docs?", PromptMode::Steer, true);
+    moved(&mut adapter, 8 * SECOND);
+    backgrounded(&mut adapter);
+    adapter
+        .receive(
+            json!({"type":"system","subtype":"task_notification","task_id":"task-bash",
+            "tool_use_id":"bash","status":"completed","output_file":"","summary":"Run it"}),
+        )
+        .unwrap();
+    let step = adapter.interrupt_by_reader().unwrap();
+    assert!(stopped_tasks(&step).is_empty());
 }
