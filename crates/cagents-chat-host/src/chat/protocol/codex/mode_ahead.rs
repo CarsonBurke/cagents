@@ -19,12 +19,14 @@
 //! [Workspace write](Codex::workspace_allows) lets files in the chat's folder be
 //! changed. Whether a command stays in there can't be told from its text.
 //!
-//! Network or write access that Codex asked for is the turn's until it ends,
-//! whatever is chosen after it. No mode stands for a turn that has some, so the
-//! chat names none.
+//! Network or write access that Codex asked for stays with the turn it was given
+//! to until that ends, whatever is chosen after it. A subagent's can outlast the
+//! turn that started it. No mode stands for a chat with such a turn, so it names
+//! none.
 //!
-//! None of this is saved. A turn that a new connection finds under way is one
-//! nobody pressed in, and it is asked about like any other.
+//! Those turns are all that is [left](super::left_to_do) for the next process,
+//! which can find them still under way. The person pressed in none of them
+//! there, so it asks about each like any other.
 use super::{
     Adapter, Codex, Event, HeldStop, Pending, PendingRequest, RequestKind, Step,
     permission_settings, terms,
@@ -32,6 +34,7 @@ use super::{
 use crate::agent::Provider;
 use crate::agent_execution::permission::allows_no_more;
 use crate::chat;
+use serde_json::{Value, json};
 use std::path::{Component, Path};
 
 /// The turn under way, and the mode the person chose that allows more.
@@ -45,8 +48,23 @@ pub(super) struct Ahead {
     answers: Option<String>,
     /// Codex has reported that mode.
     taken: bool,
-    /// The turn was given access beyond its mode, which it keeps.
-    given: bool,
+}
+
+/// A turn that was given access beyond its mode, which it keeps until it ends.
+#[derive(PartialEq)]
+pub(super) struct Given {
+    thread: String,
+    turn: String,
+}
+
+impl Given {
+    /// The turn that `asked` is about.
+    fn turn_of(asked: &Value) -> Option<Self> {
+        Some(Self {
+            thread: asked["threadId"].as_str()?.to_owned(),
+            turn: asked["turnId"].as_str()?.to_owned(),
+        })
+    }
 }
 
 /// What Codex keeps from being changed in a folder that it may write in.
@@ -61,11 +79,52 @@ impl Codex {
         }
     }
 
-    /// The mode the chat says the turn under way has. None where it was given
-    /// more than that since.
+    /// The mode the chat says it has. None while a turn has more than that,
+    /// which none has beyond full access.
     pub(super) fn mode_shown(&self) -> Option<&str> {
-        self.mode_of_turn()
-            .filter(|_| !self.ahead.as_ref().is_some_and(|ahead| ahead.given))
+        self.mode_of_turn().filter(|mode| {
+            self.given.is_empty()
+                || self.ahead.is_none() && super::mode_switch::gives_full_access(mode)
+        })
+    }
+
+    /// The turns with more than their mode, for the next process.
+    pub(super) fn given_left(&self) -> Option<Value> {
+        (!self.given.is_empty()).then(|| {
+            self.given
+                .iter()
+                .map(|given| json!({"threadId":given.thread,"turnId":given.turn}))
+                .collect()
+        })
+    }
+
+    /// Takes over what [`Self::given_left`] gave.
+    pub(super) fn take_over_given(&mut self, left: &Value) {
+        let turns = left.as_array().into_iter().flatten();
+        self.given = turns.filter_map(Given::turn_of).collect();
+    }
+
+    /// Whether the turn of `given` can still run. One that a new connection has
+    /// yet to be told of can.
+    fn still_runs(&self, given: &Given) -> bool {
+        if self.thread.as_ref() == Some(&given.thread) {
+            return self.turn_is_due() && self.turn().is_none_or(|turn| turn == given.turn);
+        }
+        match self.children.get(&given.thread) {
+            Some(child) => match child.turn() {
+                Some(turn) => turn == given.turn,
+                None => child.activity.is_busy() || self.child_resume_pending(&given.thread),
+            },
+            None => {
+                self.listed_unloaded
+                    .get(&given.thread)
+                    .is_some_and(|child| child.status == chat::ToolStatus::Running)
+                    || self
+                        .pending
+                        .values()
+                        .any(|pending| matches!(pending, Pending::ChildList { .. }))
+            }
+        }
     }
 
     /// The modes a chat shows and offers beside the named ones.
@@ -95,7 +154,6 @@ impl Codex {
             turn: None,
             answers: None,
             taken: false,
-            given: false,
         });
         ahead.answers = Some(mode.to_owned());
         ahead.taken = false;
@@ -115,9 +173,25 @@ impl Codex {
         }
     }
 
-    /// Answers what the turn asks, and shows the thread's own mode once that
-    /// turn is over.
+    /// Answers what the turn asks, and shows the thread's own mode once no turn
+    /// has another.
     pub(super) fn follow_ahead(&mut self, step: &mut Step) {
+        let shown = self.mode_shown().map(str::to_owned);
+        // Until the thread is there, nothing tells what runs.
+        if self.attached {
+            let mut given = std::mem::take(&mut self.given);
+            given.retain(|given| self.still_runs(given));
+            self.given = given;
+        }
+        self.follow_turn(step);
+        let now = self.mode_shown();
+        if now != shown.as_deref() {
+            step.events
+                .push(Event::PermissionMode(now.map(str::to_owned)));
+        }
+    }
+
+    fn follow_turn(&mut self, step: &mut Step) {
         if self.ahead.is_none() {
             return;
         }
@@ -135,8 +209,6 @@ impl Codex {
         if !due || runs.is_some() && runs != ahead.turn {
             let offered = self.capabilities();
             self.ahead = None;
-            step.events
-                .push(Event::PermissionMode(self.permission_mode.clone()));
             let offers = self.capabilities();
             if offers != offered {
                 step.events.push(Event::Capabilities(offers));
@@ -176,19 +248,19 @@ impl Codex {
             ahead.taken = true;
         }
         for (id, action) in allowed {
-            let gives = self
+            let given = self
                 .requests
                 .get(&id)
-                .is_some_and(|request| matches!(request.kind, RequestKind::Permissions));
+                .filter(|request| matches!(request.kind, RequestKind::Permissions))
+                .and_then(|request| Given::turn_of(&request.frame["params"]));
             if let Err(error) = self.answer(id.clone(), action, Vec::new(), step) {
                 tracing::warn!(%error, "a request the chosen mode allows stays for the person");
                 continue;
             }
-            if gives
-                && let Some(ahead) = &mut self.ahead
-                && !std::mem::replace(&mut ahead.given, true)
+            if let Some(given) = given
+                && !self.given.contains(&given)
             {
-                step.events.push(Event::PermissionMode(None));
+                self.given.push(given);
             }
             // Nobody was asked, so nothing is to appear and go again.
             let asked = step

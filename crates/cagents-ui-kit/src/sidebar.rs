@@ -325,6 +325,8 @@ pub struct SidebarBot {
     /// What a notice says of it that nobody has looked at, as that it missed a
     /// run.
     pub notice: Option<String>,
+    /// Whether a chat in its place has something nobody has read.
+    pub unread: bool,
     pub trigger_summary: String,
     /// Where it runs, how its last run went and what starts it, for its tip.
     pub facts: String,
@@ -3987,11 +3989,15 @@ impl PartialEq for AttentionProjection {
 impl Eq for AttentionProjection {}
 
 impl AttentionProjection {
-    fn reuse_workspace_inputs(&mut self, durable: &Arc<crate::model::WorkspaceState>) -> bool {
+    fn reuse_workspace_inputs(
+        &mut self,
+        durable: &Arc<crate::model::WorkspaceState>,
+        bots: &attention_inputs::BotPlaces,
+    ) -> bool {
         if self.source.as_ptr() == Arc::as_ptr(durable) {
             return true;
         }
-        if !self.inputs.describes(durable) {
+        if !self.inputs.describes(durable, bots) {
             return false;
         }
         self.source = Arc::downgrade(durable);
@@ -4040,6 +4046,9 @@ struct NavigationListState {
     /// panel to another one.
     followed_worktree: Option<ActiveWorktreeKey>,
     channel_selected: bool,
+    /// Whether the window is among the bots, whose own row says so. None of
+    /// the projects' does.
+    among_bots: bool,
     worktree_sort: crate::settings::WorktreeSort,
     hide_worktree_changes_icons: bool,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
@@ -4563,6 +4572,9 @@ impl NavigationListState {
     /// The row the list draws as current: the worktree focus names,
     /// otherwise the user's selection.
     fn drawn_selection(&self) -> Option<SidebarSelection> {
+        if self.among_bots {
+            return None;
+        }
         self.followed_worktree
             .as_ref()
             .map(|key| SidebarSelection::Worktree {
@@ -4739,6 +4751,8 @@ pub struct SidebarState {
     change_list_mode: FileListMode,
     change_list_mode_chosen: bool,
     attention_projection: Option<AttentionProjection>,
+    /// Where the bots' own panes are, which their rows speak for.
+    bot_places: attention_inputs::BotPlaces,
     #[cfg(any(test, feature = "test-support"))]
     attention_projection_rebuilds: usize,
     /// What each pane's provider will run by itself, as its outline; see

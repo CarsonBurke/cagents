@@ -1287,6 +1287,7 @@ struct MainTranscriptKey {
 /// exact same 7-layer widget hierarchy without duplicating wrapper state.
 struct MainTranscriptShell {
     target: Target,
+    evictions: u64,
     padding: iced::Padding,
     follow_end: bool,
     aliases: std::rc::Rc<scroll::Aliases>,
@@ -1312,7 +1313,7 @@ impl MainTranscriptShell {
         )
         .center_x(Length::Fill);
         crate::ui_memory::gate(crate::context_tree::keep(
-            (self.target, None::<String>),
+            (self.target, self.evictions, None::<String>),
             selection::with_menu(
                 selection::transcript_virtualized(
                     scroll::transcript_observed_with_aliases(

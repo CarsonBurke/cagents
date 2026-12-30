@@ -341,7 +341,8 @@ impl Cagents {
             .set_catalog(&self.commands.rows, self.commands.catalog.clone());
         let reread = self.command_pane_effect(effect);
         self.sync_pending_proposal_views();
-        let open = self.open_utility_card(CardKind::Automations);
+        let open = self.open_bots_page(bot_place::BotPlace::Shared);
+        self.stay_among_bots();
         // A window that has not read the list yet, or failed to, reads it now.
         let read = if self.commands.catalog == Catalog::Read {
             Task::none()

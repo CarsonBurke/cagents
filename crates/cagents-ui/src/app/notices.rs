@@ -28,6 +28,8 @@ pub(super) fn pane_card<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum NoticeSeverity {
     Success,
+    /// Something to know, which neither went well nor needs anyone.
+    News,
     /// Work the person started that is still under way, such as copying a
     /// device file here to open it. It ranks above a confirmation, since it
     /// is still going on and the person is waiting for it, and below anything
@@ -61,6 +63,7 @@ impl NoticeSeverity {
     pub(super) fn icon(self) -> Option<Icon> {
         match self {
             Self::Success => Some(Icon::Check),
+            Self::News => Some(Icon::Info),
             Self::Progress => None,
             Self::Warning => Some(Icon::Warning),
             Self::Error => Some(Icon::Error),
@@ -72,6 +75,7 @@ impl NoticeSeverity {
     pub(super) fn tone(self) -> fn(&cosmic::Theme) -> iced::Color {
         match self {
             Self::Success => design::success_color,
+            Self::News => design::muted_color,
             Self::Progress => design::activity_color,
             Self::Warning => design::warning_color,
             Self::Error => design::destructive_color,
@@ -97,6 +101,9 @@ pub(super) enum NoticeKey {
     /// Editing a bot, which waits for the draft that is open. That being saved
     /// or discarded withdraws this.
     AutomationDraft,
+    /// A scheduled run of this bot that never began. Seeing the bot's page,
+    /// which says why, withdraws it.
+    BotRunMissed(uuid::Uuid),
     /// Exporting bots to a file or importing them from one. The next that goes
     /// well withdraws this.
     BotFile,
@@ -987,10 +994,17 @@ impl TransientNotice {
     /// failure and what is [kept](Self::kept), which wait for them, and for
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
-        (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved | NoticeKey::KeptDraft(_) | NoticeKey::Updated(_)) => {
-                NOTICE_OFFER_LIFETIME
-            }
+        let passes = matches!(
+            self.severity,
+            NoticeSeverity::Success | NoticeSeverity::News
+        );
+        (passes && !self.kept).then_some(match self.key {
+            Some(
+                NoticeKey::PaneMoved
+                | NoticeKey::KeptDraft(_)
+                | NoticeKey::Updated(_)
+                | NoticeKey::BotRunMissed(_),
+            ) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }

@@ -858,6 +858,7 @@ mod tests {
                 reads_on_scroll: |id| app.reads_on_scroll(id),
                 rests_on: app.rest_wanted(),
                 withheld: app.withheld_shortcuts(),
+                keeps: |id| app.keeps_pane(id),
             },
         )
     }

@@ -353,6 +353,9 @@ impl Cagents {
         }) {
             return Some(summary.id);
         }
+        if let Some(&bot) = self.bot_places.runs.get(&card) {
+            return Some(bot);
+        }
         if let Some(runtime) = self.inspected_chat(card)
             && let Some(related) = runtime
                 .related_automations()
@@ -528,7 +531,7 @@ impl Cagents {
     /// Opens bot `id`'s page with the keyboard on Enable, beside what that
     /// would run.
     fn review_before_enabling(&mut self, id: Uuid) -> Task<Message> {
-        let open = self.open_automation(id);
+        let open = self.read_automation(id);
         self.automation_ui.do_once_read(id, BotAction::Enable, None);
         open
     }
@@ -683,16 +686,20 @@ impl Cagents {
                 }
                 // What it runs with is reviewed where every run by hand is.
                 let seen = self.drawn_revision(id);
-                let open = self.open_automation(id);
+                let open = self.read_automation(id);
                 self.automation_ui.do_once_read(id, BotAction::Run, seen);
                 open
             }
+            // It is open already, with whatever was written there.
+            Action::OpenEditor { id } if self.automation_ui.draft_bot() == Some(id) => {
+                self.open_automation(id)
+            }
             Action::OpenEditor { id } => {
                 if let Some(cached) = self.bot_inspector.cache.get(&id).cloned() {
-                    let open = self.open_utility_card(CardKind::Automations);
                     if self.import_is_in_the_way() {
-                        return open;
+                        return self.open_bots_page(bot_place::BotPlace::Shared);
                     }
+                    let open = self.open_bots_page(bot_place::BotPlace::Bot(id));
                     self.refresh_automation_labels();
                     self.refresh_automation_choices();
                     if !self.automation_ui.edit_automation(cached) {
@@ -1009,12 +1016,6 @@ impl Cagents {
                 .into(),
         ];
 
-        let count_label = if !enabled {
-            "Paused".to_owned()
-        } else {
-            trigger_count.to_string()
-        };
-
         let body = open.then(|| {
             self.bot_inspector_body(bot_id, cached, summary, busy, modal_open, enabled, runs)
         });
@@ -1026,7 +1027,8 @@ impl Cagents {
                 .map(|a| crate::hidden_text::shown_line(&a.definition.name).into_owned())
                 .or_else(|| summary.map(|s| crate::hidden_text::shown_line(&s.name).into_owned())),
             spoken: Some("Bot settings and triggers".into()),
-            count: Some((count_label, CountTone::Neutral)),
+            // A number would read as news.
+            count: (!enabled).then(|| ("Paused".into(), CountTone::Neutral)),
             scope: None,
             description: Some(if enabled {
                 format!(
@@ -1162,7 +1164,7 @@ impl Cagents {
                 controls
             }));
             column = column.push(crate::automation_ui::facts_card(
-                self.automation_ui.facts(automation),
+                self.automation_ui.facts_in_brief(automation),
             ));
         } else {
             column = column.push(
@@ -1220,12 +1222,6 @@ impl Cagents {
                 }
             }
         }
-
-        column = column.push(
-            crate::ui_controls::button::secondary("See its runs").on_press_maybe(
-                (!modal_open).then_some(Message::BotInspector(Action::OpenHistory { id: bot_id })),
-            ),
-        );
 
         column.into()
     }
@@ -1485,6 +1481,7 @@ mod tests {
             trigger_label: Some("wacli-ai".into()),
             trigger_count: 2,
             other_triggers: Vec::new(),
+            own_channel: false,
             runs_by_hand: None,
             channel: None,
             reuse_agent: None,
@@ -1570,8 +1567,8 @@ mod tests {
             "closed tombstone must be cleared on explicit reopen"
         );
 
-        // 2. Project-agnostic persistent bot pane closed in Home: reopens without
-        //    polluting durable.card_scopes or showing a warning toast.
+        // 2. The closed pane of a persistent bot without a project reopens in
+        //    the bot's place, without a warning toast.
         let mut home_app = crate::app::tests::context_inspector_test_app(false);
         home_app.workspace.resize_viewport(1100.0);
         let pa_bot_id = Uuid::new_v4();
@@ -1613,6 +1610,7 @@ mod tests {
             trigger_label: None,
             trigger_count: 1,
             other_triggers: Vec::new(),
+            own_channel: false,
             runs_by_hand: None,
             channel: None,
             reuse_agent: Some(crate::model::AgentId::from_uuid(pa_card.as_uuid())),
@@ -1631,13 +1629,15 @@ mod tests {
             open_from: None,
         }));
 
-        // First open mounts it in Home without writing to durable.card_scopes.
+        // It opens in the bot's own place.
+        let place = super::super::bot_place::BotPlace::Bot(pa_bot_id);
         drop(home_app.open_bot(pa_bot_id));
         assert!(home_app.status.is_none());
         assert_eq!(home_app.workspace.focused(), Some(pa_card));
-        assert!(
-            !home_app.durable.card_scopes.contains_key(&pa_card),
-            "project-agnostic bot pane must not pollute durable.card_scopes"
+        assert_eq!(home_app.shown_bot_place(), Some(place));
+        assert_eq!(
+            home_app.durable.card_scopes.get(&pa_card),
+            Some(&place.strip())
         );
 
         // Close it and reopen from open_bot.
@@ -1653,10 +1653,7 @@ mod tests {
             "reopening closed project-agnostic bot must not warn"
         );
         assert_eq!(home_app.workspace.focused(), Some(pa_card));
-        assert!(
-            !home_app.durable.card_scopes.contains_key(&pa_card),
-            "reopened project-agnostic bot must keep durable.card_scopes unset in Home"
-        );
+        assert_eq!(home_app.shown_bot_place(), Some(place));
     }
 
     #[test]

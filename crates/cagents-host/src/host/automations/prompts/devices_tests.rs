@@ -120,6 +120,7 @@ fn described(request: &chat::Request) -> PromptContext {
         also_in_worktree: None,
         main_checkout: None,
         unread: false,
+        named_unread: false,
         permission_mode: None,
         title: None,
     }

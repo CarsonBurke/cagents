@@ -125,7 +125,7 @@ impl Runtime {
                 }
                 controls.push(denial_control_id(card, &denial.tool_use_id, false));
             }
-            if self.turn_keeps_mode().is_some() && !self.stopping() {
+            if self.stop_brings_mode() && !self.stopping() {
                 controls.push(card_control_id(card, STOP_TURN_CONTROL));
             }
             controls.extend(
@@ -377,17 +377,21 @@ impl Runtime {
             let provider = self.session.launch.provider;
             if let Some(keeps) = self.turn_keeps_mode() {
                 // A draft puts Send in the place of the composer's Stop.
-                let stop = crate::ui_controls::button::quiet("Stop this turn")
-                    .id(card_control_id(target.card, STOP_TURN_CONTROL))
-                    .on_press_maybe(
-                        (enabled && !self.stopping()).then(|| action(Action::Interrupt(target))),
-                    );
+                let stop = self.stop_brings_mode().then(|| {
+                    crate::ui_controls::button::quiet("Stop this turn")
+                        .id(card_control_id(target.card, STOP_TURN_CONTROL))
+                        .on_press_maybe(
+                            (enabled && !self.stopping())
+                                .then(|| action(Action::Interrupt(target))),
+                        )
+                        .into()
+                });
                 content.push(
                     widget::container(
-                        widget::row::with_children(vec![
-                            design::caption(keeps).width(Length::Fill).into(),
-                            stop.into(),
-                        ])
+                        widget::row::with_children(
+                            std::iter::once(design::caption(keeps).width(Length::Fill).into())
+                                .chain(stop),
+                        )
                         .spacing(space::S)
                         .align_y(Alignment::Center),
                     )

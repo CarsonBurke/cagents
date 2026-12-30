@@ -1684,9 +1684,12 @@ and **Show it here** moves it as it is.
 ## Scheduled automations
 
 cagents calls an automation a bot. Choose **Bots** in the sidebar to list them
-all there, with **Run history** and **Commands** below them. Choose a bot to open
-its latest chat, or its page if it has none or there is something new about the
-bot; the chat's inspector leads to the page too.
+all there, with **Run history** and **Commands** below them. A bot is a place of
+its own, as a channel is. Choose it to go there: it opens with its latest chat, or
+its page if it has none, and the chat's
+inspector leads to the page too. What you open there stays with the bot, and the
+channel you came from is as you left it. Choose the bot again to go to its latest
+chat.
 
 To make one, choose **+** above the list, say what the agent should do, when, and
 in which project or worktree, then choose **Save and enable**, or **Save** to leave it paused. With
@@ -1777,15 +1780,13 @@ the automation's page, in its row, in a notification that opens it, and in
 
 ### Where an automation's runs appear
 
-An automation's first run makes a channel named after it, unless you chose an
-existing one, and later runs stay there. Renaming the automation leaves the
-channel's title; rename the channel itself if you want both.
+An automation's runs appear with it: choose it in the sidebar. If you chose a
+channel for them, they appear there instead, and in a worktree's channel if that is
+where it works. A run that starts while you are elsewhere opens nothing where you
+are; the automation's row says how it is going. If the folder the automation works
+in is removed or replaced, it pauses until you have looked at it.
 
-Closing that channel doesn't stop the automation: the next run opens a new one.
-If the folder the automation works in is removed or replaced, it pauses until you
-have looked at it.
-
-Every run is shown in that channel as it starts, in place of the last one's, and
+Every run is shown there as it starts, in place of the last one's, and
 **Next decision** reaches one that waits for you. Reading it and answering what it
 asks leave the chat with the automation, and one you are looking at stays until you
 leave it. **Run history** has the earlier ones. When runs
@@ -1809,8 +1810,9 @@ You get a notification on this computer when a scheduled run is skipped, or fail
 before its agent starts, at most one a day for each automation. It opens the
 automation, whose history says why, and where **Run now** makes up for it. A run
 that its own first command turned down sends none. After a skipped run the bot
-also has a small dot in the sidebar, and choosing it there opens the automation
-the first time.
+also has a small dot in the sidebar until you choose it there. Its chat then opens
+as ever, and the status bar says that a run was skipped, with **See why** to the
+bot's page.
 
 **A command succeeds** runs a shell command of yours again and again,
 outside the agent's permissions. Each time it exits with zero, a run starts and is
@@ -2146,9 +2148,9 @@ told whether that folder is a worktree or the project's main checkout, and which
 its files are on. For a command, the folder is the one it runs in. Where that isn't
 certain, as when the command goes to a folder it doesn't write out in full, the run is
 told so and that it can be the project's main checkout. A folder in `git -C` is given
-too. A file changed after the agent read it isn't read again before the allowed command
-runs. It isn't given what was said there, so it doesn't know what you
-ruled out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s
+too, and so is the main checkout when the command names a path in it. A file changed
+after the agent read it isn't read again before the allowed command runs. It isn't
+given what was said there, so it doesn't know what you ruled out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s
 prompt tells it when to; say so in your own if you want that. The command doesn't work
 in Codex's **Read only** mode. A request that Codex marks as one a person has to decide is
 always left for you, as is a Codex request of a kind cagents doesn't know, and one that
@@ -3318,8 +3320,9 @@ allows more:
 A subagent's requests are answered the same way if it runs in the mode of the
 turn that started it and you haven't stopped it. Choosing another mode or
 stopping the turn ends this at once, and so does a restart of the daemon;
-requests are then shown again. Network or further access that the turn was
-already given stays until the turn ends. Where the turn still differs from the
+requests are then shown again. Network or further access that the turn or a
+subagent was already given stays until that one's turn ends; the menu says so,
+also after a restart of the daemon and on the phone. Where the turn still differs from the
 mode you chose, the control beside the message box says **Next turn**, and the
 permissions menu says what differs and offers **Stop this turn**.
 A goal stopped by a usage limit goes on when its chat carries on by itself on

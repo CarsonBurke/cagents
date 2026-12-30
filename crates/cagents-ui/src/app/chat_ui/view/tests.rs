@@ -9431,6 +9431,28 @@ fn a_turn_keeps_allow_edits_where_it_is() {
     }
 }
 
+/// Where the turn changes files already, the button would only take the mode
+/// picked for the next one back.
+#[test]
+fn a_turn_that_edits_is_offered_no_edits() {
+    let (mut runtime, _handle) = furnished_codex(Some("workspaceWrite"));
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.next_permission_mode = Some("readOnly".into());
+    let offered = |runtime: &Runtime| {
+        let laid = lay_out(
+            runtime,
+            900.0,
+            Some(fixture_accounts()),
+            &[ALLOW_EDITS_CONTROL],
+        );
+        laid.controls.contains_key(ALLOW_EDITS_CONTROL)
+    };
+    assert!(!offered(&runtime));
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("untrusted/read-only".into());
+    assert!(offered(&runtime));
+}
+
 /// A mode that nobody can name is said to be Codex's own, and only once that
 /// is known: until then the control names no permissions at all.
 #[test]

@@ -63,7 +63,7 @@ pub fn held_reason(
             Some(LifecycleCause::PrecheckInterrupted) => {
                 "cagents can't tell whether its first command has ended. Restarting the computer it runs on clears this"
             }
-            _ => "See to the run it is stopped at first",
+            _ => "Its last run needs your attention first",
         })
     } else if active {
         Some("Wait for its current run to end, or cancel it on the run's page")

@@ -3824,6 +3824,8 @@ pub enum WorkspaceMark<'a> {
     /// A channel, or `None` for one no longer in the model, which keeps the
     /// plain channel glyph.
     Channel(Option<&'a SidebarChannel>),
+    /// A bot, by its name.
+    Bot(&'a str),
 }
 
 /// The glyph the expanded sidebar leads a workspace's row with, in its
@@ -3836,6 +3838,7 @@ pub fn workspace_mark<Message: 'static>(
     ink: RowInk,
 ) -> Element<'static, Message> {
     let glyph = match mark {
+        WorkspaceMark::Bot(name) => super::bots::bot_chip(name, f32::from(ROW_ICON_SIZE), false),
         WorkspaceMark::Project(project) => {
             crate::ui_controls::project_icon(project.avatar.as_ref(), ROW_ICON_SIZE)
         }

@@ -4693,6 +4693,13 @@ impl Cagents {
         {
             return (true, scope);
         }
+        if let Some(place) = self.run_chat_place(card, directory) {
+            let shown = self.show_bot_place(place);
+            return (
+                self.shown_bot_place() == Some(place) || self.slots_shown(),
+                shown,
+            );
+        }
         if home.is_none()
             && let Some(channel) = self.durable.active_channel
             && !self.channel_ui.is_deleting(channel)

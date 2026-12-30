@@ -755,9 +755,10 @@ fn check_launch_account(launch: &chat::Launch) -> Result<(), ProtocolError> {
 }
 
 fn attached(state: &HostState, client: ClientId, id: TerminalId) -> Result<&Record, ProtocolError> {
-    let record = state.chats.get(&id).ok_or_else(|| {
-        unavailable("Exact native chat is not hosted; explicit recovery is required")
-    })?;
+    let record = state
+        .chats
+        .get(&id)
+        .ok_or_else(|| unavailable(chat::failure::NOT_HOSTED))?;
     if record.handle().is_close_only() {
         return Err(unavailable(
             "This exact retained actor is reserved for cleanup",
@@ -777,9 +778,10 @@ fn attached_mut(
     client: ClientId,
     id: TerminalId,
 ) -> Result<&mut Record, ProtocolError> {
-    let record = state.chats.get_mut(&id).ok_or_else(|| {
-        unavailable("Exact native chat is not hosted; explicit recovery is required")
-    })?;
+    let record = state
+        .chats
+        .get_mut(&id)
+        .ok_or_else(|| unavailable(chat::failure::NOT_HOSTED))?;
     if record.handle().is_close_only() {
         return Err(unavailable(
             "This exact retained actor is reserved for cleanup",

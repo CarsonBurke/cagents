@@ -1067,6 +1067,7 @@ impl Cagents {
                 .find(|channel| channel.id == id)
                 .and_then(|channel| self.sidebar_model.project(channel.project_id))
                 .map(|project| project.repository.as_path()),
+            WorkspaceDestination::Bot(_) => None,
         }
     }
 

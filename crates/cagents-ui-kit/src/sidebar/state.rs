@@ -140,6 +140,20 @@ impl SidebarState {
             self.nav.channel_selected = selected;
         }
     }
+
+    /// See [`Self::set_among_bots`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn among_bots(&self) -> bool {
+        self.nav.among_bots
+    }
+
+    /// Whether the window is among the bots, whose own row says where it is.
+    pub fn set_among_bots(&mut self, among_bots: bool) {
+        if self.nav.among_bots != among_bots {
+            self.nav.among_bots = among_bots;
+        }
+    }
+
     pub fn set_sidebar_worktrees(&mut self, mode: crate::settings::SidebarWorktrees) {
         if self.nav.sidebar_worktrees != mode {
             self.nav.sidebar_worktrees = mode;
@@ -1540,6 +1554,23 @@ impl SidebarState {
         self.projected_cards().iter().map(|card| card.card)
     }
 
+    /// Leaves the panes in the places of `bots` to those bots' rows: the ones
+    /// in their own folders, and the ones in `channels`.
+    pub fn set_bot_places(
+        &mut self,
+        bots: impl IntoIterator<Item = uuid::Uuid>,
+        channels: impl IntoIterator<Item = ChannelId>,
+    ) {
+        let places = attention_inputs::BotPlaces {
+            bots: bots.into_iter().collect(),
+            channels: channels.into_iter().collect(),
+        };
+        if places != self.bot_places {
+            self.bot_places = places;
+            self.mark_attention_projection_dirty();
+        }
+    }
+
     pub(super) fn mark_attention_projection_dirty(&mut self) {
         if let Some(projection) = &mut self.attention_projection {
             projection.dirty = true;
@@ -1637,13 +1668,17 @@ impl SidebarState {
                 .iter()
                 .copied()
                 .eq(retained_cards(&self.nav.retained_attention))
-            && cache.reuse_workspace_inputs(durable)
+            && cache.reuse_workspace_inputs(durable, &self.bot_places)
         {
             #[cfg(all(test, debug_assertions))]
             self.assert_attention_projection_current(durable, projects);
             return;
         }
-        self.fold_attention(durable, attention_inputs::Inputs::read(durable), projects);
+        self.fold_attention(
+            durable,
+            attention_inputs::Inputs::read(durable, &self.bot_places),
+            projects,
+        );
     }
 
     /// Fails unless folding attention again would give what the cache holds:
@@ -1655,7 +1690,11 @@ impl SidebarState {
         projects: &[SidebarProject],
     ) {
         let mut fresh = self.clone();
-        fresh.fold_attention(durable, attention_inputs::Inputs::read(durable), projects);
+        fresh.fold_attention(
+            durable,
+            attention_inputs::Inputs::read(durable, &self.bot_places),
+            projects,
+        );
         assert_eq!(
             fresh.attention_projection, self.attention_projection,
             "the attention cache kept a fold its inputs no longer give"

@@ -14,7 +14,11 @@
 //! inspector can have it while the workspace still has a focused pane: a
 //! [`sidebar`] and an [`inspector`] are marked as such where they are drawn.
 
-use std::{cell::Cell, rc::Rc, sync::LazyLock};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::LazyLock,
+};
 
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, input_method, layout, overlay, renderer,
@@ -39,8 +43,10 @@ thread_local! {
     /// Whether a resize handle took the press being delivered; see
     /// [`mark_press_on_resize_handle`].
     static RESIZE_PRESS: Cell<bool> = const { Cell::new(false) };
-    /// How often a press has ended in the window; see [`Press`].
+    /// How often a press of a button has ended in the window; see [`Press`].
     static ENDS: Cell<Ends> = const { Cell::new(Ends { left: 0, others: 0 }) };
+    static TOUCHES: RefCell<Touches> =
+        const { RefCell::new(Touches { begun: 0, down: Vec::new() }) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,8 +55,37 @@ struct Ends {
     others: u64,
 }
 
-/// A press that a widget saw begin, for one that behaves differently until it
-/// ends.
+/// The fingers on the window, each with the number of its touch, since one
+/// that comes back may have the id it had before.
+struct Touches {
+    begun: u64,
+    down: Vec<(touch::Finger, u64)>,
+}
+
+impl Touches {
+    fn number_of(&self, finger: touch::Finger) -> Option<u64> {
+        let touch = self.down.iter().find(|(down, _)| *down == finger)?;
+        Some(touch.1)
+    }
+
+    /// Follows the fingers. An overlay and the content beneath it can both see
+    /// one event.
+    fn note(&mut self, event: &touch::Event) {
+        match event {
+            touch::Event::FingerPressed { id, .. } if self.number_of(*id).is_none() => {
+                self.begun += 1;
+                self.down.push((*id, self.begun));
+            }
+            touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. } => {
+                self.down.retain(|(down, _)| down != id);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A press of a button or a finger that a widget saw begin, for one that
+/// behaves differently until it ends.
 ///
 /// The release need not reach that widget: an overlay may capture it, or the
 /// press may have moved the widget out of view. One that waited for it alone
@@ -62,26 +97,46 @@ struct Ends {
 /// widget that acts on the release itself asks only as a frame is drawn, when
 /// everything has been delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Press {
-    button: mouse::Button,
-    ends: u64,
+pub struct Press(Pressed);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pressed {
+    /// With how often a press of the button had ended before.
+    Button(mouse::Button, u64),
+    /// With the number of the touch.
+    Finger(touch::Finger, u64),
 }
 
 impl Press {
     /// The press of `button` being delivered.
     #[must_use]
     pub fn begin(button: mouse::Button) -> Self {
-        Self {
-            button,
-            ends: Self::ends(button),
+        Self(Pressed::Button(button, Self::ends(button)))
+    }
+
+    /// The press that `event`, which is being delivered, begins.
+    #[must_use]
+    pub fn begun_by(event: &Event) -> Option<Self> {
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(button)) => Some(Self::begin(*button)),
+            Event::Touch(touch::Event::FingerPressed { id, .. }) => {
+                let touch = TOUCHES.with_borrow(|touches| touches.number_of(*id))?;
+                Some(Self(Pressed::Finger(*id, touch)))
+            }
+            _ => None,
         }
     }
 
-    /// Whether the button was let go since, or the window lost focus, after
-    /// which it may not be told of the release.
+    /// Whether the button was let go or the finger lifted since, or the window
+    /// lost focus, after which it may not be told of the release.
     #[must_use]
     pub fn has_ended(&self) -> bool {
-        Self::ends(self.button) != self.ends
+        match self.0 {
+            Pressed::Button(button, ends) => Self::ends(button) != ends,
+            Pressed::Finger(finger, touch) => {
+                TOUCHES.with_borrow(|touches| touches.number_of(finger)) != Some(touch)
+            }
+        }
     }
 
     fn ends(button: mouse::Button) -> u64 {
@@ -93,14 +148,21 @@ impl Press {
         }
     }
 
-    /// Notes the presses that `event` ends.
-    fn note_ends(event: &Event) {
+    /// Notes the touch that `event` begins and the presses that it ends.
+    fn note(event: &Event) {
         let (left, others) = match event {
             Event::Mouse(mouse::Event::ButtonReleased(button)) => {
                 let left = *button == mouse::Button::Left;
                 (left, !left)
             }
-            Event::Window(window::Event::Unfocused) => (true, true),
+            Event::Touch(event) => {
+                TOUCHES.with_borrow_mut(|touches| touches.note(event));
+                return;
+            }
+            Event::Window(window::Event::Unfocused) => {
+                TOUCHES.with_borrow_mut(|touches| touches.down.clear());
+                (true, true)
+            }
             _ => return,
         };
         let ends = ENDS.get();
@@ -512,7 +574,7 @@ struct Sample {
 impl InputTrace {
     /// Records one event the window delivered.
     pub fn record(&self, event: &Event) {
-        Press::note_ends(event);
+        Press::note(event);
         let mut sample = self.0.get();
         match event {
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
@@ -1035,6 +1097,36 @@ mod tests {
         assert!(!press.has_ended());
         trace.record(&Event::Window(window::Event::Unfocused));
         assert!(press.has_ended());
+    }
+
+    #[test]
+    fn a_touch_ends_with_its_own_finger() {
+        let trace = InputTrace::default();
+        let position = Point::ORIGIN;
+        let [one, two] = [touch::Finger(1), touch::Finger(2)];
+        let press = |id| {
+            let event = Event::Touch(touch::Event::FingerPressed { id, position });
+            // The overlay saw it, and so did the content beneath.
+            trace.record(&event);
+            trace.record(&event);
+            Press::begun_by(&event).unwrap()
+        };
+        let (first, second) = (press(one), press(two));
+        assert!(!first.has_ended() && !second.has_ended());
+        trace.record(&Event::Touch(touch::Event::FingerLifted {
+            id: one,
+            position,
+        }));
+        assert!(first.has_ended() && !second.has_ended());
+        let again = press(one);
+        assert!(first.has_ended() && !again.has_ended());
+        trace.record(&Event::Touch(touch::Event::FingerLost {
+            id: two,
+            position,
+        }));
+        assert!(second.has_ended() && !again.has_ended());
+        trace.record(&Event::Window(window::Event::Unfocused));
+        assert!(again.has_ended());
     }
 
     fn pressed(key: &str, modifiers: keyboard::Modifiers) -> keyboard::Event {

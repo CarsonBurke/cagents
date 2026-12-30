@@ -944,6 +944,10 @@ where
             self.state.is_top_overlay_active = nested.is_some();
             nested
         }
+
+        fn is_passing(&self) -> bool {
+            !self.state.is_top_pressed && !self.state.is_top_overlay_active
+        }
     }
 
     impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -2282,6 +2286,11 @@ mod tests {
             assert!(
                 shell.is_event_captured(),
                 "revealed under-overlay captures clicks on its own pill"
+            );
+            assert_eq!(
+                overlay.as_overlay().is_passing(),
+                matches!(event, iced::Event::Mouse(mouse::Event::ButtonReleased(_))),
+                "a pressed pill needs to hear its release"
             );
         }
         assert_eq!(messages.len(), 1);

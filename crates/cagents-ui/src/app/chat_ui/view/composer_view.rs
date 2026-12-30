@@ -1307,13 +1307,20 @@ impl Runtime {
                 }
                 // A narrower pane has no room for it, and the menu offers the
                 // same.
-                if fit == FooterFit::Wide && self.offers_edits() {
+                if fit == FooterFit::Wide && self.offers_edits() && !self.turn_may_edit() {
                     controls.allow_edits = Some(self.allow_edits());
                 }
                 crate::interaction::menu_tooltip_above(anchor, tooltip, open)
             });
         }
         controls
+    }
+
+    /// Whether the turn under way can change files, whatever the next one may.
+    fn turn_may_edit(&self) -> bool {
+        let mode = self.snapshot.permission_mode.as_deref();
+        self.snapshot.busy
+            && mode.is_some_and(|mode| !chat::permission_mode::codex_reads_only(mode))
     }
 
     /// Lets this read-only Codex chat edit files in one press. Unlike a choice

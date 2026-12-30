@@ -29,6 +29,8 @@ use cagents_conversation_history::{
 };
 use iced::runtime::{UserInterface, user_interface::Cache};
 
+mod shown_again;
+
 /// Millions of instructions: a scene's whole cost, and its longest single
 /// update or frame, during which the window answers nothing else.
 struct Budget {
@@ -52,7 +54,7 @@ impl Budget {
 /// it; lower it when a change makes its scene cheaper, so that the gain stays.
 const BUDGETS: &[Budget] = &[
     Budget::of("open a long chat for the first time", 60.5, 17.8),
-    Budget::of("switch between two long chats", 47.6, 35.6),
+    Budget::of("switch between two long chats", 26.0, 14.2),
     Budget::of("a frame in which nothing changed", 3.8, 3.8),
     Budget::of("type a key, nothing else at work", 4.1, 3.8),
     Budget::of("save a message being written", 5.1, 3.8),
@@ -113,18 +115,47 @@ impl Hosted {
             chat::client::Wake::Changed,
         ))
     }
+
+    /// The daemon's transcript goes on, which the window isn't told.
+    fn go_on(&mut self, more: &str) {
+        let body = Arc::make_mut(&mut self.body);
+        body.generation += 1;
+        last_answer(body).push_str(more);
+    }
+
+    /// The daemon's page follows the conversation's end again, which publishes
+    /// it anew.
+    fn follow_end(&mut self) {
+        if let Some((held, _)) = self.handle.resident_snapshot_with_clock()
+            && held.generation > self.body.generation
+        {
+            self.body = held;
+        }
+        Arc::make_mut(&mut self.body).generation += 1;
+        self.handle
+            .deliver_snapshot_for_test(chat::Snapshot::clone(&self.body));
+    }
+}
+
+fn last_answer(transcript: &mut chat::Snapshot) -> &mut String {
+    let last = transcript.items.last_mut().expect("a transcript");
+    match &mut Arc::make_mut(last).content {
+        chat::ItemContent::Text { text, .. } => text,
+        _ => unreachable!("the transcript ends in an answer"),
+    }
 }
 
 /// The window as its shell lays it out, with the dialog open over it if there
 /// is one.
 fn laid_out<'a>(
     app: &'a Cagents,
+    size: iced::Size,
     cache: Option<Cache>,
     renderer: &mut cosmic::Renderer,
 ) -> UserInterface<'a, cosmic::Action<Message>, cosmic::Theme, cosmic::Renderer> {
     UserInterface::build(
         cosmic::ApplicationExt::view_main(app),
-        WINDOW,
+        size,
         cache.unwrap_or_default(),
         renderer,
     )
@@ -132,23 +163,118 @@ fn laid_out<'a>(
 
 struct Window {
     app: Cagents,
+    size: iced::Size,
     /// What answers the chats: one that is shown asks what it missed while it
-    /// was hidden, which is the whole transcript if its connection let go of it.
+    /// was hidden, which is the whole transcript if its connection let go of it,
+    /// and one that is scrolled asks for the page to be held or to follow.
     hosted: Vec<Hosted>,
     renderer: cosmic::Renderer,
     cache: Option<Cache>,
-    counter: RetiredInstructions,
+    /// Counts what the scenes cost, where that is wanted.
+    counter: Option<RetiredInstructions>,
     cost: Cost,
     executor: tokio::runtime::Runtime,
     pointer: iced::mouse::Cursor,
+    /// How far the window's clock is ahead.
+    clock: Duration,
+    _directory: tempfile::TempDir,
 }
 
 impl Window {
+    /// Opens a window of `size` on a workspace of `scale` whose chats have
+    /// `turns` exchanges each, the first `busy` of them at work. Returns the
+    /// chats and the workspace's channels.
+    fn on(
+        scale: &Scale,
+        size: iced::Size,
+        turns: usize,
+        busy: usize,
+        counter: Option<RetiredInstructions>,
+    ) -> (Self, Vec<Answering>, Vec<ChannelId>) {
+        let (mut app, channels, directory) = large_workspace(scale);
+        app.shared_views.skip_rediscovery_check();
+        settle_seeds(&mut app);
+        answer_view_edits(&mut app);
+        let open = app
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open())
+            .filter_map(|card| match &card.kind {
+                CardKind::Chat(session) => Some((card.id, card.generation, session.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        eprintln!(
+            "{} of {} chats were still connecting; the scenes connect them all",
+            open.iter()
+                .filter(|(card, ..)| app.chat_start_pending(*card))
+                .count(),
+            open.len(),
+        );
+        let chats = open
+            .into_iter()
+            .enumerate()
+            .map(|(index, (card, generation, session))| {
+                let target = chat_ui::Target { card, generation };
+                let handle = chat_ui::open_long_chat_for_test(
+                    &mut app,
+                    target,
+                    session,
+                    turns,
+                    index < busy,
+                );
+                Answering { target, handle }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(chats.len(), scale.chats + scale.side_by_side - 1);
+        let hosted = chats
+            .iter()
+            .map(|chat| Hosted {
+                target: chat.target,
+                handle: chat.handle.clone(),
+                body: chat
+                    .handle
+                    .resident_snapshot_with_clock()
+                    .expect("a chat not shown yet has not let go of its transcript")
+                    .0,
+            })
+            .collect();
+        let mut window = Self {
+            app,
+            size,
+            hosted,
+            renderer: crate::app::tests::headless_renderer(),
+            cache: None,
+            counter,
+            cost: Cost::default(),
+            executor: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("an executor"),
+            pointer: iced::mouse::Cursor::Unavailable,
+            clock: Duration::ZERO,
+            _directory: directory,
+        };
+        window.measure();
+        (window, chats, channels)
+    }
+
+    /// Learns the window's size and what its first frame asks for.
+    fn measure(&mut self) {
+        for message in self.frame(&[]) {
+            self.update(message);
+        }
+        self.settle();
+    }
+
     /// Counts one uninterrupted stretch of the thread's work.
     fn hold<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
-        let before = self.counter.read();
+        let count = |window: &Self| window.counter.as_ref().map_or(0, RetiredInstructions::read);
+        let before = count(self);
         let done = work(self);
-        let spent = self.counter.read() - before;
+        let spent = count(self) - before;
         self.cost.whole += spent;
         self.cost.longest = self.cost.longest.max(spent);
         done
@@ -187,8 +313,14 @@ impl Window {
     fn frame(&mut self, events: &[iced::Event]) -> Vec<Message> {
         self.hold(|window| {
             let mut messages = Vec::new();
-            let mut ui = laid_out(&window.app, window.cache.take(), &mut window.renderer);
-            let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
+            let mut ui = laid_out(
+                &window.app,
+                window.size,
+                window.cache.take(),
+                &mut window.renderer,
+            );
+            let now = Instant::now() + window.clock;
+            let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(now));
             for events in [events, std::slice::from_ref(&redraw)] {
                 if !events.is_empty() {
                     drop(ui.update(
@@ -217,10 +349,19 @@ impl Window {
         })
     }
 
-    /// Where the window has the controls whose names start with `name`. Asking
-    /// costs a scene nothing.
+    /// Where the window has the controls whose names start with `name`.
     fn places(&mut self, name: &str) -> Vec<iced::Rectangle> {
-        let mut ui = laid_out(&self.app, self.cache.take(), &mut self.renderer);
+        self.parts()
+            .into_iter()
+            .filter(|(label, _)| label.starts_with(name))
+            .map(|(_, place)| place)
+            .collect()
+    }
+
+    /// The names of the window's controls and what its texts say, as a screen
+    /// reader has them, with their places. Asking costs a scene nothing.
+    fn parts(&mut self) -> Vec<(String, iced::Rectangle)> {
+        let mut ui = laid_out(&self.app, self.size, self.cache.take(), &mut self.renderer);
         // Which is when a dialog is laid out.
         drop(ui.update(
             &[],
@@ -229,34 +370,38 @@ impl Window {
             &mut iced::advanced::clipboard::Null,
             &mut Vec::new(),
         ));
-        let controls = ui.a11y_nodes(self.pointer);
-        let places = controls
+        let nodes = ui.a11y_nodes(self.pointer);
+        let parts = nodes
             .root()
             .iter()
-            .chain(controls.children())
-            .map(|control| control.node())
-            .filter(|control| control.label().is_some_and(|label| label.starts_with(name)))
-            .filter_map(|control| control.bounds())
-            .map(|place| {
-                iced::Rectangle::new(
+            .chain(nodes.children())
+            .map(|part| part.node())
+            .filter_map(|part| {
+                let name = part.label().or_else(|| part.value())?;
+                Some((name.to_owned(), part.bounds()?))
+            })
+            .map(|(label, place)| {
+                let place = iced::Rectangle::new(
                     iced::Point::new(place.x0 as f32, place.y0 as f32),
                     iced::Size::new((place.x1 - place.x0) as f32, (place.y1 - place.y0) as f32),
-                )
+                );
+                (label, place)
             })
             .collect();
         self.cache = Some(ui.into_cache());
-        places
+        parts
     }
 
     /// Answers each chat on screen that asked its daemon what it missed: with
-    /// the transcript if its connection let go of it, or else that nothing
-    /// changed. Returns the wakes that tell of it.
+    /// the transcript if its connection let go of it or it went on, or else
+    /// that nothing changed. Returns the wakes that tell of it.
     fn answer_shown(&self) -> Vec<Message> {
         self.hosted
             .iter()
             .filter(|chat| chat_ui::shown_for_test(&self.app, chat.target.card))
             .filter_map(|chat| {
-                if chat.handle.resident_snapshot_with_clock().is_none() {
+                let held = chat.handle.resident_snapshot_with_clock();
+                if held.is_none_or(|(held, _)| held.generation < chat.body.generation) {
                     chat.handle
                         .deliver_snapshot_for_test(chat::Snapshot::clone(&chat.body));
                 } else if chat.handle.is_behind() {
@@ -267,6 +412,29 @@ impl Window {
                 Some(chat.changed())
             })
             .collect()
+    }
+
+    /// Answers each chat that asked its daemon to hold the page it reads, as
+    /// one does that is scrolled away from its end, or to follow the end again,
+    /// which it shows nothing for until then. Returns what tells of it.
+    fn answer_readers(&mut self) -> Vec<Message> {
+        let mut answers = Vec::new();
+        for chat in &mut self.hosted {
+            let asked = chat_ui::page_command_for_test(&self.app, chat.target.card);
+            let Some((command, follows)) = asked else {
+                continue;
+            };
+            if follows {
+                chat.follow_end();
+                answers.push(chat.changed());
+            }
+            answers.push(Message::ChatUi(chat_ui::Action::CommandFinished(
+                chat.target,
+                command,
+                Ok(()),
+            )));
+        }
+        answers
     }
 
     /// Goes on as the event loop would until the window shows all it is going
@@ -286,6 +454,7 @@ impl Window {
                 )
             });
             messages.extend(self.answer_shown());
+            messages.extend(self.answer_readers());
             let (told, ready) = chat_ui::parse_for_test(&self.app);
             parsed += ready;
             messages.extend(told);
@@ -371,20 +540,14 @@ impl Window {
 struct Answering {
     target: chat_ui::Target,
     handle: Arc<chat::client::ClientHandle>,
-    generation: u64,
 }
 
 impl Answering {
     /// The next few words of the answer reach the connection.
-    fn publish(&mut self) {
-        self.generation += 1;
+    fn publish(&self) {
         let mut next = chat::Snapshot::clone(&self.handle.snapshot());
-        next.generation = self.generation;
-        let last = Arc::make_mut(next.items.last_mut().expect("a transcript"));
-        let chat::ItemContent::Text { text, .. } = &mut last.content else {
-            unreachable!("the transcript ends in an answer");
-        };
-        text.push_str(" and the next step reads the cache");
+        next.generation += 1;
+        last_answer(&mut next).push_str(" and the next step reads the cache");
         self.handle.publish_delta_snapshot_for_test(next);
     }
 
@@ -444,73 +607,7 @@ fn the_window_stays_within_its_budget() {
         side_by_side: SIDE_BY_SIDE,
         ..Scale::LARGE
     };
-    let (mut app, channels, _directory) = large_workspace(&scale);
-    app.shared_views.skip_rediscovery_check();
-    settle_seeds(&mut app);
-    answer_view_edits(&mut app);
-    let open = app
-        .durable
-        .cards
-        .iter()
-        .filter(|card| card.existence.is_open())
-        .filter_map(|card| match &card.kind {
-            CardKind::Chat(session) => Some((card.id, card.generation, session.clone())),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    eprintln!(
-        "{} of {} chats were still connecting; the scenes connect them all",
-        open.iter()
-            .filter(|(card, ..)| app.chat_start_pending(*card))
-            .count(),
-        open.len(),
-    );
-    let mut chats = open
-        .into_iter()
-        .enumerate()
-        .map(|(index, (card, generation, session))| {
-            let target = chat_ui::Target { card, generation };
-            let handle =
-                chat_ui::open_long_chat_for_test(&mut app, target, session, TURNS, index < BUSY);
-            Answering {
-                target,
-                generation: handle.snapshot().generation,
-                handle,
-            }
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(chats.len(), scale.chats + SIDE_BY_SIDE - 1);
-    let hosted = chats
-        .iter()
-        .map(|chat| Hosted {
-            target: chat.target,
-            handle: chat.handle.clone(),
-            body: chat
-                .handle
-                .resident_snapshot_with_clock()
-                .expect("a chat not shown yet has not let go of its transcript")
-                .0,
-        })
-        .collect();
-    let mut window = Window {
-        app,
-        hosted,
-        renderer: crate::app::tests::headless_renderer(),
-        cache: None,
-        counter,
-        cost: Cost::default(),
-        executor: tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("an executor"),
-        pointer: iced::mouse::Cursor::Unavailable,
-    };
-    // The window learns its size and what its first frame asks for.
-    for message in window.frame(&[]) {
-        window.update(message);
-    }
-    window.settle();
+    let (mut window, mut chats, channels) = Window::on(&scale, WINDOW, TURNS, BUSY, Some(counter));
     let mut results = Vec::new();
 
     // The chat of each channel after the first, which holds several.
@@ -595,7 +692,7 @@ fn the_window_stays_within_its_budget() {
         "one of three visible chats says more",
         |_, _| {},
         |window, round| {
-            let chat = &mut chats[round % SIDE_BY_SIDE];
+            let chat = &chats[round % SIDE_BY_SIDE];
             chat.publish();
             window.update(chat.wake(chat::client::Wake::Changed));
             window.settle();
@@ -619,7 +716,7 @@ fn the_window_stays_within_its_budget() {
         "type a key while twenty chats answer",
         |_, _| {},
         |window, _| {
-            let (shown, hidden) = chats[..BUSY].split_at_mut(SIDE_BY_SIDE);
+            let (shown, hidden) = chats[..BUSY].split_at(SIDE_BY_SIDE);
             for chat in shown {
                 chat.publish();
                 window.update(chat.wake(chat::client::Wake::Changed));
@@ -728,11 +825,7 @@ fn the_window_stays_within_its_budget() {
         durable.card_scopes.insert(target.card, path);
         let handle =
             chat_ui::open_long_chat_for_test(&mut window.app, target, session, TURNS, false);
-        chats.push(Answering {
-            target,
-            generation: handle.snapshot().generation,
-            handle,
-        });
+        chats.push(Answering { target, handle });
     }
     let schedule = chat::Schedule {
         wakeup: Some(chat::Wakeup {

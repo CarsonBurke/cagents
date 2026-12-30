@@ -1998,7 +1998,11 @@ impl Cagents {
             .and_then(|(_, destination)| destination.as_ref());
         let channel = match closed_from {
             Some(WorkspaceDestination::Channel(id)) => *id,
-            Some(WorkspaceDestination::Worktree(_) | WorkspaceDestination::Folder(_)) => {
+            Some(
+                WorkspaceDestination::Worktree(_)
+                | WorkspaceDestination::Folder(_)
+                | WorkspaceDestination::Bot(_),
+            ) => {
                 return Some(ClosedCardHome::Strip);
             }
             None => {
@@ -2343,6 +2347,7 @@ impl Cagents {
                 .find(|channel| channel.id == id)
                 .map(|channel| channel.project_id),
             WorkspaceDestination::Folder(project) => Some(project),
+            WorkspaceDestination::Bot(_) => None,
             WorkspaceDestination::Worktree(worktree) => self
                 .sidebar_model
                 .projects
@@ -2597,10 +2602,16 @@ impl Cagents {
     }
 
     fn retire_closed_channels(&mut self, emptied: &[ChannelId]) -> Task<Message> {
+        // A bot's place stays, and shows its page.
+        let emptied: Vec<_> = emptied
+            .iter()
+            .copied()
+            .filter(|&channel| self.channel_bot(channel).is_none())
+            .collect();
         if emptied.is_empty() {
             return Task::none();
         }
-        self.capture_retire_candidates(emptied, Retirement::Closed);
+        self.capture_retire_candidates(&emptied, Retirement::Closed);
         // The closing card is still open here; settle after its close lands.
         // A published pane is still in its view until the registry answers
         // the removal, which keeps the channel waiting for that answer.
@@ -2710,7 +2721,11 @@ impl Cagents {
                         .parked_channels
                         .contains_key(&channel.project_id))
         });
-        !parked && !self.channel_is_named(id) && self.channel_holds_nothing(id)
+        // A bot's place stays, empty or not.
+        !parked
+            && !self.channel_is_named(id)
+            && self.channel_holds_nothing(id)
+            && self.channel_bot(id).is_none()
     }
 
     /// Whether `id` carries a name given to it rather than one suggested by
@@ -4375,7 +4390,7 @@ impl Cagents {
         leaving: &ProjectChannel,
         suits: impl Fn(&ProjectChannel) -> bool,
     ) -> Option<ChannelId> {
-        let internal = self.internal_channels();
+        let internal = self.unlisted_channels();
         let stays = |channel: &ProjectChannel| {
             channel.id != leaving.id
                 && channel.project_id == leaving.project_id
@@ -4665,12 +4680,15 @@ impl Cagents {
     pub(super) fn refresh_sidebar_channels(&mut self) {
         #[cfg(test)]
         super::terminal_output_tests::record_sidebar_refresh();
+        let among_bots = self.shown_bot_place().is_some();
         self.sidebar_state
-            .set_channel_selected(self.durable.active_channel.is_some());
+            .set_channel_selected(self.durable.active_channel.is_some() || among_bots);
+        self.sidebar_state.set_among_bots(among_bots);
         self.sync_failures();
         self.mark_usage_waits();
         self.mark_stopping();
         self.refresh_attention_projection();
+        self.sync_bot_news();
         let window_facts = self.window_facts();
         let registry = self.workspace_model.identity;
         let durable = &self.durable;
@@ -4687,7 +4705,7 @@ impl Cagents {
         // One pass groups channels by project, keeping the durable vector's
         // order, so the refresh stays linear in channels and cards. An
         // internal channel gets no row.
-        let internal = self.internal_channels();
+        let internal = self.unlisted_channels();
         let mut project_channels = HashMap::<_, Vec<_>>::new();
         for channel in durable
             .channels

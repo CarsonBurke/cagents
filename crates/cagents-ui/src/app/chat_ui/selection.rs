@@ -2033,7 +2033,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             }
             _ => None,
         };
-        if (state.anchor.is_some() || state.pending.is_some()) && !press {
+        // The rest of what was selected before is asked for with the frame that
+        // shows it. A pane about to be shown again is told of other events
+        // first, and what it says to those goes nowhere.
+        if (state.anchor.is_some() || state.pending.is_some())
+            && matches!(
+                event,
+                Event::Window(iced::window::Event::RedrawRequested(_))
+            )
+        {
             self.request_catalog(shell);
         }
         let mut captured = false;

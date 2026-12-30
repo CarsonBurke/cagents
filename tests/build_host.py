@@ -40,6 +40,11 @@ fixture_custody = importlib.util.module_from_spec(_custody_spec)
 _custody_spec.loader.exec_module(fixture_custody)
 FixtureDirectory = fixture_custody.FixtureDirectory
 
+# The caller's own build admission, which a build these tests admit in this
+# process would take up.
+for setting in ("CAGENTS_BUILD_IDLE", "CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS"):
+    os.environ.pop(setting, None)
+
 # Bounds only a hang: every wait it guards returns as soon as what it waits for happens.
 HANG_GUARD = 60
 
