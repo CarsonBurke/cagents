@@ -1036,6 +1036,66 @@ fn a_change_the_provider_never_confirmed_may_have_been_made() {
 }
 
 #[test]
+fn a_chat_left_in_the_inventory_for_cleanup_does_not_override_the_phone_lookup() {
+    use cagents::terminal::ipc::{
+        FrameCodec, MAX_FRAME_BYTES, capabilities::Capabilities, named::HostedChat,
+    };
+
+    let (stream, mut daemon) = link();
+    let id = TerminalId::new();
+    let server = thread::spawn(move || {
+        let hello = daemon.receive();
+        let welcome = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(hello.request_id),
+            proof: proof(),
+            message: ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: proof(),
+                    resumed: vec![],
+                },
+            },
+        };
+        write_frame(
+            &mut daemon.0,
+            &Capabilities::only(HostedChat::CAPABILITY).with_frame(welcome),
+        )
+        .unwrap();
+        let Frame::Named(request) = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut daemon.0, Frame::<ClientEnvelope>::decode)
+            .unwrap()
+            .expect("a lookup")
+        else {
+            panic!("the inventory does not say which chats a phone can follow")
+        };
+        assert_eq!(
+            request.decode_payload::<HostedChat>().unwrap(),
+            HostedChat {
+                chat: id,
+                resume: false
+            }
+        );
+        write_frame(
+            &mut daemon.0,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request.request_id),
+                proof: proof(),
+                message: ServerMessage::Error(ProtocolError {
+                    code: ProtocolErrorCode::TerminalNotFound,
+                    message: "The chat has ended".into(),
+                    retryable: false,
+                }),
+            },
+        )
+        .unwrap();
+    });
+    let mut control = ControlClient::from_stream(stream).unwrap();
+    assert_eq!(hosted(&mut control, id).unwrap(), None);
+    server.join().unwrap();
+}
+
+#[test]
 fn a_stopped_conversation_lookup_closes_its_socket_and_answers_pending_commands() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("daemon");

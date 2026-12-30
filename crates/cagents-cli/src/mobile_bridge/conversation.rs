@@ -1820,20 +1820,18 @@ impl Connection {
     }
 }
 
-/// The conversation as the daemon hosts it, also one whose idle provider it
-/// let go, or `None` once it ended.
+/// Ask about this conversation alone. The general inventory omits parked
+/// chats and can include a failed chat that no pane shows. Only an older
+/// daemon that lacks the dedicated lookup needs that fallback.
 fn hosted(
     control: &mut ControlClient,
     chat_id: TerminalId,
 ) -> Result<Option<chat::Session>, ControlError> {
-    let running = control
-        .list_chats()?
-        .into_iter()
-        .find(|session| session.id == chat_id);
-    if running.is_some() {
-        return Ok(running);
-    }
     match control.hosted_chat(chat_id, false) {
+        Ok(None) => Ok(control
+            .list_chats()?
+            .into_iter()
+            .find(|session| session.id == chat_id)),
         Err(ControlError::Remote {
             code: ProtocolErrorCode::TerminalNotFound,
             ..
