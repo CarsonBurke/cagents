@@ -10698,7 +10698,7 @@ fn a_row_checks_the_folder_even_when_its_page_is_open() {
 #[test]
 fn a_row_can_start_its_bot_while_the_open_page_is_loading() {
     let bot = paused_bot();
-    for (pending, unconfirmed) in [
+    for (case, (pending, unconfirmed)) in [
         (Pending::History { append: false }, None),
         (Pending::Reload, Some(bot.id)),
         (Pending::Reload, None),
@@ -10710,7 +10710,10 @@ fn a_row_can_start_its_bot_while_the_open_page_is_loading() {
             },
             None,
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         for action in [BotAction::Enable, BotAction::Run] {
             let mut state = State {
                 selected: Some(bot.clone()),
@@ -10734,7 +10737,7 @@ fn a_row_can_start_its_bot_while_the_open_page_is_loading() {
                 assert_eq!(next, Some(Request::Show { id: bot.id }));
                 next = answer(&mut state, Ok(Response::Automation(Box::new(bot.clone()))));
             }
-            assert!(starts(next.as_ref()), "{pending:?} {action:?}");
+            assert!(starts(next.as_ref()), "read {case}, {action:?}");
         }
     }
 }
