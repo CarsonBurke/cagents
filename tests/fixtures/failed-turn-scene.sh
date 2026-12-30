@@ -18,8 +18,8 @@ trap 'echo "failed-turn-scene: line $LINENO failed" >&2' ERR
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 . "$here/lib/fixture-home.sh"
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" --task "$CAGENTS_EVIDENCE_TASK" "$@"; }
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 fx=$CAGENTS_EVIDENCE_TASK/fixture
-require_fixture_home HOME "$fx/home"
 require_fixture_home CODEX_HOME "$fx/home/.codex"
 project=$fx/home/project
 
