@@ -183,20 +183,18 @@ pub fn install(
     else {
         return;
     };
+    if let Some(homes) = crate::account::home::Homes::installation() {
+        for (provider, key) in selected_accounts(&homes, provider, arguments, environment, cwd) {
+            if let Some(system) = crate::account::Account::system(provider).resolved_home() {
+                share_with_account(&homes, provider, key, &system);
+            }
+        }
+    }
     let antigravity = antigravity_config(provider, arguments, cwd, &home);
     for (root, create_root) in roots(provider, arguments, environment, cwd, &home) {
         #[cfg(any(test, feature = "test-support"))]
         if in_account_home(&root) {
             continue;
-        }
-        if !create_root
-            && crate::account::home::Homes::installation()
-                .and_then(|homes| homes.managed_identity(&root))
-                .is_some_and(|(provider, _)| provider == Provider::Claude)
-            && let Some(system) = crate::account::Account::system(Provider::Claude).resolved_home()
-            && let Err(error) = share_managed_skills(&root, &system)
-        {
-            tracing::warn!(path = %root.display(), %error, "cannot share managed account skills");
         }
         if let Err(error) = install_at(&root, create_root) {
             tracing::warn!(path = %root.join("skills").join(NAME).join("SKILL.md").display(), %error,
@@ -211,6 +209,82 @@ pub fn install(
                 "cannot install the plugin that gives Antigravity its messages; they wait in its inbox");
         }
     }
+}
+
+/// The managed accounts a launch selects, each provider in its own way.
+fn selected_accounts(
+    homes: &crate::account::home::Homes,
+    provider: Option<Provider>,
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> Vec<(Provider, uuid::Uuid)> {
+    let antigravity = (provider == Some(Provider::Antigravity))
+        .then(|| crate::agent::antigravity::selected_home(arguments).ok()?)
+        .flatten();
+    crate::account::Account::PROVIDERS
+        .into_iter()
+        .filter_map(crate::account::home_variable)
+        .filter_map(|variable| environment.get(variable).map(Path::new))
+        .chain(antigravity)
+        .filter_map(|home| homes.managed_identity(&cwd.join(home)))
+        .collect()
+}
+
+/// Adds to a managed account what it lacks of the reader's own. The caller
+/// holds the account's launch lease, since adopting the reader's skills folder
+/// replaces one that holds only what cagents put there.
+fn share_with_account(
+    homes: &crate::account::home::Homes,
+    provider: Provider,
+    key: uuid::Uuid,
+    system: &Path,
+) {
+    let home = homes.path(provider, key);
+    #[cfg(any(test, feature = "test-support"))]
+    if in_account_home(&home) {
+        return;
+    }
+    crate::account::home::share_missing(homes, provider, key, system);
+    // Where cagents installs its own skill, which can come first.
+    let skills = match provider {
+        Provider::Claude => Some((home, system.to_owned())),
+        Provider::Antigravity => Some((home.join("config"), system.join("config"))),
+        Provider::Codex | Provider::Omp | Provider::Muse => None,
+    };
+    if let Some((root, system)) = skills
+        && let Err(error) = share_managed_skills(&root, &system)
+    {
+        tracing::warn!(path = %root.display(), %error, "cannot share managed account skills");
+    }
+}
+
+/// Adds to every account in the list what it lacks of the reader's own
+/// instructions and skills. A folder that holds cagents' own skill is left
+/// to the next launch, which holds the lease that takes.
+pub fn share_with_accounts() -> io::Result<()> {
+    let (Some(homes), Some(store)) = (
+        crate::account::home::Homes::installation(),
+        crate::account::registry::Store::installation(),
+    ) else {
+        return Ok(());
+    };
+    for account in store.load()?.accounts(Some(&homes)) {
+        let Some((provider, key)) = account
+            .resolved_home()
+            .and_then(|home| homes.managed_identity(&home))
+        else {
+            continue;
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        if in_account_home(&homes.path(provider, key)) {
+            continue;
+        }
+        if let Some(system) = crate::account::Account::system(provider).resolved_home() {
+            crate::account::home::share_missing(&homes, provider, key, &system);
+        }
+    }
+    Ok(())
 }
 
 /// Antigravity's plugin under `root`, a configuration root that exists.
@@ -374,7 +448,11 @@ fn share_managed_skills(root: &Path, system: &Path) -> io::Result<()> {
     let system = std::path::absolute(system)?;
     let source = system.join("skills");
     let destination = root.join("skills");
-    if !root.is_dir() || !source.is_dir() || root.canonicalize()? == system.canonicalize()? {
+    if !root.is_dir()
+        || !source.is_dir()
+        || !crate::account::home::is_shareable(&source, root)
+        || root.canonicalize()? == system.canonicalize()?
+    {
         return Ok(());
     }
     match fs::symlink_metadata(&destination) {
@@ -383,7 +461,10 @@ fn share_managed_skills(root: &Path, system: &Path) -> io::Result<()> {
             retire_bundle(root, NAME, BUNDLED)?;
             match fs::remove_dir(&destination) {
                 Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => return Ok(()),
+                // Hidden entries may be all that is left, and stay.
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                    return crate::account::home::link_each_skill(&source, root, "skills");
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -1128,6 +1209,86 @@ mod tests {
             );
             share_managed_skills(&root, &system).unwrap();
         }
+    }
+
+    #[test]
+    fn a_hidden_file_in_a_managed_skills_folder_stays_and_keeps_no_skill_out() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let root = directory.path().join("account");
+        let system = directory.path().join("system");
+        fs::create_dir(&root).unwrap();
+        install_at(&root, false).unwrap();
+        fs::write(root.join("skills/.DS_Store"), b"finder").unwrap();
+        let add = |name: &str| {
+            let skill = system.join("skills").join(name).join("SKILL.md");
+            fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            fs::write(skill, name).unwrap();
+        };
+        // A launch shares, then installs the bundle, each time.
+        for name in ["solve", "late"] {
+            add(name);
+            share_managed_skills(&root, &system).unwrap();
+            install_at(&root, false).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("skills").join(name).join("SKILL.md")).unwrap(),
+                name
+            );
+            assert_eq!(fs::read(installed(&root)).unwrap(), CONTENT.as_bytes());
+        }
+        assert_eq!(fs::read(root.join("skills/.DS_Store")).unwrap(), b"finder");
+        assert!(!installed(&system).exists());
+    }
+
+    #[test]
+    fn a_skills_folder_the_reader_links_to_an_account_is_left_there() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let root = directory.path().join("account");
+        let system = directory.path().join("system");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&system).unwrap();
+        install_at(&root, false).unwrap();
+        std::os::unix::fs::symlink(root.join("skills"), system.join("skills")).unwrap();
+        share_managed_skills(&root, &system).unwrap();
+        assert_eq!(fs::read(installed(&root)).unwrap(), CONTENT.as_bytes());
+    }
+
+    #[test]
+    fn a_launch_gives_an_older_antigravity_account_the_readers_own_files() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+        let system = directory.path().join(".gemini");
+        let (key, home) = homes.create(Provider::Antigravity, None).unwrap();
+        fs::create_dir(home.join("config")).unwrap();
+        install_at(&home.join("config"), false).unwrap();
+        let personal = system.join("config/skills/solve/SKILL.md");
+        fs::create_dir_all(personal.parent().unwrap()).unwrap();
+        fs::write(&personal, b"solve").unwrap();
+        fs::write(system.join("GEMINI.md"), b"be brief").unwrap();
+
+        let arguments = [
+            "acp".to_owned(),
+            "--gemini_dir".to_owned(),
+            home.to_str().unwrap().to_owned(),
+        ];
+        let selected = selected_accounts(
+            &homes,
+            Some(Provider::Antigravity),
+            &arguments,
+            &BTreeMap::new(),
+            directory.path(),
+        );
+        assert_eq!(selected, [(Provider::Antigravity, key)]);
+        for _ in 0..2 {
+            share_with_account(&homes, Provider::Antigravity, key, &system);
+            assert_eq!(fs::read(home.join("GEMINI.md")).unwrap(), b"be brief");
+            assert_eq!(
+                fs::read(home.join("config/skills/solve/SKILL.md")).unwrap(),
+                b"solve"
+            );
+        }
+        // The bundle goes where the reader's own skills are, as for Claude.
+        install_at(&home.join("config"), false).unwrap();
+        assert!(installed(&system.join("config")).is_file());
     }
 
     #[test]

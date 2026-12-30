@@ -2408,6 +2408,10 @@ Account usage keeps itself current while you look at it, about every ten minutes
 Figures that are no longer current are drawn faint and say when they are from. A
 failed read is retried automatically; **Try again** beside the failure asks at once.
 
+Your own instructions and skills for Claude, Codex or Antigravity are there in
+every account you add, also the ones you write later. See
+[Your instructions and skills in every account](account-configuration.md#your-instructions-and-skills-in-every-account).
+
 The Accounts pane also explains which settings new account homes share or copy.
 See [Account configuration](account-configuration.md) for Claude settings and MCP
 copies, Codex's independent configuration option, and keyring isolation.

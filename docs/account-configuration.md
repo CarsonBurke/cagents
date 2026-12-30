@@ -565,8 +565,7 @@ Later edits to the copied settings are independent, except that new native chats
 homes use the current system `permissions.defaultMode`, rather than the copied
 account default. Explicit chat or agent permission choices and project settings
 take precedence. Existing chats keep their selected mode; linked Claude
-homes keep their own defaults. Instructions and extension directories remain
-linked. Provider login data and project trust state are not copied. User-authored
+homes keep their own defaults. Provider login data and project trust state are not copied. User-authored
 settings and MCP definitions can themselves include other environment values or headers;
 those configuration values remain in the private local account home.
 
@@ -778,6 +777,38 @@ Keychain locked in the same way. A chat or terminal whose Antigravity
 was already running when the daemon was upgraded keeps the environment it
 started with until its Antigravity starts again.
 
+### Your instructions and skills in every account
+
+An account you add gets what you wrote for that provider's first account, as
+links to the same files, so an edit counts for all of them:
+
+| Provider | In every account |
+| --- | --- |
+| Claude | `CLAUDE.md`, `rules`, `skills`, `agents`, `commands` and `output-styles` of `~/.claude` |
+| Codex | `AGENTS.md`, `AGENTS.override.md`, `skills`, `agents`, `prompts` and `rules` of `~/.codex` |
+| Antigravity | `GEMINI.md`, `AGENTS.md` and `skills` of `~/.gemini`; the same and `rules` of `~/.gemini/config`; the skills in `~/.agents/skills` and `~/.gemini/antigravity-cli/skills` |
+
+Cagents adds what an account lacks when its daemon starts and before each launch,
+so something you write later reaches older accounts too. That includes Claude's
+`agents` and Codex's `rules`, which decide what commands may run. A chat that is
+already running gets it when it next starts.
+
+Cagents never replaces a file or folder an account has of its own: to give one
+account different instructions, replace the link in its home with your own file, or
+with an empty file or folder to have none. A link you only delete comes back. To
+share yours again, remove that file. An account with a skill of its own in its
+skills folder doesn't get those of the same folder in the first account; for
+Antigravity that is `config/skills`, and the other skill folders still reach it.
+Accounts on another computer use the files on that computer, and a home you linked
+yourself is left as it is.
+
+Antigravity's hooks, plugins, MCP servers, settings and permissions stay separate
+in each account, because they can run commands, hold secrets or allow more. So do
+its `agents`, whose files can bring any of these, and `global_workflows`. For
+skills Antigravity finds outside an account's home, cagents writes
+`config/skills.json` in that home. Paths in your own `~/.gemini/config/skills.json`
+must be absolute or begin with `~/` to work in every account.
+
 ### Separate Antigravity homes
 
 Use Antigravity 1.5.22 or later for a separate sign-in. A managed account gets
@@ -787,6 +818,10 @@ directory, run `cagents account link agy /absolute/antigravity-home`. For a
 remote device, add `--device NAME` and give the path on that device. Point
 to the directory that contains `antigravity-cli/`. The system home
 `~/.gemini` already has an account row.
+
+Your instructions and skills in `~/.gemini` and `~/.agents/skills` are there in
+each managed account too; see
+[Your instructions and skills in every account](#your-instructions-and-skills-in-every-account).
 
 In the Accounts pane, **Add account** offers Antigravity, a new sign-in or an
 existing home, as it does for Claude and Codex, and an account's menu offers

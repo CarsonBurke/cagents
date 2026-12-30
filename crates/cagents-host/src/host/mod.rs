@@ -2727,6 +2727,18 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         {
             tracing::warn!(%error, "what projects pay with is read when a chat starts");
         }
+        // An account may have been made before the instructions and skills
+        // the person has now. A launch looks again for its own account.
+        if let Err(error) = std::thread::Builder::new()
+            .name("cagents-account-files".into())
+            .spawn(|| {
+                if let Err(error) = crate::agent_execution::bundled::share_with_accounts() {
+                    tracing::warn!(%error, "accounts get your instructions and skills when they start");
+                }
+            })
+        {
+            tracing::warn!(%error, "accounts get your instructions and skills when they start");
+        }
         // The first daemon of a boot, if the person opted in, resumes what
         // an earlier boot ran beside the accept loop.
         let resume_host = Arc::downgrade(&host);

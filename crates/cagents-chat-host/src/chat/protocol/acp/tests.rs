@@ -5245,6 +5245,22 @@ fn a_first_message_runs_a_command_before_and_after_the_agent_lists_it() {
     }
 }
 
+#[test]
+fn a_skill_found_in_two_folders_is_listed_once() {
+    let listed = json!([
+        {"name": "solve", "description": "First."},
+        {"name": "review", "description": ""},
+        {"name": "solve", "description": "Second."},
+    ]);
+    let (commands, skills) = catalog(antigravity::PROFILE.commands, &listed);
+    assert!(commands.is_empty());
+    let skills: Vec<_> = skills
+        .iter()
+        .map(|skill| (skill.name.as_str(), skill.description.as_str()))
+        .collect();
+    assert_eq!(skills, [("solve", "First."), ("review", "")]);
+}
+
 /// Recorded from Antigravity 1.6.4, which lists `/usage` after its skills.
 #[test]
 fn antigravity_s_own_commands_are_told_from_its_skills() {
