@@ -378,7 +378,7 @@ fn find_roots(homes: Option<&Homes>) -> Option<Vec<Root>> {
             // Muse keeps its login in `$XDG_CONFIG_HOME/muse` (`resolved_home`),
             // while its durable session logs live under `$XDG_DATA_HOME/muse`.
             let path = match account.provider {
-                Provider::Muse => crate::agent::muse::data_root(&environment)?,
+                Provider::Muse => crate::agent::muse::data_root_in(&environment)?,
                 _ => account.resolved_home()?,
             };
             Some(Root {

@@ -153,7 +153,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
 /// Where Muse keeps its durable session data: `$XDG_DATA_HOME/muse`, by the
 /// XDG Base Directory Specification (which ignores a relative `XDG_DATA_HOME`),
 /// falling back to `$HOME/.local/share/muse`.
-pub fn data_root(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+pub fn data_root_in(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     environment("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|data| data.is_absolute())
@@ -868,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn data_root_follows_xdg_data_home_or_home_fallback() {
+    fn data_root_in_follows_xdg_data_home_or_home_fallback() {
         let env = |vars: &[(&str, &str)]| {
             let map: HashMap<String, String> = vars
                 .iter()
@@ -877,23 +877,23 @@ mod tests {
             move |name: &str| map.get(name).cloned()
         };
         assert_eq!(
-            data_root(&env(&[("HOME", "/home/alice")])),
+            data_root_in(&env(&[("HOME", "/home/alice")])),
             Some(PathBuf::from("/home/alice/.local/share/muse"))
         );
         assert_eq!(
-            data_root(&env(&[
+            data_root_in(&env(&[
                 ("HOME", "/home/alice"),
                 ("XDG_DATA_HOME", "relative/data"),
             ])),
             Some(PathBuf::from("/home/alice/.local/share/muse"))
         );
         assert_eq!(
-            data_root(&env(&[
+            data_root_in(&env(&[
                 ("HOME", "/home/alice"),
                 ("XDG_DATA_HOME", "/srv/xdg-data"),
             ])),
             Some(PathBuf::from("/srv/xdg-data/muse"))
         );
-        assert_eq!(data_root(&env(&[])), None);
+        assert_eq!(data_root_in(&env(&[])), None);
     }
 }
