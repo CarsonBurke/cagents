@@ -1213,12 +1213,7 @@ impl Cagents {
                 // takes and what Enter takes are one row.
                 let rested = self.palette.pointer.replace((index, at));
                 if rested.is_some_and(|rested| rested != (index, at)) {
-                    self.palette.returning = None;
-                    self.palette.selected = self
-                        .palette
-                        .results()
-                        .nth(index)
-                        .and_then(|entry| entry.identity.clone());
+                    self.select_palette_row(index);
                 }
                 Task::none()
             }
@@ -1963,14 +1958,19 @@ impl Cagents {
         ) else {
             return Task::none();
         };
+        self.select_palette_row(next);
+        self.reveal_palette_selection()
+    }
+
+    /// Highlights the result at `index`, which Enter then takes.
+    fn select_palette_row(&mut self, index: usize) {
         let selected = self
             .palette
             .results()
-            .nth(next)
+            .nth(index)
             .and_then(|entry| entry.identity.clone());
         self.palette.returning = None;
         self.palette.selected = selected;
-        self.reveal_palette_selection()
     }
 
     fn record_shortcut(&mut self, field: SettingsField, chord: String) -> Task<Message> {
