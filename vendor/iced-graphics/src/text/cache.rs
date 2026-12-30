@@ -44,7 +44,7 @@ impl Cache {
                 key.size,
                 key.line_height.max(f32::MIN_POSITIVE),
             );
-            let mut buffer = cosmic_text::Buffer::new(font_system, metrics);
+            let mut buffer = cosmic_text::Buffer::new_empty(metrics);
 
             buffer.set_size(
                 Some(key.bounds.width),

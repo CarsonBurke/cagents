@@ -78,13 +78,11 @@ impl core::text::Paragraph for Paragraph {
         let mut font_system =
             text::font_system().write().expect("Write font system");
 
-        let mut buffer = cosmic_text::Buffer::new(
-            font_system.raw(),
-            cosmic_text::Metrics::new(
+        let mut buffer =
+            cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(
                 text.size.into(),
                 text.line_height.to_absolute(text.size).into(),
-            ),
-        );
+            ));
 
         buffer.set_size(Some(text.bounds.width), Some(text.bounds.height));
 
@@ -122,13 +120,11 @@ impl core::text::Paragraph for Paragraph {
         let mut font_system =
             text::font_system().write().expect("Write font system");
 
-        let mut buffer = cosmic_text::Buffer::new(
-            font_system.raw(),
-            cosmic_text::Metrics::new(
+        let mut buffer =
+            cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(
                 text.size.into(),
                 text.line_height.to_absolute(text.size).into(),
-            ),
-        );
+            ));
 
         buffer.set_size(Some(text.bounds.width), Some(text.bounds.height));
 
