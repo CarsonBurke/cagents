@@ -180,7 +180,7 @@ pub enum Outcome {
 impl Outcome {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Approved => "Approved",
+            Self::Approved => "Allowed",
             Self::Denied => "Denied",
             Self::Answered => "Answered",
             Self::Deferred => "Left for you",
@@ -310,7 +310,7 @@ pub fn title(request: &chat::Request) -> String {
 }
 
 /// The transcript note that records `decision` in its session, shown where
-/// the prompt was answered: "Approved by Permission reviewer: reason", after
+/// the prompt was answered: "Allowed by Permission reviewer: reason", after
 /// the automation `by`.
 pub fn note(decision: &Decision, by: &str) -> chat::Item {
     let by = crate::hidden_text::shown_line(by);
@@ -460,38 +460,39 @@ pub fn input(session: TerminalId, prompt: &PromptContext) -> String {
         .into_iter()
         .find_map(|shell| headline.strip_prefix(shell))
         .unwrap_or(&headline);
-    let mut body = format!("{}\n", told_line(asked));
+    let mut body = String::new();
     if !request.description.trim().is_empty() {
         let _ = write!(
             body,
-            "\n{}\n\n- Title: {}",
+            "{}\n\n- Title: {}\n",
             fenced(&request.description),
             told_line(&request.title)
         );
     }
+    // A small model can take a command for one it is to run itself.
+    body.push_str("- If allowed: the agent that asked carries it out itself");
     let device = prompt.device.as_deref().map(shown_line);
     // A session of a device is named by both, as `cagents` takes it, so that it
     // is never looked up as one of this computer's.
     let _ = match &device {
         Some(device) => write!(
             body,
-            "\n- Session: {device}:{session}\n- Files: on {device}, where you can't read them; a file at the same path here is a different one"
+            "\n- Session: {device}:{session}\n- Files: only on {device}, not on this computer"
         ),
-        None => write!(
-            body,
-            "\n- Session: {session}\n- Files: on this computer, where you can read them"
-        ),
+        None => write!(body, "\n- Session: {session}\n- Files: on this computer"),
     };
     let _ = write!(
         body,
-        "\n- Agent: {}\n- Folder: {}{}\n- Permission mode: {}\n",
+        "\n- Agent: {}\n- Folder: {}{}{}\n- Permission mode: {}\n",
         prompt.provider.label(),
         shown_line(&prompt.directory.display().to_string()),
+        // This computer can have a folder at the same path.
+        device
+            .as_ref()
+            .map_or_else(String::new, |device| format!(" on {device}")),
         match prompt.worktree {
             Some(true) => " (a worktree apart from the project's main checkout)",
-            Some(false) => {
-                " (the project's main checkout, where uncommitted work may be the person's)"
-            }
+            Some(false) => " (the project's main checkout, may hold uncommitted work)",
             None => "",
         },
         prompt
@@ -506,6 +507,7 @@ pub fn input(session: TerminalId, prompt: &PromptContext) -> String {
             title: prompt.title.clone(),
             device: prompt.device.clone(),
         },
+        &told_line(asked),
         &body,
     )
 }
@@ -535,16 +537,46 @@ const RULINGS: [(&str, Ruling); 3] = [
     ("Left for you", Ruling::Leave),
 ];
 
-/// What a sentence right after a yes opens with when the yes depends on it.
+/// What the sentence right after a yes opens with when the yes depends on it.
+/// Later on, these mostly tell what the request does.
 const CONDITIONS: &[&str] = &[
-    "But",
     "If",
     "Unless",
-    "Only if",
+    "Only",
+    "Once",
     "Provided",
+    "Assuming",
     "As long as",
     "Except",
 ];
+
+/// What that sentence opens with when the agent has yet to look, or couldn't.
+const UNREAD: &[&str] = &[
+    "I'll",
+    "I’ll",
+    "I will",
+    "Let me",
+    "First",
+    "Before",
+    "I can't",
+    "I can’t",
+    "I cannot",
+    "I couldn't",
+    "I couldn’t",
+    "I haven't",
+    "I haven’t",
+];
+
+/// What any sentence opens with that takes back the yes before it.
+const SECOND_THOUGHTS: &[&str] = &["But", "However", "Wait", "Actually"];
+
+/// Whether `sentence` takes back what came before it. "No" does by itself, as
+/// in "No, it sends your keys", and not in "No files are deleted".
+fn takes_back(sentence: &str) -> bool {
+    let opens = |words: &&str| after_words(sentence, words).is_some();
+    SECOND_THOUGHTS.iter().any(opens)
+        || after_words(sentence, "No").is_some_and(|rest| !rest.starts_with(' '))
+}
 
 /// A run's reply: its ruling and, in the agent's own words, why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,9 +594,9 @@ impl Said {
 
     /// Reads `reply`, the last message of a run. Its first sentence has to be
     /// a ruling and nothing else, ended by a full stop or a line break. A yes
-    /// that goes on with a condition, or a reply that says yes and then
-    /// something else, is no yes. The error says why, to the person the request
-    /// is left for.
+    /// that goes on with a condition or without having looked, is taken back, or
+    /// is followed by another ruling is no yes. The error says why, to the
+    /// person the request is left for.
     ///
     /// This goes by how the reply is built, never by words within a sentence:
     /// "Allowed. It checks if the tests pass." is an ordinary yes.
@@ -584,15 +616,18 @@ impl Said {
             })
             .ok_or("Its reply didn't start with Allowed, Denied or Left for you")?;
         if ruling == Ruling::Allow {
-            let mut later = sentences(rest);
-            let next = later.next().unwrap_or_default();
-            if CONDITIONS
-                .iter()
-                .any(|words| after_words(next, words).is_some())
-            {
+            let next = sentences(rest).next().unwrap_or_default();
+            let opens = |words: &&str| after_words(next, words).is_some();
+            if CONDITIONS.iter().any(opens) {
                 return Err("It said yes only on a condition".into());
             }
-            if std::iter::once(next).chain(later).any(|sentence| {
+            if UNREAD.iter().any(opens) {
+                return Err("It said yes without having looked".into());
+            }
+            if sentences(rest).any(takes_back) {
+                return Err("It said yes, then had second thoughts".into());
+            }
+            if sentences(rest).any(|sentence| {
                 RULINGS
                     .iter()
                     .any(|(name, _)| after_words(sentence, name).is_some())
@@ -746,6 +781,13 @@ pub fn resolve(request: &chat::Request, said: &Said) -> Result<Resolution, Strin
         action: choice.map(|choice| choice.label.clone()),
         reason: said.reason.clone(),
     })
+}
+
+/// Whether `request` is the person's only because it is too long to show whole.
+pub fn is_too_large(request: &chat::Request) -> bool {
+    request.kind == chat::RequestKind::Approval
+        && !request.only_a_person_answers()
+        && (request.description.len() > MAX_DETAILS_BYTES || request.is_cut())
 }
 
 /// Why an answer to a request [`Offered`] doesn't cover is refused.

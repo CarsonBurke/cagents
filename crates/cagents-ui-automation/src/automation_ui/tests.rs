@@ -10229,7 +10229,7 @@ fn runs_that_decided_prompts_are_listed_by_their_decisions() {
             .iter()
             .any(|(said, _)| said == text)
     };
-    assert!(says(&state, "Approved · Edit a.rs"));
+    assert!(says(&state, "Allowed · Edit a.rs"));
     assert!(!says(&state, "Unfinished runs"));
     run.state = FiringState::Failed;
     state.history = vec![run].into();
@@ -10841,7 +10841,7 @@ fn a_bot_that_prompts_and_a_schedule_start_shows_decisions_and_runs() {
         state.history = vec![decided.clone(), scheduled].into();
         assert_eq!(state.run_rows(&Calendar::now()).len(), 1);
         let outline = Outline::of(&state, 900.0, 3000.0);
-        outline.text("Approved · Edit a.rs");
+        outline.text("Allowed · Edit a.rs");
         outline.text("Runs");
         assert!(!outline.says("Unfinished runs"));
 

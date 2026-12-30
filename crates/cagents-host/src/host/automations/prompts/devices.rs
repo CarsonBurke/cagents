@@ -74,7 +74,7 @@ const AGAIN: &str =
     "The device can't tell what you wrote there since, so the request is decided again";
 const UNHEARD: &str =
     "The connection was lost as the answer was sent, so what became of it isn't known";
-const SPENT: &str = "Its prompts took 120 runs in an hour, the most allowed";
+const SPENT: &str = "It reached its limit of 120 requests an hour from this device";
 const SLOW: &str = "Its run took over 10 minutes while another device's prompts waited";
 const MOVED: &str = "The session kept moving on while the automation was deciding";
 

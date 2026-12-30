@@ -2089,7 +2089,7 @@ fn a_permission_request_is_a_line_that_opens_to_the_whole_of_it() {
             kind: chat::DeliveryKind::Message,
             from: "Clean up old builds".into(),
             sender: "5f0c1a52".into(),
-            summary: "rm -rf ~/old-builds ~/".into(),
+            summary: "Asks permission for: rm -rf ~/old-builds ~/".into(),
             body: "Free disk space by deleting old builds".into(),
         },
     };

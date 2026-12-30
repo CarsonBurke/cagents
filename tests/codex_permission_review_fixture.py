@@ -31,19 +31,20 @@ def instructions():
 
 
 def request_marks():
-    """How a permission request starts and ends, as src/agent_execution/mailbox.rs
-    writes it."""
-    opening, kind, ending = (rust_string("src/agent_execution/mailbox.rs", name)
-                             for name in ("OPENING", "PERMISSION", "PERMISSION_REPLY"))
-    return f"{opening}{kind} from ", f"{ending}]"
+    """How a permission request starts, names what it asks for and ends, as
+    src/agent_execution/mailbox.rs writes it."""
+    opening, kind, asks, ending = (rust_string("src/agent_execution/mailbox.rs", name)
+                                   for name in ("OPENING", "PERMISSION", "ASKS_PERMISSION", "PERMISSION_REPLY"))
+    return f"{opening}{kind} from ", asks, f"{ending}]"
 
 
 def request(command, title="Fix the failing tests"):
     """What a run is told of a Codex command approval, as
     src/automations/prompts.rs's input describes it."""
-    opening, ending = request_marks()
-    return (f"{opening}{title} (5f0c1a52)]\n{command}\n\n~~~~\nRun it\n{command}\n"
+    opening, asks, ending = request_marks()
+    return (f"{opening}{title} (5f0c1a52)]\n{asks}{command}\n\n~~~~\nRun it\n{command}\n"
             "Working directory: /work\n~~~~\n\n- Title: Command approval\n"
+            "- If allowed: the agent that asked carries it out itself\n"
             "- Session: 5f0c1a52-0000-4000-8000-000000000001\n- Agent: Codex\n- Folder: /work\n"
             f"- Permission mode: on-request\n{ending}")
 

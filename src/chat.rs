@@ -4159,8 +4159,8 @@ pub fn delivery_sender(from: &str, sender: &str) -> String {
 /// such as `Agent "Review" finished`, and otherwise by its identifier. A
 /// permission request is the chat that asks, then what it asks for.
 pub fn delivery_heading(kind: DeliveryKind, from: &str, sender: &str, summary: &str) -> String {
-    if crate::agent_execution::mailbox::asks_permission(kind, sender, summary) {
-        return format!("{}: {summary}", delivery_sender(from, sender));
+    if let Some(asked) = crate::agent_execution::mailbox::asks_permission(kind, sender, summary) {
+        return format!("{}: {asked}", delivery_sender(from, sender));
     }
     match (kind, from.is_empty(), summary.is_empty()) {
         (DeliveryKind::Notice, _, false) | (_, true, false) => summary.into(),

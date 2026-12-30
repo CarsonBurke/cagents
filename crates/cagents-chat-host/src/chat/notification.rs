@@ -712,6 +712,15 @@ mod tests {
             body: "All 40 tests pass on the branch.".into(),
         }));
         assert_eq!(topic(&preview), "Message from tester: Suite passes");
+        // One a permission bot is given names the chat and what it asks for.
+        preview.observe(&user(ItemContent::Delivery {
+            kind: DeliveryKind::Message,
+            from: "Fix the tests".into(),
+            sender: "4f2a9c1e".into(),
+            summary: "Asks permission for: cargo test".into(),
+            body: "- Folder: /work".into(),
+        }));
+        assert_eq!(topic(&preview), "Fix the tests: cargo test");
 
         // A provider's own preview holds a prompt shaped as a sealed frame
         // until the runtime, which holds the seal, opens it.

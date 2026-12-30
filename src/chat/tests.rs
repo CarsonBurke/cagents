@@ -888,7 +888,12 @@ fn delivery_headings_name_the_sender_before_any_summary() {
     );
     // A permission request is what is asked, by the chat that asks it.
     assert_eq!(
-        delivery_heading(Message, "Fix the tests", "5f0c1a52", "cargo test"),
+        delivery_heading(
+            Message,
+            "Fix the tests",
+            "5f0c1a52",
+            "Asks permission for: cargo test"
+        ),
         "Fix the tests: cargo test"
     );
     assert_eq!(

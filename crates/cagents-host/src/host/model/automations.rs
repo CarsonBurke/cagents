@@ -3380,11 +3380,18 @@ pub(super) fn run_said(db: &Connection, firing: &Firing) -> Result<Option<String
     let Some(run) = firing.run.filter(|_| !firing.state.is_active()) else {
         return Ok(None);
     };
-    // A preview looks at no more than this many bytes of it.
+    let answers = matches!(
+        firing.trigger,
+        crate::automations::Trigger::PermissionPrompts { .. }
+    );
+    let query = if answers {
+        "SELECT json_extract(record,'$.result') FROM agent_runs WHERE id=?1"
+    } else {
+        // A preview looks at no more than this many bytes of it.
+        "SELECT substr(json_extract(record,'$.result.text'),1,8192) FROM agent_runs WHERE id=?1"
+    };
     let text: Option<String> = db
-        .prepare_cached(
-            "SELECT substr(json_extract(record,'$.result.text'),1,8192) FROM agent_runs WHERE id=?1",
-        )
+        .prepare_cached(query)
         .and_then(|mut query| {
             query
                 .query_row([run.to_string()], |row| row.get(0))
@@ -3392,19 +3399,21 @@ pub(super) fn run_said(db: &Connection, firing: &Firing) -> Result<Option<String
         })
         .map_err(|error| error.to_string())?
         .flatten();
-    // One that answered prompts up to 0.2.24 replied in JSON for the daemon;
-    // what it gave as its reasons is what it said.
-    let answers = matches!(
-        firing.trigger,
-        crate::automations::Trigger::PermissionPrompts { .. }
-    );
+    let text = match text {
+        Some(result) if answers => {
+            let result: crate::agent_execution::ResultSummary =
+                serde_json::from_str(&result).map_err(|error| error.to_string())?;
+            // Up to 0.2.24 it replied in JSON for the daemon; what it gave as
+            // its reasons is what it said. Since then it decides in its last
+            // message, after what it says on the way there.
+            Some(match crate::automations::prompts::reasons(&result.text) {
+                Some(said) => said.replace("\n\n", " "),
+                None => result.last_message().unwrap_or(&result.text).to_owned(),
+            })
+        }
+        text => text,
+    };
     Ok(text
-        .map(|text| {
-            answers
-                .then(|| crate::automations::prompts::reasons(&text))
-                .flatten()
-                .map_or(text, |said| said.replace("\n\n", " "))
-        })
         .map(|text| crate::notifications::presentation::result_line(&text))
         .filter(|said| !said.is_empty()))
 }

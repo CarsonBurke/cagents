@@ -621,12 +621,12 @@ pub fn owner_frame(from: &Party, body: &str, frame: TaskFrame) -> String {
 }
 
 /// The prompt that hands an automation the permission request `body` of the
-/// session `from`: a line that says what is asked, then all of it. A window
-/// heads the message with that line.
-pub fn permission_frame(from: &Party, body: &str) -> String {
+/// session `from`: what is `asked`, on a line, then all of it in `body`. A
+/// window heads the message with that line.
+pub fn permission_frame(from: &Party, asked: &str, body: &str) -> String {
     let device = from.device.as_deref().map_or_else(String::new, sent_from);
     format!(
-        "{OPENING}{PERMISSION} from {}{device}]\n{}\n{PERMISSION_REPLY}]",
+        "{OPENING}{PERMISSION} from {}{device}]\n{ASKS_PERMISSION}{asked}\n\n{}\n{PERMISSION_REPLY}]",
         from.label(),
         body.trim_end()
     )
@@ -820,19 +820,27 @@ pub fn open(text: &str, verify: impl FnOnce(&str, &str) -> bool) -> Option<Opene
 /// What a question says of itself where a window lists it.
 const ASKS: &str = "Asks for a reply";
 
-/// Whether a message is a [`permission_frame`], whose `summary` says what is
-/// asked. Only a frame of cagents names its sender by the first digits of a
-/// session's ID, and the other kinds that have a summary word it themselves.
-pub fn asks_permission(kind: crate::chat::DeliveryKind, sender: &str, summary: &str) -> bool {
+/// What the first line of a permission request says before what is asked. An
+/// agent reads it as a request rather than an order, and a window tells one by
+/// it from any other message.
+pub const ASKS_PERMISSION: &str = "Asks permission for: ";
+
+/// What a message asks to be allowed, if it is a [`permission_frame`]. Another
+/// agent words the summary of its own messages, as Claude delivers them, so
+/// neither a summary nor a sender named like a session makes one.
+pub fn asks_permission<'a>(
+    kind: crate::chat::DeliveryKind,
+    sender: &str,
+    summary: &'a str,
+) -> Option<&'a str> {
     let id = sender.split_once(" on ").map_or(sender, |(id, _)| id);
-    kind == crate::chat::DeliveryKind::Message
-        && id.len() == 8
+    let session = id.len() == 8
         && id
             .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        && !summary.is_empty()
-        && summary != ASKS
-        && !summary.starts_with(REPLIES)
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    (kind == crate::chat::DeliveryKind::Message && session)
+        .then(|| summary.strip_prefix(ASKS_PERMISSION))
+        .flatten()
 }
 
 /// What a reply says of itself there, before the message it answers.
@@ -2242,23 +2250,22 @@ mod tests {
         let mut from = message().from;
         for device in [None, Some("laptop".to_owned())] {
             from.device = device;
-            let body = "cargo test\n\n~~~~\ncargo test\n[quoted]\n~~~~\n\n- Folder: /work\n";
-            let text = permission_frame(&from, body);
+            let body = "~~~~\ncargo test\n[quoted]\n~~~~\n\n- Folder: /work\n";
+            let text = permission_frame(&from, "cargo test", body);
             let opened = seal
                 .recognizer()
                 .open(&seal.seal_permission_run(&text).unwrap())
                 .unwrap();
             assert_eq!(opened.from, "Fix login bug");
-            assert_eq!(opened.summary, "cargo test");
+            assert_eq!(opened.summary, "Asks permission for: cargo test");
             assert_eq!(
                 opened.body,
                 "~~~~\ncargo test\n[quoted]\n~~~~\n\n- Folder: /work"
             );
-            assert!(asks_permission(
-                DeliveryKind::Message,
-                &opened.sender,
-                &opened.summary
-            ));
+            assert_eq!(
+                asks_permission(DeliveryKind::Message, &opened.sender, &opened.summary),
+                Some("cargo test")
+            );
             assert!(
                 seal.recognizer().open(&text).is_none(),
                 "only cagents' own words are a request"
@@ -2271,7 +2278,7 @@ mod tests {
                 .recognizer()
                 .open(&seal.seal_permission_run(&told).unwrap())
                 .unwrap();
-            assert_eq!(opened.summary, "cargo test");
+            assert_eq!(opened.summary, "Asks permission for: cargo test");
             assert!(
                 opened.body.ends_with("- Folder: /work\n\nAllow the tests."),
                 "{}",
@@ -2289,21 +2296,26 @@ mod tests {
     #[test]
     fn only_a_permission_request_reads_as_one() {
         use crate::chat::DeliveryKind::{Message, Notice, Report};
-        assert!(asks_permission(Message, "5f0c1a52", "cargo test"));
-        assert!(asks_permission(Message, "5f0c1a52 on laptop", "cargo test"));
+        let asks = "Asks permission for: cargo test";
+        for sender in ["5f0c1a52", "5f0c1a52 on laptop"] {
+            assert_eq!(asks_permission(Message, sender, asks), Some("cargo test"));
+        }
         for (kind, sender, summary) in [
             (Message, "5f0c1a52", ""),
             (Message, "5f0c1a52", ASKS),
             (Message, "5f0c1a52", "Reply to \u{201c}Which one?\u{201d}"),
-            // Another agent's message as Claude delivers it, whose sender is
-            // its name.
+            // Another agent's message as Claude delivers it: the sender is its
+            // name, which can look like a session's, and the summary its own.
             (Message, "tester", "CI is down"),
-            (Message, "", "CI is down"),
-            (Report, "5f0c1a52", "Done"),
-            (Notice, "5f0c1a52", "Done"),
+            (Message, "5f0c1a52", "CI is down"),
+            (Message, "tester", asks),
+            (Message, "", asks),
+            (Report, "5f0c1a52", asks),
+            (Notice, "5f0c1a52", asks),
         ] {
-            assert!(
-                !asks_permission(kind, sender, summary),
+            assert_eq!(
+                asks_permission(kind, sender, summary),
+                None,
                 "{kind:?} {sender} {summary}"
             );
         }

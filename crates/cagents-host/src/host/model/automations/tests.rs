@@ -5875,6 +5875,66 @@ fn a_page_of_runs_says_what_each_finished_one_said() {
     assert_eq!(saved, None);
 }
 
+/// A run that decided a permission request says its decision, not what it said
+/// on the way there.
+#[test]
+fn a_run_that_decided_a_request_says_its_decision() {
+    use crate::agent_execution::ResultSummary;
+    let (mut registry, _directory, definition) = fixture();
+    let (_, mut firing, _) = completed_run(&mut registry, definition);
+    firing = registry.automation_run_detail(firing.id).unwrap().firing;
+    let mut run = registry.agent_run(firing.run.unwrap()).unwrap();
+    let decision = "Denied. It deletes your home directory.";
+    let ordinary = firing.trigger.clone();
+    let deciding = crate::automations::Trigger::PermissionPrompts {
+        request: Uuid::nil(),
+        prompts: 1,
+    };
+    for (text, last_bytes, trigger, said) in [
+        (
+            format!("I'll read the script.\n\n{decision}"),
+            Some(decision.len()),
+            &deciding,
+            decision.to_owned(),
+        ),
+        (
+            format!("I'll read the script.\n\n{decision}"),
+            Some(decision.len()),
+            &ordinary,
+            format!("I'll read the script. {decision}"),
+        ),
+        // Which was last isn't known.
+        (
+            format!("I'll read the script.\n\n{decision}"),
+            None,
+            &deciding,
+            format!("I'll read the script. {decision}"),
+        ),
+        // As up to 0.2.24.
+        (
+            r#"{"prompts":[{"ref":"P1","decision":"deny","reason":"It deletes data."}]}"#.into(),
+            None,
+            &deciding,
+            "It deletes data.".into(),
+        ),
+    ] {
+        run.result = ResultSummary {
+            text,
+            last_bytes,
+            ..Default::default()
+        };
+        registry
+            .db
+            .execute(
+                "UPDATE agent_runs SET record=?2 WHERE id=?1",
+                rusqlite::params![run.id.to_string(), encode(&run).unwrap()],
+            )
+            .unwrap();
+        firing.trigger = trigger.clone();
+        assert_eq!(run_said(&registry.db, &firing).unwrap(), Some(said));
+    }
+}
+
 fn saved_command(prompt: &str, input_label: Option<&str>) -> crate::commands::Definition {
     crate::commands::Definition {
         name: "Tidy up".into(),

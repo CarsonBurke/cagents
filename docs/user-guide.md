@@ -2140,8 +2140,9 @@ how to judge without the session's task, which it is no longer sent.
 
 Each run is given one request: what it asks, and which chat asks it, by its ID, title,
 agent, folder and permission mode, and by its device if that is a linked one. It is also
-told whether the folder is a worktree or the project's main checkout, and whether it can
-read the files there. It isn't given what was said there, so it doesn't know what you
+told whether the folder is a worktree or the project's main checkout, and which computer
+its files are on. A file changed after the agent read it isn't read again before the
+allowed command runs. It isn't given what was said there, so it doesn't know what you
 ruled out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s
 prompt tells it when to; say so in your own if you want that. The command doesn't work
 in Codex's **Read only** mode. A request that Codex marks as one a person has to decide is
@@ -2172,7 +2173,7 @@ such as a very large patch, when it was already waiting as you turned the automa
 while others are decided. After a failed run its prompts are tried again. While every
 run fails, as in an outage, they wait up to 25 minutes between tries until one works;
 you are notified of the first failure only. Each decision appears in the chat's
-transcript, such as "Approved by Permission reviewer: …", or "Permission reviewer
+transcript, such as "Allowed by Permission reviewer: …", or "Permission reviewer
 couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
 **Decisions** on the automation's page, where selecting one opens its chat. Runs that
 decided nothing, such as failed ones, are under **Unfinished runs**; **Run history** has
@@ -2294,7 +2295,7 @@ Codex, which has to be installed and signed in.
 
 - **Permission reviewer** answers permission prompts for you, in every project. It
   denies what's plainly harmful and leaves to you resetting a project's main checkout
-  and a linked device's scripts, which it can't read. It runs on Codex with full access; edit it to choose another permission mode.
+  and what runs a linked device's files, such as a script, which it can't read. It runs on Codex with full access; edit it to choose another permission mode.
 - **Merged worktree check** tells you whether a merged worktree is safe to delete, or
   still has uncommitted changes, commits the pull request doesn't have, or ignored
   files worth keeping, such as `.env`. It runs read-only on Codex, in any project in

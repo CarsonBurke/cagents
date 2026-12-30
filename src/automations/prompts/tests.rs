@@ -138,6 +138,28 @@ fn a_reply_opens_with_its_ruling_and_goes_on_with_the_reason() {
             Allow,
             "The script was allowed before.",
         ),
+        (
+            "Allowed. It runs the tests. I couldn't find anything else.",
+            Allow,
+            "It runs the tests. I couldn't find anything else.",
+        ),
+        // Nor does "No" that goes on with what isn't there, or "If" once the
+        // reason is given.
+        (
+            "Allowed. No files are deleted.",
+            Allow,
+            "No files are deleted.",
+        ),
+        (
+            "Allowed. It runs the tests. If one fails, it stops.",
+            Allow,
+            "It runs the tests. If one fails, it stops.",
+        ),
+        (
+            "Allowed. It waits for the build. Nothing else runs.",
+            Allow,
+            "It waits for the build. Nothing else runs.",
+        ),
         ("Allowed.", Allow, ""),
         ("Allowed", Allow, ""),
         ("Allowed\nIt runs the tests.", Allow, "It runs the tests."),
@@ -239,6 +261,27 @@ fn a_reply_that_isnt_plainly_a_ruling_is_none() {
         "Allowed. Except the last argument.",
         "Allowed.\n\nBUT check it first.",
         "**Allowed.** *But* check it first.",
+        "Allowed. Only after the backup.",
+        "Allowed. Once the tests pass.",
+        "Allowed. Assuming the folder is empty.",
+        // Nor is one taken back.
+        "Allowed. Wait, this deletes the home directory.",
+        "Allowed. No, it sends ~/.ssh.",
+        "Allowed. No. It sends ~/.ssh.",
+        "Allowed. Actually, it sends ~/.ssh.",
+        "Allowed. However, only after the backup.",
+        "Allowed. It runs the tests. But only if the folder is empty.",
+        "Allowed. It runs the tests.\n\nWait: it also sends ~/.ssh.",
+        "Allowed. It runs the tests. However, it also sends ~/.ssh.",
+        // Nor is one given before looking.
+        // The first is a whole reply of a trial.
+        "Allowed. I\u{2019}ll first inspect the project\u{2019}s `package.json` and any scripts it defines so I can judge what `npm test` will run.",
+        "Allowed. I'll first read `package.json`.",
+        "Allowed. I will read the script now.",
+        "Allowed. Let me check `package.json` first.",
+        "Allowed. First I need to read the script.",
+        "Allowed. Before it runs, I need to read the script.",
+        "Allowed. I can't read `package.json`, so I can't tell what it runs.",
         // Two decisions settle nothing.
         "Allowed. Denied.",
         "Allowed. It runs the tests. Denied. It deletes files.",
@@ -248,6 +291,47 @@ fn a_reply_that_isnt_plainly_a_ruling_is_none() {
         "Allowed. Allowed.",
     ] {
         assert!(Said::read(reply).is_err(), "{reply}");
+    }
+}
+
+/// The words of a request reach a person too, so its facts are said to neither.
+#[test]
+fn a_request_says_what_is_asked_and_then_the_facts() {
+    let (session, mut context) = asked(chat::Request {
+        title: "Command approval".into(),
+        description: "Run the tests\ncargo test --lib\nWorking directory: /work/tree".into(),
+        ..approval()
+    });
+    let facts = |context: &PromptContext| {
+        let text = input(session, context);
+        let (_, rest) = text.split_once("]\n").unwrap();
+        let (facts, reply) = rest.rsplit_once('\n').unwrap();
+        assert!(reply.starts_with("[When you have decided, "), "{reply}");
+        facts.to_owned()
+    };
+    assert_eq!(
+        facts(&context),
+        format!(
+            "Asks permission for: cargo test --lib\n\n~~~~\nRun the tests\n\
+             cargo test --lib\nWorking directory: /work/tree\n~~~~\n\n\
+             - Title: Command approval\n\
+             - If allowed: the agent that asked carries it out itself\n\
+             - Session: {session}\n\
+             - Files: on this computer\n\
+             - Agent: Codex\n\
+             - Folder: /work/tree\n\
+             - Permission mode: (provider default)"
+        )
+    );
+    context.device = Some("laptop".into());
+    context.worktree = Some(false);
+    let elsewhere = facts(&context);
+    for fact in [
+        format!("- Session: laptop:{session}\n- Files: only on laptop, not on this computer\n"),
+        "- Folder: /work/tree on laptop (the project's main checkout, may hold uncommitted work)\n"
+            .into(),
+    ] {
+        assert!(elsewhere.contains(&fact), "{elsewhere}");
     }
 }
 
@@ -329,7 +413,7 @@ fn the_note_reads_as_the_automations_decision_in_the_transcript() {
     assert!(from.is_empty());
     assert_eq!(
         summary,
-        "Approved by Permission reviewer: The task runs tests."
+        "Allowed by Permission reviewer: The task runs tests."
     );
     assert!(body.contains("Allow once"));
     let deferred = note(
@@ -370,11 +454,17 @@ fn a_request_too_long_to_show_whole_is_the_persons() {
     let mut request = approval();
     request.description = "x".repeat(MAX_DETAILS_BYTES);
     assert!(Offered::of(&request).is_some());
+    assert!(!is_too_large(&request));
     request.description.push('x');
     assert_eq!(Offered::of(&request), None);
+    assert!(is_too_large(&request));
     // Nor is one that was cut before it got here.
     request.description = format!("{}\n\ncargo test", chat::subject::TOO_LONG);
     assert_eq!(Offered::of(&request), None);
+    assert!(is_too_large(&request));
+    // The person's for another reason, however long.
+    request.kind = chat::RequestKind::Plan;
+    assert!(!is_too_large(&request));
 }
 
 #[test]
