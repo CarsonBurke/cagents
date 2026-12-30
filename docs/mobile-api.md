@@ -952,14 +952,28 @@ provider does with what the person writes while a turn runs:
 | `send_queued_now` | `conversation.send_queued_now` can be asked for now: something is queued, and the provider takes it into the running turn or, holding it after a stop, starts the next one with it. It is false while an earlier request is under way or was declined, and while a stop settles. |
 | `compact` | `conversation.compact` can summarise the history between turns. |
 
-A message in `state.queued` names the files that go with it in `files`, absent
-when there are none; its `text` names its images.
+A message in `state.queued` names its attached files in `files` and its
+images in `text`. Its optional `timing` says when the agent will take it.
 
-Offer only what the conversation's controls allow. `send_queued_now` sends
-every queued message, not one, so label it that way. `state.send_now` then says
-how it went: `requested`, `delivering` (the turn takes them in without
-stopping), `stopped` (the turn couldn't, so it stopped and they start the next
-one) or `declined` (nothing could go early; they go when the turn ends).
+| Timing | When the message goes |
+| --- | --- |
+| `next_step` | At the agent’s next step, including a message steered into the current turn. |
+| `next_turn` | At the start of the next turn. |
+| `after_compaction` | Once the agent finishes compacting the chat. |
+| `held` | When the person sends it, as after a stop or refusal. |
+
+A message marked `with_agent` has already been handed over. It cannot be
+removed or sent earlier. On older computers, where `timing` is absent, the
+phone shows these messages as going at the agent’s next step. It shows
+other messages as waiting for the turn to end or, with no turn running,
+for the person to send them.
+
+Offer only what the conversation’s controls allow. `send_queued_now` sends
+every message still on the computer, including steered messages. Leave
+messages marked `with_agent` out of its count. `state.send_now` can be
+`requested`, `delivering` (the turn takes them in without stopping),
+`stopped` (the turn stopped and they start the next one) or `declined`
+(the queue keeps its original timing).
 
 A conversation update carries a `catalog` with a reset and whenever the
 catalog changes. Keep the last one a watch sent:

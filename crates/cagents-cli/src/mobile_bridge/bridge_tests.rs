@@ -899,6 +899,44 @@ fn a_control_acting_on_a_state_the_computer_moved_past_says_so() {
     );
 }
 
+/// A steer and a message handed to the agent have the same timing, but the
+/// steer can still be taken back. A follow-up waits for another turn.
+#[test]
+fn next_step_is_independent_of_whether_the_agent_already_has_the_message() {
+    let mut snapshot = capable();
+    let mut steer = chat::QueuedMessage::new("steer".into(), "Start with checkout.".into());
+    steer.delivery = chat::QueueDelivery::NextStep;
+    snapshot.queued_messages.push(steer);
+    let queued = translate::conversation_state(&snapshot).queued;
+    assert_eq!(queued[0].timing, Some(api::QueueTiming::NextTurn));
+    assert_eq!(queued[1].timing, Some(api::QueueTiming::NextStep));
+    assert!(!queued[1].with_agent);
+    snapshot.queued_messages.remove(0);
+    let remove = chat::Command::RemoveQueued { id: "steer".into() };
+    assert_eq!(answerable(&snapshot, remove.clone()).unwrap(), remove);
+    assert!(snapshot.send_now_askable());
+}
+
+#[test]
+fn a_steer_can_wait_for_compaction_or_be_taken_back_by_stop() {
+    use api::QueueTiming;
+    let mut snapshot = capable();
+    snapshot.queued_messages[0].delivery = chat::QueueDelivery::NextStep;
+    let when = |snapshot: &chat::Snapshot| translate::conversation_state(snapshot).queued[0].timing;
+    snapshot.compacting = true;
+    assert_eq!(when(&snapshot), Some(QueueTiming::AfterCompaction));
+    snapshot.detail = chat::TURN_STOPPING.into();
+    assert_eq!(when(&snapshot), Some(QueueTiming::NextTurn));
+    snapshot.capabilities.queue_holds = true;
+    assert_eq!(when(&snapshot), Some(QueueTiming::Held));
+    snapshot.busy = false;
+    snapshot.compacting = false;
+    snapshot.detail.clear();
+    assert_eq!(when(&snapshot), Some(QueueTiming::Held));
+    snapshot.capabilities.queue_holds = false;
+    assert_eq!(when(&snapshot), Some(QueueTiming::NextStep));
+}
+
 /// A message already with the agent can't be removed from the phone, and
 /// Send now has nothing to send while it is all that waits.
 #[test]
@@ -908,7 +946,9 @@ fn a_message_with_the_agent_cannot_be_removed_or_sent_early() {
     let mut steered = chat::QueuedMessage::new("steered".into(), "Only the unit tests.".into());
     steered.delivery = chat::QueueDelivery::WithAgent;
     snapshot.queued_messages = vec![steered];
-    assert!(translate::conversation_state(&snapshot).queued[0].with_agent);
+    let queued = translate::conversation_state(&snapshot).queued;
+    assert!(queued[0].with_agent);
+    assert_eq!(queued[0].timing, Some(api::QueueTiming::NextStep));
     assert_eq!(
         refusal(
             &snapshot,
@@ -1000,7 +1040,7 @@ fn send_now_is_asked_for_only_when_the_queue_can_go() {
         (chat::SendNow::Requested, "The queue is already on its way."),
         (
             chat::SendNow::Declined,
-            "Nothing queued could go early; it goes when this turn ends.",
+            "The agent couldn’t take the queue early.",
         ),
     ] {
         let asked = chat::Snapshot {

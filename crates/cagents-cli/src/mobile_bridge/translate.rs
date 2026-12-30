@@ -348,6 +348,23 @@ pub fn resumable(snapshot: &chat::Snapshot) -> bool {
         && snapshot.read_only_reason.is_none()
 }
 
+/// A stop can withdraw a steer before the running turn has ended. The
+/// provider tells us whether the messages then wait for the reader.
+fn queue_timing(snapshot: &chat::Snapshot, delivery: chat::QueueDelivery) -> api::QueueTiming {
+    use api::QueueTiming;
+    use chat::QueueDelivery;
+    match delivery {
+        QueueDelivery::WithAgent => QueueTiming::NextStep,
+        _ if snapshot.capabilities.queue_holds && (snapshot.stopping() || !snapshot.busy) => {
+            QueueTiming::Held
+        }
+        _ if snapshot.stopping() => QueueTiming::NextTurn,
+        QueueDelivery::NextStep if snapshot.compacting => QueueTiming::AfterCompaction,
+        QueueDelivery::NextStep => QueueTiming::NextStep,
+        QueueDelivery::NextTurn => QueueTiming::NextTurn,
+    }
+}
+
 pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
     let resumable = resumable(snapshot);
     // Nothing goes on in it, whatever its provider last reported.
@@ -388,6 +405,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
                     .map(chat::Attachment::label)
                     .collect(),
                 with_agent: message.delivery == chat::QueueDelivery::WithAgent,
+                timing: Some(queue_timing(snapshot, message.delivery)),
             })
             .collect(),
         plan: plan(snapshot),

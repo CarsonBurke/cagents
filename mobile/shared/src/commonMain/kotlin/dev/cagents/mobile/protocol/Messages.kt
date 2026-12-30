@@ -1015,7 +1015,20 @@ data class QueuedMessage(
     val files: List<String> = emptyList(),
     /** Already with the agent, which reads it at its next step: it can't be removed. */
     @SerialName("with_agent") val withAgent: Boolean = false,
+    /** Absent on older computers. Independent of whether the agent already has the message. */
+    val timing: QueueTiming? = null,
 )
+
+@Serializable(with = QueueTiming.Serializer::class)
+enum class QueueTiming(override val wire: String) : WireEnum {
+    NextStep("next_step"),
+    NextTurn("next_turn"),
+    AfterCompaction("after_compaction"),
+    Held("held"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<QueueTiming>("QueueTiming", entries, Unknown)
+}
 
 @Serializable
 data class PlanStep(val text: String = "", val status: PlanStatus = PlanStatus.Unknown)

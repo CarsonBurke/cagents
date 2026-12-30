@@ -1,8 +1,12 @@
 package dev.cagents.mobile.client
 
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.Catalog
+import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.Controls
 import dev.cagents.mobile.protocol.ModelChoice
+import dev.cagents.mobile.protocol.QueuedMessage
+import dev.cagents.mobile.protocol.QueueTiming
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.SendNow
 
@@ -140,26 +144,64 @@ fun sendNowCaption(state: SendNow?): String? = when (state) {
     SendNow.Requested -> "Sending the queue…"
     SendNow.Delivering -> "The agent is taking the queue now"
     SendNow.Stopped -> "Stopped the turn to send the queue"
-    SendNow.Declined -> "Nothing could go early; the queue goes when this turn ends"
+    SendNow.Declined -> "The agent couldn’t take the queue early"
     SendNow.Unknown, null -> null
 }
 
 /**
- * What the queue is, and when it goes: [withAgent] messages at the agent's next step, and [waiting] ones after this
- * turn, or when the person sends them if none runs.
+ * When each message goes, separately from whether the computer can still
+ * take it back. A steer goes at the next step even while it can be removed.
  */
-fun queueTitle(waiting: Int, withAgent: Int, busy: Boolean): String = when {
-    waiting == 0 && withAgent == 1 -> "Queued for the agent's next step"
-    waiting == 0 -> "$withAgent queued for the agent's next step"
-    withAgent > 0 -> "$withAgent queued for the agent's next step, $waiting " + if (busy) "for after this turn" else "waiting for you"
-    !busy -> "$waiting queued, waiting for you"
-    waiting == 1 -> "Queued for after this turn"
-    else -> "$waiting queued for after this turn"
-}
+class QueueSummary(state: ConversationState) {
+    private val busy = state.busy
+    private val size = state.queued.size
+    private val withAgent = state.queued.count { it.withAgent }
+    private val common = state.queued.firstOrNull()?.let(::schedule)?.takeIf { time ->
+        state.queued.all { schedule(it) == time }
+    }
 
-/** The label of the control that sends the [waiting] messages now, beside any [withAgent] ones it has nothing to do for. */
-fun sendQueueNowLabel(waiting: Int, withAgent: Int): String = when {
-    withAgent > 0 -> "Send $waiting now"
-    waiting == 1 -> "Send now"
-    else -> "Send all $waiting now"
+    // A stop can take a steer back while the provider still reports a busy turn.
+    private val changing = state.standing == AgentStanding.Stopping || when (state.sendNow) {
+        SendNow.Requested, SendNow.Delivering, SendNow.Stopped -> true
+        SendNow.Declined, SendNow.Unknown, null -> false
+    }
+
+    /** An older computer says only whether the agent already has the message. */
+    private fun schedule(message: QueuedMessage): QueueTiming = when {
+        message.withAgent -> QueueTiming.NextStep
+        message.timing != null -> message.timing
+        busy -> QueueTiming.NextTurn
+        else -> QueueTiming.Held
+    }
+
+    /** Give the timing once if it is known and applies to every row. */
+    val title: String = if (changing) "$size queued" else {
+        val count = if (size == 1) "Queued" else "$size queued"
+        when (common) {
+            QueueTiming.NextStep -> "$count for the agent's next step"
+            QueueTiming.NextTurn -> if (busy) "$count for after this turn" else "$count for the next turn"
+            QueueTiming.AfterCompaction -> "$count for after compaction"
+            QueueTiming.Held -> "$size queued, waiting for you"
+            QueueTiming.Unknown, null -> "$size queued"
+        }
+    }
+
+    fun timing(message: QueuedMessage): String? {
+        if (changing || common != null) return null
+        return when (schedule(message)) {
+            QueueTiming.NextStep -> "Next step"
+            QueueTiming.NextTurn -> if (busy) "After this turn" else "Next turn"
+            QueueTiming.AfterCompaction -> "After compaction"
+            QueueTiming.Held -> "Waiting for you"
+            QueueTiming.Unknown -> null
+        }
+    }
+
+    /** Send now includes a steer but can do nothing for messages already with the agent. */
+    val sendNowLabel: String? = when {
+        changing || withAgent == size -> null
+        withAgent > 0 -> "Send ${size - withAgent} now"
+        size == 1 -> "Send now"
+        else -> "Send all $size now"
+    }
 }

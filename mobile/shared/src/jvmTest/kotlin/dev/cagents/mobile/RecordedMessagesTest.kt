@@ -36,6 +36,7 @@ import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.PullRequestOffer
 import dev.cagents.mobile.protocol.PullRequestState
+import dev.cagents.mobile.protocol.QueueTiming
 import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.ReviewState
 import dev.cagents.mobile.protocol.Role
@@ -395,9 +396,14 @@ class RecordedMessagesTest {
         assertEquals(PlanStatus.Active, state.plan.single().status)
         assertEquals("Also run clippy", state.queued.single().text)
         assertFalse(state.queued.single().withAgent)
+        assertNull(state.queued.single().timing)
         val withAgent = event<Event.Conversation>("event conversation with agent").update.state.queued.single()
         assertEquals("Only the unit tests", withAgent.text)
         assertTrue(withAgent.withAgent)
+        val steer = event<Event.Conversation>("event conversation next step").update.state.queued.single()
+        assertEquals("Start with checkout.", steer.text)
+        assertEquals(QueueTiming.NextStep, steer.timing)
+        assertFalse(steer.withAgent)
         assertEquals(ToolStatus.Running, state.subagents.single().status)
 
         val request = state.requests.single()
