@@ -39,6 +39,8 @@ os.environ["CAGENTS_BUILD_OFFLOAD_SLOTS"] = ""
 # A caller's admission budget would let a waiter that should never let go
 # expire instead; the tests that want one set it.
 os.environ.pop("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", None)
+# Nor do they build in the background because the caller does.
+os.environ.pop("CAGENTS_BUILD_IDLE", None)
 # Bounds only a hang: every wait it guards returns as soon as what it waits for happens.
 HANG_GUARD = 60
 # What a checkout's gate runs beside it to build here.
