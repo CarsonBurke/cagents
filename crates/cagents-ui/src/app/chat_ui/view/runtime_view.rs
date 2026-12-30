@@ -2396,6 +2396,18 @@ impl Runtime {
         }
     }
 
+    /// The items of the transcript on show, the agent's own or those of the
+    /// subagent that is open, and whether that agent is still at work.
+    pub(super) fn shown_items(&self) -> (&[Arc<chat::Item>], bool) {
+        self.selected_subagent
+            .as_ref()
+            .and_then(|id| self.snapshot.subagents.iter().find(|agent| &agent.id == id))
+            .map_or_else(
+                || (self.snapshot.items.as_slice(), self.at_work()),
+                |agent| (agent.items.as_slice(), agent.is_live()),
+            )
+    }
+
     pub(super) fn child_item_revision(
         &self,
         agent: &chat::Subagent,
@@ -2446,6 +2458,8 @@ impl Runtime {
                 .is_some_and(|last| last.id == item.id)
                 .hash(&mut revision);
         }
+        Self::stops_at(&agent.items, index, turn::slot_of(item), agent.is_live())
+            .hash(&mut revision);
         if matches!(item.content, ItemContent::Text { thinking: true, .. }) {
             let finished = reasoning_finished(&agent.items, agent.is_running(), index);
             (
@@ -2806,7 +2820,13 @@ impl Runtime {
                         .coordination
                         .as_deref()
                         .is_some_and(|coordinated| coordinated.is_card());
-                    Rhythm::of(item, turn::slot_of(item), card)
+                    Self::prose_rhythm(
+                        &agent.items,
+                        index,
+                        turn::slot_of(item),
+                        card,
+                        agent.is_live(),
+                    )
                 };
                 let estimate = row_estimate(item, rhythm, footer, content_width);
                 let row_index = transcript.lazy(
@@ -3000,7 +3020,7 @@ impl Runtime {
                 } else {
                     step::GAP_M
                 })
-                .bottom(step::GAP_M + step::GAP_S)
+                .bottom(step::GAP_L)
                 .right(step::GAP_M.max(transcript_clearance));
             let catalog = self.ready_selection_catalog();
             let bookmark = self.selection_bookmark();

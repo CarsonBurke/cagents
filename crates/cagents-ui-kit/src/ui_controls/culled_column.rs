@@ -54,6 +54,8 @@ use cosmic::iced::advanced::{
 use cosmic::iced::{Element, Event, Length, Rectangle, Size, Vector};
 use cosmic::{Renderer, Theme};
 
+use crate::input_trace::Press;
+
 /// How far beyond the viewport, above and below, rows are kept built.
 const OVERSCAN: f32 = 480.0;
 /// The viewport assumed before the column has been drawn once.
@@ -788,7 +790,7 @@ struct KeepInPlace<'a, Message> {
 /// Whether the left button went down on the scrollbar's rail, along the
 /// scrollable's right edge, and is still held.
 #[derive(Default)]
-struct Held(bool);
+struct Held(Option<Press>);
 
 /// Takes where the first culled column wants its viewport, without visiting
 /// rows: the target from the column's top, and the column's own top. Tells
@@ -922,15 +924,17 @@ impl<Message> Widget<Message, Theme, Renderer> for KeepInPlace<'_, Message> {
                     width: crate::design::SCROLLBAR_GUTTER,
                     ..bounds
                 };
-                *held = cursor.is_over(rail);
+                *held = cursor
+                    .is_over(rail)
+                    .then(|| Press::begin(mouse::Button::Left));
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
             | Event::Window(cosmic::iced::window::Event::Unfocused) => {
-                *held = false;
+                *held = None;
             }
-            _ => {}
+            _ => *held = held.filter(|press| !press.has_ended()),
         }
-        let held = *held;
+        let held = held.is_some();
         // Follow the anchor before the event, so the column under it judges
         // the viewport where it will be drawn.
         let mut take = TakeFollow::default();

@@ -373,17 +373,7 @@ impl Runtime {
                 TurnPart::Gallery { .. } | TurnPart::AttachedFiles { .. } | TurnPart::Edits => {
                     Rhythm::Block
                 }
-                TurnPart::Prose(prose) => {
-                    let placed = &turn.prose[prose];
-                    self.prose_layout
-                        .continuations
-                        .get(&placed.index)
-                        .filter(|_| placed.slot != turn::Slot::Thinking)
-                        .map_or_else(
-                            || Rhythm::of(&items[placed.index], placed.slot, false),
-                            |seam| Rhythm::Continuation(*seam),
-                        )
-                }
+                TurnPart::Prose(prose) => self.placed_rhythm(&turn.prose[prose]),
             };
             let estimate = match (part, item) {
                 // Its tiles' room is known before any picture arrives.
@@ -846,6 +836,13 @@ impl Runtime {
                 let placed = &turn.prose[prose];
                 self.prose_continues(placed.index, placed.slot)
                     .hash(&mut hasher);
+                Self::stops_at(
+                    &self.snapshot.items,
+                    placed.index,
+                    placed.slot,
+                    self.at_work(),
+                )
+                .hash(&mut hasher);
                 self.hash_turn_item(placed.index, cached, Some(placed.slot), &mut hasher)
             }
             TurnPart::Edits => {
@@ -1084,6 +1081,76 @@ impl Runtime {
         self.selected_subagent.is_none()
             && slot != turn::Slot::Thinking
             && self.prose_layout.continuations.contains_key(&(index + 1))
+    }
+
+    /// Whether the newest item shown may be one the agent goes on from: its
+    /// turn is open, or a subagent of it is still at work. The closing
+    /// caption, such as "Finished 5 min ago", waits for the same.
+    pub(super) fn at_work(&self) -> bool {
+        !self.snapshot.has_later && !self.snapshot.exited && self.snapshot.holds_work()
+    }
+
+    /// Whether the agent stopped with the words at `index` of `items`, rather
+    /// than going on to work or to say more. While it is `working`, the last
+    /// of them don't tell yet: a sentence it writes before a command is drawn
+    /// as what it will be, so the command moves nothing.
+    pub(super) fn stops_at(
+        items: &[Arc<chat::Item>],
+        index: usize,
+        slot: turn::Slot,
+        working: bool,
+    ) -> bool {
+        slot == turn::Slot::Prose
+            && items
+                .get(index + 1)
+                .map_or(!working, |next| next.role != chat::Role::Assistant)
+    }
+
+    /// Whether the agent, `working` or not, stopped with the last words of
+    /// `turn`.
+    pub(super) fn turn_ends_with_answer(&self, turn: &turn::Turn, working: bool) -> bool {
+        turn.prose.last().is_some_and(|last| {
+            Self::stops_at(&self.snapshot.items, last.index, last.slot, working)
+        })
+    }
+
+    /// The rhythm of an exchange's prose, which may go on from the row above.
+    pub(super) fn placed_rhythm(&self, placed: &turn::Placed) -> Rhythm {
+        let rhythm = Self::prose_rhythm(
+            &self.snapshot.items,
+            placed.index,
+            placed.slot,
+            false,
+            self.at_work(),
+        );
+        self.prose_layout
+            .continuations
+            .get(&placed.index)
+            .filter(|_| placed.slot != turn::Slot::Thinking)
+            .map_or(rhythm, |&seam| Rhythm::Continuation {
+                seam,
+                answer: rhythm == Rhythm::Answer,
+            })
+    }
+
+    /// The rhythm of the item at `index` of `items`, whose agent may still be
+    /// `working`.
+    pub(super) fn prose_rhythm(
+        items: &[Arc<chat::Item>],
+        index: usize,
+        slot: turn::Slot,
+        card: bool,
+        working: bool,
+    ) -> Rhythm {
+        let item = &items[index];
+        if !card
+            && matches!(item.content, ItemContent::Text { .. })
+            && Self::stops_at(items, index, slot, working)
+        {
+            Rhythm::Answer
+        } else {
+            Rhythm::of(item, slot, card)
+        }
     }
 
     /// The room a prose row leaves under it for its hover actions. A
@@ -3324,15 +3391,22 @@ impl Runtime {
         TEXT_VIEWS.with(|built| built.set(built.get() + 1));
         let target = self.target;
         let prose_actions = |body| {
-            let (body, place) = if self.prose_continues(index, slot) {
-                // Keep the same text measure even when a short fragment or
-                // a copy status needs less or more room than its body.
-                (
-                    widget::container(body).width(Length::Fill).into(),
-                    hover::Place::Beneath(Alignment::End),
-                )
+            let (items, working) = self.shown_items();
+            let place = if self.prose_continues(index, slot) {
+                // What follows is the same message, whose words begin at the
+                // start of the line.
+                Some(hover::Place::Beneath(Alignment::End))
+            } else if Self::stops_at(items, index, slot, working) {
+                // Where reading it ends, in the room its row leaves.
+                Some(hover::Place::BeneathStart(MESSAGE_ACTION_INSET))
             } else {
-                (body, hover::Place::Beside)
+                None
+            };
+            // Pointing anywhere along a line of an answer points at it, not
+            // only at the words of a short one.
+            let (body, place) = match place {
+                Some(place) => (widget::container(body).width(Length::Fill).into(), place),
+                None => (body, hover::Place::Beside),
             };
             // Hovering reveals the copy and timestamp overlay cleanly without
             // keeping a persistent always-on copy icon or reserving dead air.

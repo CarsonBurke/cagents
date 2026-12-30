@@ -27,6 +27,8 @@ use iced::advanced::widget::Operation as _;
 use iced::advanced::{Widget, widget::operation};
 use iced::{Element, Length, Size, Vector, window};
 
+use cagents_ui_kit::input_trace::Press;
+
 /// iced's `hover`, laid out the same way, that keeps the scroll offset and
 /// accessibility tree of what it wraps. The pinned upstream one rebuilds its
 /// children's layouts without the scrollable's virtual offset, which anchors a
@@ -114,6 +116,10 @@ where
 pub enum Place {
     /// Beneath `base`, at this part of its width.
     Beneath(iced::Alignment),
+    /// Beneath `base`, with what `top` draws this far within its own start
+    /// lined up with `base`'s. While that is out of view it is kept in view
+    /// over `base`, and stands at the end there, where a line may be blank.
+    BeneathStart(f32),
     /// Beside the last line of a `base` that leaves room for it in its row,
     /// and otherwise beneath its end. Neither covers the words read next.
     Beside,
@@ -143,14 +149,11 @@ impl Place {
                 base.height + Self::APART - top.height,
             );
         }
-        let align = match self {
-            Self::Beneath(align) => align,
-            Self::Beside => iced::Alignment::End,
-        };
-        let x = match align {
-            iced::Alignment::Start => 0.0,
-            iced::Alignment::Center => (base.width - top.width) / 2.0,
-            iced::Alignment::End => base.width - top.width,
+        let x = match self {
+            Self::BeneathStart(inset) => -inset,
+            Self::Beneath(iced::Alignment::Start) => 0.0,
+            Self::Beneath(iced::Alignment::Center) => (base.width - top.width) / 2.0,
+            Self::Beneath(iced::Alignment::End) | Self::Beside => base.width - top.width,
         };
         Vector::new(x, base.height + gap)
     }
@@ -668,8 +671,8 @@ where
         is_top_hovered: bool,
         is_top_focused: bool,
         is_top_overlay_active: bool,
-        /// A mouse button went down elsewhere than on `top`, and is held.
-        is_button_held: bool,
+        /// A mouse button that went down elsewhere than on `top`, and is held.
+        held: Option<Press>,
         /// One went down on `top`.
         is_top_pressed: bool,
         /// Where the pointer last was over `base`.
@@ -713,7 +716,7 @@ where
             pinned
                 || self.is_top_focused
                 || self.is_top_overlay_active
-                || (!self.is_button_held && (self.is_base_hovered || self.is_top_hovered))
+                || (self.held.is_none() && (self.is_base_hovered || self.is_top_hovered))
         }
     }
 
@@ -785,14 +788,17 @@ where
                     .at(self.anchor.size(), size, self.gap, self.max_width);
             let min_x = self.clip.x;
             let max_x = (self.clip.x + self.clip.width - size.width).max(min_x);
-            let x = raw.x.clamp(min_x, max_x);
             let clip_bottom = self.clip.y + self.clip.height;
-            let y = if raw.y + size.height <= clip_bottom {
-                raw.y
+            let (x, y) = if raw.y + size.height <= clip_bottom {
+                (raw.x, raw.y)
             } else {
-                (clip_bottom - size.height).max(self.anchor.y)
+                let x = match self.place {
+                    Place::BeneathStart(_) => self.anchor.x + self.anchor.width - size.width,
+                    Place::Beneath(_) | Place::Beside => raw.x,
+                };
+                (x, (clip_bottom - size.height).max(self.anchor.y))
             };
-            node.move_to(Point::new(x, y))
+            node.move_to(Point::new(x.clamp(min_x, max_x), y))
         }
 
         fn draw(
@@ -1110,15 +1116,16 @@ where
                 shell.request_redraw();
             }
             // `top` takes the presses on it for itself while it shows. A press
-            // that moves or leaves the window ends without a release.
+            // that moves or leaves the window ends without a release, and the
+            // release of any other may go elsewhere.
             let held = match event {
-                Event::Mouse(mouse::Event::ButtonPressed(_)) => true,
+                Event::Mouse(mouse::Event::ButtonPressed(button)) => Some(Press::begin(*button)),
                 Event::Mouse(mouse::Event::ButtonReleased(_) | mouse::Event::CursorLeft)
-                | Event::Window(window::Event::Unfocused) => false,
-                _ => state.is_button_held,
+                | Event::Window(window::Event::Unfocused) => None,
+                _ => state.held.filter(|press| !press.has_ended()),
             };
-            if held != state.is_button_held {
-                state.is_button_held = held;
+            if held != state.held {
+                state.held = held;
                 if over_base {
                     shell.request_redraw();
                 }
@@ -1812,6 +1819,46 @@ mod tests {
         );
     }
 
+    /// Held at the edge while the message's end is below it, the actions lie
+    /// over its words, so they leave the start of the line readable.
+    #[test]
+    fn actions_held_in_view_keep_off_the_start_of_the_line() {
+        use iced::widget::Space;
+
+        let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
+            Space::new().width(200.0).height(100.0),
+            Space::new().width(80.0).height(24.0),
+            true,
+            Place::BeneathStart(10.0),
+            2.0,
+        );
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let window = Size::new(400.0, 400.0);
+        let node =
+            element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, window));
+        for (shown, expected) in [
+            (400.0, Point::new(0.0, 102.0)),
+            (60.0, Point::new(120.0, 36.0)),
+        ] {
+            let viewport = iced::Rectangle::with_size(Size::new(400.0, shown));
+            let mut overlay = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .expect("pinned actions show");
+            let placed = overlay.as_overlay_mut().layout(&renderer, window);
+            assert_eq!(placed.bounds().position(), expected, "{shown} in view");
+        }
+    }
+
     /// Beside a message that leaves room in its row, on its last line, where
     /// the pointer gets to them without leaving; beneath the end of another.
     #[test]
@@ -1825,6 +1872,10 @@ mod tests {
         assert_eq!(
             Place::Beneath(iced::Alignment::Start).at(Size::new(60.0, 20.0), actions, 2.0, 400.0),
             Vector::new(0.0, 22.0)
+        );
+        assert_eq!(
+            Place::BeneathStart(10.0).at(Size::new(60.0, 20.0), actions, 2.0, 400.0),
+            Vector::new(-10.0, 22.0)
         );
     }
 
@@ -1950,6 +2001,62 @@ mod tests {
             let beneath = iced::Rectangle::new(Point::new(250.0, 44.0), Size::new(100.0, 24.0));
             assert_eq!(bounds, shown.then_some(beneath), "after {event:?}");
         }
+    }
+
+    /// The press that moves a pane out of view, or raises an overlay over it,
+    /// is let go where the message is not told of it.
+    #[test]
+    fn actions_come_back_after_a_release_that_went_elsewhere() {
+        use iced::widget::Space;
+
+        let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
+            Space::new().width(350.0).height(40.0),
+            Space::new().width(100.0).height(24.0),
+            false,
+            Place::BeneathStart(10.0),
+            2.0,
+        );
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let viewport = iced::Rectangle::with_size(Size::new(400.0, 400.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, viewport.size()),
+        );
+        let position = Point::new(20.0, 20.0);
+        let mut shown_after = |event: mouse::Event| {
+            element.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Mouse(event),
+                Layout::new(&node),
+                mouse::Cursor::Available(position),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut iced::advanced::Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+            element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .is_some()
+        };
+        let moved = mouse::Event::CursorMoved { position };
+        assert!(shown_after(moved));
+        assert!(!shown_after(mouse::Event::ButtonPressed(
+            mouse::Button::Left
+        )));
+        assert!(!shown_after(moved), "the button is still held");
+        cagents_ui_kit::input_trace::InputTrace::default().record(&iced::Event::Mouse(
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ));
+        assert!(shown_after(moved));
     }
 
     /// Actions stand beneath the end of a long message, and the pointer comes to

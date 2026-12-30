@@ -514,6 +514,20 @@ impl EntryProbe {
     }
 
     fn build(rest: Option<&'static str>) -> Self {
+        Self::with(|| {
+            CardSurface::new(
+                widget::Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_pointer_focus("click", "other click")
+            .on_pointer_enter(Some("enter"))
+            .on_pointer_rest(rest)
+            .on_pointer_scroll(Some("scroll"))
+        })
+    }
+
+    fn with(surface: impl FnOnce() -> CardSurface<'static, &'static str>) -> Self {
         use cosmic::iced::advanced::renderer::Headless;
         let renderer = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -526,19 +540,7 @@ impl EntryProbe {
             ))
             .unwrap();
         let input = InputTrace::default();
-        let mut surface = crate::input_trace::observe(
-            CardSurface::new(
-                widget::Space::new()
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .traced_by(&input)
-            .on_pointer_focus("click", "other click")
-            .on_pointer_enter(Some("enter"))
-            .on_pointer_rest(rest)
-            .on_pointer_scroll(Some("scroll")),
-            &input,
-        );
+        let mut surface = crate::input_trace::observe(surface().traced_by(&input), &input);
         let mut tree = Tree::new(&surface);
         let node = surface
             .as_widget_mut()
@@ -560,6 +562,11 @@ impl EntryProbe {
     }
 
     fn send(&mut self, event: Event, cursor: mouse::Cursor) {
+        let viewport = Rectangle::new(Point::new(100.0, 0.0), Size::new(200.0, 80.0));
+        self.send_within(event, cursor, &viewport);
+    }
+
+    fn send_within(&mut self, event: Event, cursor: mouse::Cursor, viewport: &Rectangle) {
         use cosmic::iced::advanced::clipboard;
         self.surface.as_widget_mut().update(
             &mut self.tree,
@@ -569,7 +576,7 @@ impl EntryProbe {
             &self.renderer,
             &mut clipboard::Null,
             &mut Shell::new(&mut self.messages),
-            &Rectangle::new(Point::new(100.0, 0.0), Size::new(200.0, 80.0)),
+            viewport,
         );
     }
 
@@ -5384,4 +5391,33 @@ fn entering_a_pane_gives_the_keyboard_to_its_first_control() {
         "a control inside that has it keeps it"
     );
     assert_eq!(enter(&tab, &[]), Some(tab.clone()), "with nothing to enter");
+}
+
+/// A press can focus the pane beside this one, and the camera then take this
+/// one out of view before the button is let go.
+#[test]
+fn a_pane_out_of_view_lets_go_of_what_it_holds() {
+    let mut probe = EntryProbe::with(|| {
+        CardSurface::new(
+            widget::button(
+                widget::Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_press("pressed"),
+        )
+    });
+    let over = mouse::Cursor::Available(EntryProbe::INSIDE);
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    probe.send(press.clone(), over);
+    probe.send(release.clone(), over);
+    assert_eq!(mem::take(&mut probe.messages), ["pressed"]);
+
+    probe.send(press, over);
+    let elsewhere = Rectangle::new(Point::new(500.0, 0.0), Size::new(200.0, 80.0));
+    probe.send_within(release.clone(), over, &elsewhere);
+    assert!(probe.messages.is_empty(), "it was let go out of view");
+    probe.send(release, over);
+    assert!(probe.messages.is_empty(), "nothing is held any more");
 }

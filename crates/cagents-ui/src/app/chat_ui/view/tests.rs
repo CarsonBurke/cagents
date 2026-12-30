@@ -2415,6 +2415,10 @@ fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
                 item.id
             );
             assert!(placed.x >= 0.0 && placed.x + placed.width <= width + 0.1);
+            assert!(
+                item.role == chat::Role::User || node.size().width == width,
+                "all of an answer's lines are pointed at"
+            );
             let accessible = element.as_widget().a11y_nodes(
                 Layout::new(&node),
                 &tree,
@@ -2458,7 +2462,16 @@ fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
                 if item.role == chat::Role::User {
                     copy.y0 as f32 >= body.y + body.height && placed.x > width / 2.0
                 } else {
-                    copy.x0 as f32 >= body.x + body.width && (copy.y0 as f32) < body.y + body.height
+                    // Beneath the last line, its icon where the words start.
+                    copy.y0 as f32 >= body.y + body.height
+                        && (copy.x0 as f32
+                            + (design::COMPACT_CONTROL_SIZE - f32::from(design::COMPACT_ICON_SIZE))
+                                / 2.0
+                            - body.x)
+                            .abs()
+                            < 0.1
+                        && copy.y1 as f32 + MESSAGE_ACTION_PADDING[0]
+                            <= body.y + body.height + step::GAP_L
                 },
                 "{}: the actions stay off the message and what follows it at {width}",
                 item.id
@@ -13969,9 +13982,20 @@ fn a_lone_file_step_names_its_file_on_the_collapsed_strip() {
     );
 }
 
+/// What another turn answers. Until something follows it, the last answer is
+/// what a working agent may still go on from, and is drawn as that.
+fn next_prompt() -> chat::Item {
+    Arc::unwrap_or_clone(super::super::tests::item(
+        "next-prompt",
+        chat::Role::User,
+        super::super::tests::text("Go on"),
+    ))
+}
+
 #[test]
 fn new_turn_activity_keeps_completed_historical_reasoning_retained() {
-    let items = frame_cost::transcript(3);
+    let mut items = frame_cost::transcript(3);
+    items.push(next_prompt());
     let (mut runtime, _handle) = frame_cost::live_runtime(&items);
     let idle = fingerprints(&runtime, true);
     Arc::make_mut(&mut runtime.snapshot).busy = true;
@@ -14041,7 +14065,9 @@ fn busy_changes_invalidate_only_turns_containing_reasoning() {
 
     // Completed historical reasoning keeps its retained presentation when
     // another turn changes the conversation's busy state.
-    let (mut history, _handle) = frame_cost::live_runtime(&frame_cost::transcript(1));
+    let mut items = frame_cost::transcript(1);
+    items.push(next_prompt());
+    let (mut history, _handle) = frame_cost::live_runtime(&items);
     let idle = fingerprints(&history, true);
     Arc::make_mut(&mut history.snapshot).busy = true;
     assert_eq!(idle, fingerprints(&history, true));
@@ -17949,6 +17975,26 @@ fn every_timeline_row_is_a_line_by_the_one_rhythm_rule() {
     }
     assert_eq!(Rhythm::Line.gap(Rhythm::Block), step::GAP_M);
     assert_eq!(Rhythm::Block.gap(Rhythm::Line), step::GAP_M);
+    // Its actions are there beneath an answer, whatever comes next.
+    for next in [Rhythm::Line, Rhythm::Block, Rhythm::Answer] {
+        assert_eq!(Rhythm::Answer.gap(next), step::GAP_L);
+    }
+    // So they are beneath the last row of an answer drawn as several, but not
+    // of words the agent goes on from.
+    let last = |answer| Rhythm::Continuation {
+        seam: logical_prose::Seam::Paragraph,
+        answer,
+    };
+    assert_eq!(last(true).gap(Rhythm::Line), step::GAP_L);
+    assert_eq!(last(false).gap(Rhythm::Line), step::GAP_M);
+    // Nor while it still writes them, in its own transcript or a subagent's.
+    let items = [Arc::new(answer)];
+    for (working, rhythm) in [(true, Rhythm::Block), (false, Rhythm::Answer)] {
+        assert_eq!(
+            Runtime::prose_rhythm(&items, 0, turn::Slot::Prose, false, working),
+            rhythm
+        );
+    }
     // Before it is measured, a line is taken to be one timeline row, and
     // the gap after it completes the pitch the layout test measures.
     assert_eq!(
@@ -21533,6 +21579,7 @@ fn assistant_prose_reserves_no_dead_footer_space_and_has_symmetric_tool_spacing(
         .filter(|row| row.aliases.is_empty())
         .map(|row| row.estimate)
         .collect();
+    // Words between steps keep the timeline's pitch, wherever their actions go.
     assert_eq!(gaps, vec![step::GAP_M, step::GAP_M]);
     assert_eq!(MESSAGE_ACTION_FOOTER, 0.0);
 }

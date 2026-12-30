@@ -22,6 +22,7 @@ pub(super) use document::{Bookmark, Catalog, Source};
 
 // Ctrl+A and Ctrl+C go to whichever selection, this or a rendered Markdown
 // scope's, a press or focus last landed in.
+use crate::input_trace::Press;
 use crate::text_selection::{document::edge_delta, keyboard_owner};
 
 #[cfg(test)]
@@ -636,6 +637,8 @@ struct State {
     anchor: Option<Endpoint>,
     end: Option<Endpoint>,
     dragging: bool,
+    /// The press a drag began with.
+    press: Option<Press>,
     pending: Option<PendingSelection>,
     focused: bool,
     link: Option<(Target, markdown::Uri)>,
@@ -802,6 +805,7 @@ impl Default for State {
             anchor: None,
             end: None,
             dragging: false,
+            press: None,
             pending: None,
             focused: false,
             link: None,
@@ -1989,8 +1993,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
         if let Some(pointer) = cursor.position() {
             state.pointer = Some(pointer);
         }
-        if matches!(event, Event::Window(iced::window::Event::Unfocused)) {
-            // A release outside the application may never reach this tree.
+        let released_elsewhere = state.dragging
+            && matches!(
+                event,
+                Event::Window(iced::window::Event::RedrawRequested(_))
+            )
+            && state.press.is_some_and(|press| press.has_ended());
+        if released_elsewhere || matches!(event, Event::Window(iced::window::Event::Unfocused)) {
+            // A release outside the application, or one that an overlay
+            // takes, may never reach this tree.
             // Preserve the selected text, but do not resume the old gesture
             // when the pointer returns to the window.
             state.dragging = false;
@@ -2095,6 +2106,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 let from_start = state.pending.take().is_some() && state.modifiers.shift();
                 state.focused = takes_press && read.endpoint(true).is_some();
                 state.dragging = state.focused;
+                state.press = Some(Press::begin(mouse::Button::Left));
                 if state.focused {
                     self.request_catalog(shell);
                     let block = read.endpoint(true).unwrap();

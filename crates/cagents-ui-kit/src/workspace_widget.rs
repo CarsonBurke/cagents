@@ -22,7 +22,7 @@ use cosmic::iced::{
 use cosmic::{Element, Renderer, Task, Theme};
 
 use crate::{
-    input_trace::{InputTrace, KeyboardPlace},
+    input_trace::{InputTrace, KeyboardPlace, Press},
     interaction::latin_key,
     model::CardId,
     settings::{KeyboardShortcuts, ShortcutBinding, ShortcutKey, format_chords, parse_shortcut},
@@ -2478,7 +2478,8 @@ struct CardPointerState {
     /// When the pointer crossed into the pane, while it has stayed over the
     /// pane since and its rest is not yet reported.
     resting_since: Option<Instant>,
-    selecting: bool,
+    /// The press that may be selecting text, begun here or elsewhere.
+    selecting: Option<Press>,
 }
 
 /// How long the pointer stays over a pane it crossed into before it counts
@@ -2608,18 +2609,20 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Messag
         let pointer = tree.state.downcast_mut::<CardPointerState>();
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(button)) => {
-                pointer.selecting |= *button == mouse::Button::Left;
+                if *button == mouse::Button::Left {
+                    pointer.selecting = Some(Press::begin(*button));
+                }
                 pointer.entered_at = None;
                 // A press chooses the pane outright.
                 pointer.resting_since = None;
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                pointer.selecting = false
+                pointer.selecting = None;
             }
             Event::Mouse(mouse::Event::CursorLeft) => *pointer = CardPointerState::default(),
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 let clip = clipped_viewport(layout.bounds(), viewport);
-                let hovered = !pointer.selecting
+                let hovered = pointer.selecting.is_none()
                     && !shell.is_event_captured()
                     && clip.is_some_and(|clip| cursor.is_over(clip));
                 // Where the motion began is replayed through the current
@@ -2656,6 +2659,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Messag
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
+                pointer.selecting = pointer.selecting.filter(|press| !press.has_ended());
                 if let Some(entered) = pointer.entered_at.take() {
                     let entered_now = now.saturating_duration_since(entered)
                         <= HOVER_ACTIVATION_LATENESS
@@ -2693,6 +2697,26 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Messag
             // the journey is meant for it.
             None if self.on_screen && !matches!(event, Event::Mouse(_) | Event::Touch(_)) => {
                 Rectangle::new(layout.bounds().position(), Size::ZERO)
+            }
+            // A press here may have moved this pane out of view. What it
+            // holds, such as a button or a scrollbar, is let go all the same.
+            None if matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonReleased(_) | mouse::Event::CursorLeft)
+                    | Event::Window(window::Event::Unfocused)
+            ) =>
+            {
+                self.content.as_widget_mut().update(
+                    &mut tree.children[0],
+                    event,
+                    Self::child_layout(layout),
+                    mouse::Cursor::Unavailable,
+                    renderer,
+                    clipboard,
+                    shell,
+                    &Rectangle::new(layout.bounds().position(), Size::ZERO),
+                );
+                return;
             }
             None => return,
         };

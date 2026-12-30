@@ -250,6 +250,7 @@ struct TurnMemoEntry {
     has_page_previews: bool,
     has_edits: bool,
     has_thinking: bool,
+    ends_with_answer: bool,
     has_notices: bool,
     had_copy_feedback: bool,
     had_preview_request: bool,
@@ -698,17 +699,7 @@ impl Runtime {
                 TurnPart::Gallery { .. } | TurnPart::AttachedFiles { .. } | TurnPart::Edits => {
                     Rhythm::Block
                 }
-                TurnPart::Prose(prose) => {
-                    let placed = &turn.prose[prose];
-                    self.prose_layout
-                        .continuations
-                        .get(&placed.index)
-                        .filter(|_| placed.slot != turn::Slot::Thinking)
-                        .map_or_else(
-                            || Rhythm::of(&items[placed.index], placed.slot, false),
-                            |seam| Rhythm::Continuation(*seam),
-                        )
-                }
+                TurnPart::Prose(prose) => self.placed_rhythm(&turn.prose[prose]),
             };
             let estimate = match (part, item) {
                 (TurnPart::Gallery { .. }, _) => self.gallery_estimate(turn, part, content_width),
@@ -775,6 +766,7 @@ impl Runtime {
             has_page_previews,
             has_edits,
             has_thinking,
+            ends_with_answer: self.turn_ends_with_answer(turn, self.at_work()),
             has_notices,
             had_copy_feedback,
             had_preview_request,
@@ -1508,13 +1500,14 @@ impl Runtime {
             }
 
             let turn_count_changed = self.turns.len() != memo.turns.len();
-            if turns_stamp_changed {
+            if turns_stamp_changed || snapshot_changed {
+                let working = self.at_work();
                 for (turn_index, turn) in self.turns.iter().enumerate() {
-                    if memo
-                        .turns
-                        .get(turn_index)
-                        .is_none_or(|old| old.turn_hash != turn.structure_fingerprint())
-                    {
+                    if memo.turns.get(turn_index).is_none_or(|old| {
+                        old.ends_with_answer != self.turn_ends_with_answer(turn, working)
+                            || (turns_stamp_changed
+                                && old.turn_hash != turn.structure_fingerprint())
+                    }) {
                         mark(&mut dirty_turns, turn_index);
                     }
                 }
@@ -2498,6 +2491,63 @@ mod tests {
                 .contains(&scroll::item_id("older-prompt")),
             "prepended history must appear at the start of the cached descriptor table"
         );
+    }
+
+    /// What a sentence the agent writes is depends on what it does next, so
+    /// the command it goes on to moves nothing: the row beneath the sentence
+    /// stays where it is until the closing caption takes its place.
+    #[test]
+    fn a_sentence_keeps_what_is_beneath_it_in_place_until_the_agent_is_done() {
+        fn beneath(runtime: &Runtime) -> (f32, bool) {
+            let settings =
+                design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+            let built = runtime.main_transcript_descriptors(
+                720.0,
+                settings,
+                false,
+                Unloaded::default(),
+                false,
+                None,
+            );
+            let sentence = scroll::item_id("a-3");
+            let at = (built.descriptors.iter())
+                .position(|row| row.aliases.contains(&sentence))
+                .expect("the sentence is drawn");
+            let gap = &built.descriptors[at + 1];
+            assert!(gap.space && built.descriptors.len() > at + 2);
+            let closes = matches!(built.builds[at + 2], RowBuild::ClosingCaption { .. });
+            (gap.estimate, closes)
+        }
+        let (mut runtime, handle) = frame_cost::live_runtime(&seeded_turns(4));
+        publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = true);
+        assert_eq!(beneath(&runtime), (step::GAP_M, false), "written");
+
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot
+                .items
+                .push(Arc::new(tool_item("t-next", "cargo check", 43_000)));
+        });
+        assert_eq!(beneath(&runtime), (step::GAP_M, false), "a command");
+
+        // The turn is over, but not the work: no caption closes it yet.
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.items.pop();
+            snapshot.busy = false;
+            snapshot
+                .subagents
+                .push(crate::app::chat_ui::tests::subagent(
+                    "child",
+                    chat::ToolStatus::Running,
+                    Vec::new(),
+                ));
+        });
+        assert_eq!(beneath(&runtime), (step::GAP_M, false), "a subagent works");
+
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.subagents[0].status = chat::ToolStatus::Succeeded;
+            snapshot.finished_at = Some(50_000);
+        });
+        assert_eq!(beneath(&runtime), (step::GAP_L, true), "done");
     }
 
     #[test]
