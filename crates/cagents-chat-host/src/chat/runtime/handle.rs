@@ -412,6 +412,14 @@ impl Handle {
     ) -> Result<bool, String> {
         RemoteActor::inspect_abandoned(record, proof)
     }
+    /// [`Self::inspect_abandoned_actor`] for each of `records`, with one look
+    /// at the running processes for all of them.
+    pub fn inspect_abandoned_actors<'a>(
+        records: impl IntoIterator<Item = &'a crate::daemon::holder_registry::Record>,
+        proof: &crate::model::HostSessionProof,
+    ) -> Vec<Result<bool, String>> {
+        RemoteActor::inspect_each_abandoned(records, proof)
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn retired_actor_receipt(
         record: &crate::daemon::holder_registry::Record,
