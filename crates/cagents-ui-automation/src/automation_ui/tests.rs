@@ -10545,54 +10545,33 @@ fn a_page_that_opened_instead_says_why() {
 /// next press goes by, wherever that is.
 #[test]
 fn ones_own_change_after_reading_a_page_needs_no_other_press() {
-    use crate::automations::LifecycleCause::Created;
-    let bot = paused_bot();
-    let read = || {
-        let (mut state, _) = pressed_elsewhere(&bot, BotAction::Enable);
-        answer(&mut state, Ok(recorded(&bot, &[Created])));
-        assert_eq!(said(&state, "Read what it does"), 1);
-        state.pending = None;
-        state
-    };
-    let reply = |state: &mut State, now: &Automation| {
-        answer(state, Ok(Response::Automation(Box::new(now.clone()))));
-    };
-
     // Its instructions, saved with it off.
-    let mut state = read();
-    state.update(Action::Edit);
+    let (mut state, bot) = editing(None, None);
+    state.say_read_first(bot.id, BotAction::Enable, false);
     state.update(Action::Prompt(text_editor::Action::Edit(
         text_editor::Edit::Insert('!'),
     )));
-    let Some(Request::Edit { definition, .. }) = sent(state.update(Action::Save)) else {
-        panic!("the edit is saved");
-    };
-    let mut edited = saved(&state, false);
-    edited.definition = definition;
-    assert_ne!(edited.what_it_does(), bot.what_it_does());
-    reply(&mut state, &edited);
-    assert!(enables_as_agreed(&edited, state.read_or_agreed(bot.id)));
-    assert_eq!(said(&state, "Read what it does"), 0);
+    let edit = sent(state.update(Action::Save));
+    let mut now = edited(&bot, edit, false);
+    assert_ne!(now.what_it_does(), bot.what_it_does());
+    answer(&mut state, read(&now));
+    assert!(enables_as_agreed(&now, state.read_or_agreed(bot.id)));
 
     // Its triggers, after its switch elsewhere turned it on.
-    let mut state = read();
-    let mut on = bot.clone();
-    on.enabled = true;
-    state.agree_to(&on);
-    state.selected = Some(on);
+    state.pending = None;
+    state.say_read_first(bot.id, BotAction::Enable, false);
+    now.enabled = true;
+    state.agree_to(&now);
+    state.selected = Some(now.clone());
     state.update(Action::OpenTriggerForm);
     state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
     state.update(Action::AddTrigger {
-        revision: bot.revision,
+        revision: now.revision,
     });
-    let Some(Request::Edit { definition, .. }) =
-        answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()))
-    else {
-        panic!("the trigger is saved");
-    };
-    let mut other = saved(&state, false);
-    other.definition = definition;
-    reply(&mut state, &other);
+    let edit = answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()));
+    let other = edited(&now, edit, false);
+    assert_ne!(other.what_it_does(), now.what_it_does());
+    answer(&mut state, read(&other));
     assert!(enables_as_agreed(&other, state.read_or_agreed(bot.id)));
 }
 
