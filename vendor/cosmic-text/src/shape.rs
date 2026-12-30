@@ -94,6 +94,9 @@ impl Shaping {
 
 const NUM_SHAPE_PLANS: usize = 6;
 
+/// How many visual lines are kept for the next line that is laid out.
+const SPARE_VISUAL_LINES: usize = 64;
+
 /// A set of buffers containing allocations for shaped text.
 #[derive(Default)]
 pub struct ShapeBuffer {
@@ -113,7 +116,8 @@ pub struct ShapeBuffer {
     /// Buffer for shape words.
     words: Vec<ShapeWord>,
 
-    /// Buffers for visual lines.
+    /// Buffers for visual lines: an empty one for those of the next line, and
+    /// at most [`SPARE_VISUAL_LINES`] cleared ones to use for them.
     visual_lines: Vec<VisualLine>,
     cached_visual_lines: Vec<VisualLine>,
 
@@ -2829,11 +2833,6 @@ impl ShapeLine {
         // let mut vl_range_of_spans = Vec::with_capacity(1);
         let mut visual_lines = mem::take(&mut scratch.visual_lines);
         let mut cached_visual_lines = mem::take(&mut scratch.cached_visual_lines);
-        cached_visual_lines.clear();
-        cached_visual_lines.extend(visual_lines.drain(..).map(|mut l| {
-            l.clear();
-            l
-        }));
 
         // Cache glyph sets in reverse order so they will ideally be reused in exactly the same lines.
         let mut cached_glyph_sets = mem::take(&mut scratch.glyph_sets);
@@ -3622,8 +3621,16 @@ impl ShapeLine {
         }
 
         // Restore the buffer to the scratch set to prevent reallocations.
+        //
+        // cagents: only as many as an ordinary line takes. All were kept, and
+        // cleared for each line after it, so one line wrapped into thousands
+        // slowed down every later one.
+        let spare = SPARE_VISUAL_LINES.saturating_sub(cached_visual_lines.len());
+        cached_visual_lines.extend(visual_lines.drain(..).take(spare).map(|mut line| {
+            line.clear();
+            line
+        }));
         scratch.visual_lines = visual_lines;
-        scratch.visual_lines.append(&mut cached_visual_lines);
         scratch.cached_visual_lines = cached_visual_lines;
         scratch.glyph_sets = cached_glyph_sets;
     }

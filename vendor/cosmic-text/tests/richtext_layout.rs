@@ -504,3 +504,32 @@ fn paragraphs_of_both_directions_share_a_line() {
         assert_eq!(runs, [rtl], "{text:?}");
     }
 }
+
+/// What one line needed to be laid out is kept for the next, and a long line
+/// needs a lot.
+#[test]
+fn a_very_long_line_leaves_the_next_as_it_would_be() {
+    let mut font_system = FontSystem::new();
+    let mut lay = |text: &str| {
+        let mut buffer = Buffer::new(&mut font_system, Metrics::new(14.0, 20.0));
+        let mut buffer = buffer.borrow_with(&mut font_system);
+        buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+        buffer.set_size(Some(200.0), None);
+        buffer
+            .layout_runs()
+            .map(|run| {
+                let glyphs = run.glyphs.iter();
+                glyphs
+                    .map(|glyph| (glyph.start, glyph.glyph_id, glyph.x))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let text = "A paragraph that takes a few lines of the width it is given here.";
+    let before = lay(text);
+    assert!(before.len() > 1, "{} lines", before.len());
+    let long = lay(&"words ".repeat(4_000));
+    assert!(long.len() > 500, "{} lines", long.len());
+    assert_eq!(lay(text), before);
+}

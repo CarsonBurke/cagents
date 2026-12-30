@@ -312,3 +312,12 @@ each fallback font, so a long word no installed font has stalled for minutes.
 `take_fallback_glyphs` walks both lists once, with the same result. Both changes
 are covered by `tests/contained_panics.rs` (`mise run test:contracts`). Remove
 each when upstream does the same.
+
+Spare visual lines are bounded
+
+Layout reuses the visual lines the last layout left behind. All that any line ever
+needed were kept, and each later line cleared all of them again: after a line of
+1 MB, other text laid out with the same `FontSystem` took 22 to 39% more
+instructions. At most 64 are kept now. `tests/richtext_layout.rs`
+a_very_long_line_leaves_the_next_as_it_would_be checks that the next line comes out
+the same. Remove this patch when upstream bounds them.
