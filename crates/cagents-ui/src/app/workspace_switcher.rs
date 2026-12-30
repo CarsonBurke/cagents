@@ -433,40 +433,116 @@ impl Cagents {
     /// order index the same destinations.
     fn build_workspace_switcher_rows(&self) -> Vec<Row> {
         let mut seen = HashSet::new();
-        sidebar::workspace_rows(&self.sidebar_model, &self.sidebar_state)
-            .into_iter()
-            .filter_map(|current| {
-                let action = SidebarAction::ActivateRow(Activation::open(current));
-                let destination = workspace_destination(&action)?;
-                if !seen.insert(destination) {
-                    return None;
-                }
-                let (name, place) = match current {
-                    Current::Project(project) => (
-                        project.name.clone(),
-                        display_path(project.folder()).into_owned(),
-                    ),
-                    Current::Worktree(project, worktree) => {
-                        (worktree.label().to_owned(), project.name.clone())
+        let mut rows = self.bot_switcher_rows();
+        rows.extend(
+            sidebar::workspace_rows(&self.sidebar_model, &self.sidebar_state)
+                .into_iter()
+                .filter_map(|current| {
+                    let action = SidebarAction::ActivateRow(Activation::open(current));
+                    let destination = workspace_destination(&action)?;
+                    if !seen.insert(destination) {
+                        return None;
                     }
-                    Current::Channel(project, channel) => (
-                        channel.title.clone(),
-                        self.channel_branch(channel.id).map_or_else(
-                            || project.name.clone(),
-                            |branch| format!("{} · {branch}", project.name),
+                    let (name, place) = match current {
+                        Current::Project(project) => (
+                            project.name.clone(),
+                            display_path(project.folder()).into_owned(),
                         ),
+                        Current::Worktree(project, worktree) => {
+                            (worktree.label().to_owned(), project.name.clone())
+                        }
+                        Current::Channel(project, channel) => (
+                            channel.title.clone(),
+                            self.channel_branch(channel.id).map_or_else(
+                                || project.name.clone(),
+                                |branch| format!("{} · {branch}", project.name),
+                            ),
+                        ),
+                        Current::Card(..) => return None,
+                    };
+                    Some(Row {
+                        destination,
+                        action,
+                        project: current.project().map(|project| project.id),
+                        name,
+                        place,
+                    })
+                }),
+        );
+        rows
+    }
+
+    /// What goes to the workspace the window was at before `here`, or else to
+    /// the first in the sidebar that is no bot's.
+    pub(super) fn workspace_before(
+        &self,
+        here: Option<WorkspaceDestination>,
+    ) -> Option<SidebarAction> {
+        let mut rows = self.build_workspace_switcher_rows();
+        rows.retain(|row| Some(row.destination) != here);
+        let recent = self.workspace_history.recent().iter();
+        let before = recent
+            .filter_map(|visited| rows.iter().find(|row| row.destination == *visited))
+            .next()
+            .or_else(|| {
+                rows.iter()
+                    .find(|row| self.destination_bot(row.destination).is_none())
+            })?;
+        Some(before.action.clone())
+    }
+
+    /// A row for each bot kept in the sidebar or gone to since the window
+    /// opened. The rest are a list of their own.
+    fn bot_switcher_rows(&self) -> Vec<Row> {
+        let visited: HashSet<_> = self
+            .workspace_history
+            .recent()
+            .iter()
+            .copied()
+            .chain(self.active_workspace_destination())
+            .collect();
+        self.sidebar_model
+            .bots
+            .iter()
+            .filter_map(|bot| {
+                let channel = self.bot_channel(bot.id);
+                let (destination, action) = match channel {
+                    Some(channel_id) => (
+                        WorkspaceDestination::Channel(channel_id),
+                        SidebarAction::OpenChannel { channel_id },
                     ),
-                    Current::Card(..) => return None,
+                    None => (
+                        WorkspaceDestination::Bot(bot.id),
+                        SidebarAction::OpenBot(bot.id),
+                    ),
                 };
-                Some(Row {
-                    destination,
-                    action,
-                    project: current.project().map(|project| project.id),
-                    name,
-                    place,
+                (bot.pinned || visited.contains(&destination)).then(|| {
+                    let project = channel
+                        .and_then(|id| self.durable.channels.iter().find(|row| row.id == id))
+                        .and_then(|channel| self.sidebar_model.project(channel.project_id));
+                    Row {
+                        destination,
+                        action,
+                        project: project.map(|project| project.id),
+                        name: bot.name.clone(),
+                        place: project.map_or_else(
+                            || "Bot".to_owned(),
+                            |project| format!("Bot · {}", project.name),
+                        ),
+                    }
                 })
             })
             .collect()
+    }
+
+    /// The bot whose place `destination` is.
+    fn destination_bot(&self, destination: WorkspaceDestination) -> Option<&sidebar::SidebarBot> {
+        let id = match destination {
+            WorkspaceDestination::Bot(id) => id,
+            WorkspaceDestination::Channel(channel) => self.channel_bot(channel)?,
+            _ => return None,
+        };
+        self.sidebar_model.bots.iter().find(|bot| bot.id == id)
     }
 
     /// The branch a channel works on: its pinned checkout first, else the
@@ -585,7 +661,15 @@ impl Cagents {
         }
         self.workspace_history
             .truncate_recent(WORKSPACE_HISTORY_LIMIT);
-        let history = self.workspace_history.recent().to_vec();
+        // A released version can't read a bot among them. The window itself
+        // remembers it until it closes.
+        let history: Vec<_> = self
+            .workspace_history
+            .recent()
+            .iter()
+            .copied()
+            .filter(|visited| !matches!(visited, WorkspaceDestination::Bot(_)))
+            .collect();
         if self.durable.workspace_history != history {
             Arc::make_mut(&mut self.durable).workspace_history = history;
         }
@@ -763,6 +847,31 @@ impl Cagents {
             return Panes {
                 destination: Some(destination),
                 focused: self.workspace.focused(),
+                channel: None,
+            };
+        }
+        if let Some(bot) = self.destination_bot(destination) {
+            let cards = self
+                .durable
+                .cards
+                .iter()
+                .filter(|card| card.existence.is_open())
+                .filter(|card| self.card_bot_place(card.id) == Some(bot.id));
+            let left_at = match destination {
+                WorkspaceDestination::Channel(id) => self
+                    .durable
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == id)
+                    .and_then(|channel| channel.focused),
+                _ => self
+                    .worktree_focus
+                    .get(&bot_place::BotPlace::Bot(bot.id).strip())
+                    .copied(),
+            };
+            return Panes {
+                destination: Some(destination),
+                focused: worktree_ui::scope_focus(cards, left_at),
                 channel: None,
             };
         }
@@ -990,7 +1099,7 @@ impl Cagents {
         let rows = crate::ui_controls::listbox::held_listbox(
             rows,
             crate::ui_controls::listbox::option_id("workspace-switcher.list"),
-            "Channels and worktrees",
+            "Bots, channels and worktrees",
             Some(row_id(selected)),
         );
         // Rows passing an edge fade into the panel. The rail stays clear of
@@ -1101,6 +1210,10 @@ impl Cagents {
         // every row at full strength, where the sidebar mutes the rows its
         // filter keeps only for what was read.
         let mark = match row.destination {
+            _ if self.destination_bot(row.destination).is_some() => {
+                sidebar::WorkspaceMark::Bot(&row.name)
+            }
+            WorkspaceDestination::Bot(_) => sidebar::WorkspaceMark::Bot(&row.name),
             WorkspaceDestination::Folder(_) => project.map_or(
                 sidebar::WorkspaceMark::Folder,
                 sidebar::WorkspaceMark::Project,
@@ -1173,6 +1286,9 @@ impl Cagents {
     /// it. Looked up through the row's project, for a view that asks once
     /// per row.
     fn destination_attention(&self, row: &Row) -> AttentionSummary {
+        if let Some(bot) = self.destination_bot(row.destination) {
+            return self.bot_places.news(bot.id);
+        }
         match (row.destination, row.project) {
             (WorkspaceDestination::Worktree(worktree), Some(project)) => {
                 self.sidebar_state.worktree_attention(project, worktree)

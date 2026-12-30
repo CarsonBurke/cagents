@@ -1699,7 +1699,7 @@ fn every_answer_carries_a_mark_and_stays_one_control() {
 }
 
 #[test]
-fn pending_request_title_is_live_in_the_conversation_only() {
+fn pending_request_title_is_live() {
     use iced::Size;
     use iced::advanced::{Layout, mouse};
 
@@ -1719,9 +1719,9 @@ fn pending_request_title_is_live_in_the_conversation_only() {
     };
     let renderer = crate::app::tests::headless_renderer();
     let answer_context = AnswerContext::fixture(TerminalId::new());
-    for (surface, live) in [
-        (RequestSurface::Transcript, Live::Polite),
-        (RequestSurface::Permissions, Live::Off),
+    for surface in [
+        RequestSurface::Transcript,
+        RequestSurface::TranscriptOverSubagent,
     ] {
         let mut view = RequestCard {
             available: false,
@@ -1736,7 +1736,7 @@ fn pending_request_title_is_live_in_the_conversation_only() {
         let title = a11y_nodes(&nodes)
             .find(|node| node.node().label() == Some(request.title.as_str()))
             .expect("the request title is exposed");
-        assert_eq!(title.node().live(), Some(live));
+        assert_eq!(title.node().live(), Some(Live::Polite));
     }
 }
 
@@ -2221,6 +2221,51 @@ fn a_chat_shown_again_catches_up_with_what_it_missed() {
         reader.handle.deliver_snapshot_for_test(next);
         reader.runtime_mut().refresh();
         assert_eq!(reader.runtime().scroll_memory.catching_up(), missed);
+    }
+}
+
+/// What a chat holds when it is shown isn't always what its reader saw last.
+/// One attached out of sight they have not seen at all, and one they left at
+/// its end may have read ahead to a long answer. Either rests at that answer,
+/// and goes on from there to what it missed.
+#[test]
+fn a_chat_that_holds_what_nobody_saw_yet_catches_up_too() {
+    for (attached, missed) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut reader = NativeReader::new(&[said("prompt", chat::Role::User, "Why?")]);
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        reader.runtime_mut().set_visible(false).unwrap();
+        if attached {
+            reader.runtime().scroll_memory.clear();
+        }
+        let long = "One line of a long answer.\n\n".repeat(80);
+        let mut next = (*reader.handle.snapshot()).clone();
+        next.generation += 1;
+        next.items
+            .push(Arc::new(said("answer", chat::Role::Assistant, long)));
+        reader.handle.deliver_snapshot_for_test(next.clone());
+
+        reader.runtime_mut().set_visible(true).unwrap();
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        let rest = reader.runtime().scroll_memory.resting();
+        assert_eq!(rest.expect("rests at its first line").message, "answer");
+        if !missed {
+            reader.handle.deliver_unchanged_for_test();
+            reader.runtime_mut().refresh();
+        }
+        next.generation += 1;
+        next.items
+            .push(Arc::new(said("reply", chat::Role::User, "And then?")));
+        reader.handle.deliver_snapshot_for_test(next);
+        reader.runtime_mut().refresh();
+        assert_eq!(
+            reader.runtime().scroll_memory.catching_up(),
+            missed,
+            "attached out of sight: {attached}"
+        );
     }
 }
 
@@ -9169,7 +9214,29 @@ fn a_permission_mode_for_the_next_turn_says_so_in_the_footer() {
         );
     }
 
+    // One that the turn goes on as if it had reads as in force.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    let modes = &mut snapshot.capabilities.permission_modes;
+    modes.push("bypassPermissions".into());
+    snapshot.next_permission_mode = Some("bypassPermissions".into());
+    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
+    let text = laid.footer_text.join(" | ");
+    assert!(
+        text.contains("YOLO") && !text.contains("Next turn"),
+        "{text}"
+    );
+    let names = laid.footer_names.join(" | ");
+    assert!(names.contains("next turn YOLO"), "{names}");
+
+    // A turn that never asks goes on without it.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.permission_mode = Some("dontAsk".into());
+    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
+    let text = laid.footer_text.join(" | ");
+    assert!(text.contains("Next turn: YOLO"), "{text}");
+
     // With no turn left to wait for, it is the one that counts.
+    Arc::make_mut(&mut runtime.snapshot).next_permission_mode = Some("default".into());
     Arc::make_mut(&mut runtime.snapshot).busy = false;
     let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
     let text = laid.footer_text.join(" | ");
@@ -9339,10 +9406,9 @@ fn a_read_only_codex_chat_offers_edits_where_the_footer_has_room() {
     assert!(!offered(&runtime), "Codex doesn't offer it here");
 }
 
-/// Codex takes no change during a turn, so the button is gone until it ends.
-/// Nothing else in the footer moves for that.
+/// It works during a turn as well, so nothing comes, goes or moves with one.
 #[test]
-fn a_turn_hides_allow_edits_and_moves_nothing() {
+fn a_turn_keeps_allow_edits_where_it_is() {
     let roles = [
         "chat-model-picker",
         "chat-permission-picker",
@@ -9354,13 +9420,34 @@ fn a_turn_hides_allow_edits_and_moves_nothing() {
             Arc::make_mut(&mut runtime.snapshot).busy = busy;
             lay_out(&runtime, width, Some(fixture_accounts()), &roles)
         };
-        let mut resting = laid(false);
+        let resting = laid(false);
         let turn = laid(true);
-        assert!(resting.controls.remove(ALLOW_EDITS_CONTROL).is_some());
+        assert!(turn.controls.contains_key(ALLOW_EDITS_CONTROL));
         assert_eq!(turn.controls, resting.controls, "at {width}");
         assert_eq!(turn.footer.height, resting.footer.height);
-        assert!(!turn.footer_names.iter().any(|name| name == "Allow edits"));
     }
+}
+
+/// Where the turn changes files already, the button would only take the mode
+/// picked for the next one back.
+#[test]
+fn a_turn_that_edits_is_offered_no_edits() {
+    let (mut runtime, _handle) = furnished_codex(Some("workspaceWrite"));
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.next_permission_mode = Some("readOnly".into());
+    let offered = |runtime: &Runtime| {
+        let laid = lay_out(
+            runtime,
+            900.0,
+            Some(fixture_accounts()),
+            &[ALLOW_EDITS_CONTROL],
+        );
+        laid.controls.contains_key(ALLOW_EDITS_CONTROL)
+    };
+    assert!(!offered(&runtime));
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("untrusted/read-only".into());
+    assert!(offered(&runtime));
 }
 
 /// A mode that nobody can name is said to be Codex's own, and only once that
@@ -9401,10 +9488,9 @@ fn permissions_codex_does_not_name_are_said_to_be_its_own() {
     assert_eq!(says(&runtime), (false, true));
 }
 
-/// One press asks for edits in this chat only.
-/// During a turn, which Codex takes no change in, a press sends nothing.
+/// One press asks for edits in this chat only, whether or not a turn runs.
 #[test]
-fn allow_edits_takes_one_press_and_only_between_turns() {
+fn allow_edits_takes_one_press_at_any_time() {
     use iced::{advanced::Layout, mouse};
     for busy in [false, true] {
         let (mut runtime, _handle) = furnished_codex(Some("readOnly"));
@@ -9434,8 +9520,7 @@ fn allow_edits_takes_one_press_and_only_between_turns() {
                 Message::ChatUi(Action::AllowEdits(target)) if *target == runtime.target
             )
         });
-        assert_eq!(asked, !busy);
-        assert!(!busy || messages.is_empty());
+        assert!(asked, "busy {busy}");
     }
 }
 
@@ -15533,7 +15618,10 @@ fn what_an_approval_would_remember_is_named_and_written_out() {
     );
     let answers = Answers::new();
     let answer_context = AnswerContext::fixture(TerminalId::new());
-    for surface in [RequestSurface::Transcript, RequestSurface::Permissions] {
+    for surface in [
+        RequestSurface::Transcript,
+        RequestSurface::TranscriptOverSubagent,
+    ] {
         let mut element = RequestCard {
             surface,
             ..RequestCard::new(

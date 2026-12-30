@@ -10,6 +10,7 @@
 //! The fold reads the workspace only through [`Inputs`], so the comparison
 //! cannot leave out anything it depends on.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::agent::Provider;
@@ -107,6 +108,34 @@ impl CardRef<'_> {
     }
 }
 
+/// Where the listed bots' own panes are. Their rows speak for those, so no
+/// project and no folder does.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct BotPlaces {
+    pub(super) bots: BTreeSet<uuid::Uuid>,
+    pub(super) channels: BTreeSet<ChannelId>,
+}
+
+impl BotPlaces {
+    fn cards(&self, durable: &WorkspaceState) -> BTreeSet<CardId> {
+        if self.channels.is_empty() {
+            return BTreeSet::new();
+        }
+        durable
+            .channels
+            .iter()
+            .filter(|channel| self.channels.contains(&channel.id))
+            .flat_map(|channel| channel.cards.iter().copied())
+            .collect()
+    }
+
+    /// Whether `folder` is a listed bot's own. Panes left by one that was
+    /// removed are listed by their folder, as any other's are.
+    fn has_folder(&self, folder: &Path) -> bool {
+        crate::automations::folder_bot(folder).is_some_and(|bot| self.bots.contains(&bot))
+    }
+}
+
 /// A card a channel holds: the channel's project and the channel.
 pub(super) type Member = (CardId, ProjectId, ChannelId);
 
@@ -120,30 +149,30 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
-    pub(super) fn read(durable: &WorkspaceState) -> Self {
+    pub(super) fn read(durable: &WorkspaceState, bots: &BotPlaces) -> Self {
         Self {
-            cards: open_cards(durable).map(CardRef::owned).collect(),
-            members: members(durable).collect(),
+            cards: open_cards(durable, bots).map(CardRef::owned).collect(),
+            members: members(durable, bots).collect(),
         }
     }
 
     /// Compare borrowed inputs on ordinary edits. Only a change in the order
     /// or membership of channels needs a scratch list.
-    pub(super) fn describes(&mut self, durable: &WorkspaceState) -> bool {
+    pub(super) fn describes(&mut self, durable: &WorkspaceState, bots: &BotPlaces) -> bool {
         if !self
             .cards
             .iter()
             .map(Card::borrowed)
-            .eq(open_cards(durable))
+            .eq(open_cards(durable, bots))
         {
             return false;
         }
-        if self.members.iter().copied().eq(members(durable)) {
+        if self.members.iter().copied().eq(members(durable, bots)) {
             return true;
         }
         // Filing reads the set of owners, independent of the navigation
         // order of either the channels or the cards they hold.
-        let current = members(durable).collect::<Vec<_>>();
+        let current = members(durable, bots).collect::<Vec<_>>();
         let mut sorted = current.clone();
         sorted.sort_unstable();
         self.members.sort_unstable();
@@ -155,11 +184,15 @@ impl Inputs {
     }
 }
 
-fn open_cards(durable: &WorkspaceState) -> impl Iterator<Item = CardRef<'_>> {
+fn open_cards<'a>(
+    durable: &'a WorkspaceState,
+    bots: &'a BotPlaces,
+) -> impl Iterator<Item = CardRef<'a>> {
+    let theirs = bots.cards(durable);
     durable
         .cards
         .iter()
-        .filter(|card| card.existence.is_open())
+        .filter(move |card| card.existence.is_open() && !theirs.contains(&card.id))
         .map(|card| {
             let (conversation, pane, started_in) = match &card.kind {
                 CardKind::Chat(session) => (
@@ -192,10 +225,20 @@ fn open_cards(durable: &WorkspaceState) -> impl Iterator<Item = CardRef<'_>> {
                 started_in: started_in.filter(|_| scope.is_none()),
             }
         })
+        .filter(|card| {
+            !card
+                .scope
+                .or(card.started_in)
+                .is_some_and(|folder| bots.has_folder(folder))
+        })
 }
 
-fn members(durable: &WorkspaceState) -> impl Iterator<Item = Member> + '_ {
-    durable.channels.iter().flat_map(|channel| {
+fn members<'a>(
+    durable: &'a WorkspaceState,
+    bots: &'a BotPlaces,
+) -> impl Iterator<Item = Member> + 'a {
+    let listed = |channel: &&crate::model::ProjectChannel| !bots.channels.contains(&channel.id);
+    durable.channels.iter().filter(listed).flat_map(|channel| {
         channel
             .cards
             .iter()

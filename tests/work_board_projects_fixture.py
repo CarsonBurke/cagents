@@ -107,23 +107,34 @@ class WorkBoardProjects(unittest.TestCase):
             "author": {"login": "fixture"}, "headRepositoryOwner": {"login": "octo-org"},
             "headRepository": {"name": name}} for number in range(1, 13)]))
         search = f"repo:octo-org/{name} is:pr author:@me sort:updated-desc"
-        first = self.gh(project, "api", "graphql", "--hostname", "github.com",
-                        "-f", "query=query CagentsAuthoredPullRequests{viewer{login}}",
-                        "-f", f"open={search} is:open", "-f", f"all={search}",
-                        "-F", "openLimit=10", "-F", "allLimit=100")
-        data = json.loads(first.stdout)["data"]
-        self.assertEqual(data["viewer"]["login"], "fixture")
-        self.assertEqual(len(data["all"]["nodes"]), 12)
-        self.assertEqual([node["number"] for node in data["open"]["nodes"]], list(range(12, 2, -1)))
-        self.assertEqual(data["open"]["pageInfo"], {"hasNextPage": True, "endCursor": "10"})
-        rest = self.gh(project, "api", "graphql", "--hostname", "github.com",
-                       "-f", "query=query CagentsAuthoredOpenPullRequests{viewer{login} open}",
-                       "-f", f"open={search} is:open", "-F", "openLimit=10", "-f", "openCursor=10")
-        data = json.loads(rest.stdout)["data"]
-        self.assertEqual(set(data), {"open", "viewer"})
-        self.assertEqual(data["viewer"]["login"], "fixture")
-        self.assertEqual([node["number"] for node in data["open"]["nodes"]], [2, 1])
-        self.assertFalse(data["open"]["pageInfo"]["hasNextPage"])
+        (self.config / "fixture-forge-trace").touch()
+        log = self.config / "fixture-forge-requests.tsv"
+        for initial, further in (
+            ("CagentsAuthoredPullRequests", "CagentsAuthoredOpenPullRequests"),
+            ("CagentsAuthoredSummaries", "CagentsAuthoredSummariesPage"),
+        ):
+            log.write_text("")
+            first = self.gh(project, "api", "graphql", "--hostname", "github.com",
+                            "-f", "query=query " + initial + "{viewer{login}}",
+                            "-f", f"open={search} is:open", "-f", f"all={search}",
+                            "-F", "openLimit=10", "-F", "allLimit=100")
+            data = json.loads(first.stdout)["data"]
+            self.assertEqual(data["viewer"]["login"], "fixture")
+            self.assertEqual(len(data["all"]["nodes"]), 12)
+            self.assertEqual([node["number"] for node in data["open"]["nodes"]], list(range(12, 2, -1)))
+            self.assertEqual(data["open"]["pageInfo"], {"hasNextPage": True, "endCursor": "10"})
+            rest = self.gh(project, "api", "graphql", "--hostname", "github.com",
+                           "-f", "query=query " + further + "{viewer{login} open}",
+                           "-f", f"open={search} is:open", "-F", "openLimit=10", "-f", "openCursor=10")
+            data = json.loads(rest.stdout)["data"]
+            self.assertEqual(set(data), {"open", "viewer"})
+            self.assertEqual(data["viewer"]["login"], "fixture")
+            self.assertEqual([node["number"] for node in data["open"]["nodes"]], [2, 1])
+            self.assertFalse(data["open"]["pageInfo"]["hasNextPage"])
+            self.assertEqual([line.split("\t", 2)[2] for line in log.read_text().splitlines()], [
+                f"api graphql {initial} repository=octo-org/{name}",
+                f"api graphql {further} repository=octo-org/{name} cursor=10",
+            ])
 
     def test_a_spent_graphql_quota_fails_as_github_s_and_leaves_rest(self):
         project = Path(json.loads(self.helper().stdout)["projects"][0])

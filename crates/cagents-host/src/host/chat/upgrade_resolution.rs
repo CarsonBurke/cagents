@@ -223,7 +223,7 @@ fn open_finished_run(host: &SharedHost, source: &Session) -> Result<bool, Protoc
             .unwrap_or_else(|p| p.into_inner())
             .stopped_automation_history(source)
             .map_err(retryable_unavailable)?;
-        if !finished {
+        if finished.is_none() {
             return Ok(false);
         }
         // What refused it may have passed since, so any failure that can pass

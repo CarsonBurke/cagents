@@ -42,7 +42,6 @@ use super::{
     translate::{self, Mirror},
 };
 use cagents::{
-    agent::Provider,
     chat::{
         self,
         find::Earlier,
@@ -525,7 +524,6 @@ struct Connection {
 /// What a watch holds of its conversation between daemon messages.
 struct Followed {
     session: String,
-    provider: Provider,
     snapshot: chat::Snapshot,
     mirror: Mirror,
     detail: details::Scope,
@@ -569,7 +567,6 @@ impl Connection {
         };
         let mut followed = Followed {
             session: self.chat_id.to_string(),
-            provider,
             snapshot,
             detail: details::Scope::new(self.detail.clone(), place.directory.clone()),
             mirror: Mirror::new(provider, place, self.detail.files),
@@ -1044,14 +1041,13 @@ impl Connection {
             followed.changed = true;
             return Ok(());
         }
-        let admitted =
-            admissible(&followed.snapshot, followed.provider, command).and_then(|command| {
-                let resumed = translate::parked(&followed.snapshot) && command.resumes_parked();
-                if resumed {
-                    self.reopen(followed, true)?;
-                }
-                Ok((command, resumed))
-            });
+        let admitted = admissible(&followed.snapshot, command).and_then(|command| {
+            let resumed = translate::parked(&followed.snapshot) && command.resumes_parked();
+            if resumed {
+                self.reopen(followed, true)?;
+            }
+            Ok((command, resumed))
+        });
         let command = match admitted {
             Ok((command, resumed)) => {
                 if resumed && let Err(end) = self.ask_again(followed, None) {
@@ -1894,7 +1890,6 @@ fn stopped_during_attach() -> api::Error {
 /// thing from either.
 pub(super) fn admissible(
     snapshot: &chat::Snapshot,
-    provider: Provider,
     command: chat::Command,
 ) -> Result<chat::Command, api::Error> {
     use chat::Command;
@@ -2001,12 +1996,6 @@ pub(super) fn admissible(
                     api::ErrorCode::BadRequest,
                     "This chat doesn't offer those permissions.",
                 ));
-            }
-            if snapshot.busy
-                && let Some(refusal) =
-                    chat::permission_mode::turn_refusal(provider, &mode, snapshot)
-            {
-                return refuse(&refusal);
             }
             Ok(Command::SetPermissionMode { mode })
         }

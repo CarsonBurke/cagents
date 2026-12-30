@@ -70,6 +70,16 @@ fn drafts(app: &Cagents) -> Vec<&Runtime> {
         .collect()
 }
 
+/// The folder's name is the bot's number, which means nothing to a person.
+#[test]
+fn a_new_chat_in_a_bots_own_folder_says_it_has_no_project() {
+    let mut app = new_chat().app;
+    let folder = crate::automations::bot_workspace_dir(Path::new("/data"), uuid::Uuid::now_v7());
+    let card = draft_chat_in(&mut app, Provider::Codex, &folder);
+    let scope = app.new_chat_scope(chat_runtime(&app, card)).unwrap();
+    assert_eq!(scope.project.as_deref(), Some("No project"));
+}
+
 /// Marks the chat's project as still to be chosen, as a chat received for a
 /// project that isn't here is.
 fn leave_project_unchosen(app: &mut Cagents, card: CardId) {

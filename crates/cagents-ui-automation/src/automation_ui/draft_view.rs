@@ -544,7 +544,7 @@ fn seconds_row<'a>(
     )
 }
 
-const CHANGED_ELSEWHERE: &str = "This automation was changed elsewhere since you opened it. Save again to replace those changes with yours, or leave without saving to see them.";
+const CHANGED_ELSEWHERE: &str = "This bot was changed elsewhere since you opened it. Save again to replace those changes with yours, or leave without saving to see them.";
 
 /// Whether the cursor stands right after a word, a sentence or another
 /// placeholder.

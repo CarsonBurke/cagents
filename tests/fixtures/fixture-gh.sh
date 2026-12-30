@@ -1011,7 +1011,9 @@ api() {
         [ -z "$search_all" ] || first=true
         counted=false
         case $query in *CagentsAuthoredSummaries*) counted=true ;; esac
-        if "$counted"; then
+        if "$counted" && ! "$first"; then
+            trace "api graphql CagentsAuthoredSummariesPage repository=$slug cursor=$open_cursor"
+        elif "$counted"; then
             trace "api graphql CagentsAuthoredSummaries repository=$slug"
         elif "$first"; then
             trace "api graphql CagentsAuthoredPullRequests repository=$slug"

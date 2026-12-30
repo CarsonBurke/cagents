@@ -2007,6 +2007,23 @@ impl Cagents {
         })
     }
 
+    /// Puts away the chat of an earlier run, which its bot's place showed by
+    /// itself, unless the person is reading it or wrote in it.
+    pub(in crate::app) fn put_away_bot_chat(&mut self, id: CardId) {
+        let open = self
+            .card_state(id)
+            .is_some_and(|card| card.existence.is_open());
+        if !open
+            || self.holds_automation_pane(id)
+            || self.reopen_pending(id)
+            || self.shared_chat_has_local_work(id)
+        {
+            return;
+        }
+        self.detach_automation_pane(id);
+        self.remove_detached_from_strip();
+    }
+
     /// Passive removal detaches surfaces; it never calls a host close request.
     /// The pane leaves the strip later, in one edit with everything else the
     /// projection changes there: see `SharedViews::strip_detached`.

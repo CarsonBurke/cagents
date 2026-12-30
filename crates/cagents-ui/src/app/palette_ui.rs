@@ -297,6 +297,7 @@ enum EntryIdentity {
     CloseOtherPanes(CardId),
     ForkChat(CardId),
     PullRequests(ProjectId),
+    Bot(uuid::Uuid),
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
     PickSlotPane(slots::Pick),
@@ -339,6 +340,7 @@ impl EntryIdentity {
             Message::ChatUi(chat_ui::Action::BranchPicker(target, true)) => {
                 Self::ForkChat(target.card)
             }
+            Message::Sidebar(SidebarAction::OpenBot(id)) => Self::Bot(*id),
             Message::Sidebar(SidebarAction::BrowsePullRequests { project_id }) => {
                 Self::PullRequests(*project_id)
             }
@@ -398,6 +400,7 @@ impl EntryIdentity {
                 Self::PullRequests(expected),
                 Message::Sidebar(SidebarAction::BrowsePullRequests { project_id }),
             ) => expected == project_id,
+            (Self::Bot(expected), Message::Sidebar(SidebarAction::OpenBot(id))) => expected == id,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
             }
@@ -508,11 +511,12 @@ const MOVE_PANE_PREFIX: &str = "move pane to channel: ";
 
 /// The kind prefixes stripped from palette labels when indexing their names,
 /// paired with their lowercased forms.
-const LABEL_PREFIXES: [(&str, &str); 5] = [
+const LABEL_PREFIXES: [(&str, &str); 6] = [
     ("Focus pane: ", "focus pane: "),
     ("Open project: ", "open project: "),
     ("Open worktree: ", "open worktree: "),
     ("Open channel: ", "open channel: "),
+    ("Open bot: ", "open bot: "),
     ("Settings: ", "settings: "),
 ];
 
@@ -790,11 +794,12 @@ fn score_prepared(
 /// because it names the destination page, and `"Move pane to channel: "` stays
 /// visible outside the move picker so moving a pane never looks identical to
 /// opening a channel.
-const VISUAL_STRIPPED_PREFIXES: [&str; 4] = [
+const VISUAL_STRIPPED_PREFIXES: [&str; 5] = [
     "Focus pane: ",
     "Open project: ",
     "Open worktree: ",
     "Open channel: ",
+    "Open bot: ",
 ];
 
 /// Strips the redundant visual prefix (if any) from `label` for rendering,
@@ -2805,6 +2810,13 @@ impl Cagents {
         }
         let open =
             |current| Message::Sidebar(SidebarAction::ActivateRow(Activation::open(current)));
+        entries.extend(self.sidebar_model.bots.iter().map(|bot| {
+            (
+                format!("Open bot: {}", bot.name),
+                String::new().into(),
+                Message::Sidebar(SidebarAction::OpenBot(bot.id)),
+            )
+        }));
         for project in &self.sidebar_model.projects {
             if project.kind == ProjectKind::Folder {
                 entries.push((
@@ -3542,6 +3554,7 @@ impl Cagents {
             Message::ChromeUi(chrome_ui::Action::CopyPath(_)) => Icon::CopyPath,
             Message::ChromeUi(chrome_ui::Action::CloseOthers(_)) => Icon::Close,
             Message::ChatUi(chat_ui::Action::BranchPicker(..)) => Icon::Branch,
+            Message::Sidebar(SidebarAction::OpenBot(_)) => Icon::Agent,
             Message::Sidebar(SidebarAction::BrowsePullRequests { .. }) => Icon::PullRequest,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
@@ -3698,7 +3711,11 @@ impl Cagents {
         let elsewhere = saved_scope != scope
             && matches!(
                 saved_scope,
-                Some(WorkspaceDestination::Worktree(_) | WorkspaceDestination::Folder(_))
+                Some(
+                    WorkspaceDestination::Worktree(_)
+                        | WorkspaceDestination::Folder(_)
+                        | WorkspaceDestination::Bot(_)
+                )
             );
         if let Some(entry) = self.kept_chat_entry(id)
             && (elsewhere || self.kept_chat_lost_checkout(&entry))
@@ -3754,6 +3771,11 @@ impl Cagents {
                     None => return Task::none(),
                 }
             }
+            Some(WorkspaceDestination::Bot(id)) => (
+                None,
+                self.show_bot_place(bot_place::BotPlace::Bot(id)),
+                None,
+            ),
             None => (None, Task::none(), None),
         };
         self.recently_closed.remove(index);
@@ -3800,6 +3822,7 @@ impl Cagents {
     /// while it shows.
     fn reopens_from_anywhere(&self, destination: Option<WorkspaceDestination>) -> bool {
         destination == self.active_workspace_destination()
+            || matches!(destination, Some(WorkspaceDestination::Bot(_)))
             || matches!(destination, Some(WorkspaceDestination::Channel(id))
             if !matches!(
                 self.closed_channel_home(id),

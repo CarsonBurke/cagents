@@ -446,6 +446,7 @@ pub(super) fn pending_activity_before_disconnect(
     card_activity: Option<crate::agent::Activity>,
 ) -> Option<ActivityState> {
     if runtime.is_visible()
+        && !runtime.is_behind()
         && let Some(request) = crate::chat::leading_request(runtime.snapshot_requests())
     {
         return Some(request.wait());
@@ -505,7 +506,22 @@ impl Cagents {
     /// row leads to come last.
     fn cards_in_sidebar_order(&self) -> Vec<CardId> {
         use crate::sidebar::SelectionRow;
-        let mut order = Vec::new();
+        // The bots stand over the projects.
+        let mut theirs: HashMap<_, Vec<_>> = HashMap::new();
+        if !self.sidebar_model.bots.is_empty() {
+            for card in &self.durable.cards {
+                if let Some(bot) = self.card_bot_place(card.id) {
+                    theirs.entry(bot).or_default().push(card.id);
+                }
+            }
+        }
+        let mut order: Vec<_> = self
+            .sidebar_model
+            .bots
+            .iter()
+            .filter_map(|bot| theirs.remove(&bot.id))
+            .flatten()
+            .collect();
         for project in &self.sidebar_model.projects {
             for row in crate::sidebar::rows_in_sidebar_order(project, &self.sidebar_state) {
                 match row {
@@ -750,17 +766,12 @@ impl Cagents {
             let connected = runtime.is_some_and(runtime_is_connected);
             if connected {
                 any_connected = true;
-                // Only a visible connected runtime with a resident snapshot
-                // actively receives ServerMessage::ChatChanged updates. Hidden
-                // runtimes (warm or cold) keep a frozen snapshot while relying
-                // on Wake::Activity, so they must never override or ghost-pin
-                // live activity.
-                if let Some(runtime) = runtime
-                    && runtime.is_visible()
-                    && let Some((resident, _)) = runtime
-                        .handle()
-                        .and_then(|handle| handle.resident_snapshot_with_clock())
-                {
+                // Only a chat on screen actively receives
+                // ServerMessage::ChatChanged updates. Hidden runtimes (warm or
+                // cold), and one shown again until it has read what it missed,
+                // hold a frozen snapshot while relying on Wake::Activity, so
+                // they must never override or ghost-pin live activity.
+                if let Some(resident) = runtime.and_then(Runtime::live_snapshot) {
                     any_hydrated_visible = true;
                     let replace = latest_hydrated_snapshot.as_ref().is_none_or(|existing| {
                         resident.generation > existing.generation
@@ -789,6 +800,7 @@ impl Cagents {
                 // or transport-dropped just before Wake::Disconnected runs).
                 if let Some(runtime) = runtime
                     && runtime.is_visible()
+                    && !runtime.is_behind()
                     && let Some(leading) = crate::chat::leading_request(runtime.snapshot_requests())
                 {
                     let activity = leading.wait();
@@ -1770,6 +1782,50 @@ mod tests {
         );
         assert!(app.decision_inbox.uncounted.is_empty());
         assert!(!app.decision_inbox_outdated_by(working, working_session));
+    }
+
+    /// Shown again, such a chat has its page at once and holds that request
+    /// until it is told what it missed. Nobody has to answer it meanwhile, nor
+    /// where its connection ends before it is told.
+    #[test]
+    fn a_chat_answered_elsewhere_asks_for_nothing_when_it_is_shown_again() {
+        for lost in [false, true] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let (asking, target, session) = add_live_chat(&mut app, "asking");
+            show_chat(&mut app, asking, true);
+            let request = sample_request(RequestKind::Approval, "first", "Run", "cargo test");
+            publish_requests(&mut app, asking, vec![request]);
+            show_chat(&mut app, asking, false);
+            report_activity(&mut app, asking, ActivityState::Idle);
+
+            show_chat(&mut app, asking, true);
+            app.sync_decision_inbox_for(asking, session);
+            let runtime = app.chat_runtime(target).unwrap();
+            assert_eq!(runtime.snapshot_requests().len(), 1, "it is on its page");
+            assert!(!runtime.is_hydrated_live());
+            assert_eq!(app.sidebar_state.decisions().pending, 0);
+            assert_eq!(app.decision_queue().pending_count(), 0);
+
+            if lost {
+                let handle = runtime.handle().cloned().unwrap();
+                handle.disconnect_for_test();
+                let pending = pending_activity_before_disconnect(
+                    app.chat_runtime(target).unwrap(),
+                    app.sidebar_state.card_activity(asking),
+                );
+                assert_eq!(pending, None);
+                app.sync_decision_inbox_summary();
+                assert_eq!(app.sidebar_state.decisions().needs_refresh, 0);
+                continue;
+            }
+            publish_requests(&mut app, asking, Vec::new());
+            assert!(app.chat_runtime(target).unwrap().is_hydrated_live());
+            assert_eq!(app.sidebar_state.decisions().pending, 0);
+            // From here on it says so itself, ahead of its mark.
+            let request = sample_request(RequestKind::Approval, "second", "Run", "cargo run");
+            publish_requests(&mut app, asking, vec![request]);
+            assert_eq!(app.sidebar_state.decisions().pending, 1);
+        }
     }
 
     /// A chat that waits for something other than a decision, or failed,

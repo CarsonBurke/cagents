@@ -1629,6 +1629,13 @@ impl Snapshot {
             .as_deref()
             .or(self.permission_mode.as_deref())
     }
+
+    /// Whether an agent that the conversation started runs, as far as is known.
+    pub fn a_subagent_runs(&self) -> bool {
+        self.subagents
+            .iter()
+            .any(|agent| agent.status == ToolStatus::Running)
+    }
 }
 
 impl Serialize for Snapshot {

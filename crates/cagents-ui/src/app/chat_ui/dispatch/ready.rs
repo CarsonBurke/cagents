@@ -585,17 +585,8 @@ impl Cagents {
                             }
                         }
                     }
-                    // Request generations belong to the old handle. A
-                    // restarted daemon can begin again at generation 1.
-                    runtime.page_request = None;
+                    runtime.forget_history_requests();
                     runtime.deferred_page = None;
-                    runtime.earlier_page_failed = None;
-                    // A seek the old handle took may never have
-                    // reached the daemon, so the same one is sent
-                    // again rather than awaited.
-                    runtime.sought = None;
-                    runtime.earlier_asked = None;
-                    runtime.later_asked = None;
                     runtime.error = None;
                     runtime.capacity_refusal = None;
                     runtime.missing_cli_failure = None;
@@ -611,10 +602,7 @@ impl Cagents {
                     runtime.kept_place = kept_place;
                     runtime.resume_source_pinned = false;
                     runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
-                    runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
-                    runtime.show(visible);
-                    // It may have asked since it was attached.
-                    runtime.follow_waiting(activity.state);
+                    runtime.show_attached(visible, activity.state);
                     runtime.go_on_returning(asked_back, &snapshot);
                     // Show the new connection's state at once, as a
                     // new runtime does, rather than the ended one's
@@ -649,10 +637,7 @@ impl Cagents {
                             .mark_unconfirmed_lost_before_restart(current.as_ref(), false);
                     }
                     runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
-                    runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
-                    runtime.show(visible);
-                    // It may have asked since it was attached.
-                    runtime.follow_waiting(activity.state);
+                    runtime.show_attached(visible, activity.state);
                     // The same daemon still hosts the provider that
                     // held the saved queue, and lists what it holds.
                     // It may have let go of what was asked back.
@@ -697,6 +682,7 @@ impl Cagents {
                 let mut draft_echo_settled = false;
                 let mut accepted_changed = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                    runtime.settle_opening();
                     draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
                     accepted_changed = runtime.commands.take_accepted_changed();
                     if stopped_in_place || offered_again {
@@ -789,6 +775,7 @@ impl Cagents {
                     _ => activity,
                 };
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
+                self.trim_warm_chats();
                 // The client may have cached a limit or agent addresses
                 // before it attached, or their wakes were discarded while
                 // startup was pending. Read both from the installed handle

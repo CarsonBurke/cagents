@@ -208,6 +208,8 @@ pub enum Action {
     ReopenKept(CardId),
     /// Go to the page of Settings a notice speaks of.
     OpenSettings(SettingsCategory),
+    /// Open the page of the bot a notice is about.
+    OpenBotPage(uuid::Uuid),
 }
 
 /// What the row says.
@@ -347,6 +349,13 @@ impl Cagents {
                     self.chrome_ui.close();
                 }
                 return self.reopen_closed_pane(card);
+            }
+            Action::OpenBotPage(bot) => {
+                if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
+                    self.chrome_ui.close();
+                }
+                self.resolve_notice(NoticeKey::BotRunMissed(bot));
+                return self.open_automation(bot);
             }
             Action::OpenSettings(page) => {
                 if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
@@ -547,6 +556,12 @@ impl Cagents {
                     Message::NoticeRow(Action::ReopenKept(*card)),
                 )]
             }
+            Some(NoticeKey::BotRunMissed(bot)) => vec![NoticeAction::new(
+                "See why",
+                "Open the bot's page, which says why the run never began",
+                chrome_ui::notice_why_missed_id(entry.id),
+                Message::NoticeRow(Action::OpenBotPage(*bot)),
+            )],
             Some(NoticeKey::WorktreeRestore(offer)) => self
                 .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))
                 .into_iter()

@@ -507,7 +507,7 @@ impl Cagents {
     pub(super) fn import_bots(&mut self) -> Task<Message> {
         // Its page says how that goes.
         if self.automation_ui.importing() {
-            return self.open_utility_card(CardKind::Automations);
+            return self.open_bots_page(super::bot_place::BotPlace::Shared);
         }
         self.update_automation_ui(crate::automation_ui::Action::PickImport)
     }
@@ -534,9 +534,11 @@ impl Cagents {
         match result {
             Ok(None) => Task::none(),
             Ok(Some(read)) => {
-                let open = self.open_automations();
+                // What it holds is no one bot's, and opens apart from them.
                 self.automation_ui
                     .review_import(read.found, read.places, &read.taken);
+                self.come_to_make();
+                let open = self.open_automations();
                 self.resolve_notice(NoticeKey::BotFile);
                 if self.modal_is_open() {
                     return open;

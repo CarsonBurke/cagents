@@ -1355,6 +1355,41 @@ fn a_permission_mode_chosen_during_a_turn_shows_at_once() {
     assert_eq!(modes[1], usual[1]);
     assert_eq!(mirror.update("s", &held, false), None);
 
+    // No mode stands for a turn that was given access, nor for a subagent that
+    // keeps it after the turn. The app shows the description as it is.
+    let mut given = held.clone();
+    given.permission_mode = None;
+    let told = mirror.update("s", &given, false).unwrap();
+    assert_eq!(told.state.permission_mode.as_deref(), Some("readOnly"));
+    let modes = told.catalog.unwrap().permission_modes;
+    assert_eq!(modes[0], usual[0]);
+    assert_eq!(
+        modes[1].description,
+        "Work already given access keeps it until it ends."
+    );
+    given.busy = false;
+    assert_eq!(catalog(&given, provider).permission_modes, usual);
+    given.subagents = vec![chat::Subagent {
+        id: "child".into(),
+        kind: "agent".into(),
+        description: String::new(),
+        status: chat::ToolStatus::Running,
+        model: None,
+        waiting: false,
+        detail: String::new(),
+        background: true,
+        items: Vec::new(),
+    }];
+    assert_eq!(catalog(&given, provider).permission_modes, modes);
+    mirror.update("s", &held, false).unwrap();
+
+    // What a turn that asks is asked about goes by YOLO at once.
+    let mut asks = held.clone();
+    asks.permission_mode = Some("readOnly".into());
+    asks.next_permission_mode = Some("yolo".into());
+    let catalog = catalog(&asks, provider);
+    assert_eq!(catalog.permission_modes, usual);
+
     held.busy = false;
     held.permission_mode = held.next_permission_mode.take();
     let ended = mirror.update("s", &held, false).unwrap();

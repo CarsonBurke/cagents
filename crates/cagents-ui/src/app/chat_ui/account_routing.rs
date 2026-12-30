@@ -667,7 +667,7 @@ impl Cagents {
         let runtime = self.chat_runtime_mut(target)?;
         runtime.picker_focus = place;
         let task = if runtime.permission_picker {
-            // Approvals and blocks can leave the modes and the default below
+            // Blocks can leave the modes and the default below
             // the fold.
             crate::ui_controls::focus_and_reveal(
                 control,

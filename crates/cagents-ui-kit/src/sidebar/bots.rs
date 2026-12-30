@@ -56,7 +56,6 @@ pub(super) fn bot_initials(name: &str) -> String {
 pub fn bot_chip<'a, Message: 'a>(name: &str, size: f32, muted: bool) -> Element<'a, Message> {
     let (_, color) = project_identity(name);
     let initials = bot_initials(name);
-    let opacity = if muted { 0.5 } else { 1.0 };
     let text_size = if size >= 20.0 {
         design::text_caption()
     } else {
@@ -70,10 +69,16 @@ pub fn bot_chip<'a, Message: 'a>(name: &str, size: f32, muted: bool) -> Element<
     )
     .center_x(Length::Fixed(size))
     .center_y(Length::Fixed(size))
-    .class(theme::Container::custom(move |_| {
+    .class(theme::Container::custom(move |theme| {
+        let (fill, ink) = match (muted, theme.cosmic().is_dark) {
+            (false, _) => (color, Color::WHITE),
+            (true, true) => (color.scale_alpha(0.5), Color::WHITE.scale_alpha(0.7)),
+            // White fades into a pale fill, and its own dark color doesn't.
+            (true, false) => (color.scale_alpha(0.15), color),
+        };
         widget::container::Style {
-            background: Some(Background::Color(color.scale_alpha(opacity))),
-            text_color: Some(Color::WHITE.scale_alpha(if muted { 0.7 } else { 1.0 })),
+            background: Some(Background::Color(fill)),
+            text_color: Some(ink),
             border: Border {
                 radius: (size / 2.0).into(),
                 ..Default::default()
@@ -172,7 +177,7 @@ pub(super) fn bot_rail_badges(bot: &SidebarBot) -> rail::Badges {
         (_, Some(warning)) if warning.failed => Some(rail::News::Agent(AttentionState::Failed)),
         (_, Some(_)) => Some(rail::News::Warning),
         // As in a chat's row, work under way comes before what is new.
-        _ => bot.marked_for_notice().then_some(rail::News::Unread),
+        _ => (bot.marked_for_notice() || bot.unread && !bot.working).then_some(rail::News::Unread),
     };
     let activity = bot.working.then_some(rail::Activity::Agent);
     rail::Badges { news, activity }
@@ -250,6 +255,11 @@ fn bot_tooltip(bot: &SidebarBot) -> String {
     if bot.working {
         parts.push("Running");
     }
+    // The facts tell of its last run, and a chat may ask something after that.
+    let waits = crate::automations::FiringState::Waiting.label();
+    if bot.end == Some(End::WaitsForInput) && !bot.facts.contains(waits) {
+        parts.push(waits);
+    }
     parts.extend(
         bot.warning
             .as_ref()
@@ -260,6 +270,9 @@ fn bot_tooltip(bot: &SidebarBot) -> String {
     // Beside a warning it says the same again, or what can wait until that is
     // dealt with.
     parts.extend(bot.notice.as_deref().filter(|_| bot.warning.is_none()));
+    if bot.unread && bot_rail_badges(bot).news == Some(rail::News::Unread) {
+        parts.push("Unread");
+    }
     parts.join(" · ")
 }
 
@@ -418,6 +431,12 @@ pub fn bots_more_focus_id() -> Id {
     stable_id("bots.more")
 }
 
+/// Whether a bot has a row over the projects: a pinned one, and the one the
+/// person is with, so that where they are is always marked.
+fn stands_over_projects(bot: &SidebarBot) -> bool {
+    bot.pinned || bot.selected
+}
+
 /// The Bots section rendered above Projects in the normal sidebar (expanded or
 /// compact rail).
 pub(super) fn section(
@@ -439,14 +458,14 @@ pub(super) fn section(
             } else if attention_mode {
                 bot.needs_attention()
             } else {
-                bot.pinned
+                stands_over_projects(bot)
             }
         })
         .collect();
 
-    let unpinned = || bots.iter().filter(|bot| !bot.pinned);
-    let unpinned_count = unpinned().count();
-    let unpinned_news = most_pressing(unpinned());
+    let unlisted = || bots.iter().filter(|bot| !stands_over_projects(bot));
+    let unlisted_count = unlisted().count();
+    let unlisted_news = most_pressing(unlisted());
     let only_noticed = told_by_no_row(bots, automation_attention);
 
     // When filtering by Attention or searching with no matching bots, don't
@@ -455,23 +474,29 @@ pub(super) fn section(
         return None;
     }
 
+    let collapsed = nav.bots_collapsed && !attention_mode && !searching;
+    // Where the person is is marked on the bot's row; without one in view, or
+    // on what concerns every bot, it is marked on what the rows are under.
+    let here =
+        nav.among_bots && ((collapsed && !compact) || listed.iter().all(|bot| !bot.selected));
+
     if compact {
         let mut cells: Vec<Element<'static, SidebarAction>> = Vec::with_capacity(listed.len() + 1);
         for bot in &listed {
             cells.push(bot_row(bot, "", true, modal_open));
         }
         if !attention_mode {
-            // The cells above say what the pinned ones need.
-            let attention = marked(unpinned()) + only_noticed;
+            // The cells above say what their own bots need.
+            let attention = marked(unlisted()) + only_noticed;
             let label = if attention > 0 {
                 bots_heading_label(attention)
-            } else if unpinned_count > 0 {
-                format!("All bots ({unpinned_count} more)")
+            } else if unlisted_count > 0 {
+                format!("All bots ({unlisted_count} more)")
             } else {
                 "Bots".to_owned()
             };
             let badges = rail::Badges {
-                news: unpinned_news
+                news: unlisted_news
                     .or_else(|| heading_news(bots, &[], false, automation_attention)),
                 activity: None,
             };
@@ -479,7 +504,7 @@ pub(super) fn section(
             let more = grid
                 .control(
                     grid.rail(Icon::More.handle().icon().size(rail::CHILD_GLYPH), badges),
-                    false,
+                    here,
                 )
                 .id(bots_more_focus_id())
                 .name(label.clone())
@@ -495,7 +520,6 @@ pub(super) fn section(
         ));
     }
 
-    let collapsed = nav.bots_collapsed && !attention_mode && !searching;
     let heading_name = bots_heading_label(marked(bots.iter()) + only_noticed);
     let mut heading_parts: Vec<Element<'static, SidebarAction>> =
         vec![design::heading("Bots").into()];
@@ -511,7 +535,9 @@ pub(super) fn section(
             .spacing(space::XS)
             .align_y(Alignment::Center),
     )
-    .class(row_button_style::<false, false, false>(false))
+    .class(row_button_style::<false, false, false>(here))
+    .selected(here)
+    .current(here)
     .padding([2.0, space::XS])
     .name(heading_name.clone())
     .id(bots_heading_focus_id())
@@ -580,10 +606,10 @@ pub(super) fn section(
             col = col.push(rows);
         }
         if !attention_mode && !searching && !bots.is_empty() {
-            let label_text = if unpinned_count > 0 {
+            let label_text = if unlisted_count > 0 {
                 format!(
-                    "{unpinned_count} more {}",
-                    if unpinned_count == 1 { "bot" } else { "bots" }
+                    "{unlisted_count} more {}",
+                    if unlisted_count == 1 { "bot" } else { "bots" }
                 )
             } else {
                 "All bots".to_owned()
@@ -605,7 +631,7 @@ pub(super) fn section(
                             .class(theme::Text::Custom(design::muted_text))
                             .into(),
                     ),
-                    unpinned_news.map(news_mark),
+                    unlisted_news.map(news_mark),
                 )
                 .push(
                     widget::container(
@@ -622,7 +648,7 @@ pub(super) fn section(
                     .center_x(Length::Fixed(ROW_ICON_WIDTH))
                     .center_y(Length::Fill),
                 );
-            let look = need_a_look(marked(unpinned()));
+            let look = need_a_look(marked(unlisted()));
             let name = match &look {
                 Some(look) => format!("{label_text}, {look}, switch sidebar to Bots"),
                 None => format!("{label_text}, switch sidebar to Bots"),
@@ -803,12 +829,19 @@ pub(super) fn bot_mode_search<'a>(
     if !modal_open {
         input = input.on_input(SidebarAction::BotSearchChanged);
         let query = Query::new(&state.nav.bot_query);
-        let first_action = bots
+        // The first one listed.
+        let first_action = list
+            .requests
             .iter()
-            .filter(|b| b.pinned && bot_matches(b, &query))
-            .chain(bots.iter().filter(|b| !b.pinned && bot_matches(b, &query)))
-            .next()
-            .map(|bot| SidebarAction::OpenBot(bot.id))
+            .find(|request| request_matches(request, &query))
+            .map(|request| SidebarAction::Bots(BotsAction::Review(request.id)))
+            .or_else(|| {
+                bots.iter()
+                    .filter(|b| b.pinned && bot_matches(b, &query))
+                    .chain(bots.iter().filter(|b| !b.pinned && bot_matches(b, &query)))
+                    .next()
+                    .map(|bot| SidebarAction::OpenBot(bot.id))
+            })
             .or_else(|| {
                 let existing_builtins: HashSet<&str> = bots
                     .iter()
@@ -951,6 +984,10 @@ fn stale_list(
     .into()
 }
 
+fn request_matches(request: &BotRequest, query: &Query) -> bool {
+    query.finds([&*request.name, &*request.place], ["Waiting"])
+}
+
 /// A bot that an agent asked for.
 fn request_row(
     request: &BotRequest,
@@ -1009,7 +1046,7 @@ pub(super) fn bot_mode_list(
     let requests: Vec<&BotRequest> = list
         .requests
         .iter()
-        .filter(|request| query.finds([&*request.name, &*request.place], ["Waiting"]))
+        .filter(|request| request_matches(request, &query))
         .collect();
 
     if compact {
@@ -1156,7 +1193,12 @@ pub(super) fn bot_mode_list(
         }
     }
     let searches_rest = !query.is_empty() && list.reads_rest;
-    if let Some(why) = list.more_failure.as_ref().filter(|_| list.more) {
+    // Reading the list again reads the rest of it as well.
+    let more_failure = list
+        .more_failure
+        .as_ref()
+        .filter(|_| list.more && list.failure.is_none());
+    if let Some(why) = more_failure {
         rows.push((
             Row::More,
             stale_list(
@@ -1167,7 +1209,7 @@ pub(super) fn bot_mode_list(
                 modal_open,
             ),
         ));
-    } else if list.more && !searches_rest {
+    } else if list.more && !searches_rest && list.more_failure.is_none() {
         let grid = RowGrid::child(false);
         let content = grid.content(
             Icon::More.handle().icon().size(CHILD_ROW_ICON_SIZE),

@@ -4894,6 +4894,10 @@ fn exact_session_id_in_send_targets_that_half() {
         .succeed(second, first, None, |_| false)
         .unwrap();
 
+    let written = host.services().written();
+    let wrote = || [first, second].map(|session| written.so_far(session));
+    assert_eq!(wrote(), [0, 0]);
+
     // Exact ID of the second half targets the second half, not the first.
     let to_second = hand(
         host,
@@ -4916,6 +4920,7 @@ fn exact_session_id_in_send_targets_that_half() {
     assert_eq!(to_second.delivery.sent.message.to.session, Some(second));
     assert_eq!(second_actor.prompt_count(), 1);
     assert_eq!(first_actor.prompt_count(), 0);
+    assert_eq!(wrote(), [0, 1]);
 
     // Exact ID of the first half targets the first half.
     let to_first = hand(
@@ -4938,6 +4943,9 @@ fn exact_session_id_in_send_targets_that_half() {
     );
     assert_eq!(to_first.delivery.sent.message.to.session, Some(first));
     assert_eq!(first_actor.prompt_count(), 1);
+    // The person wrote in the older half, though the newer one is the
+    // conversation's.
+    assert_eq!(wrote()[0], 1);
 
     first_actor.close();
     second_actor.close();

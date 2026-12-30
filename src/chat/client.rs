@@ -403,6 +403,9 @@ fn learn_addresses(known: &mut AgentAddresses, addresses: Vec<super::AgentAddres
 pub enum Wake {
     Changed,
     Observed,
+    /// A hidden read kept more bytes. Recheck the window's memory budget
+    /// without refreshing the presentation or recording activity.
+    HiddenBodyGrew,
     /// Consume the newest state with `take_activity`; never fetches a transcript.
     Activity,
     /// Consume the reports with `take_account_usage`.
@@ -1535,6 +1538,7 @@ impl ClientHandle {
     #[doc(hidden)]
     pub fn publish_snapshot_for_test(&self, snapshot: Snapshot) {
         self.install_snapshot_for_test(snapshot);
+        self.deliver_unchanged_for_test();
     }
 
     /// Apply a fixture publication through the production delta validator and
@@ -1560,6 +1564,7 @@ impl ClientHandle {
             metadata,
             false,
         );
+        self.deliver_unchanged_for_test();
     }
 
     /// Build normal daemon-style deltas while retaining the production
@@ -1664,8 +1669,8 @@ impl ClientHandle {
         *self.inner.limit.lock().unwrap_or_else(|p| p.into_inner()) = limit;
     }
 
-    /// Records an activity edge as the reader thread would, and says whether
-    /// it would have woken the surface.
+    /// Records an activity edge from after what is held, as the reader thread
+    /// would, and says whether it would have woken the surface.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn observe_activity_for_test(&self, state: ActivityState) -> bool {
@@ -1674,7 +1679,8 @@ impl ClientHandle {
             .activity
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let generation = activity.generation;
+        let held = self.inner.publication.current.load().snapshot.generation;
+        let generation = activity.generation.max(held + 1);
         activity.observe(generation, state, None)
     }
 
@@ -1736,6 +1742,13 @@ impl ClientHandle {
     #[doc(hidden)]
     pub fn deliver_unchanged_for_test(&self) {
         self.inner.reads.catch_up(&self.inner.visible);
+    }
+
+    /// Whether a read asked for with [`Self::read_ahead`] is still to come.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn reads_ahead_for_test(&self) -> bool {
+        self.inner.reads.reads_ahead()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2954,7 +2967,8 @@ impl ClientHandle {
         let schedule = Arc::new(Mutex::new(schedule));
         // Attachment also serves non-UI callers that inspect the initial
         // publication directly. The UI immediately sets its actual visibility;
-        // an unvisited hidden pane releases this body without preparing it.
+        // a hidden pane keeps this body without preparing it, for when it is
+        // shown, or releases it.
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_client", chat_id = %session.id, resident_bytes = initial.transcript_bytes());
         let user_item_seen = Arc::new(AtomicBool::new(
             initial
@@ -3358,14 +3372,16 @@ impl ClientHandle {
                         if let Some(update) = update {
                             reads.state().resync = false;
                             user_item_seen.fetch_or(update.items.iter().any(|item| item.role == super::Role::User), Ordering::AcqRel);
+                            let previous_bytes = publication.current.load().body_bytes;
                             let resident = publication.replace(update, &body_requested, true, false);
                             let state = publication.current.load();
                             tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_client", chat_id = %id,
-                                resident_bytes = state.snapshot.transcript_bytes());
+                                resident_bytes = state.body_bytes);
                             if resident != Some(true) && body_requested.load(Ordering::Acquire) {
                                 reads.resync();
                             }
                             if shown() { reads.catch_up(&visible); wake(Wake::Changed); }
+                            else if state.body_bytes > previous_bytes { wake(Wake::HiddenBodyGrew); }
                         } else if body_requested.load(Ordering::Acquire) && !publication.current.load().resident {
                             // A conditional read was already in flight at hide.
                             // Its unchanged response cannot hydrate an evicted base.
@@ -3408,14 +3424,14 @@ impl ClientHandle {
                         });
                         let accepted = matches!(committed, Ok(Some(_)));
                         user_item_seen.fetch_or(accepted && observed_user, Ordering::AcqRel);
-                        let resident = publication.current.load().resident;
-                        if !accepted || (body_requested.load(Ordering::Acquire) && !resident) {
+                        let state = publication.current.load();
+                        if !accepted || (body_requested.load(Ordering::Acquire) && !state.resident) {
                             reads.resync();
                         } else if shown() { reads.catch_up(&visible); wake(Wake::Changed); }
+                        else if state.body_bytes > base.body_bytes { wake(Wake::HiddenBodyGrew); }
                         answered(false);
-                        let state = publication.current.load();
                         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_client", chat_id = %id,
-                            resident_bytes = state.snapshot.transcript_bytes());
+                            resident_bytes = state.body_bytes);
                     },
                     ServerMessage::Error(error)
                         if reads.pending().is_some_and(|sent| sent.overtaken(envelope.request_id, &error, &wire)) =>
@@ -3427,6 +3443,10 @@ impl ClientHandle {
                         answered(false);
                         reads.mark_due();
                     },
+                    // Nothing more comes of this connection, so it ends as one
+                    // that was lost: whoever shows the chat attaches again and
+                    // finds what it left, as the transcript of a finished run.
+                    ServerMessage::Error(error) if error.message == super::failure::NOT_HOSTED => break error.message,
                     ServerMessage::Error(error) => {
                         // The failure is this reader's, not the daemon's:
                         // the next read asks for everything, so an unchanged
@@ -3601,6 +3621,12 @@ impl ClientHandle {
         state
             .resident
             .then(|| (state.snapshot.clone(), state.clock))
+    }
+
+    /// The size of the messages this keeps, as [`Snapshot::transcript_bytes`]
+    /// counts them, without a look at any of them.
+    pub fn body_bytes(&self) -> usize {
+        self.inner.publication.current.load().body_bytes
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4330,11 +4356,13 @@ impl ClientHandle {
     }
 
     /// Bring the kept body of a hidden chat up to date once, for when it is
-    /// shown, without waking the surface or following it further. Nothing
-    /// happens for a chat that is followed already or keeps no body.
+    /// shown. Only growth wakes the surface to recheck its budget. Nothing
+    /// happens for a chat that is followed already, keeps no body, or keeps one
+    /// from since its agent last reported what it does.
     pub fn read_ahead(&self) -> Result<(), String> {
         if self.inner.visible.load(Ordering::Acquire)
             || !self.inner.body_requested.load(Ordering::Acquire)
+            || self.keeps_last_report()
         {
             return Ok(());
         }
@@ -4346,8 +4374,20 @@ impl ClientHandle {
         self.notify_presence()
     }
 
-    /// Keep control notifications flowing for queued commands without keeping
-    /// renderable history resident in an offscreen UI card.
+    fn keeps_last_report(&self) -> bool {
+        let reported = self
+            .inner
+            .activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .generation;
+        let held = self.inner.publication.current.load();
+        held.resident && held.snapshot.generation >= reported
+    }
+
+    /// Keep control notifications flowing for queued commands while
+    /// `interested`, and the messages last read while `retain_body`, which a
+    /// chat out of sight may do without.
     pub fn set_interest(&self, interested: bool, retain_body: bool) -> Result<(), String> {
         self.update_interest(
             interested,
@@ -4375,7 +4415,8 @@ impl ClientHandle {
             return Err("Chat is disconnected".into());
         }
         let changed = self.inner.visible.swap(interested, Ordering::AcqRel) != interested;
-        if changed && !interested {
+        // One attached out of sight was never followed either.
+        if !interested {
             self.inner.reads.fall_behind();
         }
         if interested || !retain_body {

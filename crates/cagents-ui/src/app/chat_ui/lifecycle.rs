@@ -39,6 +39,23 @@ pub(super) fn format_missing_provider_note(
     }
 }
 
+/// Has `release` take back what `budget` has no room for of what `runtimes`
+/// keep, which `kept` tells of each: since when, and how many bytes.
+fn release_excess(
+    budget: &warm::Budget,
+    runtimes: &mut [&mut Runtime],
+    kept: impl Fn(&Runtime) -> Option<(u64, usize)>,
+    release: impl Fn(&mut Runtime),
+) {
+    let (mut keeping, kept): (Vec<_>, Vec<_>) = runtimes
+        .iter_mut()
+        .filter_map(|runtime| kept(runtime).map(|kept| (runtime, kept)))
+        .unzip();
+    for index in budget.excess(&kept) {
+        release(keeping[index]);
+    }
+}
+
 impl Cagents {
     /// The conversation this window's own first send from draft `card` has
     /// already queued for storage, while that send is still saving.
@@ -1707,9 +1724,9 @@ impl Cagents {
         Task::batch([self.load_draft_details(target), moved])
     }
 
-    /// Keep the warm hidden chats, and those held until the person answers
-    /// them, within [`warm`]'s budget, releasing the oldest. Cheap unless
-    /// there is another since last time.
+    /// Keep what hidden chats hold on to within [`warm`]'s budgets, releasing
+    /// the oldest first: what was prepared of their messages, then the
+    /// messages. Recheck when a chat is left or its hidden body grows.
     pub(in crate::app) fn trim_warm_chats(&mut self) {
         if !warm::take_dirty() {
             return;
@@ -1722,28 +1739,19 @@ impl Cagents {
                 _ => None,
             })
             .chain(self.chat_ui.parked.values_mut().map(Box::as_mut))
-            .filter(|runtime| runtime.warm_stamp().is_some())
             .collect();
-        let warm: Vec<_> = runtimes
-            .iter()
-            .map(|runtime| (runtime.warm_stamp().unwrap_or(0), runtime.warm_bytes()))
-            .collect();
-        for index in warm::over_budget(&warm) {
-            runtimes[index].cool();
-        }
-        // One that just cooled may still be held for its answer.
-        let mut waiting: Vec<_> = self
-            .cards
-            .values_mut()
-            .filter_map(|card| match card {
-                CardRuntime::Chat(runtime) => Some((runtime.waiting_stamp()?, runtime)),
-                _ => None,
-            })
-            .collect();
-        waiting.sort_unstable_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
-        for (_, runtime) in waiting.into_iter().skip(warm::WAITING) {
-            runtime.stop_waiting();
-        }
+        release_excess(
+            &warm::WARM,
+            &mut runtimes,
+            |runtime| Some((runtime.warm_stamp()?, runtime.warm_bytes())),
+            Runtime::cool,
+        );
+        release_excess(
+            &warm::HELD,
+            &mut runtimes,
+            Runtime::held,
+            Runtime::stop_holding,
+        );
     }
 
     pub(in crate::app) fn chat_subscription(&self) -> Subscription<Message> {
@@ -4465,14 +4473,12 @@ impl Cagents {
                             wake,
                         )
                         .map(|handle| {
-                            // Background restorations must not queue full bodies
-                            // in Ready messages while the UI processes other panes.
-                            // Ready rechecks actual visibility before rendering.
-                            // One waiting on the person keeps its body, as it
-                            // is likely to be opened next.
+                            // One out of sight isn't followed, but keeps the
+                            // messages it came with, for when it is opened.
+                            // Ready looks again whether it is on screen, and
+                            // sees to the room they take.
                             if !initially_visible {
-                                let awaits = handle.activity().waits_on_user();
-                                let _ = handle.set_interest(false, awaits);
+                                let _ = handle.set_interest(false, true);
                             }
                             Arc::new(handle)
                         })

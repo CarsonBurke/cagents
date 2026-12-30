@@ -90,6 +90,8 @@ impl RestoreFixture {
             active_worktree: Some(worktree_path.clone()),
             worktree_focus: HashMap::from([(worktree_path.clone(), terminal_card_id)]),
             workspace_history: Vec::new(),
+            bot_pages: Default::default(),
+            bot_runs: Default::default(),
             project_order: Vec::new(),
             channels: Vec::new(),
             active_channel: None,

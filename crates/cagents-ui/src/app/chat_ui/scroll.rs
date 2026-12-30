@@ -618,19 +618,22 @@ impl Memory {
             .and_then(Context::resting)
             .cloned()
     }
-    /// The chat goes out of the reader's sight as `seen` says it is, or with
-    /// `None` they see it as it is now. One that goes again before it could
-    /// show them anything is still as they saw it last.
+    /// The conversation goes out of the reader's sight as `seen` says it is,
+    /// or with `None` they see it as it is now. One that goes again before it
+    /// could show them anything is still as they saw it last.
     pub(super) fn look_away(&self, seen: Option<Seen>) {
-        let mut anchor = self.0.borrow_mut();
-        for context in &mut anchor.contexts {
-            if let Some(rested) = &mut context.rested
-                && (seen.is_none() || rested.away.is_none())
-            {
-                rested.away.clone_from(&seen);
-            }
+        let away = &mut self.0.borrow_mut().away;
+        if seen.is_none() || away.is_none() {
+            *away = seen;
         }
     }
+
+    /// How far the conversation had come when the reader last saw it, until
+    /// they see it as it is.
+    pub(super) fn away(&self) -> Option<Seen> {
+        self.0.borrow().away.clone()
+    }
+
     /// Take a reader who rests, and was away while the agent went on, along
     /// to its newest message once the window holds it.
     pub(super) fn catch_up(&self) {
@@ -1838,9 +1841,6 @@ struct Context {
 pub(super) struct Rested {
     pub message: String,
     top: f32,
-    /// What there was when the chat went out of their sight. What the agent
-    /// does from then on, nobody was reading beside.
-    pub away: Option<Seen>,
 }
 
 /// How far a conversation had come when it was last in sight.
@@ -2221,6 +2221,9 @@ struct Anchor {
     returning: Option<Reading>,
     /// How far down the last row reaches that is still being prepared.
     unprepared: Option<f32>,
+    /// What there was of the conversation when it went out of the reader's
+    /// sight. What the agent does from then on, nobody was reading beside.
+    away: Option<Seen>,
 }
 
 /// Where the reader asked to be in history that was not loaded yet.
@@ -2493,7 +2496,6 @@ impl Anchor {
                         rested = answer.map(|answer| Rested {
                             message: answer.to_owned(),
                             top: rest.top,
-                            away: None,
                         });
                         rest
                     }

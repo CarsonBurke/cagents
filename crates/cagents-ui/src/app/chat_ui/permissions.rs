@@ -119,26 +119,13 @@ impl Runtime {
             );
         }
         if enabled {
-            for request in self
-                .snapshot
-                .requests
-                .iter()
-                .filter(|request| request.kind == chat::RequestKind::Approval)
-            {
-                let card = self.request_cards.get(&request.id);
-                controls.extend(
-                    view::ordered_answers(request)
-                        .into_iter()
-                        .map(|choice| view::answer_control_id(self.target, card, choice)),
-                );
-            }
             for denial in self.snapshot.permission_denials.iter().rev() {
                 if denial.tool_input.is_some() {
                     controls.push(denial_control_id(card, &denial.tool_use_id, true));
                 }
                 controls.push(denial_control_id(card, &denial.tool_use_id, false));
             }
-            if self.permission_mode_from_next_turn().is_some() && !self.stopping() {
+            if self.stop_brings_mode() && !self.stopping() {
                 controls.push(card_control_id(card, STOP_TURN_CONTROL));
             }
             controls.extend(
@@ -146,7 +133,6 @@ impl Runtime {
                     .capabilities
                     .permission_modes
                     .iter()
-                    .filter(|mode| self.permission_mode_refusal(mode).is_none())
                     .map(|mode| mode_control_id(card, mode)),
             );
         }
@@ -165,26 +151,12 @@ impl Runtime {
 
     /// Where the keyboard lands in `ring` when no permission mode in `ring`
     /// is currently active: the first actionable control in the order the
-    /// popover shows them, so a pending approval, then a blocked-tool action,
-    /// then the first enabled permission mode.
+    /// popover shows them, so a blocked-tool action, then the first enabled
+    /// permission mode.
     /// Returns `None` when only popover chrome (such as Close or Make default)
     /// is enabled, leaving the caller to fall back to the start of `ring`.
     pub(super) fn first_permission_choice(&self, ring: &[widget::Id]) -> Option<usize> {
         let card = self.target.card;
-        for request in self
-            .snapshot
-            .requests
-            .iter()
-            .filter(|request| request.kind == chat::RequestKind::Approval)
-        {
-            let request_card = self.request_cards.get(&request.id);
-            for choice in view::ordered_answers(request) {
-                let id = view::answer_control_id(self.target, request_card, choice);
-                if let Some(index) = ring.iter().position(|control| *control == id) {
-                    return Some(index);
-                }
-            }
-        }
         for denial in self.snapshot.permission_denials.iter().rev() {
             for retry in [true, false] {
                 if retry && denial.tool_input.is_none() {
@@ -205,24 +177,17 @@ impl Runtime {
                 ring.iter().position(|control| *control == id)
             })
     }
-    /// The conversation's permissions popover. `prompt_answering` says
-    /// which automation answers its approvals, as the transcript's prompts
-    /// say.
+    /// The conversation's permissions popover. What the agent asks for has its
+    /// own card in the conversation, which stays in view beneath this one.
     pub(super) fn permissions_view<'a>(
         &'a self,
         enabled: bool,
         width: f32,
-        prompt_answering: Option<crate::prompt_answering_ui::SessionReview>,
         default_footer: Option<make_default::DefaultFooter>,
     ) -> Element<'a, Message> {
         let target = self.target;
         let snapshot = &self.snapshot;
-        let blocked_count = snapshot
-            .requests
-            .iter()
-            .filter(|request| request.kind == chat::RequestKind::Approval)
-            .count()
-            + snapshot.permission_denials.len();
+        let blocked_count = snapshot.permission_denials.len();
         let mut content = vec![
             widget::container(
                 widget::row::with_children(vec![
@@ -269,7 +234,7 @@ impl Runtime {
         }
         if self.session.launch.provider == Provider::Claude && !self.is_draft() {
             // Name the first page for what it actually holds (`Mode`, plus a
-            // count pill when approvals or blocks need attention) so opening
+            // count pill when blocks need attention) so opening
             // permissions never shows a `Blocked` tab over `Permission mode`.
             let mode_count = (blocked_count > 0).then(|| Cow::Owned(blocked_count.to_string()));
             // Told to assistive technology rather than in tooltips, which
@@ -306,38 +271,6 @@ impl Runtime {
         if self.permissions_form.page != Page::Blocked {
             content.extend(self.permission_settings_view(enabled));
             return permissions_surface(content, width, target.card);
-        }
-        let approvals: Vec<_> = snapshot
-            .requests
-            .iter()
-            .filter(|request| request.kind == chat::RequestKind::Approval)
-            .collect();
-        for request in approvals {
-            content.push(
-                self.with_keys_resting(
-                    view::RequestCard {
-                        card: self.request_cards.get(&request.id),
-                        available: enabled,
-                        settling: self.request_cards.settling(),
-                        surface: view::RequestSurface::Permissions,
-                        prompt_answering: prompt_answering
-                            .as_ref()
-                            .and_then(|review| review.note(&request.id)),
-                        directory: self.working_directory(),
-                        files: self.patch_place(),
-                        width,
-                        ceiling: view::REQUEST_CEILING,
-                        theme: self.syntax_theme,
-                        ..view::RequestCard::new(
-                            target,
-                            self.answer_context(),
-                            request,
-                            &self.answers,
-                        )
-                    }
-                    .view(),
-                ),
-            );
         }
         self.denial_inputs.borrow_mut().retain(|id, _| {
             snapshot
@@ -427,7 +360,7 @@ impl Runtime {
             content.push(design::caption("Review retry adds the exact action to your draft. Send it to authorize a retry. Deny rules and hard safety blocks still apply.").into());
         }
         if !snapshot.capabilities.permission_modes.is_empty() {
-            // Sets the modes apart from the requests and blocks above them.
+            // Sets the modes apart from the blocks above them.
             // Alone, they are what the popover's own title names.
             if blocked_count > 0 {
                 content.push(
@@ -442,26 +375,23 @@ impl Runtime {
                 );
             }
             let provider = self.session.launch.provider;
-            let next = self.permission_mode_from_next_turn();
-            if let Some(next) = next {
+            if let Some(keeps) = self.turn_keeps_mode() {
                 // A draft puts Send in the place of the composer's Stop.
-                let stop = crate::ui_controls::button::quiet("Stop this turn")
-                    .id(card_control_id(target.card, STOP_TURN_CONTROL))
-                    .on_press_maybe(
-                        (enabled && !self.stopping()).then(|| action(Action::Interrupt(target))),
-                    );
+                let stop = self.stop_brings_mode().then(|| {
+                    crate::ui_controls::button::quiet("Stop this turn")
+                        .id(card_control_id(target.card, STOP_TURN_CONTROL))
+                        .on_press_maybe(
+                            (enabled && !self.stopping())
+                                .then(|| action(Action::Interrupt(target))),
+                        )
+                        .into()
+                });
                 content.push(
                     widget::container(
-                        widget::row::with_children(vec![
-                            design::caption(chat::permission_mode::from_the_next_turn(
-                                provider,
-                                snapshot.permission_mode.as_deref(),
-                                next,
-                            ))
-                            .width(Length::Fill)
-                            .into(),
-                            stop.into(),
-                        ])
+                        widget::row::with_children(
+                            std::iter::once(design::caption(keeps).width(Length::Fill).into())
+                                .chain(stop),
+                        )
                         .spacing(space::S)
                         .align_y(Alignment::Center),
                     )
@@ -469,32 +399,15 @@ impl Runtime {
                     .into(),
                 );
             }
-            let limits = self
-                .turn_under_way()
-                .then(|| chat::permission_mode::turn_limits(provider, snapshot))
-                .flatten();
-            if let Some(limits) = limits {
-                content.push(
-                    widget::container(design::caption(limits).width(Length::Fill))
-                        .padding([0.0, design::POPOVER_ROW_INSET_X])
-                        .into(),
-                );
-            }
             let chosen = self.chosen_permission_mode();
             let modes = snapshot.capabilities.permission_modes.iter().map(|mode| {
                 let current = chosen == Some(mode.as_str());
-                let ends = next.is_some() && snapshot.permission_mode.as_ref() == Some(mode);
                 crate::ui_controls::option_row(chat::permission_mode::label(provider, mode))
-                    .description(if ends {
-                        chat::permission_mode::UNTIL_TURN_ENDS
-                    } else {
-                        chat::permission_mode::description(provider, mode)
-                    })
+                    .description(chat::permission_mode::description(provider, mode))
                     .id(mode_control_id(target.card, mode))
                     .selected(current)
                     .on_press_maybe(
-                        (enabled && self.permission_mode_refusal(mode).is_none())
-                            .then(|| action(Action::PermissionMode(target, mode.clone(), true))),
+                        enabled.then(|| action(Action::PermissionMode(target, mode.clone(), true))),
                     )
                     .into()
             });
@@ -826,7 +739,7 @@ mod tests {
         // A block's reason and input, a rule and a fact about the setup.
         for (page, texts) in [(Page::Blocked, 2), (Page::Rules, 1), (Page::Environment, 1)] {
             runtime.permissions_form.page = page;
-            let mut element = runtime.permissions_view(true, 520.0, None, None);
+            let mut element = runtime.permissions_view(true, 520.0, None);
             let rings = text_rings(&mut element, iced::Size::new(520.0, 2000.0));
             assert_eq!(rings.len(), texts, "{page:?}: {rings:?}");
             for (ring, content) in rings {
@@ -864,7 +777,7 @@ mod tests {
         let shows = |app: &Cagents, error: &str| {
             let runtime = chat_runtime(app, card);
             assert!(runtime.reported_errors().any(|reported| reported == error));
-            let mut panel = runtime.permissions_view(true, 520.0, None, None);
+            let mut panel = runtime.permissions_view(true, 520.0, None);
             super::super::test_support::texts(&mut panel, iced::Size::new(520.0, 1600.0))
                 .iter()
                 .any(|text| text == error)
@@ -1000,7 +913,7 @@ mod tests {
         snapshot.permission_denials.clear();
         for kind in [chat::RequestKind::Question, chat::RequestKind::Consent] {
             snapshot.requests[0].kind = kind;
-            assert!(!super::super::permissions_available(&snapshot));
+            assert_eq!(notice(&snapshot), None);
         }
         snapshot.requests[0].kind = chat::RequestKind::Approval;
         snapshot.requests[0].fields.push(chat::Field {
@@ -1014,6 +927,8 @@ mod tests {
             choices_only: false,
         });
         assert_eq!(notice(&snapshot), None, "its card says it");
+        assert!(!super::super::permissions_available(&snapshot));
+        snapshot.permission_denials.push(denial());
         assert!(super::super::permissions_available(&snapshot));
     }
 
@@ -1082,7 +997,7 @@ mod tests {
             press: Some(Press::Make),
         };
         let renderer = crate::app::tests::headless_renderer();
-        let mut element = runtime.permissions_view(true, 520.0, None, Some(footer));
+        let mut element = runtime.permissions_view(true, 520.0, Some(footer));
         let (_tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 900.0));
         // Outer container -> max_height container -> overflow_fade_y -> scrollable -> inner content.
         let viewport_height = node.bounds().height;
