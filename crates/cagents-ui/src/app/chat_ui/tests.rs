@@ -1680,16 +1680,20 @@ fn a_local_followup_resumes_when_idle_arrives_before_an_unrelated_ack() {
 fn a_combined_followup_is_sent_as_one_prompt_and_keeps_the_new_draft() {
     let (mut app, card, target) = live_app(Some("followup"));
     app.chat_runtime_mut(target).unwrap().show(true);
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    Arc::make_mut(&mut runtime.snapshot).busy = true;
-    Arc::make_mut(&mut runtime.snapshot).capabilities.queue = false;
-    Arc::make_mut(&mut runtime.snapshot).capabilities.compact = true;
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.capabilities.queue = false;
+        snapshot.capabilities.compact = true;
+    });
     for text in ["/compact", "also include the second task"] {
         app.chat_runtime_mut(target)
             .unwrap()
             .replace_draft(text_editor::Content::with_text(text));
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
     }
+    assert_eq!(chat_runtime(&app, card).followups.len(), 2);
+    publish(&mut app, target, &handle, |snapshot| snapshot.busy = false);
     drop(app.dispatch_queued(target));
     let runtime = app.chat_runtime_mut(target).unwrap();
     let pending = runtime.commands.in_flight().unwrap();
@@ -2539,11 +2543,19 @@ fn row_says(app: &Cagents, card: CardId) -> String {
     app.sidebar_state.card_attention(card).description()
 }
 
-/// Whether a chat was asked to stop is known only while it is on screen.
+/// A chat shown again learns that nothing happened in it meanwhile.
+fn learns_that_nothing_happened(app: &mut Cagents, card: CardId, target: Target) {
+    let handle = chat_runtime(app, card).handle().unwrap();
+    handle.deliver_unchanged_for_test();
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+}
+
+/// Whether a chat was asked to stop is known only while it is on screen, and
+/// once it has heard what it missed: the stop may be over.
 #[test]
 fn scrolling_a_stopping_chat_away_changes_its_row() {
     use crate::app::{projection_oracle::disable_settling, terminal_output_tests::projections};
-    let (mut app, card, _) = stopping_app();
+    let (mut app, card, target) = stopping_app();
     disable_settling();
     let before = projections();
     scroll_workspace(&mut app, f32::MAX);
@@ -2553,13 +2565,17 @@ fn scrolling_a_stopping_chat_away_changes_its_row() {
 
     scroll_workspace(&mut app, 0.0);
     assert!(chat_runtime(&app, card).is_visible());
+    assert_eq!(row_says(&app, card), "1 agent working");
+    assert_eq!(projections(), before + 1);
+
+    learns_that_nothing_happened(&mut app, card, target);
     assert_eq!(row_says(&app, card), "1 agent stopping");
     assert_eq!(projections(), before + 2);
 }
 
 /// Another chat's change can refresh the rows alone while this one's snapshot
-/// is away. Once it is back it says what the full projection last read, though
-/// not what its row does.
+/// is away. Once that is current again it says what the full projection last
+/// read, though not what its row does.
 #[test]
 fn a_row_refreshed_while_a_stopping_chat_was_away_is_corrected_on_its_return() {
     use crate::app::projection_oracle::disable_settling;
@@ -2570,7 +2586,7 @@ fn a_row_refreshed_while_a_stopping_chat_was_away_is_corrected_on_its_return() {
     app.refresh_sidebar_channels();
     assert_eq!(row_says(&app, card), "1 agent working");
     let _ = chat_runtime_mut(&mut app, card).set_visible(true);
-    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Activity))));
+    learns_that_nothing_happened(&mut app, card, target);
     assert_eq!(row_says(&app, card), "1 agent stopping");
 }
 
@@ -3755,9 +3771,9 @@ fn ending_a_child_item_flushes_its_provisional_markdown_tail() {
             runtime.refresh();
             preparation::drain_fixture(runtime);
         };
-        app.chat_runtime_mut(target).unwrap().selected_subagent = Some("child".into());
         publish(&mut app, &snapshot);
         drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("child".into()))));
+        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
         assert!(
             chat_runtime(&app, card).child_cache["unfinished"]
                 .source
@@ -11206,11 +11222,10 @@ fn a_waiting_queue_goes_to_the_composer_with_the_terminal_view() {
 }
 
 #[test]
-fn a_chat_parked_while_it_waits_is_no_longer_held_for_its_answer() {
+fn a_chat_parked_for_its_terminal_no_longer_holds_its_messages() {
     let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let runtime = chat_runtime_mut(&mut app, card);
     let handle = runtime.handle().unwrap().clone();
-    runtime.follow_waiting(crate::agent::ActivityState::Approval);
     let mut terminal = return_terminal(&runtime.session).unwrap();
     let proof = handle.proof().unwrap();
     terminal.continuity = TerminalContinuity::Live {
@@ -15153,6 +15168,7 @@ fn selected_presentation_hide_releases_bodies_and_rehydrates_history_draft_and_s
     runtime.set_visible(false).unwrap();
     runtime.set_visible(false).unwrap();
     runtime.cool();
+    runtime.stop_holding();
     preparation::retirement_barrier();
     assert!(runtime.cache.is_empty() && runtime.child_cache.is_empty());
     assert_eq!(runtime.snapshot.transcript_bytes(), 0);
@@ -24025,6 +24041,7 @@ fn connected_read_only_history_releases_body_until_the_daemon_rehydrates_it() {
     );
     runtime.set_visible(false).unwrap();
     runtime.cool();
+    runtime.stop_holding();
     preparation::retirement_barrier();
     assert!(!old_highlight());
     assert_eq!(runtime.snapshot.transcript_bytes(), 0);
@@ -30637,7 +30654,9 @@ fn revealing_a_cold_disconnected_current_limit_refreshes_once_without_another_cl
 
 #[test]
 fn first_cold_limit_hydration_reads_current_rejections_but_not_unseen_historical_items() {
-    for active in [true, false] {
+    // The messages either came with the chat's connection, so showing it is
+    // the first time they are read, or are read once it is shown.
+    for (active, held) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let mut registry = crate::account::registry::Registry::default();
         for provider in crate::account::Account::PROVIDERS {
@@ -30655,15 +30674,6 @@ fn first_cold_limit_hydration_reads_current_rejections_but_not_unseen_historical
         assert!(!runtime.is_visible());
         assert!(runtime.presentation_evicted);
         assert!(runtime.failure_ui.incidents.is_empty());
-        drop(app.update(Message::Viewport {
-            generation: app.workspace_view_generation,
-            event: WorkspaceViewportEvent::Resized(1_600.0),
-        }));
-        assert!(chat_runtime(&app, card).is_visible());
-        assert!(
-            chat_runtime(&app, card).presentation_evicted,
-            "fixture waits for the first resident hydration"
-        );
         let raw = "Usage limit reached for this plan";
         let mut old_failure = chat::Item {
             id: "old-historical-provider-error".into(),
@@ -30680,8 +30690,25 @@ fn first_cold_limit_hydration_reads_current_rejections_but_not_unseen_historical
         snapshot.generation += 1;
         snapshot.items.push(Arc::new(old_failure));
         snapshot.error = active.then(|| raw.into());
-        handle.deliver_snapshot_for_test(snapshot);
-        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        if held {
+            handle.deliver_snapshot_for_test(snapshot.clone());
+            assert!(chat_runtime(&app, card).failure_ui.incidents.is_empty());
+        } else {
+            app.chat_runtime_mut(target).unwrap().stop_holding();
+        }
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(1_600.0),
+        }));
+        assert!(chat_runtime(&app, card).is_visible());
+        if !held {
+            assert!(
+                chat_runtime(&app, card).presentation_evicted,
+                "fixture waits for the first resident hydration"
+            );
+            handle.deliver_snapshot_for_test(snapshot);
+            drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        }
         assert!(
             chat_runtime(&app, card)
                 .failure_ui
@@ -35521,6 +35548,7 @@ fn a_first_message_waits_for_its_provider_to_be_ready() {
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(runtime.queued.is_some());
     let _ = runtime.set_visible(false);
+    runtime.stop_holding();
     assert!(
         handle.is_visible_for_test(),
         "a hidden card waiting to send still hears from its provider"
@@ -35677,7 +35705,9 @@ fn a_first_message_that_arrived_is_not_handed_back() {
     let (mut app, card, target) = starting_app();
     let handle = fixture_handle(&app, card, None);
     answer_start(&mut app, target, Ok(handle.clone()));
-    let _ = app.chat_runtime_mut(target).unwrap().set_visible(false);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let _ = runtime.set_visible(false);
+    runtime.stop_holding();
     handle.replace_snapshot_for_test(Snapshot {
         ready: true,
         items: vec![
@@ -40156,6 +40186,7 @@ fn hidden_selected_child_resumes_actual_appended_body_after_scratch_release() {
     drop(catalog);
     runtime.set_visible(false).unwrap();
     runtime.cool();
+    runtime.stop_holding();
     preparation::retirement_barrier();
     assert!(runtime.cache.is_empty());
     assert!(runtime.child_cache.is_empty());
@@ -40289,6 +40320,7 @@ fn hidden_prose_releases_graph_and_scratch_and_rehydrates_reader_state() {
     runtime.set_visible(false).unwrap();
     runtime.set_visible(false).unwrap();
     runtime.cool();
+    runtime.stop_holding();
     preparation::retirement_barrier();
     // A live hidden presentation releases the graph and its parser scratch;
     // a draft has no provider transcript to suspend.
@@ -45685,11 +45717,10 @@ fn collapsed_tool_bookmarks_survive_runtime_updates_and_reopen_only_after_worker
                     .unwrap()
                     .clone();
                 if hidden {
-                    app.chat_runtime_mut(target)
-                        .unwrap()
-                        .set_visible(false)
-                        .unwrap();
-                    app.chat_runtime_mut(target).unwrap().cool();
+                    let runtime = app.chat_runtime_mut(target).unwrap();
+                    runtime.set_visible(false).unwrap();
+                    runtime.cool();
+                    runtime.stop_holding();
                     preparation::retirement_barrier();
                     assert!(
                         app.chat_runtime_mut(target)
@@ -45875,6 +45906,7 @@ fn hidden_chat_releases_all_transcript_owners_and_rehydrates_reader_state() {
     assert!(!runtime.cache.is_empty());
     runtime.set_visible(false).unwrap();
     runtime.cool();
+    runtime.stop_holding();
     preparation::retirement_barrier();
     // Client publications retire on a separate worker. Waiting for UI
     // presentation disposal alone does not establish body reclamation.
@@ -49445,6 +49477,26 @@ fn a_message_held_at_an_unknown_place_is_saved_without_one() {
     assert!(runtime.commands.in_flight().is_none());
     assert_eq!(runtime.followups.len(), 1, "kept, for the reader");
     assert!(runtime.followups_wait_for_reader());
+}
+
+/// A chat out of sight can have let go of its messages, which doesn't mean that
+/// nothing was said in it.
+#[test]
+fn a_message_held_without_the_conversation_is_saved_without_a_place() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("steered"));
+    show_said(&mut app, card, &[], |_| {});
+    let first = chat_runtime(&app, card).held_prompt_anchor();
+    assert_eq!(first.unwrap().last_user, None);
+
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    let runtime = chat_runtime_mut(&mut app, card);
+    let second = runtime.held_prompt_anchor();
+    assert_eq!(second.unwrap().last_user.as_deref(), Some("u-1"));
+    runtime.set_visible(false).unwrap();
+    runtime.cool();
+    runtime.stop_holding();
+    assert_eq!(runtime.held_prompt_anchor(), None);
 }
 
 /// The same words in the provider's own queue are proof only for a message

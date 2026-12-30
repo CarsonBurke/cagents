@@ -2670,7 +2670,8 @@ impl Runtime {
             own_message_said: Default::default(),
             window_held: false,
             deferred_hold: false,
-            awaits_answer: None,
+            held_since: None,
+            followed: ActivityState::Unknown,
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
@@ -3056,16 +3057,28 @@ impl Runtime {
         !self.disconnected && self.handle().is_some_and(|handle| handle.is_connected())
     }
 
-    /// True only when this runtime is currently visible and its client handle
-    /// holds a live resident snapshot body (i.e. `handle.snapshot()` is being
-    /// actively updated by `ServerMessage::ChatChanged`, not frozen while hidden).
+    /// Whether what the chat says of itself may be out of date: it was out of
+    /// sight, and its connection hasn't told yet what was missed meanwhile, or
+    /// ended before it could.
+    pub(in crate::app) fn is_behind(&self) -> bool {
+        self.handle().is_some_and(|handle| handle.is_behind())
+    }
+
+    /// What the chat says of itself, where its connection keeps that current,
+    /// which it does only for a chat on screen.
+    pub(in crate::app) fn live_snapshot(&self) -> Option<Arc<Snapshot>> {
+        if !self.is_connected_live() || !self.is_visible() || self.is_behind() {
+            return None;
+        }
+        self.handle()
+            .and_then(|handle| handle.resident_snapshot_with_clock())
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Whether what the chat says of itself is current; see
+    /// [`Self::live_snapshot`].
     pub(in crate::app) fn is_hydrated_live(&self) -> bool {
-        self.is_connected_live()
-            && self.is_visible()
-            && self
-                .handle()
-                .and_then(|handle| handle.resident_snapshot_with_clock())
-                .is_some()
+        self.live_snapshot().is_some()
     }
 
     /// The requests on screen that an answer can still reach.
@@ -4164,6 +4177,18 @@ impl Runtime {
         (self.window_items().count() as u64)
             .checked_sub(1)
             .map(|offset| self.snapshot.history.before + offset)
+    }
+
+    /// Forgets what the last connection was asked to load, as another takes
+    /// its place. The generations of those requests were its own: a restarted
+    /// daemon can begin again at generation 1. A seek it took may never have
+    /// reached the daemon, so the same one is sent again rather than awaited.
+    pub(super) fn forget_history_requests(&mut self) {
+        self.page_request = None;
+        self.earlier_page_failed = None;
+        self.earlier_asked = None;
+        self.later_asked = None;
+        self.sought = None;
     }
 
     pub(in crate::app) fn needs_latest_history(&self) -> bool {

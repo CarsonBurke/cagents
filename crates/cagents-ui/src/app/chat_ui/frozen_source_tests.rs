@@ -201,9 +201,12 @@ fn a_blocked_restore_uses_normal_interest_and_eviction_without_a_source_pin() {
     assert!(state.snapshot.transcript_bytes() > 0);
     assert!(handle.resident_snapshot_with_clock().is_some());
     hide_newer_chats_and_trim(&mut app);
-    let state = runtime(&app, card);
+    let state = app.chat_runtime_mut(target).unwrap();
     assert!(state.warm_stamp().is_none());
     assert_eq!(state.snapshot.transcript_bytes(), 0);
+    // Its connection holds the messages as any hidden chat's does, and no
+    // longer than that.
+    state.stop_holding();
     assert_eq!(handle.snapshot().transcript_bytes(), 0);
     assert!(state.cache.is_empty());
     assert!(state.logical_prose.raw().is_none());

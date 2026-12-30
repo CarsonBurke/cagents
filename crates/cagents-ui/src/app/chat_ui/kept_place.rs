@@ -1,5 +1,6 @@
 //! A reader far back in a conversation stays there while its background
-//! service is replaced, or while a chat they read from its saved page connects.
+//! service is replaced, while a chat they read from its saved page connects, or
+//! while that page opens for one that lost its connection out of their sight.
 //! So does one whose window was replaced as well, at the rows that it
 //! [carried](super::carried_look).
 //!
@@ -50,7 +51,7 @@ const NOT_FOUND: &str = "Couldn't get back to where you were reading.";
 /// What the daemon said about where the place is.
 pub(super) type Answer = Result<Option<Box<Found>>, String>;
 
-/// The rows being read when the connection was lost.
+/// The rows being read when another connection took over.
 pub(super) struct KeptPlace {
     /// As the daemon sent them, before a long message's parts are joined.
     page: Arc<Snapshot>,
@@ -344,7 +345,11 @@ impl Runtime {
             return (read, None);
         }
         let at_end = self.waits_at_end();
-        if at_end && !unread(&read) {
+        // A saved conversation is laid over what the pane knows of the chat,
+        // such as that its agent was ready, so only what its reader said
+        // tells whether that has read anything.
+        let reader = self.saved_shown.as_ref().map_or(&read, |(from, _)| from);
+        if at_end && !unread(reader) {
             self.drop_kept_place();
             return (read, None);
         }

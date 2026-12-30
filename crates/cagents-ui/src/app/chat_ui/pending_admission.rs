@@ -724,10 +724,7 @@ impl Cagents {
         runtime.error = None;
         runtime.warm = None;
         runtime.release_transcript_caches();
-        runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
-        runtime.show(visible);
-        // It may have asked since it was attached.
-        runtime.follow_waiting(activity.state);
+        runtime.show_attached(visible, activity.state);
         runtime.refresh();
         let stop_target = runtime.take_stop_on_return();
         let should_stop = stop_target.is_some_and(|stop| {
@@ -740,6 +737,7 @@ impl Cagents {
             };
             !runtime.provider_stopped() && stop.matches(&runtime.session, check_snapshot)
         });
+        self.trim_warm_chats();
         self.decision_inbox.clear_disconnected(replacement_id);
         self.sync_decision_inbox_summary();
         self.lifecycle.remove(card);

@@ -332,7 +332,7 @@ pub(in crate::app) fn show_chat_snapshot_for_test(
     runtime
         .handle()
         .expect("a chat snapshot is shown on a live conversation")
-        .replace_snapshot_for_test(snapshot);
+        .publish_snapshot_for_test(snapshot);
     runtime.show(true);
     preparation::drain_fixture(runtime);
     assert_eq!(

@@ -2224,6 +2224,51 @@ fn a_chat_shown_again_catches_up_with_what_it_missed() {
     }
 }
 
+/// What a chat holds when it is shown isn't always what its reader saw last.
+/// One attached out of sight they have not seen at all, and one they left at
+/// its end may have read ahead to a long answer. Either rests at that answer,
+/// and goes on from there to what it missed.
+#[test]
+fn a_chat_that_holds_what_nobody_saw_yet_catches_up_too() {
+    for (attached, missed) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut reader = NativeReader::new(&[said("prompt", chat::Role::User, "Why?")]);
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        reader.runtime_mut().set_visible(false).unwrap();
+        if attached {
+            reader.runtime().scroll_memory.clear();
+        }
+        let long = "One line of a long answer.\n\n".repeat(80);
+        let mut next = (*reader.handle.snapshot()).clone();
+        next.generation += 1;
+        next.items
+            .push(Arc::new(said("answer", chat::Role::Assistant, long)));
+        reader.handle.deliver_snapshot_for_test(next.clone());
+
+        reader.runtime_mut().set_visible(true).unwrap();
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        let rest = reader.runtime().scroll_memory.resting();
+        assert_eq!(rest.expect("rests at its first line").message, "answer");
+        if !missed {
+            reader.handle.deliver_unchanged_for_test();
+            reader.runtime_mut().refresh();
+        }
+        next.generation += 1;
+        next.items
+            .push(Arc::new(said("reply", chat::Role::User, "And then?")));
+        reader.handle.deliver_snapshot_for_test(next);
+        reader.runtime_mut().refresh();
+        assert_eq!(
+            reader.runtime().scroll_memory.catching_up(),
+            missed,
+            "attached out of sight: {attached}"
+        );
+    }
+}
+
 /// The window follows what arrives, and would push out what a reader reads.
 /// One left at the first line of an answer takes it over with the first notch
 /// from there, whichever way, and further notches cost the model nothing.

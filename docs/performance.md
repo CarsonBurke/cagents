@@ -964,13 +964,20 @@ state, process identity, sampled UI CPU/RSS/PSS, and time boundaries alongside
 raw samples. Exercise `huge 1024`, `stream 300 300`, 43 composer characters,
 40 wheel notches, Find, selection/copy, and a hidden `tools 300` child. Opening
 the 1 MiB answer has a 150 MB RSS growth budget. Switching away keeps the
-most recently hidden chats warm (`crates/cagents-ui/src/app/chat_ui/warm.rs`): at most 8, within
-an estimated 96 MiB of heap together, and none over 32 MiB, which goes cold as
-it hides. The estimate is calibrated against the heap cooling frees, measured
-by `frame_cost::measurements::what_a_warm_hidden_chat_holds`. After switching away from a
-chat that goes cold, the UI must return within 30 MB of its prior baseline;
-while chats are warm, within 30 MB of that baseline plus their estimate. Record
-RSS for 1, 4, 8 and 9 hidden chats, the ninth sending the first cold. Freed
+most recently hidden chats warm (`crates/cagents-ui-transcript/src/chat_ui/warm.rs`): at most 8,
+within an estimated 96 MiB of heap together, and none over 32 MiB, which goes
+cold as it hides. The estimate is calibrated against the heap cooling frees,
+measured by `frame_cost::measurements::what_a_warm_hidden_chat_holds`. A chat
+that isn't warm, or was never shown, gives up what was prepared of its messages
+and keeps the messages, usually about a third of a megabyte: opening it then
+reads nothing from the daemon first. The window keeps up to 64 MiB of these
+cold transcripts, the ones left last first. A hidden read can briefly exceed
+that budget. When its reply grows the transcript, the window trims again on
+the next delivery of chat updates. After switching away from a chat that
+goes cold, the UI must return within 30 MB of its prior baseline plus its
+messages; while chats are warm, within 30 MB of that baseline plus their
+estimate. Record RSS for 1, 4, 8 and 9 hidden chats, the ninth sending the first
+cold. Freed
 heap is not always returned to the system, so compare RSS after the repeat
 cycles too, not only after the first. Repeat hide/reveal and close cycles,
 including Hide tab. Use the isolated development runner described in

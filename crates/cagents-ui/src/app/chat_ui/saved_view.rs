@@ -2,12 +2,13 @@
 //! read.
 //!
 //! A chat that could not be reached would otherwise show an empty page above
-//! the way back to it, though its conversation is on disk. The daemon opens
-//! that conversation to read, as Resume's preview does: under an identity of
-//! its own, starting no agent and leaving alone whichever one may still hold
-//! it. The page comes from there until the chat connects. Everything else the
-//! pane says, that it isn't connected and how to go on, stays the pane's own,
-//! and nothing is ever sent through this reader.
+//! the way back to it, or one that ends where this window last read it, though
+//! its conversation is on disk. The daemon opens that conversation to read, as
+//! Resume's preview does: under an identity of its own, starting no agent and
+//! leaving alone whichever one may still hold it. The page comes from there
+//! until the chat connects. Everything else the pane says, that it isn't
+//! connected and how to go on, stays the pane's own, and nothing is ever sent
+//! through this reader.
 //!
 //! A chat someone resumes opens this way too, beside the start of its agent,
 //! which can take long. Until that answers, the page is there to read and the
@@ -224,20 +225,30 @@ impl Runtime {
         stands.then_some(shown)
     }
 
-    /// Whether the page has nothing to show that reading the saved
-    /// conversation would.
+    /// Whether the page shows nothing, or only what was held for it while it
+    /// was out of sight or until its next page was read, and the connection
+    /// that could say what was missed has ended.
+    fn page_falls_short(&self) -> bool {
+        self.snapshot.items.is_empty()
+            || !self.retains_source_body()
+                && self.reader().is_some_and(|handle| {
+                    !handle.is_connected() && (handle.is_behind() || self.kept_place.is_some())
+                })
+    }
+
+    /// Whether reading the saved conversation would show more than the page
+    /// does.
     fn wants_saved_view(&self) -> bool {
-        let empty = match &self.saved_view {
-            None => self.snapshot.items.is_empty(),
-            // The daemon it read from has gone, and hiding let go of the page.
-            Some(SavedView::Open(_, handle)) => {
-                !handle.is_connected() && self.snapshot.items.is_empty()
-            }
+        let unread = match &self.saved_view {
+            None => true,
+            // The daemon it read from has gone.
+            Some(SavedView::Open(_, handle)) => !handle.is_connected(),
             Some(SavedView::Opening(_) | SavedView::Unavailable) => false,
         };
-        empty
+        unread
             && self.disconnected
             && self.is_visible()
+            && self.page_falls_short()
             && !self.closed_elsewhere
             && !self.is_draft()
             && match self.rejoin {
@@ -699,7 +710,8 @@ impl Cagents {
     }
 
     /// Opens the saved conversation of each chat on screen that isn't
-    /// connected and has no page. Off screen, one waits until it is shown.
+    /// connected and has no page, or one that may lack what was said last.
+    /// Off screen, one waits until it is shown.
     pub(in crate::app) fn open_saved_views(&mut self) -> Task<Message> {
         let timed = self.time_page_waits();
         let wanted: Vec<_> = self
@@ -770,11 +782,27 @@ impl Cagents {
         };
         match result {
             Some(Ok(handle)) => {
+                // What the page shows already stays until this has something
+                // to show and holds the reader's place. That is looked for
+                // anew in each one.
+                runtime.kept_place = runtime.place_to_keep(runtime.session.id, &handle.snapshot());
+                let awaited = if runtime.kept_place.is_some() {
+                    Self::await_kept_place(runtime.target)
+                } else {
+                    Task::none()
+                };
+                runtime.forget_history_requests();
                 runtime.saved_view = Some(SavedView::Open(view, handle));
+                // What the chat's own connection held when it ended is older
+                // than this one's page, and mustn't come back should this end
+                // as well.
+                if let Some(ended) = runtime.handle().filter(|own| !own.is_connected()) {
+                    let _ = ended.hand_off_source_body();
+                }
                 if let Err(error) = runtime.present() {
                     tracing::debug!(card = %view.card, %error, "could not follow a saved chat");
                 }
-                self.saved_view_changed(view)
+                Task::batch([awaited, self.saved_view_changed(view)])
             }
             Some(Err(failure)) => {
                 tracing::debug!(card = %view.card, error = %failure.message, "could not read an unconnected chat's saved chat");
@@ -922,19 +950,140 @@ mod tests {
         }
     }
 
+    fn opened(view: Target, result: Result<Arc<ClientHandle>, chat::StartFailure>) -> Message {
+        let result = Ready(Arc::new(Mutex::new(Some(result))));
+        Message::ChatUi(Action::SavedViewOpened(view, result))
+    }
+
     fn answer(
         app: &mut Cagents,
         view: Target,
         result: Result<Arc<ClientHandle>, chat::StartFailure>,
     ) {
-        drop(app.update(Message::ChatUi(Action::SavedViewOpened(
-            view,
-            Ready(Arc::new(Mutex::new(Some(result)))),
-        ))));
+        drop(app.update(opened(view, result)));
+    }
+
+    /// Whether `task` goes on to look for the place that `target`'s page keeps.
+    fn seeks(task: Task<Message>, target: Target) -> bool {
+        use iced::futures::StreamExt;
+
+        let Some(mut output) = iced::runtime::task::into_stream(task) else {
+            return false;
+        };
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        executor.block_on(async move {
+            while let Some(event) = output.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                    Action::SeekKeptPlace(place, None),
+                ))) = event
+                    && place == target
+                {
+                    return true;
+                }
+            }
+            false
+        })
     }
 
     fn shown(app: &Cagents, card: CardId) -> String {
         visible_text(app, card).join("\n")
+    }
+
+    /// A message by its ID, as Claude names them.
+    fn id(index: u64) -> String {
+        format!("msg_{index}:0")
+    }
+
+    /// The messages `range` of a conversation of 520.
+    fn part(range: std::ops::Range<u64>) -> Snapshot {
+        Snapshot {
+            has_earlier: true,
+            has_later: range.end < 520,
+            history: chat::HistoryExtent {
+                before: range.start,
+                ..chat::HistoryExtent::default()
+            },
+            items: range
+                .map(|index| presentation_text(&id(index), &format!("Answer {index}")))
+                .collect(),
+            ..Snapshot::default()
+        }
+    }
+
+    fn install(snapshot: &mut Snapshot, read: Snapshot) {
+        snapshot.has_earlier = read.has_earlier;
+        snapshot.has_later = read.has_later;
+        snapshot.history = read.history;
+        snapshot.items = read.items;
+    }
+
+    /// Someone reads messages 205 and 206.
+    fn read_back(app: &Cagents, card: CardId) {
+        chat_runtime(app, card)
+            .scroll_memory
+            .save_window(None, &[&id(205), &id(206)]);
+    }
+
+    /// What reads the conversation now says where message 205 is, and goes
+    /// there.
+    fn seek_back(app: &mut Cagents, card: CardId, target: Target) {
+        let found = chat::find::Found {
+            matches: Vec::new(),
+            start: 0,
+            end: 0,
+            next: chat::find::Place::default(),
+            known: Some(205),
+            newest: None,
+            since: None,
+            done: true,
+            earlier: chat::find::Earlier::Loading,
+            words: false,
+        };
+        drop(app.handle_chat_ui(Action::SeekKeptPlace(target, None)));
+        drop(app.handle_chat_ui(Action::SeekKeptPlace(
+            target,
+            Some(Ok(Some(Box::new(found)))),
+        )));
+        assert!(
+            chat_runtime(app, card)
+                .commands
+                .repeats(&Command::Seek { index: 205 })
+        );
+        settle(app, card, Ok(()));
+    }
+
+    /// The page begins at message 173 now, and they are where they were.
+    fn assert_reads_on(app: &Cagents, card: CardId) {
+        let runtime = chat_runtime(app, card);
+        assert!(runtime.kept_place.is_none());
+        assert_eq!(runtime.snapshot.items[0].id, id(173));
+        for index in [205, 206] {
+            assert!(!runtime.cache[&id(index)].placeholder, "it stays drawn");
+        }
+        assert_eq!(
+            runtime.scroll_memory.reading_rows(None),
+            HashSet::from([id(205), id(206)])
+        );
+    }
+
+    /// `card`'s page loses what it was read from while it is out of sight, and
+    /// is shown again.
+    fn lose_out_of_sight(app: &mut Cagents, card: CardId, cooled: bool) {
+        let runtime = chat_runtime_mut(app, card);
+        let reader = runtime.reader().unwrap().clone();
+        runtime.set_visible(false).unwrap();
+        if cooled {
+            runtime.cool();
+        }
+        reader.disconnect_for_test();
+        runtime.set_disconnected(true);
+        runtime.set_visible(true).unwrap();
+        preparation::drain_fixture(runtime);
+        drop(app.open_saved_views());
     }
 
     /// The page is there to read, and nothing is said of an agent that the
@@ -1026,7 +1175,8 @@ mod tests {
         assert!(Arc::ptr_eq(from, &handle.snapshot()));
     }
 
-    /// A chat out of sight keeps nothing of the page it showed.
+    /// A chat that went cold out of sight keeps nothing of the page it showed
+    /// but what was read for it.
     #[test]
     fn a_hidden_saved_page_is_let_go() {
         let (mut app, card, _) = unconnected(Provider::Claude);
@@ -1224,78 +1374,26 @@ mod tests {
     fn connecting_keeps_the_place_in_the_saved_conversation() {
         let (mut app, card, target) = unconnected(Provider::Claude);
         let view = opening(&app, card);
-        let id = |index: u64| format!("msg_{index}:0");
-        let page = |range: std::ops::Range<u64>| Snapshot {
-            has_earlier: true,
-            has_later: range.end < 520,
-            history: chat::HistoryExtent {
-                before: range.start,
-                ..chat::HistoryExtent::default()
-            },
-            items: range
-                .map(|index| presentation_text(&id(index), &format!("Answer {index}")))
-                .collect(),
-            ..Snapshot::default()
-        };
-        let handle = saved(&app, card, page(200..328));
+        let handle = saved(&app, card, part(200..328));
         answer(&mut app, view, Ok(handle));
         preparation::drain_fixture(chat_runtime_mut(&mut app, card));
-        chat_runtime(&app, card)
-            .scroll_memory
-            .save_window(None, &[&id(205), &id(206)]);
+        read_back(&app, card);
 
         drop(app.handle_chat_ui(Action::Reconnect(target)));
         let target = chat_runtime_attempt(&app, card);
         let handle = fixture_handle(&app, card, Some(THREAD));
-        let install = |snapshot: &mut Snapshot, read: Snapshot| {
-            snapshot.has_earlier = read.has_earlier;
-            snapshot.has_later = read.has_later;
-            snapshot.history = read.history;
-            snapshot.items = read.items;
-        };
-        republish(&handle, |snapshot| install(snapshot, page(500..520)));
+        republish(&handle, |snapshot| install(snapshot, part(500..520)));
         answer_start(&mut app, target, Ok(handle.clone()));
         let runtime = chat_runtime(&app, card);
         assert!(runtime.connected() && runtime.saved_view.is_none());
         assert!(runtime.kept_place.is_some());
         assert_eq!(runtime.snapshot.items[0].id, id(200));
 
-        let found = chat::find::Found {
-            matches: Vec::new(),
-            start: 0,
-            end: 0,
-            next: chat::find::Place::default(),
-            known: Some(205),
-            newest: None,
-            since: None,
-            done: true,
-            earlier: chat::find::Earlier::Loading,
-            words: false,
-        };
-        drop(app.handle_chat_ui(Action::SeekKeptPlace(target, None)));
-        drop(app.handle_chat_ui(Action::SeekKeptPlace(
-            target,
-            Some(Ok(Some(Box::new(found)))),
-        )));
-        assert!(
-            chat_runtime(&app, card)
-                .commands
-                .repeats(&Command::Seek { index: 205 })
-        );
-        settle(&mut app, card, Ok(()));
+        seek_back(&mut app, card, target);
         publish(&mut app, target, &handle, |snapshot| {
-            install(snapshot, page(173..301));
+            install(snapshot, part(173..301));
         });
-        let runtime = chat_runtime(&app, card);
-        assert!(runtime.kept_place.is_none());
-        assert_eq!(runtime.snapshot.items[0].id, id(173));
-        for index in [205, 206] {
-            assert!(!runtime.cache[&id(index)].placeholder, "it stays drawn");
-        }
-        assert_eq!(
-            runtime.scroll_memory.reading_rows(None),
-            HashSet::from([id(205), id(206)])
-        );
+        assert_reads_on(&app, card);
     }
 
     /// Reading further back holds up neither Send nor Reconnect, and the
@@ -1474,6 +1572,219 @@ mod tests {
         assert!(!chat_runtime(&app, card).wants_saved_view());
         chat_runtime_mut(&mut app, card).show(true);
         assert!(chat_runtime(&app, card).wants_saved_view());
+    }
+
+    /// What a hidden chat holds ends where this window last read it. With its
+    /// connection gone, the saved conversation says what came since. The page
+    /// there is stays until it does.
+    #[test]
+    fn a_chat_lost_out_of_sight_shows_what_was_said_since() {
+        for (provider, cooled) in [
+            (Provider::Claude, false),
+            (Provider::Claude, true),
+            (Provider::Codex, false),
+        ] {
+            let (mut app, card, target) = live_app_for(provider, Some(THREAD));
+            size(&mut app);
+            let handle = chat_runtime(&app, card).handle().unwrap().clone();
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.items = page("The shed is tidy.").items;
+            });
+            preparation::drain_fixture(chat_runtime_mut(&mut app, card));
+            lose_out_of_sight(&mut app, card, cooled);
+            let view = opening(&app, card);
+            assert_eq!(chat_runtime(&app, card).snapshot.items.len(), 2);
+
+            // The service can answer before it has read a page.
+            let session = chat_runtime(&app, card).session.clone();
+            let handle = Arc::new(ClientHandle::fixture(session, Snapshot::default()));
+            answer(&mut app, view, Ok(handle.clone()));
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.reads_saved_view() && !runtime.can_page());
+            assert_eq!(runtime.snapshot.items.len(), 2);
+
+            republish(&handle, |snapshot| {
+                snapshot.exited = true;
+                snapshot.items = page("The shed is tidy.").items;
+                snapshot
+                    .items
+                    .push(item("new", chat::Role::Assistant, text("And painted.")));
+            });
+            drop(app.update(Message::ChatUi(Action::Wake(view, Wake::Changed))));
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.can_page() && !runtime.wants_saved_view());
+            assert_eq!(runtime.snapshot.items.len(), 3);
+            for id in ["ask", "answer"] {
+                assert!(!runtime.cache[id].placeholder, "{id} stays drawn");
+            }
+        }
+    }
+
+    /// The service that read a saved conversation can end out of sight too.
+    #[test]
+    fn a_saved_page_lost_out_of_sight_is_read_again() {
+        let (mut app, card, target) = unconnected(Provider::Claude);
+        let first = opening(&app, card);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, first, Ok(handle));
+        preparation::drain_fixture(chat_runtime_mut(&mut app, card));
+        // It ends before an earlier page it was asked for has come.
+        drop(app.chat_send(target, Command::LoadEarlier, false));
+        settle(&mut app, card, Ok(()));
+        lose_out_of_sight(&mut app, card, false);
+        let again = opening(&app, card);
+        assert_ne!(again, first);
+        assert_eq!(chat_runtime(&app, card).snapshot.items.len(), 2);
+
+        let mut read = page("The shed is tidy.");
+        read.items
+            .push(item("new", chat::Role::Assistant, text("And painted.")));
+        let handle = saved(&app, card, read);
+        answer(&mut app, again, Ok(handle));
+        assert_eq!(chat_runtime(&app, card).snapshot.items.len(), 3);
+        drop(app.chat_send(target, Command::LoadEarlier, false));
+        let commands = &chat_runtime(&app, card).commands;
+        assert!(commands.repeats(&Command::LoadEarlier), "it is asked too");
+    }
+
+    /// Its page stays until the next one is there. The chat's own connection
+    /// ended before it and holds less.
+    #[test]
+    fn a_saved_page_stays_while_it_is_opened_again() {
+        for cooled in [false, true] {
+            let (mut app, card, target) = live_app_for(Provider::Claude, Some(THREAD));
+            size(&mut app);
+            let own = chat_runtime(&app, card).handle().unwrap().clone();
+            publish(&mut app, target, &own, |snapshot| {
+                snapshot.items = page("The shed is tidy.").items;
+            });
+            lose_out_of_sight(&mut app, card, false);
+            let view = opening(&app, card);
+            let mut read = page("The shed is tidy.");
+            read.items
+                .push(item("new", chat::Role::Assistant, text("And painted.")));
+            let handle = saved(&app, card, read);
+            answer(&mut app, view, Ok(handle));
+            assert_eq!(own.body_bytes(), 0);
+            // A message held now comes after the one on the page.
+            let held = chat_runtime(&app, card).held_prompt_anchor();
+            assert_eq!(held.unwrap().last_user.as_deref(), Some("ask"));
+
+            lose_out_of_sight(&mut app, card, cooled);
+            assert_ne!(opening(&app, card), view);
+            // As a message does once it has been prepared.
+            chat_runtime_mut(&mut app, card).refresh();
+            assert_eq!(chat_runtime(&app, card).snapshot.items.len(), 3);
+        }
+    }
+
+    /// One that ends in front of the person before it has read a page leaves
+    /// them with what was held.
+    #[test]
+    fn a_saved_page_lost_before_it_was_read_is_read_again() {
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some(THREAD));
+        size(&mut app);
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = page("The shed is tidy.").items;
+        });
+        preparation::drain_fixture(chat_runtime_mut(&mut app, card));
+        lose_out_of_sight(&mut app, card, false);
+        let first = opening(&app, card);
+        let session = chat_runtime(&app, card).session.clone();
+        let handle = Arc::new(ClientHandle::fixture(session, Snapshot::default()));
+        answer(&mut app, first, Ok(handle.clone()));
+        assert!(!chat_runtime(&app, card).wants_saved_view());
+
+        handle.disconnect_for_test();
+        drop(app.open_saved_views());
+        let again = opening(&app, card);
+        assert_ne!(again, first);
+        assert_eq!(chat_runtime(&app, card).snapshot.items.len(), 2);
+
+        let mut read = page("The shed is tidy.");
+        read.items
+            .push(item("new", chat::Role::Assistant, text("And painted.")));
+        let handle = saved(&app, card, read);
+        answer(&mut app, again, Ok(handle));
+        assert_eq!(chat_runtime(&app, card).snapshot.items.len(), 3);
+    }
+
+    /// Someone far back in the conversation stays there while the saved one,
+    /// which begins at its newest page, finds its way to them. What reads it
+    /// can end on the way there, and the next one is asked for the place too.
+    #[test]
+    fn a_chat_lost_out_of_sight_keeps_the_place_in_it() {
+        for ends in [false, true] {
+            let (mut app, card, target) = live_app_for(Provider::Claude, Some(THREAD));
+            size(&mut app);
+            let handle = chat_runtime(&app, card).handle().unwrap().clone();
+            publish(&mut app, target, &handle, |snapshot| {
+                install(snapshot, part(200..328));
+            });
+            preparation::drain_fixture(chat_runtime_mut(&mut app, card));
+            read_back(&app, card);
+            lose_out_of_sight(&mut app, card, false);
+
+            let mut view = opening(&app, card);
+            let mut handle = saved(&app, card, part(500..520));
+            assert!(seeks(app.update(opened(view, Ok(handle.clone()))), target));
+            if ends {
+                seek_back(&mut app, card, target);
+                handle.disconnect_for_test();
+                drop(app.open_saved_views());
+                assert_ne!(opening(&app, card), view);
+                view = opening(&app, card);
+                handle = saved(&app, card, part(500..520));
+                assert!(seeks(app.update(opened(view, Ok(handle.clone()))), target));
+            }
+            assert!(chat_runtime(&app, card).kept_place.is_some());
+            assert_eq!(chat_runtime(&app, card).snapshot.items[0].id, id(200));
+
+            seek_back(&mut app, card, target);
+            republish(&handle, |snapshot| install(snapshot, part(173..301)));
+            drop(app.update(Message::ChatUi(Action::Wake(view, Wake::Changed))));
+            assert_reads_on(&app, card);
+        }
+    }
+
+    /// A message held for a chat that isn't connected comes after the last one
+    /// on its page. Before that is read, nobody can say where it comes.
+    #[test]
+    fn a_message_is_held_after_the_last_one_on_the_page() {
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        assert_eq!(chat_runtime(&app, card).held_prompt_anchor(), None);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle));
+        let held = chat_runtime(&app, card).held_prompt_anchor();
+        assert_eq!(held.unwrap().last_user.as_deref(), Some("ask"));
+    }
+
+    /// One whose connection ended in front of the person missed nothing it
+    /// could have shown them, and neither did one a Resume is taking over.
+    #[test]
+    fn a_page_that_ended_in_sight_is_not_read_again() {
+        for resumes in [false, true] {
+            let (mut app, card, target) = live_app_for(Provider::Claude, Some(THREAD));
+            size(&mut app);
+            let handle = chat_runtime(&app, card).handle().unwrap().clone();
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.items = page("The shed is tidy.").items;
+            });
+            let runtime = chat_runtime_mut(&mut app, card);
+            if resumes {
+                runtime.freeze_resume_source();
+            }
+            handle.disconnect_for_test();
+            runtime.set_disconnected(true);
+            assert!(!runtime.wants_saved_view());
+
+            runtime.set_visible(false).unwrap();
+            runtime.set_visible(true).unwrap();
+            assert!(!runtime.wants_saved_view());
+            assert_eq!(runtime.snapshot.items.len(), 2);
+        }
     }
 
     /// A saved chat that someone just opened, on screen, with its agent still

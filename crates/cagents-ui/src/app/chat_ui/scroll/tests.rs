@@ -4921,7 +4921,7 @@ mod resting {
         assert_eq!(worked(&memory), rest);
         // Gone again before it showed them anything, it is as they saw it.
         memory.look_away(Some(seen("more")));
-        assert_eq!(memory.resting().unwrap().away.unwrap().last, "answer");
+        assert_eq!(memory.away().unwrap().last, "answer");
         memory.catch_up();
         // Not before the window holds the end, where it was held for them.
         {
