@@ -447,7 +447,6 @@ impl Draft {
             crate::ui_controls::field::select(names, selected, move |index| {
                 Action::Command(ids.get(index).copied().flatten())
             })
-            .quiet()
             .name("Instructions")
             .into(),
         )
@@ -499,7 +498,6 @@ fn select_row<'a, S: AsRef<str> + Clone + 'static>(
         label,
         detail,
         crate::ui_controls::field::select(options, selected, choose)
-            .quiet()
             .name(label)
             .into(),
     )
@@ -695,7 +693,6 @@ impl Draft {
                 "",
                 self.launch
                     .model_select(models, |id| known.label(provider, id), Action::Model)
-                    .quiet()
                     .into(),
             ),
         ];
@@ -710,7 +707,7 @@ impl Draft {
             ));
         }
         if let Some(select) = self.launch.effort_select(models, Action::Effort) {
-            rows.push(field("Reasoning effort", "", select.quiet().into()));
+            rows.push(field("Reasoning effort", "", select.into()));
         }
         let choices = self.permission_choices();
         rows.push(select_row(
@@ -814,7 +811,6 @@ impl Draft {
             Action::Agent(provider, account)
         })
         .providers(providers)
-        .quiet()
         .name("Account");
         field("Account", detail, select.into()).error(error)
     }
