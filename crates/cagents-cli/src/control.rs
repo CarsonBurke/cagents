@@ -339,6 +339,7 @@ impl AppError {
 fn error_exit_code(error: &AppError) -> ExitCode {
     match error.kind {
         "timeout" | "shutdown_timeout" => ExitCode::from(3),
+        messages::ASKS_FIRST => ExitCode::from(6),
         _ => ExitCode::FAILURE,
     }
 }

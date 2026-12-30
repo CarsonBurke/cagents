@@ -265,6 +265,23 @@ pub const GUESSED_TTL_MS: u64 = 60 * 60 * 1000;
 /// out that its cache went cold.
 pub const COLD_CONTEXT_TOKENS: u64 = 10_000;
 
+/// What waking a session whose cache went cold costs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeCost {
+    /// How long ago it was last active.
+    pub inactive_ms: u64,
+    /// The context its provider reads again.
+    pub context_tokens: u64,
+}
+
+/// `cagents send` asks before it wakes a session at a cost above this.
+pub const ASKED_ABOUT_TOKENS: u64 = 100_000;
+/// How long a session is inactive before `cagents send` asks where neither
+/// its provider nor its own requests said how long the cache lasts: no
+/// provider documents keeping one longer, and a wrong guess here stops a
+/// message, where in a listing it is only a word too many.
+const ASKED_ABOUT_UNTOLD_MS: u64 = 24 * GUESSED_TTL_MS;
+
 /// Whether a conversation's prompt cache likely still holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Warmth {
@@ -383,6 +400,31 @@ impl Member {
             .then_some(cache.context_tokens)
     }
 
+    /// What a message would cost that wakes the session at `now`, in Unix
+    /// milliseconds, where its cache went cold with enough context for that
+    /// to matter. One a usage limit stops reads nothing until it lifts.
+    pub fn wake_cost(&self, now: u64) -> Option<WakeCost> {
+        let context_tokens = self.cold_context(now).filter(|_| self.limit.is_none())?;
+        let active_at = self
+            .seen_active_at()
+            .or_else(|| Some(self.cache?.requested_at))?;
+        Some(WakeCost {
+            inactive_ms: now.saturating_sub(active_at),
+            context_tokens,
+        })
+    }
+
+    /// [`Self::wake_cost`] where it is worth asking the sender about first.
+    pub fn asked_about(&self, now: u64) -> Option<WakeCost> {
+        let told = self
+            .cache
+            .is_some_and(|cache| matches!(cache.basis, TtlBasis::Reported | TtlBasis::Observed));
+        self.wake_cost(now).filter(|cost| {
+            cost.context_tokens > ASKED_ABOUT_TOKENS
+                && (told || cost.inactive_ms >= ASKED_ABOUT_UNTOLD_MS)
+        })
+    }
+
     /// Whether the conversation's prompt cache likely still holds at `now`,
     /// in Unix milliseconds. A working conversation keeps refreshing it, and
     /// an exited one is reopened with its system prompt rebuilt, so its cache
@@ -404,26 +446,32 @@ impl Member {
     /// The daemon's estimate of the conversation's prompt cache, or a guess
     /// from when it was last active where the daemon has none: several
     /// providers say neither when they were asked nor how long they keep a
-    /// cache. A turn counts as activity only when it starts and ends, so one
-    /// held up by a request was active when it asked, and of one held open by
-    /// what it started, such as subagents, nothing tells. None there, and
-    /// where its context is unknown, as in a terminal.
+    /// cache. None where what it started, such as subagents, holds its turn
+    /// open, as nothing tells when it handed over, and where its context is
+    /// unknown, as in a terminal.
     pub fn prompt_cache(&self) -> Option<PromptCache> {
         self.cache.or_else(|| {
             if self.session.state == ActivityState::Background {
                 return None;
             }
-            let asked_at = self
-                .request
-                .as_ref()
-                .and_then(|request| request.asked_at_ms);
             Some(PromptCache {
-                requested_at: self.active_at.max(asked_at)?,
+                requested_at: self.seen_active_at()?,
                 ttl_ms: GUESSED_TTL_MS,
                 basis: TtlBasis::Guessed,
                 context_tokens: self.context?.tokens,
             })
         })
+    }
+
+    /// When it was last active, in Unix milliseconds. A turn counts as
+    /// activity only when it starts and ends, so one held up by a request was
+    /// active when it asked.
+    fn seen_active_at(&self) -> Option<u64> {
+        let asked_at = self
+            .request
+            .as_ref()
+            .and_then(|request| request.asked_at_ms);
+        self.active_at.max(asked_at)
     }
 }
 

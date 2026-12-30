@@ -7,7 +7,7 @@ use cagents::agent_execution::{
     directory::{
         Entry, Listed as Selection, Listing as DaemonListing, Member, Members, Owner,
         PanePlacement, PromptCache, Relation, Scope, SessionAccount, Sessions, Shown, Surface,
-        TtlBasis, UsageLimit, Warmth,
+        TtlBasis, UsageLimit, WakeCost, Warmth,
     },
 };
 use cagents::control::grammar::sessions::*;
@@ -1949,14 +1949,41 @@ pub(super) fn token_count(tokens: u64) -> String {
     }
 }
 
-/// That a message woke a session whose prompt cache had likely expired, with
-/// the `tokens` of context its provider reads again. `whose` names the
-/// session, such as `Its` after a line that names it.
-pub(super) fn cold_wake(whose: &str, tokens: u64) -> String {
+/// That a message woke a session at this `cost`. `who` names the session,
+/// such as `It` after a line that names it.
+pub(super) fn cold_wake(who: &str, cost: WakeCost) -> String {
     format!(
-        "{whose} prompt cache had likely expired, so its provider reads all {} tokens of its context again.",
-        token_count(tokens)
+        "{who} had been inactive for {}, so waking it rereads {} tokens.",
+        inactive(cost),
+        token_count(cost.context_tokens)
     )
+}
+
+/// That a message was not sent since waking its recipient has this `cost`.
+pub(super) fn asks_first(cost: WakeCost) -> String {
+    format!(
+        "Not sent: the chat has been inactive for {}, so waking it rereads {} tokens. Send with --anyway if it's worth it.",
+        inactive(cost),
+        token_count(cost.context_tokens)
+    )
+}
+
+/// How long the session was inactive, as a listing says when it was active,
+/// with its unit spelled out for a sentence.
+fn inactive(cost: WakeCost) -> String {
+    let ago = super::format::elapsed(0, cost.inactive_ms);
+    let (amount, unit) = ago.split_once(' ').unwrap_or((&ago, ""));
+    let unit = match unit {
+        "min" => "minute",
+        "hr" => "hour",
+        _ => return ago,
+    };
+    let plural = if matches!(amount, "1" | "<1") {
+        ""
+    } else {
+        "s"
+    };
+    format!("{amount} {unit}{plural}")
 }
 
 /// One fact in a row's context, and how readily it gives way when the row

@@ -1156,6 +1156,27 @@ impl Operation for SendOnce {
     type Reply = Recorded<crate::agent_execution::mailbox::Handed, { super::BACKGROUND_WORK }>;
 }
 
+/// [`SendOnce`] that leaves nothing where the message would wake a session at
+/// a cost worth asking its sender about; see
+/// [`crate::agent_execution::directory::Member::asked_about`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendAsking(pub SendOnce);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SendAskingReply {
+    Handed(Box<<SendOnce as Operation>::Reply>),
+    /// Nothing was left.
+    Asks {
+        session: crate::model::TerminalId,
+        cost: crate::agent_execution::directory::WakeCost,
+    },
+}
+
+impl Operation for SendAsking {
+    const CAPABILITY: Capability = Capability::SendAsking;
+    type Reply = SendAskingReply;
+}
+
 /// Reads what each open agent whose status `authority` may read lost when it
 /// was cut off or crashed, in a line, until it works again or the person
 /// settles it. An agent's last run may have succeeded with a command still
@@ -3442,6 +3463,61 @@ mod tests {
     }
 
     #[test]
+    fn send_asking_frames_match_the_recording() {
+        use crate::agent_execution::{
+            Lineage,
+            directory::WakeCost,
+            mailbox::{Delivery, Handed, Message, Outgoing, Party, Reach, Sent, State, To},
+        };
+        let id = crate::model::MessageId::from_uuid(uuid::Uuid::from_u128(1));
+        let session = TerminalId::from_uuid(uuid::Uuid::from_u128(2));
+        let body = "The tests pass now";
+        let handed = SendAskingReply::Handed(Box::new(Recorded(Handed {
+            delivery: Delivery {
+                sent: Sent {
+                    message: Message {
+                        id,
+                        from: Party::user(),
+                        to: Party {
+                            lineage: Some(Lineage(session)),
+                            ..Party::user()
+                        },
+                        reply_to: None,
+                        body: body.into(),
+                        wait_until_ms: None,
+                        state: State::Pending,
+                        created_ms: 1_000,
+                    },
+                    reach: Reach::Conversation,
+                },
+                recipient: None,
+                taken: None,
+            },
+            agent: None,
+        })));
+        let asks = SendAskingReply::Asks {
+            session,
+            cost: WakeCost {
+                inactive_ms: 50_400_000,
+                context_tokens: 160_000,
+            },
+        };
+        exchanges_match_their_recording(
+            333,
+            &[SendAsking(SendOnce {
+                authority: Default::default(),
+                id,
+                outgoing: Outgoing {
+                    to: To::Session("reviewer".into()),
+                    body: body.into(),
+                    wait_ms: None,
+                },
+            })],
+            &[handed, asks],
+        );
+    }
+
+    #[test]
     fn chat_task_stop_frames_match_the_recording() {
         exchange_matches_its_recording(
             330,
@@ -5259,6 +5335,58 @@ mod tests {
             diagnostics: Vec::new(),
         });
         exchange_matches_its_recording(319, &request, &reply);
+    }
+
+    /// Checks one of each kind of an operation's requests and replies.
+    fn exchanges_match_their_recording<R>(version: u16, requests: &[R], replies: &[R::Reply])
+    where
+        R: Operation + PartialEq + std::fmt::Debug,
+        R::Reply: PartialEq + std::fmt::Debug,
+    {
+        let feature = R::CAPABILITY;
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let framed = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let sent =
+                    NamedEnvelope::new(version, 46, proof.clone(), feature, request).unwrap();
+                assert_eq!(&sent.decode_payload::<R>().unwrap(), request);
+                framed(sent)
+            })
+            .collect();
+        let responses: Vec<_> = replies
+            .iter()
+            .map(|reply| {
+                let sent = NamedEnvelope::new(version, 46, proof.clone(), feature, reply).unwrap();
+                assert_eq!(&sent.decode_payload::<R::Reply>().unwrap(), reply);
+                framed(sent)
+            })
+            .collect();
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests,
+            "responses": responses,
+        });
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities")
+            .join(format!("{}.json", feature.name()));
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
     }
 
     /// Frames an exchange under protocol `version` and compares it with the

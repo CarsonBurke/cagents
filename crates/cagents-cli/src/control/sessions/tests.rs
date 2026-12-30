@@ -916,6 +916,66 @@ fn a_providers_long_reset_wording_is_cut() {
     assert!(reset.width() <= 28 && reset.ends_with('…'), "{shown}");
 }
 
+/// `cagents send` asks first only where the context is large and the cache is
+/// known to be gone. A lifetime nothing measured counts only after a day.
+#[test]
+fn a_sender_is_asked_only_about_a_chat_known_to_be_cold() {
+    use cagents::agent_execution::directory::{ContextUsage, PromptCache, TtlBasis};
+    const HOUR: u64 = 3600 * 1000;
+    let mut told = live(entry());
+    told.active_at = Some(0);
+    told.cache = Some(PromptCache {
+        requested_at: 0,
+        ttl_ms: HOUR,
+        basis: TtlBasis::Reported,
+        context_tokens: 160_000,
+    });
+    assert_eq!(told.asked_about(HOUR - 1), None);
+    let cost = told.asked_about(14 * HOUR).unwrap();
+    assert_eq!(
+        (cost.inactive_ms, cost.context_tokens),
+        (14 * HOUR, 160_000)
+    );
+
+    let mut small = told.clone();
+    small.cache.as_mut().unwrap().context_tokens = 100_000;
+    assert_eq!(small.asked_about(14 * HOUR), None);
+    assert!(small.wake_cost(14 * HOUR).is_some());
+    let mut limited = told.clone();
+    limited.limit = Some(UsageLimit {
+        summary: "Claude weekly limit reached".into(),
+        reset: None,
+        resets_at: None,
+    });
+    assert_eq!(limited.asked_about(14 * HOUR), None);
+
+    let mut assumed = told.clone();
+    assumed.cache.as_mut().unwrap().basis = TtlBasis::Assumed;
+    let mut guessed = told.clone();
+    guessed.cache = None;
+    guessed.context = Some(ContextUsage {
+        tokens: 160_000,
+        budget: None,
+    });
+    // One that waits for an answer was active when it asked.
+    let mut asking = guessed.clone();
+    asking.session.state = ActivityState::Approval;
+    asking.request = Some(
+        serde_json::from_value(json!({"kind": "Approval", "summary": "Run cargo test?"})).unwrap(),
+    );
+    asking.request.as_mut().unwrap().asked_at_ms = Some(10 * HOUR);
+    assert_eq!(asking.asked_about(34 * HOUR - 1), None);
+    assert_eq!(
+        asking.asked_about(34 * HOUR).unwrap().inactive_ms,
+        24 * HOUR
+    );
+    for untold in [assumed, guessed] {
+        assert!(untold.wake_cost(14 * HOUR).is_some());
+        assert_eq!(untold.asked_about(24 * HOUR - 1), None);
+        assert!(untold.asked_about(24 * HOUR).is_some());
+    }
+}
+
 /// What an agent left running is said in every form of a listing, and
 /// nowhere once it exits or is back at work.
 #[test]

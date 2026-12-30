@@ -37,7 +37,7 @@ pub use commands::CommandCommand;
 pub use gh::GhCommand;
 pub use handle::{Handle, starts_an_id};
 pub use linear::LinearCommand;
-pub use messages::{AskArgs, InboxArgs, ReplyArgs, SendArgs};
+pub use messages::{AskArgs, InboxArgs, ReplyArgs, SendArgs, SendCommandArgs};
 pub use models::ModelsArgs;
 pub use providers::ProviderCommand;
 pub use resume::ResumeArgs;
@@ -366,7 +366,7 @@ pub enum TopCommand {
         aliases = ["message", "tell"],
         after_help = "A chat whose agent can take messages while it works gets the message during its turn. Other chats get it once they are idle. An agent in a terminal may have to read it with `cagents inbox`."
     )]
-    Send(SendArgs),
+    Send(SendCommandArgs),
     /// Message another agent and wait for its reply.
     Ask(AskArgs),
     /// Answer a message you received.
@@ -1689,7 +1689,7 @@ mod tests {
             ));
             assert!(matches!(
                 parse(&["send", "1a2b", "--", value]),
-                TopCommand::Send(send)
+                TopCommand::Send(SendCommandArgs { send, anyway: false })
                     if send.message.text.as_deref() == Some(value) && !send.message.reads_stdin()
             ));
             assert!(matches!(
@@ -1779,7 +1779,10 @@ mod tests {
             assert!(
                 matches!(
                     parse(arguments),
-                    TopCommand::Send(SendArgs { message, .. })
+                    TopCommand::Send(SendCommandArgs {
+                        send: SendArgs { message, .. },
+                        ..
+                    })
                         | TopCommand::Ask(AskArgs {
                             send: SendArgs { message, .. },
                             ..
@@ -1792,7 +1795,7 @@ mod tests {
         }
         assert!(matches!(
             parse(&["send", "1a2b", "--file", "body.md"]),
-            TopCommand::Send(send)
+            TopCommand::Send(SendCommandArgs { send, .. })
                 if send.message.file.as_deref() == Some(std::path::Path::new("body.md"))
                     && !send.message.reads_stdin()
         ));
