@@ -245,7 +245,9 @@ fn share_with_account(
     if in_account_home(&home) {
         return;
     }
-    crate::account::home::share_missing(homes, provider, key, system);
+    if !crate::account::home::share_missing(homes, provider, key, system) {
+        return;
+    }
     // Where cagents installs its own skill, which can come first.
     let skills = match provider {
         Provider::Claude => Some((home, system.to_owned())),
@@ -1327,6 +1329,24 @@ mod tests {
         std::os::unix::fs::symlink(root.join("skills"), system.join("skills")).unwrap();
         share_managed_skills(&root, &system).unwrap();
         assert_eq!(fs::read(installed(&root)).unwrap(), CONTENT.as_bytes());
+    }
+
+    #[test]
+    fn a_linked_antigravity_home_keeps_its_dead_skill_link() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+        let system = directory.path().join(".gemini");
+        let (key, home) = homes.create(Provider::Antigravity, None).unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        fs::rename(&home, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &home).unwrap();
+        fs::create_dir(elsewhere.join("config")).unwrap();
+        let link = elsewhere.join("config/skills");
+        let source = system.join("config/skills");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+
+        share_with_account(&homes, Provider::Antigravity, key, &system);
+        assert_eq!(fs::read_link(link).unwrap(), source);
     }
 
     #[test]

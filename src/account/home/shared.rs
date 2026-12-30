@@ -44,22 +44,24 @@ const CODEX_SKILLS: &str = "skills";
 const ANTIGRAVITY_SKILL_LIST: &str = "config/skills.json";
 
 /// Adds to the managed home `key` what it lacks of the reader's own files in
-/// `system_home`, which may have been written after the account was made. It
-/// only ever adds, so it can run beside the provider and beside itself, and
-/// costs a few file lookups when nothing is missing.
+/// `system_home`, which may have been written after the account was made.
+/// Also removes dead links to individual shared skills. Returns whether the
+/// home passed the ownership and path checks for sharing.
 ///
 /// Codex's `config.toml` is left out: an account without one may have been
 /// given a separate configuration, and the shared one can name whom its work
 /// is charged to.
-pub fn share_missing(homes: &Homes, provider: Provider, key: Uuid, system_home: &Path) {
-    if homes.is_kept(provider, key) {
-        link_shared(
-            provider,
-            system_home,
-            &homes.path(provider, key),
-            CodexConfig::Copy,
-        );
+pub fn share_missing(homes: &Homes, provider: Provider, key: Uuid, system_home: &Path) -> bool {
+    if !homes.is_kept(provider, key) {
+        return false;
     }
+    link_shared(
+        provider,
+        system_home,
+        &homes.path(provider, key),
+        CodexConfig::Copy,
+    );
+    true
 }
 
 /// Links each of `provider`'s shared entries that `system_home` has and
