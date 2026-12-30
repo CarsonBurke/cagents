@@ -967,7 +967,7 @@ pub enum Action {
     Scrolled(Target, Option<String>, view::Scroll, Option<view::Page>),
     HistoryViewportChanged(Target),
     /// The page for space on screen has had its time to arrive.
-    HistorySpaceDue(Target, u64),
+    HistorySpaceDue(Target, revised::Stamp),
     RetryHistory(Target),
     /// Opens or closes the model search.
     ModelPicker(Target, bool),

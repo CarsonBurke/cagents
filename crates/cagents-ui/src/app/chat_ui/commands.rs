@@ -2436,21 +2436,7 @@ impl Runtime {
             self.scroll_memory.cancel_preserve(pending.id);
         }
         if pending.page.is_some() || pending.seeks() {
-            self.page_request = None;
-            self.earlier_asked = None;
-            self.later_asked = None;
-            self.sought = None;
-            self.scroll_memory.no_window_comes();
-            // Stop the failed request's own continuation.
-            // A newer gesture still gets to choose the next window.
-            if self.deferred_page != Some(HistoryNavigation::Seek) {
-                self.scroll_memory.release(scroll::Edge::Start);
-                self.scroll_memory.cancel_landing();
-                self.scroll_memory.give_up_return();
-                if self.deferred_page == Some(HistoryNavigation::ContinueSeek) {
-                    self.deferred_page = None;
-                }
-            }
+            self.history_request_failed();
         }
         let Some(outgoing) = pending.take_unsent() else {
             return false;

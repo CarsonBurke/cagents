@@ -371,8 +371,21 @@ impl Conversation {
 
     /// The space's page has had its time to arrive.
     fn time_passes(&mut self) {
-        let watch = self.reader.runtime().history_space.watch();
-        self.act(Action::HistorySpaceDue(self.reader.target, watch));
+        if let Some(watch) = self.reader.runtime().history_space.watch() {
+            self.act(Action::HistorySpaceDue(self.reader.target, watch));
+        }
+    }
+
+    fn home(&mut self) {
+        use crate::app::dialog_ui::tests::key_press;
+        use iced::keyboard::key::Named;
+        let task = self
+            .reader
+            .app
+            .chat_scroll_key(&key_press(Named::Home))
+            .unwrap();
+        self.reader.frame().apply(task);
+        self.step();
     }
 
     fn wheel(&mut self, y: f32) {
@@ -575,6 +588,66 @@ fn a_page_that_never_arrives_offers_a_retry() {
         chat.press_notice();
         chat.pump();
         assert_eq!(chat.shown(end), 0.0);
+    }
+}
+
+/// Home holds the reader at the start as pages come in. That hold must not
+/// keep asking for the same missing page, cached or still with the provider.
+#[test]
+fn home_stops_after_two_lost_pages() {
+    for provider in [false, true] {
+        let mut chat = Conversation::tall();
+        if provider {
+            chat.reader.publish(|snapshot| {
+                snapshot.generation += 1;
+                snapshot.history.unfetched = Some(snapshot.history.before);
+                snapshot.history.before = 0;
+            });
+            chat.pump();
+        }
+        chat.home();
+        for _ in 0..2 {
+            assert!(chat.asking(), "{provider}: {}", chat.state());
+            chat.settle(Ok(()));
+            chat.step();
+            assert!(!chat.asking(), "{provider}: {}", chat.state());
+            chat.time_passes();
+        }
+        chat.step();
+        assert!(
+            !chat.asking() && chat.offers_retry(),
+            "{provider}: {}",
+            chat.state()
+        );
+        chat.press_notice();
+        assert!(chat.asking());
+        chat.pump();
+        assert_eq!(chat.start, 0);
+    }
+}
+
+/// A timer can wake just after a new connection has accepted a request for
+/// the same page, or the reader went further in the same direction.
+#[test]
+fn a_new_request_gets_its_whole_wait() {
+    for reconnect in [false, true] {
+        let mut chat = Conversation::beside(Page::Earlier, 250.0);
+        let target = chat.reader.target;
+        chat.settle(Ok(()));
+        let old = chat.reader.runtime().history_space.watch().unwrap();
+        if reconnect {
+            chat.reader.runtime_mut().forget_history_requests();
+            chat.act(Action::HistoryViewportChanged(target));
+        } else {
+            chat.home();
+        }
+        chat.settle(Ok(()));
+        chat.act(Action::HistorySpaceDue(target, old));
+        assert!(!chat.asking() && !chat.offers_retry(), "{}", chat.state());
+        chat.time_passes();
+        assert!(chat.asking());
+        chat.pump();
+        assert_eq!(chat.space(), (0.0, 0.0));
     }
 }
 

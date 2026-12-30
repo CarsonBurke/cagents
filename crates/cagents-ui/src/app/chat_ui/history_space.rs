@@ -51,9 +51,9 @@ pub(super) struct Asked {
     /// Rows kept from before a connection say nothing of who moves it.
     connected: bool,
     failure: Option<(Edge, PageFailure)>,
-    /// The space being waited for, and the number of that wait.
-    watched: Option<Edge>,
-    watch: u64,
+    /// A timer can outlive the connection that asked for the page, even
+    /// when the next connection asks for the same page.
+    watched: Option<(Edge, revised::Stamp)>,
 }
 
 struct Taken {
@@ -173,8 +173,8 @@ impl Asked {
     }
 
     #[cfg(test)]
-    pub(super) fn watch(&self) -> u64 {
-        self.watch
+    pub(super) fn watch(&self) -> Option<revised::Stamp> {
+        self.watched.map(|(_, watch)| watch)
     }
 }
 
@@ -214,6 +214,9 @@ impl Runtime {
         let asked = &mut self.history_space;
         asked.taken = None;
         if moves {
+            // Even a new destination on the same side gets its whole wait
+            // from when the daemon accepts this request.
+            asked.watched = None;
             let before = asked.coming.map_or(0, |(moves, _)| moves);
             asked.coming = Some((before + 1, Instant::now()));
         }
@@ -389,6 +392,25 @@ impl Runtime {
         }
     }
 
+    /// A page that never came ends its own navigation just as a refused one
+    /// does. Otherwise Home and a provider seek keep asking for the same
+    /// page outside the retry limit. A newer gesture still gets its turn.
+    pub(super) fn history_request_failed(&mut self) {
+        self.page_request = None;
+        self.earlier_asked = None;
+        self.later_asked = None;
+        self.sought = None;
+        self.scroll_memory.no_window_comes();
+        if self.deferred_page != Some(HistoryNavigation::Seek) {
+            self.scroll_memory.release(scroll::Edge::Start);
+            self.scroll_memory.cancel_landing();
+            self.scroll_memory.give_up_return();
+            if self.deferred_page == Some(HistoryNavigation::ContinueSeek) {
+                self.deferred_page = None;
+            }
+        }
+    }
+
     /// `page` didn't come, for `reason` if one was given. It is asked for
     /// once more where its space asks by itself, unless the provider refused
     /// it or nothing kept it.
@@ -543,7 +565,6 @@ impl Cagents {
             .then(|| scroll.unfetched_target(runtime.snapshot.history))
             .flatten();
         runtime.history_space = Asked {
-            watch: runtime.history_space.watch,
             coming: runtime.history_space.coming,
             holding: runtime.history_space.holding,
             connected: runtime.history_space.connected,
@@ -569,12 +590,11 @@ impl Cagents {
             return Task::none();
         };
         let asked = &mut runtime.history_space;
-        if asked.watched == Some(edge) {
+        if asked.watched.is_some_and(|(current, _)| current == edge) {
             return Task::none();
         }
-        asked.watched = Some(edge);
-        asked.watch += 1;
-        let watch = asked.watch;
+        let watch = revised::Stamp::fresh();
+        asked.watched = Some((edge, watch));
         cosmic::task::future(async move {
             tokio::time::sleep(DUE).await;
             action(Action::HistorySpaceDue(target, watch))
@@ -583,14 +603,19 @@ impl Cagents {
 
     /// The space watched as `watch` had its time to be filled. Where it is
     /// still on screen, its page was lost on the way.
-    pub(super) fn history_space_due(&mut self, target: Target, watch: u64) -> Task<Message> {
+    pub(super) fn history_space_due(
+        &mut self,
+        target: Target,
+        watch: revised::Stamp,
+    ) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        if runtime.history_space.watch != watch {
-            return Task::none();
-        }
-        let Some(watched) = runtime.history_space.watched.take() else {
+        let Some((watched, _)) = runtime
+            .history_space
+            .watched
+            .take_if(|(_, id)| *id == watch)
+        else {
             return Task::none();
         };
         let lost = runtime
@@ -604,10 +629,8 @@ impl Cagents {
                 || runtime.page_request.is_some()
                 || (runtime.history_space.last.as_ref())
                     .is_some_and(|last| last.edge == watched && !last.failed);
-            runtime.page_request = None;
-            runtime.sought = None;
-            runtime.scroll_memory.no_window_comes();
             if waits {
+                runtime.history_request_failed();
                 runtime.page_missed(watched.page, None);
             }
         }
