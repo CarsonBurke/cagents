@@ -780,7 +780,7 @@ impl Cagents {
                 if self.shared_views.quarantined.contains(&id) =>
             {
                 widget::container(
-                    widget::container(
+                    super::notices::pane_card(
                         widget::column::with_children(vec![
                             widget::row::with_children(vec![
                                 Icon::Warning
@@ -806,10 +806,8 @@ impl Cagents {
                                 .into(),
                         ])
                         .spacing(space::L),
-                    )
-                    .class(cosmic::theme::Container::Secondary)
-                    .max_width(520)
-                    .padding(space::XL),
+                    super::notices::FAILED_SURFACE_MAX_WIDTH,
+                    ),
                 )
                 .center(Length::Fill)
                 .into()
@@ -827,7 +825,7 @@ impl Cagents {
                 .disconnected_console_view(id)
                 .expect("a disconnected console's pane has its own state"),
             Some(CardRuntime::Failed(message)) => widget::container(
-                widget::container(
+                super::notices::pane_card(
                     widget::column::with_children(vec![
                         widget::row::with_children(vec![
                             if self.update_restore_wait(id).is_some() {
@@ -890,14 +888,7 @@ impl Cagents {
                         if self.blocked_details_source(id).is_some() {
                             self.chat_start_diagnostics(id)
                         } else if matches!(message, terminal_failure::Failure::Terminal(_)) {
-                            widget::column::with_children(vec![
-                                self.terminal_diagnostic_summary(id),
-                                self.terminal_diagnostic_controls(id),
-                            ])
-                            .spacing(space::M)
-                            .into()
-                        } else if self.terminal_creation_failed(id) {
-                            self.terminal_diagnostic_controls(id)
+                            self.terminal_diagnostic_summary(id)
                         } else {
                             iced::widget::Space::new().into()
                         },
@@ -1059,16 +1050,22 @@ impl Cagents {
                                         .into()
                                 },
                             );
+                            if self.blocked_details_source(id).is_none()
+                                && (matches!(message, terminal_failure::Failure::Terminal(_))
+                                    || self.terminal_creation_failed(id))
+                            {
+                                controls.push(iced::widget::Space::new().width(Length::Fill).into());
+                                controls.push(self.terminal_diagnostic_controls(id));
+                            }
                             controls
                         })
                         .spacing(space::S)
+                        .align_y(Alignment::Center)
                         .into(),
                     ])
                     .spacing(space::L),
-                )
-                .class(cosmic::theme::Container::Secondary)
-                .max_width(520)
-                .padding(space::XL),
+                super::notices::FAILED_SURFACE_MAX_WIDTH,
+                ),
             )
             .center(Length::Fill)
             .into(),
@@ -1080,7 +1077,7 @@ impl Cagents {
                     || self.restored_terminal_waiting_for_registry(id) =>
             {
                 widget::container(
-                    widget::container(
+                    super::notices::pane_card(
                         widget::column::with_children(vec![
                             design::title(self.startup_gave_up_title(id)).into(),
                             design::caption(self.startup_gave_up_caption(id))
@@ -1088,17 +1085,15 @@ impl Cagents {
                             .into(),
                         ])
                         .spacing(space::M),
-                    )
-                    .class(cosmic::theme::Container::Card)
-                    .max_width(STATUS_SURFACE_MAX_WIDTH)
-                    .padding(space::XL),
+                    super::notices::STATUS_SURFACE_MAX_WIDTH,
+                    ),
                 )
                 .center(Length::Fill)
                 .padding(space::XL)
                 .into()
             }
             Some(CardRuntime::Loading) | None => widget::container(
-                widget::container(
+                super::notices::pane_card(
                     widget::column::with_children(vec![
                         crate::ui_controls::activity_spinner(24.0, design::accent_color),
                         design::title(labels.starting).into(),
@@ -1112,10 +1107,8 @@ impl Cagents {
                     }))
                     .align_x(Alignment::Center)
                     .spacing(space::M),
-                )
-                .class(cosmic::theme::Container::Card)
-                .max_width(STATUS_SURFACE_MAX_WIDTH)
-                .padding(space::XL),
+                super::notices::STATUS_SURFACE_MAX_WIDTH,
+                ),
             )
             .center(Length::Fill)
             .padding(space::XL)

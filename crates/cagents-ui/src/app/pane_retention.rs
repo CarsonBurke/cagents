@@ -1123,8 +1123,7 @@ mod tests {
             tree
         };
 
-        // Start an async transcript probe -> footer must rebuild to show
-        // "Checking transcript…".
+        // A transcript still being looked for offers nothing to press.
         let before = terminal_pane_builds();
         let op1 = app.seed_pending_transcript_probe_for_test(first, &ended_session);
         let labels = {
@@ -1135,14 +1134,14 @@ mod tests {
                 .layout(&mut tree, &renderer, &limits);
             a11y_labels(&element, &tree, &node)
         };
-        assert_eq!(terminal_pane_builds() - before, 1);
+        assert_eq!(terminal_pane_builds() - before, 0);
         assert!(
-            labels.iter().any(|label| label == "Checking transcript…"),
-            "pending probe must render 'Checking transcript…', got {labels:?}"
+            !labels.iter().any(|label| label.contains("transcript")),
+            "{labels:?}"
         );
 
         // Probe finishes `pending -> available`: props must invalidate
-        // and footer must transition to "Open transcript folder".
+        // and footer must offer "Open transcript folder".
         let before = terminal_pane_builds();
         drop(
             app.update_terminal_failure(super::terminal_failure::Action::Probed {
@@ -1197,14 +1196,10 @@ mod tests {
                 .layout(&mut tree, &renderer, &limits);
             a11y_labels(&element, &tree, &node)
         };
-        assert_eq!(
-            terminal_pane_builds() - before,
-            1,
-            "probe pending -> unavailable must invalidate ended terminal props"
-        );
+        assert_eq!(terminal_pane_builds() - before, 0);
         assert!(
-            labels.iter().any(|label| label == "Transcript unavailable"),
-            "unavailable probe must render 'Transcript unavailable', got {labels:?}"
+            !labels.iter().any(|label| label.contains("transcript")),
+            "{labels:?}"
         );
 
         // Changing `diagnostic_intent` (launch arguments embedded in

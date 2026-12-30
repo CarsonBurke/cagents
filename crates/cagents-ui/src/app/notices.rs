@@ -4,6 +4,25 @@ use super::*;
 
 pub(super) const STATUS_SURFACE_MAX_WIDTH: f32 = 360.0;
 
+/// How wide the card of a pane that failed grows.
+pub(super) const FAILED_SURFACE_MAX_WIDTH: f32 = 520.0;
+
+/// The card in the middle of a pane that has only its own state to show, on
+/// the surface every other card has.
+pub(super) fn pane_card<'a>(
+    content: impl Into<Element<'a, Message>>,
+    max_width: f32,
+) -> widget::Container<'a, Message, cosmic::Theme> {
+    widget::container(content)
+        .class(design::surface(
+            Some(design::raised),
+            [design::RADIUS_M; 4],
+            true,
+        ))
+        .max_width(max_width)
+        .padding(space::XL)
+}
+
 /// Variants are ordered by escalation, so `max` picks the severity a combined
 /// surface must present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

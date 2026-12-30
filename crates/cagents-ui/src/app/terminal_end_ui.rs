@@ -551,7 +551,15 @@ pub(super) fn ended_terminal_footer_view<'a>(
         .spacing(space::M)
         .align_y(Alignment::Center);
 
-    let mut actions: Vec<Element<'a, Message>> = Vec::with_capacity(3);
+    let mut actions: Vec<Element<'a, Message>> = Vec::with_capacity(4);
+    // The pane's own controls draw the same named diagnostics; drawn
+    // twice in one tree, their state would be shared between both.
+    if let Some(action_props) = &props.actions {
+        actions.push(super::terminal_failure::terminal_diagnostic_controls_view(
+            card,
+            &action_props.diagnostics,
+        ));
+    }
     if let Some(intent) = props.output_intent.clone().map(Box::new) {
         actions.push(crate::ui_controls::owned(
             intent.clone(),
@@ -609,14 +617,6 @@ pub(super) fn ended_terminal_footer_view<'a>(
             ))
             .into(),
         );
-    }
-    // The pane's own controls draw the same named diagnostics; drawn
-    // twice in one tree, their state would be shared between both.
-    if let Some(action_props) = &props.actions {
-        rows.push(super::terminal_failure::terminal_diagnostic_controls_view(
-            card,
-            &action_props.diagnostics,
-        ));
     }
 
     footer_surface(widget::column::with_children(rows).spacing(space::S).into())
