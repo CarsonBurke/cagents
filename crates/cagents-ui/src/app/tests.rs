@@ -24026,10 +24026,7 @@ fn deleting_a_worktree_says_what_closes_only_when_a_terminal_would() {
     let renderer = headless_renderer();
     for (kind, line) in [
         (SessionKind::Chat, None),
-        (
-            SessionKind::Terminal,
-            Some("This closes 1 terminal in this worktree."),
-        ),
+        (SessionKind::Terminal, Some("This closes 1 terminal.")),
     ] {
         let (mut app, _directory, project_id, worktree_id) = deletable_worktree_app();
         let _ = app.update(Message::Sidebar(SidebarAction::ProjectCommand {

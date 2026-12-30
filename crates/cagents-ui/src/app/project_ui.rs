@@ -585,8 +585,6 @@ struct Costs {
     reviewed: worktree_deletion::Consequences,
     lost: Vec<String>,
     closed: Option<String>,
-    /// Whether terminals are among what closes.
-    terminals: bool,
     /// Whether folders go that are taken for ones tools fill again.
     disposable: bool,
 }
@@ -3658,7 +3656,6 @@ impl Cagents {
         &self,
         worktrees: &[&Path],
     ) -> HashMap<crate::model::TerminalId, crate::worktree_deletion::SessionKind> {
-        use crate::worktree_deletion::SessionKind;
         let worktrees: HashSet<_> = worktrees.iter().copied().collect();
         self.durable
             .cards
@@ -3667,11 +3664,7 @@ impl Cagents {
                 card.existence.is_open()
                     && card_directory(card).is_some_and(|path| is_within(&worktrees, path))
             })
-            .filter_map(|card| match &card.kind {
-                CardKind::Terminal(session) => Some((session.id, SessionKind::Terminal)),
-                CardKind::Chat(session) => Some((session.id, SessionKind::Chat)),
-                _ => None,
-            })
+            .filter_map(card_session)
             .collect()
     }
 
@@ -3698,19 +3691,9 @@ impl Cagents {
             .collect::<Vec<_>>();
         // One is named; several are counted.
         let named = (worktrees.len() == 1).then(|| shared.pop()).flatten();
-        let (mut reviewed, place) = match reviews.as_slice() {
-            [review] if worktrees.len() == 1 => (
-                worktree_deletion::consequences(review, telling),
-                "this worktree",
-            ),
-            reviews => (
-                worktree_deletion::group_consequences(reviews.iter().copied(), shared.len()),
-                if worktrees.len() == 1 {
-                    "this worktree"
-                } else {
-                    "these worktrees"
-                },
-            ),
+        let mut reviewed = match reviews.as_slice() {
+            [review] if worktrees.len() == 1 => worktree_deletion::consequences(review, telling),
+            reviews => worktree_deletion::group_consequences(reviews.iter().copied(), shared.len()),
         };
         reviewed.lost.extend(named.map(str::to_owned));
         let mut lost = Vec::new();
@@ -3718,53 +3701,52 @@ impl Cagents {
             .iter()
             .any(|answer| matches!(answer, Answer::DeviceRemovable(_)))
         {
-            lost.push(worktree_deletion::older_device_note(worktrees.len() > 1));
+            let several = worktrees.len() > 1;
+            lost.push(worktree_deletion::older_device_note(several, telling));
         }
         lost.extend(self.unsaved_editors_in(&paths).map(Into::into));
-        let sessions = self.deletion_sessions(&paths, &reviews, place);
+        let sessions = self.deletion_sessions(&paths, &reviews);
         lost.extend(sessions.stopped);
         Some(Costs {
             reviewed,
             lost,
             closed: sessions.closed,
-            terminals: sessions.terminals,
             disposable: (reviews.iter()).any(|review| worktree_deletion::takes_disposable(review)),
         })
     }
 
     /// [`Self::worktree_deletion_costs`], as the question about one worktree
-    /// shows them: what is lost, what stops and what stays. A chat that closes
-    /// loses nothing, and one at work is named among what stops.
+    /// shows them: what is lost, what stops and what stays.
     fn worktree_deletion_rows(
         &self,
         worktree: (WorktreeId, &Path),
         branch_offered: bool,
     ) -> Vec<Element<'_, Message>> {
         let telling = worktree_deletion::Telling::Alone { branch_offered };
-        let mut costs = self.worktree_deletion_costs(&[worktree], telling);
-        if let Some(costs) = &mut costs
-            && !costs.terminals
-        {
-            costs.closed = None;
-        }
-        Self::cost_rows(costs)
+        Self::cost_rows(self.worktree_deletion_costs(&[worktree], telling))
     }
 
-    /// [`Self::worktree_deletion_costs`], beneath a list that says of each
-    /// worktree what its review found and whether its terminals close. The
-    /// totals add to that only once the list, of `listed` rows, is too long to
-    /// show whole.
+    /// [`Self::worktree_deletion_costs`], beneath a list of `listed` rows that
+    /// says of each worktree what its review found and whether its terminals
+    /// close, all of it in the first `telling` rows. The totals add to that
+    /// only where someone has to scroll to read it. What is lost is totalled
+    /// for every list that scrolls: a row that says so can come in above those
+    /// in view, once its worktree may go after all.
     pub(super) fn listed_worktree_deletion_rows(
         &self,
         worktrees: &[(WorktreeId, &Path)],
         listed: usize,
+        telling: usize,
     ) -> Vec<Element<'_, Message>> {
         let mut costs = self.worktree_deletion_costs(worktrees, worktree_deletion::Telling::Listed);
-        if let Some(costs) = &mut costs
-            && listed <= LISTED_WHOLE
-        {
-            costs.reviewed = Default::default();
-            costs.closed = None;
+        if let Some(costs) = &mut costs {
+            if listed <= LISTED_WHOLE {
+                costs.reviewed.lost.clear();
+            }
+            if telling <= LISTED_WHOLE {
+                costs.reviewed.kept.clear();
+                costs.closed = None;
+            }
         }
         Self::cost_rows(costs)
     }
@@ -3821,7 +3803,10 @@ impl Cagents {
             .durable
             .cards
             .iter()
-            .filter(|card| card.existence.is_open() && matches!(card.kind, CardKind::Terminal(_)))
+            .filter(|card| {
+                card.existence.is_open()
+                    && card_session(card).is_some_and(|(_, kind)| kind == SessionKind::Terminal)
+            })
             .filter_map(card_directory)
             .flat_map(Path::ancestors)
             .filter_map(|directory| at.get(directory).copied());
@@ -3906,7 +3891,9 @@ impl Cagents {
             && self
                 .worktree_deletion_costs(&[(worktree, &dialog.target.path)], telling)
                 .is_some_and(|costs| {
-                    costs.reviewed.lost.is_empty() && costs.lost.is_empty() && !costs.terminals
+                    costs.reviewed.lost.is_empty()
+                        && costs.lost.is_empty()
+                        && costs.closed.is_none()
                 })
     }
 
@@ -3932,14 +3919,12 @@ impl Cagents {
     }
 
     /// What closes with the worktree at `path`, as the question about it alone
-    /// says it: only where a terminal does. `None` until its review is in, or
-    /// while that keeps it.
+    /// says it. `None` until its review is in, or while that keeps it.
     fn group_member_closes(&self, worktree: WorktreeId, path: &Path) -> Option<String> {
         let answer = self.project_ui.deletion_checks.answer(worktree)?;
         answer.consent(false)?;
         let review = answer.review();
-        let sessions = self.deletion_sessions(&[path], review.as_slice(), "this worktree");
-        sessions.closed.filter(|_| sessions.terminals)
+        self.deletion_sessions(&[path], review.as_slice()).closed
     }
 
     /// What deleting `worktree` saves and loses, for its place in a group's
@@ -3968,13 +3953,8 @@ impl Cagents {
         blocker: Option<String>,
         worktree: Option<(WorktreeId, &Path)>,
     ) -> Element<'a, Message> {
-        let warning = |text: String| -> Element<'a, Message> {
-            widget::text::caption(text)
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .width(Length::Fill)
-                .into()
-        };
+        let warning =
+            |text| group_member_line(text, cosmic::theme::Text::Custom(design::warning_text));
         let said = worktree
             .map(|(worktree, _)| self.group_member_consequences(worktree))
             .unwrap_or_default();
@@ -3986,7 +3966,8 @@ impl Cagents {
             Some(blocker) => warning(blocker),
             None => super::notice_detail(detail),
         });
-        rows.extend(said.lost.into_iter().chain(closes).map(warning));
+        rows.extend(said.lost.into_iter().map(warning));
+        rows.extend(closes.map(|closes| group_member_line(closes, cosmic::theme::Text::Default)));
         rows.extend(said.kept.into_iter().map(super::notice_detail));
         widget::column::with_children(rows).into()
     }
@@ -4408,6 +4389,28 @@ pub(super) fn check_again_control<'a>(message: Message) -> Element<'a, Message> 
         .into()
 }
 
+fn group_member_line<'a>(text: String, class: cosmic::theme::Text) -> Element<'a, Message> {
+    widget::text::caption(text)
+        .class(class)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into()
+}
+
+/// A worktree in a group's list that stays while the others go, and `why`.
+pub(super) fn staying_member_view<'a>(
+    name: &'a str,
+    detail: &'a str,
+    why: String,
+) -> Element<'a, Message> {
+    widget::column::with_children(vec![
+        super::notice_body(name),
+        super::notice_detail(detail),
+        group_member_line(why, cosmic::theme::Text::Default),
+    ])
+    .into()
+}
+
 pub(super) const WORKTREE_REMOVED: &str = "worktree removed";
 
 /// The tombstone a card gets when the container it lived in is deleted
@@ -4473,6 +4476,27 @@ fn card_directory(card: &CardState) -> Option<&Path> {
         CardKind::Terminal(session) => Some(&session.launch.working_directory),
         CardKind::Chat(session) => Some(&session.launch.recipe.working_directory),
         CardKind::Repository(view) => Some(&view.worktree),
+        _ => None,
+    }
+}
+
+/// The session `card` shows, as a review would list it. An agent's terminal
+/// shows its chat, under the chat's id, so it closes as one.
+pub(super) fn card_session(
+    card: &CardState,
+) -> Option<(
+    crate::model::TerminalId,
+    crate::worktree_deletion::SessionKind,
+)> {
+    use crate::worktree_deletion::SessionKind;
+    match &card.kind {
+        CardKind::Terminal(session)
+            if crate::agent_execution::console_agent(&session.launch).is_none() =>
+        {
+            Some((session.id, SessionKind::Terminal))
+        }
+        CardKind::Terminal(session) => Some((session.id, SessionKind::Chat)),
+        CardKind::Chat(session) => Some((session.id, SessionKind::Chat)),
         _ => None,
     }
 }

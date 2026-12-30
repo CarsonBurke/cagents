@@ -449,13 +449,21 @@ impl Cagents {
                         .as_ref()
                         .filter(|_| dialog.delete_worktrees)
                         .map(|(_, worktree, path)| (*worktree, path.as_path()));
-                    let blocker = worktree.and_then(|(worktree, _)| {
-                        blockers.get(&worktree).cloned().or_else(|| {
-                            let reason = self.worktree_kept(worktree)?;
-                            Some(format!("Its worktree stays. {reason}"))
-                        })
-                    });
-                    self.group_member_view(&member.title, &member.detail, blocker, worktree)
+                    let blocker =
+                        worktree.and_then(|(worktree, _)| blockers.get(&worktree).cloned());
+                    let stays = worktree
+                        .filter(|_| blocker.is_none())
+                        .and_then(|(worktree, _)| self.worktree_kept(worktree));
+                    match stays {
+                        Some(reason) => project_ui::staying_member_view(
+                            &member.title,
+                            &member.detail,
+                            format!("Its worktree stays. {reason}"),
+                        ),
+                        None => {
+                            self.group_member_view(&member.title, &member.detail, blocker, worktree)
+                        }
+                    }
                 })
                 .collect::<Vec<_>>(),
         )
@@ -511,7 +519,7 @@ impl Cagents {
                     .going(dialog)
                     .map(|(_, worktree, path)| (worktree, path))
                     .collect::<Vec<_>>();
-                rows.extend(self.listed_worktree_deletion_rows(&worktrees, count));
+                rows.extend(self.listed_worktree_deletion_rows(&worktrees, count, count));
             }
         }
         let confirm = match going {

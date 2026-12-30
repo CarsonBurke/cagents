@@ -3124,15 +3124,12 @@ fn a_question_totals_only_a_list_too_long_to_show_whole() {
         .iter()
         .map(|id| (*id, Path::new("/elsewhere")))
         .collect();
-    assert!(
-        app.listed_worktree_deletion_rows(&listed[..LISTED_WHOLE], LISTED_WHOLE)
-            .is_empty()
-    );
-    assert_eq!(
-        app.listed_worktree_deletion_rows(&listed, listed.len())
-            .len(),
-        1
-    );
+    let rows = |listed: &[_]| {
+        app.listed_worktree_deletion_rows(listed, listed.len(), listed.len())
+            .len()
+    };
+    assert_eq!(rows(&listed[..LISTED_WHOLE]), 0);
+    assert_eq!(rows(&listed), 1);
 }
 
 /// A folder taken for one that tools fill again may hold a file somebody made,
@@ -3490,18 +3487,48 @@ fn notices(app: &Cagents) -> String {
         .join("\n")
 }
 
+/// A terminal open in `directory`: an agent's, which shows its chat, or one of
+/// the person's own.
+fn terminal_in(directory: &Path, agent: bool) -> CardState {
+    let mut card = super::super::tests::terminal_card_state();
+    let CardKind::Terminal(session) = &mut card.kind else {
+        unreachable!()
+    };
+    session.launch.working_directory = directory.into();
+    if agent {
+        let agent = crate::model::AgentId::new().to_string();
+        session.launch.arguments = vec!["agent".into(), "console".into(), agent];
+    }
+    card
+}
+
 /// Each of several worktrees says on its own row that a terminal closes with
 /// it, once, in the words of the question about it alone. Those come first,
-/// and the keyboard goes to Cancel.
+/// and the keyboard goes to Cancel. A chat that closes loses nothing, also one
+/// that this window shows in its agent's terminal.
 #[test]
 fn a_row_says_that_its_terminal_closes_with_it() {
     use crate::worktree_deletion::SessionKind;
-    let closes = "This closes 1 terminal in this worktree.";
-    for (kind, line) in [
-        (SessionKind::Chat, None),
-        (SessionKind::Terminal, Some(closes)),
+    for (kind, told, focus) in [
+        (
+            SessionKind::Chat,
+            ["Idle", "Running"].as_slice(),
+            candidates_selection_ui::focus_id(),
+        ),
+        (
+            SessionKind::Terminal,
+            &["Running", "This closes 1 terminal.", "Idle"],
+            candidates_selection_ui::close_focus_id(),
+        ),
     ] {
         let (mut app, _directory, _, worktrees) = two_worktrees();
+        let answer = hosting(kind);
+        let mut card = terminal_in(&worktrees[1].path, kind == SessionKind::Chat);
+        let CardKind::Terminal(session) = &mut card.kind else {
+            unreachable!()
+        };
+        session.id = answer.review().unwrap().sessions[0].id;
+        Arc::make_mut(&mut app.durable).cards.push(card);
         let mut asked = clearable(&worktrees);
         asked[0].title = "Idle".into();
         asked[1].title = "Running".into();
@@ -3509,79 +3536,180 @@ fn a_row_says_that_its_terminal_closes_with_it() {
         app.project_ui
             .answer_deletion_check(worktrees[0].id, pushed());
         app.project_ui
-            .answer_deletion_check(worktrees[1].id, hosting(kind));
+            .answer_deletion_check(worktrees[1].id, answer);
         let said = super::super::chat_ui::tests::texts(
             app.candidates_selection_dialog().unwrap(),
             iced::Size::new(1200.0, 800.0),
         );
-        let at = |wanted: &str| said.iter().position(|text| text == wanted);
-        let told: Vec<_> = (said.iter())
-            .filter(|text| text.starts_with("This closes"))
-            .map(String::as_str)
+        let said: Vec<_> = (said.iter().map(String::as_str))
+            .filter(|text| told.contains(text) || text.starts_with("This closes"))
             .collect();
-        assert_eq!(told, Vec::from_iter(line), "{said:?}");
-        let focus = app.candidates_dismissal_focus();
-        if line.is_some() {
-            let order = [
-                "These take something with them",
-                "Running",
-                closes,
-                "These can go",
-                "Idle",
-            ]
-            .map(at);
-            assert!(order.iter().all(Option::is_some), "{said:?}");
-            assert!(order.is_sorted(), "{said:?}");
-            assert_eq!(focus, Some(candidates_selection_ui::close_focus_id()));
-        } else {
-            assert_eq!(focus, Some(candidates_selection_ui::focus_id()));
-        }
+        assert_eq!(said, told);
+        assert_eq!(app.candidates_dismissal_focus(), Some(focus), "{told:?}");
     }
 }
 
 /// A terminal this window shows in one of them is known before any review is
-/// in, so the question opens on Cancel. One elsewhere doesn't matter.
+/// in, so the question opens on Cancel. One elsewhere doesn't matter, nor does
+/// an agent's.
 #[test]
 fn deleting_worktrees_together_opens_on_cancel_where_a_terminal_is_open() {
-    for (directory, focus) in [
-        (
-            "/repo/.worktrees/second/src",
-            candidates_selection_ui::close_focus_id(),
-        ),
-        ("/repo", candidates_selection_ui::focus_id()),
+    let second = "/repo/.worktrees/second/src";
+    for (directory, agent, focus) in [
+        (second, false, candidates_selection_ui::close_focus_id()),
+        (second, true, candidates_selection_ui::focus_id()),
+        ("/repo", false, candidates_selection_ui::focus_id()),
     ] {
         let (mut app, _directory, _, worktrees) = two_worktrees();
-        let mut card = super::super::tests::terminal_card_state();
-        let CardKind::Terminal(session) = &mut card.kind else {
-            unreachable!()
-        };
-        session.launch.working_directory = directory.into();
+        let card = terminal_in(Path::new(directory), agent);
         Arc::make_mut(&mut app.durable).cards.push(card);
         drop(app.ask_candidates_deletion(clearable(&worktrees)));
-        assert_eq!(app.candidates_dismissal_focus(), Some(focus), "{directory}");
+        assert_eq!(
+            app.candidates_dismissal_focus(),
+            Some(focus),
+            "{directory}, an agent's: {agent}"
+        );
     }
 }
 
-/// A list too long to show whole says in total what closes, too.
-#[test]
-fn a_long_list_totals_the_terminals_that_close() {
-    use crate::worktree_deletion::SessionKind;
+/// What the question about deleting `count` worktrees says once the last of
+/// them have `answers` and nothing would be lost with the others.
+fn deletion_told(count: usize, answers: impl IntoIterator<Item = Answer>) -> Vec<String> {
     let (mut app, _directory, _, _) = two_worktrees();
-    let ids: Vec<_> = (0..=LISTED_WHOLE).map(|_| WorktreeId::new()).collect();
-    for id in &ids {
-        app.project_ui
-            .answer_deletion_check(*id, hosting(SessionKind::Terminal));
-    }
-    let listed: Vec<_> = ids
-        .iter()
-        .map(|id| (*id, Path::new("/elsewhere")))
+    let worktrees: Vec<_> = (0..count)
+        .map(|at| {
+            SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                format!("/repo/.worktrees/{at}").into(),
+                Some(format!("feature-{at}")),
+            )
+        })
         .collect();
-    let rows = |listed: &[_]| {
-        app.listed_worktree_deletion_rows(listed, listed.len())
-            .len()
+    (app.sidebar_model.projects[0].worktrees).extend(worktrees.iter().cloned());
+    drop(app.ask_candidates_deletion(clearable(&worktrees)));
+    let answers = answers.into_iter().chain(std::iter::repeat_with(pushed));
+    for (worktree, answer) in worktrees.iter().rev().zip(answers) {
+        app.project_ui.answer_deletion_check(worktree.id, answer);
+    }
+    super::super::chat_ui::tests::texts(
+        app.candidates_selection_dialog().unwrap(),
+        iced::Size::new(1200.0, 800.0),
+    )
+}
+
+/// The rows that close a terminal come first, so what a few of many close is
+/// read there. More than fit in view are totalled, too.
+#[test]
+fn a_long_list_totals_the_terminals_that_close_once_they_need_scrolling() {
+    use crate::worktree_deletion::SessionKind;
+    for (closing, total) in [
+        (LISTED_WHOLE, None),
+        (LISTED_WHOLE + 1, Some("This closes 3 terminals.")),
+    ] {
+        let said = deletion_told(6, (0..closing).map(|_| hosting(SessionKind::Terminal)));
+        let told: Vec<_> = (said.iter())
+            .filter(|text| text.starts_with("This closes"))
+            .map(String::as_str)
+            .collect();
+        let rows = std::iter::repeat_n("This closes 1 terminal.", closing);
+        assert_eq!(told, rows.chain(total).collect::<Vec<_>>(), "{said:?}");
+    }
+    let chats = deletion_told(6, (0..=LISTED_WHOLE).map(|_| hosting(SessionKind::Chat)));
+    let told = (chats.iter()).any(|text| text.starts_with("This closes"));
+    assert!(!told, "chats that close lose nothing: {chats:?}");
+}
+
+/// Once another look finds that a worktree may go after all, its row can come
+/// in above those in view. What it loses is said beneath the list as well, so
+/// nobody deletes it without having had that before them.
+#[test]
+fn a_list_that_scrolls_says_beneath_it_what_even_one_worktree_loses() {
+    let losing = || {
+        reviewed(|review, inspection| {
+            review.unpushed = Some(0);
+            inspection.ignored = vec![crate::worktree_content::IgnoredEntry {
+                path: ".env".into(),
+                directory: false,
+            }];
+            inspection.ignored_total = 1;
+        })
     };
-    assert_eq!(rows(&listed[..LISTED_WHOLE]), 0);
-    assert_eq!(rows(&listed), 1);
+    let kept = || Answer::Kept("A candidate is still open in it.".into());
+    let row = "Ignored files will be lost: .env.";
+    let many = LISTED_WHOLE + 1;
+    for (said, told) in [
+        (deletion_told(LISTED_WHOLE, [losing()]), vec![row]),
+        (
+            deletion_told(many, [losing()]),
+            vec![
+                row,
+                "1 of these worktrees has ignored files that will be lost.",
+            ],
+        ),
+        // Those that stay make the list scroll, too.
+        (
+            deletion_told(many, [losing(), kept(), kept()]),
+            vec![row, row],
+        ),
+    ] {
+        let lost: Vec<_> = (said.iter())
+            .filter(|text| text.contains("will be lost"))
+            .collect();
+        assert_eq!(lost, told, "{said:?}");
+    }
+}
+
+/// A question about several worktrees says of all of them at once that their
+/// branches stay, not on every row.
+#[test]
+fn a_question_about_several_worktrees_says_once_that_their_branches_stay() {
+    use crate::sidebar::{SelectionIntent, SelectionRow};
+    fn told(dialog: Element<'_, Message>) -> Vec<String> {
+        super::super::chat_ui::tests::texts(dialog, iced::Size::new(1200.0, 800.0))
+            .into_iter()
+            .filter(|text| text.contains("branch"))
+            .collect()
+    }
+    let (mut app, _directory, project, worktrees) = two_worktrees();
+    let once = ["Their branches stay."];
+    for (second, says) in [
+        (pushed(), once),
+        (Answer::Kept("It changes.".into()), ["Its branch stays."]),
+    ] {
+        drop(app.ask_candidates_deletion(clearable(&worktrees)));
+        for (worktree, answer) in worktrees.iter().zip([pushed(), second]) {
+            app.project_ui.answer_deletion_check(worktree.id, answer);
+        }
+        assert_eq!(told(app.candidates_selection_dialog().unwrap()), says);
+    }
+    app.candidates_selection_ui.dialog = None;
+
+    app.sidebar_state
+        .set_sidebar_worktrees(crate::settings::SidebarWorktrees::Expanded);
+    for worktree in &worktrees {
+        app.select_sidebar_rows(
+            SelectionRow::Worktree(project, worktree.id),
+            SelectionIntent::Toggle,
+        );
+    }
+    drop(app.begin_sidebar_group_delete());
+    for worktree in &worktrees {
+        app.project_ui.answer_deletion_check(worktree.id, pushed());
+    }
+    assert_eq!(told(app.sidebar_selection_dialog().unwrap()), once);
+
+    // A device that tells less of a worktree leaves the branch to that line,
+    // too, unless it is asked about alone.
+    let one = (worktrees[0].id, worktrees[0].path.as_path());
+    app.project_ui
+        .answer_deletion_check(one.0, Answer::DeviceRemovable(None));
+    for (rows, times) in [
+        (app.listed_worktree_deletion_rows(&[one], 1, 1), 0),
+        (app.worktree_deletion_rows(one, false), 1),
+    ] {
+        let said = told(widget::column::with_children(rows).into());
+        assert_eq!(said.len(), times, "{said:?}");
+    }
 }
 
 /// What blocked a deletion can end while its dialog is open, which then asks
@@ -7021,15 +7149,19 @@ fn a_deletion_says_which_agents_it_stops() {
             working,
         })
         .into();
-    let sessions = app.deletion_sessions(&[&first.path], &[&review], "this worktree");
-    assert_eq!(
-        (sessions.closed.as_deref(), sessions.stopped.as_deref()),
-        (
-            Some("This closes 2 chats in this worktree."),
-            Some("1 agent is still working and will be stopped.")
-        )
-    );
-    assert!(!sessions.terminals, "no terminal's program stops with them");
+    let stopped = Some("1 agent is still working and will be stopped.".to_owned());
+    let chats = app.deletion_sessions(&[&first.path], &[&review]);
+    assert_eq!((chats.closed, &chats.stopped), (None, &stopped));
+
+    // A terminal's program stops, too.
+    review.sessions.push(Session {
+        id: crate::model::TerminalId::new(),
+        kind: SessionKind::Terminal,
+        working: false,
+    });
+    let sessions = app.deletion_sessions(&[&first.path], &[&review]);
+    let closed = Some("This closes 1 terminal and 2 chats.".to_owned());
+    assert_eq!((sessions.closed, sessions.stopped), (closed, stopped));
 }
 
 #[test]
