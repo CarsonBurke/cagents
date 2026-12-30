@@ -1231,7 +1231,6 @@ pub(super) fn row_with_outcome(
         outcome,
         expanded,
         toggle,
-        None,
         header_action,
     )
 }
@@ -1269,24 +1268,6 @@ pub(super) fn row_named(
     expanded: Option<bool>,
     toggle: Option<Action>,
 ) -> Element<'static, Message> {
-    row_beneath(label, name, icon, status, trailing, expanded, toggle, None)
-}
-
-/// A row as [`row_named`] draws it, with `beneath` set under its words, in
-/// the same control: one line of what opening the row shows, such as what
-/// an agent it started reported. It is the row's to press, hover and focus,
-/// and `name` says it too.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn row_beneath(
-    label: impl Into<Headline>,
-    name: String,
-    icon: Icon,
-    status: Option<Status>,
-    trailing: Trailing,
-    expanded: Option<bool>,
-    toggle: Option<Action>,
-    beneath: Option<Element<'static, Message>>,
-) -> Element<'static, Message> {
     row_full(
         label,
         name,
@@ -1296,7 +1277,6 @@ pub(super) fn row_beneath(
         None,
         expanded,
         toggle,
-        beneath,
         HeaderAction::None,
     )
 }
@@ -1311,7 +1291,6 @@ fn row_full(
     outcome: Option<Outcome>,
     expanded: Option<bool>,
     toggle: Option<Action>,
-    beneath: Option<Element<'static, Message>>,
     mut header_action: HeaderAction,
 ) -> Element<'static, Message> {
     let label = label.into();
@@ -1440,24 +1419,6 @@ fn row_full(
         .width(Length::Fill)
         .spacing(step::GAP_S)
         .align_y(Alignment::Center);
-    let line: Element<'static, Message> = match beneath {
-        // Under the words, clear of the glyph before them and the arrow
-        // after, so it reads as theirs.
-        Some(beneath) => widget::column::with_children(vec![
-            line.into(),
-            widget::container(beneath)
-                .padding(
-                    iced::Padding::ZERO
-                        .left(design::LEADING_ICON_SIZE as f32 + step::GAP_S)
-                        .right(design::COMPACT_ICON_SIZE as f32 + step::GAP_S),
-                )
-                .width(Length::Fill)
-                .into(),
-        ])
-        .width(Length::Fill)
-        .into(),
-        None => line.into(),
-    };
     if let Some(toggle) = toggle {
         let owner = match &toggle {
             Action::Toggle(_, row) => Some((row.clone(), None)),

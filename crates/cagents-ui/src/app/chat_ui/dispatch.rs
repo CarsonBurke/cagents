@@ -5309,11 +5309,6 @@ impl Cagents {
                     return self.resume_history_navigation(target);
                 }
             }
-            Action::ReadingMoved(target) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.hold_results_in_view();
-                }
-            }
             Action::Scrolled(target, subagent, scroll, direction) => {
                 return self.handle_chat_scrolled(target, subagent, scroll, direction);
             }

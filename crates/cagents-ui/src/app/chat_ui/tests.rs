@@ -14602,17 +14602,6 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
                 listed.to_owned(),
             )])));
         }
-        // The launch's row is up before the report lands, and shows it as it
-        // does.
-        publish(&mut app, target, &handle, |snapshot| {
-            snapshot.items = items[..3].to_vec();
-            snapshot.subagents = vec![agent.clone()];
-        });
-        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-        assert!(
-            !visible_text(&app, card).contains(&RESULT.to_owned()),
-            "{provider:?}"
-        );
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.items = items.into_iter().collect();
             snapshot.subagents = vec![agent];
@@ -14647,13 +14636,11 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
             assert!(!drawn("ended"), "{:#?}", runtime.turns);
         }
         // The result waits in the row's detail, its body unparsed until
-        // the row first opens on it, and the closed row shows its start
-        // beneath its words, so the reader sees it came back (#7787).
+        // the row first opens on it.
         let shown = visible_text(&app, card);
-        assert!(!shown.contains(&"Result".to_owned()), "{provider:?}");
         assert!(
-            shown.contains(&RESULT.to_owned()),
-            "{provider:?}: the closed row shows what came back: {shown:?}"
+            !shown.contains(&"Result".to_owned()) && !shown.contains(&RESULT.to_owned()),
+            "{provider:?}: {shown:?}"
         );
         let row = chat_runtime(&app, card).row_target(&launch);
         drop(app.handle_chat_ui(Action::Toggle(target, row)));
@@ -14843,7 +14830,7 @@ fn a_codex_agents_later_report_answers_the_message_before_it() {
     );
     // Under the agent's own name, as its tab has it, never its thread ID,
     // and then the start of what it reported, as a message's row reads; the
-    // first report's start is beneath the launch's row (#7787).
+    // first report waits in the launch's detail.
     let shown = visible_text(&app, card);
     assert_eq!(
         shown
@@ -14854,7 +14841,7 @@ fn a_codex_agents_later_report_answers_the_message_before_it() {
         "{shown:?}"
     );
     assert!(
-        shown.contains(&"The first pass found nothing.".to_owned()),
+        !shown.contains(&"The first pass found nothing.".to_owned()),
         "{shown:?}"
     );
     assert!(

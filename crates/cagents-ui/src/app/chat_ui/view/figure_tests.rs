@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::app::chat_ui::test_support::{Texts, operated};
-use iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+use iced::advanced::{
+    Layout, Shell, clipboard, layout,
+    widget::{Operation, Tree},
+};
 use iced::{Event, Rectangle, Size, mouse};
 
 /// An answer long enough that its blocks are laid out one by one, with an
@@ -65,6 +68,12 @@ fn an_answer_on_screen_asks_for_its_local_image() {
 
 /// The text the transcript shows, read from a tree kept across frames.
 pub(super) fn texts(runtime: &Runtime, tree: &mut Option<Tree>) -> Vec<String> {
+    read(runtime, tree, Texts(Vec::new())).0
+}
+
+/// What `operation` collects of the transcript, from a tree kept across
+/// frames.
+pub(super) fn read<O: Operation>(runtime: &Runtime, tree: &mut Option<Tree>, operation: O) -> O {
     let renderer = crate::app::tests::headless_renderer();
     let mut element = view(runtime);
     let tree = match tree {
@@ -79,8 +88,7 @@ pub(super) fn texts(runtime: &Runtime, tree: &mut Option<Tree>) -> Vec<String> {
         element
             .as_widget_mut()
             .layout(tree, &renderer, &layout::Limits::new(Size::ZERO, size));
-    let texts = operated(&mut element, tree, &node, &renderer, Texts(Vec::new()));
-    texts.0
+    operated(&mut element, tree, &node, &renderer, operation)
 }
 
 /// A figure in a pane on another device is answered without reading this

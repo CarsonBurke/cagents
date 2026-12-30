@@ -346,6 +346,30 @@ impl Runtime {
             })
     }
 
+    /// What goes with a child's state: what it is doing or waits for, the
+    /// start of its report, or why it failed.
+    ///
+    /// A blocked or failed child's provider error keeps its raw diagnostic
+    /// for copying; this says what it means. A finished child's detail is its
+    /// own report, whose prose may merely mention such words.
+    pub(in crate::app::chat_ui) fn child_detail(&self, agent: &chat::Subagent) -> Option<String> {
+        let detail = agent.detail.trim();
+        if detail.is_empty() || agent.unloaded().is_some() {
+            return None;
+        }
+        let may_be_error = agent.waiting
+            || agent.status == chat::ToolStatus::Failed
+            || self.child_error(agent).is_some();
+        let provider = self.session.launch.provider;
+        Some(
+            if may_be_error && chat::failure::Failure::parse(provider, detail).is_some() {
+                self.child_failure_words(agent, detail)
+            } else {
+                Self::short_description(detail, 120)
+            },
+        )
+    }
+
     /// What a child's tab says beyond its name, as its tooltip and its
     /// accessible name: its state, its model and the task it was given.
     /// `label` is its name as listed, already cut short and numbered by
@@ -361,21 +385,9 @@ impl Runtime {
             identity.push_str(" · ");
             identity.push_str(&model);
         }
-        // A blocked or failed child's provider error keeps its raw diagnostic
-        // for copying; the tab says what it means. A finished child's detail
-        // is its own report, whose prose may merely mention such words.
-        let detail = agent.detail.trim();
-        if !detail.is_empty() && agent.unloaded().is_none() {
+        if let Some(detail) = self.child_detail(agent) {
             identity.push_str(" · ");
-            let failure = (agent.waiting
-                || agent.status == chat::ToolStatus::Failed
-                || self.child_error(agent).is_some())
-            .then(|| chat::failure::Failure::parse(self.session.launch.provider, detail))
-            .flatten();
-            match failure {
-                Some(_) => identity.push_str(&self.child_failure_words(agent, detail)),
-                None => identity.push_str(&Self::short_description(detail, 120)),
-            }
+            identity.push_str(&detail);
         }
         // A child named by its task says it whole here only where its name
         // was cut.

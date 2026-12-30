@@ -393,10 +393,7 @@ impl Runtime {
                 }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
                 (TurnPart::Worked, _) => timeline_row(),
-                (TurnPart::Card(_), Some(item)) => self.card_estimate(
-                    item,
-                    cached.and_then(|cached| cached.coordination.as_deref()),
-                ),
+                (TurnPart::Card(_), Some(_)) => coordination::card_estimate(cached),
                 (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
                 // A flat turn draws every visible row directly; a grouped
                 // strip starts at its single summary line.
@@ -926,6 +923,8 @@ impl Runtime {
             agent.waiting,
             agent.unloaded(),
             self.agent_work.get(&agent.id),
+            // Why it failed.
+            (agent.status == chat::ToolStatus::Failed).then_some(&agent.detail),
         )
             .hash(hasher);
         // While live, the row's elapsed widget reads the shared clock directly;
@@ -1058,10 +1057,9 @@ impl Runtime {
         // them, links their transcripts while it lists them, tells how those
         // it left in the background are doing, and remembers which of its
         // parts the reader unfolded.
-        let Some(coordinated) = cached.and_then(|cached| cached.coordination.as_deref()) else {
+        if !cached.is_some_and(|cached| cached.coordination.is_some()) {
             return false;
-        };
-        self.holds_back(item, coordinated).hash(hasher);
+        }
         let mut unfolded: Vec<&str> = self
             .unfolded
             .iter()
@@ -1238,10 +1236,6 @@ impl Runtime {
                                     .as_deref()
                                     .filter(|coordinated| coordinated.is_card())
                                     .map(|coordinated| self.card_disclosure(item, coordinated)),
-                                cached
-                                    .coordination
-                                    .as_deref()
-                                    .is_some_and(|coordinated| self.holds_back(item, coordinated)),
                             )
                                 .hash(&mut revision);
                             revision.finish()
@@ -1268,15 +1262,15 @@ impl Runtime {
                         let id = item.id.clone();
                         // A card draws a row for each step its command
                         // took, whether a message run or a mixed card.
-                        let card = cached
+                        let lines = cached
                             .coordination
                             .as_deref()
-                            .filter(|coordinated| turn.messages || coordinated.is_card());
-                        let lines = card.map_or(1, Coordinated::rows);
+                            .filter(|coordinated| turn.messages || coordinated.is_card())
+                            .map_or(1, Coordinated::rows);
                         let mut row = virtualized::Row::once(
                             key,
                             revision,
-                            self.card_estimate(item, card) + lines as f32 * step::GAP_XS,
+                            lines as f32 * (timeline_row() + step::GAP_XS),
                             Some(scroll::item_id(&id)),
                             // The air above each row, so the strip's
                             // rows keep the pitch of the rows around

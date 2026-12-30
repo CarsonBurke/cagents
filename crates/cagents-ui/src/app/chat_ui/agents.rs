@@ -230,10 +230,6 @@ pub(super) const PAGE: usize = 50;
 pub(super) const BACK_CONTROL: &str = "chat-subagent-back";
 pub(super) const HEADER_STOP_CONTROL: &str = "chat-subagent-stop";
 
-/// How many characters of two names have to read the same for them to be
-/// namesakes, told apart by their numbers.
-pub(super) const NAMESAKE_CHARS: usize = 24;
-
 /// From these widths of the subagent bar, see [`BarFit`]. Below the first, a
 /// pane beside an open inspector, the room goes to the subagent's name and
 /// state.
@@ -266,19 +262,19 @@ fn numbered_name<'a>(
 const STATE_CHARS: usize = 60;
 
 /// What a name shows of `name` before any number: the name itself, or its
-/// first [`NAMESAKE_CHARS`] characters, which are then marked as cut. Two
-/// names that read the same there are namesakes, so two tasks that start
-/// alike are told apart by their numbers.
+/// first [`CHILD_LABEL_CHARS`] characters, which are then marked as cut. Two
+/// names that read the same there are namesakes, told apart by their numbers.
+/// A number after a name of its own would only seem to be part of it.
 fn namesake(name: &str) -> (&str, bool) {
-    match name.char_indices().nth(NAMESAKE_CHARS) {
+    match name.char_indices().nth(CHILD_LABEL_CHARS) {
         Some((end, _)) => (name[..end].trim_end(), true),
         None => (name, false),
     }
 }
 
 /// The number each child's name carries, so two Explore agents read
-/// "Explore" and "Explore 2", and so do two tasks that start alike. A child
-/// keeps its number from the publication it first appears in under that
+/// "Explore" and "Explore 2", and so do two tasks a row cuts to one text. A
+/// child keeps its number from the publication it first appears in under that
 /// name: re-sorting the list, trimming older children or renaming another
 /// child never renumbers it.
 ///

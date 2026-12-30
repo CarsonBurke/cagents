@@ -197,7 +197,6 @@ struct TranscriptKey {
     suffix: SuffixKey,
     turns_stamp: revised::Stamp,
     cache_stamp: revised::Stamp,
-    held_results_stamp: revised::Stamp,
     presentation_revision: u64,
     expanded_stamp: revised::Stamp,
     opened_stamp: revised::Stamp,
@@ -718,10 +717,7 @@ impl Runtime {
                 }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
                 (TurnPart::Worked, _) => timeline_row(),
-                (TurnPart::Card(_), Some(item)) => self.card_estimate(
-                    item,
-                    cached.and_then(|cached| cached.coordination.as_deref()),
-                ),
+                (TurnPart::Card(_), Some(_)) => coordination::card_estimate(cached),
                 (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
                 (_, None) => self.steps_row_estimate(turn),
             };
@@ -1311,7 +1307,6 @@ impl Runtime {
             suffix: suffix_key,
             turns_stamp: self.turns.stamp(),
             cache_stamp: self.cache.stamp(),
-            held_results_stamp: self.held_results.stamp(),
             presentation_revision: self.presentation_revision,
             expanded_stamp: self.expanded.stamp(),
             opened_stamp: self.opened.stamp(),

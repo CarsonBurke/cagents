@@ -2999,7 +2999,8 @@ a turn something else had begun, such as another agent's message, nor the first
 message of a chat that may have a Codex permission profile of your own: the new
 chat wouldn't have it.
 
-Subagents have tabs with their own transcript and status. When a Codex subagent
+Each subagent has a transcript of its own. Choose it under **Agents** in the
+inspector to read it, and press `Esc` to go back to the chat. When a Codex subagent
 asks for permission, the request says that it is a subagent's. OMP's subagents can
 only be watched: you can't write to one, stop it or start it again from the chat.
 
