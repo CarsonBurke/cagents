@@ -5,7 +5,7 @@
     "headline": "Bots have their own place, Candidates is the one list of your work, and chats and channels open faster.",
     "new": [
       "Press a bot in the sidebar to see its chats, apart from your channels. Most bot chats that were in a channel are now under their bot.",
-      "Permission reviewers answer in plain words in an ordinary chat, and leave questions, forms and plans to you. Unless you changed its instructions, model or permissions, the built-in Permission reviewer can now change files and run commands without asking (YOLO); to limit it, choose Edit and change Permissions.",
+      "Unless you changed its instructions, model or permissions, the built-in Permission reviewer can now change files and run commands without asking (YOLO). To limit it, choose Edit, then Permissions.",
       "See what a bot does beside its chat, and turn it on or run it there. A bot can have several triggers, and you can export, import or duplicate it.",
       "Candidates replaces the Work board and the Worktrees pane: one list of your open pull requests and unfinished branches. The old shortcuts open it.",
       "Chats on a linked computer open sooner and use far less data, once both computers have this update."
