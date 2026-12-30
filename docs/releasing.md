@@ -705,8 +705,11 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
      update as failed.
 
    It takes about 5 minutes, plus the published release's download the
-   first time. Interrupting it stops the run on the host too. The harness
-   defaults to the cut commit. A draft can select a later harness when testing
+   first time. The command has two hours in all, including the initial checks
+   and downloads. The build host enforces the remaining time even if SSH drops.
+   On timeout or interruption the proof gets up to two minutes to shut down.
+   An interrupted proof cannot authorize publishing. The harness defaults to
+   the cut commit. A draft can select a later harness when testing
    a harness fix. The app is gone through as the cut commit does it all the same,
    if it has a `scripts/prove_update_app.py`.
 
