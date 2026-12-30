@@ -407,7 +407,11 @@ impl Cagents {
                 }
                 let settle_part =
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake settle");
-                runtime.settle_streaming_answer();
+                if rehydrating {
+                    runtime.settle_opening();
+                } else {
+                    runtime.settle_streaming_answer();
+                }
                 drop(settle_part);
                 // First hydration can load historical provider errors
                 // never classified in this window. Current Snapshot/

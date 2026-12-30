@@ -249,6 +249,9 @@ impl Runtime {
                 let snapshot = self.snapshot.clone();
                 drop(self.prepare_transcript_cache(&snapshot));
             }
+            if changed {
+                self.settle_opening();
+            }
         } else if result.is_err() {
             // The client could not be told to keep the body, so this chat is
             // not warm whatever it was before.

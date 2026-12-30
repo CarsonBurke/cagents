@@ -1143,6 +1143,11 @@ every two messages. At most 1 MiB of source waits for each chat, or one larger
 message. A parse that finds no room keeps its parser until the window comes or
 the chat hides.
 
+A conversation that comes into view, or whose messages arrive while it is in
+view, waits up to 8 ms in that same update for the rows of its first screen
+(`Runtime::settle_opening`), so the first frame shows them instead of
+placeholders. What takes longer appears a frame or more later, as before.
+
 ## Memory beside other apps
 
 `tests/fixtures/app-memory-scene.sh BENCH_DIR APP ROUND` measures how much

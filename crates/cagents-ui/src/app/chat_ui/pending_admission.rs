@@ -726,6 +726,7 @@ impl Cagents {
         runtime.release_transcript_caches();
         runtime.show_attached(visible, activity.state);
         runtime.refresh();
+        runtime.settle_opening();
         let stop_target = runtime.take_stop_on_return();
         let should_stop = stop_target.is_some_and(|stop| {
             let check_snapshot = if runtime.snapshot.items.is_empty()

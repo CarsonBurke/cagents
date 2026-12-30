@@ -682,6 +682,7 @@ impl Cagents {
                 let mut draft_echo_settled = false;
                 let mut accepted_changed = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                    runtime.settle_opening();
                     draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
                     accepted_changed = runtime.commands.take_accepted_changed();
                     if stopped_in_place || offered_again {

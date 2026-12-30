@@ -603,6 +603,35 @@ fn the_update_that_stages_a_step_installs_every_message_it_brought() {
 }
 
 #[test]
+fn a_chat_that_opens_waits_for_a_long_message_too() {
+    let executor = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let target = target();
+    let long = item(&"A long finished message. ".repeat(1024));
+    let mut state = configured(target, &long);
+    state.set_provider(Provider::Claude);
+    state.stage(&long, true, crate::settings::SyntaxTheme::Auto, |_, _| {
+        false
+    });
+    state.rank("message", 1);
+    assert!(state.settle_staged(Duration::from_secs(10)).is_empty());
+    let Output { id, run, ready, .. } = state
+        .settle_opening(Duration::from_secs(10))
+        .pop()
+        .expect("there is nothing to show without it");
+    state
+        .accept(target, &id, run, ready)
+        .expect("current run")
+        .discard();
+    drop(state);
+    retirement_barrier();
+}
+
+#[test]
 fn a_staged_message_does_not_overtake_one_queued_for_a_parser() {
     current_thread().block_on(async {
         let pool = Arc::new(Pool::new(2));

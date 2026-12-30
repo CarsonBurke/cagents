@@ -4703,6 +4703,7 @@ impl Runtime {
         self.selection_document.get_mut().clear();
         let snapshot = self.snapshot.clone();
         self.prepare_transcript_cache(&snapshot);
+        self.settle_opening();
         self.refresh_find();
         images::sync(self);
     }
@@ -5590,6 +5591,34 @@ impl Runtime {
         // Only a chat on screen parses, as only it has subscriptions.
         if self.presents() && self.visible.load(Ordering::Relaxed) {
             let finished = self.preparation.settle_staged(BUDGET);
+            self.install(finished);
+        }
+    }
+
+    /// Install the messages the reader sees first in the update that brings
+    /// a conversation into view, so that its first frame shows them. Without
+    /// them it would show an empty pane, which costs the window more than most
+    /// of these waits, and they would only come with a later frame. That holds
+    /// for each of several panes that come into view together, so each has its
+    /// own wait.
+    pub(in crate::app) fn settle_opening(&mut self) {
+        /// About a frame. A screen of messages takes two parsers a few
+        /// milliseconds; what takes longer arrives as it would have.
+        const BUDGET: Duration = Duration::from_millis(8);
+        self.settle_opening_within(BUDGET);
+    }
+
+    pub(super) fn settle_opening_within(&mut self, budget: Duration) {
+        let until = Instant::now() + budget;
+        while self.first_rows_pending() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            let finished = self.preparation.settle_opening(left);
+            if finished.is_empty() {
+                return;
+            }
             self.install(finished);
         }
     }

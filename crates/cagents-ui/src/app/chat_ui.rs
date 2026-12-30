@@ -202,6 +202,8 @@ mod field_menu;
 mod file_suggestions;
 mod filed_turn;
 mod find_navigation;
+#[cfg(test)]
+mod first_frame_tests;
 mod flow_layout;
 #[cfg(test)]
 mod frozen_source_tests;

@@ -845,6 +845,7 @@ impl Cagents {
             return Task::none();
         };
         runtime.refresh();
+        runtime.settle_opening();
         let target = runtime.target;
         self.trim_warm_chats();
         Task::batch([
@@ -857,6 +858,7 @@ impl Cagents {
 
 #[cfg(test)]
 mod tests {
+    use super::super::first_frame_tests::{executor, taken};
     use super::super::tests::{
         answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut,
         close_tab_of_sending_chat, fixture_handle, found_before_the_window, item, live_app_for,
@@ -1126,6 +1128,17 @@ mod tests {
             assert!(!said.contains(REASON), "{said}");
             assert!(!said.contains("Finished with error"), "{said}");
         }
+    }
+
+    #[test]
+    fn a_saved_conversation_shows_its_messages_as_soon_as_it_is_read() {
+        let executor = executor();
+        let _entered = executor.enter();
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle));
+        assert!(taken(chat_runtime(&app, card), "answer"));
     }
 
     /// A long page's messages are prepared one after another, and each one
