@@ -142,9 +142,11 @@ impl State {
     }
 
     /// The comment box, while it is on the page, takes text and has nothing
-    /// open over it.
+    /// open over it. Only the conversation has one, unless a list is gone
+    /// through.
     pub fn answer_id(&self) -> Option<&widget::Id> {
-        self.triage_id().filter(|_| self.can_write_comment())
+        self.triage_id()
+            .filter(|_| self.shown_page() == Page::Conversation && self.can_write_comment())
     }
 
     /// The comment box, while it is on the page and has nothing open over it.
@@ -432,17 +434,6 @@ impl State {
             );
         }
         said.wrap().into()
-    }
-
-    /// Opens or folds every section, where the description shown has any.
-    pub fn description_control(&self, modal_open: bool) -> Option<Element<'_, Action>> {
-        let open = self.sections_open()?;
-        let (icon, label) = sections_label(open);
-        Some(
-            icon_button(icon, label)
-                .on_press_maybe((!modal_open).then_some(Action::SetDescriptionsOpen(!open)))
-                .into(),
-        )
     }
 
     /// Whether every section of the description shown is open, where it has
@@ -875,28 +866,21 @@ mod tests {
     fn one_press_opens_every_section_and_the_shell_can_remember_it() {
         let mut state = opened();
         state.describe_now("Reads it once.");
-        assert!(state.description_control(false).is_none(), "nothing folds");
+        assert!(state.sections_open().is_none(), "nothing folds");
         state.describe_now(LONG);
         drop(state.take_effects());
         for (name, open) in [
             ("Expand all sections", true),
             ("Collapse all sections", false),
         ] {
-            let control = || state.description_control(false).expect("a section folds");
-            let pressed = press_named(control, name);
-            assert!(matches!(
-                pressed.as_deref(),
-                Some([Action::SetDescriptionsOpen(asked)]) if *asked == open
-            ));
+            let was = state.sections_open().expect("a section folds");
+            assert_eq!((sections_label(was).1, !was), (name, open));
             drop(state.update(Action::SetDescriptionsOpen(open)));
             assert_eq!(state.take_effects(), [Effect::DescriptionsOpen(open)]);
         }
         finish_load(&mut state, changes(&[("a.rs", false)]));
         drop(state.update(Action::SelectFile(path("a.rs"))));
-        assert!(
-            state.description_control(false).is_none(),
-            "a file is on the page"
-        );
+        assert!(state.sections_open().is_none(), "a file is on the page");
     }
 
     #[test]
@@ -921,7 +905,10 @@ mod tests {
             tab(&state, "Conversation").as_deref(),
             Some([Action::ShowPage(1, Page::Conversation)])
         ));
+        drop(state.update(Action::ShowPage(1, Page::Checks)));
+        assert_eq!(state.answer_id(), None, "it has no box to type into");
         drop(state.update(Action::ShowPage(1, Page::Conversation)));
+        assert!(state.answer_id().is_some());
         assert!(matches!(
             tab(&state, "Files: 2").as_deref(),
             Some([Action::ReviewChanges(1)])

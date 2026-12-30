@@ -605,8 +605,6 @@ pub struct AgentAsk {
     pub target: ReviewTarget,
     /// Their own words, which may be none.
     pub text: String,
-    /// What on the page they are about, quoted, if not all of it.
-    pub about: Option<String>,
 }
 
 /// What a person has to say to an agent about an issue.
@@ -3934,7 +3932,7 @@ impl State {
     }
 
     /// The menu of what else can be done with the pull request, which also has
-    /// [`Self::description_control`] where `with_sections`, and its page on
+    /// the description's sections where `with_sections`, and its page on
     /// GitHub.
     fn header_controls(
         &self,

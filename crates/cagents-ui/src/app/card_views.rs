@@ -168,10 +168,29 @@ impl Cagents {
         );
         controls.push(toggle.into());
         let mut main = widget::column::with_capacity(4);
+        // A file still to be opened has no toolbar of its own yet.
+        let controls = crate::ui_controls::toolbar_actions(controls);
+        let (trailing, alone) = if pane.runtime.selected_path().is_some() {
+            (Some(controls), None)
+        } else {
+            (None, Some(controls))
+        };
+        if let Some(controls) = alone {
+            main = main
+                .push(
+                    widget::container(controls)
+                        .height(Length::Fixed(design::HEADER_CONTENT_HEIGHT))
+                        .padding([0.0, space::M])
+                        .align_x(Alignment::End)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                )
+                .push(design::horizontal_rule());
+        }
         if let Some(toolbar) = repository_widget::selected_file_chrome_mapped_with(
             id,
             &pane.runtime,
-            Some(crate::ui_controls::toolbar_actions(controls)),
+            trailing,
             &chords,
             self.tab_focus(),
             pane.runtime

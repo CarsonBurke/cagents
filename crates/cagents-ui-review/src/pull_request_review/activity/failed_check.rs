@@ -437,6 +437,8 @@ impl State {
         match result {
             Ok(()) => {
                 rerun.state = RerunState::Asked(Instant::now());
+                // In place of a read under way, which may have begun before.
+                self.activity.outdate();
                 self.refresh_activity(true)
             }
             Err(NotAsked::Refused(error)) => {

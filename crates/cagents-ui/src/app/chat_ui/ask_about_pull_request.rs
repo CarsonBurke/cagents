@@ -294,18 +294,11 @@ impl Cagents {
             let kept = discussion_ui::Action::HandedOver(None);
             return self.apply_pull_request_review(card, ReviewAction::Discussion(kept));
         }
-        let AgentAsk {
-            target,
-            text,
-            about,
-        } = ask;
+        let AgentAsk { target, text } = ask;
         let address = target
             .repository
             .pull_request_url(target.pull_request.number);
-        let message = match about {
-            Some(quote) => format!("{address}\n\n{quote}\n{text}"),
-            None => format!("{address}\n\n{text}"),
-        };
+        let message = format!("{address}\n\n{text}");
         let key = PullRequestChatKey::of(&target);
         let chat = self.pull_request_chat(card, &target, workers, worktree.as_deref());
         let (handed, shown) = match chat {
@@ -556,7 +549,6 @@ mod tests {
         let ask = AgentAsk {
             target: pane.review.target().expect("it is open").clone(),
             text: text.to_owned(),
-            about: None,
         };
         (app, card, ask)
     }

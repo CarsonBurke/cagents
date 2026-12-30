@@ -1785,7 +1785,6 @@ impl State {
                     self.effects.push(Effect::AskAgent(AgentAsk {
                         target: target.clone(),
                         text: self.discussion.comment.text(),
-                        about: self.failure_shown(),
                     }));
                 }
             }
@@ -1819,13 +1818,7 @@ impl State {
                 }
             }
             Action::AskAboutChecks => {
-                if let Some(target) = &self.target
-                    && let Some(standing) = self.failed_checks()
-                {
-                    // Why they failed, where the page shows it.
-                    let quote = self
-                        .failure_shown()
-                        .unwrap_or_else(|| quotation::failed_checks(standing, target));
+                if let Some(quote) = self.failure_to_ask_about() {
                     self.effects.push(Effect::AskAbout(quote));
                 }
             }
@@ -2620,19 +2613,20 @@ impl State {
         Some(element.map(|action| self.review_action(action)))
     }
 
-    /// Whether the page is on checks that failed.
-    fn shows_failure(&self) -> bool {
-        self.shows_description()
-            && self.shown_page() == super::Page::Checks
-            && self.failed_checks().is_some()
-            && !self.no_check_fails()
-    }
-
-    /// What failed, quoted for an agent, while the page is on it.
-    fn failure_shown(&self) -> Option<String> {
-        let target = self.target.as_ref().filter(|_| self.shows_failure())?;
-        self.logs_shown()
-            .or_else(|| Some(quotation::failed_checks(self.failed_checks()?, target)))
+    /// What failed, quoted for an agent: the logs open on the page of the
+    /// checks, or else which checks they are.
+    pub(super) fn failure_to_ask_about(&self) -> Option<String> {
+        let on_checks = self.shows_description() && self.shown_page() == super::Page::Checks;
+        if on_checks && self.no_check_fails() {
+            return None;
+        }
+        let logs = (self.agents && on_checks)
+            .then(|| self.logs_shown())
+            .flatten();
+        logs.or_else(|| {
+            let target = self.target.as_ref()?;
+            Some(quotation::failed_checks(self.failed_checks()?, target))
+        })
     }
 
     /// GitHub accepts no new comment into a pending review of an older head.

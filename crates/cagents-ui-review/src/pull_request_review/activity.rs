@@ -20,6 +20,8 @@ use jiff::Timestamp;
 /// How long one read stands while nothing says that it changed. Checks finish
 /// and labels change without the pull request itself being touched.
 const STANDS_FOR: Duration = Duration::from_secs(90);
+/// How soon a read that failed, or left checks running, is asked for again.
+const LOOKS_AGAIN: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -78,7 +80,7 @@ pub(super) struct Activity {
     read_from: Option<Instant>,
     failed: Option<String>,
     /// Whether the conversation is to go to its end once the next read is
-    /// in it: it had none before, or the person just added to it.
+    /// in it, since the person just added to it.
     follow: bool,
     /// Why jobs failed, by the job, of those that were looked at.
     logs: HashMap<u64, failed_check::Log>,
@@ -166,7 +168,7 @@ impl Answer {
             Self::Approved => badge("Approved", design::Tone::Themed(design::success_color)),
             Self::Changes => badge(
                 "Asked for changes",
-                design::Tone::Themed(design::warning_color),
+                design::Tone::Themed(design::destructive_color),
             ),
             Self::Dismissed => quiet_caption("review dismissed"),
             Self::Commented => quiet_caption("reviewed"),
@@ -528,15 +530,15 @@ impl Activity {
 
     /// Whether a read at `now` could say something new.
     fn is_due(&self, now: Instant) -> bool {
-        self.failed.is_some()
-            || self
-                .read_from
-                .is_none_or(|read| now.saturating_duration_since(read) >= STANDS_FOR)
-            || self
-                .checks
-                .iter()
-                .any(|check| check.state == Some(CheckState::Pending))
-            || self.awaits_rerun()
+        let past = |since: Option<Instant>, wait| {
+            since.is_none_or(|since| now.saturating_duration_since(since) >= wait)
+        };
+        if self.failed.is_some() {
+            return past(self.asked_at, LOOKS_AGAIN);
+        }
+        let moves = self.awaits_rerun()
+            || (self.checks.iter()).any(|check| check.state == Some(CheckState::Pending));
+        past(self.read_from, if moves { LOOKS_AGAIN } else { STANDS_FOR })
     }
 
     fn adopt(&mut self, read: Arc<PullRequestActivity>, repository: Option<&GitHubRepoKey>) {
@@ -675,7 +677,7 @@ impl State {
                         self.activity.settle_reruns();
                         self.activity.read_from = self.activity.asked_at;
                         let first = self.activity.read.is_none();
-                        let follow = std::mem::take(&mut self.activity.follow) || first;
+                        let follow = std::mem::take(&mut self.activity.follow);
                         if self.activity.read.as_ref() != Some(&activity) {
                             let repository = self.target.as_ref().map(|target| &target.repository);
                             self.activity.adopt(activity, repository);
@@ -686,11 +688,12 @@ impl State {
                         } else {
                             ActionTask::none()
                         };
-                        if follow {
-                            ActionTask::batch([texts.chain(self.show_latest()), log])
+                        let texts = if follow {
+                            texts.chain(self.show_latest())
                         } else {
                             texts
-                        }
+                        };
+                        ActionTask::batch([texts, log])
                     }
                     Err(error) => {
                         self.activity.failed = Some(error);
@@ -859,21 +862,27 @@ impl State {
     /// Every check, those most in need of attention first.
     pub(super) fn checks_page(&self) -> Element<'_, super::Action> {
         let activity = &self.activity;
-        let (Some(read), Some(summary)) = (&activity.read, &activity.summary) else {
+        let Some(read) = activity
+            .read
+            .as_ref()
+            .filter(|read| !activity.checks.is_empty() || read.unlisted_checks > 0)
+        else {
             return self.unread(Icon::Check, "No checks");
         };
-        let ask = self
-            .failed_checks()
-            .filter(|_| !self.no_check_fails())
-            .map(|_| {
-                crate::interaction::tooltip(
-                    crate::ui_controls::button::secondary("Ask an agent")
-                        .on_press(self.review_action(discussion_ui::Action::AskAboutChecks)),
-                    "Puts the failed checks in a chat, where you send it",
-                )
-            });
+        // None of those listed says how it stands.
+        let summary = activity
+            .summary
+            .as_ref()
+            .map_or("", |summary| summary.label.as_str());
+        let ask = self.failure_to_ask_about().is_some().then(|| {
+            crate::interaction::tooltip(
+                crate::ui_controls::button::secondary("Ask an agent")
+                    .on_press(self.review_action(discussion_ui::Action::AskAboutChecks)),
+                "Puts the failed checks in a chat, where you send it",
+            )
+        });
         let head = widget::row::with_capacity(3)
-            .push(widget::container(quiet_caption(summary.label.as_str())).width(Length::Fill))
+            .push(widget::container(quiet_caption(summary)).width(Length::Fill))
             .push_maybe(self.rerun_control())
             .push_maybe(ask)
             .spacing(space::S)
@@ -938,7 +947,7 @@ impl State {
                     }
                     ReviewerAnswer::ChangesRequested => (
                         Icon::ReviewChanges,
-                        design::warning_color,
+                        design::destructive_color,
                         "Asked for changes",
                     ),
                     ReviewerAnswer::Waiting => (
@@ -1348,6 +1357,17 @@ pub(super) mod tests {
 
         drop(state.follow_comment());
         assert_eq!(state.shown_page(), Page::Conversation);
+        let reads = |state: &mut State| {
+            drop(state.load_activity());
+            let read = Action::Loaded {
+                generation: state.generation,
+                read: state.activity.asked,
+                result: Ok(Arc::new(nothing_said())),
+            };
+            state.update_activity(read).units()
+        };
+        assert_eq!(reads(&mut state), 1, "it goes to what was posted");
+        assert_eq!(reads(&mut state), 0, "and stays where it is read");
         drop(state.update(super::super::Action::ShowPage(1, Page::Checks)));
         drop(state.update(super::super::Action::Open(test_support::target(2))));
         assert_eq!(state.shown_page(), Page::Conversation);

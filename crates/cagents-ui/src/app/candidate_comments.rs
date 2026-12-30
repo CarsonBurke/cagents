@@ -161,7 +161,7 @@ impl Cagents {
     /// Sends what `ask` says to the agent that made its pull request. It is
     /// saved first: the box it was written in is empty from here on.
     fn send_to_its_agent(&mut self, ask: AgentAsk) -> Task<Message> {
-        let AgentAsk { target, text, .. } = ask;
+        let AgentAsk { target, text } = ask;
         let address = target.pull_request.url.to_string();
         let body = format!("{address}\n\n{}", text.trim());
         let started = self.comment_chats.of(&address);

@@ -316,30 +316,18 @@ mod tests {
             "About 1 check that didn't pass, in the failed checks of pull request #1:\n"
         ));
 
-        // From the page of the checks, what one writes takes them along.
+        // They run again, which the page of the checks knows before the review
+        // does.
         let mut state = state.with_descriptions(true);
-        for (page, takes) in [
-            (Page::Conversation, None),
-            (Page::Checks, Some(quote.clone())),
-        ] {
-            drop(state.update(Action::ShowPage(1, page)));
-            drop(state.update_discussion(discussion_ui::Action::HandedOver(None)));
+        drop(state.update(Action::ShowPage(1, Page::Checks)));
+        let asked = |state: &mut State| {
             drop(state.take_effects());
-            drop(state.update_discussion(discussion_ui::Action::AskAgent));
-            let effects = state.take_effects();
-            let [Effect::AskAgent(ask)] = &effects[..] else {
-                panic!("{effects:?}");
-            };
-            assert_eq!(ask.about, takes);
-        }
-
-        // They run again, which the page knows before the review does.
+            drop(state.update_discussion(discussion_ui::Action::AskAboutChecks));
+            state.take_effects()
+        };
+        assert_eq!(asked(&mut state), [Effect::AskAbout(quote.clone())]);
         state.show_activity_now(super::super::activity::tests::nothing_said());
-        drop(state.update_discussion(discussion_ui::Action::HandedOver(None)));
-        drop(state.take_effects());
-        drop(state.update_discussion(discussion_ui::Action::AskAgent));
-        let effects = state.take_effects();
-        assert!(matches!(&effects[..], [Effect::AskAgent(ask)] if ask.about.is_none()));
+        assert!(asked(&mut state).is_empty());
 
         state.agents = false;
         state.description = None;

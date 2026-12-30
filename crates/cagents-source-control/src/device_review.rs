@@ -162,6 +162,9 @@ impl DeviceReview {
             ReviewOperation::IssuePage { .. }
             | ReviewOperation::Issue(_)
             | ReviewOperation::SetIssueState { .. } => "work on issues",
+            ReviewOperation::Activity(..) => "show checks and the conversation",
+            ReviewOperation::FailedLog { .. } => "show why a check failed",
+            ReviewOperation::RerunFailedJobs { .. } => "run failed jobs again",
             _ => "review pull requests",
         };
         let request = RepositoryRequest::Review {

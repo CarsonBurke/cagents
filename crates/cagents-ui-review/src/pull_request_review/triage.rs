@@ -99,7 +99,6 @@ impl State {
                     Triage::Send(AgentAsk {
                         target,
                         text: self.take_comment(),
-                        about: None,
                     })
                 } else {
                     self.explain_unsendable();

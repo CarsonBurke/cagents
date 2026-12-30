@@ -716,7 +716,7 @@ description's start is shown whole, and so are the
 section that says what changes, under a heading such as **What changes** or
 **Summary**, and any of a few lines of text. A longer one is a single line, the
 heading and the first sentence, which opens in place when you press it. **Expand
-all sections** opens them all, and descriptions you read later start the way you
+all sections** in the **…** menu opens them all, and descriptions you read later start the way you
 left it. Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
 
