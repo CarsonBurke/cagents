@@ -10665,6 +10665,7 @@ fn one_that_runs_a_command_is_shown_before_it_starts() {
 #[test]
 fn what_the_person_made_of_a_bot_is_turned_on_by_one_press() {
     let mut bot = paused_bot();
+    bot.definition.session_mode = SessionMode::Fresh;
     bot.definition.command = running(7);
     let mut state = State {
         selected: Some(bot.clone()),
@@ -10711,6 +10712,9 @@ fn what_the_person_made_of_a_bot_is_turned_on_by_one_press() {
         looks.definition.agent.model = Some("another".into());
         assert_eq!(pressed(&looks, action), (true, None));
         // As the command was edited, or an agent or the command line edited it.
+        let mut reused = bot.clone();
+        reused.definition.session_mode = SessionMode::Reuse;
+        assert_eq!(pressed(&reused, action), (false, action.button_id()));
         let mut changed = bot.clone();
         changed.definition.prompt = "Do something else".into();
         assert_eq!(pressed(&changed, action), (false, action.button_id()));

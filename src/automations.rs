@@ -1637,6 +1637,8 @@ impl Definition {
         let does = serde_json::json!([
             self.prompt,
             command,
+            // Reusing a chat gives later runs access to earlier messages.
+            self.session_mode,
             agent.provider,
             agent.account,
             agent.permission_mode,
@@ -2732,6 +2734,7 @@ mod tests {
         assert!(!changes(|it| it.bot.pinned = true));
         assert!(!changes(|it| it.agent.model = Some("another".into())));
         assert!(!changes(|it| it.reuse_minutes = Some(17)));
+        assert!(changes(|it| it.session_mode = SessionMode::Fresh));
         assert!(changes(|it| it.prompt.push('!')));
         assert!(changes(
             |it| it.agent.permission_mode = Some("another".into())
