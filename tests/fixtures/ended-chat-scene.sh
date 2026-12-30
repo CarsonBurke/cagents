@@ -19,7 +19,7 @@
 # starts it again. With `forgotten running` another process still has the
 # conversation open, and `ended-replied` shows the refusal. Four more shots:
 #
-#   ended-narrow   the refusal in a narrow window
+#   ended-narrow   the refusal in a narrow pane
 #   ended-details  the refusal with its Details open
 #   ended-empty    the refusal without a message in the box
 #   ended-fresh    after pressing Start a new chat
@@ -86,6 +86,21 @@ send() {
     evidence drive key Return >/dev/null
     [ -z "${2:-}" ] || evidence shot "$2"
     sleep 8
+}
+
+# size_pane TEST WIDTH: goes through the pane's width presets until its message
+# box passes `[ its width TEST WIDTH ]`.
+size_pane() {
+    local width
+    for _ in $(seq 10); do
+        width=$(evidence drive --observer a11y observe 2>/dev/null |
+            sed -nE 's/^ *\[a[0-9]+\] +[0-9]+, +[0-9]+ +([0-9]+)x[0-9]+ +Message \[entry\]$/\1/p' | tail -1)
+        [ -z "$width" ] || [ ! "$width" "$1" "$2" ] || return 0
+        evidence drive key alt+w >/dev/null
+        sleep 1
+    done
+    printf 'the pane did not get %s %s wide\n' "$1" "$2" >>"$said"
+    return 1
 }
 
 # reply TEXT: what the agent says to every message from here on.
@@ -218,11 +233,13 @@ shot ended-replied
 if [ "${1:-}" = forgotten ]; then
     case ${2:-} in
     running)
-        evidence nested niri msg action set-column-width 640 >/dev/null
-        sleep 2
+        # A pane fills the window unless a narrow one is beside it.
+        press 'New terminal here'
+        evidence drive key alt+w >/dev/null
+        press 'Chat pane Tidy the docs'
+        size_pane -lt 400
         shot ended-narrow
-        evidence nested niri msg action set-column-width '100%' >/dev/null
-        sleep 2
+        size_pane -gt 500
         press 'Show technical details'
         shot ended-details
         press 'Hide technical details'
