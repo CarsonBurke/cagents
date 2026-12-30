@@ -3,13 +3,14 @@ use super::{Event, Product, Recorder, SourceText, TraceLevel, bounded, source_pa
 use std::{
     io,
     panic::Location,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::{Level, Subscriber};
 use tracing_subscriber::{
@@ -117,24 +118,36 @@ fn start(mut recorder: Recorder) -> io::Result<(Events, Writer)> {
     ))
 }
 
-/// Appends `event` to the daemon's log from whichever thread or process it is
-/// called in, without the subscriber.
-fn append_now(event: Event) {
+/// Runs `append` on the daemon's log directory from whichever thread or
+/// process it is called in, without the subscriber.
+fn append_now(append: impl FnOnce(&Path) -> io::Result<()>) {
     // A test must not write to the log of whoever runs it.
     if cfg!(any(test, feature = "test-support")) {
         return;
     }
-    let recorded = super::state_path()
-        .and_then(|path| {
-            Recorder::open_version(
-                &path.join("daemon-events"),
-                Product::Daemon,
-                crate::version(),
-            )
-        })
-        .and_then(|mut recorder| recorder.append_with_gap(event, &mut 0));
+    let recorded = super::state_path().and_then(|path| append(&path.join("daemon-events")));
     if recorded.is_err() {
         eprintln!("{LOG_UNAVAILABLE}");
+    }
+}
+
+fn append_once(directory: &Path, event: Event) -> io::Result<()> {
+    Recorder::open_version(directory, Product::Daemon, crate::version())?
+        .append_with_gap(event, &mut 0)
+}
+
+/// Appends `event`, trying again for `limit` while the failure is one that
+/// passes. The daemon's own writer keeps the log locked while it syncs, which
+/// on a slow disk takes longer than one append waits for the lock.
+fn append_retrying(directory: &Path, event: &Event, limit: Duration) -> io::Result<()> {
+    let started = Instant::now();
+    loop {
+        match append_once(directory, event.clone()) {
+            Err(error) if transient(&error) && started.elapsed() < limit => {
+                thread::sleep(RETRY_INTERVAL);
+            }
+            result => return result,
+        }
     }
 }
 
@@ -142,22 +155,23 @@ fn append_now(event: Event) {
 /// subscriber, so this writes for itself, from whichever process stopped it.
 #[doc(hidden)]
 pub fn record_left_running(pid: i32, reason: &'static str) {
-    append_now(Event::LeftRunning {
-        pid,
-        reason: SourceText(bounded(reason)),
-    });
+    let reason = SourceText(bounded(reason));
+    append_now(|directory| append_once(directory, Event::LeftRunning { pid, reason }));
 }
 
 /// How long a daemon about to abort waits for its reason to be written. A
 /// stuck disk or a stopped writer must not keep it from ending.
 const STALL_WRITE_LIMIT: Duration = Duration::from_secs(5);
+const RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Records the lock the daemon is about to abort over, and where it was taken.
 /// Returns once that is on disk, or after [`STALL_WRITE_LIMIT`].
 #[doc(hidden)]
 pub fn record_lock_stall(lock: &'static str, holder: Option<&'static Location<'static>>) {
     let event = lock_stall(lock, holder);
-    within(STALL_WRITE_LIMIT, move || append_now(event));
+    within(STALL_WRITE_LIMIT, move || {
+        append_now(|directory| append_retrying(directory, &event, STALL_WRITE_LIMIT));
+    });
 }
 
 fn lock_stall(lock: &'static str, holder: Option<&'static Location<'static>>) -> Event {
@@ -280,6 +294,33 @@ mod tests {
             Event::LockStall { lock, holder: Some(holder) }
                 if lock.as_str() == "host_state" && holder.as_str().contains("daemon_trace.rs:")
         ));
+    }
+
+    #[test]
+    fn a_lock_stall_is_recorded_once_a_slow_writer_unlocks_the_log() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("diagnostics/daemon-events");
+        // Creates the log and its lock.
+        append_once(&directory, Event::Ready).unwrap();
+        let lock = || {
+            let file = fs::File::open(directory.join("cagentsd.lock")).unwrap();
+            super::super::Lock::acquire(file, true).unwrap()
+        };
+        let stall = lock_stall("host_state", None);
+
+        let held = lock();
+        let error = append_retrying(&directory, &stall, Duration::ZERO).unwrap_err();
+        assert!(transient(&error));
+        let writer = thread::spawn(move || {
+            // Several times what one append waits for the lock.
+            thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        append_retrying(&directory, &stall, Duration::from_secs(30)).unwrap();
+        writer.join().unwrap();
+
+        let text = fs::read_to_string(directory.join("cagentsd.0.jsonl")).unwrap();
+        assert_eq!(text.matches("lock_stall").count(), 1);
     }
 
     #[test]
