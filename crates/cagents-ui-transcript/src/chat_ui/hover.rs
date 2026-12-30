@@ -52,7 +52,13 @@ where
     Theme: 'a,
     Renderer: core::Renderer + 'a,
 {
-    hover(base.into(), top.into(), false, None, Reveal::OnFocusWithin)
+    hover(
+        base.into(),
+        top.into(),
+        false,
+        Fit::Within,
+        Reveal::OnFocusWithin,
+    )
 }
 
 /// [`over`], whose `top` also shows while `pinned`, hovered or not: when it
@@ -67,7 +73,13 @@ where
     Theme: 'a,
     Renderer: core::Renderer + 'a,
 {
-    hover(base.into(), top.into(), pinned, None, Reveal::OnFocusInTop)
+    hover(
+        base.into(),
+        top.into(),
+        pinned,
+        Fit::Within,
+        Reveal::OnFocusInTop,
+    )
 }
 
 /// [`over`], whose `top` also shows while `pinned`, hovered or not, and while
@@ -83,7 +95,13 @@ where
     Theme: 'a,
     Renderer: core::Renderer + 'a,
 {
-    hover(base.into(), top.into(), pinned, None, Reveal::OnFocusWithin)
+    hover(
+        base.into(),
+        top.into(),
+        pinned,
+        Fit::Within,
+        Reveal::OnFocusWithin,
+    )
 }
 
 /// [`over_pinned`] for actions that need their own width, such as a
@@ -106,7 +124,30 @@ where
         base.into(),
         top.into(),
         pinned,
-        Some(align_x),
+        Fit::Natural(align_x),
+        Reveal::OnFocusInTop,
+    )
+}
+
+/// [`over_pinned`] for a row that fills its width and fades its words where
+/// they don't fit: while `top` shows, `base` ends before it, so it covers
+/// none of them. A `base` that would take more lines for that keeps its width,
+/// as nothing beneath it may move.
+pub fn over_end<'a, Message, Theme, Renderer>(
+    base: impl Into<Element<'a, Message, Theme, Renderer>>,
+    top: impl Into<Element<'a, Message, Theme, Renderer>>,
+    pinned: bool,
+) -> Element<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+    Theme: 'a,
+    Renderer: core::Renderer + 'a,
+{
+    hover(
+        base.into(),
+        top.into(),
+        pinned,
+        Fit::End,
         Reveal::OnFocusInTop,
     )
 }
@@ -123,15 +164,20 @@ pub enum Place {
     /// Beside the last line of a `base` that leaves room for it in its row,
     /// and otherwise beneath its end. Neither covers the words read next.
     Beside,
-    /// Before a `base` at the end of its row, level with its last line, or
-    /// over its lower corner where the row has no room before it. Either way
-    /// it stays off what follows.
-    Before {
-        /// The blank `base` leaves beneath its last line.
-        foot: f32,
-        /// How much of the end of `base` it keeps off in the corner.
-        clear: f32,
-    },
+    /// Before a `base` at the end of its row, level with its last line, which
+    /// has this much blank beneath it. Where the row has no room there, it
+    /// goes where it covers neither `base`'s words nor what follows.
+    Before { foot: f32, otherwise: Otherwise },
+}
+
+/// Where [`Place::Before`] goes in a row with no room before `base`, this far
+/// within `base`'s end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Otherwise {
+    /// Over the lower corner of a `base` whose last line is blank there.
+    Corner(f32),
+    /// Above it, or beneath it while its top is out of view.
+    Above(f32),
 }
 
 impl From<iced::Alignment> for Place {
@@ -160,9 +206,12 @@ impl Place {
             Self::Before { foot, .. } if beside => {
                 return Vector::new(-Self::APART - top.width, level - foot);
             }
-            Self::Before { clear, .. } => {
-                let corner = Vector::new(base.width - top.width, base.height - top.height);
-                return corner - Vector::new(clear.max(Self::APART), Self::APART);
+            Self::Before { otherwise, .. } => {
+                let (within, y) = match otherwise {
+                    Otherwise::Corner(within) => (within, base.height - top.height - Self::APART),
+                    Otherwise::Above(within) => (within, -gap - top.height),
+                };
+                return Vector::new(base.width - top.width - within, y);
             }
             Self::Beside if beside => return Vector::new(base.width + Self::APART, level),
             Self::BeneathStart(inset) => -inset,
@@ -198,6 +247,17 @@ where
     hover_under(base.into(), top.into(), pinned, place, gap)
 }
 
+/// How `top` is laid out over `base`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// Within `base`'s bounds, as iced does.
+    Within,
+    /// At its own width, both at this part of the wider of the two.
+    Natural(iced::Alignment),
+    /// At its own width at the end of `base`, which makes room for it.
+    End,
+}
+
 /// Which keyboard focus, besides the pointer, shows `top`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reveal {
@@ -212,7 +272,7 @@ fn hover<'a, Message, Theme, Renderer>(
     base: Element<'a, Message, Theme, Renderer>,
     top: Element<'a, Message, Theme, Renderer>,
     pinned: bool,
-    fit: Option<iced::Alignment>,
+    fit: Fit,
     reveal: Reveal,
 ) -> Element<'a, Message, Theme, Renderer>
 where
@@ -231,9 +291,7 @@ where
         base: Element<'a, Message, Theme, Renderer>,
         top: Element<'a, Message, Theme, Renderer>,
         pinned: bool,
-        /// Where `base` and `top` sit when `top` is laid out at its own
-        /// width; `None` lays `top` out within `base`'s bounds, as iced does.
-        fit: Option<iced::Alignment>,
+        fit: Fit,
         reveal: Reveal,
     }
 
@@ -268,6 +326,8 @@ where
         is_base_focused: bool,
         is_top_overlay_active: bool,
         is_hovered: bool,
+        /// `base` ends before `top`, for [`Fit::End`].
+        makes_room: bool,
     }
 
     impl State {
@@ -333,13 +393,42 @@ where
                 .base
                 .as_widget_mut()
                 .layout(&mut tree.children[0], renderer, limits);
-            let Some(align_x) = self.fit else {
-                let top = self.top.as_widget_mut().layout(
-                    &mut tree.children[1],
-                    renderer,
-                    &layout::Limits::new(Size::ZERO, base.size()),
-                );
-                return layout::Node::with_children(base.size(), vec![base, top]);
+            let align_x = match self.fit {
+                Fit::Within => {
+                    let top = self.top.as_widget_mut().layout(
+                        &mut tree.children[1],
+                        renderer,
+                        &layout::Limits::new(Size::ZERO, base.size()),
+                    );
+                    return layout::Node::with_children(base.size(), vec![base, top]);
+                }
+                Fit::End => {
+                    let size = base.size();
+                    let top = self.top.as_widget_mut().layout(
+                        &mut tree.children[1],
+                        renderer,
+                        &layout::Limits::new(Size::ZERO, size),
+                    );
+                    let before = size.width - top.size().width;
+                    let mut lay_out_base = |limits: &layout::Limits| {
+                        self.base
+                            .as_widget_mut()
+                            .layout(&mut tree.children[0], renderer, limits)
+                    };
+                    let base = if tree.state.downcast_ref::<State>().makes_room {
+                        let short = lay_out_base(&limits.max_width(before));
+                        if short.size().height == size.height {
+                            short
+                        } else {
+                            lay_out_base(limits)
+                        }
+                    } else {
+                        base
+                    };
+                    let top = top.move_to(iced::Point::new(before, 0.0));
+                    return layout::Node::with_children(size, vec![base, top]);
+                }
+                Fit::Natural(align_x) => align_x,
             };
             let height = base.size().height;
             let top = self.top.as_widget_mut().layout(
@@ -528,8 +617,12 @@ where
                 shell.request_redraw();
             }
 
-            let is_visible =
-                is_hovered || tree.state.downcast_ref::<State>().is_revealed(self.pinned);
+            let state = tree.state.downcast_mut::<State>();
+            let is_visible = is_hovered || state.is_revealed(self.pinned);
+            if self.fit == Fit::End && is_visible != state.makes_room {
+                state.makes_room = is_visible;
+                shell.invalidate_layout();
+            }
 
             if matches!(
                 event,
@@ -804,6 +897,12 @@ where
             let min_x = self.clip.x;
             let max_x = (self.clip.x + self.clip.width - size.width).max(min_x);
             let clip_bottom = self.clip.y + self.clip.height;
+            let is_above = raw.y + size.height <= self.anchor.y;
+            let raw = if is_above && raw.y < self.clip.y {
+                Point::new(raw.x, self.anchor.y + self.anchor.height + self.gap)
+            } else {
+                raw
+            };
             let (x, y) = if raw.y + size.height <= clip_bottom {
                 (raw.x, raw.y)
             } else {
@@ -867,10 +966,11 @@ where
                     height: bounds.y + bounds.height - top,
                 }
             } else {
-                let top = self.anchor.y + self.anchor.height;
+                let (top, bottom) = (bounds.y, bounds.y + bounds.height);
+                let y = top.min(self.anchor.y + self.anchor.height);
                 Rectangle {
-                    y: top.min(bounds.y),
-                    height: (bounds.y + bounds.height - top).max(bounds.height),
+                    y,
+                    height: bottom.max(self.anchor.y) - y,
                     ..bounds
                 }
             };
@@ -1902,16 +2002,77 @@ mod tests {
     #[test]
     fn actions_stand_before_a_message_at_the_end_of_its_row() {
         let actions = Size::new(100.0, 24.0);
-        let at = |width, height, clear| {
-            Place::Before { foot: 8.0, clear }.at(Size::new(width, height), actions, 2.0, 400.0)
+        let at = |width, height, otherwise| {
+            Place::Before {
+                foot: 8.0,
+                otherwise,
+            }
+            .at(Size::new(width, height), actions, 2.0, 400.0)
         };
-        assert_eq!(at(60.0, 36.0, 0.0), Vector::new(-104.0, 8.0));
-        assert_eq!(at(296.0, 90.0, 28.0), Vector::new(-104.0, 62.0));
-        assert_eq!(at(297.0, 90.0, 0.0), Vector::new(193.0, 62.0));
-        assert_eq!(at(400.0, 90.0, 28.0), Vector::new(272.0, 62.0));
-        for (width, height) in [(60.0, 36.0), (296.0, 90.0), (297.0, 36.0), (400.0, 90.0)] {
-            assert!(at(width, height, 0.0).y + actions.height <= height);
+        for otherwise in [Otherwise::Corner(28.0), Otherwise::Above(34.0)] {
+            assert_eq!(at(60.0, 36.0, otherwise), Vector::new(-104.0, 8.0));
+            assert_eq!(at(296.0, 90.0, otherwise), Vector::new(-104.0, 62.0));
         }
+        // With no room before it: over its blank corner, or clear of it.
+        let corner = Otherwise::Corner(28.0);
+        assert_eq!(at(297.0, 90.0, corner), Vector::new(169.0, 62.0));
+        assert_eq!(at(400.0, 90.0, corner), Vector::new(272.0, 62.0));
+        let above = Otherwise::Above(34.0);
+        assert_eq!(at(297.0, 90.0, above), Vector::new(163.0, -26.0));
+        assert_eq!(at(400.0, 36.0, above), Vector::new(266.0, -26.0));
+    }
+
+    /// The words of a row end before its actions while they show, and the row
+    /// keeps its height; one that would need more lines isn't narrowed.
+    #[test]
+    fn a_row_makes_room_for_the_actions_at_its_end() {
+        use iced::widget::{Space, row};
+
+        let renderer = headless_renderer();
+        let viewport = iced::Rectangle::with_size(Size::new(400.0, 400.0));
+        let limits = Limits::new(Size::ZERO, viewport.size());
+        let base_width = |wraps: bool, hovered: bool| {
+            let base: Element<'_, (), cosmic::Theme, cosmic::Renderer> = if wraps {
+                row![
+                    Space::new().width(200.0).height(20.0),
+                    Space::new().width(200.0).height(20.0),
+                ]
+                .wrap()
+                .into()
+            } else {
+                Space::new().width(iced::Length::Fill).height(20.0).into()
+            };
+            let mut element = over_end(base, Space::new().width(100.0).height(20.0), false);
+            let mut tree = Tree::new(element.as_widget());
+            let mut node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let position = Point::new(20.0, if hovered { 10.0 } else { 300.0 });
+            let mut messages = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Mouse(mouse::Event::CursorMoved { position }),
+                Layout::new(&node),
+                mouse::Cursor::Available(position),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            assert_eq!(shell.is_layout_invalid(), hovered);
+            if hovered {
+                node = element
+                    .as_widget_mut()
+                    .layout(&mut tree, &renderer, &limits);
+            }
+            assert_eq!(node.size(), Size::new(400.0, 20.0));
+            assert_eq!(node.children()[1].bounds().x, 300.0);
+            node.children()[0].size().width
+        };
+        assert_eq!(base_width(false, false), 400.0);
+        assert_eq!(base_width(false, true), 300.0);
+        assert_eq!(base_width(true, true), 400.0);
     }
 
     /// A selection can come to a message only drawn since the button went
@@ -2102,7 +2263,8 @@ mod tests {
 
         let renderer = headless_renderer();
         let viewport = iced::Rectangle::with_size(Size::new(400.0, 400.0));
-        let shown_after = |place: Place, width: f32, way: &[(f32, f32)]| {
+        // A message this far down, at the end of its row.
+        let shown_from = |down: f32, place: Place, width: f32, way: &[(f32, f32)]| {
             let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
                 Space::new().width(width).height(40.0),
                 Space::new().width(100.0).height(24.0),
@@ -2118,7 +2280,7 @@ mod tests {
             );
             // A message at the end of its row leaves the row's start blank.
             let node = match place {
-                Place::Before { .. } => node.move_to(Point::new(400.0 - width, 0.0)),
+                Place::Before { .. } => node.move_to(Point::new(400.0 - width, down)),
                 _ => node,
             };
             let layout = Layout::new(&node);
@@ -2163,9 +2325,11 @@ mod tests {
             }
             shown
         };
+        let shown_after =
+            |place: Place, width: f32, way: &[(f32, f32)]| shown_from(0.0, place, width, way);
         let before = Place::Before {
             foot: 8.0,
-            clear: 0.0,
+            otherwise: Otherwise::Corner(0.0),
         };
         // Before it, they are from 196 to 296 across, and from 12 to 36 down.
         let before_it = |way: &[(f32, f32)]| shown_after(before, 100.0, way);
@@ -2175,6 +2339,20 @@ mod tests {
         assert!(!before_it(&[(350.0, 20.0), (290.0, 24.0), (150.0, 24.0)]));
         // Within its corner, they show for as long as the pointer is on it.
         assert!(shown_after(before, 350.0, &[(100.0, 5.0), (390.0, 30.0)]));
+
+        // Above it, they are from 266 to 366 across, and from 32 to 56 down.
+        let above = Place::Before {
+            foot: 8.0,
+            otherwise: Otherwise::Above(34.0),
+        };
+        let above_it = |way: &[(f32, f32)]| shown_from(60.0, above, 350.0, way);
+        assert!(above_it(&[(300.0, 80.0), (300.0, 58.0), (300.0, 40.0)]));
+        assert!(above_it(&[(120.0, 70.0), (160.0, 58.0), (300.0, 40.0)]));
+        assert!(!above_it(&[(300.0, 80.0), (300.0, 40.0), (300.0, 20.0)]));
+        // With its top at the edge of the view they are beneath it, from 44 to
+        // 68 down.
+        let at_the_edge = |way: &[(f32, f32)]| shown_from(0.0, above, 350.0, way);
+        assert!(at_the_edge(&[(300.0, 20.0), (300.0, 42.0), (300.0, 60.0)]));
 
         let shown_after = |way: &[(f32, f32)]| shown_after(Place::Beside, 350.0, way);
         // They are from 250 to 350 across, and from 44 to 68 down.
