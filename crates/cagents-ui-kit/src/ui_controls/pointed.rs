@@ -107,8 +107,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Pointed<'_, Message> {
         self.row.as_widget().size_hint()
     }
 
+    // Only the row owns its named state: two of one name in the tree lose it.
     fn id(&self) -> Option<Id> {
-        self.row.as_widget().id()
+        None
     }
 
     fn set_id(&mut self, id: Id) {
@@ -223,6 +224,18 @@ mod tests {
     use crate::ui_controls::accessibility_probe::headless_renderer;
     use cosmic::iced::advanced::clipboard;
     use cosmic::iced::widget::Space;
+
+    /// A row that has a name keeps it to itself, as each window's rebuild
+    /// takes the named state out of the tree by name.
+    #[test]
+    fn a_named_row_is_named_once_in_the_tree() {
+        let row: Element<'_, ()> = pointed(
+            cosmic::widget::container(Space::new()).id(Id::new("row")),
+            None,
+        );
+        let mut tree = Tree::new(&row);
+        assert_eq!(tree.take_all_named().keys().collect::<Vec<_>>(), ["row"]);
+    }
 
     /// A list that opens beneath the pointer chooses nothing by it, and one
     /// the pointer comes to from outside chooses the first row it reaches.
