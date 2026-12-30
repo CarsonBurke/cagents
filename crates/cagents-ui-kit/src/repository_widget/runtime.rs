@@ -314,7 +314,7 @@ impl RepositoryRuntime {
     }
 
     /// Marks the pane as a note the shell autosaves to a scratch file, so the
-    /// toolbar offers Save as… instead of a Save that is never needed.
+    /// toolbar offers Save as instead of a Save that is never needed.
     /// The shell answers that [`RepositoryAction::Save`] with its chooser.
     pub fn set_note(&mut self, note: bool) {
         self.note = note;

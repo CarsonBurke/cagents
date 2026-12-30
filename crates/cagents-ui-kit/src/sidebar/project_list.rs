@@ -2628,7 +2628,7 @@ fn reason_block(
         .into()
 }
 
-/// An unreadable project's Try again, optional Close panes, and Remove…. A
+/// An unreadable project's Try again, optional Close panes, and Remove. A
 /// dialog disables them rather than hiding them, so the row keeps its shape
 /// while the dialog covers it.
 fn recovery_actions(
@@ -2664,7 +2664,7 @@ fn recovery_actions(
         actions.push(close.into());
     }
     actions.push(
-        crate::ui_controls::button::quiet("Remove…")
+        crate::ui_controls::button::quiet("Remove")
             .name(format!("Remove project {name}"))
             .on_press_maybe(remove)
             .into(),
@@ -2724,7 +2724,7 @@ fn stand_in_menu(
         }
         if let Some(remove) = &remove {
             entries.push(Item::Button(
-                "Remove project…".to_owned(),
+                "Remove project".to_owned(),
                 Some(Icon::Delete.handle()),
                 RunAction(remove),
             ));
@@ -5222,8 +5222,8 @@ pub(super) struct ChannelOffers {
 
 /// The commands a channel row offers on right-click.
 ///
-/// Deleting a channel closes what it holds, so the entry ends in an ellipsis:
-/// the application asks first, unless the person chose not to be asked.
+/// Deleting a channel closes what it holds, so the application asks first,
+/// unless the person chose not to be asked.
 fn channel_context_controls(
     content: impl Into<Element<'static, SidebarAction>>,
     channel_id: ChannelId,
@@ -5236,11 +5236,8 @@ fn channel_context_controls(
     let Some(menu) = (!modal_open && selection_count.is_some()).then(|| {
         let mut entries = vec![Item::Button(
             match selection_count {
-                Some(count) if count > 1 => format!(
-                    "{}…",
-                    SelectionRow::Channel(channel_id).deletion_label(count)
-                ),
-                _ => "Delete channel…".to_owned(),
+                Some(count) if count > 1 => SelectionRow::Channel(channel_id).deletion_label(count),
+                _ => "Delete channel".to_owned(),
             },
             Some(Icon::Delete.handle()),
             ChannelContextCommand(
@@ -5253,7 +5250,7 @@ fn channel_context_controls(
             entries.insert(
                 0,
                 Item::Button(
-                    "Rename channel…".into(),
+                    "Rename channel".into(),
                     Some(Icon::Rename.handle()),
                     ChannelContextCommand(channel_id, false, ChannelMenuCommand::Rename),
                 ),

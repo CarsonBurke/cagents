@@ -7458,7 +7458,7 @@ fn the_panel_fetches_pulls_or_asks_how_to() {
 
     let diverged = standing(2, 1);
     let (names, actions) = shows(&diverged, &state);
-    assert!(says(&names, "Pull 1 commit from origin/main…"), "{names:?}");
+    assert!(says(&names, "Pull 1 commit from origin/main"), "{names:?}");
     assert_eq!(pulls(&actions), [], "it asks first");
     let ask = actions
         .iter()
@@ -8830,7 +8830,7 @@ fn a_changed_files_menu_is_about_the_files_picked_with_it() {
     let with_paths = |commands: &[&'static str]| [commands, &paths].concat();
     assert_eq!(
         labels(&state, ChangeArea::Unstaged, "a.rs"),
-        with_paths(&["Open", "Stage", "Discard changes…", "Select", "Select all"])
+        with_paths(&["Open", "Stage", "Discard changes", "Select", "Select all"])
     );
     assert_eq!(
         labels(&state, ChangeArea::Staged, "s.rs"),
@@ -8847,7 +8847,7 @@ fn a_changed_files_menu_is_about_the_files_picked_with_it() {
         labels(&state, ChangeArea::Unstaged, "a.rs"),
         [
             "Stage 3 files",
-            "Discard 3 files…",
+            "Discard 3 files",
             "Deselect",
             "Clear selection"
         ]
@@ -8857,7 +8857,7 @@ fn a_changed_files_menu_is_about_the_files_picked_with_it() {
         with_paths(&[
             "Open",
             "Stage",
-            "Discard changes…",
+            "Discard changes",
             "Add to .gitignore",
             "Select",
             "Select all"
@@ -9854,7 +9854,7 @@ fn only_a_managed_folder_row_offers_new_files_and_folders() {
         new_entry_commands(true, menus(true))
             .map(|(label, _, directory)| (label, directory))
             .collect::<Vec<_>>(),
-        vec![("New file…", false), ("New folder…", true)],
+        vec![("New file", false), ("New folder", true)],
     );
     for (directory, file_management) in [(false, true), (true, false), (false, false)] {
         assert_eq!(
@@ -10009,7 +10009,7 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
         );
     }
     // A selection deletes those of its rows that can go, and counts no other.
-    for (selected, label) in [(2, "Delete 1 worktree…"), (3, "Delete 2 worktrees…")] {
+    for (selected, label) in [(2, "Delete 1 worktree"), (3, "Delete 2 worktrees")] {
         assert_eq!(
             offered(selected, 1),
             [(label.to_owned(), ProjectCommand::Delete)]
@@ -10079,7 +10079,7 @@ fn a_selection_counts_the_checkouts_that_stay() {
                 RowOffers::default(),
             )
         };
-        let label = "Delete 1 worktree…";
+        let label = "Delete 1 worktree";
         assert_eq!(
             chosen_in_menu(menu(), label).and_then(|sent| sent.last().cloned()),
             deletes.then_some(SidebarAction::DeleteSelectedRows),
@@ -10490,7 +10490,7 @@ fn chosen_in_menu(
 /// missing or signed out: greyed, with what to do about it, on which device.
 #[test]
 fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
-    const PULL_REQUEST: &str = "Open or create pull request…";
+    const PULL_REQUEST: &str = "Open or create pull request";
     const REASON: &str = "Sign in with gh auth login";
     let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
     let checkout = |has_branch, github, device, known_pull_request| {
@@ -10557,7 +10557,7 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
 /// as unborn.
 #[test]
 fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
-    const NEW_WORKTREE: &str = "New worktree from this branch…";
+    const NEW_WORKTREE: &str = "New worktree from this branch";
     const REASON: &str = "Commit something first";
     let record = WorktreeRecord {
         id: WorktreeId::from_uuid(Uuid::from_u128(19)),
@@ -18257,7 +18257,7 @@ fn an_unavailable_rows_reason_is_aligned_with_its_name() {
     }
 }
 
-/// A dialog disables an unavailable row's Try again and Remove… without
+/// A dialog disables an unavailable row's Try again and Remove without
 /// dropping either, so the row keeps its shape under the dialog (#7465).
 #[test]
 fn an_unavailable_row_keeps_both_actions_drawn_under_a_dialog() {
@@ -18274,12 +18274,12 @@ fn an_unavailable_row_keeps_both_actions_drawn_under_a_dialog() {
     let state = SidebarState::default();
     let drawn = |modal_open: bool| {
         let mut texts = drawn_texts(project_list(&model, &state, false, modal_open), 320.0);
-        texts.retain(|(text, _)| text == "Try again" || text == "Remove…");
+        texts.retain(|(text, _)| text == "Try again" || text == "Remove");
         texts
     };
     let open = drawn(false);
     assert_eq!(
-        open.iter().filter(|(text, _)| text == "Remove…").count(),
+        open.iter().filter(|(text, _)| text == "Remove").count(),
         2,
         "{open:?}"
     );
@@ -22699,7 +22699,7 @@ fn a_commits_menu_copies_it_and_starts_a_worktree_there() {
             ("Copy commit ID".to_owned(), run(CommitCommand::CopyId)),
             ("Copy message".to_owned(), run(CommitCommand::CopyMessage)),
             (
-                "New worktree from here…".to_owned(),
+                "New worktree from here".to_owned(),
                 run(CommitCommand::NewWorktree)
             ),
         ]
@@ -26897,9 +26897,9 @@ fn a_bots_menu_groups_what_its_row_offers() {
             "-",
             "Pin",
             "Duplicate",
-            "Export…",
+            "Export",
             "-",
-            "Remove…"
+            "Remove"
         ]
     );
     bot.pinned = true;

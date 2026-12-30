@@ -521,7 +521,7 @@ its daemon connections over one such stream, as it does with a real device.
 `localhost` in a device window opens a server you run beside the fixture.
 
 Save a profile whose host is `fixture-device` and whose command is the default
-`cagents`, through **Connect to a device…** or in the fixture's
+`cagents`, through **Connect to a device** or in the fixture's
 `devices.json` (under `cagents-development-NAME` for a session started with
 `--instance NAME`), then choose it from the window's device menu:
 
@@ -555,7 +555,7 @@ session with `--ui-trace`. Seed the folder once inside that session:
 evidence env /usr/bin/python3 -c "$(cat tests/fixtures/device-files-large.py)"
 ```
 
-Open the fixture device's window and choose **Browse device files…** from
+Open the fixture device's window and choose **Browse device files** from
 its device menu. Paste the printed directory into **Directory** and press
 Enter. Use the same viewport and scroll gestures for both revisions, then
 compare the frame work in their `logs/ui-SIDE.log`. Stop the first session
@@ -1385,7 +1385,7 @@ evidence cli --json agent spawn --provider codex --surface chat \
 evidence drive click 'Open channel Read the budget' >/dev/null
 evidence drive wait 'One sheet.' --timeout 20 >/dev/null
 evidence drive click 'Attach files and more actions' >/dev/null
-evidence drive click 'Attach files or images…' >/dev/null
+evidence drive click 'Attach files or images' >/dev/null
 ```
 
 With `--portal gtk`, `ctrl+l`, the file's path and `Return` choose it in the
@@ -2595,7 +2595,7 @@ mobile bridges. In a native-evidence task, a JSON file at
 `home/.cagents-fixture-mobile-host` stands in for all of them; paired phones
 still come from the fixture HOME's `.ssh/authorized_keys`, which pairing also
 writes, and what each may do from the fixture's daemon. A line added while
-that daemon runs shows as not allowed until **Allow…** or
+that daemon runs shows as not allowed until **Allow** or
 `scripts/native-evidence cli mobile allow SHA256:...` allows it, by its key's
 fingerprint as `cli mobile phones` lists it; one already there when it first
 starts is allowed what it says:

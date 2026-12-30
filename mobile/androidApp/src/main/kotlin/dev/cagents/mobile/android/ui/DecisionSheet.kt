@@ -1487,7 +1487,7 @@ private fun Actions(
                         row.forEach { action ->
                             val takesNote = features.notes && action.note
                             SecondaryButton(
-                                label = action.label.ifBlank { action.id } + if (takesNote) "…" else "",
+                                label = action.label.ifBlank { action.id },
                                 enabled = live && !(revised && (action == primary || action in decision.alternatives)),
                                 sending = sending == action.id,
                                 modifier = Modifier.weight(1f).fillMaxRowHeight(),

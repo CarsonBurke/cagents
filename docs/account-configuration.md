@@ -971,7 +971,7 @@ is uncertain, inspect the account list before retrying.
 ## Archiving a managed account
 
 In the app, open the account's menu in the Accounts pane and choose **Remove
-account…**. It counts the saved chats and asks whether to copy them to another
+account**. It counts the saved chats and asks whether to copy them to another
 account of the same provider. The account then appears under **Archived**, where
 **Restore** lists it again and **Sign out** finishes a sign-out that was
 interrupted. From a terminal:

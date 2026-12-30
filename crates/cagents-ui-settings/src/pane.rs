@@ -1204,7 +1204,7 @@ vec![settings_group("", "", fields),            settings_group(
                     setting_field(
                         "Reset all settings",
                         reset_detail(context.device, context.trust_unreadable),
-                        ui_controls::button::destructive("Reset…")
+                        ui_controls::button::destructive("Reset")
                             .name("Reset all settings")
                             .id(widget::Id::new("settings.reset"))
                             .on_press(Action::ResetSettings)
@@ -2028,7 +2028,7 @@ vec![settings_group("", "", fields),            settings_group(
                     setting_field(
                         "Logins from another browser",
                         "Stay signed in on the sites you choose.",
-                        ui_controls::button::secondary("Import…")
+                        ui_controls::button::secondary("Import")
                             .name("Import browser logins")
                             .on_press(Action::ImportBrowserLogins)
                             .into(),

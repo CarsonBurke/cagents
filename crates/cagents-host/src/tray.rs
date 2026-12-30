@@ -410,7 +410,7 @@ mod service {
                 }
                 .into(),
                 StandardItem {
-                    label: "Stop background service…".into(),
+                    label: "Stop background service".into(),
                     icon_name: "application-exit".into(),
                     enabled: idle,
                     activate: Box::new(|tray: &mut DaemonTray| tray.run_action(true)),

@@ -1597,7 +1597,7 @@ impl Cagents {
                     "reveal",
                 ),
                 (
-                    "Discard edits…".to_owned(),
+                    "Discard edits".to_owned(),
                     format!(
                         "Throw away your edits to this computer's copy of {}",
                         copy.name
@@ -2452,7 +2452,7 @@ pub(super) mod tests {
             .collect();
         assert_eq!(
             choices,
-            ["Try again", "Show in file manager", "Discard edits…"]
+            ["Try again", "Show in file manager", "Discard edits"]
         );
 
         // A copy still changing when read after a save waits for its

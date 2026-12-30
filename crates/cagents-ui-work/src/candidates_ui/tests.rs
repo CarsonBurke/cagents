@@ -735,7 +735,7 @@ fn nodes_of<Message>(mut element: Element<'_, Message>) -> Vec<iced_accessibilit
 fn no_project_offers_a_folder_to_open() {
     let nodes = accessible_nodes(&viewing(board(&[], Vec::new()), Vec::new()));
     assert!(nodes.iter().any(|node| {
-        node.node().role() == Role::Button && node.node().label() == Some("Open folder…")
+        node.node().role() == Role::Button && node.node().label() == Some("Open folder")
     }));
 }
 
@@ -4028,7 +4028,7 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         1_200.0,
         &widths,
     );
-    assert_eq!(selection, ["Clear selection", "Select all 4", "Dismiss…"]);
+    assert_eq!(selection, ["Clear selection", "Select all 4", "Dismiss"]);
 
     // With all there is to offer, each says how many it is about.
     state.set_steward(Some(Arc::default()));
@@ -4049,10 +4049,10 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         selection,
         [
             "Clear selection",
-            "Dismiss 1 filed for review…",
+            "Dismiss 1 filed for review",
             "Steward",
             "Steward and merge",
-            "Delete 2 worktrees…",
+            "Delete 2 worktrees",
         ]
     );
 }
@@ -5286,7 +5286,7 @@ fn a_rows_menu_offers_the_places_its_work_has() {
                 "Show in file manager"
             ],
             vec!["Copy branch name", "Copy path"],
-            vec!["Delete worktree…"],
+            vec!["Delete worktree"],
         ]
     );
     assert_eq!(
@@ -5306,7 +5306,7 @@ fn a_rows_menu_offers_the_places_its_work_has() {
     assert!(
         !of(&primary)
             .concat()
-            .contains(&"Delete worktree…".to_owned())
+            .contains(&"Delete worktree".to_owned())
     );
     // Nor is a worktree deleted from under its agent.
     let mut busy = filed.clone();
@@ -5314,7 +5314,7 @@ fn a_rows_menu_offers_the_places_its_work_has() {
     busy.sessions[0].state = ActivityState::Working;
     let of_busy = of(&busy);
     assert_eq!(of_busy[0], ["Open chat"]);
-    assert!(!of_busy.concat().contains(&"Delete worktree…".to_owned()));
+    assert!(!of_busy.concat().contains(&"Delete worktree".to_owned()));
     // Nobody is led into a folder that is going, nor deletes it twice.
     let mut state = one(&filed);
     let path = filed.worktree.as_ref().expect("a worktree").path.clone();

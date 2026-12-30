@@ -37,7 +37,7 @@ just installed it, [Getting started](getting-started.md) goes from an empty
 window to a first finished piece of work.
 
 Until a project is open, the window has the two steps to a first
-chat: **Open folder…**, and the agents with how each stands. An agent
+chat: **Open folder**, and the agents with how each stands. An agent
 is **Ready** only once its CLI has confirmed a sign-in recently. Otherwise its
 row has what gets it there: **Sign in**, **Check again**, or **Install**, which
 runs its maker's own command in a terminal you can watch, then looks for the
@@ -51,7 +51,7 @@ are listed there too, if there are any.
 
 ### Open a project or folder
 
-- **Clone a repository…**, beside **Open folder…** while no project is open, takes
+- **Clone a repository**, beside **Open folder** while no project is open, takes
   an `https://` or SSH address, or `owner/repository` for GitHub, and the folder to
   put the copy in. Git runs in a terminal you can watch and answer. If you are still
   looking at it when it is done, the project opens; otherwise a notice says how it
@@ -181,7 +181,7 @@ What the project forbids still holds where the agent has a way to be told, and c
 - A new chat names its **project** above the message, and its **computer** once
   there is more than one. Either can change until the first message is sent. Choosing a project moves the chat
   to a channel there with its message, model and permissions; **Open
-  folder…** adds a project and moves the chat to it. Choosing another computer opens the
+  folder** adds a project and moves the chat to it. Choosing another computer opens the
   chat in [that computer's window](devices.md#starting-a-chat-on-another-device).
 - **Quick chat** (`Ctrl+Shift+A`) opens the composer of a new chat over what
   you are doing, with the picture on the clipboard already in it. **Enter**
@@ -205,8 +205,8 @@ What the project forbids still holds where the agent has a way to be told, and c
   or browser pane can go to any project's channel; a file or pull request view
   stays among its project's channels. The chat or terminal keeps running.
   The tab's context menu also lists its project's channels; with many,
-  **Move to channel…** opens a searchable picker, and **Move to another
-  project's channel…** opens it on the other projects' channels, named
+  **Move to channel** opens a searchable picker, and **Move to another
+  project's channel** opens it on the other projects' channels, named
   "Channel in Project". The command palette lists the focused pane's channel
   destinations too.
 - A pane moved to another project's channel keeps working where it did: the
@@ -391,8 +391,8 @@ determine which models and permissions are available.
   a channel or worktree, in that order: `commit` goes to the commit message,
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
-  nothing now is left out. **New worktree…** and **New browser** are there, and
-  for the pane in front **Copy path**, **Close other panes** and **Fork chat…**,
+  nothing now is left out. **New worktree** and **New browser** are there, and
+  for the pane in front **Copy path**, **Close other panes** and **Fork chat**,
   as in its tab's menu. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
   or `:42:7` goes to that line and column of it, and so does its path with them, as
@@ -666,10 +666,10 @@ watch the files, as on a network drive, they can be a minute behind.
 
 ### Create a pull request
 
-**Open or create pull request…** on a worktree publishes its branch first when
+**Open or create pull request** on a worktree publishes its branch first when
 GitHub doesn't have it, or pushes its new commits. The dialog says how many, and
 the button says so. It never pushes the branch your work lands on. If you
-committed there, choose **New worktree from this branch…** in the same menu
+committed there, choose **New worktree from this branch** in the same menu
 first: the new branch has your commits. If the branch was published but the pull
 request wasn't created, cagents says so.
 
@@ -881,9 +881,9 @@ linked computer. That covers merging from cagents only. An agent that may run
 `gh` can still merge with it, as one can for work you marked
 [**Steward and merge**](#automations-that-work-through-the-steward-queue).
 
-From your phone, open the pull request under **Work** and press **Merge…**. It
+From your phone, open the pull request under **Work** and press **Merge**. It
 asks the same question and follows the same rules. A phone you paired before it
-could merge has to be allowed first: press **Allow…** beside it in the phone
+could merge has to be allowed first: press **Allow** beside it in the phone
 menu.
 
 ### Work on a pull request's code
@@ -903,10 +903,10 @@ worktree**.
 A worktree is a second checkout of a project, on its own branch. Give each task
 one and its agent can work without touching the files of another.
 
-To create one, right-click the project and choose **New worktree…**. Name it,
+To create one, right-click the project and choose **New worktree**. Name it,
 choose **Create worktree**, and start a chat or terminal there. The project needs
 at least one commit first. To delete one, right-click its row in
-[Candidates](#candidates) and choose **Delete worktree…**. Those with nothing left
+[Candidates](#candidates) and choose **Delete worktree**. Those with nothing left
 to go through are behind one line at the end of the list; select several to
 delete them together. Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).
@@ -965,7 +965,7 @@ in your clone, without a change to `.gitignore`.
 ### If creating a worktree fails or is interrupted
 
 If a worktree can't be created, a notice names the branch and says why, wherever
-you are in the window. **Edit…** in it, or on the failed row, opens the dialog
+you are in the window. **Edit** in it, or on the failed row, opens the dialog
 again with what you typed. When a checkout failed, or **Cancel** stopped it, Git
 removes its folder and keeps the branch it made; the message says so, and
 creating the worktree again uses that branch. If Git couldn't finish that, the
@@ -1223,7 +1223,7 @@ Until it has a pull request, it is among the **Branches**. A worktree
 or chat whose work was filed links to that page. A selection of filed
 work can be dismissed together, and its worktrees deleted with it. A worktree
 that another open candidate was filed from stays. To delete it anyway, choose
-**Delete worktree…** in its row's menu.
+**Delete worktree** in its row's menu.
 
 An agent with Full approvals can review and settle filed work as you can: send
 feedback to the agent that wrote it or to a new chat, change its description,
@@ -1746,16 +1746,16 @@ saves a change to what it runs. If one that is on follows a saved command whose 
 couldn't be read, the form says that saving will pause it.
 
 **Model** lists what the agent offers on its account, as a chat does. To use one that
-isn't listed, choose **Another model…** and type its ID.
+isn't listed, choose **Another model** and type its ID.
 
 A paused automation's page shows what it will do and with which settings, and
-**Enable** or **Run now** there starts it at once. **Duplicate** and **Remove…** are in
+**Enable** or **Run now** there starts it at once. **Duplicate** and **Remove** are in
 the **⋯** menu beside them. **Duplicate** opens the new bot form filled in from this
 one, under a name of its own, and makes nothing until you save.
 
 To give bots to someone, press **Export** at the top of the bot list and choose a
 file. It writes every bot, or only those shown while you search, up to 100 in a file.
-**Export…** in a bot's menu writes that one. The file names your projects and their
+**Export** in a bot's menu writes that one. The file names your projects and their
 Git remotes, and has the instructions and commands as you wrote them, so read it
 before you share it.
 
@@ -2310,7 +2310,7 @@ Codex, which has to be installed and signed in.
 
 A built-in you haven't edited is improved by later versions of cagents. Once you
 edit anything but its triggers, its account, where its runs are shown or its reuse
-time, it stays as you left it; its page notes when a newer default exists, and **Restore default…** in its **⋯**
+time, it stays as you left it; its page notes when a newer default exists, and **Restore default** in its **⋯**
 menu opens the editor with the default filled in and those three kept, to review and
 save. Saving it removes the triggers you added. A removed built-in isn't added back on its own: the Automations list offers
 **Add Permission reviewer** or **Add Merged worktree check**. The Permission
@@ -2340,7 +2340,7 @@ interrupted runs hold the slots. A command the background service cannot start s
 the way out it offers: open the project it needs, wait for the run already
 going, sign in, or run on the account whose usage resets soonest.
 
-**New command…** and **Manage commands** in the palette open **Commands**,
+**New command** and **Manage commands** in the palette open **Commands**,
 which is also below the bots in the sidebar. There you write a command's name, instructions
 and what it runs on, and choose its agents in order of preference, each
 with its own model, reasoning effort and permissions. The instructions can be
@@ -2989,7 +2989,7 @@ the tab's menu to end the agent, which can take half a minute.
 
 ### Branches and child agents
 
-In a Codex or OMP chat, choose **Fork chat…** in the message box's **+** menu to
+In a Codex or OMP chat, choose **Fork chat** in the message box's **+** menu to
 go on from an earlier point in a separate chat. With Codex, pick a completed
 turn or **Fork entire chat**. With OMP, pick one of your messages: the new chat
 starts before it, with that message as a draft to edit. A long one from further
@@ -3005,7 +3005,7 @@ it to change that.
 In a Claude or Codex chat, point at a message you sent and press **Edit in new
 chat** beside **Copy**. A new chat opens with everything that came before that
 message, and with the message, its images and files in its message box, to change
-and send. (Codex's **Fork chat…** instead goes on after a turn, with an empty
+and send. (Codex's **Fork chat** instead goes on after a turn, with an empty
 message box.) The chat you were in stays as it is, and files the agent changed
 since are not changed back. The new chat has the model and permission mode this
 chat has now, but not the permission rules you added for this chat only. Wait

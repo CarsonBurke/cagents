@@ -84,7 +84,7 @@ fn more_choices<'a>(
     if selected.definition.builtin.is_some() && !builtin::unedited(&selected.definition) {
         choices.push(keyboard_list_row(popover_item(
             Icon::Undo.handle(),
-            "Restore default…",
+            "Restore default",
             "Review it before it replaces your changes",
             Action::RestoreDefault,
         )));

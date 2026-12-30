@@ -31,8 +31,8 @@ impl BotAction {
             Self::Pause => "Pause",
             Self::Edit => "Edit",
             Self::Duplicate => "Duplicate",
-            Self::Export => "Export…",
-            Self::Remove => "Remove…",
+            Self::Export => "Export",
+            Self::Remove => "Remove",
         }
     }
 

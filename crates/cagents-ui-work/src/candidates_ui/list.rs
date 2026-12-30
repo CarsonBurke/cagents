@@ -1034,7 +1034,7 @@ impl<'a> View<'a> {
             Choice::new("Copy path", Icon::CopyPath, RowCommand::CopyPath),
         ];
         let delete = vec![Choice::new(
-            "Delete worktree…",
+            "Delete worktree",
             Icon::Delete,
             RowCommand::DeleteWorktree,
         )];
@@ -1569,9 +1569,9 @@ impl<'a> View<'a> {
             );
         } else if dismissable > 0 {
             toolbar = toolbar.push(choice(
-                "Dismiss…",
+                "Dismiss",
                 dismissable,
-                format!("Dismiss {dismissable} filed for review…"),
+                format!("Dismiss {dismissable} filed for review"),
                 Action::DismissSelected,
             ));
         }
@@ -1599,14 +1599,14 @@ impl<'a> View<'a> {
         let clearable = state.clearable().count();
         if clearable > 0 {
             let all = if clearable == 1 {
-                "Delete worktree…"
+                "Delete worktree"
             } else {
-                "Delete worktrees…"
+                "Delete worktrees"
             };
             let some = if clearable == 1 {
-                "Delete 1 worktree…".to_owned()
+                "Delete 1 worktree".to_owned()
             } else {
-                format!("Delete {clearable} worktrees…")
+                format!("Delete {clearable} worktrees")
             };
             toolbar = toolbar.push(choice(all, clearable, some, Action::DeleteSelected));
         }

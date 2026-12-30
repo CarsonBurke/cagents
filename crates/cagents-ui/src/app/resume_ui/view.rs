@@ -256,7 +256,7 @@ impl Cagents {
         };
         let chosen = state.selected_row();
         let search =
-            crate::ui_controls::field::search("Search titles, messages, branches…", &state.query)
+            crate::ui_controls::field::search("Search titles, messages, branches", &state.query)
                 .id(focus_id())
                 .on_input(|query| Message::ResumeConversation(Action::Query(query)))
                 .on_submit_maybe(

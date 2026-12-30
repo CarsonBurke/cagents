@@ -743,7 +743,7 @@ fn refusal(
                 repository.owner, repository.name
             ),
             None,
-            vec![("Open project…".into(), Action::OpenProject), back()],
+            vec![("Open project".into(), Action::OpenProject), back()],
         ),
         RunError::AmbiguousRepository {
             repository,
@@ -768,12 +768,12 @@ fn refusal(
         RunError::ProjectClosed { project } => (
             format!("{} isn't open in cagents.", project_folder(project)),
             None,
-            vec![("Open project…".into(), Action::OpenProject), back()],
+            vec![("Open project".into(), Action::OpenProject), back()],
         ),
         RunError::NoFocusedProject => (
             "Open or select a project first, then run it again.".into(),
             None,
-            vec![("Open project…".into(), Action::OpenProject), back()],
+            vec![("Open project".into(), Action::OpenProject), back()],
         ),
         RunError::ContextUnavailable(reason) => (
             "Couldn't read it from GitHub.".into(),

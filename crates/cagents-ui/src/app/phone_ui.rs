@@ -1310,7 +1310,7 @@ impl Cagents {
                 if paired {
                     rows.push(design::horizontal_rule());
                     rows.push(
-                        crate::ui_controls::list_row(Some(Icon::Plus), "Pair another phone…")
+                        crate::ui_controls::list_row(Some(Icon::Plus), "Pair another phone")
                             .dense()
                             .id(pair_id())
                             .on_press_maybe(enabled.then_some(Message::Phone(Action::Pair)))
@@ -2155,7 +2155,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
             None => short_fingerprint(fingerprint.clone()),
         };
         let allow = (lacks && phone.missing_executable.is_none()).then(|| {
-            crate::ui_controls::button::secondary("Allow…")
+            crate::ui_controls::button::secondary("Allow")
                 .compact()
                 .id(allow_id(&fingerprint))
                 .on_press_maybe(
@@ -2199,7 +2199,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
         if !offers.is_empty() {
             let devices = names(offers.iter().map(|offer| offer.device.name.as_str()));
             rows.push(
-                crate::ui_controls::list_row(Some(Icon::Plus), format!("Also reach {devices}…"))
+                crate::ui_controls::list_row(Some(Icon::Plus), format!("Also reach {devices}"))
                     .name(format!("Also let {} reach {devices}", phone.name))
                     .dense()
                     .id(reach_id(&fingerprint))

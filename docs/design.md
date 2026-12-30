@@ -20,6 +20,8 @@ build custom ones where they don't.
 - Give names the room first: nothing that could go away may truncate one.
 - Put no explanation under a control whose name says it; the tooltip says why it is
   off. Show a number only where someone acts on it, in quiet text.
+- End no action, destination or placeholder in an ellipsis: it means work under
+  way or cut-off text.
 - Use words where there is room, and an icon alone only in a bar, with a tooltip.
 - End a list row in one mark at most, the most pressing, with no words beside it.
   Its tooltip and accessible name say the rest.
