@@ -114,6 +114,9 @@ class GitHub(unittest.TestCase):
             self.assertRegex(headers["Content-Range"], rf"^bytes {wanted[0]}-[0-9]/10$")
         self.assertEqual(self.ask(f"{releases}/download/v0.2.4/pieces", Range="bytes=10-12")[0], 416)
         self.assertEqual(self.github.bytes, 18)
+        self.assertTrue(self.github.served("v0.2.4", "pieces"))
+        self.assertFalse(self.github.served("v0.2.3", "pieces"))
+        self.assertFalse(self.github.served("v0.2.4", "release-metadata-2.json"))
 
     def test_nothing_else_is_there(self):
         releases = "/CarsonBurke/cagents/releases"

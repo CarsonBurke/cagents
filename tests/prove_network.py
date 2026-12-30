@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -82,7 +82,7 @@ class Versions(unittest.TestCase):
         directory, newest, certificates = github.call_args.args
         self.assertEqual((directory, newest(), certificates), (feed, "0.2.21", computer.root / "github"))
         web = github.return_value
-        self.assertEqual(asked[:2], [("init",), ("feed", feed, web.proxy, web.authority)])
+        self.assertEqual(asked[:2], [("init",), ("feed", "--https-only", feed, web.proxy, web.authority)])
         self.assertEqual(asked[2][0], "install")
         web.close.assert_not_called()
         computer.end(keep=True)
@@ -99,6 +99,30 @@ class Versions(unittest.TestCase):
             computer.end(keep=False)
         rehearse.assert_called_once_with("cleanup", check=False)
         github.return_value.close.assert_called_once_with()
+
+    def test_each_computer_needs_the_target_file_list_from_the_feed(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            Path(folder, "cagents-0.2.20-x86_64-unknown-linux-gnu.tar.gz").touch()
+            latest = Path(folder, "latest/download")
+            latest.mkdir(parents=True)
+            (latest / "release-metadata.json").write_text('{"version":"0.2.21"}')
+            network = proof.Network(argparse.Namespace(install=folder, feed=folder, published=None))
+            for computer in network.computers:
+                self.addCleanup(shutil.rmtree, computer.root)
+                computer.ask = lambda word: {} if word == "prepare" else {"status": {"ready": "0.2.21"}}
+                computer.github = Mock(bytes=9000)
+                computer.github.served.return_value = True
+            network.laptop.github.served.return_value = False
+            with self.assertRaisesRegex(proof.Failed, "laptop prepared 0.2.21 without reading"):
+                network.is_ready()
+            network.laptop.github.served.assert_called_once_with(
+                "v0.2.21", "cagents-0.2.21-x86_64-unknown-linux-gnu.files.json")
+            network.laptop.github.served.return_value = True
+            network.is_ready()
+            network.options.feed = None
+            for computer in network.computers:
+                computer.github = None
+            network.is_ready()
 
     def test_a_version_runs_once_it_serves_and_starts(self):
         there = {"running": "0.2.21", "selected": "0.2.21", "serving": True}

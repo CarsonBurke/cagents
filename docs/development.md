@@ -4698,8 +4698,9 @@ scripts/prove-network --install RELEASE_DIR --published VERSION [SCENARIO ...]
 ```
 
 With `--feed` each computer has a private HTTPS proxy that answers requests to GitHub
-from the feed, as in `scripts/prove-update`. The report's `github_bytes` lists how much
-each computer fetched that way. Rehearsal builds can also read the feed directly.
+from the feed, as in `scripts/prove-update`. Each computer must fetch the new release's
+file list through its proxy, even with a rehearsal build. The report's `github_bytes`
+lists how much each computer fetched that way.
 With `--published` every computer contacts GitHub and downloads what changed in
 the release offered to everybody, some 100 MB.
 

@@ -98,7 +98,7 @@ class Answers(BaseHTTPRequestHandler):
             while left and (piece := file.read(min(left, 1 << 20))):
                 self.wfile.write(piece)
                 left -= len(piece)
-                github.sent(len(piece))
+                github.sent(tag, name, len(piece))
         return None
 
     def answer(self, status, length=0, **headers):
@@ -131,15 +131,22 @@ class GitHub:
         self.server.tls.load_cert_chain(site, key)
         self.proxy = f"http://127.0.0.1:{self.server.server_port}"
         self.bytes, self.counting = 0, threading.Lock()
+        self.assets = set()
         threading.Thread(target=self.server.serve_forever, name="github", daemon=True).start()
 
     @property
     def environment(self):
         return {"HTTPS_PROXY": self.proxy, "SSL_CERT_FILE": str(self.authority)}
 
-    def sent(self, count):
+    def sent(self, tag, name, count):
         with self.counting:
             self.bytes += count
+            self.assets.add((tag, name))
+
+    def served(self, tag, name):
+        """Whether this proxy sent any bytes of that release asset."""
+        with self.counting:
+            return (tag, name) in self.assets
 
     def close(self):
         self.server.shutdown()
