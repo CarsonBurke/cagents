@@ -82,6 +82,49 @@ struct RegexMatch<'a> {
 /// Maps the pattern to the start index, which is -1 if not found.
 type SearchCache = HashMap<*const MatchPattern, Option<Region>, BuildHasherDefault<FnvHasher>>;
 
+/// How many non-consuming `push` or `set` actions Sublime Text takes at one
+/// position before it abandons the rest of the line. A pop is free.
+///
+/// Here one character is skipped instead, as after a push and a pop that loop,
+/// and the rest is read. A comment that starts in it can go on over the next
+/// lines, which would be read as code if its start was not.
+const NON_CONSUMING_ACTION_LIMIT: usize = 33;
+
+/// How many characters of one line can be skipped like that before its rest is
+/// abandoned after all. Enough for the space in front of an indented comment.
+const SKIPPED_CHARACTERS_LIMIT: usize = 256;
+
+/// Counts what one line does without consuming anything.
+#[derive(Default)]
+struct NonConsumingActions {
+    position: usize,
+    taken: usize,
+    skipped: usize,
+}
+
+impl NonConsumingActions {
+    /// Counts one action at `position`; false once the limit there is passed.
+    fn take(&mut self, position: usize) -> bool {
+        if self.position != position {
+            self.position = position;
+            self.taken = 0;
+        }
+        self.taken += 1;
+        self.taken <= NON_CONSUMING_ACTION_LIMIT
+    }
+
+    /// Where to read on without the character at `position`; `None` at the end
+    /// of `line` or once it has skipped too many.
+    fn skip(&mut self, line: &str, position: usize) -> Option<usize> {
+        if self.skipped == SKIPPED_CHARACTERS_LIMIT {
+            return None;
+        }
+        self.skipped += 1;
+        let skipped = line[position..].chars().next()?;
+        Some(position + skipped.len_utf8())
+    }
+}
+
 // To understand the implementation of this, here's an introduction to how
 // Sublime Text syntax definitions work.
 //
@@ -173,6 +216,10 @@ type SearchCache = HashMap<*const MatchPattern, Option<Region>, BuildHasherDefau
 //
 // So in our input string, we'd skip one character and try to match the rules
 // again. This time, the "\w+" wins because it comes first.
+//
+// Contexts that `set` each other without consuming anything also loop. After a
+// number of such steps we skip a character there as well, see
+// `NON_CONSUMING_ACTION_LIMIT`.
 
 impl ParseState {
     /// Creates a state from a syntax definition, keeping its own reference-counted point to the
@@ -234,6 +281,7 @@ impl ParseState {
         let mut search_cache: SearchCache = HashMap::with_capacity_and_hasher(128, fnv);
         // Used for detecting loops with push/pop, see long comment above.
         let mut non_consuming_push_at = (0, 0);
+        let mut non_consuming_actions = NonConsumingActions::default();
 
         while self.parse_next_token(
             line,
@@ -242,6 +290,7 @@ impl ParseState {
             &mut search_cache,
             &mut regions,
             &mut non_consuming_push_at,
+            &mut non_consuming_actions,
             &mut res,
         )? {}
 
@@ -257,6 +306,7 @@ impl ParseState {
         search_cache: &mut SearchCache,
         regions: &mut Region,
         non_consuming_push_at: &mut (usize, usize),
+        non_consuming_actions: &mut NonConsumingActions,
         ops: &mut Vec<(usize, ScopeStackOp)>,
     ) -> Result<bool, ParsingError> {
         let check_pop_loop = {
@@ -308,16 +358,28 @@ impl ParseState {
                 }
             }
 
-            let match_end = reg_match.regions.pos(0).unwrap().1;
+            let (match_start, match_end) = reg_match.regions.pos(0).unwrap();
+            let match_pattern = reg_match.context.match_at(reg_match.pat_index)?;
+
+            if match_start == match_end
+                && matches!(
+                    match_pattern.operation,
+                    MatchOperation::Push(_) | MatchOperation::Set(_)
+                )
+                && !non_consuming_actions.take(match_start)
+            {
+                let Some(next) = non_consuming_actions.skip(line, match_start) else {
+                    return Ok(false);
+                };
+                *start = next;
+                return Ok(true);
+            }
 
             let consuming = match_end > *start;
             if !consuming {
                 // The match doesn't consume any characters. If this is a
                 // "push", remember the position and stack size so that we can
-                // check the next "pop" for loops. Otherwise leave the state,
-                // e.g. non-consuming "set" could also result in a loop.
-                let context = reg_match.context;
-                let match_pattern = context.match_at(reg_match.pat_index)?;
+                // check the next "pop" for loops. Otherwise leave the state.
                 if let MatchOperation::Push(_) = match_pattern.operation {
                     *non_consuming_push_at = (match_end, self.stack.len() + 1);
                 }

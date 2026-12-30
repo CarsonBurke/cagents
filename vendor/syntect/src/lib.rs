@@ -21,6 +21,9 @@
 
 #![doc(html_root_url = "https://docs.rs/syntect/5.3.0")]
 
+// Keep this local patch fresh when worktrees share Cargo artifacts.
+const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
+
 #[cfg(test)]
 #[macro_use]
 extern crate pretty_assertions;

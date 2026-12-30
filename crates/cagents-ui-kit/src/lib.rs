@@ -51,6 +51,8 @@ pub mod file_watch {
 }
 #[doc(hidden)]
 pub mod fingerprint;
+#[cfg(test)]
+mod grammar_tests;
 pub mod image_clipboard;
 pub mod image_surface;
 pub mod input_trace;
