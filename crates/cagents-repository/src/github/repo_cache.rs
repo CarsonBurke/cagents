@@ -6,8 +6,10 @@
 //! checkouts do not repeat identical GraphQL/REST queries.
 use super::{GitHubRepoKey, PullRequest, SidebarListing, numbered::Issue};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::{
+    cmp::Reverse,
     collections::BTreeMap,
     ffi::OsStr,
     fs::{File, OpenOptions},
@@ -192,10 +194,7 @@ impl Drop for CacheLock {
     }
 }
 
-fn read_versioned_cache<T: DeserializeOwned>(
-    path: &Path,
-    max_bytes: u64,
-) -> Option<VersionedDiskCache<T>> {
+fn read_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -207,11 +206,24 @@ fn read_versioned_cache<T: DeserializeOwned>(
     }
     let mut bytes = Vec::new();
     file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > max_bytes {
+    (bytes.len() as u64 <= max_bytes).then_some(bytes)
+}
+
+/// As [`read_bounded`], once no one is writing the file.
+fn read_shared(root: &Path, spec: &CacheSpec) -> Option<Vec<u8>> {
+    let path = root.join(spec.cache_file);
+    if !path.exists() {
         return None;
     }
-    let cache = serde_json::from_slice::<VersionedDiskCache<T>>(&bytes).ok()?;
-    (cache.version == FORMAT_VERSION).then_some(cache)
+    let _lock = CacheLock::acquire(root, spec.lock_file, libc::LOCK_SH).ok()?;
+    read_bounded(&path, spec.max_bytes)
+}
+
+/// The entries in `bytes`, each to be parsed by itself, so that one another
+/// version wrote and this one can't read costs no other.
+fn parse_entries(bytes: &[u8]) -> Option<BTreeMap<String, &RawValue>> {
+    let cache = serde_json::from_slice::<VersionedDiskCache<&RawValue>>(bytes).ok()?;
+    (cache.version == FORMAT_VERSION).then_some(cache.entries)
 }
 
 fn write_atomic_private(root: &Path, prefix: &str, path: &Path, payload: &[u8]) -> io::Result<()> {
@@ -224,53 +236,63 @@ fn write_atomic_private(root: &Path, prefix: &str, path: &Path, payload: &[u8]) 
     Ok(())
 }
 
-fn lookup_entry<T: Clone + DeserializeOwned>(
+fn lookup_entry<T: DeserializeOwned>(
     root: &Path,
     spec: &CacheSpec,
     key: &str,
     is_fresh: impl Fn(&T) -> bool,
 ) -> Option<T> {
-    let path = root.join(spec.cache_file);
-    if !path.exists() {
-        return None;
-    }
-    let _lock = CacheLock::acquire(root, spec.lock_file, libc::LOCK_SH).ok()?;
-    let cache = read_versioned_cache::<T>(&path, spec.max_bytes)?;
-    cache
-        .entries
-        .get(key)
-        .filter(|entry| is_fresh(entry))
-        .cloned()
+    lookup_batch(root, spec, &[key], is_fresh).pop().flatten()
 }
 
-fn lookup_batch<T: Clone + DeserializeOwned>(
+fn lookup_batch<T: DeserializeOwned>(
     root: &Path,
     spec: &CacheSpec,
-    keys: &[String],
+    keys: &[impl AsRef<str>],
     is_fresh: impl Fn(&T) -> bool,
 ) -> Vec<Option<T>> {
     if keys.is_empty() {
         return Vec::new();
     }
-    let path = root.join(spec.cache_file);
-    if !path.exists() {
-        return vec![None; keys.len()];
-    }
-    let Ok(_lock) = CacheLock::acquire(root, spec.lock_file, libc::LOCK_SH) else {
-        return vec![None; keys.len()];
-    };
-    let Some(cache) = read_versioned_cache::<T>(&path, spec.max_bytes) else {
-        return vec![None; keys.len()];
-    };
+    let bytes = read_shared(root, spec);
+    // Few of the many are asked for, so only those are read in full.
+    let entries = bytes.as_deref().and_then(parse_entries).unwrap_or_default();
     keys.iter()
         .map(|key| {
-            cache
-                .entries
-                .get(key)
-                .filter(|entry| is_fresh(entry))
-                .cloned()
+            let entry = entries.get(key.as_ref())?;
+            serde_json::from_str(entry.get()).ok().filter(&is_fresh)
         })
         .collect()
+}
+
+/// The latest `entries` that fit in `spec`'s bounds, as its file holds them,
+/// or `None` if not even the latest fits.
+fn payload<T: Serialize, K: Ord>(
+    entries: BTreeMap<String, T>,
+    spec: &CacheSpec,
+    eviction_key: impl Fn(&T) -> K,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut latest = entries.into_iter().collect::<Vec<_>>();
+    latest.sort_by_cached_key(|(_, entry)| Reverse(eviction_key(entry)));
+    latest.truncate(spec.max_entries);
+    let mut cache = VersionedDiskCache {
+        version: FORMAT_VERSION,
+        entries: BTreeMap::new(),
+    };
+    let mut bytes = serde_json::to_vec(&cache)?.len() as u64;
+    for (key, entry) in latest {
+        let entry = serde_json::value::to_raw_value(&entry)?;
+        // The key has quotes, a colon behind it, and a comma goes between two.
+        bytes += (key.len() + entry.get().len() + 4) as u64;
+        if bytes > spec.max_bytes {
+            break;
+        }
+        cache.entries.insert(key, entry);
+    }
+    if cache.entries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_vec(&cache)?))
 }
 
 fn update_bounded_cache<T, K>(
@@ -282,7 +304,7 @@ fn update_bounded_cache<T, K>(
     eviction_key: impl Fn(&T) -> K,
 ) -> io::Result<()>
 where
-    T: Clone + Serialize + DeserializeOwned,
+    T: Serialize + DeserializeOwned,
     K: Ord,
 {
     if updates.is_empty() {
@@ -290,51 +312,25 @@ where
     }
     let _lock = CacheLock::acquire(root, spec.lock_file, libc::LOCK_EX)?;
     let path = root.join(spec.cache_file);
-    let mut entries = read_versioned_cache::<T>(&path, spec.max_bytes)
-        .map(|cache| cache.entries)
-        .unwrap_or_default();
-    entries.retain(|_, existing| is_fresh(existing));
+    let bytes = read_bounded(&path, spec.max_bytes);
+    let entries = bytes.as_deref().and_then(parse_entries).unwrap_or_default();
+    let mut kept = entries
+        .into_iter()
+        .filter_map(|(key, entry)| Some((key, serde_json::from_str::<T>(entry.get()).ok()?)))
+        .filter(|(_, existing)| is_fresh(existing))
+        .collect::<BTreeMap<_, _>>();
     for (key, entry) in updates {
-        let keep = entries
+        let keep = kept
             .get(&key)
             .is_some_and(|existing| keep_existing(existing, &entry));
         if !keep {
-            entries.insert(key, entry);
+            kept.insert(key, entry);
         }
     }
-    let evict_oldest = |map: &mut BTreeMap<String, T>| -> bool {
-        let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, item)| eviction_key(item))
-            .map(|(k, _)| k.clone())
-        else {
-            return false;
-        };
-        map.remove(&oldest);
-        true
-    };
-    while entries.len() > spec.max_entries {
-        if !evict_oldest(&mut entries) {
-            break;
-        }
+    match payload(kept, spec, eviction_key)? {
+        Some(payload) => write_atomic_private(root, spec.temp_prefix, &path, &payload),
+        None => Ok(()),
     }
-    let payload = loop {
-        let bytes = serde_json::to_vec(&VersionedDiskCache {
-            version: FORMAT_VERSION,
-            entries: entries.clone(),
-        })
-        .map_err(io::Error::other)?;
-        if bytes.len() as u64 <= spec.max_bytes || entries.len() <= 1 {
-            break bytes;
-        }
-        if !evict_oldest(&mut entries) {
-            break bytes;
-        }
-    };
-    if payload.len() as u64 > spec.max_bytes {
-        return Ok(());
-    }
-    write_atomic_private(root, spec.temp_prefix, &path, &payload)
 }
 
 fn update_bytes(hasher: &mut Sha256, bytes: &[u8]) {
@@ -699,6 +695,30 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_that_cannot_be_read_costs_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gh-cache");
+        let repository = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
+        record(&root, "before".into(), &repository, 100, 1_000).unwrap();
+        // As a newer version may write it while both run.
+        let path = root.join(REPO_RESOLUTIONS.cache_file);
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file["entries"]["newer"] = serde_json::json!({ "of": "another shape" });
+        std::fs::write(&path, file.to_string()).unwrap();
+
+        assert_eq!(lookup(&root, "newer", 150), None);
+        record(&root, "after".into(), &repository, 150, 1_000).unwrap();
+        for key in ["before", "after"] {
+            assert_eq!(
+                lookup(&root, key, 150),
+                Some((repository.clone(), 1_000)),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
     fn shared_sidebar_listing_cache_round_trips_expires_and_keeps_newer_writes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("gh-cache");
@@ -796,11 +816,24 @@ mod tests {
             |entry| entry.0,
         )
         .unwrap();
-        assert!(lookup_entry::<(u64, String)>(&root, &spec, "oldest", |_| true).is_none());
-        assert_eq!(
-            lookup_entry::<(u64, String)>(&root, &spec, "newest", |_| true).map(|entry| entry.0),
-            Some(30)
-        );
+        let recorded_at =
+            |key| lookup_entry::<(u64, String)>(&root, &spec, key, |_| true).map(|entry| entry.0);
+        assert_eq!(recorded_at("oldest"), None);
+        assert_eq!(recorded_at("middle"), Some(20));
+        assert_eq!(recorded_at("newest"), Some(30));
+
+        // One that is too large by itself leaves the others as they are.
+        update_bounded_cache(
+            &root,
+            &spec,
+            vec![("huge".into(), (40u64, "d".repeat(200)))],
+            |_| true,
+            |existing, incoming| existing.0 > incoming.0,
+            |entry| entry.0,
+        )
+        .unwrap();
+        assert_eq!(recorded_at("huge"), None);
+        assert_eq!(recorded_at("newest"), Some(30));
     }
 
     #[test]
