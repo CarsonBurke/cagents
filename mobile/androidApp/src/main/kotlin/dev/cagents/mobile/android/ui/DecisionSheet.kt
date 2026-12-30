@@ -340,13 +340,15 @@ fun DecisionSheet(
     if (state.expandedFor == request.id) {
         FullScreenDialog(onDismiss = { state.expandedFor = null }) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                Box(Modifier.fillMaxSize().safeDrawingPadding(), Alignment.TopCenter) {
+                BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().padding(top = 12.dp), Alignment.TopCenter) {
+                    val room = expandedRoom(maxHeight)
                     Column(Modifier.widthIn(max = SHEET_MEASURE)) {
                         DecisionPanel(
                             requests, request, decision, state, features, enabled, onAnswer,
                             onReply = onReply?.let { reply -> { state.expandedFor = null; reply() } },
                             onStop = onStop,
-                            room = null,
+                            room = room,
+                            expanded = true,
                         )
                     }
                     SnackbarHost(snackbar)
@@ -451,8 +453,12 @@ internal const val REQUEST_SHARE = 0.3f
 /** How much of a tall sheet a request too long for it keeps, with its answers scrolling in the rest where they want more. */
 private const val CROWDED_SHARE = 0.45f
 
-/** A long request needs a scrollable reading area, both in the sheet and when expanded. */
-internal fun readingRoom(height: Dp): Dp = maxOf(height * CROWDED_SHARE, REQUEST_IN_VIEW)
+/**
+ * The whole request uses the full width for its contents. On a short screen
+ * its heading scrolls with them so even several decisions leave room to answer.
+ */
+internal fun expandedRoom(height: Dp): Room =
+    Room(height, height, fit = if (height < TIGHT_ROOM) Fit.Tight else Fit.Stacked)
 
 /** The least of the request that stays in view, its headline, while a note is written. */
 internal val REQUEST_FLOOR = 56.dp
@@ -483,7 +489,7 @@ internal data class Room(val limit: Dp, val preferred: Dp, val fit: Fit, val ans
      */
     fun keep(noting: Boolean, crowded: Boolean = false): Dp = when {
         fit == Fit.Tight && !noting -> limit * ANSWERS_SHARE
-        fit == Fit.Stacked && crowded && !noting -> readingRoom(limit)
+        fit == Fit.Stacked && crowded && !noting -> maxOf(limit * CROWDED_SHARE, REQUEST_IN_VIEW)
         // Too short for the headline and a note, as with a phone's large
         // keyboard up on its side: the note being written takes it all.
         noting && limit < REQUEST_FLOOR + NOTE_ROOM -> 0.dp
@@ -581,9 +587,9 @@ private fun DecisionPanel(
     onAnswer: DecisionAnswer,
     onReply: (() -> Unit)?,
     onStop: (() -> Unit)?,
-    room: Room?,
+    room: Room,
+    expanded: Boolean = false,
 ) {
-    val expanded = room == null
     val position = requests.indexOf(request)
     val sending = state.sendingFor(request.id)
     // A sheet that appears, or turns to another request, under a finger
@@ -621,11 +627,11 @@ private fun DecisionPanel(
     // nothing measured of the last one counts for it.
     val scroll = remember(request) { ScrollState(0) }
     val headScroll = remember(request) { ScrollState(0) }
-    val fit = room?.fit
+    val fit = room.fit
     // Whether the sheet holds back any of the request, which the whole request shows.
-    val clipped = room != null && (scroll.maxValue > 0 || held > 0 || (fit == Fit.Stacked && headScroll.maxValue in 1 until Int.MAX_VALUE))
+    val clipped = !expanded && (scroll.maxValue > 0 || held > 0 || (fit == Fit.Stacked && headScroll.maxValue in 1 until Int.MAX_VALUE))
     // Behind the whole request, this one's end isn't what the person sees.
-    if (room != null && held == 0 && state.expandedFor != request.id) {
+    if (!expanded && held == 0 && state.expandedFor != request.id) {
         LaunchedEffect(request, scroll, fit) {
             // A headline too long for its place scrolls apart from what it heads.
             snapshotFlow {
@@ -688,36 +694,45 @@ private fun DecisionPanel(
         // Scrolling only in what's left when even the answers don't fit.
         Column(modifier) {
             Column(Modifier.weight(1f, fill = false).verticalScroll(answersScroll)) {
-                Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop, read = !decision.readFirst || state.readToEnd(request), compact = fit == Fit.Beside, short = fit != null && fit != Fit.Stacked)
+                Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop, read = !decision.readFirst || state.readToEnd(request), compact = fit == Fit.Beside, short = fit != Fit.Stacked)
             }
             if (!noting) MoreAnswers(answersScroll)
         }
     }
 
-    if (room == null) {
+    if (expanded) {
         val list = remember(request) { LazyListState() }
-        LaunchedEffect(request, list, headScroll) {
+        val pinned = fit == Fit.Stacked
+        val close = { state.expandedFor = null }
+        LaunchedEffect(request, list, headScroll, pinned) {
             snapshotFlow {
-                list.layoutInfo.visibleItemsInfo.isNotEmpty() && !list.canScrollForward && atEnd(headScroll.value, headScroll.maxValue)
+                list.layoutInfo.visibleItemsInfo.isNotEmpty() && !list.canScrollForward &&
+                    (!pinned || atEnd(headScroll.value, headScroll.maxValue))
             }.first { it }
             state.noteEnd(request)
         }
-        // On its side the screen may be shorter than the answers alone.
-        // Keep the command or patch in reach as in the sheet.
+        // The answers alone may be taller than a landscape screen. Give the
+        // request and its scroll hint space of their own, as in the sheet.
         RequestAndAnswers(
             beside = false,
-            keep = { height -> if (noting) 0.dp else readingRoom(height) },
-            modifier = Modifier.padding(top = 12.dp),
-            header = { pinnedHeader { state.expandedFor = null } },
+            keep = room.keep(noting, crowded = true),
+            modifier = Modifier,
+            header = { if (pinned) pinnedHeader(close) },
             body = {
-                WholeRequest(decision, literal, patch, list, Modifier.fillMaxWidth()) {
-                    Fields(decision, answers, features, live, state, request, send, writing)
+                Column {
+                    WholeRequest(
+                        decision, literal, patch, list,
+                        modifier = Modifier.weight(1f, fill = false),
+                        header = { if (!pinned) header(close) },
+                    ) {
+                        Fields(decision, answers, features, live, state, request, send, writing)
+                    }
+                    val more by remember(list) { derivedStateOf { list.canScrollForward } }
+                    if (decision.readFirst) BelowLine(if (more) "Scroll to read the rest." else "")
                 }
             },
             answers = {
                 Column {
-                    val more by remember(list) { derivedStateOf { list.canScrollForward } }
-                    if (decision.readFirst) BelowLine(if (more) "Scroll to read the rest." else "")
                     HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     actions(Modifier)
                 }
@@ -736,7 +751,7 @@ private fun DecisionPanel(
     // request changes the fit, and a field composed anew would lose the focus.
     RequestAndAnswers(
         beside = beside,
-        keep = { room.keep(noting, crowded) },
+        keep = room.keep(noting, crowded),
         modifier = Modifier
             .heightIn(max = room.limit)
             .padding(top = if (refusing != null) 6.dp else 12.dp)
@@ -800,7 +815,7 @@ private fun DecisionPanel(
 @Composable
 private fun RequestAndAnswers(
     beside: Boolean,
-    keep: (Dp) -> Dp,
+    keep: Dp,
     modifier: Modifier,
     header: @Composable () -> Unit,
     body: @Composable () -> Unit,
@@ -830,7 +845,7 @@ private fun RequestAndAnswers(
         val most = constraints.maxHeight
         val top = headerPart.map { it.measure(loose.copy(maxHeight = headerRoom(most))) }
         val topHeight = top.sumOf { it.height }
-        val answerHeight = answersRoom(most, topHeight, keep(most.toDp()).roundToPx())
+        val answerHeight = answersRoom(most, topHeight, keep.roundToPx())
         val bottom = answersPart.map { it.measure(loose.copy(maxHeight = answerHeight)) }
         val bottomHeight = bottom.sumOf { it.height }
         val left = (most - topHeight - bottomHeight).let { if (it < SLIVER.roundToPx()) 0 else it }
@@ -937,6 +952,7 @@ private fun WholeRequest(
     patch: List<String>,
     list: LazyListState,
     modifier: Modifier,
+    header: @Composable () -> Unit,
     fields: @Composable () -> Unit,
 ) {
     val literalChunks = remember(literal) { literal.chunked(LINES_AT_A_TIME) }
@@ -944,6 +960,7 @@ private fun WholeRequest(
     SelectionContainer(modifier) {
         LazyColumn(state = list) {
             item {
+                header()
                 Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Lead(decision)
                 }
