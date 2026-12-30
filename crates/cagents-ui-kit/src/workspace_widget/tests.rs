@@ -103,6 +103,7 @@ fn unfocused_file_editor_cannot_overwrite_a_finished_primary_selection() {
                     .into(),
                 })
                 .collect(),
+            shelf: Rc::default(),
         }
         .into()
     }
@@ -867,6 +868,7 @@ fn parked_presentation_reclaims_named_state_before_releasing_its_subtree() {
                 )
                 .into(),
             }],
+            shelf: Rc::default(),
         }
         .into()
     };
@@ -937,6 +939,7 @@ fn parked_editor_preserves_focus_across_named_state_extraction() {
                 )
                 .into(),
             }],
+            shelf: Rc::default(),
         }
         .into()
     };
@@ -1022,6 +1025,7 @@ fn remounting_a_retargeted_editor_does_not_restore_stale_focus() {
                     .into(),
                 })
                 .collect(),
+            shelf: Rc::default(),
         }
         .into()
     };
@@ -2652,6 +2656,7 @@ fn wheel_scrolls_card_content_without_moving_the_workspace() {
             reads_on_scroll: |_| true,
             rests_on: None,
             withheld: ShortcutSet::EMPTY,
+            keeps: |_| false,
         },
     );
     let mut tree = Tree::new(&element);
@@ -2806,6 +2811,7 @@ fn keys_typed_while_the_camera_travels_reach_the_pane_it_is_travelling_to() {
             reads_on_scroll: |_| false,
             rests_on: None,
             withheld: ShortcutSet::EMPTY,
+            keeps: |_| false,
         },
     );
     let mut tree = Tree::new(&element);
@@ -3006,6 +3012,7 @@ fn a_reported_viewport_width_is_not_reported_twice_in_one_frame() {
                     reads_on_scroll: |_| false,
                     rests_on: None,
                     withheld: ShortcutSet::EMPTY,
+                    keeps: |_| false,
                 },
             ),
             Size::new(900.0, height),
@@ -3138,6 +3145,7 @@ fn scrolling_restores_card_state_but_closed_cards_do_not_keep_it() {
                 expected_virtual_offset: Vector::ZERO,
             }),
         }],
+        shelf: Rc::default(),
     };
     let mut strip: Element<'_, ()> = Element::new(make_strip(Arc::clone(&retained), first, 1));
     let mut tree = Tree::new(&strip);
@@ -3212,6 +3220,7 @@ fn workspace_wrappers_preserve_accessible_card_descendants() {
                 .into(),
             })
             .collect(),
+        shelf: Rc::default(),
     };
     let shortcuts = linux_shortcuts();
     let surface: Element<'_, ()> = Element::new(WorkspaceSurface::new(
@@ -3286,6 +3295,7 @@ fn opening_card_contents_are_built_before_their_space_is_ready() {
                 reads_on_scroll: |_| false,
                 rests_on: None,
                 withheld: ShortcutSet::EMPTY,
+                keeps: |_| false,
             },
         );
         drop(element);
@@ -3348,6 +3358,7 @@ fn composed_workspace_view_exposes_only_visible_card_bodies_to_a_screen_reader()
             reads_on_scroll: |_| false,
             rests_on: None,
             withheld: ShortcutSet::EMPTY,
+            keeps: |_| false,
         },
     );
     let mut tree = Tree::new(&composed);
@@ -3469,6 +3480,7 @@ impl A11yWorkspaceFixture {
             retained: Arc::new(ids.iter().enumerate().map(|(i, id)| (*id, i)).collect()),
             focused: ids.last().copied(),
             cards,
+            shelf: Rc::default(),
         };
         let scroll_id = widget::Id::unique();
         let mut element: Element<'static, u8> = widget::scrollable(strip)
@@ -3728,6 +3740,7 @@ fn workspace_a11y_outer_camera_preserves_nested_editable_scroll_translation() {
             on_screen: true,
             content: CardSurface::new(inner).into(),
         }],
+        shelf: Rc::default(),
     };
     let mut element: Element<'_, u8> = widget::scrollable(strip)
         .direction(widget::scrollable::Direction::Horizontal(
@@ -3807,6 +3820,7 @@ fn workspace_a11y_reports_a_pane_popover_where_it_is_painted() {
             on_screen: true,
             content: CardSurface::new(popover).into(),
         }],
+        shelf: Rc::default(),
     };
     let mut element: Element<'_, u8> = widget::scrollable(strip)
         .direction(widget::scrollable::Direction::Horizontal(
@@ -3908,6 +3922,7 @@ fn workspace_a11y_keeps_a_popup_reachable_where_it_spills_over_a_neighbour() {
             card(neighbour, 0.0, cosmic::widget::text("Neighbour").into()),
             card(owner, 160.0, popover.into()),
         ],
+        shelf: Rc::default(),
     };
     let mut element: Element<'_, u8> = widget::scrollable(strip)
         .direction(widget::scrollable::Direction::Horizontal(
@@ -4562,6 +4577,7 @@ fn restored_camera_initializes_native_scroll_once_before_the_first_frame() {
             reads_on_scroll: |_| false,
             rests_on: None,
             withheld: ShortcutSet::EMPTY,
+            keeps: |_| false,
         },
     );
     let mut tree = Tree::new(&element);
@@ -5152,6 +5168,7 @@ fn virtual_strip_retained_card_parks_releases_gated_state_and_unfocuses_on_remou
                 reads_on_scroll: |_| false,
                 rests_on: None,
                 withheld: ShortcutSet::EMPTY,
+                keeps: |_| false,
             },
         )
     }

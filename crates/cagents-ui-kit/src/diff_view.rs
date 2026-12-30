@@ -703,7 +703,7 @@ impl SnippetHighlighter {
         let syntaxes = current.shared.upgrade()?;
         if !current
             .warmed
-            .contains(syntax_for(&syntaxes, token).name.as_str())
+            .contains(syntax_for(&syntaxes.syntaxes, token).name.as_str())
         {
             return None;
         }
@@ -767,10 +767,10 @@ use two_face::re_exports::syntect::{highlighting, parsing};
 
 /// Parsers and preparation jobs share grammar and regex storage.
 ///
-/// A grammar compiles its regexes as it first meets each construct, which
-/// costs a message with a Rust fence about 10 ms more than the next one, and
-/// the compiled set holds about 20 MiB. Releasing it the moment its last
-/// parser finished meant each message of a transcript prepared one after
+/// A grammar compiles its regexes as it first meets each construct. For two
+/// hundred lines of Rust that takes ten times what parsing them does, and
+/// about 3 MB; seven languages hold about 30 MB. Releasing it the moment its
+/// last parser finished meant each message of a transcript prepared one after
 /// another compiled it all again. It now stays until it has gone unused for
 /// [`LINGER`], so a burst of preparation shares one and an idle application
 /// keeps none.
@@ -788,10 +788,10 @@ const LINGER: std::time::Duration = std::time::Duration::from_secs(20);
 struct Retained {
     /// The grammar every live lease shares, which a new lease joins rather
     /// than loading another copy while any parser still holds it.
-    shared: std::sync::Weak<parsing::SyntaxSet>,
+    shared: std::sync::Weak<Grammars>,
     warmed: std::collections::HashSet<String>,
     /// The cache's own hold, which keeps the grammar loaded between parsers.
-    kept: Option<Arc<parsing::SyntaxSet>>,
+    kept: Option<Arc<Grammars>>,
     /// When `kept` is let go, unless a parser takes or returns a lease first.
     until: Option<std::time::Instant>,
     /// Whether a thread is already waiting to let `kept` go, so each use
@@ -812,7 +812,10 @@ impl SyntaxCache {
     fn acquire(self: &Arc<Self>) -> SyntaxLease {
         let mut current = self.retained();
         let syntaxes = current.shared.upgrade().unwrap_or_else(|| {
-            let syntaxes = Arc::new(two_face::syntax::extra_no_newlines());
+            let syntaxes = Arc::new(Grammars {
+                syntaxes: two_face::syntax::extra_no_newlines(),
+                palettes: std::sync::Mutex::default(),
+            });
             current.warmed.clear();
             #[cfg(test)]
             self.loads
@@ -840,7 +843,7 @@ impl SyntaxCache {
 
     /// Hold `syntaxes` for the linger period from now, which a lease taken
     /// or returned extends.
-    fn keep(self: &Arc<Self>, current: &mut Retained, syntaxes: &Arc<parsing::SyntaxSet>) {
+    fn keep(self: &Arc<Self>, current: &mut Retained, syntaxes: &Arc<Grammars>) {
         if self.linger.is_zero() {
             return;
         }
@@ -889,9 +892,69 @@ impl SyntaxCache {
     }
 }
 
+/// The grammars, and the styles the code they parsed resolved to.
+struct Grammars {
+    syntaxes: parsing::SyntaxSet,
+    palettes: std::sync::Mutex<HashMap<crate::settings::SyntaxTheme, Arc<Palettes>>>,
+}
+
+/// A theme's two palettes, and what they draw each stack of scopes in.
+///
+/// Finding that out matches the stack against every selector of a palette,
+/// which costs as much as parsing a line or two. The stacks of a language are
+/// few and recur in everything written in it, so all parsers share them.
+struct Palettes {
+    /// The palette on a light appearance, and on a dark one.
+    highlighters: [highlighting::Highlighter<'static>; 2],
+    distinct: bool,
+    styles: std::sync::RwLock<HashMap<Vec<parsing::Scope>, [highlighting::StyleModifier; 2]>>,
+}
+
+impl Palettes {
+    /// Code nested ever deeper keeps making new stacks.
+    const MOST_STYLES: usize = 4096;
+
+    fn new(theme: crate::settings::SyntaxTheme) -> Self {
+        let themes = [false, true].map(|dark| crate::syntax_theme::syntect_theme(theme, dark));
+        Self {
+            highlighters: themes.map(highlighting::Highlighter::new),
+            distinct: !std::ptr::eq(themes[0], themes[1]),
+            styles: std::sync::RwLock::default(),
+        }
+    }
+
+    fn style(&self, scopes: &[parsing::Scope]) -> [highlighting::StyleModifier; 2] {
+        let known = self
+            .styles
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(scopes)
+            .copied();
+        if let Some(style) = known {
+            return style;
+        }
+        let [light, dark] = &self.highlighters;
+        let light = light.style_mod_for_stack(scopes);
+        let dark = if self.distinct {
+            dark.style_mod_for_stack(scopes)
+        } else {
+            light
+        };
+        let mut styles = self
+            .styles
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if styles.len() >= Self::MOST_STYLES {
+            styles.clear();
+        }
+        styles.insert(scopes.to_vec(), [light, dark]);
+        [light, dark]
+    }
+}
+
 /// A parser's share of the grammar. Returning it counts as use, so the
 /// grammar lingers from when the last parser finished, however long it ran.
-pub struct SyntaxLease(Arc<parsing::SyntaxSet>, Arc<SyntaxCache>);
+pub struct SyntaxLease(Arc<Grammars>, Arc<SyntaxCache>);
 
 impl Drop for SyntaxLease {
     fn drop(&mut self) {
@@ -904,7 +967,17 @@ impl Drop for SyntaxLease {
 
 impl SyntaxLease {
     pub(crate) fn syntaxes(&self) -> &parsing::SyntaxSet {
-        &self.0
+        &self.0.syntaxes
+    }
+
+    fn palettes(&self, theme: crate::settings::SyntaxTheme) -> Arc<Palettes> {
+        self.0
+            .palettes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(theme)
+            .or_insert_with(|| Arc::new(Palettes::new(theme)))
+            .clone()
     }
 }
 
@@ -933,9 +1006,7 @@ struct HighlightParser {
     syntaxes: SyntaxLease,
     parser: parsing::ParseState,
     stack: parsing::ScopeStack,
-    highlighters: [highlighting::Highlighter<'static>; 2],
-    distinct_palettes: bool,
-    styles: HashMap<Vec<parsing::Scope>, [highlighting::StyleModifier; 2]>,
+    palettes: Arc<Palettes>,
 }
 
 impl HighlightParser {
@@ -949,20 +1020,11 @@ impl HighlightParser {
         syntaxes: SyntaxLease,
     ) -> Self {
         let syntax = syntax_for(syntaxes.syntaxes(), token);
-        let parser = parsing::ParseState::new(syntax);
-        let light_theme = crate::syntax_theme::syntect_theme(theme, false);
-        let dark_theme = crate::syntax_theme::syntect_theme(theme, true);
-        let distinct_palettes = !std::ptr::eq(light_theme, dark_theme);
         Self {
-            syntaxes,
-            parser,
+            parser: parsing::ParseState::new(syntax),
             stack: parsing::ScopeStack::new(),
-            highlighters: [
-                highlighting::Highlighter::new(light_theme),
-                highlighting::Highlighter::new(dark_theme),
-            ],
-            distinct_palettes,
-            styles: HashMap::new(),
+            palettes: syntaxes.palettes(theme),
+            syntaxes,
         }
     }
 
@@ -989,10 +1051,10 @@ impl HighlightParser {
         let line = strip_line_ending(line);
         let ops = self
             .parser
-            .parse_line(line, &self.syntaxes.0)
+            .parse_line(line, self.syntaxes.syntaxes())
             .unwrap_or_default();
         check_cancelled(cancellation)?;
-        let emit_dark = self.distinct_palettes || fill_both;
+        let emit_dark = self.palettes.distinct || fill_both;
         let mut start = 0;
         // Apply even zero-length operations: they carry multiline lexical
         // state. This is iced's scope iteration, shared across both themes.
@@ -1003,33 +1065,10 @@ impl HighlightParser {
         {
             check_cancelled(cancellation)?;
             if start < end {
-                // Theme selector matching allocates and sorts; identical lexical
-                // scopes recur throughout a file, so resolve each stack once.
-                let Self {
-                    stack,
-                    highlighters,
-                    distinct_palettes,
-                    styles,
-                    ..
-                } = &mut *self;
                 let resolved = crate::syntax_theme::style_token(
-                    &mut stack.scopes,
+                    &mut self.stack.scopes,
                     &line[start..end],
-                    |scopes| {
-                        styles.get(scopes).copied().unwrap_or_else(|| {
-                            let light = highlighters[0].style_mod_for_stack(scopes);
-                            let dark = if *distinct_palettes {
-                                highlighters[1].style_mod_for_stack(scopes)
-                            } else {
-                                light
-                            };
-                            let resolved = [light, dark];
-                            if styles.len() < 4096 {
-                                styles.insert(scopes.to_vec(), resolved);
-                            }
-                            resolved
-                        })
-                    },
+                    |scopes| self.palettes.style(scopes),
                 );
                 let light_span = SyntaxSpan::from_style(
                     start..end,
@@ -1038,7 +1077,7 @@ impl HighlightParser {
                 );
                 spans[0].push(light_span);
                 if emit_dark {
-                    let dark_span = if self.distinct_palettes {
+                    let dark_span = if self.palettes.distinct {
                         SyntaxSpan::from_style(
                             start..end,
                             resolved[1].foreground,
@@ -1068,7 +1107,7 @@ impl HighlightParser {
         let line = strip_line_ending(line);
         let ops = self
             .parser
-            .parse_line(line, &self.syntaxes.0)
+            .parse_line(line, self.syntaxes.syntaxes())
             .unwrap_or_default();
         check_cancelled(cancellation)?;
         for (_, op) in ops {
@@ -1231,7 +1270,7 @@ fn build_baseline_syntax(
 ) -> Result<Arc<CachedBaseline>, Cancelled> {
     #[cfg(test)]
     THREAD_BASELINE_HIGHLIGHT_BUILDS.with(|count| count.set(count.get() + 1));
-    let mut lines = PackedSyntax::with_capacity(old_lines.len(), parser.distinct_palettes);
+    let mut lines = PackedSyntax::with_capacity(old_lines.len(), parser.palettes.distinct);
     let mut checkpoints = Vec::with_capacity(old_lines.len() / BASELINE_CHECKPOINT_STRIDE + 1);
     for (index, line) in old_lines.iter().enumerate() {
         if index.is_multiple_of(BASELINE_CHECKPOINT_STRIDE) {
@@ -1386,7 +1425,7 @@ fn highlight_comparison_inner(
 
     (parser.parser, parser.stack) = prefix_state;
     let edited_len = new_lines.len() - prefix - suffix;
-    let mut middle = PackedSyntax::with_capacity(edited_len + 1, parser.distinct_palettes);
+    let mut middle = PackedSyntax::with_capacity(edited_len + 1, parser.palettes.distinct);
     for line in &new_lines[prefix..new_lines.len() - suffix] {
         parser.line_into(line, &mut scratch, false, cancellation)?;
         middle.push_line(&scratch[0], &scratch[1]);

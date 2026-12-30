@@ -145,7 +145,6 @@ host = [
     "dep:percent-encoding",
     "dep:zbus",
     "dep:zeroize",
-    "dep:zstd",
     "image/gif",
     "image/jpeg",
     "image/webp",
@@ -234,7 +233,6 @@ num-traits = { version = "0.2", features = ["i128"], optional = true }
 percent-encoding = { version = "2.3", optional = true }
 tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"], optional = true }
 zeroize = { workspace = true, optional = true }
-zstd = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 semver = { workspace = true, features = ["serde"] }
 serde_bytes = "0.11"
@@ -258,6 +256,8 @@ tungstenite = { workspace = true, features = ["handshake"], optional = true }
 unicode-casefold.workspace = true
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "v4", "v7"] }
+# A device packs what it says to its windows.
+zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Named by `host` for the features `ashpd` and `ksni` turn on in crates this
@@ -424,7 +424,8 @@ libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
 cosmic-text = { path = "vendor/cosmic-text" }
 # Backport upstream long-line shaping fix until cosmic-text accepts its release.
 harfrust = { path = "vendor/harfrust" }
-# Come to the end of lines that are parsed for ever otherwise; see vendor/syntect/PROVENANCE.md.
+# Color code in a fraction of the time, and come to the end of lines that are parsed for ever
+# otherwise; see vendor/syntect/PROVENANCE.md.
 syntect = { path = "vendor/syntect" }
 # Link the CEF distribution scripts/cef-dist pins, in place; see vendor/cef-dll-sys/README.cagents.md.
 cef-dll-sys = { path = "vendor/cef-dll-sys" }

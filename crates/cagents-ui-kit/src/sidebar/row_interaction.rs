@@ -313,6 +313,9 @@ struct State {
     /// Where the row's own target sits, relative to the row, so that it
     /// follows the row when a pinned header or the list moves it.
     selection_area: Option<Rectangle>,
+    /// The row a press went down on, and where in the window. A drag is
+    /// measured from there: opening the row can shorten the list, which
+    /// then scrolls beneath a hand that stays still.
     origin: Option<(super::SelectionRow, Point)>,
     dragging: bool,
     edges_armed: EdgesArmed,
@@ -1164,8 +1167,9 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                             .selection_bounds(layout)
                             .is_some_and(|bounds| cursor.is_over(bounds)) =>
                 {
-                    // The button owns a plain click until release. Only a
-                    // modified click starts a selection on press.
+                    // A plain press is the button's, which opens the row then
+                    // or as it is let go. Only a modified one starts a
+                    // selection.
                     let intent = if row.selectable() && state.modifiers.shift() {
                         Some(super::SelectionIntent::Range { extend: additive })
                     } else if row.selectable() && additive {
@@ -1246,14 +1250,18 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                     if hovered && state.modifiers.is_empty() =>
                 {
                     if let Some(point) = cursor.position() {
-                        state.origin = self.header_at(layout, point).map(|id| (id, point));
+                        state.origin = self
+                            .header_at(layout, point)
+                            .map(|id| (id, point - layout.virtual_offset()));
                     }
                 }
                 Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                     if let (Some((_, origin)), Some(position)) = (state.origin, cursor.position()) {
-                        if !state.dragging && origin.distance(position) >= 6.0 {
+                        let scrolled = layout.virtual_offset();
+                        if !state.dragging && origin.distance(position - scrolled) >= 6.0 {
                             state.dragging = true;
-                            state.edges_armed = EdgesArmed::default().saw(origin, viewport);
+                            state.edges_armed =
+                                EdgesArmed::default().saw(origin + scrolled, viewport);
                             // Cancel the native button press before swallowing the drag.
                             // An unavailable cursor cannot activate the pressed button.
                             self.children[0].as_widget_mut().update(

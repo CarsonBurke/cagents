@@ -1544,7 +1544,8 @@ impl Cagents {
     }
 
     pub(super) fn synchronize_sidebar_selection(&mut self) {
-        if self.durable.active_channel.is_some() {
+        // What is open with a bot is not where the person is.
+        if self.durable.active_channel.is_some() || self.shown_bot_place().is_some() {
             return;
         }
         let Some(card) = self.workspace.focused().and_then(|id| self.card_state(id)) else {
@@ -1678,6 +1679,12 @@ impl Cagents {
             return Some(WorkspaceDestination::Channel(id));
         }
         let path = path?;
+        if let Some(place) = bot_place::BotPlace::at(path) {
+            return match place {
+                bot_place::BotPlace::Bot(id) => Some(WorkspaceDestination::Bot(id)),
+                bot_place::BotPlace::Shared => None,
+            };
+        }
         self.sidebar_model.projects.iter().find_map(|project| {
             if project.kind == ProjectKind::Folder && project.repository == path {
                 Some(WorkspaceDestination::Folder(project.id))
@@ -1730,6 +1737,9 @@ impl Cagents {
         {
             return focus;
         }
+        if self.shown_bot_place().is_some() && self.durable.active_channel.is_none() {
+            return self.bot_strip_sidebar_focus(self.workspace.focused());
+        }
         if let Some(worktree) = &self.active_workspace {
             return SidebarFocus::Repository {
                 worktree: worktree.clone(),
@@ -1763,11 +1773,23 @@ impl Cagents {
         if let Some(state) = self.card_state(focused)
             && let Some(worktree) = self.unchanneled_card_worktree(state)
         {
+            if bot_place::BotPlace::at(worktree).is_some() {
+                return self.bot_strip_sidebar_focus(Some(focused));
+            }
             return SidebarFocus::Repository {
                 worktree: worktree.to_path_buf(),
             };
         }
         self.card_sidebar_focus(Some(focused))
+    }
+
+    /// The strip of a bot is no checkout, though what is open there may be of
+    /// one. What names none leaves nothing of where the person was before.
+    fn bot_strip_sidebar_focus(&self, focused: Option<CardId>) -> SidebarFocus {
+        match self.card_sidebar_focus(focused) {
+            SidebarFocus::None => SidebarFocus::Removed,
+            focus => focus,
+        }
     }
 
     fn card_sidebar_focus(&self, focused: Option<CardId>) -> SidebarFocus {

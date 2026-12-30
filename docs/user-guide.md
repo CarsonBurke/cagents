@@ -102,7 +102,7 @@ The answers belong to the computer the chats run on. In a window that works with
 
 - cagents trusts the project for that one chat and doesn't change the agent's own record. Turning the setting off therefore leaves nothing to undo, and applies to chats started or resumed afterwards.
 - If you already answered in the agent, that answer stands, including one not to trust the project in Codex or Muse, unless you turned the project off in cagents. Off in cagents comes before a yes in the agent, also one for a folder above the project.
-- Trusting a project, or not, doesn't change a chat's permissions by itself: it starts in the mode shown beside the message box. A project you trust can set one in its own configuration, as it can add rules. In Codex, a chat whose mode nothing sets stays read-only until you choose another, where Codex's terminal lets a trusted project be edited. **Allow edits** below the message box of a chat in **Read only** changes that chat alone to **Workspace write**: Codex may then change files in the chat's folder, and run commands that do. Its approval policy stays the same, so it still asks before going beyond that, and nothing changes for your other chats. The button isn't there during a turn, in a narrow pane, in a mode with another approval policy, such as one that asks before unknown commands or never asks, or when **Read only** is your default; choose permissions from the menu there. A project you already trusted in Codex itself starts in **Workspace write**, unless you turned it off in cagents. A new Codex chat of a project that cagents doesn't trust still takes a stricter sandbox mode or approval policy from the project's `.codex/config.toml`. Where cagents can't tell which is stricter, yours stays and the chat names the project's setting.
+- Trusting a project, or not, doesn't change a chat's permissions by itself: it starts in the mode shown beside the message box. A project you trust can set one in its own configuration, as it can add rules. In Codex, a chat whose mode nothing sets stays read-only until you choose another, where Codex's terminal lets a trusted project be edited. **Allow edits** below the message box of a chat in **Read only** changes that chat alone to **Workspace write**: Codex may then change files in the chat's folder, and run commands that do. Its approval policy stays the same, so it still asks before going beyond that, and nothing changes for your other chats. The button works during a turn too. It isn't there in a narrow pane, in a mode with another approval policy, such as one that asks before unknown commands or never asks, or when **Read only** is your default; choose permissions from the menu there. A project you already trusted in Codex itself starts in **Workspace write**, unless you turned it off in cagents. A new Codex chat of a project that cagents doesn't trust still takes a stricter sandbox mode or approval policy from the project's `.codex/config.toml`. Where cagents can't tell which is stricter, yours stays and the chat names the project's setting.
 - A terminal is the agent's own app, so its own question appears there.
 - An agent that may write in the project can change what it brings, so the next chat you start there has those rules too, as it would in the agent's own terminal.
 - Codex can't start in a project it trusts while the project's `.codex/config.toml` isn't valid TOML or holds a value Codex doesn't accept. Such a chat starts without the project's trust instead. It names the file to correct, and the setting or what Codex said about it. That also goes for a project you trusted in Codex itself.
@@ -1684,9 +1684,12 @@ and **Show it here** moves it as it is.
 ## Scheduled automations
 
 cagents calls an automation a bot. Choose **Bots** in the sidebar to list them
-all there, with **Run history** and **Commands** below them. Choose a bot to open
-its latest chat, or its page if it has none or there is something new about the
-bot; the chat's inspector leads to the page too.
+all there, with **Run history** and **Commands** below them. A bot is a place of
+its own, as a channel is. Choose it to go there: it opens with its latest chat, or
+its page if it has none, and the chat's
+inspector leads to the page too. What you open there stays with the bot, and the
+channel you came from is as you left it. Choose the bot again to go to its latest
+chat.
 
 To make one, choose **+** above the list, say what the agent should do, when, and
 in which project or worktree, then choose **Save and enable**, or **Save** to leave it paused. With
@@ -1777,15 +1780,13 @@ the automation's page, in its row, in a notification that opens it, and in
 
 ### Where an automation's runs appear
 
-An automation's first run makes a channel named after it, unless you chose an
-existing one, and later runs stay there. Renaming the automation leaves the
-channel's title; rename the channel itself if you want both.
+An automation's runs appear with it: choose it in the sidebar. If you chose a
+channel for them, they appear there instead, and in a worktree's channel if that is
+where it works. A run that starts while you are elsewhere opens nothing where you
+are; the automation's row says how it is going. If the folder the automation works
+in is removed or replaced, it pauses until you have looked at it.
 
-Closing that channel doesn't stop the automation: the next run opens a new one.
-If the folder the automation works in is removed or replaced, it pauses until you
-have looked at it.
-
-Every run is shown in that channel as it starts, in place of the last one's, and
+Every run is shown there as it starts, in place of the last one's, and
 **Next decision** reaches one that waits for you. Reading it and answering what it
 asks leave the chat with the automation, and one you are looking at stays until you
 leave it. **Run history** has the earlier ones. When runs
@@ -1809,8 +1810,9 @@ You get a notification on this computer when a scheduled run is skipped, or fail
 before its agent starts, at most one a day for each automation. It opens the
 automation, whose history says why, and where **Run now** makes up for it. A run
 that its own first command turned down sends none. After a skipped run the bot
-also has a small dot in the sidebar, and choosing it there opens the automation
-the first time.
+also has a small dot in the sidebar until you choose it there. Its chat then opens
+as ever, and the status bar says that a run was skipped, with **See why** to the
+bot's page.
 
 **A command succeeds** runs a shell command of yours again and again,
 outside the agent's permissions. Each time it exits with zero, a run starts and is
@@ -2142,10 +2144,13 @@ how to judge without the session's task, which it is no longer sent.
 
 Each run is given one request: what it asks, and which chat asks it, by its ID, title,
 agent, folder and permission mode, and by its device if that is a linked one. It is also
-told whether the folder is a worktree or the project's main checkout, and which computer
-its files are on. A file changed after the agent read it isn't read again before the
-allowed command runs. It isn't given what was said there, so it doesn't know what you
-ruled out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s
+told whether that folder is a worktree or the project's main checkout, and which computer
+its files are on. For a command, the folder is the one it runs in. Where that isn't
+certain, as when the command goes to a folder it doesn't write out in full, the run is
+told so and that it can be the project's main checkout. A folder in `git -C` is given
+too, and so is the main checkout when the command names a path in it. A file changed
+after the agent read it isn't read again before the allowed command runs. It isn't
+given what was said there, so it doesn't know what you ruled out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s
 prompt tells it when to; say so in your own if you want that. The command doesn't work
 in Codex's **Read only** mode. A request that Codex marks as one a person has to decide is
 always left for you, as is a Codex request of a kind cagents doesn't know, and one that
@@ -2181,9 +2186,8 @@ couldn't decide this: …" when its runs failed or its answer couldn't be given,
 decided nothing, such as failed ones, are under **Unfinished runs**; **Run history** has
 them all. **Run now** has it answer what is waiting, including prompts it left for you
 or that waited before you turned it on. A waiting prompt says whether an automation will
-decide it or has left it for you, and offers **Turn off for this chat** (both in the
-chat and on that pending approval inside the chat's permissions menu), which also holds
-when you resume it; when no prompt is waiting, use
+decide it or has left it for you, and offers **Turn off for this chat**, which also
+holds when you resume it; when no prompt is waiting, use
 `cagents automation session SESSION_ID off` (or `on`). Only you can change these
 settings.
 
@@ -3298,9 +3302,29 @@ If your Codex configuration has a permission profile of its own, Codex finishes
 the messages in its queue before that profile applies again, and the chat says
 so. A message Codex takes from its queue just then can still run in the mode
 that profile sets, with everything it denies.
-A turn under way keeps the permissions it began with. Ones that allow less can be
-chosen meanwhile and count from the next turn, which the chat says beside the
-message box; ones that allow more can be chosen once the turn ends.
+You can choose any permission mode while Codex works. Codex itself takes it for
+the next turn: the one under way keeps the sandbox it began with. Until that
+turn ends, cagents answers its requests as the mode you chose would, where that
+allows more:
+
+- With **YOLO**, what the turn asks is allowed, including a request already on
+  screen: commands, file changes, network and further access, and a connected
+  tool's call. Each is allowed that once, or for that turn, never for longer.
+  You are still asked about what Codex refuses in YOLO, such as a command your
+  own rules ask about or a forced `rm`, about anything that would stay allowed
+  until the chat closes, and for plans, questions and forms.
+- With **Workspace write**, chosen in a read-only turn, changes to files in the
+  chat's folder are allowed. You are asked about commands as before, and about
+  files that a link leads to.
+
+A subagent's requests are answered the same way if it runs in the mode of the
+turn that started it and you haven't stopped it. Choosing another mode or
+stopping the turn ends this at once, and so does a restart of the daemon;
+requests are then shown again. Network or further access that the turn or a
+subagent was already given stays until that one's turn ends; the menu says so,
+also after a restart of the daemon and on the phone. Where the turn still differs from the
+mode you chose, the control beside the message box says **Next turn**, and the
+permissions menu says what differs and offers **Stop this turn**.
 A goal stopped by a usage limit goes on when its chat carries on by itself on
 the same account.
 A goal belongs to the account it was set on: after moving the chat to another
@@ -3472,8 +3496,9 @@ with **Retry**. No message is sent again. One that was queued goes before the ne
 you send; one that may already have arrived is left out, and offers **Send again**.
 
 If the chat can't be brought back, it says what went wrong and keeps your message; **Retry**
-sends it. When cagents can't tell whether the agent is still running, it doesn't start it a
-second time: **Start a new chat** opens one with your message in it, without the earlier
+sends it. When the agent may still be running, cagents doesn't start it a second time.
+**Details** names the process that may be it, where it is known; once that has ended, send
+your message again. Or **Start a new chat**, with your message in it but without the earlier
 conversation. An agent that crashed says what happened until you send your next message.
 
 In a long chat, use **Load earlier history** to go back and **New activity**, shown
@@ -3566,7 +3591,9 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   point at the row for the rest. Tabs, the **Alt+Tab** list, the palette and the
   narrow sidebar use the same marks:
   - A **yellow mark**: an agent waits for you, with a question, an approval or
-    a plan.
+    a plan, or is out of usage and won't continue by itself.
+  - A **grey hourglass**: an agent is out of usage and continues by itself. The
+    row's tooltip says when, if that is known.
   - A **red mark**: a chat's last turn failed, crashed or was cut off. A row
     with both shows the yellow one. A turn you stopped yourself is never marked.
   - A **small dot**: something finished, and you haven't looked at it. The

@@ -3018,40 +3018,4 @@ mod tests {
             assert!(stops(&pressed), "twice {twice}: {pressed:?}");
         }
     }
-
-    /// An Enter ignored in the Permissions popup doesn't make the key rest for
-    /// longer: tapped on and on, it would never answer.
-    #[test]
-    fn an_enter_ignored_in_the_permissions_popup_rests_no_longer_for_it() {
-        let mut chat = Chat::asked(&[approval("one")]);
-        chat.runtime_mut().request_cards.read_to_end_for_test();
-        chat.runtime_mut().permission_picker = true;
-        drop(chat.app.workspace.resize_viewport(1600.0));
-        let (card, request) = (chat.card, approval("one"));
-        let allow = {
-            let choice = request.actions.iter().find(|choice| choice.id == "allow");
-            view::answer_control_id(
-                chat.target,
-                chat.runtime().request_cards.get("one"),
-                choice.expect("an answer that allows it"),
-            )
-        };
-        let mut window = Keyboard::new(&mut chat.app);
-        window.focus(&allow);
-        drop(window.deliver(Named::Enter));
-        chat_runtime(window.app, card).rest_composer_keys();
-        let until = |window: &Keyboard<'_>| {
-            let rest = chat_runtime(window.app, card).composer_rests.get();
-            rest.expect("the key rests").until
-        };
-        let first = until(&window);
-        window.press(Named::Enter);
-        assert_eq!(answer_sent(&window, card), None);
-        assert!(crate::interaction::key_popover().is_some());
-        assert_eq!(until(&window), first);
-
-        rested(&mut window, card);
-        window.press(Named::Enter);
-        assert_eq!(answer_sent(&window, card).as_deref(), Some("allow"));
-    }
 }

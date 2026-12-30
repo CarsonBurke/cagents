@@ -283,6 +283,15 @@ line instead of the first alone. Covered by
 `plain_text_is_selected_on_the_line_that_was_pressed` in cagents-ui-kit.
 Remove both when upstream selects across lines.
 
+## Overlays that go by themselves
+
+`Overlay::is_passing`, false by default, is true for one that shows only while
+the pointer or the focus is where it is, such as the actions under a chat's
+message. A group is passing when all of its overlays are. The workspace strip
+keeps the widget state of a pane that another channel's strip takes the place
+of, but not when something is open over the pane that nobody would close then.
+`workspace_widget::shelf_tests` in cagents-ui-kit covers it.
+
 ## Window state change notification
 
 `window::Event::StateChanged` notifies subscriptions when the window manager

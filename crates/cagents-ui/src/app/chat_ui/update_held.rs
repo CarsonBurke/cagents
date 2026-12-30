@@ -99,14 +99,23 @@ impl Runtime {
         {
             return None;
         }
-        let snapshot = self.latest_snapshot();
+        // The saved conversation on the page goes on from where a connection
+        // that ended left it. Only the chat's own connection can show that
+        // nothing was said yet, and only while it has the messages: one out
+        // of sight can have let go of them.
+        let own = (self.handle()).and_then(|own| own.resident_snapshot_with_clock());
+        let (snapshot, whole) = match own {
+            _ if self.reads_saved_view() => (self.snapshot.clone(), false),
+            Some((own, _)) => (own, true),
+            None => (self.latest_snapshot(), false),
+        };
         if snapshot.history_loading || snapshot.has_later || !snapshot.queued_messages.is_empty() {
             return None;
         }
         let last_user = match user_messages(&snapshot).next_back() {
             Some((id, _)) => Some(id.to_owned()),
-            None if snapshot.has_earlier => return None,
-            None => None,
+            None if whole && !snapshot.has_earlier => None,
+            None => return None,
         };
         HeldPromptAnchor::new(&self.session, last_user)
     }

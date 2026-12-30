@@ -2537,6 +2537,8 @@ impl Runtime {
             kept_children: VecDeque::new(),
             presentation_revision: 0,
             presentation_evicted: false,
+            read_pictures: false,
+            evictions: 0,
             last_presented_tail: None,
             last_presented_start: None,
             preview_request: None,
@@ -2670,7 +2672,8 @@ impl Runtime {
             own_message_said: Default::default(),
             window_held: false,
             deferred_hold: false,
-            awaits_answer: None,
+            held_since: None,
+            followed: ActivityState::Unknown,
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
@@ -3056,16 +3059,28 @@ impl Runtime {
         !self.disconnected && self.handle().is_some_and(|handle| handle.is_connected())
     }
 
-    /// True only when this runtime is currently visible and its client handle
-    /// holds a live resident snapshot body (i.e. `handle.snapshot()` is being
-    /// actively updated by `ServerMessage::ChatChanged`, not frozen while hidden).
+    /// Whether what the chat says of itself may be out of date: it was out of
+    /// sight, and its connection hasn't told yet what was missed meanwhile, or
+    /// ended before it could.
+    pub(in crate::app) fn is_behind(&self) -> bool {
+        self.handle().is_some_and(|handle| handle.is_behind())
+    }
+
+    /// What the chat says of itself, where its connection keeps that current,
+    /// which it does only for a chat on screen.
+    pub(in crate::app) fn live_snapshot(&self) -> Option<Arc<Snapshot>> {
+        if !self.is_connected_live() || !self.is_visible() || self.is_behind() {
+            return None;
+        }
+        self.handle()
+            .and_then(|handle| handle.resident_snapshot_with_clock())
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Whether what the chat says of itself is current; see
+    /// [`Self::live_snapshot`].
     pub(in crate::app) fn is_hydrated_live(&self) -> bool {
-        self.is_connected_live()
-            && self.is_visible()
-            && self
-                .handle()
-                .and_then(|handle| handle.resident_snapshot_with_clock())
-                .is_some()
+        self.live_snapshot().is_some()
     }
 
     /// The requests on screen that an answer can still reach.
@@ -3234,13 +3249,13 @@ impl Runtime {
         self.resumes_in_place()
             && !self.disconnected
             && !self.closed_elsewhere
-            && self.start_blocked.is_none()
             && !self.capacity_refused()
             && !self.missing_cli_failed()
             && self.auth_error().is_none()
             && !self.terminal_handoff_stopped
             && !self.has_connected_saved_history(&self.snapshot)
-            && !self.offers_fresh_conversation()
+            && (self.agent_may_still_run()
+                || (self.start_blocked.is_none() && !self.offers_fresh_conversation()))
             && self.snapshot.read_only_reason.is_none()
     }
 
@@ -3883,14 +3898,6 @@ impl Runtime {
                 .any(|mode| mode == EDITING_MODE)
     }
 
-    /// Why the turn under way keeps `mode` from being chosen.
-    pub(in crate::app) fn permission_mode_refusal(&self, mode: &str) -> Option<String> {
-        let provider = self.session.launch.provider;
-        self.turn_under_way()
-            .then(|| chat::permission_mode::turn_refusal(provider, mode, &self.snapshot))
-            .flatten()
-    }
-
     pub(in crate::app) fn draft_start_refusal(&self) -> Option<(SendRefusal, &'static str)> {
         if self.choosing_attachments() {
             Some((SendRefusal::FileChooserOpen, CHOOSING_REFUSAL))
@@ -4164,6 +4171,18 @@ impl Runtime {
         (self.window_items().count() as u64)
             .checked_sub(1)
             .map(|offset| self.snapshot.history.before + offset)
+    }
+
+    /// Forgets what the last connection was asked to load, as another takes
+    /// its place. The generations of those requests were its own: a restarted
+    /// daemon can begin again at generation 1. A seek it took may never have
+    /// reached the daemon, so the same one is sent again rather than awaited.
+    pub(super) fn forget_history_requests(&mut self) {
+        self.page_request = None;
+        self.earlier_page_failed = None;
+        self.earlier_asked = None;
+        self.later_asked = None;
+        self.sought = None;
     }
 
     pub(in crate::app) fn needs_latest_history(&self) -> bool {
@@ -4678,6 +4697,7 @@ impl Runtime {
         self.selection_document.get_mut().clear();
         let snapshot = self.snapshot.clone();
         self.prepare_transcript_cache(&snapshot);
+        self.settle_opening();
         self.refresh_find();
         images::sync(self);
     }
@@ -5565,6 +5585,34 @@ impl Runtime {
         // Only a chat on screen parses, as only it has subscriptions.
         if self.presents() && self.visible.load(Ordering::Relaxed) {
             let finished = self.preparation.settle_staged(BUDGET);
+            self.install(finished);
+        }
+    }
+
+    /// Install the messages the reader sees first in the update that brings
+    /// a conversation into view, so that its first frame shows them. Without
+    /// them it would show an empty pane, which costs the window more than most
+    /// of these waits, and they would only come with a later frame. That holds
+    /// for each of several panes that come into view together, so each has its
+    /// own wait.
+    pub(in crate::app) fn settle_opening(&mut self) {
+        /// About a frame. A screen of messages takes two parsers a few
+        /// milliseconds; what takes longer arrives as it would have.
+        const BUDGET: Duration = Duration::from_millis(8);
+        self.settle_opening_within(BUDGET);
+    }
+
+    pub(super) fn settle_opening_within(&mut self, budget: Duration) {
+        let until = Instant::now() + budget;
+        while self.first_rows_pending() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            let finished = self.preparation.settle_opening(left);
+            if finished.is_empty() {
+                return;
+            }
             self.install(finished);
         }
     }

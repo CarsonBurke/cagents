@@ -696,6 +696,10 @@ pub(super) fn notice_reopen_id(id: u64) -> String {
     format!("chrome.notices.reopen.{id}")
 }
 
+pub(super) fn notice_why_missed_id(id: u64) -> String {
+    format!("chrome.notices.why-missed.{id}")
+}
+
 pub(super) fn notice_disk_settings_id(id: u64) -> String {
     format!("chrome.notices.disk-settings.{id}")
 }
@@ -1390,9 +1394,17 @@ impl Cagents {
                 // Unfolding the sidebar to the row changes only the window's
                 // view, which lives in its settings; the focus move saves
                 // the workspace with the navigation burst.
-                let reveal = self.reveal_card_row(id).map_or_else(Task::none, |row| {
-                    sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row))
-                        .map(cosmic::Action::App)
+                let row = if let Some(bot) = self.card_bot_place(id) {
+                    if !self.sidebar_state.bot_mode() {
+                        self.sidebar_state.show_every_row();
+                    }
+                    Some(sidebar::bot_row_focus_id(bot))
+                } else {
+                    self.reveal_card_row(id)
+                        .map(sidebar::selection_row_focus_id)
+                };
+                let reveal = row.map_or_else(Task::none, |row| {
+                    sidebar::focus_and_reveal(row).map(cosmic::Action::App)
                 });
                 Task::batch([focus, reveal, self.save_settings_task(false)])
             }
@@ -2092,12 +2104,14 @@ impl Cagents {
             .or(self.chrome_ui.retiring_notice_control)?;
         let label = match severity {
             NoticeSeverity::Success => "Notices: done",
+            NoticeSeverity::News => "Notices: something new",
             NoticeSeverity::Progress => "Notices: in progress",
             NoticeSeverity::Warning => "Notices: needs attention",
             NoticeSeverity::Error => "Notices: something failed",
         };
         let tone = match severity {
             NoticeSeverity::Success => design::success_color,
+            NoticeSeverity::News => design::muted_color,
             NoticeSeverity::Progress => design::activity_color,
             NoticeSeverity::Warning => design::warning_color,
             NoticeSeverity::Error => design::destructive_color,
@@ -3384,6 +3398,7 @@ impl Cagents {
         let said = self.limit_line_shown(id) || self.channel_row_marks_limit(id);
         sidebar::AttentionSummary {
             limited: if said { 0 } else { attention.limited },
+            usage_wait: if said { 0 } else { attention.usage_wait },
             ..attention
         }
     }
@@ -3405,7 +3420,13 @@ impl Cagents {
                 .flat_map(|project| &project.channels)
                 .any(|row| {
                     row.id == channel.id
-                        && row.attention.state() == Some(sidebar::AttentionState::Limited)
+                        && matches!(
+                            row.attention.state(),
+                            Some(
+                                sidebar::AttentionState::Limited
+                                    | sidebar::AttentionState::UsageWait
+                            )
+                        )
                 });
             // A search lists its matches in folded projects too, and
             // nothing else. Only then is the whole list worth filtering.
@@ -3544,6 +3565,7 @@ impl Cagents {
             if attention.limited != marked.limited {
                 let limited = sidebar::AttentionSummary {
                     limited: attention.limited,
+                    usage_wait: attention.usage_wait,
                     ..Default::default()
                 };
                 unsaid.push(Cow::Owned(limited.pane_description()));

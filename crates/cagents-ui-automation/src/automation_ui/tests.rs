@@ -6806,7 +6806,7 @@ fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup(
     assert!(
         held_reason(held.blocked.is_some(), held.active_firing.is_some(), None)
             .unwrap()
-            .contains("stopped at")
+            .contains("needs your attention")
     );
     let cleaning = held_reason(
         held.blocked.is_some(),
@@ -10178,6 +10178,22 @@ fn an_automation_that_answers_prompts_runs_now_without_a_question() {
     assert!(buttons(&state, 900.0).contains(&("Run now".into(), false)));
 }
 
+/// The sidebar's row has what was changed there before the page read it.
+#[test]
+fn the_page_offers_to_pin_what_the_sidebar_lists_as_unpinned() {
+    let mut state = reviewing(Vec::new());
+    let page = state.selected.clone().unwrap();
+    assert!(!state.is_pinned(&page));
+    let mut row = page.summary(None);
+    row.pinned = true;
+    row.revision += 1;
+    state.rows = vec![row].into();
+    assert!(state.is_pinned(&page));
+    // One read before the page was is behind it.
+    state.rows[0].revision = page.revision - 1;
+    assert!(!state.is_pinned(&page));
+}
+
 /// What is done now and then is in the menu, which any choice closes.
 #[test]
 fn an_automations_menu_holds_what_is_done_now_and_then() {
@@ -10953,4 +10969,45 @@ fn a_row_belongs_to_every_project_only_if_all_its_triggers_do() {
         scope: PromptScope::Everywhere,
     }];
     assert_eq!(place(&everywhere.summary(None)), "Every project");
+}
+
+#[test]
+fn a_form_belongs_to_the_bot_it_changes_and_a_new_one_to_none() {
+    let mut state = reviewing(Vec::new());
+    let bot = state.selected.clone().unwrap();
+    assert_eq!(state.page_bot(), Some(bot.id));
+    assert!(state.edit_automation(bot.clone()));
+    assert_eq!(state.page_bot(), Some(bot.id));
+    assert!(!state.holds_unsaved());
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    assert!(state.holds_unsaved());
+    assert!(!state.edit_automation(bot.clone()), "it has changes");
+
+    state.draft = None;
+    state.start_new_bot_draft();
+    assert_eq!(state.page_bot(), None);
+}
+
+#[test]
+fn a_bot_without_a_project_names_its_folder_on_its_page_alone() {
+    let state = State::default();
+    let mut bot = automation();
+    bot.definition.bot.project_agnostic = true;
+    let brief = bot_page::Fact::new("Project", "No project", "");
+    assert!(!state.facts(&bot).contains(&brief));
+    assert!(state.facts_in_brief(&bot).contains(&brief));
+}
+
+#[test]
+fn a_form_is_left_while_the_page_beneath_it_is_read() {
+    let mut state = State::default();
+    assert!(state.update(Action::Select(Uuid::new_v4())).is_some());
+    state.start_new_bot_draft();
+    state.update(Action::CancelEdit);
+    assert!(!state.has_draft());
+    assert!(state.pending.is_some());
+    // So is the page itself, for the runs of every bot.
+    assert!(state.update(Action::AllHistory).is_some());
+    assert!(state.is_all_history());
+    assert_eq!(state.page_bot(), None);
 }

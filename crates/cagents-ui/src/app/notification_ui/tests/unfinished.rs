@@ -365,7 +365,7 @@ fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
     };
     window.app.limit_waits_told(vec![waiting.clone()]);
     let (state, described) = shown(&window);
-    assert_eq!(state, Some(AttentionState::Limited));
+    assert_eq!(state, Some(AttentionState::UsageWait));
     assert!(described.starts_with("Out of usage until "), "{described}");
     let left = window.app.sidebar_model.projects[0].channels[0]
         .unfinished
@@ -388,7 +388,7 @@ fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
             }),
         );
         let (state, described) = shown(&window);
-        assert_eq!(state, Some(AttentionState::Limited));
+        assert_eq!(state, Some(AttentionState::UsageWait));
         assert!(described.starts_with(said), "{described}");
     }
 

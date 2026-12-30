@@ -1353,12 +1353,14 @@ impl Actor {
                     ..
                 }
             );
+            let chosen_by_person = matches!(command, ActorCommand::ChooseMode(_));
             let mut written = None;
             let mut review_note = None;
             let (run, mut command) = match command {
                 ActorCommand::RetainedProvider { .. } => {
                     unreachable!("retained inputs normalized above")
                 }
+                ActorCommand::ChooseMode(mode) => (None, Command::SetPermissionMode { mode }),
                 ActorCommand::Reviewed(review) => {
                     let crate::chat::ReviewedAnswer {
                         expected,
@@ -1923,7 +1925,12 @@ impl Actor {
                     None if matches!(command, Command::Interrupt) => {
                         self.adapter.interrupt_for_daemon()
                     }
-                    None => self.adapter.command(command),
+                    None => match command {
+                        Command::SetPermissionMode { mode } if chosen_by_person => {
+                            self.adapter.mode_chosen_by_person(mode)
+                        }
+                        command => self.adapter.command(command),
+                    },
                 }
             };
             match prepared {

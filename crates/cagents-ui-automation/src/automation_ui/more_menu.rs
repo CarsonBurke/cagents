@@ -35,7 +35,7 @@ impl State {
         popover(
             anchor,
             open.then(|| {
-                widget::container(more_choices(selected, held))
+                widget::container(more_choices(selected, self.is_pinned(selected), held))
                     .id(content_id())
                     .into()
             }),
@@ -43,10 +43,32 @@ impl State {
             Close::new(Action::Menu(false), id, Action::DismissMenu),
         )
     }
+
+    /// Whether the sidebar lists `selected` among the pinned ones. Its row
+    /// follows a change made there before what the page read does.
+    pub(super) fn is_pinned(&self, selected: &Automation) -> bool {
+        self.rows
+            .iter()
+            .find(|row| row.id == selected.id && row.revision >= selected.revision)
+            .map_or(selected.definition.bot.pinned, |row| row.pinned)
+    }
 }
 
-fn more_choices<'a>(selected: &Automation, held: Option<&'static str>) -> Element<'a, Action> {
-    let mut choices: Vec<Element<'a, Action>> = Vec::with_capacity(4);
+fn more_choices<'a>(
+    selected: &Automation,
+    pinned: bool,
+    held: Option<&'static str>,
+) -> Element<'a, Action> {
+    let mut choices: Vec<Element<'a, Action>> = Vec::with_capacity(5);
+    choices.push(keyboard_list_row(popover_item(
+        Icon::Pin.handle(),
+        if pinned { "Unpin" } else { "Pin" },
+        "",
+        Action::Pin {
+            id: selected.id,
+            pinned: !pinned,
+        },
+    )));
     choices.push(keyboard_list_row(popover_item(
         Icon::Copy.handle(),
         BotAction::Duplicate.label(),

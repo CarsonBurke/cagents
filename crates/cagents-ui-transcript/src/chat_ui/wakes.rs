@@ -94,6 +94,15 @@ impl<T: PartialEq> Pace<T> {
     /// `Changed` says only that there is a newer snapshot to read, so one that
     /// follows another from the same conversation adds nothing.
     fn keep(&mut self, (target, wake): Tagged<T>) {
+        // One budget check counts all bodies that have arrived in the window.
+        if matches!(wake, Wake::HiddenBodyGrew)
+            && self
+                .ready
+                .iter()
+                .any(|(_, wake)| matches!(wake, Wake::HiddenBodyGrew))
+        {
+            return;
+        }
         let repeats = matches!(wake, Wake::Changed)
             && self
                 .ready
@@ -176,6 +185,16 @@ mod tests {
         }
         tokio::time::advance(INTERVAL / 5).await;
         assert_eq!(ready(&mut stream), [chats[1], chats[2], chats[0]]);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn one_budget_check_covers_simultaneous_reads() {
+        let (sender, mut stream) = channel();
+        let [first, second] = [CardId::new(), CardId::new()].map(target);
+        sender.try_send((first, Wake::HiddenBodyGrew)).unwrap();
+        sender.try_send((second, Wake::Activity)).unwrap();
+        sender.try_send((second, Wake::HiddenBodyGrew)).unwrap();
+        assert_eq!(ready(&mut stream), [first, second]);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

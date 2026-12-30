@@ -540,10 +540,38 @@ impl Recovery {
 /// closing a process that didn't open it, and for a step that overruns.
 pub const ACCOUNT_SWITCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(55);
 
-/// The daemon's refusal of a retained conversation whose earlier
-/// process ended without recording its close. Only a later boot proves that
-/// process gone.
-pub const UNPROVEN_OWNER_REFUSAL: &str = "This conversation's earlier process ended without recording its close, and cagents cannot prove that nothing else still holds the conversation, so nothing was started in its place. It can be reopened after you restart the computer it runs on.";
+/// What the daemon found of a conversation's earlier process that left no
+/// record of its end.
+#[derive(Clone, Copy, Debug)]
+pub enum Unproven<'a> {
+    /// This process may be it.
+    Process { pid: i32, name: &'a str },
+    /// The processes that run couldn't be told apart.
+    Unread,
+    /// No look at them tells, as one paired with a terminal may have been
+    /// opened there too.
+    Untraceable,
+}
+
+/// The daemon's refusal to start `provider` on a conversation that `found` may
+/// still have open. A later boot proves that process gone, by the proof every
+/// such conversation is saved with.
+pub fn unproven_owner_refusal(provider: Provider, found: Unproven<'_>) -> String {
+    let provider = provider.label();
+    match found {
+        // A process names itself, so what doesn't print is spelled out.
+        Unproven::Process { pid, name } => format!(
+            "Process {pid} ({}) may still have this conversation open. Once it has ended, send again.",
+            name.escape_debug()
+        ),
+        Unproven::Unread => format!(
+            "cagents couldn't check whether an earlier {provider} still has this conversation open. Send again, or restart the computer it runs on."
+        ),
+        Unproven::Untraceable => format!(
+            "cagents can't tell whether an earlier {provider} still has this conversation open. Restart the computer it runs on to go on with this chat."
+        ),
+    }
+}
 
 /// How the daemon's refusal begins for a conversation whose restart after an
 /// update failed and was stopped again. Nothing of it runs and nothing was
@@ -1628,6 +1656,13 @@ impl Snapshot {
         self.next_permission_mode
             .as_deref()
             .or(self.permission_mode.as_deref())
+    }
+
+    /// Whether an agent that the conversation started runs, as far as is known.
+    pub fn a_subagent_runs(&self) -> bool {
+        self.subagents
+            .iter()
+            .any(|agent| agent.status == ToolStatus::Running)
     }
 }
 

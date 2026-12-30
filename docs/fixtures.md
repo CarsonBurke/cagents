@@ -517,6 +517,12 @@ starts and reaches a second daemon, with its own state and image store, over
 the same `cagents daemon bridge` a real device uses. OpenSSH multiplexing
 options are accepted and every SSH stream runs on its own; a window carries
 its daemon connections over one such stream, as it does with a real device.
+A device updated sooner or later than the window has another version: make
+`devices/fixture-device/installed` a link to a directory with that version's
+executables, such as `$CAGENTS_EVIDENCE_TASK/target-before/dev-runtime`, before
+anything reaches the device. Point the link elsewhere (`ln -sfn`) to update the
+device's end of the link under an open window; a service that runs there keeps
+its version.
 `ssh -W localhost:PORT` reaches that port on the build host, so a link to
 `localhost` in a device window opens a server you run beside the fixture.
 
@@ -566,9 +572,10 @@ To see a transfer's progress, slow the link: a positive whole number in
 the device from the next connection on, so `400000` takes about eight seconds
 over a 3 MiB image. `download-bytes-per-second` paces what the device sends
 this computer the same way, so `2000000` takes about five seconds over a
-10 MiB file a device window opens here. A connection idle for a while
-banks at most a second of its rate, so a transfer that starts late is still
-paced. Remove the files for full speed.
+10 MiB file a device window opens here. What is sent counts as SSH would
+compress it, when it was asked to. An idle connection banks at most a second
+of its rate, or enough for one byte if that takes longer, so a transfer that
+starts late is still paced. Remove the files for full speed.
 
 For latency on small requests, write a positive number of milliseconds to
 `devices/fixture-device/link-delay-ms`. Each new connection delays bytes by
@@ -579,10 +586,11 @@ applies backpressure. The delay and bandwidth settings can be used together.
 To see what a window and the device say to each other, create the directory
 `devices/fixture-device/link-recordings`: each new connection writes what it
 carries there. `scripts/device-traffic DIRECTORY` names the messages and says
-how many there were, how many of them were distinct and how large they are;
-`--timeline` lists them with the time each answer took, and `--from` and
-`--for` pick out a step. A recording holds everything both sides sent, so
-make one only of a fixture.
+how many there were, how many of them were distinct and how large they are,
+and how many bytes crossed the link for them; `--timeline` lists them with the
+time each answer took, and `--from` and `--for` pick out a step. A device packs
+what it says, which takes Python 3.14 to read. A recording holds everything
+both sides sent, so make one only of a fixture.
 
 The status bar shows a fixed processor, memory and disk load, so a machine's
 own doesn't make the two sides' pictures differ: `cpu=18,memory=42,disk=57`,

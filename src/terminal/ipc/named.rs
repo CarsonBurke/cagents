@@ -2850,12 +2850,22 @@ mod tests {
             provider: crate::agent::Provider::Claude,
             directory: "/work/parser".into(),
             worktree: None,
+            runs_in_worktree: None,
+            also_in_worktree: None,
+            main_checkout: None,
+            unread: false,
+            named_unread: false,
             permission_mode: Some("default".into()),
             title: Some("Fix the parser".into()),
         };
         // Said beside the rest, which reads the same without it.
         let told = PromptContext {
             worktree: Some(true),
+            runs_in_worktree: Some(false),
+            also_in_worktree: Some(false),
+            main_checkout: Some("/work/parser".into()),
+            unread: true,
+            named_unread: true,
             ..context.clone()
         };
         let mut sent = serde_json::to_value(&told).unwrap();
@@ -2863,7 +2873,16 @@ mod tests {
             serde_json::from_value::<PromptContext>(sent.clone()).unwrap(),
             told
         );
-        sent.as_object_mut().unwrap().remove("worktree").unwrap();
+        for added in [
+            "worktree",
+            "runs_in_worktree",
+            "also_in_worktree",
+            "main_checkout",
+            "unread",
+            "named_unread",
+        ] {
+            sent.as_object_mut().unwrap().remove(added).unwrap();
+        }
         assert_eq!(
             serde_json::from_value::<PromptContext>(sent).unwrap(),
             context
@@ -4325,6 +4344,7 @@ mod tests {
             trigger_label: None,
             trigger_count: 0,
             other_triggers: Vec::new(),
+            own_channel: false,
             runs_by_hand: None,
             channel: None,
             reuse_agent: None,

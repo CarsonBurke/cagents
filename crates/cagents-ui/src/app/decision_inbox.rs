@@ -446,6 +446,7 @@ pub(super) fn pending_activity_before_disconnect(
     card_activity: Option<crate::agent::Activity>,
 ) -> Option<ActivityState> {
     if runtime.is_visible()
+        && !runtime.is_behind()
         && let Some(request) = crate::chat::leading_request(runtime.snapshot_requests())
     {
         return Some(request.wait());
@@ -505,7 +506,22 @@ impl Cagents {
     /// row leads to come last.
     fn cards_in_sidebar_order(&self) -> Vec<CardId> {
         use crate::sidebar::SelectionRow;
-        let mut order = Vec::new();
+        // The bots stand over the projects.
+        let mut theirs: HashMap<_, Vec<_>> = HashMap::new();
+        if !self.sidebar_model.bots.is_empty() {
+            for card in &self.durable.cards {
+                if let Some(bot) = self.card_bot_place(card.id) {
+                    theirs.entry(bot).or_default().push(card.id);
+                }
+            }
+        }
+        let mut order: Vec<_> = self
+            .sidebar_model
+            .bots
+            .iter()
+            .filter_map(|bot| theirs.remove(&bot.id))
+            .flatten()
+            .collect();
         for project in &self.sidebar_model.projects {
             for row in crate::sidebar::rows_in_sidebar_order(project, &self.sidebar_state) {
                 match row {
@@ -676,10 +692,7 @@ impl Cagents {
         let mut unconfirmed = Vec::new();
         let mut unread = Vec::new();
         for &(card, summary) in &attention {
-            if summary.limited != 0
-                && (summary.unread != 0 || !self.card_goes_on_after_limit(card))
-                && claim(card)
-            {
+            if summary.limited > summary.usage_wait && claim(card) {
                 limited.push(card.id);
             }
         }
@@ -717,19 +730,6 @@ impl Cagents {
         self.card_state(card).and_then(conversation)
     }
 
-    /// Whether the daemon will continue `card`'s conversation by itself once
-    /// usage returns, so reading its limit leaves nothing for the person to do.
-    fn card_goes_on_after_limit(&self, card: &CardState) -> bool {
-        if matches!(
-            self.cards.get(&card.id),
-            Some(CardRuntime::Chat(runtime)) if runtime.goes_on_after_limit()
-        ) {
-            return true;
-        }
-        self.card_device(card.id) == crate::device::DeviceKey::Primary
-            && conversation(card).is_some_and(|session| self.daemon_continues_after_limit(session))
-    }
-
     fn project_decision_entry(
         &self,
         session: TerminalId,
@@ -750,17 +750,12 @@ impl Cagents {
             let connected = runtime.is_some_and(runtime_is_connected);
             if connected {
                 any_connected = true;
-                // Only a visible connected runtime with a resident snapshot
-                // actively receives ServerMessage::ChatChanged updates. Hidden
-                // runtimes (warm or cold) keep a frozen snapshot while relying
-                // on Wake::Activity, so they must never override or ghost-pin
-                // live activity.
-                if let Some(runtime) = runtime
-                    && runtime.is_visible()
-                    && let Some((resident, _)) = runtime
-                        .handle()
-                        .and_then(|handle| handle.resident_snapshot_with_clock())
-                {
+                // Only a chat on screen actively receives
+                // ServerMessage::ChatChanged updates. Hidden runtimes (warm or
+                // cold), and one shown again until it has read what it missed,
+                // hold a frozen snapshot while relying on Wake::Activity, so
+                // they must never override or ghost-pin live activity.
+                if let Some(resident) = runtime.and_then(Runtime::live_snapshot) {
                     any_hydrated_visible = true;
                     let replace = latest_hydrated_snapshot.as_ref().is_none_or(|existing| {
                         resident.generation > existing.generation
@@ -789,6 +784,7 @@ impl Cagents {
                 // or transport-dropped just before Wake::Disconnected runs).
                 if let Some(runtime) = runtime
                     && runtime.is_visible()
+                    && !runtime.is_behind()
                     && let Some(leading) = crate::chat::leading_request(runtime.snapshot_requests())
                 {
                     let activity = leading.wait();
@@ -1772,6 +1768,50 @@ mod tests {
         assert!(!app.decision_inbox_outdated_by(working, working_session));
     }
 
+    /// Shown again, such a chat has its page at once and holds that request
+    /// until it is told what it missed. Nobody has to answer it meanwhile, nor
+    /// where its connection ends before it is told.
+    #[test]
+    fn a_chat_answered_elsewhere_asks_for_nothing_when_it_is_shown_again() {
+        for lost in [false, true] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let (asking, target, session) = add_live_chat(&mut app, "asking");
+            show_chat(&mut app, asking, true);
+            let request = sample_request(RequestKind::Approval, "first", "Run", "cargo test");
+            publish_requests(&mut app, asking, vec![request]);
+            show_chat(&mut app, asking, false);
+            report_activity(&mut app, asking, ActivityState::Idle);
+
+            show_chat(&mut app, asking, true);
+            app.sync_decision_inbox_for(asking, session);
+            let runtime = app.chat_runtime(target).unwrap();
+            assert_eq!(runtime.snapshot_requests().len(), 1, "it is on its page");
+            assert!(!runtime.is_hydrated_live());
+            assert_eq!(app.sidebar_state.decisions().pending, 0);
+            assert_eq!(app.decision_queue().pending_count(), 0);
+
+            if lost {
+                let handle = runtime.handle().cloned().unwrap();
+                handle.disconnect_for_test();
+                let pending = pending_activity_before_disconnect(
+                    app.chat_runtime(target).unwrap(),
+                    app.sidebar_state.card_activity(asking),
+                );
+                assert_eq!(pending, None);
+                app.sync_decision_inbox_summary();
+                assert_eq!(app.sidebar_state.decisions().needs_refresh, 0);
+                continue;
+            }
+            publish_requests(&mut app, asking, Vec::new());
+            assert!(app.chat_runtime(target).unwrap().is_hydrated_live());
+            assert_eq!(app.sidebar_state.decisions().pending, 0);
+            // From here on it says so itself, ahead of its mark.
+            let request = sample_request(RequestKind::Approval, "second", "Run", "cargo run");
+            publish_requests(&mut app, asking, vec![request]);
+            assert_eq!(app.sidebar_state.decisions().pending, 1);
+        }
+    }
+
     /// A chat that waits for something other than a decision, or failed,
     /// counts by its mark, and so does its going on.
     #[test]
@@ -2592,8 +2632,8 @@ mod tests {
         assert!(app.notices.is_empty());
 
         // A read daemon usage wait that continues by itself is skipped, so it
-        // does not sit ahead of unread chats for hours; once unread it is
-        // visited and clears when read.
+        // does not sit ahead of unread chats for hours. Its unread news is
+        // looked at as any other chat's, and clears when read.
         let (usage_wait, _, usage_wait_session) = add_live_chat(&mut app, "usage-wait");
         app.limit_waits_told(vec![LimitWaitView {
             chat: usage_wait_session,
@@ -2605,30 +2645,61 @@ mod tests {
         }]);
         let wait_attention = app.sidebar_state.card_attention(usage_wait);
         assert_eq!(wait_attention.unread, 0);
-        assert_eq!(wait_attention.limited, 1);
+        assert_eq!(
+            wait_attention.state(),
+            Some(crate::sidebar::AttentionState::UsageWait)
+        );
+        assert!(!wait_attention.needs_attention());
         assert_eq!(app.agents_to_look_at().limited, [limited]);
         assert_eq!(app.agents_to_look_at().stop_count(), 1);
 
-        // A read pane whose runtime says it goes on by itself is skipped too.
-        let (pane_wait, _, _) = add_live_chat(&mut app, "pane-wait");
+        // So is one whose provider still reports the limit.
+        let (pane_wait, _, pane_wait_session) = add_live_chat(&mut app, "pane-wait");
         app.sidebar_state.set_card_activity(
             pane_wait,
             crate::agent::Activity::new(Provider::Claude, ActivityState::Idle),
         );
         app.sidebar_state.set_card_limited(pane_wait, true);
-        if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&pane_wait) {
-            runtime.wait_for_usage_for_test(super::super::chat_ui::limit_wait::SaidOut::Own);
-        }
+        let wait_as = |app: &mut Cagents, state| {
+            app.limit_wait_told(
+                pane_wait_session,
+                Some(LimitWaitView {
+                    chat: pane_wait_session,
+                    state,
+                    until_ms: None,
+                    back: false,
+                    own: true,
+                    account: None,
+                }),
+            );
+        };
+        wait_as(&mut app, LimitWaitState::Waiting);
+        assert_eq!(app.agents_to_look_at().limited, [limited]);
+        // Turned off and on again while it waits, its mark follows.
+        wait_as(&mut app, LimitWaitState::Ended);
+        assert_eq!(app.agents_to_look_at().limited, [limited, pane_wait]);
+        assert!(
+            app.sidebar_state
+                .card_attention(pane_wait)
+                .needs_attention()
+        );
+        wait_as(&mut app, LimitWaitState::Waiting);
+        assert!(
+            !app.sidebar_state
+                .card_attention(pane_wait)
+                .needs_attention()
+        );
         assert_eq!(app.agents_to_look_at().limited, [limited]);
         assert_eq!(app.agents_to_look_at().stop_count(), 1);
 
         // An unread daemon-waiting chat is visited until read.
         app.sidebar_state.observe_card_update(usage_wait);
-        assert_eq!(app.agents_to_look_at().limited, [limited, usage_wait]);
+        assert_eq!(app.agents_to_look_at().limited, [limited]);
+        assert_eq!(app.agents_to_look_at().unread, [usage_wait]);
         drop(app.focus_workspace_card(idle));
         assert_eq!(walk(&mut app, Way::Next), limited);
         assert_eq!(walk(&mut app, Way::Next), usage_wait);
-        assert_eq!(app.agents_to_look_at().limited, [limited]);
+        assert_eq!(app.agents_to_look_at().stop_count(), 1);
 
         // A read chat whose limit wait ended or is unsure needs the person to
         // act, so it stays in the walk.

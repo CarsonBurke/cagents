@@ -1982,6 +1982,10 @@ fn folding_heading(
     }
 }
 
+/// Opens the row's own channel, pane or worktree. A channel's or pane's row, like
+/// a bot's, does so as the mouse is pressed. Waiting for the release would cost
+/// a click about a tenth of a second, and a tap on a touchpad nearly two tenths.
+/// A worktree's does wait, as its first opening makes a channel, which stays.
 pub(super) fn row_open(current: navigation::Current<'_>) -> SidebarAction {
     SidebarAction::ActivateRow(navigation::Activation::open(current))
 }
@@ -3845,6 +3849,8 @@ pub enum WorkspaceMark<'a> {
     /// A channel, or `None` for one no longer in the model, which keeps the
     /// plain channel glyph.
     Channel(Option<&'a SidebarChannel>),
+    /// A bot, by its name.
+    Bot(&'a str),
 }
 
 /// The glyph the expanded sidebar leads a workspace's row with, in its
@@ -3857,6 +3863,7 @@ pub fn workspace_mark<Message: 'static>(
     ink: RowInk,
 ) -> Element<'static, Message> {
     let glyph = match mark {
+        WorkspaceMark::Bot(name) => super::bots::bot_chip(name, f32::from(ROW_ICON_SIZE), false),
         WorkspaceMark::Project(project) => {
             crate::ui_controls::project_icon(project.avatar.as_ref(), ROW_ICON_SIZE)
         }
@@ -4551,7 +4558,8 @@ pub(super) fn channel_view(
         .on_press_maybe(gated(
             row_open(navigation::Current::Channel(project, channel)),
             inert,
-        ));
+        ))
+        .acts_on_press(true);
     let controls = failed_deletion_controls(
         deletion,
         &channel.title,
@@ -4816,7 +4824,8 @@ pub(super) fn card_view(
         .on_press_maybe(gated(
             row_open(navigation::Current::Card(project, card)),
             modal_open,
-        ));
+        ))
+        .acts_on_press(true);
     RowInteraction::selectable(
         grid.mount(card_context_controls(
             row_tooltip(
@@ -5164,7 +5173,8 @@ fn in_progress_row(
         .control(content, selected)
         .id(id)
         .name(format!("Open {kind} {title} in {place}, {news}"))
-        .on_press_maybe(action.and_then(|action| gated(action, modal_open)));
+        .on_press_maybe(action.and_then(|action| gated(action, modal_open)))
+        .acts_on_press(true);
     let mut tip = tip_header;
     if let Some(members) = members_tip {
         tip.push('\n');

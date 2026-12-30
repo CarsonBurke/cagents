@@ -2954,6 +2954,10 @@ fn a_hidden_checkout_stays_hidden_when_current_and_its_pane_or_project_says_so()
         header_selection(entry, &state, state.drawn_selection()),
         Some(SidebarSelection::Project(project))
     );
+    // Among the bots, one of their rows does.
+    state.set_among_bots(true);
+    assert_eq!(state.drawn_selection(), None);
+    state.set_among_bots(false);
     state.follow_card(Some(unread));
     assert!(
         entry
@@ -11187,6 +11191,18 @@ impl Sidebar {
         (buttons, image)
     }
 
+    /// The middle of the row or control whose accessible name starts with
+    /// `name`.
+    fn middle_of(&mut self, name: &str) -> cosmic::iced::Point {
+        let (listed, _) = self.attention_frame();
+        let Some((_, [left, top, right, bottom])) =
+            listed.iter().find(|(label, _)| label.starts_with(name))
+        else {
+            panic!("{name:?} is not listed: {listed:?}");
+        };
+        cosmic::iced::Point::new((left + right) as f32 / 2.0, (top + bottom) as f32 / 2.0)
+    }
+
     fn feed(
         &mut self,
         events: &[cosmic::iced::Event],
@@ -11521,6 +11537,214 @@ fn a_channel_row_offers_deleting_the_channel_it_shows() {
         selected,
         Some(&vec![SidebarAction::DeleteChannel { channel_id }]),
         "Delete must target the channel without opening a row underneath: {attempted:?}",
+    );
+}
+
+fn left_button(pressed: bool) -> cosmic::iced::Event {
+    use cosmic::iced::{Event, advanced::mouse};
+    Event::Mouse(if pressed {
+        mouse::Event::ButtonPressed(mouse::Button::Left)
+    } else {
+        mouse::Event::ButtonReleased(mouse::Button::Left)
+    })
+}
+
+/// The rows `actions` open, which may ask for nothing else.
+fn opened(actions: Vec<SidebarAction>) -> Vec<SelectionRow> {
+    actions
+        .into_iter()
+        .map(|action| match action {
+            SidebarAction::ActivateRow(activation) => activation.row(),
+            other => panic!("not an opened row: {other:?}"),
+        })
+        .collect()
+}
+
+/// A channel's or a pane's row, wherever the list draws it, opens as the button
+/// goes down on it. Letting go says nothing more, on the row or away from it.
+#[test]
+fn a_channel_or_a_pane_opens_as_its_row_is_pressed() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let channel = ChannelId::from_uuid(Uuid::from_u128(80));
+    let working = CardId::from_uuid(Uuid::from_u128(81));
+    let waiting = CardId::from_uuid(Uuid::from_u128(82));
+    let mut projects = Sidebar::with_channel(channel);
+
+    // Its Working section stands for channels and panes with rows of its own.
+    let mut attention = Sidebar::roomy();
+    let mut entry = project();
+    entry.channels.push(
+        SidebarChannel::new(
+            channel,
+            "Investigate".into(),
+            false,
+            Some(ActivityState::Working),
+            false,
+            1,
+            true,
+            1,
+        )
+        .with_attention(AttentionSummary::card(
+            Some(ActivityState::Working),
+            false,
+            None,
+        )),
+    );
+    let main = entry.worktrees[0].clone();
+    *attention.model.projects = vec![entry];
+    let durable = pane_workspace(&[(working, &main.path), (waiting, &main.path)]);
+    attention
+        .state
+        .apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    for (card, state) in [
+        (working, ActivityState::Working),
+        (waiting, ActivityState::Waiting),
+    ] {
+        attention.state.set_agent_activity(
+            card,
+            project_id(1),
+            main.id,
+            Activity::new(Provider::Codex, state),
+        );
+    }
+    refresh_attention(&mut attention.state, &mut attention.model, &durable);
+
+    let channel = SelectionRow::Channel(channel);
+    let expect = |sidebar: &mut Sidebar, name: &str, row: SelectionRow| {
+        let at = sidebar.middle_of(name);
+        for let_go in [at, cosmic::iced::Point::new(at.x, -40.0)] {
+            assert_eq!(
+                opened(sidebar.feed(&[left_button(true)], at)),
+                [row],
+                "{name}"
+            );
+            assert_eq!(sidebar.feed(&[left_button(false)], let_go), [], "{name}");
+        }
+    };
+    expect(&mut projects, "Open channel Investigate login", channel);
+    for (name, row) in [
+        ("Open pane Agent in main, ", SelectionRow::Card(waiting)),
+        ("Open channel Investigate in Cagents, ", channel),
+        (
+            "Open pane Agent in Cagents › main, ",
+            SelectionRow::Card(working),
+        ),
+    ] {
+        expect(&mut attention, name, row);
+    }
+}
+
+/// Opening a worktree for the first time makes a channel, which stays, and a
+/// project's heading folds what a drag may be about to pick up, so both wait
+/// until the button is let go and can be let off by moving away.
+#[test]
+fn a_worktree_or_a_project_waits_for_the_release() {
+    let mut sidebar = Sidebar::roomy();
+    let project = sidebar.model.projects[0].id;
+    let worktree = sidebar.model.projects[0].worktrees[0].id;
+    for (name, row) in [
+        (
+            "Open worktree branch-2, ",
+            SelectionRow::Worktree(project, worktree),
+        ),
+        ("Project Cagents", SelectionRow::Project(project)),
+    ] {
+        let at = sidebar.middle_of(name);
+        assert_eq!(sidebar.feed(&[left_button(true)], at), [], "{name}");
+        let away = cosmic::iced::Point::new(at.x, -40.0);
+        assert_eq!(sidebar.feed(&[left_button(false)], away), [], "{name}");
+        assert_eq!(sidebar.feed(&[left_button(true)], at), [], "{name}");
+        assert_eq!(
+            opened(sidebar.feed(&[left_button(false)], at)),
+            [row],
+            "{name}"
+        );
+    }
+}
+
+/// With Ctrl or Shift held, a press selects the row and opens nothing.
+#[test]
+fn a_press_that_selects_a_row_does_not_open_it() {
+    use cosmic::iced::{Event, keyboard};
+    let channel = ChannelId::from_uuid(Uuid::from_u128(80));
+    let mut sidebar = Sidebar::with_channel(channel);
+    let at = sidebar.middle_of("Open channel Investigate login");
+    for (modifiers, intent) in [
+        (keyboard::Modifiers::COMMAND, SelectionIntent::Toggle),
+        (
+            keyboard::Modifiers::SHIFT,
+            SelectionIntent::Range { extend: false },
+        ),
+    ] {
+        let held = Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers));
+        let row = SelectionRow::Channel(channel);
+        assert_eq!(
+            sidebar.feed(&[held, left_button(true)], at),
+            [SidebarAction::SelectRows { row, intent }]
+        );
+        assert_eq!(sidebar.feed(&[left_button(false)], at), []);
+    }
+}
+
+/// A channel opens as it is picked up, as a tab does in a browser, and is then
+/// moved. Nothing opens where it is dropped.
+#[test]
+fn a_dragged_channel_opens_and_moves() {
+    use cosmic::iced::{Event, Vector, advanced::mouse};
+    let [first, second] = [90, 91].map(|id| ChannelId::from_uuid(Uuid::from_u128(id)));
+    let mut sidebar = Sidebar::with_channel(first);
+    sidebar.model.projects[0].channels.push(SidebarChannel::new(
+        second,
+        "Review login".into(),
+        false,
+        None,
+        false,
+        1,
+        true,
+        1,
+    ));
+    let from = sidebar.middle_of("Open channel Investigate login");
+    let to = sidebar.middle_of("Open channel Review login") + Vector::new(0.0, 8.0);
+    assert_eq!(
+        opened(sidebar.feed(&[left_button(true)], from)),
+        [SelectionRow::Channel(first)]
+    );
+    let moved = Event::Mouse(mouse::Event::CursorMoved { position: to });
+    assert_eq!(sidebar.feed(&[moved], to), [SidebarAction::ListHover(true)]);
+    let dropped = sidebar.feed(&[left_button(false)], to);
+    assert!(
+        matches!(
+            dropped.as_slice(),
+            [SidebarAction::ReorderMember { source, before, .. }]
+                if *source == SelectionRow::Channel(first)
+                    && *before != Some(SelectionRow::Channel(second))
+        ),
+        "{dropped:?}"
+    );
+}
+
+/// A finger that goes down on a row may be about to scroll the list, so it opens
+/// the row as it lifts.
+#[test]
+fn a_finger_opens_a_channel_as_it_lifts() {
+    use cosmic::iced::{Event, touch};
+    let channel = ChannelId::from_uuid(Uuid::from_u128(92));
+    let mut sidebar = Sidebar::with_channel(channel);
+    let position = sidebar.middle_of("Open channel Investigate login");
+    let id = touch::Finger(1);
+    assert_eq!(
+        sidebar.feed(
+            &[Event::Touch(touch::Event::FingerPressed { id, position })],
+            position
+        ),
+        []
+    );
+    assert_eq!(
+        opened(sidebar.feed(
+            &[Event::Touch(touch::Event::FingerLifted { id, position })],
+            position
+        )),
+        [SelectionRow::Channel(channel)]
     );
 }
 
@@ -15051,6 +15275,40 @@ fn rows_that_fold_say_whether_they_are_open() {
         path: repo_path("src"),
     });
     assert_eq!(files(&state), Some(true));
+}
+
+/// What concerns every bot has no row, so the heading says where one is, as it
+/// does for a bot whose row is folded away.
+#[test]
+fn the_bots_heading_marks_a_place_that_has_no_row() {
+    let marked = |bots: Vec<SidebarBot>, folded: bool, among: bool, mode: SidebarMode| {
+        let mut model = SidebarModel::ready(mode, vec![project()]);
+        model.set_bots(bots);
+        let mut state = SidebarState::default();
+        state.nav.bots_collapsed = folded;
+        state.set_among_bots(among);
+        accessible_buttons(view(&model, &state, mode, DEFAULT_EXPANDED_WIDTH, false))
+            .iter()
+            .filter(|node| node.is_selected() == Some(true))
+            .filter_map(|node| node.label().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let bot = |selected| SidebarBot {
+        id: uuid::Uuid::from_u128(20),
+        name: "WhatsApp".into(),
+        pinned: true,
+        enabled: true,
+        selected,
+        ..Default::default()
+    };
+    for mode in [SidebarMode::Expanded, SidebarMode::Compact] {
+        assert_eq!(marked(vec![bot(false)], false, true, mode), ["Bots"]);
+        assert!(marked(vec![bot(false)], false, false, mode).is_empty());
+        let row = marked(vec![bot(true)], false, true, mode);
+        assert!(row.len() == 1 && row[0] != "Bots", "{row:?}");
+    }
+    let folded = marked(vec![bot(true)], true, true, SidebarMode::Expanded);
+    assert_eq!(folded, ["Bots"]);
 }
 
 /// The row on screen is drawn as selected, and says that it is.
@@ -24653,6 +24911,83 @@ fn member_drag_scrolls_only_toward_the_lists_own_edges() {
     );
 }
 
+/// Opening a row as it is pressed can shorten the list, such as when the channel
+/// left behind was empty and goes, and a list at its end then scrolls beneath the
+/// held button. A hand that stays still has picked nothing up by that.
+#[test]
+fn a_list_that_scrolls_under_a_held_button_starts_no_drag() {
+    use cosmic::iced::{
+        Event, Point, Rectangle, Vector,
+        advanced::{Shell, clipboard},
+        mouse,
+    };
+    let renderer = headless_renderer();
+    let rows: Vec<_> = (0..4)
+        .map(|_| SelectionRow::Channel(ChannelId::new()))
+        .collect();
+    let row = PROJECT_HEADER_HEIGHT;
+    let mut element = RowInteraction::members(
+        widget::column::with_children(rows.iter().map(|_| {
+            button::custom(design::body("Channel"))
+                .width(240)
+                .height(row)
+                .on_press(SidebarAction::OpenRepositoryPicker)
+                .acts_on_press(true)
+                .into()
+        }))
+        .into(),
+        project_id(1),
+        rows.clone(),
+        Vec::new(),
+        true,
+    );
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(240.0, 1024.0)),
+    );
+    // `at` is where the pointer is in the window, whose list starts at its top
+    // and is scrolled by `offset`.
+    let mut dispatch = |event: Event, at: Point, offset: f32| {
+        let scrolled = Vector::new(0.0, offset);
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node).with_virtual_offset(scrolled),
+            mouse::Cursor::Available(at + scrolled),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &Rectangle::new(Point::ORIGIN + scrolled, Size::new(240.0, 2.0 * row)),
+        );
+        messages
+    };
+    let moved = |position| Event::Mouse(mouse::Event::CursorMoved { position });
+    let held = Point::new(100.0, 1.5 * row);
+    let still = Point::new(101.0, 1.5 * row);
+    assert_eq!(
+        dispatch(left_button(true), held, 2.0 * row),
+        [SidebarAction::OpenRepositoryPicker]
+    );
+    assert_eq!(dispatch(moved(still), still, row), []);
+    assert_eq!(dispatch(left_button(false), still, row), []);
+
+    // Moving the hand still picks the row up, scrolled or not.
+    let away = Point::new(100.0, 0.1 * row);
+    dispatch(left_button(true), held, row);
+    assert_eq!(dispatch(moved(away), away, row), []);
+    assert_eq!(
+        dispatch(left_button(false), away, row),
+        [SidebarAction::ReorderMember {
+            project: project_id(1),
+            source: rows[2],
+            before: Some(rows[1]),
+        }]
+    );
+}
+
 /// The main checkout stands for a Git project, the folder for a folder.
 #[test]
 fn a_project_is_named_by_its_main_checkout_or_its_folder() {
@@ -25939,6 +26274,53 @@ fn a_paused_bot_is_marked_only_for_what_there_is_to_see() {
     assert_eq!(news(&bot), Some(News::Agent(AttentionState::Waiting)));
 }
 
+/// A chat in a bot's place marks its row as a chat's own is marked: work under
+/// way comes before what is new, and its name says either.
+#[test]
+fn a_bots_row_marks_a_chat_nobody_has_read() {
+    use crate::bot::End;
+    use rail::News;
+    let mut bot = SidebarBot {
+        id: uuid::Uuid::from_u128(32),
+        name: "Triage".into(),
+        pinned: true,
+        enabled: true,
+        facts: "~/project · Finished".into(),
+        unread: true,
+        ..SidebarBot::default()
+    };
+    let row = |bot: &SidebarBot| {
+        let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+        model.set_bots(vec![bot.clone()]);
+        let names = accessible_names(
+            &headless_renderer(),
+            view(
+                &model,
+                &SidebarState::default(),
+                SidebarMode::Expanded,
+                DEFAULT_EXPANDED_WIDTH,
+                false,
+            ),
+        );
+        let name = names.into_iter().find(|name| name.starts_with("Triage"));
+        (bots::bot_rail_badges(bot).news, name.unwrap())
+    };
+    let named = |rest: &str| format!("Triage · ~/project · Finished{rest}");
+    assert_eq!(row(&bot), (Some(News::Unread), named(" · Unread")));
+    assert!(!bot.needs_attention());
+    bot.working = true;
+    assert_eq!(row(&bot), (None, named(" · Running")));
+    bot.end = Some(End::WaitsForInput);
+    bot.working = false;
+    assert_eq!(
+        row(&bot),
+        (
+            Some(News::Agent(AttentionState::Waiting)),
+            named(" · Waiting for input")
+        )
+    );
+}
+
 /// Each row says what its bot needs, so the heading does only while they are
 /// folded away or may be scrolled out of sight, with the most pressing one's
 /// own mark, or where a notice tells of more.
@@ -26337,6 +26719,20 @@ fn a_failed_read_is_said_beside_the_bots_loaded_before() {
         matches!(sent.as_slice(), [SidebarAction::Bots(BotsAction::More)]),
         "{sent:?}"
     );
+
+    // One Retry is for both.
+    let (model, state) = bot_mode(
+        vec![paused_bot()],
+        BotList {
+            failure: Some("No daemon".into()),
+            more: true,
+            more_failure: Some("No daemon".into()),
+            ..list()
+        },
+    );
+    let texts = bot_mode_texts(&model, &state);
+    assert_eq!(texts.iter().filter(|text| *text == "Retry").count(), 1);
+    assert!(!texts.iter().any(|text| text == "Load more"), "{texts:?}");
 }
 
 #[test]
@@ -26501,6 +26897,38 @@ fn enter_in_the_bot_filter_adds_only_a_built_in_that_is_offered() {
         let adds = matches!(sent.as_slice(), [SidebarAction::AddBuiltinBot(_)]);
         assert_eq!(adds, !more && takes_builtins, "{sent:?}");
     }
+}
+
+#[test]
+fn enter_in_the_bot_filter_opens_the_first_one_listed() {
+    use cosmic::iced::keyboard::key::Named::Enter;
+    let request = BotRequest {
+        id: uuid::Uuid::new_v4(),
+        name: "Weekly summary".into(),
+        place: "project".into(),
+    };
+    let id = request.id;
+    let (model, mut state) = bot_mode(
+        vec![paused_bot()],
+        BotList {
+            loaded: true,
+            requests: vec![request],
+            ..BotList::default()
+        },
+    );
+    state.apply(&SidebarAction::Bots(BotsAction::ToggleSearch));
+    state.apply(&SidebarAction::BotSearchChanged("weekly".into()));
+    let sent = bot_filter_key(&model, &state, false, Enter);
+    assert!(
+        matches!(sent.as_slice(), [SidebarAction::Bots(BotsAction::Review(first))] if *first == id),
+        "{sent:?}"
+    );
+    state.apply(&SidebarAction::BotSearchChanged("digest".into()));
+    let sent = bot_filter_key(&model, &state, false, Enter);
+    assert!(
+        matches!(sent.as_slice(), [SidebarAction::OpenBot(_)]),
+        "{sent:?}"
+    );
 }
 
 #[test]
@@ -26671,7 +27099,10 @@ fn a_press_stays_with_its_bot_and_paused_is_a_button_of_its_own() {
     // The other bot now stands where the press began.
     crate::interaction::outwait_double_click();
     let sent = bot_mode_presses([(&both, "Issue triage"), (&one, "Test runner")], &state);
-    assert!(sent.is_empty(), "{sent:?}");
+    assert!(
+        matches!(sent.as_slice(), [SidebarAction::OpenBot(id)] if *id == first[0].id),
+        "{sent:?}"
+    );
 
     // The first press of a double click opens what a bot is marked for, and
     // with that seen, the second would open its chat instead.
@@ -26699,6 +27130,43 @@ fn a_press_stays_with_its_bot_and_paused_is_a_button_of_its_own() {
         ),
         "{sent:?}"
     );
+}
+
+/// A bot or a page of all bots opens as its row is pressed, as a channel does,
+/// wherever the button is let go.
+#[test]
+fn bot_mode_opens_what_its_rows_are_pressed_for() {
+    let bot = SidebarBot {
+        id: uuid::Uuid::from_u128(41),
+        name: "Issue triage".into(),
+        enabled: true,
+        ..SidebarBot::default()
+    };
+    let (model, state) = bot_mode(
+        vec![bot.clone()],
+        BotList {
+            loaded: true,
+            ..BotList::default()
+        },
+    );
+    for (row, opens) in [
+        ("Issue triage", SidebarAction::OpenBot(bot.id)),
+        (
+            "Run history",
+            SidebarAction::Bots(BotsAction::Open(BotsPage::History)),
+        ),
+        (
+            "Commands",
+            SidebarAction::Bots(BotsAction::Open(BotsPage::Commands)),
+        ),
+    ] {
+        crate::interaction::outwait_double_click();
+        assert_eq!(
+            bot_mode_presses([(&model, row), (&model, "Import bots")], &state),
+            [opens],
+            "{row}"
+        );
+    }
 }
 
 /// Which checkouts have a row, and so are read, in each way a project can be

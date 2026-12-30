@@ -445,10 +445,12 @@ impl Codex {
         if self.is_child {
             return;
         }
+        self.follow_ahead(step);
         let next = self
             .mode_on_the_way()
             .or_else(|| self.settling.as_ref()?.reported.as_deref())
-            .filter(|mode| self.permission_mode.as_deref() != Some(*mode))
+            .or(self.permission_mode.as_deref())
+            .filter(|mode| self.mode_shown() != Some(*mode))
             .map(str::to_owned);
         if next != self.next_mode_told {
             self.next_mode_told.clone_from(&next);
@@ -473,6 +475,13 @@ impl Codex {
         let mut step = Step::default();
         if let Some(mode) = self.settling.take().and_then(|settling| settling.reported) {
             self.report_permission_mode(Some(mode), &mut step);
+        }
+        let shown = self.mode_shown().map(str::to_owned);
+        self.ahead = None;
+        self.given.clear();
+        if shown != self.permission_mode {
+            step.events
+                .push(Event::PermissionMode(self.permission_mode.clone()));
         }
         if self.next_mode_told.take().is_some() {
             step.events.push(Event::NextPermissionMode(None));

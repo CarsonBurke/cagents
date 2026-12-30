@@ -153,7 +153,8 @@ impl Runtime {
     }
 
     /// The conversation's own transcript goes out of the reader's sight, with
-    /// the chat or behind a subagent's.
+    /// the chat or behind a subagent's, or comes into it as it was a while
+    /// ago.
     pub(super) fn look_away(&self) {
         if let Some(last) = self.snapshot.items.last() {
             self.scroll_memory.look_away(Some(scroll::Seen {
@@ -195,6 +196,8 @@ impl Runtime {
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
         if changed && visible {
             self.forget_heard_limit();
+            // An open viewer reads its picture again.
+            self.read_pictures = self.image_viewer.is_some();
         }
         if !visible {
             self.drop_kept_place();
@@ -207,8 +210,11 @@ impl Runtime {
             }
         }
         let rewarmed = visible && self.warm.take().is_some();
-        if !visible && changed && self.warm.is_none() && self.keeps_warm() {
-            self.warm = Some(warm::stamp());
+        if !visible && changed {
+            self.held_since = Some(warm::stamp());
+            if self.warm.is_none() && self.keeps_warm() {
+                self.warm = Some(warm::stamp());
+            }
         }
         images::sync(self);
         let result = self.present();
@@ -218,6 +224,13 @@ impl Runtime {
                 // Times read while it was hidden may have moved on.
                 self.relabel_times(&crate::ui_controls::Calendar::now());
                 pass = self.refresh_transcript();
+                // One attached out of sight went on where nobody was reading
+                // too. What it held is the first they see of it.
+                if self.selected_subagent.is_none()
+                    && self.reader().is_some_and(|handle| handle.is_behind())
+                {
+                    self.look_away();
+                }
                 if self.presentation_evicted
                     && (self.snapshot.error.is_some() || self.error.is_some())
                 {
@@ -238,6 +251,9 @@ impl Runtime {
                 let snapshot = self.snapshot.clone();
                 drop(self.prepare_transcript_cache(&snapshot));
             }
+            if changed {
+                self.settle_opening();
+            }
         } else if result.is_err() {
             // The client could not be told to keep the body, so this chat is
             // not warm whatever it was before.
@@ -249,17 +265,27 @@ impl Runtime {
         result
     }
 
-    /// Take in what the agent reports to be doing: the body of a hidden chat
-    /// is held while it waits on the person, and read when it stops to.
-    pub(in crate::app) fn follow_waiting(&mut self, state: crate::agent::ActivityState) {
-        if !state.waits_on_user() {
-            self.stop_waiting();
+    /// Show or hide a chat that was just attached, whose agent reports to be in
+    /// `state`. A hidden one holds the messages that came with its connection.
+    pub(in crate::app) fn show_attached(&mut self, visible: bool, state: ActivityState) {
+        self.held_since = Some(warm::stamp());
+        self.followed = ActivityState::Unknown;
+        self.show(visible);
+        // It may have gone on since it was attached.
+        self.follow_activity(state);
+    }
+
+    /// Take in what the agent reports to be doing. One that comes to rest,
+    /// finished or held up until the person answers it, is likely to be opened
+    /// next: a hidden chat's messages are then read once, and held as if it
+    /// had been left just now.
+    pub(in crate::app) fn follow_activity(&mut self, state: ActivityState) {
+        let changed = std::mem::replace(&mut self.followed, state) != state;
+        let rests = state.waits_on_user() || state.at_rest();
+        if !changed || !rests || self.is_visible() {
             return;
         }
-        self.awaits_answer.get_or_insert_with(warm::stamp);
-        if self.visible.load(Ordering::Relaxed) {
-            return;
-        }
+        self.held_since = Some(warm::stamp());
         if let Err(error) = self.present() {
             self.error = Some(error);
         } else if let Some(handle) = self.handle() {
@@ -268,30 +294,23 @@ impl Runtime {
         }
     }
 
-    /// Take in what a newer snapshot says of that. For a hidden chat it only
-    /// ends the wait, as each begins with a report of its own: one released
-    /// for [`warm::WAITING`] newer ones is not held and read again for
-    /// whatever else it publishes.
-    pub(in crate::app) fn follow_snapshot(&mut self, state: crate::agent::ActivityState) {
-        if self.visible.load(Ordering::Relaxed) || !state.waits_on_user() {
-            self.follow_waiting(state);
-        }
-    }
-
-    /// Hold the chat's body no longer than any other's.
-    pub(in crate::app) fn stop_waiting(&mut self) {
-        if self.awaits_answer.take().is_some()
-            && !self.visible.load(Ordering::Relaxed)
+    /// Hold a hidden chat's messages no longer, until it is left or its agent
+    /// comes to rest again.
+    pub(in crate::app) fn stop_holding(&mut self) {
+        if self.held_since.take().is_some()
+            && !self.is_visible()
             && let Err(error) = self.present()
         {
             self.error = Some(error);
         }
     }
 
-    /// Since when this hidden chat has been waiting on the person, while its
-    /// body is held for that alone.
-    pub(in crate::app) fn waiting_stamp(&self) -> Option<u64> {
-        self.awaits_answer.filter(|_| !self.presents())
+    /// Since when this chat's messages are held, and their size, while nothing
+    /// else keeps them.
+    pub(in crate::app) fn held(&self) -> Option<(u64, usize)> {
+        let since = self.held_since.filter(|_| !self.presents())?;
+        let bytes = self.reader().map_or(0, |handle| handle.body_bytes());
+        Some((since, bytes))
     }
 
     /// Whether something here acts on the chat's metadata while it is hidden.
@@ -386,6 +405,14 @@ impl Runtime {
         self.visible.load(Ordering::Relaxed) || self.warm.is_some()
     }
 
+    /// Whether the widgets of this chat's pane stay while the strip doesn't
+    /// show it. They are costly to build, and go when the chat goes cold. Those
+    /// of a chat with pictures go at once: they would hold on to the pixels
+    /// that hiding it gives back.
+    pub(in crate::app) fn keeps_pane(&self) -> bool {
+        self.presents() && !self.read_pictures
+    }
+
     /// Whether hiding this chat may keep its disposable presentation. A
     /// frozen source owns its one projected window; other chats also need
     /// their client to retain the body they can refresh.
@@ -398,11 +425,12 @@ impl Runtime {
             && self.warm_bytes() <= warm::CHAT_BYTES
     }
 
-    /// The heap this chat holds while warm: its transcript, and what was
-    /// prepared from it, with parsed documents estimated from their size
-    /// (see [`warm::NODE_BYTES`]). Constant work per item.
+    /// The heap this chat holds while warm: its widgets, its transcript, and
+    /// what was prepared from it, with parsed documents estimated from their
+    /// size (see [`warm::NODE_BYTES`]). Constant work per item.
     pub(in crate::app) fn warm_bytes(&self) -> usize {
-        self.snapshot.transcript_bytes()
+        warm::WIDGET_BYTES
+            + self.snapshot.transcript_bytes()
             + self
                 .cache
                 .values()
@@ -421,8 +449,9 @@ impl Runtime {
         self.warm
     }
 
-    /// Release a warm hidden chat's disposable presentation. A frozen source
-    /// keeps its one projected window after cooling; its actor cannot reload it.
+    /// Release a warm hidden chat's disposable presentation. Its connection may
+    /// go on holding the messages; see [`Self::held`]. A frozen source keeps
+    /// its one projected window after cooling; its actor cannot reload it.
     /// A visible or cold chat is unchanged.
     pub(in crate::app) fn cool(&mut self) {
         if self.warm.take().is_none() || self.visible.load(Ordering::Relaxed) {
@@ -509,6 +538,7 @@ impl Runtime {
         self.presentation_revision = self.presentation_revision.wrapping_add(1);
         self.find_navigation.changed_document();
         self.presentation_evicted = true;
+        self.evictions += 1;
         // An open viewer keeps only the image it shows.
         images::sync_viewer(self);
     }
@@ -574,15 +604,13 @@ impl Runtime {
     /// releases its raw body even if the reader died before its UI wake. Ordinary
     /// closed cards keep the client's final body as their cold readable fallback.
     ///
-    /// A warm hidden chat keeps its body without reading further: what it
-    /// missed arrives as one change, or nothing, when it is shown again.
-    ///
-    /// A hidden chat whose agent waits on the person keeps its body the same
-    /// way, so opening it to answer waits for nothing; see
-    /// [`Self::follow_waiting`].
+    /// A hidden chat, warm or not, keeps its body without reading further:
+    /// it shows at once when it is opened, and what it missed arrives as one
+    /// change, or nothing. Only one that others have taken the room from
+    /// gives it up; see [`Self::held`].
     pub(in crate::app) fn present(&self) -> Result<(), String> {
         let frozen = self.retains_source_body();
-        let retain_body = !frozen && (self.presents() || self.awaits_answer.is_some());
+        let retain_body = !frozen && (self.presents() || self.held_since.is_some());
         let interested =
             !frozen && (self.visible.load(Ordering::Relaxed) || self.sends_while_hidden());
         match self.reader() {

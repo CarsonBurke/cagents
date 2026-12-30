@@ -950,6 +950,10 @@ impl<Message: 'static> overlay::Overlay<Message, Theme, Renderer> for Watched<'_
     fn index(&self) -> f32 {
         self.content.as_overlay().index()
     }
+
+    fn is_passing(&self) -> bool {
+        self.content.as_overlay().is_passing()
+    }
 }
 
 #[cfg(test)]

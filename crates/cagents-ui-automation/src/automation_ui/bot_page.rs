@@ -207,6 +207,18 @@ impl State {
         facts
     }
 
+    /// The facts as they stand beside the bot's chat, where the folder of one
+    /// without a project says nothing: it is the bot's own.
+    pub fn facts_in_brief(&self, automation: &Automation) -> Vec<Fact> {
+        let mut facts = self.facts(automation);
+        if automation.definition.bot.project_agnostic {
+            for fact in facts.iter_mut().filter(|fact| fact.name == "Project") {
+                fact.detail.clear();
+            }
+        }
+        facts
+    }
+
     /// Where its runs work. Whose events start them is said of each trigger.
     fn place_fact(&self, definition: &Definition) -> Option<Fact> {
         let target = &definition.agent.target;

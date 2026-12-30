@@ -1410,6 +1410,14 @@ impl OwedModes {
         state.chosen.get(conversation).is_some_and(|mode| !is(mode))
     }
 
+    /// The mode a process of `conversation` had that counts as chosen.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn confirmed(&self, conversation: &str) -> Option<String> {
+        let state = self.state();
+        let confirmed = state.confirmed.get(conversation)?;
+        Some(confirmed.mode.clone())
+    }
+
     /// Whether the mode kept for `conversation` can be
     /// [older](Owed::is_from_before) than the one its process has.
     pub(super) fn is_from_before(&self, conversation: &str) -> bool {

@@ -201,6 +201,16 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:workspace_history"),
         &state.workspace_history,
     )?;
+    set_json_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:bot_pages"),
+        &state.bot_pages,
+    )?;
+    set_json_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:bot_runs"),
+        &state.bot_runs,
+    )?;
     // Written by one release only; nothing reads it any more.
     transaction
         .prepare_cached("DELETE FROM metadata WHERE key = ?1")?

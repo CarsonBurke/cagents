@@ -154,6 +154,19 @@ pub(in crate::app) fn reading_offset_for_test(app: &Cagents, card: CardId) -> f3
     }
 }
 
+/// The command with which the chat `card` asked its daemon to hold the page
+/// it reads or to follow the conversation's end again, and whether it is the
+/// latter.
+#[cfg(all(test, feature = "measurements"))]
+pub(in crate::app) fn page_command_for_test(app: &Cagents, card: CardId) -> Option<(u64, bool)> {
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        return None;
+    };
+    let command = runtime.commands.in_flight()?;
+    let follows = command.page == Some(view::Page::Latest);
+    (follows || command.seeks()).then_some((command.id, follows))
+}
+
 /// What the composer of the chat `card` holds.
 #[cfg(all(test, feature = "measurements"))]
 pub(in crate::app) fn draft_for_test(app: &Cagents, card: CardId) -> String {
@@ -332,7 +345,7 @@ pub(in crate::app) fn show_chat_snapshot_for_test(
     runtime
         .handle()
         .expect("a chat snapshot is shown on a live conversation")
-        .replace_snapshot_for_test(snapshot);
+        .publish_snapshot_for_test(snapshot);
     runtime.show(true);
     preparation::drain_fixture(runtime);
     assert_eq!(

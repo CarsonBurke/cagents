@@ -6736,7 +6736,21 @@ fn stopped_automation_history_accepts_project_agnostic_bot_without_pane() {
     let _ = finish_run(&mut registry, &accepted.run, 210);
     registry.stop_agent_process(&bound, 220).unwrap();
 
-    assert!(registry.stopped_automation_history(&session).unwrap());
+    assert_eq!(
+        registry.stopped_automation_history(&session).unwrap(),
+        Some(session.clone())
+    );
+
+    // A window that attached before the provider named the conversation.
+    let mut unnamed = session.clone();
+    unnamed.launch.session_id = None;
+    assert_eq!(
+        registry.stopped_automation_history(&unnamed).unwrap(),
+        Some(session.clone())
+    );
+    let mut other = session;
+    other.launch.session_id = Some("another-session".into());
+    assert_eq!(registry.stopped_automation_history(&other).unwrap(), None);
 }
 
 #[test]

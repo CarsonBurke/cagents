@@ -2927,7 +2927,17 @@ impl Cagents {
             }
             _ => session,
         };
-        let placement = &display.scope;
+        // A bot without a project works in a folder no project lists, and is
+        // shown in its own place.
+        let bot_strip = self.agent_bot_strip(agent);
+        let bot_placement = match (&bot_strip, &display.scope) {
+            (Some(strip), Placement::Worktree { repository, .. }) => Some(Placement::Worktree {
+                repository: repository.clone(),
+                path: strip.clone(),
+            }),
+            _ => None,
+        };
+        let placement = bot_placement.as_ref().unwrap_or(&display.scope);
         if !session.has_complete_proof()
             || self
                 .shared_views
@@ -2948,8 +2958,9 @@ impl Cagents {
                     .position(|channel| channel.id == *id)?,
             }),
             Placement::Worktree { path, .. } => {
-                if self.project_ui.deleting_directory(path)
-                    || self.worktree_view_scope(path).as_ref() != Some(placement)
+                if bot_placement.is_none()
+                    && (self.project_ui.deleting_directory(path)
+                        || self.worktree_view_scope(path).as_ref() != Some(placement))
                 {
                     return None;
                 }
@@ -3092,6 +3103,17 @@ impl Cagents {
             .chain(label)
             .find(|title| crate::names::normalize_card_name(title).is_some())
             .cloned()
+            .or_else(|| match agent.origin {
+                // As its bot is called, until it says what it is about.
+                Origin::Automation { id } => self
+                    .automation_ui
+                    .summaries()
+                    .iter()
+                    .find(|row| row.id == id)
+                    .map(|row| crate::hidden_text::shown_line(&row.name).into_owned())
+                    .filter(|name| crate::names::normalize_card_name(name).is_some()),
+                _ => None,
+            })
             .unwrap_or_else(|| if automation { "Automation" } else { "Agent" }.into());
         let card = CardState {
             id: card_id,
@@ -3106,6 +3128,10 @@ impl Cagents {
             existence: Existence::Open,
             kind,
         };
+        if bot_placement.is_some() {
+            // No shared view holds it.
+            self.retain_local_pane(card_id);
+        }
         let position = self.card_index(card_id);
         self.return_detached_chat(card_id, &card.kind);
         let durable = Arc::make_mut(&mut self.durable);

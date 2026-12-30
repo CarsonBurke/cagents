@@ -3448,11 +3448,7 @@ impl Cagents {
     /// reconnect when the pane offers a way back.
     pub(super) fn chat_choice_refusal(&self, target: Target, command: &Command) -> Option<String> {
         let runtime = self.chat_runtime(target)?;
-        let mode = match command {
-            Command::SetPermissionMode { mode } => Some(mode.as_str()),
-            _ => None,
-        };
-        let permissions = mode.is_some();
+        let permissions = matches!(command, Command::SetPermissionMode { .. });
         let what = if permissions {
             "its permissions"
         } else {
@@ -3478,15 +3474,8 @@ impl Cagents {
                 None => format!("This chat isn't connected, so {what} can't change until it is."),
             });
         }
-        if let Some(mode) = mode {
-            if runtime.snapshot.read_only_reason.is_some() {
-                return Some(
-                    "This chat is read-only here, so its permissions can't change.".into(),
-                );
-            }
-            return runtime.permission_mode_refusal(mode);
-        }
-        None
+        (permissions && runtime.snapshot.read_only_reason.is_some())
+            .then(|| "This chat is read-only here, so its permissions can't change.".into())
     }
 
     pub(super) fn enqueue_chat_command(

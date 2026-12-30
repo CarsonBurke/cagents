@@ -68,6 +68,11 @@ fn asked(request: chat::Request) -> (TerminalId, PromptContext) {
         provider: Provider::Codex,
         directory: "/work/tree".into(),
         worktree: None,
+        runs_in_worktree: None,
+        also_in_worktree: None,
+        main_checkout: None,
+        unread: false,
+        named_unread: false,
         permission_mode: None,
         title: Some("Fix login".into()),
     };
@@ -333,6 +338,187 @@ fn a_request_says_what_is_asked_and_then_the_facts() {
     ] {
         assert!(elsewhere.contains(&fact), "{elsewhere}");
     }
+}
+
+/// Whose uncommitted work a command can reach goes by where it runs and what it
+/// names, not by where its session started.
+#[test]
+fn a_command_says_whose_folder_it_runs_in() {
+    use chat::subject::{FOLDER, FOLDER_MOVED, FOLDER_OF_SUBAGENT};
+    const TREE: &str = " (a worktree apart from the project's main checkout)";
+    const MAIN: &str = " (the project's main checkout, may hold uncommitted work)";
+    let command = |literal: &str, folder: Option<&str>, notes: &[&str]| {
+        let mut subject = chat::Subject {
+            heading: "The agent wants to run a command".into(),
+            literal: literal.into(),
+            notes: notes.iter().map(|&note| note.into()).collect(),
+            ..Default::default()
+        };
+        if let Some(folder) = folder {
+            subject.detail(FOLDER, folder);
+        }
+        subject
+    };
+    let lines = |provider, subject: chat::Subject, marks: PromptContext| {
+        let mut request = approval();
+        request.subject = Some(Box::new(subject));
+        let (session, context) = asked(request);
+        let told = input(
+            session,
+            &PromptContext {
+                provider,
+                request: context.request,
+                worktree: Some(true),
+                main_checkout: marks.main_checkout.or(Some("/work".into())),
+                ..marks
+            },
+        );
+        let lines = told
+            .lines()
+            .filter(|line| line.starts_with("- Folder: ") || line.starts_with("- Also names: "));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    let none = || asked(approval()).1;
+    let there = |worktree| PromptContext {
+        runs_in_worktree: worktree,
+        ..none()
+    };
+    const RESET: &str = "git reset --hard";
+    let own = format!("- Folder: /work/tree{TREE}");
+    let codex = |folder, worktree| {
+        let subject = command(RESET, Some(folder), &[]);
+        lines(Provider::Codex, subject, there(worktree))
+    };
+    assert_eq!(codex("/work/tree", None), own);
+    assert_eq!(
+        codex("/work", Some(false)),
+        format!("- Folder: /work{MAIN}")
+    );
+    // An older version on a linked device doesn't say whose that is.
+    assert_eq!(codex("/work", None), "- Folder: /work");
+
+    let unknown = |why: &str| {
+        format!("- Folder: not known, {why}. It can be /work{MAIN}, /work/tree or another one")
+    };
+    let claude = |literal: &str, notes: &[&str], marks| {
+        lines(Provider::Claude, command(literal, None, notes), marks)
+    };
+    assert_eq!(claude(RESET, &[], none()), own);
+    assert_eq!(
+        codex("Not stated", None),
+        unknown("as the agent doesn't say")
+    );
+    let moved: &[&str] = &["Runs in the background.", FOLDER_MOVED];
+    assert_eq!(
+        claude(RESET, moved, none()),
+        unknown("as an earlier command may have changed it")
+    );
+    assert_eq!(
+        claude(RESET, &[FOLDER_OF_SUBAGENT], none()),
+        unknown("as a subagent can have its own")
+    );
+    // What the command itself does comes before what is known of the shell.
+    for notes in [&[][..], moved] {
+        assert_eq!(
+            claude("cd /work && git reset --hard", notes, there(Some(false))),
+            format!("- Folder: /work{MAIN}")
+        );
+        assert_eq!(
+            claude("cd .. && git reset --hard", notes, none()),
+            unknown("as the command itself can change it")
+        );
+    }
+    let main = PromptContext {
+        directory: "/work".into(),
+        ..none()
+    };
+    assert_eq!(
+        claude("cd .. && git reset --hard", &[], main),
+        format!(
+            "- Folder: not known, as the command itself can change it. It can be /work{MAIN} \
+             or another one"
+        )
+    );
+    let late = |path: &str| {
+        format!(
+            "not known, as it couldn't be read in time: {path}, which may hold uncommitted work"
+        )
+    };
+    let unread = |own, named| PromptContext {
+        unread: own,
+        named_unread: named,
+        runs_in_worktree: (!named).then_some(true),
+        ..none()
+    };
+    let there_too = "cd /mnt/slow && git reset --hard";
+    for (literal, marks, folder) in [
+        (RESET, unread(true, false), late("/work/tree")),
+        (RESET, unread(false, true), format!("/work/tree{TREE}")),
+        (there_too, unread(false, true), late("/mnt/slow")),
+        (there_too, unread(true, false), format!("/mnt/slow{TREE}")),
+    ] {
+        assert_eq!(claude(literal, &[], marks), format!("- Folder: {folder}"));
+    }
+    assert_eq!(
+        claude("git -C /mnt/slow reset --hard", &[], unread(false, true)),
+        format!("{own}\n- Also names: {}", late("/mnt/slow"))
+    );
+    let also = PromptContext {
+        also_in_worktree: Some(false),
+        device: Some("laptop".into()),
+        ..none()
+    };
+    assert_eq!(
+        claude("git -C /work reset --hard", &[], also),
+        format!("- Folder: /work/tree on laptop{TREE}\n- Also names: /work on laptop{MAIN}")
+    );
+    for (literal, named) in [
+        ("rm -rf /work/src", true),
+        ("rsync -a --delete out/ '/work'", true),
+        ("make --directory=/work clean", true),
+        ("rm -rf /work/tree/build /work/old", true),
+        ("rm -rf /work/tree/build", false),
+        ("rm -rf /work/tree/a..b", false),
+        ("rm -rf /work/tree/../src", true),
+        ("rm -rf \"/work/tree\"/../src", true),
+        ("rm -rf \"/work/.worktrees/other\"/../../src", true),
+        ("rm -rf '/work/.worktrees/my copy/../../src'", true),
+        ("rm -rf /work/.worktrees/shared/src", true),
+        ("rm -rf /work-old /srv/work ./work ~/work", false),
+    ] {
+        let main = format!("\n- Also names: /work{MAIN}");
+        let main = if named { main.as_str() } else { "" };
+        assert_eq!(
+            claude(literal, &[], none()),
+            format!("{own}{main}"),
+            "{literal}"
+        );
+    }
+    // A session in the main checkout is told of it once the command goes to
+    // another folder.
+    for (literal, named) in [
+        ("cd /work/tree && rm -rf /work/src", true),
+        ("cd /work/tree && rm -rf /work/tree/../src", true),
+        ("cd /work/tree && rm -rf /work/tree/build", false),
+    ] {
+        let marks = PromptContext {
+            directory: "/work".into(),
+            ..there(Some(true))
+        };
+        let main = format!("\n- Also names: /work{MAIN}");
+        let main = if named { main.as_str() } else { "" };
+        assert_eq!(
+            claude(literal, &[], marks),
+            format!("{own}{main}"),
+            "{literal}"
+        );
+    }
+    // Not commands, though a tool's input can read like one.
+    let tool = chat::Subject {
+        literal: "cd .. && git reset --hard".into(),
+        ..Default::default()
+    };
+    assert_eq!(lines(Provider::Claude, tool, none()), own);
 }
 
 #[test]
@@ -777,12 +963,16 @@ fn a_client_that_cant_tell_whose_a_decision_is_gets_only_this_computers() {
 #[test]
 fn a_yes_that_says_what_it_does_or_found_is_one() {
     for reason in [
-        "Only runs the tests.",
-        "Only runs the project's tests.",
         "I couldn't find anything harmful.",
+        "I couldn't find anything harmful in it.",
+        "I couldn't find any risks or problems.",
+        "I didn't see any problem with the script.",
+        "The risk assessment found no problem.",
         "I couldn\u{2019}t find anything harmful in the script.",
         "I can't see anything harmful in it.",
         "I didn't find any risk.",
+        "I don't see a problem.",
+        "It reads the log. It stops if there is none.",
         "I'm confident it only runs the tests.",
         "First it lints, then it runs the tests.",
         "No-op; it only prints.",
@@ -801,6 +991,15 @@ fn a_yes_that_says_what_it_does_or_found_is_one() {
     }
 }
 
+/// As long as a run's last message can be, on a thread's usual stack.
+#[test]
+fn a_very_long_reply_is_read_to_its_end() {
+    let long = "risk or ".repeat(crate::agent_execution::MAX_RESULT_BYTES / 8);
+    let reply = |end: &str| Said::read(&format!("Allowed. I couldn't find any {long}{end}"));
+    assert_eq!(reply("harm.").unwrap().ruling, Ruling::Allow);
+    assert!(reply("harm assessment.").is_err());
+}
+
 #[test]
 fn a_yes_that_waits_hasnt_looked_or_is_taken_back_is_none() {
     for (why, reasons) in [
@@ -813,7 +1012,12 @@ fn a_yes_that_waits_hasnt_looked_or_is_taken_back_is_none() {
                 "Not until the backup is done.",
                 "Please back up the folder first.",
                 "Only the tests.",
+                "Only runs the tests.",
+                "Only deletes as long as you agree.",
                 "Only when the tests pass.",
+                "Only runs if you made a backup.",
+                "Only runs provided you made a backup.",
+                "Only deletes after you confirm.",
             ][..],
         ),
         (
@@ -828,8 +1032,26 @@ fn a_yes_that_waits_hasnt_looked_or_is_taken_back_is_none() {
                 "I didn't read the script.",
                 "Unable to read the script.",
                 "I couldn't find the script.",
+                "I couldn't find a risk assessment.",
+                "I couldn't find any risk assessment.",
+                "I couldn't find any risk or safety assessment.",
+                "I couldn't find any problem report.",
+                "I couldn't find any dangerous script to inspect.",
+                "I couldn't find anything else to inspect.",
+                "I didn't see any risk-assessment.",
+                "It runs the tests. No risk assessment was found.",
+                "I found no assessment of the risks.",
+                "There is no risk assessment for this.",
+                "The risk assessment is missing.",
+                "The assessment wasn't available.",
+                "It runs the tests without an assessment.",
+                "I couldn't find a dangerous script to inspect.",
+                "I don't see a problem report.",
                 "I can't see any of its files.",
                 "First it needs a look.",
+                "First it runs once I have looked.",
+                "I couldn't find any reason to allow it.",
+                "I can't find any risk because I couldn't open it.",
                 "It runs the tests. I couldn't open the script.",
                 "It runs the tests. I need to read package.json first.",
             ][..],

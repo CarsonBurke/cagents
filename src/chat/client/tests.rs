@@ -1662,7 +1662,7 @@ fn a_connected_reply_with_matching_proofs_is_accepted() {
 
 #[test]
 fn unproven_owner_recovery_depends_on_the_code() {
-    use super::super::{Recovery, UNPROVEN_OWNER_REFUSAL};
+    use super::super::Recovery;
     use ipc::{ProtocolError, ProtocolErrorCode};
 
     let failure = start_failure(ProtocolError::new(
@@ -1679,7 +1679,7 @@ fn unproven_owner_recovery_depends_on_the_code() {
     assert_eq!(
         start_failure(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
-            UNPROVEN_OWNER_REFUSAL,
+            "An earlier process may still run.",
             false,
         ))
         .recovery,
@@ -4190,7 +4190,7 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
 /// keeps its kind and the daemon's exact words.
 #[test]
 fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
-    use super::super::{Recovery, UNPROVEN_OWNER_REFUSAL};
+    use super::super::Recovery;
     for (code, message, retryable, recovery) in [
         (
             ipc::ProtocolErrorCode::TerminalUnavailable,
@@ -4200,7 +4200,7 @@ fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
         ),
         (
             ipc::ProtocolErrorCode::UnprovenChatOwner,
-            UNPROVEN_OWNER_REFUSAL,
+            "An earlier process may still run.",
             false,
             Recovery::AfterRestart,
         ),
@@ -5106,10 +5106,8 @@ fn restore_against(
     restore_with_lineage(session, None, answer)
 }
 
-/// The daemon hears of each message the person writes, also while the window
-/// holds an earlier one, and of nothing where the window's state is the same.
-#[test]
-fn a_message_held_behind_another_is_told_to_the_daemon() {
+/// A chat attached to a daemon that answers no read, and what that is told.
+fn attached_and_watched() -> (ClientHandle, std::sync::mpsc::Receiver<ClientRequest>) {
     let session = omp_card(Some(CONVERSATION), Some(host_proof("before-the-update")));
     let resolved = Session {
         proof: Some(host_proof("live")),
@@ -5130,6 +5128,26 @@ fn a_message_held_behind_another_is_told_to_the_daemon() {
         }
     })
     .unwrap();
+    (handle, requests)
+}
+
+/// It holds what it was attached with, and what came since nobody told it.
+#[test]
+fn a_chat_attached_out_of_sight_is_behind_once_it_is_shown() {
+    let (handle, _requests) = attached_and_watched();
+    assert!(!handle.is_behind());
+    handle.set_interest(false, true).unwrap();
+    handle.set_interest(true, true).unwrap();
+    assert!(handle.is_behind());
+    handle.deliver_unchanged_for_test();
+    assert!(!handle.is_behind());
+}
+
+/// The daemon hears of each message the person writes, also while the window
+/// holds an earlier one, and of nothing where the window's state is the same.
+#[test]
+fn a_message_held_behind_another_is_told_to_the_daemon() {
+    let (handle, requests) = attached_and_watched();
     let next = || loop {
         match requests.recv_timeout(Duration::from_secs(5)).unwrap() {
             ClientRequest::ChatHoldsFollowups { held, .. } => break held,
@@ -5587,6 +5605,7 @@ fn a_resume_that_names_no_conversation_yet_keeps_the_saved_one() {
 #[test]
 fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
     let (client, mut server) = UnixStream::pair().unwrap();
+    let (attached_tx, attached) = std::sync::mpsc::channel();
     let worker = thread::spawn(move || {
         server
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -5618,6 +5637,22 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
                 },
             },
         );
+        let activity = |server: &mut UnixStream, codec: &mut FrameCodec, generation: u64| {
+            let state = if generation.is_multiple_of(2) {
+                crate::agent::ActivityState::Question
+            } else {
+                crate::agent::ActivityState::Approval
+            };
+            let message = ServerMessage::ChatActivity {
+                chat_id,
+                state,
+                generation,
+                background: None,
+            };
+            reply(server, codec, None, message);
+        };
+        attached.recv().unwrap();
+        activity(&mut server, &mut codec, 2);
         let mut reads = 0;
         let mut next = |server: &mut UnixStream| -> Option<ClientRequest> {
             let envelope: Option<ClientEnvelope> = codec.read(server).unwrap();
@@ -5629,6 +5664,7 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
                 reads += 1;
                 let newer = (*after_generation != Some(2)).then(|| Snapshot {
                     generation: 2,
+                    items: vec![retirement_text("answer".into())],
                     ..Default::default()
                 });
                 let answer = if reads == 2 {
@@ -5656,21 +5692,7 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
                 reply(server, &mut codec, Some(envelope.request_id), answer);
                 changed(server, &mut codec);
                 // Whatever the read woke comes before this edge.
-                reply(
-                    server,
-                    &mut codec,
-                    None,
-                    ServerMessage::ChatActivity {
-                        chat_id,
-                        state: if reads % 2 == 0 {
-                            crate::agent::ActivityState::Question
-                        } else {
-                            crate::agent::ActivityState::Approval
-                        },
-                        generation: reads,
-                        background: None,
-                    },
-                );
+                activity(server, &mut codec, 2 + reads);
             }
             Some(envelope.request)
         };
@@ -5710,12 +5732,19 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
     )
     .unwrap();
     let next = || wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // It holds all there is, so this asks the daemon for nothing.
+    handle.read_ahead().unwrap();
+    attached_tx.send(()).unwrap();
+    assert!(matches!(next(), Wake::Activity), "its agent went on");
+    handle.take_activity();
     handle.read_ahead().unwrap();
     assert!(
         matches!(next(), Wake::Observed),
         "it had output while hidden"
     );
-    assert!(matches!(next(), Wake::Activity), "the read wakes nothing");
+    assert!(matches!(next(), Wake::HiddenBodyGrew));
+    assert_eq!(handle.body_bytes(), "answer".len());
+    assert!(matches!(next(), Wake::Activity), "no presentation wake");
     // As the window does with the wake; the next one waits for that.
     handle.take_activity();
     assert_eq!(handle.snapshot().generation, 2);
@@ -5728,7 +5757,7 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
     };
     hidden();
     handle.read_ahead().unwrap();
-    assert!(matches!(next(), Wake::Activity), "nor does its refusal");
+    assert!(matches!(next(), Wake::Activity), "no growth on refusal");
     assert_eq!(handle.snapshot().error, None, "nobody asked to see it");
     hidden();
     handle.set_interest(true, true).unwrap();
@@ -8376,6 +8405,72 @@ fn attached_for_find(
     )
     .unwrap();
     (client, peer)
+}
+
+/// A bot's run that ends while nobody looks leaves its chat to its transcript.
+#[test]
+fn a_chat_the_daemon_let_go_of_ends_its_connection_when_it_is_shown() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        finding_handshake(&mut server, &mut codec, false);
+        let start: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatStart { session, .. } = start.request else {
+            panic!("start expected");
+        };
+        handoff_reply(
+            &mut server,
+            &mut codec,
+            Some(start.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::ChatAttached {
+                    session,
+                    snapshot: Snapshot::default(),
+                },
+            },
+        );
+        let shown: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        handoff_reply(
+            &mut server,
+            &mut codec,
+            Some(shown.request_id),
+            &handoff_proof(),
+            ServerMessage::Error(ipc::ProtocolError::new(
+                ipc::ProtocolErrorCode::TerminalUnavailable,
+                crate::chat::failure::NOT_HOSTED,
+                false,
+            )),
+        );
+        // The refusal ends the connection, not the socket's end.
+        let _ = finished.recv();
+    });
+    let (wakes, woken) = std::sync::mpsc::channel();
+    let client = ClientHandle::connect_on(
+        crate::device::registry().primary(),
+        client,
+        omp_card(None, None),
+        Intent::Start,
+        None,
+        false,
+        None,
+        None,
+        move |wake| {
+            let _ = wakes.send(wake);
+        },
+    )
+    .unwrap();
+    client.set_interest(true, true).unwrap();
+    let why = loop {
+        if let Wake::Disconnected(why) = woken.recv_timeout(Duration::from_secs(5)).unwrap() {
+            break why;
+        }
+    };
+    assert_eq!(why, crate::chat::failure::NOT_HOSTED);
+    assert!(!client.is_connected());
+    drop(done);
+    peer.join().unwrap();
 }
 
 #[test]

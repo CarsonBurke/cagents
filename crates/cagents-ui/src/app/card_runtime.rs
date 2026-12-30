@@ -736,6 +736,7 @@ pub(super) fn workspace_destination(action: &SidebarAction) -> Option<WorkspaceD
         SidebarAction::OpenChannel { channel_id } => {
             Some(WorkspaceDestination::Channel(*channel_id))
         }
+        SidebarAction::OpenBot(id) => Some(WorkspaceDestination::Bot(*id)),
         _ => None,
     }
 }

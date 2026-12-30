@@ -419,6 +419,7 @@ impl Codex {
                     {
                         self.confirmed_policy.full_access_refused();
                     }
+                    self.ahead_refused(mode);
                     self.tell_refused_mode(mode, error, &mut step);
                     self.settle_refused();
                     self.mode_refused(&mut step);

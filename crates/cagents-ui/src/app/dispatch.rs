@@ -3381,7 +3381,7 @@ impl Cagents {
                 }
                 self.update_resume(action)
             }
-            Message::AutomationUi(action) => self.update_automation_ui(action),
+            Message::AutomationUi(action) => self.act_on_bots_page(action),
             Message::BotsExported(result) => self.bots_exported(result),
             Message::BotsRead(result) => self.bots_read(result),
             Message::BotInspector(action) => self.handle_bot_inspector(action),
@@ -4245,6 +4245,7 @@ impl Cagents {
         projection_stage!("automation_accounts", self.sync_automation_accounts());
         let form_models = projection_stage!("form_models", self.sync_form_models());
         let installs = projection_stage!("installs", self.sync_installs());
+        let bot_place = projection_stage!("bot_place", self.sync_bot_place());
         let start_page = projection_stage!("start_page", self.sync_start_page());
         let device_trust =
             projection_stage!("device_project_trust", self.sync_device_project_trust());
@@ -4272,6 +4273,7 @@ impl Cagents {
             arrived,
             form_models,
             installs,
+            bot_place,
             start_page,
             device_trust,
         ])

@@ -1526,6 +1526,44 @@ unittest.main()
         self.selects("build host", "update rehearsal", every=True)
         self.assertEqual(self.run_land(), 0, self.output)
 
+    def test_a_mention_outside_the_failing_suite_does_not_record_a_repair(self):
+        self.red_scripts()
+        self.selects("build host")
+        self.pr(body="This doesn't fix #9099")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertNotIn("says it repairs", self.output)
+        self.assertNotIn("Repairs #9099", self.merged()["commit_message"])
+
+    def test_the_issue_is_read_while_the_failure_is_being_identified(self):
+        self.red_scripts()
+        self.selects("update rehearsal")
+        self.pr(body="Repairs #9099")
+        read = threading.Event()
+        reader, failures = land.read_sentinel, land.failed_scripts
+
+        def lookup(repository, *options, **kwargs):
+            report = reader(repository, *options, **kwargs)
+            if "--script-contracts" in options:
+                read.set()
+            return report
+
+        def logs(repository, run):
+            self.assertTrue(read.wait(5), "the issue was not read alongside the job logs")
+            return failures(repository, run)
+
+        with patch.object(land, "read_sentinel", lookup), patch.object(land, "failed_scripts", logs):
+            self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("Repairs #9099", self.merged()["commit_message"])
+
+    def test_the_refusal_explains_why_the_repair_could_not_be_recognized(self):
+        self.red_scripts()
+        self.selects("update rehearsal")
+        self.pr(body="Repairs #9099")
+        self.sentinel(fail="GitHub unavailable")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("could not read the script contracts issue: GitHub unavailable", self.output)
+        self.assertIn("--allow-red-main", self.output)
+
     def test_the_repair_of_a_failing_suite_lands_and_lets_others_follow(self):
         self.red_scripts()
         self.selects("update rehearsal")

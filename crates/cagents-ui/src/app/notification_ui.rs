@@ -1092,8 +1092,31 @@ impl Cagents {
         }
     }
 
+    /// What a notice nobody has looked at says of a scheduled run of the bot
+    /// called `name` that never began, in one line; its page has the reason.
+    pub(super) fn missed_run_line(&self, automation: uuid::Uuid, name: &str) -> Option<String> {
+        let state = &self.notification_ui;
+        let notice = state.snapshot.notices.iter().find(|notice| {
+            matches!(notice.event.target, Target::Automation { id, .. } if id == automation)
+                && notice.event.evidence.kind == crate::notifications::Kind::Failed
+                && !notice.acknowledged
+                && !state.acknowledged.contains(&notice.id)
+        })?;
+        let failed = notice
+            .event
+            .evidence
+            .key
+            .ends_with(crate::notifications::FAILED_RUN);
+        Some(if failed {
+            format!("A scheduled run of {name} failed before it began.")
+        } else {
+            format!("A scheduled run of {name} was skipped.")
+        })
+    }
+
     /// The user opened `automation`, where its paused status and the
-    /// control to enable it are shown, so its pauses are seen: they stop
+    /// control to enable it are shown, or went to it from the sidebar, whose
+    /// row says what holds it up, so its pauses are seen: they stop
     /// counting, here and in every window, whether or not the user then
     /// enables it. Someone who leaves it paused on purpose has nothing left
     /// to clear.
@@ -1359,6 +1382,25 @@ impl Cagents {
     pub(super) fn review_alert_focus_changed(&mut self) {
         self.notification_ui.last_workspace = Weak::new();
         self.sync_notification_presence();
+    }
+
+    /// The bot whose run a notice listed here tells of, if its chat is still
+    /// known as the bot's.
+    fn noticed_run_bot(&self, run: RunId) -> Option<uuid::Uuid> {
+        let notices = &self.notification_ui.snapshot.notices;
+        let session = notices
+            .iter()
+            .filter(|notice| notice.event.target == Target::AgentRun(run))
+            .find_map(|notice| notice.event.source_session())?;
+        let agent = self.workspace_model.agents.iter().find(|agent| {
+            let shown = agent.session.as_ref().map(|shown| shown.id());
+            let console = agent.console.as_ref().map(|console| console.id);
+            shown == Some(session) || console == Some(session)
+        })?;
+        match agent.origin {
+            crate::agent_execution::Origin::Automation { id } => Some(id),
+            _ => None,
+        }
     }
 
     fn can_open_in_automations(&self) -> bool {
@@ -1726,9 +1768,8 @@ impl Cagents {
                     ));
                     return self.activate_main_window(None);
                 }
-                let open = self.open_utility_card(CardKind::Automations);
-                let read = self.update_automation_ui(crate::automation_ui::Action::InspectRun(run));
-                Task::batch([open, read, self.activate_main_window(None)])
+                let open = self.open_bot_run(run, self.noticed_run_bot(run));
+                Task::batch([open, self.activate_main_window(None)])
             }
             Action::Test => {
                 if std::mem::replace(&mut self.notification_ui.testing, true) {
@@ -1874,6 +1915,7 @@ impl Cagents {
             && let Some(scope) = self.workspace_model.agent_view_scope(agent)
             && let Placement::Worktree { path, .. } = scope
             && self.worktree_view_scope(path).as_ref() != Some(scope)
+            && self.agent_bot_strip(agent).is_none()
         {
             return WORKTREE_NOT_LOADED;
         }
@@ -2296,7 +2338,9 @@ impl Cagents {
                 &shared.repository
             }
             Placement::Worktree { repository, path } => {
-                if self.worktree_view_scope(path).as_ref() != Some(&display.scope) {
+                if self.worktree_view_scope(path).as_ref() != Some(&display.scope)
+                    && self.agent_bot_strip(agent).is_none()
+                {
                     return None;
                 }
                 repository

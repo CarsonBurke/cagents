@@ -155,8 +155,7 @@ impl Runtime {
     }
 
     pub(super) fn expected_remote_close_error(&self, error: &str) -> bool {
-        self.closed_elsewhere
-            && error == "Exact native chat is not hosted; explicit recovery is required"
+        self.closed_elsewhere && error == chat::failure::NOT_HOSTED
     }
 
     /// Whether everything unsent here is in the composer, with nothing still
@@ -333,14 +332,11 @@ mod tests {
         assert_eq!(runtime.unsent_text(), "unsent\nkeep exact spaces  ");
         assert!(Arc::ptr_eq(&runtime.snapshot.items[0], &report));
         assert_eq!(runtime.conversation_status(false).1, "Closed · draft kept");
-        assert!(runtime.expected_remote_close_error(
-            "Exact native chat is not hosted; explicit recovery is required"
-        ));
+        assert!(runtime.expected_remote_close_error(chat::failure::NOT_HOSTED));
         assert!(!runtime.expected_remote_close_error("Provider failed while writing the report"));
         assert!(!app.chat_start_pending(target.card));
         assert!(app.card_state(target.card).unwrap().existence.is_open());
-        app.chat_runtime_mut(target).unwrap().error =
-            Some("Exact native chat is not hosted; explicit recovery is required".into());
+        app.chat_runtime_mut(target).unwrap().error = Some(chat::failure::NOT_HOSTED.into());
         let text = visible_text(&app, target.card).join("\n");
         // The footer no longer repeats the state; the closed card says it.
         assert!(text.contains("Closed in another window"), "{text}");
@@ -415,7 +411,7 @@ mod tests {
     #[test]
     fn remote_closed_draft_requires_retirement_and_no_current_owner() {
         let (mut app, target, channel, _) = fixture("saved text");
-        let error = "Exact native chat is not hosted; explicit recovery is required";
+        let error = chat::failure::NOT_HOSTED;
         app.chat_runtime_mut(target).unwrap().error = Some(error.into());
         drop(app.reconcile_shared_views());
         assert!(!runtime(&app, target).closed_elsewhere);

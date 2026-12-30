@@ -47,6 +47,11 @@ impl Runtime {
     /// Has what is written next in an empty composer ask for changes to the
     /// plan that waits, if one does.
     pub(super) fn aim_empty_draft(&mut self) {
+        if !self.composer_has_draft() {
+            // What is written next is another message than the one that a
+            // failed start gave back.
+            self.unsent_by_start = None;
+        }
         if self.composer_is_untouched() {
             self.aim_draft_at_plan();
         }

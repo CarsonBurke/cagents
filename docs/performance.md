@@ -322,18 +322,23 @@ the frame. Such a key waits one more display refresh. Frames on any surface
 count, so with a popup or a second window open this is an upper bound.
 `ui-trace startup STEP MS` gives how long the process had been running at each
 step of a launch: the window lease, the daemon's answer, the saved workspace,
-the application's start, its window and its first frame, and once for every
-conversation that connects. The first launch of a native evidence session also
-counts the harness's wait before the executable replaces it, so compare later
-launches. `ui-trace latency first conversations shown MS`, `channel shown MS`
-and `comparison shown MS` run from asking for a view to the first frame where
+the application's start, its window, its first frame and the first in which
+nothing in view is still loading, and once for every conversation that
+connects. The first launch of a native evidence session also counts the
+harness's wait before the executable replaces it, so compare later launches.
+`ui-trace latency first conversations shown MS`, `channel shown MS` and
+`comparison shown MS` run from asking for a view to the first frame where
 nothing in the visible panes is still loading; opening another view first
-starts the time over. Beneath each of the three, `ui-trace   +MS STEP ...` lines
-list what the UI thread did meanwhile, in the order it began: the updates with
-the projection each ran, the tree diffs, layouts and other phases, and a `frame`
-line, with its work, for every frame presented. Calls of one name in a row share
-a line. Read it for what a view waited for, which the five-second totals can't
-tell. `palette shown MS` runs to the palette's first frame.
+starts the time over. A chat has loaded once its messages can be read, even if
+they come from its saved history and its agent is still connecting. A launch
+also waits for the panes themselves, which a window on another device has to
+ask for. Beneath each of the three, `ui-trace   +MS STEP ...` lines list what
+the UI thread did meanwhile, in the order it began: the updates with the
+projection each ran, the tree diffs, layouts and other phases, and a `frame`
+line, with its work, for every frame presented. Calls of one name in a row
+share a line. Read it for what a view waited for, which the five-second totals
+can't tell.
+`palette shown MS` runs to the palette's first frame.
 `changes shown MS` runs from choosing a worktree whose Changes the window
 doesn't hold to the first frame that lists them, and `file shown MS` from
 choosing a file in a panel to the first frame with its text. Neither starts
@@ -964,16 +969,26 @@ state, process identity, sampled UI CPU/RSS/PSS, and time boundaries alongside
 raw samples. Exercise `huge 1024`, `stream 300 300`, 43 composer characters,
 40 wheel notches, Find, selection/copy, and a hidden `tools 300` child. Opening
 the 1 MiB answer has a 150 MB RSS growth budget. Switching away keeps the
-most recently hidden chats warm (`crates/cagents-ui/src/app/chat_ui/warm.rs`): at most 8, within
-an estimated 96 MiB of heap together, and none over 32 MiB, which goes cold as
-it hides. The estimate is calibrated against the heap cooling frees, measured
-by `frame_cost::measurements::what_a_warm_hidden_chat_holds`. After switching away from a
-chat that goes cold, the UI must return within 30 MB of its prior baseline;
-while chats are warm, within 30 MB of that baseline plus their estimate. Record
-RSS for 1, 4, 8 and 9 hidden chats, the ninth sending the first cold. Freed
-heap is not always returned to the system, so compare RSS after the repeat
-cycles too, not only after the first. Repeat hide/reveal and close cycles,
-including Hide tab. Use the isolated development runner described in
+most recently hidden chats warm (`crates/cagents-ui-transcript/src/chat_ui/warm.rs`): at most 8,
+within an estimated 96 MiB of heap together, and none over 32 MiB, which goes
+cold as it hides. The estimate is calibrated against the heap cooling frees,
+measured by `frame_cost::measurements::what_a_warm_hidden_chat_holds`, and
+allows 2 MiB for the chat's widgets, which the workspace keeps so that
+returning to the channel doesn't build them again; `mise run budget:ui` also
+prints what they hold. Those of a chat that read a picture while it was shown
+are not kept, as they would hold on to pixels that other chats may need. A chat
+that isn't warm, or was never shown, gives up what was prepared of its messages
+and keeps the messages, usually about a third of a megabyte: opening it then
+reads nothing from the daemon first. The window keeps up to 64 MiB of these
+cold transcripts, the ones left last first. A hidden read can briefly exceed
+that budget. When its reply grows the transcript, the window trims again on
+the next delivery of chat updates. After switching away from a chat that
+goes cold, the UI must return within 30 MB of its prior baseline plus its
+messages; while chats are warm, within 30 MB of that baseline plus their
+estimate. Record RSS for 1, 4, 8 and 9 hidden chats, the ninth sending the first
+cold. Freed heap is not always returned to the system, so compare RSS after the
+repeat cycles too, not only after the first. Repeat hide/reveal and close
+cycles, including Hide tab. Use the isolated development runner described in
 [development.md](development.md), preserving existing sessions.
 
 Full-context shaping holds one output permit through UI consumption; queued
@@ -1135,6 +1150,11 @@ with hundreds of messages to parse opens in a few frames rather than one for
 every two messages. At most 1 MiB of source waits for each chat, or one larger
 message. A parse that finds no room keeps its parser until the window comes or
 the chat hides.
+
+A conversation that comes into view, or whose messages arrive while it is in
+view, waits up to 8 ms in that same update for the rows of its first screen
+(`Runtime::settle_opening`), so the first frame shows them instead of
+placeholders. What takes longer appears a frame or more later, as before.
 
 ## Memory beside other apps
 

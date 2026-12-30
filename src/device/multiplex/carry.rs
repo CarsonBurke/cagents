@@ -74,6 +74,7 @@ struct Stream {
 impl Bridged {
     /// Writes down the session, whose descriptors keep their numbers.
     fn write_down(&self) -> io::Result<File> {
+        debug_assert!(self.outbound.packer.is_none(), "it isn't all in `bytes`");
         let streams = self.relays.iter().map(|(&id, relay)| Stream {
             id,
             descriptor: relay.socket.as_raw_fd(),
@@ -131,6 +132,7 @@ impl Bridged {
         decoder.extend(&take(note.arrived)?);
         let outbound = Outbound {
             bytes: take(note.leaving)?.into(),
+            ..Outbound::default()
         };
         let mut relays = HashMap::new();
         for stream in note.streams {

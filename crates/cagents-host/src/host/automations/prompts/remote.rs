@@ -20,9 +20,9 @@ use std::{
 use uuid::Uuid;
 
 use super::{
-    By, IDLE_RECHECK, Kept, Key, Places, RESTORED_RETENTION_MS, SETTLED_RETENTION_MS, Started,
-    agent_execution, chat, context, decision, failed, keep_settled, ledger, route, session, shared,
-    started, waiting_prompts,
+    By, Folders, IDLE_RECHECK, Kept, Key, Places, RESTORED_RETENTION_MS, SETTLED_RETENTION_MS,
+    Started, agent_execution, chat, context, decision, failed, keep_settled, ledger, route,
+    session, shared, started, waiting_prompts,
 };
 use crate::{
     automations::prompts::{
@@ -511,7 +511,9 @@ impl<'a> Asker<'a> {
         let written = written
             .sending(registry, key.0, &request, now)
             .map_err(internal)?;
-        let Some(context) = context(self.host, key.0, &request) else {
+        // This request holds no control admission.
+        let folders = Folders::read(self.host, key.0, &request);
+        let Some(context) = context(self.host, key.0, &request, folders) else {
             return Ok(Reply::Gone);
         };
         let id = Uuid::new_v4();

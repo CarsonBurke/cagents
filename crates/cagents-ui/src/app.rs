@@ -6,6 +6,7 @@ mod automation_ui;
 mod bot_chat;
 mod bot_file;
 mod bot_inspector;
+mod bot_place;
 mod branch_ui;
 #[cfg(target_os = "linux")]
 mod browser_clipboard;
@@ -610,6 +611,7 @@ pub struct Cagents {
     bot_inspector: bot_inspector::State,
     /// The bot whose latest chat is being looked for, to open it.
     bot_chat_sought: Option<uuid::Uuid>,
+    bot_places: bot_place::State,
     /// The [`account_ui::Accounts`] revision the Automations pane last took
     /// its account names from.
     automation_accounts: u64,
@@ -765,16 +767,24 @@ impl Cagents {
     /// Whether a pane in view is still to show what it was opened for, for
     /// the UI trace.
     fn visible_panes_opening(&self) -> bool {
-        self.workspace.order().any(|id| {
-            self.workspace.visibility(id) == Some(VisibilityClass::Visible)
-                && match self.cards.get(&id) {
-                    Some(CardRuntime::Loading) => true,
-                    Some(CardRuntime::Chat(runtime)) => {
-                        self.chat_ui.connecting(id) || runtime.content_opening()
-                    }
-                    Some(CardRuntime::Repository(runtime)) => runtime.comparison_opening(),
-                    _ => false,
-                }
+        let mut visible = self
+            .workspace
+            .shown()
+            .filter(|id| self.workspace.visibility(*id) == Some(VisibilityClass::Visible))
+            .peekable();
+        if visible.peek().is_none() {
+            // The window has yet to learn its size, or which panes it shows.
+            return self.workspace.shown().next().is_some()
+                || self.shared_views_startup_hold().is_some();
+        }
+        visible.any(|id| match self.cards.get(&id) {
+            None | Some(CardRuntime::Loading) => true,
+            Some(CardRuntime::Chat(_)) if self.chat_awaiting_admission(id) => {
+                self.chat_opens_by_itself(id)
+            }
+            Some(CardRuntime::Chat(runtime)) => runtime.content_opening(),
+            Some(CardRuntime::Repository(runtime)) => runtime.comparison_opening(),
+            Some(_) => false,
         })
     }
 
@@ -843,6 +853,12 @@ impl Cagents {
     fn reads_on_scroll(&self, id: CardId) -> bool {
         (self.sidebar_state.has_card_update(id) && self.shows_own_transcript(id))
             || self.hover_focused(id)
+    }
+
+    /// Whether the widget state of a pane stays while the strip doesn't show
+    /// it.
+    fn keeps_pane(&self, id: CardId) -> bool {
+        matches!(self.cards.get(&id), Some(CardRuntime::Chat(chat)) if chat.keeps_pane())
     }
 
     /// Scrolling a pane's content is reading it: its news is read, and the
@@ -1832,6 +1848,7 @@ impl Application for Cagents {
             automation_ui: crate::automation_ui::State::default(),
             bot_inspector: bot_inspector::State::default(),
             bot_chat_sought: None,
+            bot_places: bot_place::State::default(),
             automation_accounts: 0,
             form_models: 0,
             automation_reads_ahead: automation_ui::ReadsAhead::default(),
@@ -2466,6 +2483,7 @@ impl Application for Cagents {
                     reads_on_scroll: |id| self.reads_on_scroll(id),
                     rests_on: self.rest_wanted(),
                     withheld: self.withheld_shortcuts(),
+                    keeps: |id| self.keeps_pane(id),
                 },
             )
         };

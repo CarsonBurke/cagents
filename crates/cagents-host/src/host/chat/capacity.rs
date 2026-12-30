@@ -1442,18 +1442,18 @@ pub(super) fn restore_automation_history(
     let Ok(registry) = super::super::agent_execution::registry(host) else {
         return Ok(None);
     };
-    if !registry
+    let Some(source) = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .stopped_automation_history(source)
         .map_err(retryable_unavailable)?
-    {
+    else {
         return Ok(None);
-    }
+    };
     let mut session = source.clone();
     session.proof = Some(host.proof().clone());
     session.native_continuity = chat::NativeContinuity::ReconnectOnly;
-    install_saved_history(host, client, session, Some((registry, source))).map(Some)
+    install_saved_history(host, client, session, Some((registry, &source))).map(Some)
 }
 
 fn install_saved_history(
@@ -1519,9 +1519,10 @@ fn install_saved_history(
         let saved = match automation.as_ref() {
             Some((registry, source)) => {
                 let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-                if !registry
+                if registry
                     .stopped_automation_history(source)
                     .map_err(retryable_unavailable)?
+                    .is_none()
                 {
                     return Err(retryable_unavailable(
                         "The stopped automation's pane changed",

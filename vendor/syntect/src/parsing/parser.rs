@@ -10,6 +10,7 @@
 // See https://github.com/rust-lang/rust/blob/1.54.0/library/core/src/hash/mod.rs#L717-L725
 #![allow(clippy::mutable_key_type)]
 
+use super::plan::{Place, Plan};
 use super::regex::Region;
 use super::scope::*;
 use super::syntax_definition::*;
@@ -125,6 +126,89 @@ impl NonConsumingActions {
     }
 }
 
+/// A context whose patterns are asked for the next match.
+struct Asked<'a> {
+    plan: &'a Plan,
+    from_with_prototype: bool,
+    /// The groups its patterns may name, and the line they are of.
+    captures: Option<&'a (Region, String)>,
+}
+
+/// What is known of a line, and what it has taught about patterns.
+struct Known {
+    /// It is ASCII alone.
+    ascii: bool,
+    /// For each ASCII character, the place after its last one.
+    lasts: [usize; 128],
+    /// See [`Self::missed`].
+    long: bool,
+    misses: HashMap<*const MatchPattern, Misses, BuildHasherDefault<FnvHasher>>,
+}
+
+/// How often a pattern didn't match since it was last searched for, and the
+/// place before which it doesn't.
+#[derive(Default)]
+struct Misses {
+    times: u32,
+    until: usize,
+}
+
+impl Known {
+    /// A line of more bytes is long.
+    const LONG: usize = 512;
+    /// A pattern that misses this often on a long line is searched for.
+    const OFTEN: u32 = 8;
+
+    fn of(line: &str) -> Self {
+        let mut lasts = [0; 128];
+        for (at, byte) in line.bytes().enumerate() {
+            if let Some(last) = lasts.get_mut(usize::from(byte)) {
+                *last = at + 1;
+            }
+        }
+        Self {
+            ascii: line.is_ascii(),
+            lasts,
+            long: line.len() > Self::LONG,
+            misses: HashMap::default(),
+        }
+    }
+
+    /// Whether `needed` is still to come at `at`.
+    fn has(&self, needed: Option<u8>, at: usize) -> bool {
+        needed.map_or(true, |byte| self.lasts[usize::from(byte)] > at)
+    }
+
+    /// Whether `pattern` may match at `at`, as far as it was asked before.
+    fn may_match(&self, pattern: &MatchPattern, at: usize) -> bool {
+        let misses = || self.misses.get(&(pattern as *const MatchPattern));
+        self.misses.is_empty() || misses().map_or(true, |misses| misses.until <= at)
+    }
+
+    /// Notes that `pattern`, which the engine can search for in one go, doesn't
+    /// match at `at`.
+    ///
+    /// It may have read the rest of the line to tell. Doing so at every place
+    /// of a long line takes time in the square of its length, so there one
+    /// search tells for all places up to the next match.
+    fn missed(&mut self, pattern: &MatchPattern, line: &str, at: usize) {
+        if !self.long {
+            return;
+        }
+        let misses = self.misses.entry(pattern).or_default();
+        misses.times += 1;
+        if misses.times == Self::OFTEN {
+            misses.times = 0;
+            misses.until = pattern.regex().misses_until(line, at, self.ascii);
+        }
+    }
+
+    /// Notes that `pattern` doesn't match before `until`.
+    fn misses_until(&mut self, pattern: &MatchPattern, until: usize) {
+        self.misses.entry(pattern).or_default().until = until;
+    }
+}
+
 // To understand the implementation of this, here's an introduction to how
 // Sublime Text syntax definitions work.
 //
@@ -220,6 +304,21 @@ impl NonConsumingActions {
 // Contexts that `set` each other without consuming anything also loop. After a
 // number of such steps we skip a character there as well, see
 // `NON_CONSUMING_ACTION_LIMIT`.
+//
+//
+// ## Finding the next match
+//
+// `find_best_match` does what is described above to the letter: it searches the
+// line for one rule after another, and takes the match that comes first.
+// `find_first_match` comes to the same by going through the line once and
+// asking at each position only the rules that can match there, which a `Plan`
+// tells. A rule that takes the engine many steps to tell at one position is
+// searched for from there after all: doing the same again at every position
+// would take time in the square of the line's length.
+//
+// `find_best_match` also remains for rules with `\G`, for which a search has to
+// begin where the last match ended, and with `\K`, whose matches start after the
+// position the engine found them at.
 
 impl ParseState {
     /// Creates a state from a syntax definition, keeping its own reference-counted point to the
@@ -261,6 +360,26 @@ impl ParseState {
         line: &str,
         syntax_set: &SyntaxSet,
     ) -> Result<Vec<(usize, ScopeStackOp)>, ParsingError> {
+        self.parse(line, syntax_set, Some(Known::of(line)))
+    }
+
+    /// [`Self::parse_line`] with a search for each pattern, for tests to compare
+    /// the two.
+    #[doc(hidden)]
+    pub fn parse_line_searching(
+        &mut self,
+        line: &str,
+        syntax_set: &SyntaxSet,
+    ) -> Result<Vec<(usize, ScopeStackOp)>, ParsingError> {
+        self.parse(line, syntax_set, None)
+    }
+
+    fn parse(
+        &mut self,
+        line: &str,
+        syntax_set: &SyntaxSet,
+        mut known: Option<Known>,
+    ) -> Result<Vec<(usize, ScopeStackOp)>, ParsingError> {
         if self.stack.is_empty() {
             return Err(ParsingError::MissingMainContext);
         }
@@ -277,8 +396,7 @@ impl ParseState {
         }
 
         let mut regions = Region::new();
-        let fnv = BuildHasherDefault::<FnvHasher>::default();
-        let mut search_cache: SearchCache = HashMap::with_capacity_and_hasher(128, fnv);
+        let mut search_cache = SearchCache::default();
         // Used for detecting loops with push/pop, see long comment above.
         let mut non_consuming_push_at = (0, 0);
         let mut non_consuming_actions = NonConsumingActions::default();
@@ -288,6 +406,7 @@ impl ParseState {
             syntax_set,
             &mut match_start,
             &mut search_cache,
+            known.as_mut(),
             &mut regions,
             &mut non_consuming_push_at,
             &mut non_consuming_actions,
@@ -304,6 +423,7 @@ impl ParseState {
         syntax_set: &SyntaxSet,
         start: &mut usize,
         search_cache: &mut SearchCache,
+        known: Option<&mut Known>,
         regions: &mut Region,
         non_consuming_push_at: &mut (usize, usize),
         non_consuming_actions: &mut NonConsumingActions,
@@ -324,14 +444,34 @@ impl ParseState {
             self.proto_starts.pop();
         }
 
-        let best_match = self.find_best_match(
-            line,
-            *start,
-            syntax_set,
-            search_cache,
-            regions,
-            check_pop_loop,
-        )?;
+        let planned = match known {
+            Some(known) => self
+                .context_chain(syntax_set)?
+                .map(|(from_with_prototype, context, captures)| {
+                    let plan = syntax_set.plan(context)?;
+                    Ok(plan.map(|plan| Asked {
+                        plan,
+                        from_with_prototype,
+                        captures,
+                    }))
+                })
+                .collect::<Result<Option<Vec<_>>, ParsingError>>()?
+                .map(|asked| (asked, known)),
+            None => None,
+        };
+        let best_match = match planned {
+            Some((asked, known)) => {
+                self.find_first_match(line, *start, syntax_set, &asked, known, check_pop_loop)?
+            }
+            None => self.find_best_match(
+                line,
+                *start,
+                syntax_set,
+                search_cache,
+                regions,
+                check_pop_loop,
+            )?,
+        };
 
         if let Some(reg_match) = best_match {
             if reg_match.would_loop {
@@ -405,6 +545,130 @@ impl ParseState {
         }
     }
 
+    /// Build an iterator for the contexts we want to visit in order
+    #[allow(clippy::type_complexity)]
+    fn context_chain<'a>(
+        &'a self,
+        syntax_set: &'a SyntaxSet,
+    ) -> Result<
+        impl Iterator<Item = (bool, &'a ContextId, Option<&'a (Region, String)>)>,
+        ParsingError,
+    > {
+        let cur_level = &self.stack[self.stack.len() - 1];
+        let context = syntax_set.get_context(&cur_level.context)?;
+        let proto_start = self.proto_starts.last().cloned().unwrap_or(0);
+        // Sublime applies with_prototypes from bottom to top
+        let with_prototypes = self.stack[proto_start..].iter().flat_map(|lvl| {
+            lvl.prototypes
+                .iter()
+                .map(move |ctx| (true, ctx, lvl.captures.as_ref()))
+        });
+        let cur_prototype = context.prototype.iter().map(|ctx| (false, ctx, None));
+        let cur_context =
+            Some((false, &cur_level.context, cur_level.captures.as_ref())).into_iter();
+        Ok(with_prototypes.chain(cur_prototype).chain(cur_context))
+    }
+
+    /// What [`Self::find_best_match`] finds, by asking the patterns of `chain`
+    /// at one position after another.
+    fn find_first_match<'a>(
+        &self,
+        line: &str,
+        start: usize,
+        syntax_set: &'a SyntaxSet,
+        chain: &[Asked<'_>],
+        known: &mut Known,
+        check_pop_loop: bool,
+    ) -> Result<Option<RegexMatch<'a>>, ParsingError> {
+        let too_deep = self.stack.len() >= 100;
+        let keeps_prototypes = !self.stack[self.stack.len() - 1].prototypes.is_empty();
+        // Patterns of a context that don't match before a place, or whose first
+        // match from `start` on doesn't count.
+        let mut out: Vec<(usize, *const MatchPattern, usize)> = Vec::new();
+        for at in (start..=line.len()).filter(|at| line.is_char_boundary(*at)) {
+            let place = Place::at(line.as_bytes(), at);
+            // A match that would lead back to where the parser was.
+            let mut looping = None;
+            for (nth, asked) in chain.iter().enumerate() {
+                for planned in asked.plan.asks(place) {
+                    if !known.has(planned.needs, at) {
+                        continue;
+                    }
+                    let context = syntax_set.get_context(&planned.context)?;
+                    let pattern = context.match_at(planned.at)?;
+                    let pushes = matches!(pattern.operation, MatchOperation::Push(_));
+                    let is_out = |(context, out, until): &(usize, *const MatchPattern, usize)| {
+                        *context == nth && *out == pattern as *const MatchPattern && at < *until
+                    };
+                    if too_deep && pushes || !known.may_match(pattern, at) || out.iter().any(is_out)
+                    {
+                        continue;
+                    }
+                    let filled = match asked.captures {
+                        Some((region, text)) if pattern.has_captures => {
+                            let filled = pattern.regex_with_refs(region, text);
+                            Some(pattern.regex().filled(filled))
+                        }
+                        _ => None,
+                    };
+                    let regex = filled.as_deref().unwrap_or(pattern.regex());
+                    let end = match regex.end_at(line, at, known.ascii) {
+                        Ok(Some(end)) => end,
+                        Ok(None) => {
+                            if planned.plain {
+                                known.missed(pattern, line, at);
+                            }
+                            continue;
+                        }
+                        Err(()) => match regex.first_from(line, at) {
+                            Some((next, end)) if next == at => end,
+                            next => {
+                                let until = next.map_or(usize::MAX, |(next, _)| next);
+                                match filled {
+                                    // With other groups it may match earlier.
+                                    Some(_) => out.push((nth, pattern, until)),
+                                    None => known.misses_until(pattern, until),
+                                }
+                                continue;
+                            }
+                        },
+                    };
+                    // this is necessary to avoid infinite looping on dumb patterns
+                    if end == at && matches!(pattern.operation, MatchOperation::None) {
+                        out.push((nth, pattern, usize::MAX));
+                        continue;
+                    }
+                    let would_loop = check_pop_loop
+                        && end == start
+                        && matches!(pattern.operation, MatchOperation::Pop);
+                    // A context that is set keeps the `with_prototype`s of the
+                    // one before it, which may name groups as well.
+                    let reads_groups = planned.reads_groups
+                        || keeps_prototypes && matches!(pattern.operation, MatchOperation::Set(_));
+                    let regions = reads_groups
+                        .then(|| regex.groups_at(line, at, known.ascii))
+                        .flatten()
+                        .unwrap_or_else(|| Region::whole(at, end));
+                    let found = RegexMatch {
+                        regions,
+                        context,
+                        pat_index: planned.at,
+                        from_with_prototype: asked.from_with_prototype,
+                        would_loop,
+                    };
+                    if !would_loop {
+                        return Ok(Some(found));
+                    }
+                    looping = Some(found);
+                }
+            }
+            if looping.is_some() {
+                return Ok(looping);
+            }
+        }
+        Ok(None)
+    }
+
     fn find_best_match<'a>(
         &self,
         line: &str,
@@ -414,28 +678,7 @@ impl ParseState {
         regions: &mut Region,
         check_pop_loop: bool,
     ) -> Result<Option<RegexMatch<'a>>, ParsingError> {
-        let cur_level = &self.stack[self.stack.len() - 1];
-        let context = syntax_set.get_context(&cur_level.context)?;
-        let prototype = if let Some(ref p) = context.prototype {
-            Some(p)
-        } else {
-            None
-        };
-
-        // Build an iterator for the contexts we want to visit in order
-        let context_chain = {
-            let proto_start = self.proto_starts.last().cloned().unwrap_or(0);
-            // Sublime applies with_prototypes from bottom to top
-            let with_prototypes = self.stack[proto_start..].iter().flat_map(|lvl| {
-                lvl.prototypes
-                    .iter()
-                    .map(move |ctx| (true, ctx, lvl.captures.as_ref()))
-            });
-            let cur_prototype = prototype.into_iter().map(|ctx| (false, ctx, None));
-            let cur_context =
-                Some((false, &cur_level.context, cur_level.captures.as_ref())).into_iter();
-            with_prototypes.chain(cur_prototype).chain(cur_context)
-        };
+        let context_chain = self.context_chain(syntax_set)?;
 
         // println!("{:#?}", cur_level);
         // println!("token at {} on {}", start, line.trim_right());
@@ -455,6 +698,14 @@ impl ParseState {
 
                     // println!("matched pattern {:?} at start {} end {} (pop would loop: {}, min start: {}, initial start: {}, check_pop_loop: {}, stack_len: {})", match_pat, match_start, match_end, pop_would_loop, min_start, start, check_pop_loop, self.stack.len());
 
+                    // cagents: left out, as when `search` finds one that isn't
+                    // cached. The released loop dropped the rest of the line.
+                    let push_too_deep = matches!(match_pat.operation, MatchOperation::Push(_))
+                        && self.stack.len() >= 100;
+                    if push_too_deep {
+                        continue;
+                    }
+
                     if match_start < min_start || (match_start == min_start && pop_would_loop) {
                         // New match is earlier in text than old match,
                         // or old match was a looping pop at the same
@@ -468,13 +719,6 @@ impl ParseState {
                         pop_would_loop = check_pop_loop
                             && !consuming
                             && matches!(match_pat.operation, MatchOperation::Pop);
-
-                        let push_too_deep = matches!(match_pat.operation, MatchOperation::Push(_))
-                            && self.stack.len() >= 100;
-
-                        if push_too_deep {
-                            return Ok(None);
-                        }
 
                         best_match = Some(RegexMatch {
                             regions: match_region,

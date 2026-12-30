@@ -76,8 +76,8 @@ impl Runtime {
             if !self.sends_while_hidden() {
                 return TranscriptPass::Skipped;
             }
-            // One with queued work acts on its metadata meanwhile, so it goes
-            // cold and follows that as any other hidden chat does.
+            // One with queued work acts on its metadata meanwhile. It goes
+            // cold for that, as only then nothing is prepared along with it.
             self.cool();
         }
         if !self.presents() {
@@ -460,8 +460,8 @@ impl Runtime {
         // push it out of the window. Out of their sight the chat moves on.
         if let Some(rest) = self.scroll_memory.resting() {
             let went_on = view::went_on_since(&snapshot, &rest.message);
-            if let Some(seen) = &rest.away {
-                if went_on != Some(false) && view::arrived_since(&snapshot, seen) {
+            if let Some(seen) = self.scroll_memory.away() {
+                if went_on != Some(false) && view::arrived_since(&snapshot, &seen) {
                     self.scroll_memory.catch_up();
                     // Held for them to read in, the window stayed behind.
                     if self.window_held || snapshot.has_later {

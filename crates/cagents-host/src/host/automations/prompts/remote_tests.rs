@@ -67,6 +67,7 @@ impl Device {
             progress: Default::default(),
             asked: Default::default(),
             devices: Default::default(),
+            folders: Mutex::default(),
         }));
         host.services()
             .set_prompt_answering(Some(answering.clone()));

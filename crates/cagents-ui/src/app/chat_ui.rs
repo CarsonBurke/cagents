@@ -2,7 +2,7 @@ mod session_links;
 use super::*;
 use crate::account::cache::CatalogObservation;
 use crate::account::{Account, AccountId};
-use crate::agent::{Activity, Provider};
+use crate::agent::{Activity, ActivityState, Provider};
 use crate::app::account_ui::{ChatAccounts, HeldBy};
 use crate::app::device_keys::CloseEndpoint;
 use crate::chat::client::{Cancelled, ClientHandle, SwitchCancel, Wake};
@@ -202,6 +202,8 @@ mod field_menu;
 mod file_suggestions;
 mod filed_turn;
 mod find_navigation;
+#[cfg(test)]
+mod first_frame_tests;
 mod flow_layout;
 #[cfg(test)]
 mod frozen_source_tests;
@@ -1186,6 +1188,8 @@ pub(super) struct State {
     receiver: async_channel::Receiver<(Target, Wake)>,
     generation: u64,
     phases: HashMap<CardId, Phase>,
+    /// What the chats that connect out of sight wait for.
+    ahead: start_line::Ahead,
     reopening_checkpoints: HashMap<CardId, pending_admission::ReopeningCheckpoint>,
     reopening_deadline: Option<Instant>,
     draft_checkpoints: HashMap<CardId, DraftStartCheckpoint>,
@@ -1422,6 +1426,7 @@ impl Default for State {
             receiver,
             generation: 0,
             phases: HashMap::new(),
+            ahead: start_line::Ahead::default(),
             reopening_checkpoints: HashMap::new(),
             reopening_deadline: None,
             draft_checkpoints: HashMap::new(),
@@ -1551,9 +1556,8 @@ impl State {
         state
     }
 
-    /// Whether `card` is still connecting to its conversation, for the UI
-    /// trace.
-    pub(super) fn connecting(&self, card: CardId) -> bool {
+    /// Whether `card` is still connecting to its conversation.
+    fn connecting(&self, card: CardId) -> bool {
         matches!(self.phases.get(&card), Some(Phase::Starting(_)))
     }
 
@@ -1630,6 +1634,7 @@ impl State {
             sender: _,
             receiver: _,
             generation: _,
+            ahead: _,
             reopening_deadline: _,
             abandoned: _,
             rebinding: _,
@@ -1777,7 +1782,7 @@ impl State {
             .chain(&self.rebinding)
             .map(|target| target.card)
             .chain(self.phases.iter().filter_map(|(card, phase)| {
-                if phase.waits_in_line() {
+                if phase.can_be_left() {
                     return None;
                 }
                 let holds = match phase {
@@ -4977,7 +4982,7 @@ pub(super) struct Runtime {
     mode_to_remember: Option<String>,
     held_choices: held_choice::HeldChoices,
     /// The composer revision whose message a start that failed was made for,
-    /// so that Retry sends it again.
+    /// so that Retry sends it again. `None` once that message has left the box.
     unsent_by_start: Option<u64>,
     branch_picker: bool,
     /// How a Send now whose messages read as being sent stands, and since
@@ -5031,6 +5036,13 @@ pub(super) struct Runtime {
     kept_children: VecDeque<KeptChild>,
     presentation_revision: u64,
     presentation_evicted: bool,
+    /// Whether any picture was read since this chat came into view. Hiding it
+    /// gives back the pixels, which its widgets would hold on to.
+    read_pictures: bool,
+    /// How many times the presentation was evicted. Widgets made before that
+    /// would not bring the reader back to their place once the rows return, so
+    /// the transcript gets new ones.
+    evictions: u64,
     /// Small tail identity survives body eviction so rehydrating an unchanged
     /// publication does not invent an unread message while scrolled back.
     last_presented_tail: Option<(String, ChangeToken)>,
@@ -5360,12 +5372,13 @@ pub(super) struct Runtime {
     window_held: bool,
     /// The reader left the live end before current layout or command admission.
     deferred_hold: bool,
-    /// Since when, as a [`warm::stamp`], the agent has been held up until the
-    /// person answers it. The conversation is then likely to be opened next,
-    /// so its connection holds the body while it is hidden, read once the
-    /// agent stopped, and the request shows as soon as it is opened. `None`
-    /// also for one [`warm::WAITING`] others have been waiting less long than.
-    awaits_answer: Option<u64>,
+    /// Since when, as a [`warm::stamp`], the connection holds the chat's
+    /// messages while it is hidden, so that they show as soon as it is
+    /// opened: since it was attached or left, or since its agent last came to
+    /// rest. `None` once later ones have taken up what [`warm::HELD`] allows.
+    held_since: Option<u64>,
+    /// What the agent was last seen to be doing, which tells when it stops.
+    followed: ActivityState,
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,

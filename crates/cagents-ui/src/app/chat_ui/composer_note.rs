@@ -707,6 +707,7 @@ impl Runtime {
     /// draft set aside while a sent prompt goes again stays, as does what may
     /// have been sent of it.
     pub(super) fn clear_composer_notes(&mut self) {
+        self.unsent_by_start = None;
         let sent = self.composer_notes.sent.take();
         self.composer_notes = Notes {
             sent: sent.filter(|_| self.history.draft().is_some()),

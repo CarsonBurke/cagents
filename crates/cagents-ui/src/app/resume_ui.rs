@@ -560,8 +560,23 @@ impl Scope {
                 .as_ref()
                 .map_or_else(String::new, |worktree| worktree.label.clone()),
             Reach::Project => self.project.clone(),
-            Reach::Everywhere => "Everywhere".into(),
+            // It lists one computer's conversations, whatever others are
+            // linked.
+            Reach::Everywhere => super::device_refusals::environment_computer(None).into_owned(),
             Reach::Unsent => "Unsent".into(),
+        }
+    }
+
+    /// Where `reach` looks, within a sentence: "in cagents".
+    fn place(&self, reach: Reach) -> String {
+        match reach {
+            Reach::Everywhere => format!(
+                "on {}",
+                crate::device::selected().map_or(super::device_refusals::THIS_COMPUTER, |device| {
+                    device.name.as_str()
+                })
+            ),
+            reach => format!("in {}", self.label(reach)),
         }
     }
 }
@@ -4692,6 +4707,13 @@ impl Cagents {
             && let Some(scope) = self.enter_closed_card_home(home)
         {
             return (true, scope);
+        }
+        if let Some(place) = self.run_chat_place(card, directory) {
+            let shown = self.show_bot_place(place);
+            return (
+                self.shown_bot_place() == Some(place) || self.slots_shown(),
+                shown,
+            );
         }
         if home.is_none()
             && let Some(channel) = self.durable.active_channel
