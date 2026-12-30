@@ -309,6 +309,9 @@ impl State {
     /// The person saved `automation` or turned it on, as it is here. Until it
     /// does something else, turning it on again takes one press anywhere.
     pub fn agree_to(&mut self, automation: &Automation) {
+        // What its page had them read before gives way to this.
+        self.read_first
+            .take_if(|read| read.automation == automation.id);
         self.agreed.insert(automation.id, automation.what_it_does());
     }
 

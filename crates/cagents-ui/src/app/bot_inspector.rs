@@ -471,7 +471,7 @@ impl Cagents {
         self.bot_inspector.errors.remove(&id);
         self.expect_bot_chat(id);
         let context = transport::Context::capture();
-        let agreed = self.automation_ui.agreed_to(id).map(str::to_owned);
+        let agreed = self.automation_ui.read_or_agreed(id).map(str::to_owned);
         let request = self.automation_ui.manual_request(id, execution_revision);
         iced::Task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -606,13 +606,23 @@ impl Cagents {
                     return Task::none();
                 }
                 let drawn = self.drawn_bot(id);
+                let agreed = self.automation_ui.read_or_agreed(id);
                 let seen = drawn.map(|bot| bot.revision);
-                if let Some(bot) = drawn.filter(|bot| {
-                    let agreed = self.automation_ui.agreed_to(id);
-                    crate::automation_ui::runs_as_agreed(bot, bot.revision, agreed)
-                }) {
+                if let Some(bot) = drawn
+                    .filter(|bot| crate::automation_ui::runs_as_agreed(bot, bot.revision, agreed))
+                {
                     let (revision, execution_revision) = (bot.revision, bot.execution_revision);
                     return self.run_bot(id, revision, execution_revision);
+                }
+                // One that is off runs on its page, once that was read.
+                if let Some(revision) = seen
+                    && agreed.is_some()
+                {
+                    return self.act_on_bots(crate::sidebar::BotsAction::Do {
+                        id,
+                        revision,
+                        action: BotAction::Run,
+                    });
                 }
                 self.handle_bot_inspector(Action::ReviewBeforeRunning { id, seen })
             }
@@ -1634,6 +1644,39 @@ mod tests {
         app.automation_ui.update(shown);
         assert!(matches!(press(&app, &changed), Ok(Started::Done(_))));
         assert_eq!(press(&app, &again), first);
+    }
+
+    /// Play goes by what the page had the person read as well, rather than
+    /// opening it at every press.
+    #[test]
+    fn play_runs_a_bot_once_its_page_was_read() {
+        use crate::automation_ui::test_support;
+        for enabled in [false, true] {
+            let mut app = crate::app::tests::context_inspector_test_app(true);
+            let mut bot = test_support::automation();
+            bot.enabled = enabled;
+            if enabled {
+                // The daemon's record doesn't say how a command read.
+                bot.definition.command = Some(crate::automations::CommandChoice {
+                    id: Uuid::new_v4(),
+                    name: "Release check".into(),
+                    revision: Some(7),
+                    input: None,
+                    question: None,
+                });
+            }
+            let id = bot.id;
+            app.bot_inspector.cache.insert(id, bot.clone());
+            drop(app.handle_bot_inspector(Action::RunNow { id }));
+            assert!(app.automation_ui.showing_for_test() && !app.is_changing_bot(id));
+            app.automation_ui
+                .update(test_support::shown_as(&app.automation_ui, bot));
+            app.automation_ui.say_read_first(id, BotAction::Run, false);
+            drop(app.handle_bot_inspector(Action::RunNow { id }));
+            assert!(!app.automation_ui.showing_for_test());
+            assert_eq!(app.is_changing_bot(id), enabled, "it runs in place");
+            assert_eq!(app.automation_ui.can_open_run(), enabled, "or on its page");
+        }
     }
 
     /// It says what starts the bot, where, and what went wrong; while it is

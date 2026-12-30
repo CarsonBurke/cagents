@@ -10541,6 +10541,61 @@ fn a_page_that_opened_instead_says_why() {
     assert_eq!(said(&state, "then turn it on"), 0);
 }
 
+/// What the person made of a bot after its page had them read it is what their
+/// next press goes by, wherever that is.
+#[test]
+fn ones_own_change_after_reading_a_page_needs_no_other_press() {
+    use crate::automations::LifecycleCause::Created;
+    let bot = paused_bot();
+    let read = || {
+        let (mut state, _) = pressed_elsewhere(&bot, BotAction::Enable);
+        answer(&mut state, Ok(recorded(&bot, &[Created])));
+        assert_eq!(said(&state, "Read what it does"), 1);
+        state.pending = None;
+        state
+    };
+    let reply = |state: &mut State, now: &Automation| {
+        answer(state, Ok(Response::Automation(Box::new(now.clone()))));
+    };
+
+    // Its instructions, saved with it off.
+    let mut state = read();
+    state.update(Action::Edit);
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Insert('!'),
+    )));
+    let Some(Request::Edit { definition, .. }) = sent(state.update(Action::Save)) else {
+        panic!("the edit is saved");
+    };
+    let mut edited = saved(&state, false);
+    edited.definition = definition;
+    assert_ne!(edited.what_it_does(), bot.what_it_does());
+    reply(&mut state, &edited);
+    assert!(enables_as_agreed(&edited, state.read_or_agreed(bot.id)));
+    assert_eq!(said(&state, "Read what it does"), 0);
+
+    // Its triggers, after its switch elsewhere turned it on.
+    let mut state = read();
+    let mut on = bot.clone();
+    on.enabled = true;
+    state.agree_to(&on);
+    state.selected = Some(on);
+    state.update(Action::OpenTriggerForm);
+    state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
+    state.update(Action::AddTrigger {
+        revision: bot.revision,
+    });
+    let Some(Request::Edit { definition, .. }) =
+        answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()))
+    else {
+        panic!("the trigger is saved");
+    };
+    let mut other = saved(&state, false);
+    other.definition = definition;
+    reply(&mut state, &other);
+    assert!(enables_as_agreed(&other, state.read_or_agreed(bot.id)));
+}
+
 /// The daemon's record names the command line and other devices as it does this
 /// window, so it says nothing against what this window remembers.
 #[test]
