@@ -409,6 +409,141 @@ fn a_subagent_being_stopped_is_allowed_nothing() {
     allowed(&command(&mut codex, json!({})));
 }
 
+const ACCESS: &str = "item/permissions/requestApproval";
+
+/// `codex` in a turn in which YOLO was picked, and then read only again. Before
+/// that, `asks` was given access.
+fn given_access(asks: Value) -> Codex {
+    let mut codex = asking();
+    subagent(&mut codex, Some("readOnly"));
+    pick(&mut codex, "yolo");
+    let mut params = json!({"permissions":{"network":{"enabled":true}}});
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(asks.as_object().unwrap().clone());
+    assert!(answered(&ask(&mut codex, ACCESS, params)).is_some());
+    pick(&mut codex, "readOnly");
+    assert_eq!(told(&codex), (None, Some("readOnly")));
+    codex
+}
+
+fn child_boundary(codex: &mut Codex, method: &str, turn: &str) -> Step {
+    codex
+        .receive(json!({"method":method,"params":{"threadId":"child",
+            "turn":{"id":turn,"status":"completed","items":[]}}}))
+        .unwrap()
+}
+
+#[test]
+fn access_given_to_a_subagent_stays_until_its_own_turn_ends() {
+    let in_child = || json!({"threadId":"child","turnId":"child-turn"});
+    let mut codex = given_access(in_child());
+    let ended = boundary(&mut codex, "turn/completed", TURN);
+    assert_eq!(modes(&ended).0.flatten(), None, "the subagent still has it");
+    assert_eq!(told(&codex), (None, Some("readOnly")));
+    // The next turn has the mode picked, once none could still begin in the one
+    // before, but the chat still has more than that.
+    codex.settling = None;
+    boundary(&mut codex, "turn/started", "turn-2");
+    assert_eq!(told(&codex), (None, Some("readOnly")));
+    let ended = child_boundary(&mut codex, "turn/completed", "child-turn");
+    assert_eq!(modes(&ended), (Some(Some("readOnly")), Some(None)));
+
+    // Full access is no less than what it has.
+    let mut codex = asking();
+    subagent(&mut codex, Some("readOnly"));
+    pick(&mut codex, "yolo");
+    let mut params = in_child();
+    params["permissions"] = json!({"network":{"enabled":true}});
+    ask(&mut codex, ACCESS, params);
+    boundary(&mut codex, "turn/completed", TURN);
+    assert_eq!(told(&codex), (Some("yolo"), None));
+    // A mode picked once the turn is over is.
+    pick(&mut codex, "readOnly");
+    codex.settling = None;
+    codex.permission_mode = Some("readOnly".into());
+    codex.tell_next_mode(&mut Step::default());
+    assert_eq!(told(&codex), (None, Some("readOnly")));
+}
+
+/// The next process of the thread, on a server that was kept, where `turn` runs.
+fn next_process(left: &str, turn: Option<&str>) -> (Codex, Step) {
+    let mut codex = adapter();
+    codex.take_over(left);
+    codex.initialize().unwrap();
+    codex.tell_next_mode(&mut Step::default());
+    let attach = Pending::Attach {
+        renamed: None,
+        source_order: 0,
+    };
+    codex
+        .call(&mut Step::default(), "thread/resume", json!({}), attach)
+        .unwrap();
+    let id = format!("cagents-{}", codex.next_id);
+    let status = if turn.is_some() { "active" } else { "idle" };
+    let turns: Vec<_> = turn
+        .iter()
+        .map(|turn| json!({"id":turn,"status":"inProgress","items":[]}))
+        .collect();
+    let step = codex
+        .receive(json!({"id":id,"result":{
+            "thread":{"id":"thread-exact","canAcceptDirectInput":true,"status":{"type":status}},
+            "approvalPolicy":"on-request","sandbox":{"type":"readOnly"},"model":"model",
+            "activePermissionProfile":null,
+            "initialTurnsPage":{"data":turns,"nextCursor":null}}}))
+        .unwrap();
+    (codex, step)
+}
+
+#[test]
+fn a_turn_with_more_access_is_known_after_a_new_connection() {
+    let codex = given_access(json!({}));
+    let left = codex.left_told.clone();
+    assert_eq!(
+        serde_json::from_str::<Value>(&left).unwrap()["given"],
+        json!([{"threadId":"thread-exact","turnId":TURN}])
+    );
+    let (mut next, opened) = next_process(&left, Some(TURN));
+    assert_eq!(modes(&opened), (Some(None), Some(Some("readOnly"))));
+    shown(&command(&mut next, json!({})));
+    let ended = boundary(&mut next, "turn/completed", TURN);
+    assert_eq!(modes(&ended), (Some(Some("readOnly")), Some(None)));
+
+    // Another turn has the mode of the thread, and so has one that was given
+    // nothing.
+    for (left, turn) in [(&*left, Some("turn-2")), (&*left, None), ("", Some(TURN))] {
+        let (next, _) = next_process(left, turn);
+        assert_eq!(told(&next), (Some("readOnly"), None), "{turn:?}");
+    }
+}
+
+#[test]
+fn nothing_is_left_once_the_turn_with_more_access_ended() {
+    let mut codex = given_access(json!({}));
+    boundary(&mut codex, "turn/completed", TURN);
+    assert_eq!(codex.left_told, "");
+}
+
+/// The next process hears of a subagent only once Codex has listed it.
+#[test]
+fn a_subagent_with_more_access_is_awaited_by_a_new_connection() {
+    let mut codex = given_access(json!({"threadId":"child","turnId":"child-turn"}));
+    boundary(&mut codex, "turn/completed", TURN);
+    let (mut next, _) = next_process(&codex.left_told, None);
+    assert_eq!(told(&next), (None, Some("readOnly")));
+    subagent(&mut next, Some("readOnly"));
+    assert_eq!(told(&next), (None, Some("readOnly")));
+    child_boundary(&mut next, "turn/completed", "child-turn");
+    assert_eq!(told(&next), (Some("readOnly"), None));
+
+    let (mut next, _) = next_process(&codex.left_told, None);
+    next.pending
+        .retain(|_, pending| !matches!(pending, Pending::ChildList { .. }));
+    next.tell_next_mode(&mut Step::default());
+    assert_eq!(told(&next), (Some("readOnly"), None), "it is gone");
+}
+
 #[test]
 fn a_subagent_is_answered_for_only_in_the_mode_of_the_turn() {
     for (mode, answers) in [

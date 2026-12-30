@@ -476,7 +476,10 @@ impl Codex {
         if let Some(mode) = self.settling.take().and_then(|settling| settling.reported) {
             self.report_permission_mode(Some(mode), &mut step);
         }
-        if self.ahead.take().is_some() {
+        let shown = self.mode_shown().map(str::to_owned);
+        self.ahead = None;
+        self.given.clear();
+        if shown != self.permission_mode {
             step.events
                 .push(Event::PermissionMode(self.permission_mode.clone()));
         }

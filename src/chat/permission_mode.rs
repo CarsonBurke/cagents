@@ -172,15 +172,16 @@ pub const UNTIL_TURN_ENDS: &str = "In force until this turn ends";
 /// from the moment that is chosen, so it goes on as if it had that.
 ///
 /// Codex's read-only turn that asks has its file changes in the folder allowed
-/// from the moment workspace write is chosen, but not its commands. A turn that
-/// no mode stands for can have been given access that it keeps.
+/// from the moment workspace write is chosen, but not its commands. Where no
+/// mode stands for what runs, it or a subagent can have been given access that it
+/// keeps.
 pub fn turn_keeps(provider: Provider, now: Option<&str>, next: &str) -> Option<String> {
     let asks = !now.is_some_and(|now| never_asks(provider, now));
     if asks && skips_approvals(next) {
         return None;
     }
     let Some(now) = now else {
-        return Some("This turn keeps the access it was given.".into());
+        return Some("Work already given access keeps it until it ends.".into());
     };
     let writes = provider == Provider::Codex
         && matches!(
@@ -191,7 +192,7 @@ pub fn turn_keeps(provider: Provider, now: Option<&str>, next: &str) -> Option<S
             )
         );
     Some(if asks && writes && codex_reads_only(now) {
-        "Commands still ask until this turn ends.".into()
+        "Files can change now. Commands still ask until this turn ends.".into()
     } else {
         format!("This turn keeps {}.", label(provider, now))
     })
@@ -562,11 +563,11 @@ mod tests {
         );
         assert_eq!(
             keeps(Some("readOnly"), "workspaceWrite").as_deref(),
-            Some("Commands still ask until this turn ends.")
+            Some("Files can change now. Commands still ask until this turn ends.")
         );
         assert_eq!(
             keeps(Some("readOnly"), "never/workspace-write").as_deref(),
-            Some("Commands still ask until this turn ends.")
+            Some("Files can change now. Commands still ask until this turn ends.")
         );
         assert_eq!(
             keeps(Some("readOnly"), "untrusted/workspace-write").as_deref(),
@@ -578,7 +579,7 @@ mod tests {
         );
         assert_eq!(
             keeps(None, "readOnly").as_deref(),
-            Some("This turn keeps the access it was given.")
+            Some("Work already given access keeps it until it ends.")
         );
         assert_eq!(
             keeps(Some("yolo"), "readOnly").as_deref(),
