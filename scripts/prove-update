@@ -821,7 +821,7 @@ def chat_to_open(seen, wanted=None):
 def chat_trouble(seen, over):
     """What is wrong with the chat in a window that shows these texts. It may still be trying unless all is `over`."""
     seen = "\n".join(seen.values())
-    if says := re.search(r"Could not reconnect.*|\bDisconnected\b" + (r"|\bReconnecting\b|\bReopen chat\b" if over else ""), seen):
+    if says := re.search(r"Could not reconnect.*|\bDisconnected\b" + (r"|\bReconnecting\b|\bReopen chat\b|\bThis chat stopped (?:after|when)\b" if over else ""), seen):
         return f"says {says[0]!r}"
     return "shows nothing of it" if over and not re.search(r"Completed prompt|step-\d", seen) else None
 

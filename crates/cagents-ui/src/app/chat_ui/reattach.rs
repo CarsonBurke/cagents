@@ -538,10 +538,12 @@ impl Cagents {
     }
 
     /// Whether a start under way for `card` turns away what its reader sends.
-    /// The window's own attempt to bring a conversation back in silence
-    /// doesn't: a message waits for it, and a second press changes nothing.
+    /// Neither one that a message sent there waits for already, nor the
+    /// window's own attempt to bring a conversation back in silence does: a message waits for it, and a second press changes nothing.
     pub(in crate::app) fn chat_start_refuses_sending(&self, card: CardId) -> bool {
-        self.chat_start_pending(card) && !self.chat_attaches_quietly(card)
+        self.chat_start_pending(card)
+            && !self.chat_attaches_quietly(card)
+            && !self.start_carries_message(card)
     }
 
     /// Whether something of the reader's waits for `card`'s conversation to
@@ -606,6 +608,12 @@ impl Cagents {
         }
         runtime.idle_resume = Some((None, pending));
         let _ = runtime.present();
+        self.reattach_for_message(target.card, now)
+    }
+
+    /// Asks for `card`'s conversation at once, now that something of the
+    /// reader's waits for its return.
+    pub(super) fn reattach_for_message(&mut self, card: CardId, now: Instant) -> Task<Message> {
         // Nobody would answer while the daemon is known to be gone, and the
         // next one is asked as soon as it answers.
         if matches!(
@@ -614,7 +622,7 @@ impl Cagents {
         ) {
             return Task::none();
         }
-        self.reattach_now(target.card, now)
+        self.reattach_now(card, now)
     }
 
     /// `card`'s pane says from now on that its connection is lost, so what its
@@ -1642,7 +1650,7 @@ pub(super) mod tests {
                 image_job,
                 Ok(image.clone()),
             )));
-            assert!(app.waits_for_chat_return(card));
+            assert!(chat_runtime(&app, card).holds_until_connected());
             let offered = next_chat_action(&executor, settled, |action| {
                 matches!(action, Action::Ready(..))
             });
@@ -1747,12 +1755,9 @@ pub(super) mod tests {
         });
         drop(app.update(prepared));
         assert_eq!(chat_runtime(&app, card).composer_note(), None);
-        assert!(app.waits_for_chat_return(card));
-        assert!(app.chat_composer_read_only(card));
-        // Once a message waits for return, the box is fixed and refuses paste.
-        drop(app.update(Message::ChatUi(Action::Paste(target))));
-        assert_eq!(chat_runtime(&app, card).attachment_inserts.count(), 0);
-        assert!(chat_runtime(&app, card).composer_note().is_some());
+        // The message waits by itself, and the box is free for the next one.
+        assert!(chat_runtime(&app, card).holds_until_connected());
+        assert!(!app.chat_composer_read_only(card));
 
         let attaching = attempt(&app, card).expect("reattach attempt in flight");
         let handle = fixture_handle(&app, card, Some(THREAD));
@@ -1877,7 +1882,7 @@ pub(super) mod tests {
         let settled = app.update(prepared);
         assert_eq!(chat_runtime(&app, card).composer_note(), None);
         assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Quiet);
-        assert!(app.waits_for_chat_return(card));
+        assert!(chat_runtime(&app, card).holds_until_connected());
         let offered = next_chat_action(&executor, settled, |action| {
             matches!(action, Action::Ready(..))
         });
@@ -1940,8 +1945,9 @@ pub(super) mod tests {
             // It is on its way, so another press has nothing to add.
             submit(&mut app, card);
             let runtime = chat_runtime(&app, card);
-            assert!(runtime.idle_resume.is_some(), "attaching: {attaching}");
-            assert_eq!(runtime.composer.text().trim(), "Go on");
+            assert!(runtime.holds_until_connected(), "attaching: {attaching}");
+            assert_eq!(runtime.followups.len(), 1, "attaching: {attaching}");
+            assert_eq!(runtime.composer.text().trim(), "");
             assert_eq!(runtime.composer_note(), None, "attaching: {attaching}");
 
             reconnect(&mut app, card);
@@ -1972,6 +1978,7 @@ pub(super) mod tests {
                 drop(app.update(Message::DaemonHealth(away())));
             }
             let card = working_chat_quietly_lost(&mut app, Instant::now());
+            chat_runtime_mut(&mut app, card).show(true);
             write(&mut app, card, "Go on");
             submit(&mut app, card);
             // Nobody would answer while the daemon is known to be gone.
@@ -1984,16 +1991,10 @@ pub(super) mod tests {
                 let runtime = chat_runtime(&app, card);
                 assert_eq!(runtime.rejoin, Rejoin::Quiet);
                 assert!(runtime.send_under_way(), "known: {known}");
-                assert_eq!(runtime.composer.text().trim(), "Go on");
                 assert_eq!(runtime.composer_note(), None);
-                assert!(
-                    visible_text(&app, card)
-                        .iter()
-                        .any(|text| text == "Connecting to this chat…"),
-                    "the pane says what the message waits for"
-                );
-                // It is what goes, so nothing changes it meanwhile.
-                assert!(app.chat_composer_read_only(card));
+                let said = visible_text(&app, card);
+                assert!(said.iter().any(|text| text == "Go on"), "{said:?}");
+                assert!(!app.chat_composer_read_only(card));
                 make_attempt(&mut app, card);
             }
 
@@ -2008,6 +2009,53 @@ pub(super) mod tests {
                 Some("Go on"),
                 "known: {known}"
             );
+        }
+    }
+
+    /// The chat can come back with its agent ended meanwhile. The message
+    /// starts it, as one sent then would, also where more is being written.
+    #[test]
+    fn a_message_goes_where_the_chat_comes_back_with_its_agent_ended() {
+        for written in [false, true] {
+            let mut app = test_app();
+            let card = working_chat_quietly_lost(&mut app, Instant::now());
+            write(&mut app, card, "Go on");
+            submit(&mut app, card);
+            if written {
+                write(&mut app, card, "And then");
+            }
+            let back = |app: &mut Cagents, exited: bool| {
+                let attempt = app.chat_ui.attempt(card).expect("an attempt is out");
+                let (target, mut session) = (attempt.target, attempt.session.clone());
+                session.native_continuity =
+                    chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+                let snapshot = Snapshot {
+                    ready: !exited,
+                    exited,
+                    session_id: session.launch.session_id.clone(),
+                    ..Default::default()
+                };
+                let handle = Arc::new(ClientHandle::fixture(session, snapshot));
+                answer_start(app, target, Ok(handle));
+            };
+            back(&mut app, true);
+            let started = app.chat_ui.attempt(card).expect("the message starts it");
+            assert_eq!(started.intent, chat::Intent::Resume);
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.holds_until_connected());
+            assert_eq!(runtime.composer_note(), None);
+
+            back(&mut app, false);
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(
+                runtime
+                    .commands
+                    .in_flight()
+                    .and_then(|sent| sent.sent.as_deref()),
+                Some("Go on")
+            );
+            let left = if written { "And then" } else { "" };
+            assert_eq!(runtime.composer.text().trim(), left);
         }
     }
 
@@ -2076,7 +2124,7 @@ pub(super) mod tests {
             // Before the next attempt is due.
             spend_quick_attempts(&mut app, card);
             drop(app.show_reattaching());
-            assert_eq!(chat_runtime(&app, card).idle_resume.is_some(), attempting);
+            assert_eq!(chat_runtime(&app, card).holds_until_connected(), attempting);
             if attempting {
                 refuse(&mut app, card, chat::Recovery::Unreached);
             }
@@ -2087,7 +2135,8 @@ pub(super) mod tests {
             let said = visible_text(&app, card);
             assert!(
                 said.iter()
-                    .any(|text| text.contains("wasn't sent") || text.contains("Nothing was sent")),
+                    .any(|text| text.contains("wasn't sent")
+                        || text.contains("Your message is kept")),
                 "attempting: {attempting}, failed before: {failed_before}: {said:?}"
             );
         }
@@ -3259,7 +3308,13 @@ pub(super) mod tests {
         reconnect(&mut app, card);
         let runtime = chat_runtime(&app, card);
         assert!(!runtime.disconnected);
-        assert_eq!(runtime.commands.outgoing().count(), 1);
+        assert_eq!(
+            runtime
+                .commands
+                .in_flight()
+                .and_then(|sent| sent.sent.as_deref()),
+            Some("Go on")
+        );
         drop(app.pump_reattach(Instant::now() + Duration::from_secs(3600)));
         assert!(attempt(&app, card).is_none(), "nothing is left to retry");
         assert_eq!(
@@ -4590,7 +4645,7 @@ pub(super) mod tests {
                 "submitting a new prompt must drop stop_on_return"
             );
             assert!(
-                runtime.send_waits_for_provider(),
+                runtime.holds_until_connected(),
                 "draft must be queued for reconnect, not silently swallowed"
             );
             assert_eq!(runtime.composer_note(), None);

@@ -2227,7 +2227,7 @@ impl Runtime {
             if self.is_draft() {
                 reopen.draft_headline().to_owned()
             } else {
-                reopen.headline(&self.computer()).into_owned()
+                reopen.headline(self.session.launch.provider).into_owned()
             }
         } else {
             summary

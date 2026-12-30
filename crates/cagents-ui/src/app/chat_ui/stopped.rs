@@ -377,7 +377,7 @@ impl Runtime {
                     if self.is_draft() {
                         ("Send again", Press::SendAgain, enabled)
                     } else {
-                        ("Try again", Press::Reconnect, enabled)
+                        ("Retry", Press::Reconnect, enabled)
                     }
                 });
                 return Stopped {
@@ -819,7 +819,7 @@ impl Runtime {
         }
         if let Some(provider) = self.missing_cli_provider() {
             return Some(format!(
-                "Install {}, press Try again above, then {then}.",
+                "Install {}, press Retry above, then {then}.",
                 provider.label()
             ));
         }
@@ -873,7 +873,7 @@ impl Runtime {
     }
 
     /// Whether the first recovery button is styled as the next step. Not
-    /// while a restart is the way back: every button gives that up.
+    /// while waiting is the way back: every button gives that up.
     pub(super) fn emphasizes_recovery(&self) -> bool {
         !self
             .start_blocked
@@ -914,8 +914,12 @@ impl Runtime {
     fn connection_failed_card(&self, stopped: Stopped) -> Element<'static, Message> {
         let mut said = self.connection_cause();
         if self.composer_has_draft() {
-            said.push_str(" Nothing was sent. What you wrote is kept below.");
+            if !said.is_empty() {
+                said.push(' ');
+            }
+            said.push_str("Your message is kept.");
         }
+        let body = (!said.is_empty()).then(|| failure::card_text(said));
         let again = stopped.primary.map(|(_, pressed, enabled)| {
             crate::ui_controls::button::primary("Retry")
                 .description("Connects this chat again, and sends what couldn't be sent")
@@ -926,7 +930,7 @@ impl Runtime {
         let card = self.failure_card(
             crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
             format!("{} didn't connect", self.session.launch.provider.label()),
-            vec![failure::card_text(said)],
+            body.into_iter().collect(),
             again.into_iter().collect(),
             failure,
         );
@@ -943,9 +947,9 @@ impl Runtime {
     /// connected" or offers a looping Reconnect.
     ///
     /// While `waiting_for_account_home` is true, account recovery above the
-    /// pane stays the primary action and `Try again` is withheld so the error
+    /// pane stays the primary action and `Retry` is withheld so the error
     /// and install/accounts action remain visible without offering a blocked
-    /// retry. While `waiting_for_workspace` is true, `Try again` yields to
+    /// retry. While `waiting_for_workspace` is true, `Retry` yields to
     /// [`WAITING_FOR_WORKSPACE`] while keeping the error and install/accounts
     /// action visible.
     pub(super) fn missing_cli_controls(
@@ -998,7 +1002,7 @@ impl Runtime {
                 })
             });
             Some(
-                action_button("Try again", primary)
+                action_button("Retry", primary)
                     .on_press_maybe(retry_message)
                     .into(),
             )

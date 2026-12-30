@@ -877,6 +877,13 @@ impl Cagents {
                     self.chat_card_runtime_mut(target)
                         .and_then(Runtime::take_stop_on_return)
                 };
+                // What waited for the chat's return waits for this one.
+                if !disconnected
+                    && let Some(runtime) = self.chat_card_runtime_mut(target)
+                    && let Some((waits_for @ None, _)) = &mut runtime.idle_resume
+                {
+                    *waits_for = Some(target);
+                }
                 // It is back with its agent ended, which the message was to
                 // start all the same.
                 let starts_agent = if confirmed || disconnected {
@@ -885,10 +892,14 @@ impl Cagents {
                     self.message_starting_agent(target, attempt.intent)
                 };
                 if !confirmed {
-                    self.end_idle_resume(target);
+                    if starts_agent.is_none() {
+                        self.end_idle_resume(target);
+                    }
                 } else if let Some(runtime) = self.chat_card_runtime_mut(target)
                     // What was chosen meanwhile is set first.
                     && runtime.held_choices.is_empty()
+                    // Until it is ready, its provider can still fail to come.
+                    && (runtime.snapshot.ready || runtime.silently_parked())
                 {
                     runtime.followups_connected();
                 }
@@ -946,7 +957,10 @@ impl Cagents {
                 } else if let Some(pending) = idle_resume_action {
                     self.dispatch_idle_resume(target, pending)
                 } else if let Some(pending) = starts_agent {
-                    self.wake_parked_chat(target, pending)
+                    match pending {
+                        Some(pending) => self.wake_parked_chat(target, pending),
+                        None => self.wake_for_messages(target),
+                    }
                 } else {
                     Task::none()
                 };

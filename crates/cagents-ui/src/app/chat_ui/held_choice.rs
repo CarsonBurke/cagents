@@ -3,8 +3,9 @@
 //!
 //! Choosing one starts nothing. The composer shows it at once, and it is set
 //! before anything written here goes, once a message (or anything else) has
-//! brought the chat back. Where the agent refuses it, the message stays
-//! unsent, as it was written to be answered with that choice.
+//! brought the chat back: [`Cagents::next_chat_command`], which every command
+//! passes, sends no message while one is held. Where the agent refuses it, the
+//! message stays unsent, as it was written to be answered with that choice.
 use super::*;
 
 /// What was chosen, in the order it is set.
@@ -73,8 +74,12 @@ impl HeldChoices {
         self.choices.push(HeldChoice { command, terms });
     }
 
-    fn drop_choice(&mut self, command: &Command) {
+    /// Lets go of `command`. Whether it was still chosen, rather than another
+    /// in its place.
+    fn drop_choice(&mut self, command: &Command) -> bool {
+        let before = self.choices.len();
         self.choices.retain(|held| held.command != *command);
+        self.choices.len() != before
     }
 }
 
@@ -108,8 +113,12 @@ impl Runtime {
                 || ((self.disconnected || self.provider_stopped()) && self.returns_on_send()))
     }
 
-    /// Whether the chat already has what `command` sets.
+    /// Whether the chat already has what `command` sets, and nothing on its
+    /// way there changes that.
     fn has_choice(&self, command: &Command) -> bool {
+        if self.commands.sets_as(command) {
+            return false;
+        }
         let snapshot = &self.snapshot;
         match command {
             Command::SetModel { model, reasoning } => {
@@ -152,12 +161,39 @@ impl Cagents {
         self.apply_held_choice(target).unwrap_or_else(Task::none)
     }
 
+    /// Whether what waits to go to `target` has to wait on for a choice held
+    /// there, and what sets that one meanwhile. Nothing the agent would work
+    /// on goes under another choice than the reader sees.
+    pub(super) fn held_choice_gates(&mut self, target: Target) -> Option<Task<Message>> {
+        let runtime = self.chat_runtime_mut(target)?;
+        if runtime.held_choices.is_empty() || !runtime.commands.works_next() {
+            return None;
+        }
+        if let Some((id, _)) = &runtime.held_choices.going
+            && runtime.commands.iter().any(|pending| pending.id == *id)
+        {
+            // It goes next, or is there already.
+            runtime.commands.put_before_work(*id);
+            return None;
+        }
+        if !runtime.connected() {
+            // They go together once the chat is back.
+            return Some(Task::none());
+        }
+        if runtime.provider_stopped() {
+            let provider = runtime.session.launch.provider.label();
+            self.held_choice_refused(target, format!("{provider} stopped."));
+            return None;
+        }
+        self.apply_held_choice(target)
+    }
+
     /// Sets the next of `target`'s held choices, which go before anything
     /// written here does. `None` where there is none to wait for.
     pub(super) fn apply_held_choice(&mut self, target: Target) -> Option<Task<Message>> {
         loop {
             let runtime = self.chat_runtime_mut(target)?;
-            if runtime.disconnected || runtime.provider_stopped() {
+            if !runtime.connected() || runtime.provider_stopped() {
                 return None;
             }
             if let Some((id, _)) = &runtime.held_choices.going
@@ -172,6 +208,7 @@ impl Cagents {
                 return Some(Task::none());
             }
             let (command, terms) = (held.command.clone(), held.terms);
+            runtime.commands.supersede(&command);
             if runtime.has_choice(&command) {
                 runtime.held_choices.drop_choice(&command);
                 continue;
@@ -186,12 +223,15 @@ impl Cagents {
                         target,
                         "Allow edits no longer fits this chat's permissions.".into(),
                     );
-                    return Some(self.run_waiting_action(target));
+                    continue;
                 }
             }
             if let Command::SetPermissionMode { mode } = &command {
                 runtime.mode_to_remember = (terms == Terms::Remember).then(|| mode.clone());
             }
+            // Named before it is lined up, which may send it.
+            runtime.held_choices.going =
+                Some((runtime.next_command.wrapping_add(1), command.clone()));
             let sent = self.enqueue_chat_command(
                 target,
                 command.clone(),
@@ -199,16 +239,15 @@ impl Cagents {
                 None,
                 LatestReader::Follow,
             );
+            if sent.is_some() {
+                return sent;
+            }
             let runtime = self.chat_runtime_mut(target)?;
-            let Some(sent) = sent else {
-                runtime.mode_to_remember = None;
-                runtime.held_choices.drop_choice(&command);
-                let what = setting_name(&command);
-                self.held_choice_refused(target, format!("Couldn't change {what}."));
-                return Some(self.run_waiting_action(target));
-            };
-            runtime.held_choices.going = Some((runtime.next_command, command));
-            return Some(sent);
+            runtime.held_choices.going = None;
+            runtime.mode_to_remember = None;
+            runtime.held_choices.drop_choice(&command);
+            let what = setting_name(&command);
+            self.held_choice_refused(target, format!("Couldn't change {what}."));
         }
     }
 
@@ -241,14 +280,14 @@ impl Cagents {
         };
         let _ = runtime.commands.finish(id);
         runtime.mode_to_remember = None;
-        if runtime.connected() {
-            runtime.held_choices.drop_choice(&command);
+        // Otherwise it goes when the chat is back again.
+        if runtime.connected() && runtime.held_choices.drop_choice(&command) {
             let refused = runtime.setting_refused(setting_name(&command), &error);
             self.held_choice_refused(target, refused);
         }
-        // Otherwise it goes when the chat is back again.
+        let next = self.apply_held_choice(target);
         Ok(Task::batch([
-            self.run_waiting_action(target),
+            next.unwrap_or_else(|| self.run_waiting_action(target)),
             self.next_chat_command(target),
         ]))
     }
@@ -259,22 +298,27 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return;
         };
-        let mut unsent = runtime.return_unconnected_followups();
+        let mut unsent = runtime.take_back_waiting();
+        unsent |= runtime.return_unconnected_followups();
         if runtime.going_followups().next().is_some() {
             runtime.followups_stopped = true;
             unsent = true;
         }
-        if matches!(
-            runtime.idle_resume,
-            Some((_, IdleResumeAction::Submit { .. }))
-        ) {
-            runtime.idle_resume = None;
-            unsent = true;
-        }
-        runtime.note_attempt(if unsent {
-            format!("{why} Your message wasn't sent.")
-        } else {
-            why
+        let waited = runtime.idle_resume.take_if(|(_, pending)| {
+            !matches!(pending, IdleResumeAction::Command(command) if !commands::works(command))
+        });
+        let undone = match waited {
+            Some((_, IdleResumeAction::Submit { .. })) => {
+                unsent = true;
+                None
+            }
+            Some((_, pending)) => pending.undone(),
+            None => None,
+        };
+        runtime.note_attempt(match undone {
+            _ if unsent => format!("{why} Your message wasn't sent."),
+            Some(undone) => format!("{}, so {undone}.", why.trim_end_matches('.')),
+            None => why,
         });
         runtime.composer_notes.declined = unsent;
         let _ = runtime.present();

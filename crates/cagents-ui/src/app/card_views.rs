@@ -1007,7 +1007,7 @@ impl Cagents {
                             // Without Retry, the first remaining action is
                             // the card's primary one, as on a stopped pane.
                             let closing = self.terminal_close_in_progress(id);
-                            // While a restart is the way back, no button is
+                            // While waiting is the way back, no button is
                             // the next step: each one gives that way up.
                             let waits = self
                                 .blocked_failure(id)

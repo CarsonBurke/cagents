@@ -415,6 +415,9 @@ impl Cagents {
                 let queue_changed = before.queued_messages != runtime.snapshot.queued_messages;
                 let ended = runtime.snapshot.exited || runtime.disconnected;
                 let takes_commands = !ended && runtime.snapshot.ready;
+                if takes_commands && runtime.held_choices.is_empty() {
+                    runtime.followups_connected();
+                }
                 let mut deferred_idle_resume = if takes_commands {
                     runtime.take_idle_resume(target)
                 } else {
@@ -825,12 +828,8 @@ impl Cagents {
             }
             return self.route_chat_draft(target);
         }
-        if mode != PromptMode::Steer && runtime.sends_by_reconnecting() {
-            return self.send_once_connected(target, mode);
-        }
         if runtime.goes_by_returning() {
-            let revision = runtime.revision;
-            return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
+            return self.send_by_returning(target, mode);
         }
         // A confirmed update holds new turns: the prompt waits in
         // the queue like any other until the update is installed.
@@ -853,7 +852,7 @@ impl Cagents {
                 );
             }
             runtime.clear_stop_on_return();
-            runtime.queue_written(false);
+            runtime.queue_written(runtime.holds_until_connected());
             let busy = runtime.turn_under_way();
             let continued = self.update_resume_continued(target.card);
             let dispatched = if busy {

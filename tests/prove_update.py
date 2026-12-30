@@ -1044,6 +1044,9 @@ class Installed(unittest.TestCase):
         self.assertIsNone(proof.chat_trouble({"t1": "Reconnecting"}, over=False))
         self.assertIsNone(proof.chat_trouble({"t1": "Reopen chat"}, over=False))
         self.assertEqual(proof.chat_trouble({"t1": "step-1", "t2": "Reopen chat"}, over=True), "says 'Reopen chat'")
+        stopped = {"t1": "This chat stopped after the update."}
+        self.assertIsNone(proof.chat_trouble(stopped, over=False))
+        self.assertEqual(proof.chat_trouble(stopped, over=True), "says 'This chat stopped after'")
 
     def test_the_chat_to_open_is_one_in_the_list(self):
         seen = {"t1": "quiet-heron", "t2": "4 Work of omp-5 [torture-pro", "t3": "* Initial check for chat-12..."}

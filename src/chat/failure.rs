@@ -1311,7 +1311,8 @@ pub fn headline(message: &str) -> Cow<'_, str> {
 }
 
 /// Why a chat isn't connected, in a reader's words. What reports it is written
-/// for whoever fixes cagents, and stays under Details.
+/// for whoever fixes cagents, and stays under Details. Empty where that is all
+/// there is to say.
 pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
     let program = provider.label();
     let says = |part: &str| message.contains(part);
@@ -1319,10 +1320,7 @@ pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
         || says("Exact native chat not found")
         || says("isn't running this conversation any more")
     {
-        return format!(
-            "{program} stopped running for this chat. Send a message or press Reconnect to continue."
-        )
-        .into();
+        return format!("{program} stopped running for this chat.").into();
     }
     if says("The saved native conversation could not be reattached") {
         return format!("{program} couldn't be rejoined. Nothing it was doing was started again.")
@@ -1353,12 +1351,12 @@ pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
         "socket",
     ];
     let said = headline(message);
-    let lower = said.to_ascii_lowercase();
-    if said.is_empty()
-        || crate::control::says_unanswered(&said)
-        || OURS.iter().any(|word| lower.contains(word))
-    {
+    if crate::control::says_unanswered(&said) {
         return format!("{program} couldn't be reached.").into();
+    }
+    let lower = said.to_ascii_lowercase();
+    if OURS.iter().any(|word| lower.contains(word)) {
+        return Cow::Borrowed("");
     }
     said
 }
@@ -2499,7 +2497,7 @@ mod tests {
             (
                 Provider::Claude,
                 "Saved Claude history could not be opened without starting a provider. Its exact conversation and draft are retained.",
-                "Claude Code stopped running for this chat. Send a message or press Reconnect to continue.",
+                "Claude Code stopped running for this chat.",
             ),
             (
                 Provider::Codex,
@@ -2509,7 +2507,7 @@ mod tests {
             (
                 Provider::Claude,
                 "The daemon returned an invalid retired input queue",
-                "Claude Code couldn't be reached.",
+                "",
             ),
             (
                 Provider::Claude,

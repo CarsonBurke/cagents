@@ -199,7 +199,7 @@ pub(super) fn untold(command: &Command) -> String {
 
 impl IdleResumeAction {
     /// [`command_undone`] of what waited for its chat to come back.
-    fn undone(&self) -> Option<&'static str> {
+    pub(super) fn undone(&self) -> Option<&'static str> {
         match self {
             Self::Submit { .. } | Self::RetrySideQuestion => Some(NOT_SENT),
             // The picker reads them by itself in a chat that runs, but only a
@@ -428,8 +428,15 @@ impl Cagents {
     /// Ends what waits for the start `attempted` to bring its chat's provider
     /// up, now that it won't, and says what that came to.
     pub(super) fn end_idle_resume(&mut self, attempted: Target) {
-        // Another start may be under way already, which the queue waits for.
-        let connecting = self.chat_opens_to_page(attempted.card);
+        // Another start may be under way already, which the queue waits for,
+        // or the window brings the chat back by itself.
+        let connecting = self.chat_opens_to_page(attempted.card)
+            || self.chat_reconnects_quietly(attempted.card)
+            || (self.start_carries_message(attempted.card)
+                && self
+                    .chat_ui
+                    .attempt(attempted.card)
+                    .is_none_or(|attempt| attempt.target != attempted));
         let runtime = match self.cards.get_mut(&attempted.card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get_mut(&attempted.card),
@@ -470,8 +477,16 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return;
         };
+        let target = runtime.target;
+        if attempted.is_none() && runtime.return_unconnected_followups() {
+            let pending = IdleResumeAction::Submit {
+                revision: runtime.revision,
+                mode: PromptMode::Send,
+            };
+            self.say_wake_refused(target, &pending);
+            return;
+        }
         if let Some((waits_for @ None, _)) = &mut runtime.idle_resume {
-            let target = runtime.target;
             *waits_for = Some(attempted.unwrap_or(target));
             if attempted.is_none()
                 && let Some(pending) = runtime.take_idle_resume(target)

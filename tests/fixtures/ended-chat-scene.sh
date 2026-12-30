@@ -9,7 +9,8 @@
 # start fails. Shots:
 #
 #   ended          the chat, its agent gone, with nothing pressed
-#   ended-replied  after a message sent there
+#   ended-sent     right after a message is sent there
+#   ended-replied  once that had time to be answered
 #   ended-failed   after a message whose start failed
 #   ended-retried  after pressing Retry, where that is offered
 #
@@ -17,6 +18,13 @@
 # it refuses the window the chat. It then can't prove that the process is gone
 # and refuses the message's start too: `ended-replied` shows that refusal, and
 # the scene stops there.
+#
+# With `abort` only the daemon goes, by the signal its stall watchdog ends it
+# with, while one chat is idle and another works, and is back three seconds
+# later. The window stays open throughout. Shots:
+#
+#   abort-idle, abort-working    each chat 15 seconds after that
+#   abort-idle-replied, abort-working-replied    after a message sent there
 #
 # With `end` it stops at the first, for a phone paired with the fixture
 # (scripts/mobile-pair-fixture) to go on from. With `end-again` it only ends
@@ -60,11 +68,13 @@ print(at)' "$1")
     evidence drive click "$at" --settle 2 >/dev/null
 }
 
+# send TEXT [SHOT]: sends it, and shows the chat as it is at once as SHOT.
 send() {
     press Message
     evidence drive type "$1" >/dev/null
     sleep 1
     evidence drive key Return >/dev/null
+    [ -z "${2:-}" ] || evidence shot "$2"
     sleep 8
 }
 
@@ -74,8 +84,9 @@ reply() {
         {type:"result",uuid:"ended-end-@TURN@",subtype:"success",is_error:false},{_end:true}' >"$frames"
 }
 
-# end_agent PATTERN: kills the fixture's processes that descend from its
-# daemon and whose program matches, or the daemon and all of them for `all`.
+# end_agent WHICH: kills the fixture's processes that descend from its daemon
+# for `agents`, the daemon and all of them for `all`, and aborts the daemon
+# alone for `daemon`.
 end_agent() {
     local pids
     read -ra pids <<<"$(python3 -I - "$CAGENTS_EVIDENCE_TASK/rt" "$1" <<'PY'
@@ -95,11 +106,11 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
 found = set(daemons)
 while more := {pid for pid, parent in parents.items() if parent in found} - found:
     found |= more
-print(*sorted(found if sys.argv[2] == "all" else found - daemons))
+print(*sorted({"all": found, "agents": found - daemons, "daemon": daemons}[sys.argv[2]]))
 PY
 )"
     [ "${#pids[@]}" -gt 0 ] || { echo 'nothing to end in this session' >&2; exit 1; }
-    kill -KILL "${pids[@]}"
+    if [ "$1" = daemon ]; then kill -ABRT "${pids[@]}"; else kill -KILL "${pids[@]}"; fi
 }
 
 if [ "${1:-}" = end-again ]; then
@@ -116,6 +127,32 @@ evidence cli agent spawn --provider claude --model haiku --surface chat \
     --prompt 'Tidy the documentation' >/dev/null
 sleep 6
 press 'Open channel Tidy the docs'
+
+if [ "${1:-}" = abort ]; then
+    jq -cn '{type:"assistant",uuid:"ended-work-@TURN@",message:{id:"ended-work-@TURN@",role:"assistant",content:[{type:"text",text:"I am reading the pages one by one."}]}},
+        {_sleep:600},{type:"result",uuid:"ended-work-end-@TURN@",subtype:"success",is_error:false},{_end:true}' >"$frames"
+    busy=$(evidence cli --json channel spawn --repository "$project" --title 'Check the pages' |
+        jq -r 'first(.. | objects | (.channel_id // .id) | strings)')
+    evidence cli agent spawn --provider claude --model haiku --surface chat \
+        --repository "$project" --channel "$busy" --name pages \
+        --prompt 'Check every page' >/dev/null
+    sleep 6
+    press 'Open channel Check the pages'
+    end_agent daemon
+    sleep 3
+    evidence cli daemon start >/dev/null
+    sleep 15
+    shot abort-working
+    reply 'All the pages are in order.'
+    press 'Open channel Tidy the docs'
+    shot abort-idle
+    send 'Check the links once more'
+    shot abort-idle-replied
+    press 'Open channel Check the pages'
+    send 'What did you find?'
+    shot abort-working-replied
+    exit
+fi
 
 # An agent whose process is gone is not one the next daemon takes up.
 end_agent agents
@@ -145,7 +182,7 @@ shot ended
 [ "${1:-}" != end ] || exit 0
 
 reply 'I checked the links again. All of them work.'
-send 'Check the links once more'
+send 'Check the links once more' ended-sent
 shot ended-replied
 [ "${1:-}" != forgotten ] || exit 0
 
@@ -154,6 +191,6 @@ sleep 4
 touch "$fx/home/.claude/fixture-fail-resume"
 send 'And the images'
 shot ended-failed
-press Retry || press 'Try again' || :
+press Retry || press 'Try again' || press Reconnect || :
 sleep 8
 shot ended-retried

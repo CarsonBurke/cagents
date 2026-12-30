@@ -327,9 +327,9 @@ fn allowing_edits_checks_the_mode_a_parked_chat_wakes_in() {
         super::tests::answer_start(&mut app, attempted, Ok(handle));
 
         let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.idle_resume.is_some(), goes, "{mode}");
+        assert_eq!(runtime.holds_until_connected(), goes, "{mode}");
         assert_eq!(!runtime.commands.is_idle(), goes, "{mode}");
-        assert_eq!(runtime.composer.text().trim(), "Fix it");
+        assert_eq!(runtime.composer.text().trim().is_empty(), goes, "{mode}");
         let expected = if goes { EDITING_MODE } else { mode };
         assert_eq!(runtime.chosen_permission_mode(), Some(expected));
         assert_eq!(runtime.composer_note().is_none(), goes, "{mode}");

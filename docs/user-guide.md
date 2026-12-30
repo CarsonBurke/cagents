@@ -3446,18 +3446,20 @@ runs an agent follows the same rule while the agent is known to be working or
 waiting for you.
 
 A chat whose agent isn't running looks like any other, whether it had been idle, you had closed
-it, or cagents or the computer restarted. Send a message, and the chat comes back and answers
-it. A model or permission mode you pick before then is kept and set first; picking one starts
+it, or cagents or the computer restarted. Send a message: it shows in the chat at once, and the
+agent comes back and answers it. Until the agent is there you can take the message back. A
+model or permission mode you pick before then is kept and set first; picking one starts
 nothing. If the agent refuses it, the chat says so and your message stays unsent.
 
 A chat that loses its connection while it works, as when the background service restarts, keeps
 your draft and reconnects by itself. Only when that has failed for about a minute does it say so,
 with **Retry**. No message is sent again. One that was queued goes before the next message
-you send; one that may already have arrived is left out, and offers **Send again** and
-**Remove**.
+you send; one that may already have arrived is left out, and offers **Send again**.
 
 If the chat can't be brought back, it says what went wrong and keeps your message; **Retry**
-sends it. An agent that crashed says what happened until you send your next message.
+sends it. When cagents can't tell whether the agent is still running, it doesn't start it a
+second time: **Start a new chat** opens one with your message in it, without the earlier
+conversation. An agent that crashed says what happened until you send your next message.
 
 In a long chat, use **Load earlier history** to go back and **New activity**, shown
 when something arrives below where you are reading, to jump to the latest.

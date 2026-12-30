@@ -16,9 +16,6 @@ pub(super) const FRESH_EXPLANATION: &str = "Starts a new chat in this tab, keepi
 /// What Start a new chat does to a conversation the update stopped before it
 /// was recorded: nothing else leads back to what its tab still shows.
 pub(super) const UNRECORDED_FRESH_TRADEOFF: &str = "The new chat takes this one's place in the tab, so copy anything you need from it first. Any unsent message is kept.";
-pub(super) const RESTART_FRESH_TRADEOFF: &str = "Starting a new chat keeps the message; closing the tab discards it. Either way, the old chat won't reopen here, though it isn't deleted.";
-pub(super) const RESTART_CLOSE_TRADEOFF: &str =
-    "Closing the tab discards the message, and the chat won't reopen, though it isn't deleted.";
 /// [`FRESH_EXPLANATION`]'s choice where trying the old chat again comes first.
 pub(super) const RETRY_OR_FRESH: &str = "Try again, or start a new chat in this tab. Either way, any unsent message is kept. A new chat takes the old one's place here, but the old one isn't deleted.";
 pub(super) const UNNAMED_AGENT_HEADLINE: &str = "This agent's chat can't be reopened";
@@ -29,15 +26,25 @@ pub(super) const UNNAMED_AGENT_BODY: &str =
 const LOCAL_DRAFT_ELSEWHERE: &str =
     "A new chat can't start here for a pane on another computer yet.";
 
-/// Which `computer` has to restart before the chat can come back: the one the
-/// chat ran on, which needn't be the one its window is on.
-pub(super) fn restart_headline(computer: &str) -> String {
-    format!("This chat can't be reopened until you restart {computer}.")
-}
-pub(super) fn restart_guidance(computer: &str) -> String {
+/// Why nothing was started for a chat whose last process may still run.
+pub(super) fn unproven_headline(provider: Provider) -> String {
     format!(
-        "Leave this tab open and restart {computer} when convenient. The next time cagents starts, it reopens the chat here, with any unsent message."
+        "cagents can't tell whether {} is still running in this chat, so it didn't start it again.",
+        provider.label()
     )
+}
+/// The ways on from there. `computer` is the one the chat ran on, which
+/// needn't be the one its window is on.
+pub(super) fn unproven_guidance(fresh: bool, computer: &str) -> String {
+    if fresh {
+        format!(
+            "A new chat keeps any unsent message. To go on in this one instead, restart {computer}."
+        )
+    } else {
+        format!(
+            "To go on in this chat, restart {computer}. Closing the tab discards any unsent message."
+        )
+    }
 }
 
 /// Where a pane's new draft is recorded: the window's registry, which is
@@ -68,7 +75,7 @@ pub(super) const UNSENDABLE_UNTIL_RESTART: Unsendable = Unsendable {
     placeholder: "Messages can be sent once this chat reopens",
 };
 pub(super) const UNSENDABLE_UNTIL_REOPENED: Unsendable = Unsendable {
-    placeholder: "Reopen this chat to send a message",
+    placeholder: "Press Retry to send a message",
 };
 pub(super) const UNSENDABLE_UNTIL_PROJECT_REOPENED: Unsendable = Unsendable {
     placeholder: "Reopen the project to send a message",
@@ -108,15 +115,12 @@ pub(super) const CLOSE_GUIDANCE: &str =
 pub(in crate::app) const UPDATE_HEADLINE: &str = "This chat hasn't reopened since the update.";
 pub(super) const UPDATE_DRAFT_HEADLINE: &str = "This chat didn't start during the update.";
 pub(in crate::app) const STOPPED_HEADLINE: &str = "This chat stopped after the update.";
-pub(super) const STOPPED_GUIDANCE: &str = "It couldn't restart after the update, so cagents stopped it. Nothing was resent. Reopen chat starts it again in this tab; Details say why it stopped.";
-pub(in crate::app) const REOPEN_LABEL: &str = "Reopen chat";
+pub(in crate::app) const REOPEN_LABEL: &str = "Retry";
 const PROJECT_CLOSED_HEADLINE: &str = "This agent's project is closed.";
 const PROJECT_CLOSED_GUIDANCE: &str =
     "Reopen the project to continue this chat here. Your unsent message is kept.";
 const REOPEN_PROJECT_LABEL: &str = "Reopen project";
 const DAEMON_LOST_HEADLINE: &str = "This chat stopped when cagents disconnected.";
-const DAEMON_LOST_GUIDANCE: &str =
-    "Reopen this chat to continue in this tab. Your unsent message is kept.";
 
 /// When a permanently refused saved conversation can come back, as far as
 /// the daemon's typed refusal says. Nothing here promises Resume conversation
@@ -176,11 +180,10 @@ impl Reopen {
         }
     }
 
-    /// `computer` is what the window calls the one the chat ran on.
-    pub(in crate::app) fn headline(self, computer: &str) -> std::borrow::Cow<'static, str> {
+    pub(in crate::app) fn headline(self, provider: Provider) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Unproven => HEADLINE,
-            Self::AfterRestart => return restart_headline(computer).into(),
+            Self::AfterRestart => return unproven_headline(provider).into(),
             Self::UnnamedAgent => UNNAMED_AGENT_HEADLINE,
             Self::UpdateRecovery => UPDATE_HEADLINE,
             Self::UpdateStopped => STOPPED_HEADLINE,
@@ -219,17 +222,12 @@ impl Reopen {
             (Self::UpdateRecovery, _) => wait.guidance(draft),
             (Self::UnnamedAgent, _) => UNNAMED_AGENT_BODY.to_owned(),
             _ if draft => DRAFT_GUIDANCE.to_owned(),
-            (Self::UpdateStopped, _) => STOPPED_GUIDANCE.to_owned(),
-            (Self::DaemonLost, _) => DAEMON_LOST_GUIDANCE.to_owned(),
+            // The headline says it all, and Retry is beside it.
+            (Self::UpdateStopped | Self::DaemonLost, _) => String::new(),
             (Self::ProjectClosed(_), _) => PROJECT_CLOSED_GUIDANCE.to_owned(),
             (Self::Unproven, true) => FRESH_EXPLANATION.to_owned(),
             (Self::Unproven, false) => CLOSE_GUIDANCE.to_owned(),
-            (Self::AfterRestart, true) => {
-                format!("{} {RESTART_FRESH_TRADEOFF}", restart_guidance(computer))
-            }
-            (Self::AfterRestart, false) => {
-                format!("{} {RESTART_CLOSE_TRADEOFF}", restart_guidance(computer))
-            }
+            (Self::AfterRestart, _) => unproven_guidance(fresh, computer),
         }
     }
 
@@ -238,12 +236,11 @@ impl Reopen {
     /// draft along.
     pub(super) fn unsendable(self, fresh: bool) -> Unsendable {
         match (self, fresh) {
-            // Both come back by themselves: after a restart, or once the
-            // update's restore finishes.
-            (Self::AfterRestart | Self::UpdateRecovery, _) => UNSENDABLE_UNTIL_RESTART,
+            // It comes back by itself once the update's restore finishes.
+            (Self::UpdateRecovery, _) | (Self::AfterRestart, false) => UNSENDABLE_UNTIL_RESTART,
             (Self::UpdateStopped | Self::DaemonLost, _) => UNSENDABLE_UNTIL_REOPENED,
             (Self::ProjectClosed(_), _) => UNSENDABLE_UNTIL_PROJECT_REOPENED,
-            (Self::Unproven, true) => UNSENDABLE_UNTIL_FRESH,
+            (Self::Unproven | Self::AfterRestart, true) => UNSENDABLE_UNTIL_FRESH,
             // Its pane shows no message box, only why it can't reopen and
             // Close; this names the case should a draft ever be drawn.
             (Self::Unproven, false) | (Self::UnnamedAgent, _) => UNSENDABLE,
@@ -253,7 +250,7 @@ impl Reopen {
     /// Whether doing nothing is the way back. No button is then emphasized
     /// as the next step, since each of them gives that way up.
     pub(in crate::app) fn waits(self) -> bool {
-        matches!(self, Self::AfterRestart | Self::UpdateRecovery)
+        matches!(self, Self::UpdateRecovery)
     }
 
     /// Whether this card may give up its conversation for a new one. A
@@ -462,7 +459,7 @@ impl Cagents {
         card: CardId,
     ) -> Option<std::borrow::Cow<'static, str>> {
         self.blocked_failure(card)
-            .map(|blocked| blocked.reopen.headline(&self.card_computer(card)))
+            .map(|blocked| blocked.reopen.headline(blocked.source.launch.provider))
     }
 
     /// What the window calls the computer `card` runs on.

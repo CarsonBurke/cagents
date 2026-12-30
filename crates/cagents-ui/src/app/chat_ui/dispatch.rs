@@ -3040,11 +3040,12 @@ impl Cagents {
                 if !open {
                     return focus;
                 }
+                // Only its agent can list them, and looking starts none.
                 let listing = if self
                     .chat_runtime(target)
                     .is_some_and(Runtime::goes_by_returning)
                 {
-                    self.wake_parked_chat(target, IdleResumeAction::Command(Command::ListBranches))
+                    Task::none()
                 } else {
                     self.chat_send(target, Command::ListBranches, false)
                 };
@@ -3598,8 +3599,16 @@ impl Cagents {
                             runtime.connected() && !chat::failure::unacknowledged(&error)
                         });
                         if let Some(choice) = refused_choice {
-                            let note = runtime.choice_refused(choice, &error);
+                            let mut note = runtime.choice_refused(choice, &error);
+                            // What was written since was to be answered with
+                            // it.
+                            let unsent = runtime.take_back_waiting();
+                            if unsent {
+                                note.push_str(" Your message wasn't sent.");
+                                resave = true;
+                            }
                             runtime.note_attempt(note);
+                            runtime.composer_notes.declined = unsent;
                         // The chat ended without these messages, which is no
                         // failure of it. The space left for them says so where
                         // it can; scrolling on over it says nothing more.

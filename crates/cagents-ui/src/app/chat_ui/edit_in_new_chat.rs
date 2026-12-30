@@ -370,6 +370,10 @@ impl Cagents {
         if runtime.goes_by_returning() {
             return self.wake_parked_chat(target, IdleResumeAction::Edit(edited));
         }
+        // The new chat starts in the mode this one has.
+        if runtime.connected() && !runtime.provider_stopped() && !runtime.held_choices.is_empty() {
+            return self.dispatch_idle_resume(target, IdleResumeAction::Edit(edited));
+        }
         let Some(handle) = runtime
             .handle()
             .filter(|handle| handle.branches_before())

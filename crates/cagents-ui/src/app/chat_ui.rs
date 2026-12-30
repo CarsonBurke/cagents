@@ -4086,6 +4086,9 @@ struct Followup {
     /// Whether it was sent while its chat's agent was still connecting, which
     /// it goes to once that has.
     until_connected: bool,
+    /// How the transcript draws one that was sent to a chat whose agent had
+    /// to come up for it: as said, while nothing else holds it.
+    sent: Option<prompt::LocalPrompt>,
 }
 
 impl Followup {
@@ -4106,6 +4109,7 @@ impl Followup {
             held_for_update: false,
             resumes_work: false,
             until_connected: false,
+            sent: None,
         }
     }
 }

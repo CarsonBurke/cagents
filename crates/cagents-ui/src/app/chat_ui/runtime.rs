@@ -973,7 +973,10 @@ impl Runtime {
                 .accepted()
                 .chain(self.commands.unsent())
                 .all(|outgoing| outgoing.in_transcript())
-            && self.followups.is_empty()
+            && self
+                .followups
+                .iter()
+                .all(|followup| self.shown_as_sent(followup))
             && self.waiting_work.rows().is_empty()
     }
 
@@ -1208,6 +1211,8 @@ impl Runtime {
         let anchor = self.held_prompt_anchor();
         let mut followup = Followup::new(id, text, attachments, anchor);
         followup.until_connected = until_connected;
+        followup.sent = until_connected
+            .then(|| prompt::LocalPrompt::new(followup.text.clone(), followup.attachments.clone()));
         self.followups.push(followup);
         // Written since any stop, it goes, and what waited for the reader
         // goes with it.
@@ -1218,7 +1223,39 @@ impl Runtime {
         }
         self.error = None;
         self.note_written();
+        self.prepare_local_prompt();
         let _ = self.present();
+    }
+
+    /// Whether what is written goes as words of the reader's whenever the
+    /// agent is there. Only the agent knows its commands, and it reads one
+    /// only where a message begins, so that goes from the box, to be read as
+    /// one then. So does one for the turn the chat was lost in, if that still
+    /// runs.
+    pub(super) fn sends_words(&self, mode: PromptMode) -> bool {
+        !draft_start::may_be_command(&self.composer.text())
+            && !(mode == PromptMode::Steer && self.turn_under_way())
+    }
+
+    /// Whether the transcript shows `followup` as sent, rather than the queue
+    /// as waiting: only the agent's start stands between it and the agent.
+    pub(super) fn shown_as_sent(&self, followup: &Followup) -> bool {
+        followup.sent.is_some()
+            && followup.restored.is_none()
+            && !self.snapshot.busy
+            && !self.followups_stopped
+            && !self.update_holds
+            && !self.resume_failed
+            && !self.goes_on_after_limit()
+            && self.followups_wait_for_access(&self.snapshot).is_none()
+    }
+
+    /// What the transcript shows of [`Self::shown_as_sent`], in order.
+    pub(super) fn sent_ahead(&self) -> impl Iterator<Item = (u64, &prompt::LocalPrompt)> {
+        self.followups
+            .iter()
+            .filter(|followup| self.shown_as_sent(followup))
+            .filter_map(|followup| Some((followup.id, followup.sent.as_ref()?)))
     }
 
     /// Lets what this window holds go once `turn` has ended, however it does.
@@ -1444,11 +1481,9 @@ impl Runtime {
 
     /// Whether messages here wait for the chat's agent to connect.
     pub(super) fn holds_until_connected(&self) -> bool {
-        self.disconnected
-            && self
-                .followups
-                .iter()
-                .any(|followup| followup.until_connected)
+        self.followups
+            .iter()
+            .any(|followup| followup.until_connected)
     }
 
     /// The agent has connected: what waited for that goes now, or after the

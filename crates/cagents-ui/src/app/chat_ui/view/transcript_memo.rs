@@ -92,6 +92,7 @@ pub(super) enum RowBuild {
     LocalUnconfirmed(usize),
     LocalAccepted(usize),
     LocalUnsent(usize),
+    SentAhead(usize),
     ClosingActivity,
 }
 
@@ -160,6 +161,7 @@ struct SuffixKey {
     local_unconfirmed: usize,
     local_accepted: usize,
     local_unsent: usize,
+    sent_ahead: usize,
     local_prompts_hash: u64,
     closing_activity: Option<(TurnStateGlyph, String, u64)>,
 }
@@ -1120,7 +1122,22 @@ impl Runtime {
             });
             local_unsent += 1;
         }
-        if local_unconfirmed + local_accepted + local_unsent > 0 {
+        let mut sent_ahead = 0;
+        for (id, prompt) in self.sent_ahead() {
+            hash_local_prompt(prompt, &mut local_hasher);
+            (self.followup_sending(id), self.disconnected).hash(&mut local_hasher);
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::SentAhead(sent_ahead),
+            });
+            sent_ahead += 1;
+        }
+        if local_unconfirmed + local_accepted + local_unsent + sent_ahead > 0 {
             self.thumbnails.version().hash(&mut local_hasher);
         }
         let local_prompts_hash = local_hasher.finish();
@@ -1193,6 +1210,7 @@ impl Runtime {
             local_unconfirmed,
             local_accepted,
             local_unsent,
+            sent_ahead,
             local_prompts_hash,
             closing_activity,
         };
@@ -2093,6 +2111,11 @@ impl Runtime {
                         None,
                     )
                 })
+                .unwrap_or_else(|| widget::Space::new().into()),
+            RowBuild::SentAhead(nth) => self
+                .sent_ahead()
+                .nth(*nth)
+                .map(|(id, prompt)| self.sent_ahead_view(id, prompt))
                 .unwrap_or_else(|| widget::Space::new().into()),
             RowBuild::ClosingActivity => {
                 let tasks = self.task_lines();

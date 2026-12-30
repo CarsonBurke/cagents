@@ -249,6 +249,7 @@ impl Cagents {
         if let Some(pending) = &pending {
             self.say_wake_refused(target, pending);
         }
+        self.end_idle_resume(target);
         Arc::make_mut(&mut self.durable)
             .history_chat_readers
             .insert(target.card, checkpoint.previous);

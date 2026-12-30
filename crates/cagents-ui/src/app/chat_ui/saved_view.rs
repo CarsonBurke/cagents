@@ -367,7 +367,26 @@ impl Cagents {
         (action.reads_page()
             || ((action.writes_draft() || action.changes_held_queue())
                 && !self.chat_composer_read_only(card)))
-            && self.chat_opens_to_page(card)
+            && (self.chat_opens_to_page(card) || self.start_carries_message(card))
+    }
+
+    /// Whether `card`'s agent is starting for a message sent there, which the
+    /// transcript shows. The box is free meanwhile, and a message sent from it
+    /// goes along.
+    pub(in crate::app) fn start_carries_message(&self, card: CardId) -> bool {
+        let starts = match self.chat_ui.phases.get(&card) {
+            Some(Phase::Starting(attempt)) => {
+                attempt.recovery.is_none() && attempt.shared_attachment.is_none()
+            }
+            Some(Phase::SavingHistoryResume(_)) => true,
+            _ => false,
+        };
+        starts
+            && matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime)) if runtime.holds_until_connected()
+            )
+            && !self.chat_awaiting_admission(card)
     }
 
     /// Whether the reader writes on in `card`'s message box under the start
@@ -378,6 +397,7 @@ impl Cagents {
     /// sent, nor where the chat's page is what its agent is resumed from.
     pub(in crate::app) fn start_keeps_draft(&self, card: CardId) -> bool {
         self.chat_rejoins_quietly(card)
+            || self.start_carries_message(card)
             || (self
                 .page_under_start(card)
                 .is_some_and(|(attempt, runtime)| {
@@ -1317,7 +1337,7 @@ mod tests {
             1,
             "{said}"
         );
-        assert!(said.contains("Nothing was sent."), "{said}");
+        assert!(said.contains("Your message is kept."), "{said}");
         assert_eq!(said.matches("Retry").count(), 1, "{said}");
         assert!(!said.contains("isn't connected"), "{said}");
         assert!(!said.contains(REASON), "{said}");
@@ -1923,7 +1943,7 @@ mod tests {
             assert_eq!(runtime.composer.text().trim_end(), "Kept words");
             let said = shown(&app, card);
             assert!(said.contains("Claude Code didn't connect"), "{said}");
-            assert!(said.contains("Nothing was sent."), "{said}");
+            assert!(said.contains("Your message is kept."), "{said}");
         }
     }
 
@@ -2071,22 +2091,21 @@ mod tests {
         assert!(kept.contains("and more"), "{kept}");
     }
 
-    /// Messages wait for the agent in the queue over the box, which stays
-    /// free for the next one, and go together, in order, once it is there.
+    /// Messages show as sent while the agent connects. The box stays free for
+    /// the next one, and they go together, in order, once it is there.
     #[test]
-    fn messages_sent_while_the_agent_connects_wait_in_the_queue() {
+    fn messages_sent_while_the_agent_connects_show_as_sent() {
         let (mut app, card, attempt, target) = resumed_to_page(Provider::Claude);
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
         assert_eq!(queued(&app, card), ["Kept words"]);
         assert!(!app.chat_composer_read_only(card));
         assert!(chat_runtime(&app, card).composer.is_empty());
         assert!(chat_runtime(&app, card).send_under_way());
-        assert_eq!(
-            chat_runtime(&app, card).queue_title(1),
-            "Queued · 1 · goes once Claude Code connects"
-        );
         let said = shown(&app, card);
-        assert!(!said.contains("Your message is sent once"), "{said}");
+        assert_eq!(said.matches("Kept words").count(), 1, "{said}");
+        for absent in ["Your message is sent once", "ueued"] {
+            assert!(!said.contains(absent), "{said}");
+        }
 
         write(&mut app, card, "And the roof");
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
@@ -2094,7 +2113,8 @@ mod tests {
         assert_eq!(chat_runtime_attempt(&app, card), attempt, "no second start");
         assert_eq!(sent(&app, card), None);
         let said = shown(&app, card);
-        assert!(said.contains("2 queued"), "{said}");
+        assert!(said.contains("And the roof"), "{said}");
+        assert!(!said.contains("ueued"), "{said}");
 
         let handle = fixture_handle(&app, card, Some(THREAD));
         answer_start(&mut app, attempt, Ok(handle));
@@ -2261,7 +2281,7 @@ mod tests {
             1,
             "{said}"
         );
-        assert!(said.contains("Nothing was sent."), "{said}");
+        assert!(said.contains("Your message is kept."), "{said}");
         assert_eq!(said.matches("Retry").count(), 1, "{said}");
         assert!(!said.contains("Connecting to"), "{said}");
     }
