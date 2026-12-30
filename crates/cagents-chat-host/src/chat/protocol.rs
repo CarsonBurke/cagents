@@ -1052,7 +1052,6 @@ impl Prepared {
             match launch.provider {
                 Provider::Claude => claude.is_some(),
                 Provider::Omp => true,
-                Provider::Codex => false,
                 _ => false,
             }
         };
@@ -2042,7 +2041,6 @@ pub fn align_resume_identity(launch: &mut Launch) -> Result<(), String> {
         crate::agent::Provider::Codex => {
             codex::align_resume_identity(&mut launch.recipe.arguments, &id)
         }
-        crate::agent::Provider::Omp => Ok(()),
         _ => Ok(()),
     }
 }

@@ -273,7 +273,6 @@ async fn open_antigravity_in(
             Err(_) => return Err("Antigravity's probe directory could not be prepared".to_owned()),
         }
     };
-    command.current_dir(&workspace);
     // Declared before the session, so it is dropped after the session's
     // process group is killed.
     let mut claim = Claim(Some(claimed));
@@ -896,7 +895,7 @@ pub(super) fn opened(result: &Value, observed_at: u64) -> Opened {
             })
             .collect::<Vec<_>>();
         let mut catalog = super::observed_catalog(models, observed_at)?;
-        catalog.catalog.default_model = (!current.is_empty()).then_some(current.clone());
+        catalog.catalog.default_model = (!current.is_empty()).then(|| current.clone());
         catalog.reasoning_observed_at = Some(
             catalog
                 .models
