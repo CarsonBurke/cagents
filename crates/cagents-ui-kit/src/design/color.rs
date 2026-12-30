@@ -411,7 +411,7 @@ fn highlights(is_dark: bool) -> Highlights {
     if is_dark {
         Highlights {
             pointed: 0.07,
-            chosen: 0.12,
+            chosen: 0.115,
             pressed: 0.2,
         }
     } else {

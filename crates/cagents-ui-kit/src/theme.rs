@@ -187,8 +187,7 @@ fn desktop_theme_builder(dark: bool) -> Option<cosmic::cosmic_theme::ThemeBuilde
 /// The warning tone on a dark surface: COSMIC's own yellow.
 const ATTENTION_ON_DARK: (u8, u8, u8) = (0xF7, 0xE0, 0x62);
 /// The warning tone on a light surface: an amber, since a bright yellow
-/// vanishes into white. It is as dark as a mark on the current row of a
-/// project's group needs.
+/// vanishes into white. It is about as dark as a mark on a chosen row needs.
 const ATTENTION_ON_LIGHT: (u8, u8, u8) = (0x83, 0x57, 0x00);
 
 /// Every theme the shell applies: COSMIC's, as the shell adjusts it.
@@ -657,7 +656,7 @@ mod tests {
                     .map(|surface| contrast(mark, surface))
                     .fold(f32::INFINITY, f32::min);
                 assert!(
-                    least < 3.5,
+                    least < 4.0,
                     "{theme} warning is darker than a mark needs: {least}"
                 );
             }

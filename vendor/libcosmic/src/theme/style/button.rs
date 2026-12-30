@@ -233,7 +233,7 @@ pub fn appearance(
 /// Enter takes, is tinted with the menu's ink, and one held down, in a dark
 /// theme and in a light one (cagents: `design::chosen_tint` and
 /// `design::pressed_tint`, which the application's own menus and lists use).
-const MENU_ROW_TINT: [f32; 2] = [0.12, 0.105];
+const MENU_ROW_TINT: [f32; 2] = [0.115, 0.105];
 const MENU_ROW_PRESSED_TINT: [f32; 2] = [0.2, 0.18];
 
 /// `component`'s surface tinted with its ink, for the row a click or Enter
