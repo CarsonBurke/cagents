@@ -22,7 +22,7 @@ use cosmic::iced::advanced::{
 };
 use cosmic::iced::core::id::{IdEq, Internal};
 use cosmic::iced::{
-    Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse, time::Instant, touch,
+    Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse, time::Instant, touch, window,
 };
 use cosmic::{Element, Renderer, Theme};
 
@@ -39,6 +39,76 @@ thread_local! {
     /// Whether a resize handle took the press being delivered; see
     /// [`mark_press_on_resize_handle`].
     static RESIZE_PRESS: Cell<bool> = const { Cell::new(false) };
+    /// How often a press has ended in the window; see [`Press`].
+    static ENDS: Cell<Ends> = const { Cell::new(Ends { left: 0, others: 0 }) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Ends {
+    left: u64,
+    others: u64,
+}
+
+/// A press that a widget saw begin, for one that behaves differently until it
+/// ends.
+///
+/// The release need not reach that widget: an overlay may capture it, or the
+/// press may have moved the widget out of view. One that waited for it alone
+/// would stay as it was during the press, until the next press and release
+/// there. [`observe`] sees every release, so the widget can also ask.
+///
+/// Overlays are told of a whole batch of events before the widgets beneath
+/// them, so the end can be known here just before the widget is told of it. A
+/// widget that acts on the release itself asks only as a frame is drawn, when
+/// everything has been delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Press {
+    button: mouse::Button,
+    ends: u64,
+}
+
+impl Press {
+    /// The press of `button` being delivered.
+    #[must_use]
+    pub fn begin(button: mouse::Button) -> Self {
+        Self {
+            button,
+            ends: Self::ends(button),
+        }
+    }
+
+    /// Whether the button was let go since, or the window lost focus, after
+    /// which it may not be told of the release.
+    #[must_use]
+    pub fn has_ended(&self) -> bool {
+        Self::ends(self.button) != self.ends
+    }
+
+    fn ends(button: mouse::Button) -> u64 {
+        let ends = ENDS.get();
+        if button == mouse::Button::Left {
+            ends.left
+        } else {
+            ends.others
+        }
+    }
+
+    /// Notes the presses that `event` ends.
+    fn note_ends(event: &Event) {
+        let (left, others) = match event {
+            Event::Mouse(mouse::Event::ButtonReleased(button)) => {
+                let left = *button == mouse::Button::Left;
+                (left, !left)
+            }
+            Event::Window(window::Event::Unfocused) => (true, true),
+            _ => return,
+        };
+        let ends = ENDS.get();
+        ENDS.set(Ends {
+            left: ends.left + u64::from(left),
+            others: ends.others + u64::from(others),
+        });
+    }
 }
 
 /// Called by a resize handle that the latest pointer motion is over, or that a
@@ -442,6 +512,7 @@ struct Sample {
 impl InputTrace {
     /// Records one event the window delivered.
     pub fn record(&self, event: &Event) {
+        Press::note_ends(event);
         let mut sample = self.0.get();
         match event {
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
@@ -941,6 +1012,29 @@ mod tests {
         trace.record(&Event::Mouse(mouse::Event::CursorLeft));
         trace.record(&moved(3.0));
         assert_eq!(trace.previous_position(), None, "a return is no motion");
+    }
+
+    #[test]
+    fn a_press_ends_wherever_the_release_went() {
+        use mouse::Button::{Left, Right};
+
+        let trace = InputTrace::default();
+        let release = |button| Event::Mouse(mouse::Event::ButtonReleased(button));
+        trace.record(&release(Left));
+        let (left, right) = (Press::begin(Left), Press::begin(Right));
+        trace.record(&moved(1.0));
+        assert!(!left.has_ended() && !right.has_ended());
+        trace.record(&release(Right));
+        assert!(!left.has_ended() && right.has_ended());
+        trace.record(&release(Left));
+        assert!(left.has_ended());
+
+        let press = Press::begin(Left);
+        // A selection goes on past the edge of the window.
+        trace.record(&Event::Mouse(mouse::Event::CursorLeft));
+        assert!(!press.has_ended());
+        trace.record(&Event::Window(window::Event::Unfocused));
+        assert!(press.has_ended());
     }
 
     fn pressed(key: &str, modifiers: keyboard::Modifiers) -> keyboard::Event {

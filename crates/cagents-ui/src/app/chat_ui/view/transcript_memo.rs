@@ -251,6 +251,7 @@ struct TurnMemoEntry {
     has_page_previews: bool,
     has_edits: bool,
     has_thinking: bool,
+    ends_with_answer: bool,
     has_notices: bool,
     had_copy_feedback: bool,
     had_preview_request: bool,
@@ -706,7 +707,7 @@ impl Runtime {
                         .get(&placed.index)
                         .filter(|_| placed.slot != turn::Slot::Thinking)
                         .map_or_else(
-                            || Rhythm::of(&items[placed.index], placed.slot, false),
+                            || self.prose_rhythm(items, placed.index, placed.slot, false),
                             |seam| Rhythm::Continuation(*seam),
                         )
                 }
@@ -779,6 +780,7 @@ impl Runtime {
             has_page_previews,
             has_edits,
             has_thinking,
+            ends_with_answer: self.turn_ends_with_answer(turn),
             has_notices,
             had_copy_feedback,
             had_preview_request,
@@ -1515,11 +1517,10 @@ impl Runtime {
             let turn_count_changed = self.turns.len() != memo.turns.len();
             if turns_stamp_changed {
                 for (turn_index, turn) in self.turns.iter().enumerate() {
-                    if memo
-                        .turns
-                        .get(turn_index)
-                        .is_none_or(|old| old.turn_hash != turn.structure_fingerprint())
-                    {
+                    if memo.turns.get(turn_index).is_none_or(|old| {
+                        old.turn_hash != turn.structure_fingerprint()
+                            || old.ends_with_answer != self.turn_ends_with_answer(turn)
+                    }) {
                         mark(&mut dirty_turns, turn_index);
                     }
                 }

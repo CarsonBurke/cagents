@@ -380,7 +380,7 @@ impl Runtime {
                         .get(&placed.index)
                         .filter(|_| placed.slot != turn::Slot::Thinking)
                         .map_or_else(
-                            || Rhythm::of(&items[placed.index], placed.slot, false),
+                            || self.prose_rhythm(items, placed.index, placed.slot, false),
                             |seam| Rhythm::Continuation(*seam),
                         )
                 }
@@ -849,6 +849,7 @@ impl Runtime {
                 let placed = &turn.prose[prose];
                 self.prose_continues(placed.index, placed.slot)
                     .hash(&mut hasher);
+                Self::stops_at(&self.snapshot.items, placed.index, placed.slot).hash(&mut hasher);
                 self.hash_turn_item(placed.index, cached, Some(placed.slot), &mut hasher)
             }
             TurnPart::Edits => {
@@ -1086,6 +1087,41 @@ impl Runtime {
         self.selected_subagent.is_none()
             && slot != turn::Slot::Thinking
             && self.prose_layout.continuations.contains_key(&(index + 1))
+    }
+
+    /// Whether the agent stopped with the words at `index` of `items`, so far
+    /// as they tell, rather than going on to work or to say more.
+    pub(super) fn stops_at(items: &[Arc<chat::Item>], index: usize, slot: turn::Slot) -> bool {
+        slot == turn::Slot::Prose
+            && items
+                .get(index + 1)
+                .is_none_or(|next| next.role != chat::Role::Assistant)
+    }
+
+    /// Whether the agent stopped with the last words of `turn`.
+    pub(super) fn turn_ends_with_answer(&self, turn: &turn::Turn) -> bool {
+        turn.prose
+            .last()
+            .is_some_and(|last| Self::stops_at(&self.snapshot.items, last.index, last.slot))
+    }
+
+    /// The rhythm of the item at `index` of `items`.
+    pub(super) fn prose_rhythm(
+        &self,
+        items: &[Arc<chat::Item>],
+        index: usize,
+        slot: turn::Slot,
+        card: bool,
+    ) -> Rhythm {
+        let item = &items[index];
+        if !card
+            && matches!(item.content, ItemContent::Text { .. })
+            && Self::stops_at(items, index, slot)
+        {
+            Rhythm::Answer
+        } else {
+            Rhythm::of(item, slot, card)
+        }
     }
 
     /// The room a prose row leaves under it for its hover actions. A
@@ -3330,15 +3366,21 @@ impl Runtime {
         TEXT_VIEWS.with(|built| built.set(built.get() + 1));
         let target = self.target;
         let prose_actions = |body| {
-            let (body, place) = if self.prose_continues(index, slot) {
-                // Keep the same text measure even when a short fragment or
-                // a copy status needs less or more room than its body.
-                (
-                    widget::container(body).width(Length::Fill).into(),
-                    hover::Place::Beneath(Alignment::End),
-                )
+            let place = if self.prose_continues(index, slot) {
+                // What follows is the same message, whose words begin at the
+                // start of the line.
+                Some(hover::Place::Beneath(Alignment::End))
+            } else if Self::stops_at(self.shown_items(), index, slot) {
+                // Where reading it ends, in the room its row leaves.
+                Some(hover::Place::BeneathStart(MESSAGE_ACTION_INSET))
             } else {
-                (body, hover::Place::Beside)
+                None
+            };
+            // Pointing anywhere along a line of an answer points at it, not
+            // only at the words of a short one.
+            let (body, place) = match place {
+                Some(place) => (widget::container(body).width(Length::Fill).into(), place),
+                None => (body, hover::Place::Beside),
             };
             // Hovering reveals the copy and timestamp overlay cleanly without
             // keeping a persistent always-on copy icon or reserving dead air.

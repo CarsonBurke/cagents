@@ -3118,6 +3118,56 @@ fn dragging_tracks_wheel_scroll_under_a_stationary_pointer_and_stops_on_window_b
     assert_eq!(tree.state.downcast_ref::<State>().end, after);
 }
 
+/// An overlay raised during a drag, such as a tooltip or a menu, takes the
+/// release, and the message's actions stay away while a drag goes on.
+#[test]
+fn a_drag_ends_at_the_frame_after_a_release_that_went_elsewhere() {
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = transcript(
+        prose("some text to select"),
+        Target {
+            card: CardId::new(),
+            generation: 0,
+        },
+        None,
+    );
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(300.0, 100.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let point = Point::new(20.0, 8.0);
+    let mut dragging_after = |event: Event| {
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Available(point),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        tree.state.downcast_ref::<State>().dragging
+    };
+    let moved = Event::Mouse(mouse::Event::CursorMoved { position: point });
+    let frame = Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now(),
+    ));
+    assert!(dragging_after(Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left
+    ))));
+    assert!(dragging_after(frame.clone()), "the button is still held");
+    crate::input_trace::InputTrace::default().record(&Event::Mouse(mouse::Event::ButtonReleased(
+        mouse::Button::Left,
+    )));
+    // The release may be on its way here, to end the drag where it was.
+    assert!(dragging_after(moved));
+    assert!(!dragging_after(frame));
+}
+
 #[test]
 fn bottom_anchored_transcript_scrolls_toward_the_drag_and_ignores_early_redraws() {
     let renderer = crate::app::tests::headless_renderer();

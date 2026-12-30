@@ -1013,8 +1013,11 @@ enum Rhythm {
     /// One line of the timeline: a step, the strip that folds a group of
     /// them, a thought, an agent started or messaged.
     Line,
-    /// Something read as a whole: an answer, narration, an image.
+    /// Something read as a whole: narration, an image.
     Block,
+    /// An answer that ends what the agent had to say, which leaves room for
+    /// its actions beneath its last line.
+    Answer,
     /// The next group of paragraphs in the same logical message.
     Continuation(logical_prose::Seam),
     /// What sets itself apart: the message that opens an exchange, or a part
@@ -1027,12 +1030,15 @@ impl Rhythm {
     /// beneath it.
     fn gap(self, next: Rhythm) -> f32 {
         match (self, next) {
-            (_, Rhythm::Opening) => step::GAP_L,
-            (Rhythm::Line, Rhythm::Line) => step::GAP_XS,
-            (Rhythm::Block | Rhythm::Continuation(_), Rhythm::Continuation(seam)) => match seam {
+            (
+                Rhythm::Block | Rhythm::Answer | Rhythm::Continuation(_),
+                Rhythm::Continuation(seam),
+            ) => match seam {
                 logical_prose::Seam::Paragraph => space::S,
                 logical_prose::Seam::Forced => 0.0,
             },
+            (_, Rhythm::Opening) | (Rhythm::Answer | Rhythm::Continuation(_), _) => step::GAP_L,
+            (Rhythm::Line, Rhythm::Line) => step::GAP_XS,
             _ => step::GAP_M,
         }
     }
@@ -1466,6 +1472,11 @@ fn user_bubble<'a>(
         .into()
 }
 
+const MESSAGE_ACTION_PADDING: [f32; 2] = [2.0, 6.0];
+/// How far within the pill its first icon is drawn.
+pub(super) const MESSAGE_ACTION_INSET: f32 = MESSAGE_ACTION_PADDING[1]
+    + (design::COMPACT_CONTROL_SIZE - design::COMPACT_ICON_SIZE as f32) / 2.0;
+
 /// Floating copy & timestamp pill revealed at `place` by a message on
 /// hover, keyboard focus, or while `pinned` (e.g. showing copy feedback) —
 /// without reserving dead vertical space that would inflate inter-row gaps.
@@ -1475,25 +1486,24 @@ pub(super) fn message_actions<'a>(
     place: impl Into<super::hover::Place>,
     pinned: bool,
 ) -> Element<'a, Message> {
-    let floating =
-        widget::container(actions)
-            .padding([2.0, 6.0])
-            .class(cosmic::theme::Container::custom(|theme| {
-                widget::container::Style {
-                    background: Some(iced::Background::Color(design::floating_fill(theme))),
-                    border: iced::Border {
-                        color: design::hairline(theme),
-                        width: design::BORDER_WIDTH,
-                        radius: design::RADIUS_S.into(),
-                    },
-                    shadow: iced::Shadow {
-                        color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.16),
-                        offset: iced::Vector::new(0.0, 2.0),
-                        blur_radius: 8.0,
-                    },
-                    ..Default::default()
-                }
-            }));
+    let floating = widget::container(actions)
+        .padding(MESSAGE_ACTION_PADDING)
+        .class(cosmic::theme::Container::custom(|theme| {
+            widget::container::Style {
+                background: Some(iced::Background::Color(design::floating_fill(theme))),
+                border: iced::Border {
+                    color: design::hairline(theme),
+                    width: design::BORDER_WIDTH,
+                    radius: design::RADIUS_S.into(),
+                },
+                shadow: iced::Shadow {
+                    color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.16),
+                    offset: iced::Vector::new(0.0, 2.0),
+                    blur_radius: 8.0,
+                },
+                ..Default::default()
+            }
+        }));
     super::hover::over_under(message, floating, pinned, place.into(), 2.0)
 }
 
