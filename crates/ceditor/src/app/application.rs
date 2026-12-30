@@ -2256,6 +2256,7 @@ impl Application for Editor {
                 | Message::GoToLine
                 | Message::QuickOpenQueryChanged(_)
                 | Message::QuickOpenStep(_)
+                | Message::QuickOpenPointed(_)
                 | Message::QuickOpenActivate
                 | Message::QuickOpenPick(_)
                 | Message::QuickOpenListed { .. }

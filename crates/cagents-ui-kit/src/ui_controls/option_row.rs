@@ -14,7 +14,7 @@ use cosmic::{
     widget,
 };
 
-use crate::design::{self, space};
+use crate::design::{self, Pointer, space};
 
 use super::{Icon, fade_text, trailing_apart};
 
@@ -29,7 +29,8 @@ pub struct OptionRow<'a, Message> {
     trailing: Option<Element<'a, Message>>,
     of_many: Option<OfMany<'a>>,
     selected: bool,
-    highlighted: bool,
+    /// Whether the row is the one the field's keys are on, where they are.
+    steered: Option<bool>,
     name: Option<Cow<'a, str>>,
     accessible_description: Option<Cow<'a, str>>,
     id: Option<widget::Id>,
@@ -62,7 +63,7 @@ pub fn option_row<'a, Message>(title: impl Into<Cow<'a, str>>) -> OptionRow<'a, 
         trailing: None,
         of_many: None,
         selected: false,
-        highlighted: false,
+        steered: None,
         name: None,
         accessible_description: None,
         id: None,
@@ -148,10 +149,12 @@ impl<'a, Message> OptionRow<'a, Message> {
         self
     }
 
-    /// Marks this option as the active keyboard highlight when focus remains
-    /// on a controlling field (for example, an editable combobox).
+    /// Makes this a row of a list steered from the field that opened it (for
+    /// example, an editable combobox), which keeps the keyboard, and says
+    /// whether the row is the one Enter takes. The list moves that row to the
+    /// pointer as well, so the pointer's row draws nothing of its own.
     pub fn highlighted(mut self, highlighted: bool) -> Self {
-        self.highlighted = highlighted;
+        self.steered = Some(highlighted);
         self
     }
 
@@ -235,75 +238,49 @@ fn tick<'a, Message: 'a>(tick: Tick) -> Element<'a, Message> {
         .into()
 }
 
-/// Unified button style for selectable option rows in popovers and menus.
+/// The button style of an option's row, as a menu's: the current choice is
+/// said by its check mark, which each row leaves room for, and the only fill
+/// is the row Enter takes or the pointer is over (see [`design::highlight`]).
 ///
-/// - Resting selected: subtle accent-tinted surface ([`design::selected_option_fill`])
-///   so the active choice is unmistakable without hunting for a distant check.
-/// - Hovered unselected: crisp neutral lift ([`design::option_hover_fill`]).
-/// - Hovered selected: stronger accent wash ([`design::selected_option_hover_fill`]).
-/// - Keyboard focused: [`design::current_row_fill`] with concentric [`design::RADIUS_S`]
-///   corners (plus focus ring in high-contrast themes).
-pub fn option_row_style(selected: bool) -> cosmic::theme::Button {
-    option_row_button_style(selected, false)
-}
-
-fn option_row_button_style(selected: bool, highlighted: bool) -> cosmic::theme::Button {
-    let appearance = move |focused: bool,
-                           hovered: bool,
-                           pressed: bool,
-                           disabled: bool,
-                           theme: &cosmic::Theme| {
-        let on: iced::Color = theme.current_container().on.into();
-        let text_color = if disabled {
-            design::disabled_color(theme)
-        } else {
-            on
-        };
-        let active = focused || highlighted;
-        let background = if disabled {
-            selected.then(|| iced::Background::Color(design::ink_tint(theme, 0.05)))
-        } else if pressed {
-            Some(iced::Background::Color(design::current_row_fill(
+/// `steered` is for a list whose keys come from the field that opened it:
+/// whether this is the row they are on. The pointer moves that row, so it
+/// draws nothing of its own there.
+fn option_row_style(steered: Option<bool>) -> cosmic::theme::Button {
+    let appearance =
+        move |focused: bool, pointer: Pointer, disabled: bool, theme: &cosmic::Theme| {
+            let on: iced::Color = theme.current_container().on.into();
+            let text_color = if disabled {
+                design::disabled_color(theme)
+            } else {
+                on
+            };
+            let current = !disabled && (focused || steered == Some(true));
+            let pointer = match pointer {
+                Pointer::Over if focused || steered.is_some() => Pointer::Away,
+                pointer => pointer,
+            };
+            let background = design::highlight(theme, current, pointer);
+            super::focus_ring(
+                widget::button::Style {
+                    background: background.map(iced::Background::Color),
+                    border_radius: design::RADIUS_S.into(),
+                    text_color: Some(text_color),
+                    icon_color: Some(if background.is_some() {
+                        text_color
+                    } else {
+                        design::muted_icon_color(theme)
+                    }),
+                    ..design::button_style()
+                },
+                current && theme.cosmic().is_high_contrast,
                 theme,
-                design::PRESSED_TINT - design::SELECTED_TINT,
-            )))
-        } else if active {
-            Some(iced::Background::Color(design::current_row_fill(
-                theme, 0.0,
-            )))
-        } else if selected && hovered {
-            Some(iced::Background::Color(design::selected_option_hover_fill(
-                theme,
-            )))
-        } else if selected {
-            Some(iced::Background::Color(design::selected_option_fill(theme)))
-        } else if hovered {
-            Some(iced::Background::Color(design::option_hover_fill(theme)))
-        } else {
-            None
+            )
         };
-        let ring = active && theme.cosmic().is_high_contrast;
-        super::focus_ring(
-            widget::button::Style {
-                background,
-                border_radius: design::RADIUS_S.into(),
-                text_color: Some(text_color),
-                icon_color: Some(if selected || active || hovered {
-                    text_color
-                } else {
-                    design::muted_icon_color(theme)
-                }),
-                ..design::button_style()
-            },
-            ring,
-            theme,
-        )
-    };
     cosmic::theme::Button::Custom {
-        active: Box::new(move |focused, theme| appearance(focused, false, false, false, theme)),
-        disabled: Box::new(move |theme| appearance(false, false, false, true, theme)),
-        hovered: Box::new(move |focused, theme| appearance(focused, true, false, false, theme)),
-        pressed: Box::new(move |focused, theme| appearance(focused, true, true, false, theme)),
+        active: Box::new(move |focused, theme| appearance(focused, Pointer::Away, false, theme)),
+        disabled: Box::new(move |theme| appearance(false, Pointer::Away, true, theme)),
+        hovered: Box::new(move |focused, theme| appearance(focused, Pointer::Over, false, theme)),
+        pressed: Box::new(move |focused, theme| appearance(focused, Pointer::Down, false, theme)),
     }
 }
 
@@ -316,7 +293,7 @@ impl<'a, Message: Clone + 'a> From<OptionRow<'a, Message>> for Element<'a, Messa
             trailing,
             of_many,
             selected,
-            highlighted,
+            steered,
             name,
             accessible_description,
             id,
@@ -404,7 +381,7 @@ impl<'a, Message: Clone + 'a> From<OptionRow<'a, Message>> for Element<'a, Messa
         let mut button = widget::button::custom(content)
             .name(name.unwrap_or(title))
             .selected(selected)
-            .class(option_row_button_style(selected, highlighted))
+            .class(option_row_style(steered))
             .width(Length::Fill)
             .on_press_maybe(on_press);
 
@@ -432,58 +409,31 @@ impl<'a, Message: Clone + 'a> From<OptionRow<'a, Message>> for Element<'a, Messa
 mod tests {
     use super::*;
 
+    /// The current choice is said by its check mark alone, so the one fill in
+    /// a menu is the row Enter takes. A steered list's pointer moves that row
+    /// and draws nothing of its own.
     #[test]
-    fn selected_option_row_has_resting_tinted_fill_distinct_from_hover() {
-        for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
-            let cosmic::theme::Button::Custom {
-                active: sel_active,
-                hovered: sel_hover,
-                ..
-            } = option_row_style(true)
-            else {
-                panic!("custom style");
+    fn only_the_row_enter_takes_is_filled() {
+        for (name, theme) in design::every_theme() {
+            let styles = |steered| match option_row_style(steered) {
+                cosmic::theme::Button::Custom {
+                    active, hovered, ..
+                } => (active, hovered),
+                _ => panic!("a custom style"),
             };
-            let cosmic::theme::Button::Custom {
-                active: rest_active,
-                hovered: rest_hover,
-                ..
-            } = option_row_style(false)
-            else {
-                panic!("custom style");
-            };
-            assert!(
-                sel_active(false, &theme).background.is_some(),
-                "selected option row must be tinted at rest"
-            );
-            assert!(
-                rest_active(false, &theme).background.is_none(),
-                "unselected option row is quiet at rest"
-            );
-            assert_ne!(
-                sel_active(false, &theme).background,
-                rest_hover(false, &theme).background,
-                "selected resting state differs from unselected hover"
-            );
-            assert_ne!(
-                sel_active(false, &theme).background,
-                sel_hover(false, &theme).background,
-                "hovering selected option strengthens its tint"
-            );
-            assert_eq!(
-                sel_active(false, &theme).border_radius,
-                design::RADIUS_S.into()
-            );
-            let cosmic::theme::Button::Custom {
-                active: hi_active, ..
-            } = option_row_button_style(false, true)
-            else {
-                panic!("custom style");
-            };
-            assert_eq!(
-                hi_active(false, &theme).background,
-                rest_active(true, &theme).background,
-                "highlighted unselected option matches keyboard-focused fill"
-            );
+            let chosen = Some(iced::Background::Color(design::chosen_fill(&theme)));
+            let (active, hovered) = styles(None);
+            assert_eq!(active(false, &theme).background, None, "{name}");
+            assert_eq!(active(true, &theme).background, chosen, "{name}");
+            assert_eq!(hovered(true, &theme).background, chosen, "{name}");
+            let pointed = hovered(false, &theme).background;
+            assert!(pointed.is_some() && pointed != chosen, "{name}");
+            let (active, hovered) = styles(Some(true));
+            assert_eq!(active(false, &theme).background, chosen, "{name}");
+            assert_eq!(hovered(false, &theme).background, chosen, "{name}");
+            let (active, hovered) = styles(Some(false));
+            assert_eq!(active(false, &theme).background, None, "{name}");
+            assert_eq!(hovered(false, &theme).background, None, "{name}");
         }
     }
 }

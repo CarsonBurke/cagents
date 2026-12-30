@@ -87,6 +87,7 @@ pub use icon::{
     APPLICATION_ICON_SIZE, Icon, application_window_icon, ceditor_icon, ceditor_window_icon,
     passive_icon, project_icon, provider_artwork, provider_icon, tinted_icon,
 };
+pub(crate) use icon_button::chosen_ring;
 pub use icon_button::{
     FOCUS_RING_REACH, IconButton, activity_button, control_style, counted, floating_control_style,
     focus_ring, focus_ring_within, hover_fill, icon_button, inline_segmented_controls,
@@ -101,7 +102,7 @@ pub use multi_select::{
     Changed, Chosen, MultiOption, MultiSelect, MultiSelectAction, MultiSelectState, multi_select,
 };
 pub use named_group::{Answers, named_group};
-pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row_style};
+pub use option_row::{OptionRow, inline_tag, option_check, option_row};
 pub use owned::owned;
 pub use pane_toolbar::{PaneToolbar, field_toolbar, pane_toolbar};
 pub use placeholder::{Placeholder, open_folder, placeholder};

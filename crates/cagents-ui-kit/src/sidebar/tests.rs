@@ -6068,7 +6068,7 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
         hovered,
         pressed,
         ..
-    } = row_button_style::<false, false, SIDEBAR_FILL>(false)
+    } = row_button_style::<false, false, false>(false)
     else {
         unreachable!();
     };
@@ -6093,7 +6093,7 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
         hovered,
         pressed,
         disabled,
-    } = row_button_style::<true, false, SIDEBAR_FILL>(true)
+    } = row_button_style::<true, false, false>(true)
     else {
         unreachable!();
     };
@@ -6124,7 +6124,7 @@ fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
     // unselected ones use the neutral focus fill (plus an inner neutral edge
     // in high contrast). Never an outer outline or accent color.
     for (style, selected) in [
-        (row_button_style::<false, false, PINNING_FILL>(false), false),
+        (row_button_style::<false, false, true>(false), false),
         (pinning_row_style(false), false),
         (pinning_row_style(true), true),
     ] {

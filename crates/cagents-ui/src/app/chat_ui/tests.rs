@@ -41159,6 +41159,18 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
     drop(app.handle_chat_ui(Action::ComposerActionsQuery(target, String::new())));
     assert!(chat_runtime(&app, card).composer_search_focused);
 
+    // The pointer moves the row Enter takes, so one row is highlighted.
+    let choice = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        let entries = runtime.composer_menu(false, false);
+        let controls = runtime.composer_menu_controls(&entries);
+        let choice = runtime.composer_menu_choice(&entries, &controls);
+        (choice, controls)
+    };
+    let (_, controls) = choice(&app);
+    drop(app.handle_chat_ui(Action::ComposerActionsPoint(target, controls[2].clone())));
+    assert_eq!(choice(&app).0, Some(2));
+
     // Enter in the search chooses the first entry it lists: an empty
     // draft takes the command at its head.
     drop(app.handle_chat_ui(Action::ComposerActionsQuery(target, "rev".into())));

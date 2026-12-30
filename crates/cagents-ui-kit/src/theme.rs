@@ -415,7 +415,6 @@ fn component_states_toward_ink_with_ink(
         )
     }
     let window_bg: Color = theme.background(false).base.into();
-    let accent: Color = theme.accent.base.into();
     let is_dark = theme.is_dark;
     with_containers(theme, |key, container| {
         let mut container_changed = false;
@@ -440,19 +439,15 @@ fn component_states_toward_ink_with_ink(
         } else {
             crate::design::mix(Color::WHITE, window_bg, 0.12)
         };
-        let selected_tinted = crate::design::mix(
-            composite_over(container.component.selected.into(), window_bg),
-            accent,
-            crate::design::CURRENT_ROW_ACCENT,
-        );
+        let selected = composite_over(container.component.selected.into(), window_bg);
         let row_legible = |candidate: Color, floor: f32| {
-            let current_row = crate::design::mix(
-                crate::design::mix(floating, candidate, crate::design::SELECTED_TINT),
-                accent,
-                crate::design::CURRENT_ROW_ACCENT,
+            let chosen_row = crate::design::mix(
+                floating,
+                candidate,
+                crate::design::chosen_tint_where(is_dark),
             );
-            crate::design::contrast(candidate, selected_tinted) >= floor
-                && crate::design::contrast(candidate, current_row) >= floor
+            crate::design::contrast(candidate, selected) >= floor
+                && crate::design::contrast(candidate, chosen_row) >= floor
         };
 
         if let Some(lifted) =
@@ -608,7 +603,11 @@ mod tests {
                 let ink: cosmic::iced::Color = container.on.into();
                 [container.base.into(), container.component.base.into()].map(
                     |surface: cosmic::iced::Color| {
-                        crate::design::mix(surface, ink, crate::design::SELECTED_TINT)
+                        crate::design::mix(
+                            surface,
+                            ink,
+                            crate::design::chosen_tint_where(theme.is_dark),
+                        )
                     },
                 )
             })
@@ -652,17 +651,9 @@ mod tests {
                 );
             }
             if !cosmic.is_dark {
-                // A list's current row is the darkest a mark is set on.
-                let current = |surface| {
-                    crate::design::mix(
-                        surface,
-                        cosmic.accent.base.into(),
-                        crate::design::CURRENT_ROW_ACCENT,
-                    )
-                };
+                // A chosen row is the darkest a mark is set on.
                 let least = selected_grounds(cosmic)
                     .into_iter()
-                    .map(current)
                     .map(|surface| contrast(mark, surface))
                     .fold(f32::INFINITY, f32::min);
                 assert!(
@@ -913,7 +904,7 @@ mod tests {
 
     #[test]
     fn row_text_keeps_aa_contrast_in_every_theme_including_nord() {
-        use crate::design::{CURRENT_ROW_ACCENT, SELECTED_TINT, contrast, floating_fill, mix};
+        use crate::design::{chosen_tint, contrast, floating_fill, mix};
         let system = cosmic::Theme::dark();
         let themes = stock_themes()
             .into_iter()
@@ -928,15 +919,13 @@ mod tests {
                     .map(|theme| (theme.label(), theme.resolve(&system))),
             );
         for (name, resolved) in themes {
-            let accent: cosmic::iced::Color = resolved.cosmic().accent.base.into();
             let window_bg: cosmic::iced::Color = resolved.cosmic().background(false).base.into();
             let surface = floating_fill(&resolved);
             let ink: cosmic::iced::Color = resolved.current_container().on.into();
-            let current_row = mix(mix(surface, ink, SELECTED_TINT), accent, CURRENT_ROW_ACCENT);
-            let on_current = contrast(ink, current_row);
+            let on_current = contrast(ink, mix(surface, ink, chosen_tint(&resolved)));
             assert!(
                 on_current >= 4.5,
-                "{name}: container ink on floating current row at {on_current}"
+                "{name}: container ink on a popover's chosen row at {on_current}"
             );
             if resolved.cosmic().is_high_contrast {
                 continue;
@@ -946,15 +935,11 @@ mod tests {
                 resolved.cosmic().primary(false),
                 resolved.cosmic().secondary(false),
             ] {
-                let selected_tinted = mix(
-                    composite_over(container.component.selected.into(), window_bg),
-                    accent,
-                    CURRENT_ROW_ACCENT,
-                );
-                let on_selected = contrast(container.component.on.into(), selected_tinted);
+                let selected = composite_over(container.component.selected.into(), window_bg);
+                let on_selected = contrast(container.component.on.into(), selected);
                 assert!(
                     on_selected >= 4.5,
-                    "{name}: component ink on tinted selected state at {on_selected}"
+                    "{name}: component ink on the selected state at {on_selected}"
                 );
             }
         }

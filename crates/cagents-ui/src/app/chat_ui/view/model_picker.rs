@@ -474,7 +474,7 @@ pub(super) fn model_rail<'a>(
                 &format!("chat-model-rail-{provider:?}"),
             ))
             .selected(selected)
-            .class(crate::ui_controls::option_row_style(selected))
+            .class(crate::sidebar::sidebar_button_style(selected))
             .padding(0)
             .width(MODEL_RAIL_TILE)
             .height(MODEL_RAIL_TILE)

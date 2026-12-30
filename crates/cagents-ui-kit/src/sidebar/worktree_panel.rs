@@ -3387,7 +3387,7 @@ fn change_row_view<'a>(
         .align_y(Alignment::Center)
         .class(theme::Container::Custom(Box::new(move |theme| {
             let base: cosmic::iced::Color = theme.current_container().base.into();
-            let fill = opaque_row_fill(theme, base, HOVERED_ROW_ALPHA, selected || is_picked);
+            let fill = opaque_row_fill(theme, base, design::Pointer::Over, selected || is_picked);
             let radius = theme.cosmic().corner_radii.radius_s;
             cosmic::iced::widget::container::Style {
                 background: Some(cosmic::iced::Background::Color(fill)),

@@ -170,12 +170,12 @@ pub(super) fn panel_color(theme: &Theme) -> iced::Color {
     design::floating_fill(theme)
 }
 
-/// A row's background: the panel's, under the selected row's accent tint
+/// A row's background: the panel's, under the selected row's fill
 /// (see [`sidebar::navigation_row_style`]).
 fn row_color(theme: &Theme, selected: bool) -> iced::Color {
     let base = panel_color(theme);
     if selected {
-        composite(base, design::current_row_fill(theme, 0.0))
+        composite(base, design::chosen_fill(theme))
     } else {
         base
     }

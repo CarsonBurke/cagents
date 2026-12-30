@@ -5616,7 +5616,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             // selected one.
             let alpha = state
                 .hover
-                .interpolate(0.0, crate::design::HOVERED_TINT, state.now);
+                .interpolate(0.0, crate::design::pointed_tint(theme), state.now);
             if alpha > 0.0
                 && let Some(bounds) = layout.bounds().intersection(viewport)
             {

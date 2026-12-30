@@ -55,6 +55,9 @@ pub(super) struct State {
     pages: u64,
     /// Where the results are scrolled, and how tall their view is.
     results: crate::interaction::ListScroll,
+    /// Where over a result the pointer was last heard, on this page. The
+    /// first word of it is where it rests as the palette opens beneath it.
+    pointer: Option<(usize, iced::Point)>,
     /// Whether the search field has just answered an Enter, which it
     /// captures as every focused widget does. The press reaches the window
     /// after the field's message, and is the palette's own to act on; any
@@ -91,6 +94,7 @@ impl State {
         self.returning = None;
         self.query = Some(query);
         self.results.reset();
+        self.pointer = None;
         self.pages = self.pages.wrapping_add(1);
     }
 
@@ -233,6 +237,11 @@ pub enum Action {
     Scrolled {
         offset: f32,
         viewport: f32,
+    },
+    /// The pointer is at `at` over a result that isn't the highlighted one.
+    Pointed {
+        index: usize,
+        at: iced::Point,
     },
     /// Enter pressed in the search field; see [`State::query_entered`].
     QueryEntered,
@@ -941,17 +950,6 @@ pub(super) fn overlay_card() -> cosmic::theme::Container<'static> {
     design::elevated()
 }
 
-/// A result row: filled when it is the selection, more faintly under the
-/// pointer, and ringed if it ever holds keyboard focus, as an assistive
-/// technology can give it. Tab keeps to the search field (see
-/// `palette_owns_keyboard`), so the fill is the one current row.
-fn palette_row_style(selected: bool) -> cosmic::theme::Button {
-    // The row Enter takes is filled with the text's ink at a selected
-    // control's strength, and the pointer's row at half that, so in the
-    // light theme too the hovered row never reads as a second selection.
-    sidebar::highlighted_row_style(selected)
-}
-
 impl Cagents {
     pub(super) fn update_palette(&mut self, action: Action) -> Task<Message> {
         // Every palette action is user input but the answers a command's run
@@ -1208,6 +1206,20 @@ impl Cagents {
             }
             Action::Scrolled { offset, viewport } => {
                 self.palette.results.reported(offset, viewport);
+                Task::none()
+            }
+            Action::Pointed { index, at } => {
+                // Moving, it highlights the row it is over, so what a click
+                // takes and what Enter takes are one row.
+                let rested = self.palette.pointer.replace((index, at));
+                if rested.is_some_and(|rested| rested != (index, at)) {
+                    self.palette.returning = None;
+                    self.palette.selected = self
+                        .palette
+                        .results()
+                        .nth(index)
+                        .and_then(|entry| entry.identity.clone());
+                }
                 Task::none()
             }
             Action::Run(MessageBox(message)) => self.run_palette_command(*message),
@@ -3467,7 +3479,7 @@ impl Cagents {
             )
             .id(identity.widget_id())
             .name(label)
-            .class(palette_row_style(is_selected))
+            .class(sidebar::navigation_row_style(is_selected))
             // A row's highlight spans the search field's width, its glyph sits
             // in the column the field's own takes and its label starts on the
             // field's text column, while its shortcut ends the row's inset from
@@ -3489,9 +3501,13 @@ impl Cagents {
             ),
             _ => None,
         };
+        let mut pointed = widget::mouse_area(button);
+        if !is_selected {
+            pointed = pointed.on_move(move |at| Message::Palette(Action::Pointed { index, at }));
+        }
         row::owned(
             identity,
-            crate::ui_controls::listbox::option_of(button, is_selected, index, count),
+            crate::ui_controls::listbox::option_of(pointed, is_selected, index, count),
             edit,
         )
     }

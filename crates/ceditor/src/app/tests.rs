@@ -2312,6 +2312,12 @@ fn quick_open_keyboard_selection_stays_visible_and_queries_reset_scroll() {
     assert_eq!(dialog_scroll_step(&app, &mut tree, id.clone(), next), 0.0);
     let previous = app.update(Message::QuickOpenStep(ListStep::Previous));
     assert!(dialog_scroll_step(&app, &mut tree, id.clone(), previous) > 1000.0);
+    // The pointer moves the row Enter takes, and the keys go on from it.
+    drop(app.update(Message::QuickOpenPointed(4)));
+    assert_eq!(app.quick_open.as_ref().unwrap().selection(), 4);
+    drop(app.update(Message::QuickOpenStep(ListStep::Previous)));
+    assert_eq!(app.quick_open.as_ref().unwrap().selection(), 3);
+    drop(app.update(Message::QuickOpenStep(ListStep::Last)));
     // Every row still matches, so shorter content can't clamp the scroll
     // and disguise a missing reveal operation.
     let query = app.update(Message::QuickOpenQueryChanged("file".into()));

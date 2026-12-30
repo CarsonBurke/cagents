@@ -867,6 +867,12 @@ impl Editor {
                 }
                 palette.reveal()
             }
+            Message::QuickOpenPointed(index) => {
+                if let Some(palette) = &mut self.quick_open {
+                    palette.index = index;
+                }
+                Task::none()
+            }
             Message::QuickOpenActivate => {
                 let Some(palette) = &self.quick_open else {
                     return Task::none();
@@ -1002,20 +1008,23 @@ impl Editor {
     pub(super) fn quick_open_view<'a>(&'a self, palette: &'a Palette) -> Element<'a, Message> {
         let selected = palette.selection();
         let row = |content: Element<'static, Message>, index: usize, message: Message| {
-            widget::button::custom(
+            let button = widget::button::custom(
                 widget::container(content)
                     .height(Length::Fill)
                     .align_y(iced::Alignment::Center),
             )
             .height(ROWS.height)
             .width(Length::Fill)
-            // The command palette's tint rather than an accent fill, which
-            // would hide the accent of the letters the query matched.
-            .class(cagents_ui_kit::sidebar::sidebar_button_style(
+            // Neutral, as the command palette's, so the accent of the letters
+            // the query matched shows on it.
+            .class(cagents_ui_kit::sidebar::navigation_row_style(
                 index == selected,
             ))
-            .on_press(message)
-            .into()
+            .on_press(message);
+            // The pointer moves the row Enter takes, as the arrows do.
+            widget::mouse_area(button)
+                .on_enter(Message::QuickOpenPointed(index))
+                .into()
         };
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
         let mut caption: Option<String>;
