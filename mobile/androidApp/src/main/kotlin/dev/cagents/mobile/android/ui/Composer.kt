@@ -133,7 +133,7 @@ internal fun Composer(
     // The computer refuses it, but only once the files have gone there.
     val loadedCommand = mode == SendMode.Send && (images.isNotEmpty() || files.isNotEmpty()) &&
         runsCommand(text, conversation.catalog, controls, commands)
-    val canSend = connected && hasDraft && !sending && !preparing && !readingFiles && watch.restored && (state.ready || busy || state.exited) &&
+    val canSend = connected && hasDraft && !sending && !preparing && !readingFiles && watch.restored && (state.ready || busy) &&
         (images.isEmpty() || canAttach) && (files.isEmpty() || canAttachFiles) && !loadedCommand
     val offered = remember(text, conversation.catalog, controls, commands, busy) {
         suggestions(text, conversation.catalog, controls, commands, busy)
@@ -183,7 +183,7 @@ internal fun Composer(
                 !connected -> "Waiting for the connection…"
                 waiting -> "Reply without deciding"
                 busy -> sendModeHint(mode)
-                !state.ready && !state.exited -> "Starting…"
+                !state.ready -> "Starting…"
                 else -> "Message"
             },
             dictating = dictating,

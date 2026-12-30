@@ -779,6 +779,35 @@ class RemoteControllerTest {
     }
 
     @Test
+    fun aMessageToAnEndedChatGoesThoughTheAppLeavesAtOnce() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+
+        val sent = async { controller.broughtBack(S, 30.seconds) { controller.send(it, "Go on", SendMode.Send) } }
+        val reopen = connection.expect("history.reopen")
+        connection.send("""{"type":"ok","id":${reopen.id},"session":"$S"}""")
+        connection.ok(connection.expect("conversation.watch"))
+        connection.send(conversation(reset = true, order = "[]", items = "[]", busy = false, ready = false))
+        runCurrent()
+        controller.setForeground(false)
+        runCurrent()
+        connection.send(conversation(reset = false, order = null, items = "[]", busy = false))
+        // Let go with the app, it would never hear that the agent is ready.
+        val passed = mutableListOf<String>()
+        var request = connection.nextRequest()
+        while (request.op != "conversation.send") {
+            passed += request.op
+            connection.ok(request)
+            request = connection.nextRequest()
+        }
+        assertFalse("conversation.unwatch" in passed, "it is followed until the message is sent")
+        connection.ok(request)
+        sent.await()
+        connection.expect("conversation.unwatch")
+    }
+
+    @Test
     fun aChatThatCantBeBroughtBackSaysWhyAndSendsNothing() = runTest {
         val controller = controller()
         controller.start()

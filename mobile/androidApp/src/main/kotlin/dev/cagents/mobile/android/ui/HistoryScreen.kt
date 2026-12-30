@@ -452,7 +452,7 @@ internal fun SavedConversationSheet(
             Spacer(Modifier.padding(top = 12.dp))
             // Opened since it was chosen, here or on the computer, whatever the answer was.
             val open = conversation.session?.takeIf(running)
-            if (open == null) going?.error?.let { SheetProblem(it) }
+            going?.takeIf { open == null || it.unsent }?.error?.let { SheetProblem(it) }
             val cant = when {
                 conversation.unavailable != null -> conversation.unavailable
                 !link.startWork -> if (link.startWorkWithheld) pairAgainToStartWork(computer) else "Resume it on $computer."

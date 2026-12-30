@@ -86,7 +86,6 @@ import dev.cagents.mobile.client.WorkShown
 import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.allowPicturesHint
 import dev.cagents.mobile.client.leavesBehind
-import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.pictureHint
 import dev.cagents.mobile.client.queueTitle
 import dev.cagents.mobile.client.sendNowCaption
@@ -250,7 +249,7 @@ internal fun ComposerSheets(vm: MainViewModel, session: String, view: Conversati
     val conversation = view.conversation
     // The sheet closes when the conversation can no longer be changed. It
     // outlives a rotation or theme change, and goes with the screen's watch.
-    val changeable = conversation?.loaded == true && conversation.ended == null && whyClosed(vm, conversation, watch) == null
+    val changeable = conversation?.loaded == true && conversation.ended == null && conversation.state.run { !exited && readOnly == null }
     LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
     val photoLimit = photoLimit(view.capabilities)
     val photos = rememberPhotoSources(watch.attached, photoLimit, vm::tell, onAdded = watch::focusField)
@@ -594,7 +593,7 @@ private fun BottomPanel(
     // later and leads doesn't take its place under the person's finger.
     val decisions = rememberDecisionSheetState(session, request = leadingRequest)
     val requests = state.requests
-    val blocked = whyClosed(vm, conversation, watch)
+    val blocked = whyClosed(conversation, watch)
     val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
     decisions.onLeft = { vm.leftAnswers.leave(session, it, boxShows = visible && blocked == null && !deciding) }
     // Not of what is stale: what it lacks may only not have come back yet.
@@ -642,19 +641,16 @@ private fun BottomPanel(
     }
 }
 
-/** Why [conversation] takes no message now, or null when it does: one whose agent has ended goes on with the next. */
+/** Why [conversation] takes no message now, or null when it does. */
 @Composable
-private fun whyClosed(vm: MainViewModel, conversation: Conversation, watch: ConversationWatch): String? {
-    val link by vm.link.collectAsStateWithLifecycle()
-    val computer by vm.name.collectAsStateWithLifecycle()
+private fun whyClosed(conversation: Conversation, watch: ConversationWatch): String? {
     val waiting by watch.limitWaits.state.collectAsStateWithLifecycle()
     val state = conversation.state
     return state.readOnly ?: when {
         conversation.ended != null -> "This chat can't be followed right now."
         // A chat waits for usage without its agent, which the computer starts again.
         state.exited && waiting.wait != null -> "Its agent has stopped."
-        state.exited && link.startWorkWithheld -> pairAgainToStartWork(computer)
-        state.exited && !link.startWork -> "Go on with this chat on ${computer.ifBlank { "the computer" }}."
+        state.exited -> "This chat has ended."
         else -> null
     }
 }
@@ -670,7 +666,7 @@ internal fun WritingPanel(
     visible: Boolean,
     caps: Capabilities,
     watch: ConversationWatch,
-    blocked: String? = whyClosed(vm, conversation, watch),
+    blocked: String? = whyClosed(conversation, watch),
     limited: @Composable () -> Unit,
     onSent: () -> Unit,
 ) {

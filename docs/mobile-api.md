@@ -487,12 +487,6 @@ first and is answered once that is done; when it can't be resumed, the error
 says why and nothing was sent. The conversation may then go on in the session
 list under another id with the same `lineage`; the watch keeps following it.
 
-One whose state says `exited` takes no messages itself. Keep its message box:
-when the person sends, ask for
-[`history.reopen`](#saved-conversations), watch the session it answers with
-until that is `ready`, and send there. Asking starts an agent, so do it only for
-a message. A phone that may not start work can't.
-
 A change that the computer was still making when its watch ended, such as when
 the conversation was unwatched or watched again, is answered with
 `outcome_unknown`: it may still be made. So is one the provider took and never
@@ -1773,7 +1767,9 @@ How to go on with one depends on `session`:
   stopped. `history.reopen` starts the provider again and answers with the
   `session` that has it, which may be a new one. One that `unavailable`
   explains is in a terminal, which only the computer can start again;
-  `history.reopen` is a `bad_request` for it.
+  `history.reopen` is a `bad_request` for it. It starts an agent, so ask for it
+  only to send a message: watch that session until it is `ready`, then `send`
+  there. Keep the watch while you wait, also in the background.
 - **Nothing has it open.** `history.resume` starts a chat agent with
   `prompt` as the person's next message, in the folder and on the account
   the conversation was in. In a worktree it works in that worktree's channel;

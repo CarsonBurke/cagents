@@ -922,26 +922,29 @@ class RemoteController(
         block: suspend (String) -> T,
     ): T {
         val back = reopenConversation(session)
-        // Held already, it shows the chat as it was before.
-        val before = _state.value.conversations[back]
-        follow(back)
-        try {
-            if (before != null) rewatch(back)
-            val now = withTimeoutOrNull(within) {
-                _state.mapNotNull { it.conversations[back] }.first { now ->
-                    now !== before && !now.stale && (now.ended != null || (now.loaded && (now.state.exited || now.state.ready || now.state.busy)))
+        // Held, so that it is still followed when the app goes to the background.
+        return holding(back) {
+            // Shown already, it shows the chat as it was before.
+            val before = _state.value.conversations[back]
+            follow(back)
+            try {
+                if (before != null) rewatch(back)
+                val now = withTimeoutOrNull(within) {
+                    _state.mapNotNull { it.conversations[back] }.first { now ->
+                        now !== before && !now.stale && (now.ended != null || (now.loaded && (now.state.exited || now.state.ready || now.state.busy)))
+                    }
                 }
+                val failed = when {
+                    now == null -> "The agent hasn't started yet. Try again in a moment."
+                    now.ended != null -> now.ended
+                    now.state.exited -> now.state.error ?: "The agent stopped as it started."
+                    else -> null
+                }
+                if (failed != null) throw RequestFailed(RemoteError(ErrorCode.StartFailed, failed))
+                block(back)
+            } finally {
+                leave(back)
             }
-            val failed = when {
-                now == null -> "The agent hasn't started yet. Try again in a moment."
-                now.ended != null -> now.ended
-                now.state.exited -> now.state.error ?: "The agent stopped as it started."
-                else -> null
-            }
-            if (failed != null) throw RequestFailed(RemoteError(ErrorCode.StartFailed, failed))
-            return block(back)
-        } finally {
-            leave(back)
         }
     }
 
