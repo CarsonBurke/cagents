@@ -3896,14 +3896,6 @@ impl Runtime {
                 .any(|mode| mode == EDITING_MODE)
     }
 
-    /// Why the turn under way keeps `mode` from being chosen.
-    pub(in crate::app) fn permission_mode_refusal(&self, mode: &str) -> Option<String> {
-        let provider = self.session.launch.provider;
-        self.turn_under_way()
-            .then(|| chat::permission_mode::turn_refusal(provider, mode, &self.snapshot))
-            .flatten()
-    }
-
     pub(in crate::app) fn draft_start_refusal(&self) -> Option<(SendRefusal, &'static str)> {
         if self.choosing_attachments() {
             Some((SendRefusal::FileChooserOpen, CHOOSING_REFUSAL))

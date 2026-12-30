@@ -26,7 +26,9 @@ pub(super) use model_picker::{
 };
 pub(in crate::app) use model_picker::{ModelCatalogs, resolve_model_label};
 use request_plan::*;
-pub(super) use request_view::{RequestCard, RequestSurface, highlighted_answer};
+pub(super) use request_view::highlighted_answer;
+#[cfg(test)]
+pub(super) use request_view::{RequestCard, RequestSurface};
 pub(super) use schedule::{ScheduleStop, stop_prompt};
 pub(in crate::app) use schedule::{
     changes_at as schedule_changes_at, row_headline as schedule_row_headline,
@@ -5415,18 +5417,6 @@ pub(super) fn ordered_answers(request: &chat::Request) -> Vec<&chat::Choice> {
 /// focus and its press for as long as something has its name, so the name
 /// belongs to the card: a request that replaces another has answers of its
 /// own.
-pub(super) fn answer_control_id(
-    target: Target,
-    card: Option<&request_card::Card>,
-    choice: &chat::Choice,
-) -> widget::Id {
-    let card = card.map_or(0, |card| card.serial);
-    card_control_id(target.card, &format!("chat-answer-{card}-{}", choice.id))
-}
-
-/// The answer `choice` on the conversation's own card `card`. The permissions
-/// popover draws the same answers at the same time, and names them
-/// [`answer_control_id`].
 pub(super) fn card_answer_id(target: Target, card: u64, choice: &str) -> widget::Id {
     card_control_id(target.card, &format!("chat-card-answer-{card}-{choice}"))
 }

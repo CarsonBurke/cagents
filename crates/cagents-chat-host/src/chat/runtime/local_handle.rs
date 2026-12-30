@@ -1690,6 +1690,10 @@ impl LocalHandle {
         self.ownership_command(ActorCommand::InterruptTurn { generation, by })
     }
 
+    pub(super) fn choose_mode(&self, mode: String) -> Result<(), Rejection> {
+        self.submit_actor_command(ActorCommand::ChooseMode(mode))
+    }
+
     pub(super) fn stop_task(&self, item: String) -> Result<(), Rejection> {
         self.submit_actor_command(ActorCommand::StopTask(item))
     }

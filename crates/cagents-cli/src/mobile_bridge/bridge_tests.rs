@@ -644,12 +644,12 @@ fn bridge_presence_reads_an_openssh_connection_without_pairing_metadata() {
     }
 }
 
-/// What the bridge sends for `command` in `snapshot`, a Claude conversation.
+/// What the bridge sends for `command` in `snapshot`.
 fn answerable(
     snapshot: &chat::Snapshot,
     command: chat::Command,
 ) -> Result<chat::Command, api::Error> {
-    conversation::admissible(snapshot, cagents::agent::Provider::Claude, command)
+    conversation::admissible(snapshot, command)
 }
 
 /// A conversation that can do everything the phone's composer offers.
@@ -1008,45 +1008,24 @@ fn send_now_is_asked_for_only_when_the_queue_can_go() {
     assert!(answerable(&stopping, Command::SendQueuedNow).is_err());
 }
 
-/// During a turn Codex takes only permissions that allow less than it has, for
-/// the next one; the phone hears so at once, in the desktop's words, rather
-/// than the daemon's.
+/// Whether one allows more or less than the turn has, the computer settles what
+/// that means for it.
 #[test]
-fn a_codex_turn_takes_only_permissions_that_allow_less() {
-    let choose = |busy: bool, now: Option<&str>, mode: &str| {
-        let mut snapshot = capable();
-        snapshot.busy = busy;
-        snapshot.permission_mode = now.map(str::to_owned);
-        snapshot.capabilities.permission_modes = ["readOnly", "workspaceWrite", "yolo"]
-            .map(String::from)
-            .to_vec();
-        let change = chat::Command::SetPermissionMode { mode: mode.into() };
-        conversation::admissible(&snapshot, cagents::agent::Provider::Codex, change.clone())
-            .map(|admitted| assert_eq!(admitted, change))
-    };
-    for (now, mode, says) in [
-        (
-            Some("workspaceWrite"),
-            "yolo",
-            "YOLO allows more than this turn does.",
-        ),
-        (
-            None,
-            "readOnly",
-            "Codex takes a permission change between turns.",
-        ),
-        (
-            Some("readOnly"),
-            "readOnly",
-            "This turn already has Read only.",
-        ),
-    ] {
-        let refused = choose(true, now, mode).unwrap_err();
-        assert_eq!(refused.code, api::ErrorCode::NotAllowed);
-        assert!(refused.message.starts_with(says), "{}", refused.message);
-        choose(false, now, mode).unwrap();
+fn any_offered_permissions_can_be_chosen_during_a_turn() {
+    let mut snapshot = capable();
+    snapshot.busy = true;
+    snapshot.permission_mode = Some("workspaceWrite".into());
+    let offered = ["readOnly", "workspaceWrite", "yolo"].map(String::from);
+    snapshot.capabilities.permission_modes = offered.to_vec();
+    for mode in offered {
+        let change = chat::Command::SetPermissionMode { mode };
+        let admitted = conversation::admissible(&snapshot, change.clone()).unwrap();
+        assert_eq!(admitted, change);
     }
-    choose(true, Some("workspaceWrite"), "readOnly").unwrap();
+    let change = chat::Command::SetPermissionMode {
+        mode: "future".into(),
+    };
+    conversation::admissible(&snapshot, change).unwrap_err();
 }
 
 /// A message from the phone goes out as the same draft would from the

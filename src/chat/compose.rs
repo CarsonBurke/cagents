@@ -6,7 +6,7 @@
 //! compacts where the provider can, and every skill a message names goes out
 //! the way the provider invokes it.
 
-use super::{Attachment, Command, PromptMode, RequestKind, Skill, SkillReach, Snapshot};
+use super::{Attachment, Command, PromptMode, Skill, SkillReach, Snapshot};
 use std::borrow::Cow;
 
 /// The sigil every provider's commands are named with, and the one the
@@ -331,14 +331,10 @@ fn first_loaded<'m, 'a>(message: &str, named: &'m [Named<'a>]) -> Option<&'m Nam
 }
 
 /// Whether the conversation has permissions for a client's own controls to
-/// manage: modes to choose between, or refusals and approvals to answer.
+/// manage: modes to choose between, or refusals to answer. A request has
+/// its own place in the conversation.
 pub fn permissions_available(snapshot: &Snapshot) -> bool {
-    !snapshot.capabilities.permission_modes.is_empty()
-        || !snapshot.permission_denials.is_empty()
-        || snapshot
-            .requests
-            .iter()
-            .any(|request| request.kind == RequestKind::Approval)
+    !snapshot.capabilities.permission_modes.is_empty() || !snapshot.permission_denials.is_empty()
 }
 
 /// What a draft beginning with `/` asks for, when it is not a message.

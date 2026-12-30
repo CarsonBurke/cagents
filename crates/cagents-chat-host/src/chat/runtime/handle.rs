@@ -590,6 +590,15 @@ impl Handle {
             Owner::Remote(remote) => remote.submit(None, command),
         }
     }
+    /// The person themselves chose `mode`, so never what an agent or the daemon
+    /// asks for; see [`super::super::protocol::Adapter::mode_chosen_by_person`].
+    pub fn choose_mode(&self, mode: String) -> Result<(), Rejection> {
+        match &self.0 {
+            Owner::Local(local) => local.choose_mode(mode),
+            // Only providers that take a mode in mid-turn have one.
+            Owner::Remote(remote) => remote.submit(None, Command::SetPermissionMode { mode }),
+        }
+    }
     /// As [`Self::try_command`], deduplicating under `name` on a surviving
     /// `takes_once` retained helper when `name` is provided.
     pub fn try_command_once(

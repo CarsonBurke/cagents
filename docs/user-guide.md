@@ -102,7 +102,7 @@ The answers belong to the computer the chats run on. In a window that works with
 
 - cagents trusts the project for that one chat and doesn't change the agent's own record. Turning the setting off therefore leaves nothing to undo, and applies to chats started or resumed afterwards.
 - If you already answered in the agent, that answer stands, including one not to trust the project in Codex or Muse, unless you turned the project off in cagents. Off in cagents comes before a yes in the agent, also one for a folder above the project.
-- Trusting a project, or not, doesn't change a chat's permissions by itself: it starts in the mode shown beside the message box. A project you trust can set one in its own configuration, as it can add rules. In Codex, a chat whose mode nothing sets stays read-only until you choose another, where Codex's terminal lets a trusted project be edited. **Allow edits** below the message box of a chat in **Read only** changes that chat alone to **Workspace write**: Codex may then change files in the chat's folder, and run commands that do. Its approval policy stays the same, so it still asks before going beyond that, and nothing changes for your other chats. The button isn't there during a turn, in a narrow pane, in a mode with another approval policy, such as one that asks before unknown commands or never asks, or when **Read only** is your default; choose permissions from the menu there. A project you already trusted in Codex itself starts in **Workspace write**, unless you turned it off in cagents. A new Codex chat of a project that cagents doesn't trust still takes a stricter sandbox mode or approval policy from the project's `.codex/config.toml`. Where cagents can't tell which is stricter, yours stays and the chat names the project's setting.
+- Trusting a project, or not, doesn't change a chat's permissions by itself: it starts in the mode shown beside the message box. A project you trust can set one in its own configuration, as it can add rules. In Codex, a chat whose mode nothing sets stays read-only until you choose another, where Codex's terminal lets a trusted project be edited. **Allow edits** below the message box of a chat in **Read only** changes that chat alone to **Workspace write**: Codex may then change files in the chat's folder, and run commands that do. Its approval policy stays the same, so it still asks before going beyond that, and nothing changes for your other chats. The button works during a turn too. It isn't there in a narrow pane, in a mode with another approval policy, such as one that asks before unknown commands or never asks, or when **Read only** is your default; choose permissions from the menu there. A project you already trusted in Codex itself starts in **Workspace write**, unless you turned it off in cagents. A new Codex chat of a project that cagents doesn't trust still takes a stricter sandbox mode or approval policy from the project's `.codex/config.toml`. Where cagents can't tell which is stricter, yours stays and the chat names the project's setting.
 - A terminal is the agent's own app, so its own question appears there.
 - An agent that may write in the project can change what it brings, so the next chat you start there has those rules too, as it would in the agent's own terminal.
 - Codex can't start in a project it trusts while the project's `.codex/config.toml` isn't valid TOML or holds a value Codex doesn't accept. Such a chat starts without the project's trust instead. It names the file to correct, and the setting or what Codex said about it. That also goes for a project you trusted in Codex itself.
@@ -2184,9 +2184,8 @@ couldn't decide this: …" when its runs failed or its answer couldn't be given,
 decided nothing, such as failed ones, are under **Unfinished runs**; **Run history** has
 them all. **Run now** has it answer what is waiting, including prompts it left for you
 or that waited before you turned it on. A waiting prompt says whether an automation will
-decide it or has left it for you, and offers **Turn off for this chat** (both in the
-chat and on that pending approval inside the chat's permissions menu), which also holds
-when you resume it; when no prompt is waiting, use
+decide it or has left it for you, and offers **Turn off for this chat**, which also
+holds when you resume it; when no prompt is waiting, use
 `cagents automation session SESSION_ID off` (or `on`). Only you can change these
 settings.
 
@@ -3301,9 +3300,28 @@ If your Codex configuration has a permission profile of its own, Codex finishes
 the messages in its queue before that profile applies again, and the chat says
 so. A message Codex takes from its queue just then can still run in the mode
 that profile sets, with everything it denies.
-A turn under way keeps the permissions it began with. Ones that allow less can be
-chosen meanwhile and count from the next turn, which the chat says beside the
-message box; ones that allow more can be chosen once the turn ends.
+You can choose any permission mode while Codex works. Codex itself takes it for
+the next turn: the one under way keeps the sandbox it began with. Until that
+turn ends, cagents answers its requests as the mode you chose would, where that
+allows more:
+
+- With **YOLO**, what the turn asks is allowed, including a request already on
+  screen: commands, file changes, network and further access, and a connected
+  tool's call. Each is allowed that once, or for that turn, never for longer.
+  You are still asked about what Codex refuses in YOLO, such as a command your
+  own rules ask about or a forced `rm`, about anything that would stay allowed
+  until the chat closes, and for plans, questions and forms.
+- With **Workspace write**, chosen in a read-only turn, changes to files in the
+  chat's folder are allowed. You are asked about commands as before, and about
+  files that a link leads to.
+
+A subagent's requests are answered the same way if it runs in the mode of the
+turn that started it and you haven't stopped it. Choosing another mode or
+stopping the turn ends this at once, and so does a restart of the daemon;
+requests are then shown again. Network or further access that the turn was
+already given stays until the turn ends. Where the turn still differs from the
+mode you chose, the control beside the message box says **Next turn**, and the
+permissions menu says what differs and offers **Stop this turn**.
 A goal stopped by a usage limit goes on when its chat carries on by itself on
 the same account.
 A goal belongs to the account it was set on: after moving the chat to another
