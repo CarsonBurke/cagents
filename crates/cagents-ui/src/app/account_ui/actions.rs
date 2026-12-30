@@ -2096,6 +2096,13 @@ impl Cagents {
                 self.account_ui.popover_bar_choices = !self.account_ui.popover_bar_choices;
                 Task::none()
             }
+            Action::OpenAddMenu => {
+                let open = self.update_account_ui(Action::OpenPane);
+                if self.account_ui.can_add_account() && self.accounts_pane_on_screen() {
+                    return Task::batch([open, self.update_account_ui(Action::AddMenu(true))]);
+                }
+                open
+            }
             Action::OpenPane => {
                 self.close_account_popover();
                 self.dismiss_chat_picker();

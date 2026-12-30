@@ -20366,6 +20366,36 @@ fn repeated_completions_are_distinct_options() {
     assert_eq!(ids, completion_row_ids(card, &rows));
 }
 
+#[test]
+fn a_draft_can_add_a_provider_even_before_it_has_a_second_one() {
+    let (mut runtime, _handle) = furnished_runtime();
+    runtime.connection = Connection::Draft;
+    runtime.model_picker = Some(ModelPicker::default());
+    let card = runtime.target.card;
+    let add = card_control_id(card, "chat-add-provider");
+    for count in [1, MODEL_FAMILIES.len()] {
+        let offers = MODEL_FAMILIES
+            .iter()
+            .take(count)
+            .map(|&provider| Offer {
+                provider,
+                models: &[],
+                catalog: None,
+            })
+            .collect();
+        let mut menu = runtime.model_search(offers, None).unwrap();
+        let (layout, messages) = PickerLayout::with_messages(&mut menu, Some(&add));
+        assert_eq!(
+            layout.mounts(&card_control_id(card, "chat-model-rail-Codex")),
+            count > 1
+        );
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            Message::AccountUi(crate::app::account_ui::Action::OpenAddMenu)
+        )));
+    }
+}
+
 /// A started conversation can switch only among its own provider's models,
 /// so it omits the redundant provider rail and lists only its own models.
 #[test]
@@ -22793,11 +22823,9 @@ fn permissions_popover_anchors_to_its_trigger_and_falls_back_to_footer() {
     assert!(fallback_scroll.width > 0.0 && fallback_scroll.height > 0.0);
 }
 
-/// The default-choice footer gives its caption the full popover width and
-/// stacks the action beneath it so neither the model nor permission menu wraps
-/// a trailing orphan word.
+/// Only the model picker has a short enough caption to share the action row.
 #[test]
-fn default_footer_stacks_caption_above_action_without_orphan_wrap() {
+fn default_footer_keeps_model_action_inline_and_stacks_permission_action() {
     use super::super::make_default::{DefaultPart, Press};
     use iced::advanced::widget::{Operation, operation::Focusable};
 
@@ -22832,7 +22860,7 @@ fn default_footer_stacks_caption_above_action_without_orphan_wrap() {
         (
             design::MODEL_POPUP_WIDTH,
             DefaultPart::Model,
-            "New chats start with what you used last.",
+            "New chats · Last used",
         ),
         (
             crate::ui_controls::scrolling_width(design::PERMISSIONS_POPOVER_WIDTH)
@@ -22878,6 +22906,13 @@ fn default_footer_stacks_caption_above_action_without_orphan_wrap() {
             caption.height <= design::LINE_CAPTION + 1.0,
             "caption should stay on one line at {width}px: {caption:?}"
         );
+        if part == DefaultPart::Model {
+            assert!(button.x >= caption.x + caption.width);
+            assert!(
+                button.y <= caption.y && button.y + button.height >= caption.y + caption.height
+            );
+            continue;
+        }
         assert!(
             button.y >= caption.y + caption.height,
             "action should sit beneath the caption: button={button:?}, caption={caption:?}"
