@@ -243,22 +243,18 @@ fn a_project_that_is_off_offers_no_edits_that_end_its_questions() {
     }
 }
 
-/// A press that reaches a chat mid-turn sends nothing, then or later.
 #[test]
-fn allowing_edits_during_a_turn_changes_nothing() {
+fn allowing_edits_during_a_turn_is_sent_at_once() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = live_codex(&mut app, "busy-edits", "readOnly");
     let target = chat_runtime(&app, card).target;
     Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).busy = true;
     allow_edits(&mut app, card);
     let runtime = chat_runtime(&app, card);
-    assert_eq!(
-        runtime.composer_note(),
-        runtime.permission_mode_refusal(EDITING_MODE).as_deref()
-    );
-    assert!(runtime.commands.is_idle());
+    assert_eq!(runtime.composer_note(), None);
+    assert!(!runtime.commands.is_idle());
     assert_eq!(runtime.mode_to_remember, None);
-    assert_eq!(runtime.chosen_permission_mode(), Some("readOnly"));
+    assert_eq!(runtime.chosen_permission_mode(), Some(EDITING_MODE));
     assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
 }
 

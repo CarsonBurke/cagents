@@ -377,6 +377,9 @@ pub(super) fn begin_chat_command(
             ));
             result
         })
+    } else if let chat::Command::SetPermissionMode { mode } = command {
+        // Agents and other devices' agents don't get here; see `Access`.
+        handle.choose_mode(mode)
     } else {
         handle.try_command(command)
     };

@@ -14,8 +14,8 @@ use cagents_repository::git_read;
 use cagents_repository::project_location::named_git_directory;
 pub use cagents_repository::project_location::{
     GIT_REPOSITORY_ENVIRONMENT, GitDirectories, claimed_repository, common_directory,
-    files_written, find_common_directory, git_directories, in_linked_worktree, own_git_directory,
-    recorded_repository,
+    files_written, find_common_directory, git_directories, in_linked_worktree, main_checkout,
+    own_git_directory, recorded_repository,
 };
 
 #[derive(Debug, PartialEq, Eq)]

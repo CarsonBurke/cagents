@@ -308,6 +308,8 @@ enum ActorCommand {
         by_agent: bool,
         effects: Arc<AtomicU8>,
     },
+    /// See [`super::protocol::Adapter::mode_chosen_by_person`].
+    ChooseMode(String),
     /// Boxed: rare, and several times the size of every other command.
     UpdateSource(Box<SourceUpdate>),
     /// An answer given in the person's place; see [`crate::chat::ReviewedAnswer`].
@@ -386,13 +388,15 @@ impl ActorCommand {
     fn chooses_mode(&self) -> bool {
         matches!(
             self,
-            Self::Provider {
-                command: Command::SetPermissionMode { .. },
-                ..
-            } | Self::RetainedProvider {
-                command: Command::SetPermissionMode { .. },
-                ..
-            }
+            Self::ChooseMode(_)
+                | Self::Provider {
+                    command: Command::SetPermissionMode { .. },
+                    ..
+                }
+                | Self::RetainedProvider {
+                    command: Command::SetPermissionMode { .. },
+                    ..
+                }
         )
     }
 }

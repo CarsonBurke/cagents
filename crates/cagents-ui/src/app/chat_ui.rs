@@ -2,7 +2,7 @@ mod session_links;
 use super::*;
 use crate::account::cache::CatalogObservation;
 use crate::account::{Account, AccountId};
-use crate::agent::{Activity, Provider};
+use crate::agent::{Activity, ActivityState, Provider};
 use crate::app::account_ui::{ChatAccounts, HeldBy};
 use crate::app::device_keys::CloseEndpoint;
 use crate::chat::client::{Cancelled, ClientHandle, SwitchCancel, Wake};
@@ -202,6 +202,8 @@ mod field_menu;
 mod file_suggestions;
 mod filed_turn;
 mod find_navigation;
+#[cfg(test)]
+mod first_frame_tests;
 mod flow_layout;
 #[cfg(test)]
 mod frozen_source_tests;
@@ -5360,12 +5362,13 @@ pub(super) struct Runtime {
     window_held: bool,
     /// The reader left the live end before current layout or command admission.
     deferred_hold: bool,
-    /// Since when, as a [`warm::stamp`], the agent has been held up until the
-    /// person answers it. The conversation is then likely to be opened next,
-    /// so its connection holds the body while it is hidden, read once the
-    /// agent stopped, and the request shows as soon as it is opened. `None`
-    /// also for one [`warm::WAITING`] others have been waiting less long than.
-    awaits_answer: Option<u64>,
+    /// Since when, as a [`warm::stamp`], the connection holds the chat's
+    /// messages while it is hidden, so that they show as soon as it is
+    /// opened: since it was attached or left, or since its agent last came to
+    /// rest. `None` once later ones have taken up what [`warm::HELD`] allows.
+    held_since: Option<u64>,
+    /// What the agent was last seen to be doing, which tells when it stops.
+    followed: ActivityState,
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,

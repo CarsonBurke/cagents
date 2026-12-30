@@ -977,10 +977,11 @@ catalog changes. Keep the last one a watch sent:
   is written for the person, such as "Fast mode is disabled by the
   organization."
 - A Codex turn keeps the permission mode it began in. One chosen meanwhile
-  counts from the next turn, and is refused where it allows more than the turn
-  has. `state.permission_mode` names it at once, and the `description` of the
-  mode the turn keeps says that it is in force until the turn ends. Choosing
-  that one again takes the choice back.
+  counts from the next turn; where it allows more, the bridge's computer answers
+  what the turn still asks as that mode would. `state.permission_mode` names it
+  at once, and the `description` of the mode the turn keeps says that it is in
+  force until the turn ends, unless `YOLO` leaves no difference to notice.
+  Choosing that one again takes the choice back.
 - With `slash_commands`, `commands` are the provider's own, named without
   their `/`, and `conversation.send` resolves a message as the desktop
   composer resolves a draft. Sent with mode `send`, a message that is `/`, a

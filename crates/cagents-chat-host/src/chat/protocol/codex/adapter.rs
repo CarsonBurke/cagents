@@ -566,6 +566,8 @@ impl Adapter for Codex {
         let mut step = Step::default();
         self.initializing = true;
         self.ready = false;
+        // What runs by the time this is connected again can be another turn.
+        self.ahead = None;
         self.attached = false;
         self.disconnected = false;
         self.queue_starting = false;
@@ -810,7 +812,7 @@ impl Adapter for Codex {
                 })?;
                 self.idle_retirement.changed_settings = true;
             }
-            Command::SetPermissionMode { mode } => self.choose_mode(mode, &mut step)?,
+            Command::SetPermissionMode { mode } => self.choose_mode(mode, false, &mut step)?,
             Command::Compact => {
                 if self.stop_unconfirmed() { return Err(STILL_STOPPING.into()); }
                 if !self.capabilities().compact || self.activity.is_busy() || self.compaction_admission_pending() { return Err("Codex compaction requires an idle, writable thread".into()); }
@@ -861,6 +863,16 @@ impl Adapter for Codex {
                 self.goals.forget_early_stop();
             }
         }
+        self.keep_back(&mut step);
+        self.tell_next_mode(&mut step);
+        Ok(step)
+    }
+    fn mode_chosen_by_person(&mut self, mode: String) -> Result<Step, String> {
+        let mut step = Step::default();
+        if !self.ready {
+            return Err("Codex native connection is not ready".into());
+        }
+        self.choose_mode(mode, true, &mut step)?;
         self.keep_back(&mut step);
         self.tell_next_mode(&mut step);
         Ok(step)
@@ -958,12 +970,26 @@ impl Codex {
     }
 
     /// Changes the permission mode for what begins from here on.
-    fn choose_mode(&mut self, mode: String, step: &mut Step) -> Result<(), String> {
-        if !self.direct_input || self.activity.is_busy() && !self.changes_behind_turn(&mode) {
+    /// The person can choose any mode at any time. Whatever else gives the
+    /// thread one gives it no more than a turn under way has.
+    fn choose_mode(
+        &mut self,
+        mode: String,
+        by_person: bool,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        // Whatever comes of this, the choice before it is over.
+        self.answer_no_more();
+        if !self.direct_input
+            || !by_person && self.activity.is_busy() && !self.changes_behind_turn(&mode)
+        {
             return Err("Codex permissions can be changed only on an idle, writable thread".into());
         }
         let (approval, sandbox) =
             permission_settings(&mode).ok_or("Unsupported Codex permission mode")?;
+        if by_person {
+            self.go_ahead_in(&mode);
+        }
         // Someone chose one since.
         self.launch_counts = None;
         if self

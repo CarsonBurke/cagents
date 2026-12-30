@@ -36,7 +36,7 @@ use uuid::Uuid;
 pub(super) use self::{ledger::SETTLED_RETENTION_MS, session::waiting_prompts};
 use self::{
     ledger::{Claim, Key, Ledger, Routed, Turn},
-    session::{Kept, Unused, answerable, context},
+    session::{Folders, Kept, Unused, answerable, context},
 };
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
@@ -92,6 +92,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
         progress: Mutex::default(),
         asked: Mutex::default(),
         devices: Default::default(),
+        folders: Mutex::default(),
     }));
     let owner = handle.clone();
     let thread = std::thread::Builder::new()
@@ -207,6 +208,9 @@ struct Inner {
     asked: Mutex<BTreeSet<Uuid>>,
     /// The linked devices whose prompts the automations here decide.
     devices: devices::Devices,
+    /// Whose folders each waiting prompt can act in, read once ahead of
+    /// `work` and of the control admission.
+    folders: Mutex<Vec<(TerminalId, chat::Request, Folders)>>,
 }
 
 /// The prompts runs are deciding, and those that wait to be tried again.
@@ -476,6 +480,9 @@ impl Handle {
         } else {
             IDLE_RECHECK
         };
+        if self.0.watching.load(Ordering::Acquire) {
+            self.read_folders(host);
+        }
         // Never wait behind shutdown's writer, which may be joining this
         // thread.
         let Some(control_guard) = control.try_shared() else {
@@ -515,6 +522,43 @@ impl Handle {
                 Ok(Some(Duration::ZERO))
             }
         }
+    }
+
+    fn folders(&self) -> std::sync::MutexGuard<'_, Vec<(TerminalId, chat::Request, Folders)>> {
+        self.0.folders.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// What was read for a prompt. One that came up since isn't waited for.
+    fn folders_of(&self, session: TerminalId, request: &chat::Request) -> Folders {
+        self.folders()
+            .iter()
+            .find(|(of, read, _)| *of == session && read == request)
+            .map_or_else(Folders::unread, |(_, _, folders)| folders.clone())
+    }
+
+    /// Reads the folders of the prompts that wait and weren't read yet, and
+    /// forgets those of the others.
+    fn read_folders(&self, host: &SharedHost) {
+        let waiting = waiting_prompts(host);
+        let mut read = std::mem::take(&mut *self.folders());
+        let waiting = waiting
+            .into_iter()
+            .flat_map(|(session, _, requests)| {
+                requests.into_iter().map(move |request| (session, request))
+            })
+            .map(|(session, request)| {
+                let known = read
+                    .iter()
+                    .position(|(of, known, _)| *of == session && *known == request);
+                let folders = match known {
+                    Some(at) => read.swap_remove(at).2,
+                    None if host.shutting_down() => Folders::unread(),
+                    None => Folders::read(host, session, &request),
+                };
+                (session, request, folders)
+            })
+            .collect();
+        *self.folders() = waiting;
     }
 
     fn tick(&self, host: &SharedHost) -> Result<Tick, String> {
@@ -914,7 +958,8 @@ impl Handle {
             .written()
             .sending(registry, key.0, &request, now)?;
         // One whose session closed since it was looked at is not taken up again.
-        let Some(context) = context(host, key.0, &request) else {
+        let folders = self.folders_of(key.0, &request);
+        let Some(context) = context(host, key.0, &request, folders) else {
             if work.ledger.settle(&key, &request, now) {
                 warn_keep_settled(registry, &[(key, request)], now);
             }
@@ -1821,9 +1866,9 @@ fn scan(
 mod tests {
     use super::{
         super::service::{Moved, Moves},
-        Answerer, By, Decision, Inner, Key, Outcome, PROGRESS_SAMPLE, SETTLED_RETENTION_MS,
-        STALLED_AFTER, Started, TerminalId, Turn, Watch, Work, agent_execution, answer_waiting,
-        chat, context, failed, now, scan,
+        Answerer, By, Decision, Folders, Inner, Key, Outcome, PROGRESS_SAMPLE,
+        SETTLED_RETENTION_MS, STALLED_AFTER, Started, TerminalId, Turn, Watch, Work,
+        agent_execution, answer_waiting, chat, context, failed, now, scan,
         session::WROTE,
         shared,
     };
@@ -2051,6 +2096,7 @@ mod tests {
             progress: Default::default(),
             asked: Default::default(),
             devices: Default::default(),
+            folders: Mutex::default(),
         }));
         host.services()
             .set_prompt_answering(Some(answering.clone()));
@@ -2341,7 +2387,11 @@ mod tests {
             let owner = self.answerer.id;
             let due = self.answering.work().ledger.due(0).remove(&owner).unwrap();
             let (key, request) = due;
-            let described = context(&self.host, key.0, &request).unwrap();
+            assert!(self.answering.folders_of(key.0, &request).unread);
+            self.answering.read_folders(&self.host);
+            let folders = self.answering.folders_of(key.0, &request);
+            assert!(!folders.unread);
+            let described = context(&self.host, key.0, &request, folders).unwrap();
             let written = self.host.services().written();
             let written = written.sending(&self.registry, key.0, &request, 0);
             let turn = Turn {
@@ -2753,7 +2803,9 @@ mod tests {
     #[test]
     fn a_session_that_closed_has_no_prompt_to_describe() {
         let host = crate::host::service::test_host();
-        assert_eq!(context(&host, TerminalId::new(), &approval("r1")), None);
+        let (session, request) = (TerminalId::new(), approval("r1"));
+        let folders = Folders::read(&host, session, &request);
+        assert_eq!(context(&host, session, &request, folders), None);
     }
 
     #[test]

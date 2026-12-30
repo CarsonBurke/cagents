@@ -1240,21 +1240,28 @@ impl Runtime {
                 }
                 None => None,
             };
-            let waits = self.permission_mode_from_next_turn().is_some();
+            let next = self.permission_mode_from_next_turn();
             let (label, name) = if must_choose {
                 (
                     known.unwrap_or(Cow::Borrowed("Choose permissions")),
                     "Choose permissions".to_owned(),
                 )
-            } else if waits {
+            } else if next.is_some() {
                 let label = known.unwrap_or(Cow::Borrowed("Permissions"));
-                let now = snapshot.permission_mode.as_deref().map_or_else(
-                    || chat::permission_mode::own(provider).into(),
-                    |now| Cow::Borrowed(chat::permission_mode::label(provider, now)),
-                );
-                let name = format!("Choose permissions, now {now}, next turn {label}");
-                // What a narrow footer cuts off is the name's end.
-                (format!("Next turn: {label}").into(), name)
+                let name = match snapshot.permission_mode.as_deref() {
+                    Some(now) => {
+                        let now = chat::permission_mode::label(provider, now);
+                        format!("Choose permissions, now {now}, next turn {label}")
+                    }
+                    // No mode stands for what the turn has.
+                    None => format!("Choose permissions, next turn {label}"),
+                };
+                if self.turn_keeps_mode().is_none() {
+                    (label, name)
+                } else {
+                    // What a narrow footer cuts off is the name's end.
+                    (format!("Next turn: {label}").into(), name)
+                }
             } else {
                 let name = known.as_ref().map_or_else(
                     || "Choose permissions".to_owned(),
@@ -1295,25 +1302,13 @@ impl Runtime {
                     shortcuts,
                     "Choose permissions",
                 );
-                if waits {
-                    let now = snapshot.permission_mode.as_deref();
-                    tooltip = tooltip.note(chat::permission_mode::this_turn_keeps(provider, now));
+                if let Some(keeps) = self.turn_keeps_mode() {
+                    tooltip = tooltip.note(keeps);
                 }
                 // A narrower pane has no room for it, and the menu offers the
-                // same. Codex takes no change during a turn, so the button
-                // goes until it ends, and its room stays for the others to
-                // keep their places.
+                // same.
                 if fit == FooterFit::Wide && self.offers_edits() {
-                    let button = self.allow_edits();
-                    controls.allow_edits = Some(if self.turn_under_way() {
-                        crate::ui_controls::reserving(
-                            widget::Space::new(),
-                            [button],
-                            iced::alignment::Vertical::Center,
-                        )
-                    } else {
-                        button
-                    });
+                    controls.allow_edits = Some(self.allow_edits());
                 }
                 crate::interaction::menu_tooltip_above(anchor, tooltip, open)
             });
@@ -1325,18 +1320,15 @@ impl Runtime {
     /// in the permissions menu, that says nothing of the next chats. It says why
     /// when the chat can't change now.
     pub(super) fn allow_edits(&self) -> Element<'_, Message> {
-        let refusal = if !self.composer_available(false) {
-            Some(permissions::UNAVAILABLE.to_owned())
-        } else {
-            self.permission_mode_refusal(EDITING_MODE)
-        };
-        let enabled = refusal.is_none();
-        let tip = refusal.unwrap_or_else(|| {
+        let enabled = self.composer_available(false);
+        let tip = if enabled {
             format!(
                 "Switch this chat to {}: allow changes inside its folder",
                 chat::permission_mode::label(Provider::Codex, EDITING_MODE)
             )
-        });
+        } else {
+            permissions::UNAVAILABLE.to_owned()
+        };
         let button = widget::button::custom(
             design::caption("Allow edits").wrapping(iced::widget::text::Wrapping::None),
         )
