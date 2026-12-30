@@ -509,7 +509,8 @@ def talk_about(pr, config):
                     {"name": "area: cache", "color": "0e8a16", "description": None}]
     pr["fixtureAssignees"] = ["octocat"]
     pr["fixtureRequested"] = ["hubot"]
-    pr["body"] += "\nCloses #41\n"
+    pr["body"] = pr["body"].replace("Fixes #52.", "Fixes #41.")
+    pr["reviewDecision"] = "CHANGES_REQUESTED"
 
     def said(number, login, minute, body, on=pr["url"]):
         return {"id": f"IC_fixture{number}", "author": {"login": login}, "body": body, "createdAt": at(minute),
@@ -565,6 +566,29 @@ def talk_about(pr, config):
          "requestedReviewer": {"login": "hubot"}},
         {"__typename": "HeadRefForcePushedEvent", "actor": {"login": "octocat"}, "createdAt": at(35)},
     ]
+
+
+def discuss_changes(pr):
+    """Have the discussion of src/cache.rs be of a line, and add a resolved one."""
+    [thread] = pr["fixtureReviewThreads"]
+    line = CACHE_KEYED.splitlines().index(ANCHORED) + 1
+    thread |= {"line": line, "originalLine": line, "diffSide": "RIGHT"}
+    [first] = thread["comments"]["nodes"]
+
+    def said(number, login, minute, body):
+        return first | {"id": f"PRRC_fixture{number}", "author": {"login": login}, "body": body,
+                        "createdAt": f"2026-11-18T10:{minute}:00Z", "url": f"{pr['url']}#discussion_r{number}"}
+
+    def thread_of(comments):
+        return {"nodes": comments, "pageInfo": {"hasNextPage": False, "endCursor": None}}
+
+    thread["comments"] = thread_of([
+        said(57, "fixture-reviewer", 28, "An empty `locale` makes this `:/path`. Should it fall back to the default?"),
+        said(58, "octocat", 33, "It should. I'll do that before this goes in.")])
+    pr["fixtureReviewThreads"].append(thread | {
+        "id": "PRRT_fixture58", "path": "docs/caching.md", "line": 3, "originalLine": 3, "isResolved": True,
+        "comments": thread_of([said(59, "fixture-reviewer", 29, "Say that it is per path too.")])})
+    pr["fixtureReviews"][0]["comments"]["totalCount"] = 2
 
 
 def main():
@@ -646,6 +670,8 @@ def main():
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
                 },
             }]
+        if discussed:
+            discuss_changes(pr)
     else:
         pr = pull_request(oids)
         write_cache(database, oids, entries)

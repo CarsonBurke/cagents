@@ -31,8 +31,29 @@ const FILTER_BESIDE_SWITCH: f32 = 340.0;
 struct Kept {
     /// What was written and not sent.
     drafts: HashMap<String, String>,
+    /// What was last posted, handed on or cleared, so that another pane that
+    /// still shows it lets go of that and of nothing else.
+    settled: HashMap<String, String>,
     /// What GitHub is being asked to do, and what it answers.
-    changing: HashMap<String, (Change, watch::Receiver<Option<Answer>>)>,
+    changing: HashMap<String, UnderWayElsewhere>,
+}
+
+/// A change any pane can wait for.
+#[derive(Clone)]
+struct UnderWayElsewhere {
+    change: Change,
+    /// What was in the comment box when it was asked for.
+    written: String,
+    answer: watch::Receiver<Option<Answer>>,
+}
+
+impl Kept {
+    /// What was written on `issue` is no draft any more.
+    fn settle(&mut self, issue: &str) {
+        if let Some(text) = self.drafts.remove(issue) {
+            self.settled.insert(issue.to_owned(), text);
+        }
+    }
 }
 
 type Answer = Result<(), String>;
@@ -57,13 +78,57 @@ pub fn restart_blocker() -> Option<&'static str> {
         if !kept.changing.is_empty() {
             Some("An issue is still being changed on GitHub. Try again once it's done.")
         } else if !kept.drafts.is_empty() {
-            Some(
-                "A comment you wrote on an issue isn't posted. Open the issue again, then post it or clear it.",
-            )
+            Some(UNPOSTED)
         } else {
             None
         }
     })
+}
+
+const UNPOSTED: &str =
+    "A comment you wrote on an issue isn't posted. Open the issue again, then post it or clear it.";
+
+/// The issues with a comment that isn't posted, where that is what `blocker`
+/// is about.
+pub fn unposted(blocker: &str) -> Option<String> {
+    if blocker != UNPOSTED {
+        return None;
+    }
+    let mut issues: Vec<String> = with_kept(|kept| {
+        kept.drafts
+            .keys()
+            .filter_map(|url| {
+                let mut parts = url.rsplit('/');
+                let number = parts.next()?;
+                let repository = parts.nth(1)?;
+                Some(format!("{repository}#{number}"))
+            })
+            .collect()
+    });
+    issues.sort();
+    let named: Vec<&str> = issues.iter().map(String::as_str).collect();
+    match named.len() {
+        0 => None,
+        1 => Some(format!(
+            "Your comment on {} isn't posted. Open the issue to post it or clear it.",
+            named[0]
+        )),
+        _ => Some(format!(
+            "Your comments on {} aren't posted. Open the issues to post them or clear them.",
+            listed(&named)
+        )),
+    }
+}
+
+/// Lets go of every comment that isn't posted, for an application that goes
+/// without them.
+pub fn discard_unposted() {
+    with_kept(|kept| {
+        let issues: Vec<String> = kept.drafts.keys().cloned().collect();
+        for issue in issues {
+            kept.settle(&issue);
+        }
+    });
 }
 
 /// A change on its way to GitHub. Dropped, it is no longer, whatever became
@@ -75,9 +140,14 @@ struct UnderWay {
 }
 
 impl UnderWay {
-    fn begin(issue: String, change: Change) -> Self {
+    fn begin(issue: String, change: Change, written: String) -> Self {
         let (answers, answer) = watch::channel(None);
-        with_kept(|kept| kept.changing.insert(issue.clone(), (change, answer)));
+        let under_way = UnderWayElsewhere {
+            change,
+            written,
+            answer,
+        };
+        with_kept(|kept| kept.changing.insert(issue.clone(), under_way));
         Self {
             issue,
             answer: None,
@@ -92,7 +162,7 @@ impl UnderWay {
         if answer.is_ok() {
             with_kept(|kept| {
                 if kept.drafts.get(&self.issue).map(String::as_str) == sent {
-                    kept.drafts.remove(&self.issue);
+                    kept.settle(&self.issue);
                 }
             });
         }
@@ -232,6 +302,9 @@ struct OpenIssue {
     comment: text_editor::Content<cosmic::Renderer>,
     /// What GitHub is being asked to do.
     changing: Option<Change>,
+    /// What the comment box that asked for it held, which may be another
+    /// pane's.
+    asked_with: String,
     change_error: Option<String>,
     /// The pull request that was open when this was opened from it.
     came_from: Option<u64>,
@@ -248,14 +321,26 @@ impl OpenIssue {
         self.changing.is_some()
     }
 
-    /// Empties the box of what another pane has posted since, or taken back:
-    /// what is written and not sent is always kept.
+    /// Empties the box of what another pane has posted since, or taken back.
+    /// Anything else in it is kept as what is written and not sent.
     fn drop_settled_draft(&mut self) {
-        if !self.is_busy()
-            && !is_blank(&self.comment)
-            && with_kept(|kept| !kept.drafts.contains_key(&self.url))
-        {
+        if self.is_busy() || is_blank(&self.comment) {
+            return;
+        }
+        let text = self.comment.text();
+        let (kept, settled) = with_kept(|kept| {
+            (
+                kept.drafts.contains_key(&self.url),
+                kept.settled.get(&self.url) == Some(&text),
+            )
+        });
+        if kept {
+            return;
+        }
+        if settled {
             self.comment = text_editor::Content::new();
+        } else {
+            self.keep_draft();
         }
     }
 
@@ -263,7 +348,7 @@ impl OpenIssue {
         let text = self.comment.text();
         with_kept(|kept| {
             if text.trim().is_empty() {
-                kept.drafts.remove(&self.url);
+                kept.settle(&self.url);
             } else {
                 kept.drafts.insert(self.url.clone(), text);
             }
@@ -362,6 +447,24 @@ impl State {
     /// Whether the pane is on the repository's issues.
     pub fn shows_issues(&self) -> bool {
         self.issues.shown && !self.is_open()
+    }
+
+    /// What of the issues the pane is on is called, as [`State::tab_title`] is.
+    pub(super) fn issues_tab_title(&self) -> &str {
+        let Some(open) = &self.issues.open else {
+            return "Issues";
+        };
+        let listed = || {
+            let rows = self.issues.rows.as_deref().unwrap_or_default();
+            rows.iter()
+                .find(|row| row.issue.number == open.number)
+                .map(|row| row.issue.title.as_str())
+        };
+        let read = open
+            .detail
+            .as_ref()
+            .map(|detail| detail.issue.title.as_str());
+        read.or_else(listed).unwrap_or("Issue")
     }
 
     /// The issue the pane is on.
@@ -499,6 +602,11 @@ impl State {
                 ActionTask::none()
             }
             Action::HandedOver { issue, text } => {
+                with_kept(|kept| {
+                    if kept.drafts.get(&issue) == Some(&text) {
+                        kept.settle(&issue);
+                    }
+                });
                 // What was written since stays.
                 if let Some(open) = &mut self.issues.open
                     && open.url == issue
@@ -559,6 +667,19 @@ impl State {
             self.issue_list_id(),
             iced::widget::operation::AbsoluteOffset { x: 0.0, y: 0.0 },
         )
+    }
+
+    /// The field that searches whichever list shows.
+    pub(super) fn search_id(&self) -> widget::Id {
+        match &self.lists_of {
+            Some(pane) => widget::Id::new(format!("{pane}.search")),
+            None => widget::Id::new("review.search"),
+        }
+    }
+
+    /// [`Self::search_id`], while a list shows with nothing of it open.
+    pub fn list_search(&self) -> Option<widget::Id> {
+        (self.subject().is_none() && self.issues.open.is_none()).then(|| self.search_id())
     }
 
     fn issue_list_id(&self) -> widget::Id {
@@ -699,9 +820,13 @@ impl State {
             )
         });
         // The pane that asked may have closed, so this one hears it too.
-        let (changing, answered) = match under_way {
-            Some((change, answer)) => (Some(change), answered(url.clone(), number, change, answer)),
-            None => (None, ActionTask::none()),
+        let (changing, asked_with, answered) = match under_way {
+            Some(under_way) => (
+                Some(under_way.change),
+                under_way.written,
+                answered(url.clone(), number, under_way.change, under_way.answer),
+            ),
+            None => (None, String::new(), ActionTask::none()),
         };
         let open = OpenIssue {
             number,
@@ -718,6 +843,7 @@ impl State {
             request: BrowserRequest::default(),
             comment: text_editor::Content::with_text(&draft),
             changing,
+            asked_with,
             change_error: None,
             came_from: match self.subject() {
                 Some((_, number)) => Some(number),
@@ -846,10 +972,16 @@ impl State {
         };
         let (id, locked) = (detail.id.clone(), detail.locked);
         // Another pane may be at it already, or have posted this.
-        if let Some((change, answer)) = with_kept(|kept| kept.changing.get(&open.url).cloned()) {
-            open.changing = Some(change);
+        if let Some(under_way) = with_kept(|kept| kept.changing.get(&open.url).cloned()) {
+            open.changing = Some(under_way.change);
+            open.asked_with = under_way.written;
             open.change_error = None;
-            return answered(open.url.clone(), open.number, change, answer);
+            return answered(
+                open.url.clone(),
+                open.number,
+                under_way.change,
+                under_way.answer,
+            );
         }
         open.drop_settled_draft();
         if change == Change::Comment && (is_blank(&open.comment) || locked) {
@@ -857,13 +989,14 @@ impl State {
         }
         let body = open.comment.text();
         open.changing = Some(change);
+        open.asked_with.clone_from(&body);
         open.change_error = None;
         let (issue, number) = (open.url.clone(), open.number);
         let repository = source.repository.clone();
         let api = Arc::clone(&self.api);
         // Leaving the issue doesn't take back what was asked for.
         let cancellation = CancellationToken::new();
-        let under_way = UnderWay::begin(issue.clone(), change);
+        let under_way = UnderWay::begin(issue.clone(), change, body.clone());
         ActionTask::perform(
             async move {
                 let result = tokio::task::spawn_blocking(move || {
@@ -929,7 +1062,8 @@ impl State {
         }
         open.changing = None;
         match result {
-            Ok(()) if change == Change::Comment => {
+            // What this box holds may not be what another pane posted.
+            Ok(()) if change == Change::Comment && open.comment.text() == open.asked_with => {
                 open.comment = text_editor::Content::new();
             }
             Ok(()) => {}
@@ -1017,7 +1151,8 @@ impl State {
     pub(super) fn issue_browser(&self, width: f32, modal_open: bool) -> Element<'_, super::Action> {
         let issues = &self.issues;
         let find = field::clearable(
-            field::search("Search title, @author", &issues.query)
+            field::search("Search title, #123, @author", &issues.query)
+                .id(self.search_id())
                 .on_input(|query| super::Action::Issues(Action::Query(query))),
             &issues.query,
             (!modal_open).then(|| super::Action::Issues(Action::Query(String::new()))),
@@ -1254,10 +1389,17 @@ impl State {
                     .into()
             });
             return Some(
-                widget::column::with_capacity(3)
+                widget::column::with_capacity(4)
                     .push(self.issue_header(open, modal_open))
                     .push(design::horizontal_rule())
                     .push(said)
+                    // What was written on it is still there to copy or clear.
+                    .push_maybe(
+                        (open.request.error.is_some() && !is_blank(&open.comment)).then(|| {
+                            let room = page_header::room(width, false);
+                            self.issue_answer(open, None, room, modal_open)
+                        }),
+                    )
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
@@ -1341,26 +1483,30 @@ impl State {
                 .push(page)
                 .push_maybe(error)
                 .push(design::horizontal_rule())
-                .push(self.issue_answer(open, detail, room, modal_open))
+                .push(self.issue_answer(open, Some(detail), room, modal_open))
                 .height(Length::Fill)
                 .into(),
         )
     }
 
     /// The box to answer `open` in, `room` wide, and what closes or reopens it.
+    /// Without its `detail` nothing can be asked about it yet.
     fn issue_answer<'a>(
         &'a self,
         open: &'a OpenIssue,
-        detail: &'a IssueDetail,
+        detail: Option<&'a IssueDetail>,
         room: f32,
         modal_open: bool,
     ) -> Element<'a, super::Action> {
         let idle = !modal_open && !open.is_busy();
-        let posts = (idle && !detail.locked && !is_blank(&open.comment)).then_some(Action::Post);
+        let locked = detail.is_some_and(|detail| detail.locked);
+        let posts = (idle && detail.is_some() && !locked && !is_blank(&open.comment))
+            .then_some(Action::Post);
         let commenting = open.changing == Some(Change::Comment);
-        let asks = (!modal_open && !commenting).then_some(Action::AskAgent);
+        let writes = !modal_open && !commenting;
+        let asks = (writes && detail.is_some()).then_some(Action::AskAgent);
         // An agent can be asked about a locked one, which takes no comments.
-        let (name, placeholder) = if detail.locked {
+        let (name, placeholder) = if locked {
             (
                 "Message to an agent",
                 "Write what an agent should do. Comments are locked.",
@@ -1375,7 +1521,7 @@ impl State {
             asks.clone(),
             open.comment.selection_span().selection.is_some(),
         );
-        if asks.is_some() {
+        if writes {
             editor = editor.on_action(Action::Comment);
         }
         let editor: Element<'_, Action> = editor.into();
@@ -1394,7 +1540,7 @@ impl State {
             .push(widget::Space::new().width(Length::Fill))
             .spacing(space::S)
             .align_y(Alignment::Center);
-        if detail.can_change_state {
+        if let Some(detail) = detail.filter(|detail| detail.can_change_state) {
             buttons = buttons.push(if detail.issue.state == IssueState::Open {
                 self.close_control(open, idle)
             } else {
@@ -1415,12 +1561,15 @@ impl State {
             crate::interaction::RichTip::new("Puts this in a chat, where you send it")
                 .shortcut(SEND_KEYS),
         ));
-        if !detail.locked {
+        if !locked {
             buttons = buttons.push(crate::interaction::tooltip(
                 crate::ui_controls::button::secondary("Comment on GitHub")
                     .instead("Posting…", commenting)
                     .on_press_maybe(posts.map(super::Action::Issues)),
-                format!("Posts to #{} as {}", open.number, detail.viewer),
+                match detail {
+                    Some(detail) => format!("Posts to #{} as {}", open.number, detail.viewer),
+                    None => format!("Posts to #{} once it can be read", open.number),
+                },
             ));
         }
         widget::container(answer.push(buttons))
@@ -1440,7 +1589,7 @@ impl State {
         let under_way = matches!(open.changing, Some(Change::State(_)));
         let asking = open.closing && idle;
         let asks = |asking| super::Action::Issues(Action::AskHowToClose(asking));
-        let anchor = crate::ui_controls::button::secondary("Close issue…")
+        let anchor = crate::ui_controls::button::secondary("Close issue")
             .instead("Closing…", under_way)
             .id(open.close.clone())
             .on_press_maybe(idle.then(|| asks(!asking)));
@@ -1669,6 +1818,8 @@ mod tests {
         act(&mut state, Action::Open(9));
         write(&mut state, "On it.");
         assert!(restart_blocker().is_some(), "an update would lose it");
+        assert!(unposted(UNPOSTED).unwrap().contains("drafts#9"));
+        assert_eq!(unposted("Something else"), None);
         act(&mut state, Action::Open(8));
         assert_eq!(written(&state), "");
         act(&mut state, Action::Open(9));
@@ -1739,6 +1890,56 @@ mod tests {
         assert_eq!(written(&state), "");
         assert!(api.comments.lock().unwrap().is_empty());
         assert_eq!(elsewhere.comments.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn what_a_pane_holds_is_not_lost_to_another_text_posted_from_elsewhere() {
+        let (mut state, api) = pane("two-texts");
+        *api.issues.lock().unwrap() = vec![detail(9)];
+        let (mut other, elsewhere) = pane("two-texts");
+        *elsewhere.issues.lock().unwrap() = vec![detail(9)];
+        act(&mut state, Action::Open(9));
+        act(&mut other, Action::Open(9));
+        write(&mut state, "Mine.");
+        write(&mut other, "Another.");
+
+        let posting = other.update_issues(Action::Post);
+        let hearing = state.update_issues(Action::Post);
+        run(&mut other, posting);
+        run(&mut state, hearing);
+        assert_eq!(
+            (written(&other), written(&state)),
+            ("".into(), "Mine.".into())
+        );
+        // It is a draft again, though the other's was the last one kept.
+        let url = state.issues.open.as_ref().unwrap().url.clone();
+        let kept = with_kept(|kept| kept.drafts.get(&url).cloned());
+        assert_eq!(kept.as_deref().map(str::trim_end), Some("Mine."));
+        act(&mut state, Action::Post);
+        assert_eq!(api.comments.lock().unwrap().len(), 1);
+        assert_eq!(written(&state), "");
+    }
+
+    #[test]
+    fn a_draft_on_an_issue_that_cannot_be_read_is_still_shown() {
+        let (mut state, api) = pane("unreadable");
+        *api.issues.lock().unwrap() = vec![detail(9), detail(8)];
+        act(&mut state, Action::Open(9));
+        write(&mut state, "On it.");
+        let boxes = |state: &State| {
+            let texts = super::super::tests::element_texts(state.issue_page(900.0, false).unwrap());
+            texts.iter().any(|text| text == "Comment on GitHub")
+        };
+        let open = state.issues.open.as_mut().unwrap();
+        open.detail = None;
+        assert!(!boxes(&state), "it is still being read");
+        let open = state.issues.open.as_mut().unwrap();
+        open.request.error = Some("offline".into());
+        assert!(boxes(&state));
+        act(&mut state, Action::Post);
+        act(&mut state, Action::AskAgent);
+        assert!(state.take_effects().is_empty());
+        assert!(api.comments.lock().unwrap().is_empty());
     }
 
     #[test]

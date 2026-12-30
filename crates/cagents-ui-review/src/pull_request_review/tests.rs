@@ -1731,6 +1731,9 @@ fn an_untracked_pane_does_not_wait_for_review_requests() {
         worktree: "/repo".into(),
     });
     let checking = "Checking review requests…".to_owned();
+    // Another list doesn't wait for them, and isn't moved by saying so.
+    assert!(!browser_texts(&state).contains(&checking));
+    state.browser_filter = BrowserFilter::NeedsReview;
     let texts = browser_texts(&state);
     assert!(texts.contains(&checking), "{texts:?}");
     state.set_review_requests_tracked(false);

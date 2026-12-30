@@ -30,6 +30,8 @@ pub enum Action {
         resolved: bool,
     },
     ToggleThread(String),
+    /// Goes to a discussion where it is in the changes.
+    ShowThread(String),
     Composer(text_editor::Action),
     Preview,
     Cancel,
@@ -364,7 +366,7 @@ pub(super) struct DiscussionState {
     /// asked for.
     ahead_of: Option<String>,
     revision: u64,
-    conversation: Option<Arc<PullRequestConversation>>,
+    pub(super) conversation: Option<Arc<PullRequestConversation>>,
     /// The account `conversation` was read as. Another one's pending comments
     /// aren't in it.
     read_as: Option<String>,
@@ -1133,6 +1135,138 @@ impl State {
         conversation.threads.iter().find(|thread| thread.id == id)
     }
 
+    pub(super) fn review_threads(&self) -> &[PullRequestReviewThread] {
+        self.discussion
+            .conversation
+            .as_ref()
+            .map_or(&[], |conversation| &conversation.threads)
+    }
+
+    pub(super) fn review_thread(&self, index: usize) -> Option<&PullRequestReviewThread> {
+        self.review_threads().get(index)
+    }
+
+    /// Goes to the discussion `id` where it is in the changes, or on GitHub if
+    /// its file isn't changed any more.
+    fn show_thread(&mut self, id: &str) {
+        let Some(thread) = self.thread(id) else {
+            return;
+        };
+        let place = thread_place(thread);
+        let url = thread.comments.first().map(|comment| comment.url.clone());
+        let path = RepoPath::parse(&thread.path)
+            .ok()
+            .filter(|_| self.lists(&thread.path));
+        let Some(path) = path else {
+            self.effects.extend(url.map(Effect::OpenUrl));
+            return;
+        };
+        // A resolved one is folded there.
+        self.discussion.expanded.insert(id.to_owned());
+        self.step_to_file(path);
+        self.effects.push(match place {
+            Destination::Line(Anchor { side, line, .. }) => u32::try_from(line)
+                .map_or(Effect::RevealFileDiscussion, |line| {
+                    Effect::RevealLineDiscussion { side, line }
+                }),
+            _ => Effect::RevealFileDiscussion,
+        });
+    }
+
+    /// A discussion of the changes among what was said of the pull request:
+    /// where it is, which leads there, and what it says unless it is resolved.
+    pub(super) fn thread_among_what_was_said<'a>(
+        &'a self,
+        thread: &'a PullRequestReviewThread,
+    ) -> Element<'a, super::Action> {
+        let published = || (thread.comments.iter()).filter(|comment| !comment.is_pending());
+        let place = match thread.line.filter(|_| !thread.outdated) {
+            Some(line) => format!("{}:{line}", thread.path),
+            None => thread.path.clone(),
+        };
+        let state = match (thread.resolved, thread.outdated) {
+            (true, _) => {
+                let count = comment_count(published().count() as u64);
+                Some(format!("Resolved · {count}"))
+            }
+            (false, true) => Some("Outdated".to_owned()),
+            (false, false) => None,
+        };
+        let leads = widget::button::custom(
+            crate::ui_controls::FadeText::caption(place.clone())
+                .class(cosmic::theme::Text::Custom(design::muted_text)),
+        )
+        .class(crate::sidebar::sidebar_button_style(false))
+        .name(if self.lists(&thread.path) {
+            format!("Show the discussion of {place} in the changes")
+        } else {
+            format!("Open the discussion of {place} on GitHub")
+        })
+        .padding(0)
+        .on_press(Action::ShowThread(thread.id.clone()));
+        let head = widget::row::with_capacity(2)
+            .push(widget::container(leads).width(Length::Fill))
+            .push_maybe(state.map(design::caption))
+            .spacing(space::S)
+            .align_y(Alignment::Center);
+        let mut card = widget::column::with_capacity(1 + thread.comments.len())
+            .push(head)
+            .spacing(space::S)
+            .width(Length::Fill);
+        for comment in published().filter(|_| !thread.resolved) {
+            let by =
+                (comment.author.as_ref()).map_or("Deleted account", |author| author.login.as_str());
+            let who = widget::row::with_capacity(2)
+                .push(design::heading(by).width(Length::Fill))
+                .push_maybe(comment.created_at.parse().ok().map(|at| {
+                    crate::ui_controls::time_caption(&crate::ui_controls::Calendar::now(), at)
+                }))
+                .spacing(space::S)
+                .align_y(Alignment::Center);
+            card = card.push(
+                widget::column::with_capacity(2)
+                    .push(who)
+                    .push(self.comment_text(comment))
+                    .spacing(space::XS),
+            );
+        }
+        if thread.truncated && !thread.resolved {
+            card = card.push(design::caption("More comments are available on GitHub."));
+        }
+        let card: Element<'a, Action> = widget::container(card)
+            .padding(space::S)
+            .width(Length::Fill)
+            .class(design::surface(
+                Some(design::raised),
+                [design::RADIUS_M; 4],
+                false,
+            ))
+            .into();
+        widget::container(card.map(|action| self.review_action(action)))
+            .padding(Padding::ZERO.left(super::activity::GUTTER))
+            .into()
+    }
+
+    /// What `comment` on the changes says.
+    fn comment_text<'a>(
+        &'a self,
+        comment: &'a crate::github::PullRequestComment,
+    ) -> Element<'a, Action> {
+        let items = (comment.id.as_ref()).and_then(|id| self.discussion.markdown.get(id));
+        match items {
+            Some(items) => {
+                let theme = cosmic::theme::active();
+                crate::code_fence::view(
+                    items,
+                    design::markdown_settings(&theme, design::text_body()),
+                    &self.discussion.fences,
+                )
+                .map(|uri| Action::OpenLink(uri.to_string()))
+            }
+            None => design::body(&comment.body).into(),
+        }
+    }
+
     /// The line or file `composer` is on.
     fn place(&self, composer: &Composer) -> Option<Destination> {
         let thread = match &composer.destination {
@@ -1453,6 +1587,7 @@ impl State {
                             (self.context.as_ref()).map(|context| context.viewer.clone())
                         });
                         self.discussion.conversation = Some(conversation);
+                        self.place_threads();
                         let changed = (self.discussion.composer.as_ref())
                             .filter(|composer| composer.outdated)
                             .and_then(|composer| match &composer.destination {
@@ -1692,6 +1827,7 @@ impl State {
                     self.discussion.expanded.insert(id);
                 }
             }
+            Action::ShowThread(id) => self.show_thread(&id),
             Action::CancelSubmit if !self.discussion.submitting || !self.discussion.busy => {
                 self.discussion.confirmation = None;
                 // Back on the control that asked, not nowhere.
@@ -2865,7 +3001,7 @@ impl State {
                     .into(),
                 );
                 rows.push(
-                    crate::ui_controls::button::secondary("Discard pending review…")
+                    crate::ui_controls::button::secondary("Discard pending review")
                         .id(self.question_ids.discard_in_review.clone())
                         .on_press_maybe(enabled.then_some(Action::PrepareDiscard))
                         .into(),
@@ -2950,7 +3086,7 @@ impl State {
                     let selected = composer.content.selection_span().selection.is_some();
                     let mut editor =
                         crate::ui_controls::field::editor("Review comment", &composer.content)
-                            .placeholder("Leave a review comment…")
+                            .placeholder("Leave a review comment")
                             .on_surface(crate::design::floating_fill)
                             .height(100)
                             .key_binding(move |press| {
@@ -4380,21 +4516,7 @@ impl State {
                 continue;
             }
             for comment in &thread.comments {
-                let body = if let Some(items) = comment
-                    .id
-                    .as_ref()
-                    .and_then(|id| self.discussion.markdown.get(id))
-                {
-                    let theme = cosmic::theme::active();
-                    crate::code_fence::view(
-                        items,
-                        design::markdown_settings(&theme, design::text_body()),
-                        &self.discussion.fences,
-                    )
-                    .map(|uri| Action::OpenLink(uri.to_string()))
-                } else {
-                    design::body(&comment.body).into()
-                };
+                let body = self.comment_text(comment);
                 let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(3);
                 if comment.is_pending() {
                     actions.push(design::caption("Pending").into());
@@ -4603,7 +4725,7 @@ impl State {
                 let selected = composer.content.selection_span().selection.is_some();
                 let editor = crate::ui_controls::field::editor("Review comment", &composer.content)
                     .id(self.question_ids.composer.clone())
-                    .placeholder("Leave a review comment…")
+                    .placeholder("Leave a review comment")
                     .height(140);
                 let mut editor = sends(editor, commit.clone(), selected);
                 if !self.holds(cache::Sent::Composer) {
@@ -4618,7 +4740,7 @@ impl State {
                         .into(),
                 );
                 card.push(
-                    crate::ui_controls::button::secondary("Discard pending review…")
+                    crate::ui_controls::button::secondary("Discard pending review")
                         .id(self.question_ids.discard_in_composer.clone())
                         .on_press_maybe(enabled.then_some(Action::PrepareDiscard))
                         .into(),

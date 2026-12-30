@@ -6,8 +6,8 @@ mod failed_check;
 use super::*;
 use crate::{
     github::{
-        ActivityEntry, FailedStep, GitHubLabel, Happened, Issue, PullRequestActivity, Reviewer,
-        ReviewerAnswer, merging::Against,
+        ActivityEntry, FailedStep, GitHubLabel, Happened, Issue, PullRequestActivity,
+        PullRequestReviewThread, Reviewer, ReviewerAnswer, merging::Against,
     },
     github_markdown::{self, Article},
     ui_controls::{
@@ -83,6 +83,9 @@ pub(super) struct Activity {
     pub(super) read: Option<Arc<PullRequestActivity>>,
     /// What the conversation shows of it, oldest first.
     rows: Vec<Row>,
+    /// Where the discussions of the changes come among them: after how many
+    /// rows, and which of the conversation's threads.
+    threads: Vec<(usize, usize)>,
     /// Its checks, those most in need of attention first.
     checks: Vec<Check>,
     summary: Option<ChecksSummary>,
@@ -131,7 +134,63 @@ pub(super) enum Row {
         did: String,
         at: Option<Timestamp>,
         url: Option<Url>,
+        /// It is a review, whose comments on the changes follow it.
+        review: bool,
     },
+}
+
+impl Row {
+    /// Whether it is `by`'s review, submitted at `at` or later.
+    fn reviewed_since(&self, by: &str, at: Option<Timestamp>) -> bool {
+        let (who, when) = match self {
+            Self::Said {
+                by,
+                at,
+                answer: Some(_),
+                ..
+            }
+            | Self::Did {
+                by,
+                at,
+                review: true,
+                ..
+            } => (by, *at),
+            _ => return false,
+        };
+        who == by && when >= at
+    }
+
+    const fn at(&self) -> Option<Timestamp> {
+        match self {
+            Self::Said { at, .. } | Self::Did { at, .. } => *at,
+        }
+    }
+}
+
+/// After how many of `rows` each of `threads` comes, in order: with the review
+/// it was written in, which is submitted after it, or else by its time. One
+/// that only waits to be submitted isn't among them.
+fn placed(rows: &[Row], threads: &[PullRequestReviewThread]) -> Vec<(usize, usize)> {
+    let mut placed: Vec<(usize, usize)> = threads
+        .iter()
+        .enumerate()
+        .filter_map(|(index, thread)| {
+            let first = thread
+                .comments
+                .first()
+                .filter(|first| !first.is_pending())?;
+            let by = someone(first.author.as_ref().map(|author| &author.login));
+            let at = first.created_at.parse().ok();
+            let after = rows
+                .iter()
+                .position(|row| row.reviewed_since(&by, at))
+                .or_else(|| rows.iter().rposition(|row| row.at() <= at))
+                .map_or(0, |row| row + 1);
+            Some((after, index))
+        })
+        .collect();
+    placed.sort_unstable();
+    placed
 }
 
 pub(super) fn someone(login: Option<&String>) -> String {
@@ -353,6 +412,7 @@ pub(super) fn rows(entries: &[ActivityEntry], of: ReferenceKind) -> Vec<Row> {
             did,
             at,
             url: link,
+            review: matches!(entry.what, Happened::Reviewed { .. }),
         });
     }
     rows
@@ -696,6 +756,7 @@ impl State {
                         if self.activity.read.as_ref() != Some(&activity) {
                             let repository = self.target.as_ref().map(|target| &target.repository);
                             self.activity.adopt(activity, repository);
+                            self.place_threads();
                         }
                         let texts = self.read_texts();
                         let log = if first {
@@ -768,6 +829,7 @@ impl State {
     pub fn show_activity_now(&mut self, activity: PullRequestActivity) {
         let repository = self.target.as_ref().map(|target| &target.repository);
         self.activity.adopt(Arc::new(activity), repository);
+        self.place_threads();
         drop(self.read_texts());
         let Some(read) = &self.activity.read else {
             return;
@@ -838,7 +900,17 @@ impl State {
     /// How many comments and reviews with something to say there are.
     pub(super) fn comment_count(&self) -> usize {
         let said = |row: &&Row| matches!(row, Row::Said { .. });
-        self.activity.rows.iter().filter(said).count()
+        let on_changes: usize = (self.activity.threads.iter())
+            .filter_map(|(_, thread)| self.review_thread(*thread))
+            .map(|thread| thread.comments.iter().filter(|it| !it.is_pending()).count())
+            .sum();
+        self.activity.rows.iter().filter(said).count() + on_changes
+    }
+
+    /// Puts the discussions of the changes among what was said and done, to be
+    /// called when either was read.
+    pub(super) fn place_threads(&mut self) {
+        self.activity.threads = placed(&self.activity.rows, self.review_threads());
     }
 
     /// Who has it, how it is labelled and what it closes.
@@ -950,8 +1022,17 @@ impl State {
                     .on_press(super::Action::OpenUrl(target.pull_request.url.clone())),
             );
         }
-        for row in &activity.rows {
-            page = page.push(conversation_row(row, &activity.texts, width, text_action));
+        let mut threads = activity.threads.iter().peekable();
+        for shown in 0..=activity.rows.len() {
+            if let Some(row) = shown.checked_sub(1).and_then(|row| activity.rows.get(row)) {
+                page = page.push(conversation_row(row, &activity.texts, width, text_action));
+            }
+            while let Some((_, thread)) = threads.next_if(|(after, _)| *after <= shown) {
+                page = page.push_maybe(
+                    self.review_thread(*thread)
+                        .map(|thread| self.thread_among_what_was_said(thread)),
+                );
+            }
         }
         page.into()
     }
@@ -974,7 +1055,7 @@ impl State {
                         "Asked for changes",
                     ),
                     ReviewerAnswer::Waiting => (
-                        Icon::ReviewRequired,
+                        Icon::Pending,
                         design::muted_icon_color,
                         "Hasn’t reviewed yet",
                     ),
@@ -999,7 +1080,10 @@ impl State {
                 "Closes when merged",
                 read.closes
                     .iter()
-                    .map(|issue| closes_view(issue, format!("#{} {}", issue.number, issue.title)))
+                    .map(|issue| {
+                        let title = format!("#{} {}", issue.number, issue.title);
+                        closes_view(issue, quiet_caption(title))
+                    })
                     .collect(),
             ),
         ])
@@ -1093,6 +1177,7 @@ pub(super) fn conversation_row<'a>(
             did,
             at,
             url,
+            review: _,
         } => {
             let line = widget::row::with_capacity(3)
                 .push(
@@ -1151,7 +1236,11 @@ fn facts(read: Option<&PullRequestActivity>, body: &str) -> Element<'static, sup
             .closes
             .iter()
             .filter(|issue| !names_issue(body, issue.number));
-        facts.extend(unsaid.map(|issue| closes_view(issue, format!("Closes #{}", issue.number))));
+        facts.extend(
+            unsaid.map(|issue| {
+                closes_view(issue, quiet_caption(format!("Closes #{}", issue.number)))
+            }),
+        );
     }
     if facts.is_empty() {
         facts.push(quiet_caption(" "));
@@ -1178,10 +1267,10 @@ fn names_issue(body: &str, number: u64) -> bool {
 }
 
 /// An issue that merging it closes, as `said`, which opens it.
-fn closes_view(issue: &Issue, said: String) -> Element<'static, super::Action> {
-    let said: Element<'static, super::Action> = crate::ui_controls::FadeText::caption(said)
-        .class(cosmic::theme::Text::Custom(design::muted_text))
-        .into();
+fn closes_view(
+    issue: &Issue,
+    said: Element<'static, super::Action>,
+) -> Element<'static, super::Action> {
     let shown: Element<'static, super::Action> = match Url::parse(&issue.url) {
         Ok(url) => widget::button::custom(said)
             .class(crate::sidebar::sidebar_button_style(false))
@@ -1415,6 +1504,104 @@ pub(super) mod tests {
         assert_eq!(texts(state.checks_page()), ["No checks"]);
         assert_eq!(texts(state.timeline(600.0)), ["No comments yet"]);
         assert_eq!(state.checks_mark(), Some((None, "none".to_owned())));
+    }
+
+    #[test]
+    fn a_discussion_of_the_changes_follows_the_review_it_was_written_in() {
+        let mut state = test_support::state().0.with_descriptions(false);
+        drop(state.update(super::super::Action::Open(test_support::target(1))));
+        test_support::finish_load(
+            &mut state,
+            test_support::loaded(
+                vec![test_support::entry(
+                    "file.rs",
+                    crate::repository::ChangeKind::Modified,
+                )],
+                Vec::new(),
+            ),
+        );
+        let at = |by: &str, minute: u64, what| ActivityEntry {
+            at: format!("2026-10-14T10:{minute:02}:00Z"),
+            ..did(by, what)
+        };
+        let said = |by: &str, minute: u64, body: &str| {
+            let comment: crate::github::PullRequestComment =
+                serde_json::from_value(serde_json::json!({
+                    "id": null, "author": {"login": by}, "body": body,
+                    "createdAt": format!("2026-10-14T10:{minute:02}:00Z"),
+                    "url": "https://github.com/o/r/pull/1#discussion_r1",
+                }))
+                .unwrap();
+            comment
+        };
+        let thread = |id: &str, path: &str, comments| PullRequestReviewThread {
+            id: id.into(),
+            path: path.into(),
+            line: Some(7),
+            start_line: None,
+            side: crate::github::ReviewDiffSide::Right,
+            start_side: None,
+            outdated: false,
+            resolved: id == "settled",
+            collapsed: false,
+            viewer_can_resolve: true,
+            viewer_can_unresolve: true,
+            comments,
+            truncated: false,
+        };
+        let mut waiting = said("me", 3, "Not yet");
+        waiting.comment_state = Some(RemoteValue("PENDING".into()));
+        state.discussion.conversation = Some(Arc::new(crate::github::PullRequestConversation {
+            threads: vec![
+                thread(
+                    "open",
+                    "file.rs",
+                    vec![said("cat", 2, "Why?"), said("ann", 8, "So.")],
+                ),
+                thread("settled", "gone.rs", vec![said("cat", 3, "Typo")]),
+                thread("mine", "file.rs", vec![waiting]),
+            ],
+            ..Default::default()
+        }));
+        state.show_activity_now(PullRequestActivity {
+            entries: vec![
+                at("ann", 1, commit()),
+                at("ben", 4, reviewed("COMMENTED", "Hm.", 0)),
+                at("cat", 5, reviewed("CHANGES_REQUESTED", "", 2)),
+                at("ann", 9, Happened::ForcePushed),
+            ],
+            ..nothing_said()
+        });
+        assert_eq!(state.activity.threads, [(3, 0), (3, 1)]);
+        assert_eq!(state.comment_count(), 4);
+        let shown = super::super::tests::element_texts(state.timeline(600.0));
+        let of = |text: &str| shown.iter().position(|shown| shown == text);
+        assert!(
+            of("file.rs:7").is_some() && of("file.rs:7") < of("Why?"),
+            "{shown:?}"
+        );
+        assert!(of("Why?") < of("So.") && of("So.") < of("ann force-pushed"));
+        assert!(of("Resolved · 1 comment").is_some() && of("Typo").is_none());
+        assert_eq!(of("Not yet"), None);
+
+        let mut show = |id: &str| {
+            drop(state.take_effects());
+            drop(state.update_discussion(discussion_ui::Action::ShowThread(id.into())));
+            state.take_effects()
+        };
+        let effects = show("open");
+        assert!(
+            matches!(effects.first(), Some(Effect::OpenFile { .. })),
+            "{effects:?}"
+        );
+        assert!(matches!(
+            effects.last(),
+            Some(Effect::RevealLineDiscussion { line: 7, .. })
+        ));
+        assert!(
+            matches!(&show("settled")[..], [Effect::OpenUrl(_)]),
+            "its file isn't changed"
+        );
     }
 
     #[test]

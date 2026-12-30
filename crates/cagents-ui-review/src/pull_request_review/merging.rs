@@ -3,7 +3,10 @@
 
 use super::*;
 use crate::{
-    github::merging::{Against, Asked, Held, Standing, said},
+    github::{
+        Objection,
+        merging::{Against, Asked, Held, Standing, said},
+    },
     ui_controls::button,
 };
 
@@ -169,25 +172,34 @@ impl State {
             .standing()
             .is_some_and(|standing| standing.held.is_none() && standing.without_checks)
             && !paged;
-        self.standing()
-            .map(|standing| {
-                let shown = |against: &&Against| !(checks_named && of_checks(against));
-                said(
-                    &standing
-                        .against
-                        .iter()
-                        .filter(shown)
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                )
+        let against = self
+            .standing()
+            .map_or(&[][..], |standing| &standing.against);
+        let objections = against.iter().filter_map(|against| match against {
+            Against::Objection(objection) => Some(objection),
+            _ => None,
+        });
+        let others: Vec<Against> = against
+            .iter()
+            .filter(|against| {
+                !matches!(against, Against::Objection(_)) && !(checks_named && of_checks(against))
             })
-            .unwrap_or_default()
-            .into_iter()
-            .map(|against| {
-                line(against)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into()
+            .cloned()
+            .collect();
+        let warning =
+            |text: String| line(text).class(cosmic::theme::Text::Custom(design::warning_text));
+        objections
+            .map(|objection| {
+                let shown = warning(objected(objection));
+                match &objection.head {
+                    Some(head) => {
+                        let commit = head.get(..12).unwrap_or(head);
+                        crate::interaction::tooltip(shown, format!("At commit {commit}"))
+                    }
+                    None => shown.into(),
+                }
             })
+            .chain(said(&others).into_iter().map(|text| warning(text).into()))
             .chain(self.held().map(|held| line(held).into()))
             .chain(self.unsaid().then(|| {
                 line("GitHub hasn't said whether this can be merged. Merge asks it.".into()).into()
@@ -197,10 +209,24 @@ impl State {
     }
 }
 
+/// Who asks for changes, and how long ago in commits: at which one is for
+/// those who look for it.
+fn objected(objection: &Objection) -> String {
+    let by = &objection.by;
+    match objection.commits_since.filter(|_| objection.head.is_some()) {
+        Some(1) => format!("{by} asked for changes, 1 commit ago"),
+        Some(commits) if commits > 1 => format!("{by} asked for changes, {commits} commits ago"),
+        None if objection.head.is_some() => {
+            format!("{by} asked for changes, before the branch was rewritten")
+        }
+        _ => format!("{by} asked for changes"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{super::test_support, *};
-    use crate::github::{Objection, PullRequestCheck, RemoteValue, merging::MergeMethod};
+    use crate::github::{PullRequestCheck, RemoteValue, merging::MergeMethod};
 
     fn standing(against: Vec<Against>, held: Option<Held>) -> Standing {
         Standing {
@@ -239,7 +265,11 @@ mod tests {
         )));
         assert!(state.offers_merging());
         assert_eq!(state.held(), None);
-        assert_eq!(state.merge_notes().len(), 1);
+        let [note] = <[_; 1]>::try_from(state.merge_notes()).ok().unwrap();
+        assert_eq!(
+            super::super::tests::element_texts(note),
+            ["ann asked for changes, 2 commits ago"]
+        );
         assert!(!state.merging_leads(), "reviewing comes first");
 
         // Over the tabs too: the conversation doesn't always say who.

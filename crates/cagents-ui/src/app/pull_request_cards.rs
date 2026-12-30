@@ -575,7 +575,22 @@ impl Cagents {
             tasks.push(self.read_opened_file(card));
         }
         tasks.push(self.settle_candidate(card, empties));
+        tasks.push(self.name_after_place(card));
         Task::batch(tasks)
+    }
+
+    /// Has the tab, and the other places that name `card`, say where it went.
+    fn name_after_place(&mut self, card: CardId) -> Task<Message> {
+        let moved = self.card_state(card).is_some_and(|state| {
+            self.card_chrome
+                .get(&card)
+                .is_some_and(|chrome| chrome.title != self.card_display_title(state))
+        });
+        if !moved {
+            return Task::none();
+        }
+        self.refresh_attention_card_rows();
+        self.sync_scoped_chrome(&[card])
     }
 
     /// Moves the keyboard from a file's row, or a comment's controls that were
@@ -1279,6 +1294,40 @@ mod tests {
             "Reads it once.\n\n## Testing\n\nRan it. Twice.\n\n```sh\nmise run test\n```",
         );
         card
+    }
+
+    #[test]
+    fn a_tab_says_where_its_pull_request_pane_is() {
+        use pull_request_review::issues::Action as Issues;
+        let (mut app, _) = pull_request_test_app(&[7]);
+        let card = open_review(&mut app);
+        let title = pane(&app, card)
+            .review
+            .target()
+            .expect("an open pull request")
+            .pull_request
+            .title
+            .clone();
+        assert!(!title.is_empty());
+        let named = |app: &Cagents| app.card_chrome[&card].tab_title().to_owned();
+        let go = |app: &mut Cagents, action| {
+            drop(app.update(Message::PullRequestReview { card, action }));
+        };
+        assert_eq!(named(&app), title);
+        go(&mut app, Action::Close);
+        assert_eq!(named(&app), "Pull requests");
+        go(&mut app, Action::Issues(Issues::Show(true)));
+        assert_eq!(named(&app), "Issues");
+        go(&mut app, Action::Issues(Issues::Show(false)));
+        assert_eq!(named(&app), "Pull requests");
+
+        // A name someone gave the pane stays.
+        app.chrome_ui.user_titles.insert(card, "Reviews".into());
+        go(&mut app, Action::Select(7));
+        assert_eq!(named(&app), "Reviews");
+        app.chrome_ui.user_titles.remove(&card);
+        drop(app.sync_chrome());
+        assert_eq!(named(&app), title);
     }
 
     #[test]

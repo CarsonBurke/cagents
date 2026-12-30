@@ -165,6 +165,8 @@ What the project forbids still holds where the agent has a way to be told, and c
   terminals launch a separate process, chats start a separate
   chat, and browser and repository panes open at the same location.
   Clones never share the original process or chat.
+- A pull request pane's tab says where it is: the pull request or issue you are
+  reading, or **Pull requests** or **Issues** for a list.
 - **Rename focused pane** (`F2`) gives a pane and its tab a name of your own.
 - Editor tabs use the ceditor mark; recognized agent terminals and chats
   use their agent's mark. Antigravity (`agy`) and Muse run as chats
@@ -705,12 +707,14 @@ planned, or reopen it. **Ask an agent** puts what you wrote in a chat instead,
 beneath the issue's address, for you to send. A link to an issue of a project you have open leads here
 too, such as one a pull request closes. A comment you haven't posted is kept
 while cagents runs, and closing or updating it waits until you post or clear it.
+Closing the window also offers to discard it.
 
 A pull request's title, state and branches stay at the top, with **Merge** and
 **Review**, over three tabs: **Conversation**, **Checks** and **Files**.
 
 It opens on **Conversation**: its description, then the comments, reviews and
-commits, oldest first. Beside them, where the pane is wide enough, are its
+commits, oldest first. Comments on lines of the code follow the review they were
+part of. Press a file's name over them to go to that line in **Files**. Beside them, where the pane is wide enough, are its
 reviewers, who it is assigned to, its labels and the issues it closes. The
 description's start is shown whole, and so are the
 section that says what changes, under a heading such as **What changes** or

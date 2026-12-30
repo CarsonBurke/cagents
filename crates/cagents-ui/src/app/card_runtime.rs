@@ -441,6 +441,16 @@ impl PullRequestPane {
         self.branch.is_none()
     }
 
+    /// Where the pane is, as its tab says it.
+    pub(super) fn tab_title(&self) -> &str {
+        match &self.branch {
+            Some(branch) => branch.title(),
+            // What it was left on is still to be opened.
+            None if self.pending_number.is_some() => "Pull request",
+            None => self.review.tab_title(),
+        }
+    }
+
     /// Forgets that a pull request came from the candidates once the pane
     /// shows neither it nor why it didn't open.
     pub(super) fn keep_origin(&mut self) {

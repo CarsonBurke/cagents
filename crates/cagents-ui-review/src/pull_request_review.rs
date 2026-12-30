@@ -1669,6 +1669,19 @@ impl State {
             .filter(|_| self.target.is_none())
     }
 
+    /// Where the pane is, as its tab says it: the title of the pull request or
+    /// issue being read, or the list that is shown.
+    pub fn tab_title(&self) -> &str {
+        match (&self.target, self.opening) {
+            (Some(target), _) => &target.pull_request.title,
+            (None, Some(number)) => self
+                .listed_pull_request(number)
+                .map_or("Pull request", |listed| &listed.title),
+            (None, None) if self.issues.shown => self.issues_tab_title(),
+            (None, None) => "Pull requests",
+        }
+    }
+
     /// Whether the pane is on a pull request rather than its list.
     pub fn is_open(&self) -> bool {
         self.subject().is_some()
@@ -3090,6 +3103,7 @@ impl State {
         }) {
             self.discussion = self.parked_discussions.swap_remove(index).1;
             self.discussion.restyle(self.syntax_theme);
+            self.place_threads();
             self.cache_dirty |= self.discussion.has_unwritten_drafts();
         }
         self.target = Some(target);
@@ -5186,6 +5200,7 @@ impl State {
         );
         let find = crate::ui_controls::field::clearable(
             crate::ui_controls::field::search("Search title, #123, @author", &self.browser_query)
+                .id(self.search_id())
                 .on_input(Action::BrowserQuery),
             &self.browser_query,
             (!modal_open).then(|| Action::BrowserQuery(String::new())),
@@ -5217,7 +5232,7 @@ impl State {
         .name("Filter pull requests");
         let notes = count_caption
             .into_iter()
-            .chain(self.requests.status().map(Into::into))
+            .chain(self.requests.status(self.browser_filter).map(Into::into))
             .collect();
         let controls = self.list_controls(width, find, filter.into(), notes, modal_open);
         let mut column = widget::column::with_children(vec![controls]);
