@@ -2143,9 +2143,11 @@ how to judge without the session's task, which it is no longer sent.
 Each run is given one request: what it asks, and which chat asks it, by its ID, title,
 agent, folder and permission mode, and by its device if that is a linked one. It is also
 told whether that folder is a worktree or the project's main checkout, and which computer
-its files are on. For a command, the folder is the one it runs in, or is said not to be
-known; any other main checkout the command names is pointed out. A file changed after the agent read it isn't read again before the
-allowed command runs. It isn't given what was said there, so it doesn't know what you
+its files are on. For a command, the folder is the one it runs in. Where that isn't
+certain, as when the command goes to a folder it doesn't write out in full, the run is
+told so and that it can be the project's main checkout. A folder in `git -C` is given
+too. A file changed after the agent read it isn't read again before the allowed command
+runs. It isn't given what was said there, so it doesn't know what you
 ruled out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s
 prompt tells it when to; say so in your own if you want that. The command doesn't work
 in Codex's **Read only** mode. A request that Codex marks as one a person has to decide is

@@ -69,7 +69,9 @@ fn asked(request: chat::Request) -> (TerminalId, PromptContext) {
         directory: "/work/tree".into(),
         worktree: None,
         runs_in_worktree: None,
-        names_main: Vec::new(),
+        also_in_worktree: None,
+        main_checkout: None,
+        unread: false,
         permission_mode: None,
         title: Some("Fix login".into()),
     };
@@ -344,9 +346,10 @@ fn a_command_says_whose_folder_it_runs_in() {
     use chat::subject::{FOLDER, FOLDER_MOVED, FOLDER_OF_SUBAGENT};
     const TREE: &str = " (a worktree apart from the project's main checkout)";
     const MAIN: &str = " (the project's main checkout, may hold uncommitted work)";
-    let command = |folder: Option<&str>, notes: &[&str]| {
+    let command = |literal: &str, folder: Option<&str>, notes: &[&str]| {
         let mut subject = chat::Subject {
-            literal: "git reset --hard".into(),
+            heading: "The agent wants to run a command".into(),
+            literal: literal.into(),
             notes: notes.iter().map(|&note| note.into()).collect(),
             ..Default::default()
         };
@@ -355,7 +358,7 @@ fn a_command_says_whose_folder_it_runs_in() {
         }
         subject
     };
-    let told = |provider, subject: chat::Subject, runs_in_worktree| {
+    let lines = |provider, subject: chat::Subject, marks: PromptContext| {
         let mut request = approval();
         request.subject = Some(Box::new(subject));
         let (session, context) = asked(request);
@@ -363,64 +366,110 @@ fn a_command_says_whose_folder_it_runs_in() {
             session,
             &PromptContext {
                 provider,
+                request: context.request,
                 worktree: Some(true),
-                runs_in_worktree,
-                ..context
+                main_checkout: marks.main_checkout.or(Some("/work".into())),
+                ..marks
             },
         );
-        let folder = told
+        let lines = told
             .lines()
-            .find_map(|line| line.strip_prefix("- Folder: "));
-        folder.unwrap().to_owned()
+            .filter(|line| line.starts_with("- Folder: ") || line.starts_with("- Also names: "));
+        lines.collect::<Vec<_>>().join("\n")
     };
-    let marked = format!("/work/tree{TREE}");
-    let codex = |folder, there| told(Provider::Codex, command(Some(folder), &[]), there);
-    assert_eq!(codex("/work/tree", None), marked);
-    assert_eq!(codex("/work", Some(false)), format!("/work{MAIN}"));
+    let none = || asked(approval()).1;
+    let there = |worktree| PromptContext {
+        runs_in_worktree: worktree,
+        ..none()
+    };
+    const RESET: &str = "git reset --hard";
+    let own = format!("- Folder: /work/tree{TREE}");
+    let codex = |folder, worktree| {
+        let subject = command(RESET, Some(folder), &[]);
+        lines(Provider::Codex, subject, there(worktree))
+    };
+    assert_eq!(codex("/work/tree", None), own);
+    assert_eq!(
+        codex("/work", Some(false)),
+        format!("- Folder: /work{MAIN}")
+    );
     // An older version on a linked device doesn't say whose that is.
-    assert_eq!(codex("/work", None), "/work");
+    assert_eq!(codex("/work", None), "- Folder: /work");
 
-    let claude = |notes: &[&str]| told(Provider::Claude, command(None, notes), None);
-    assert_eq!(claude(&[]), marked);
-    for (said, why) in [
-        (codex("Not stated", None), "as the agent doesn't say"),
-        (
-            claude(&["Runs in the background.", FOLDER_MOVED]),
-            "as an earlier command may have changed it",
-        ),
-        (
-            claude(&[FOLDER_OF_SUBAGENT]),
-            "as a subagent can have its own",
-        ),
-    ] {
+    let unknown = |why: &str| {
+        format!("- Folder: not known, {why}. It can be /work{MAIN}, /work/tree or another one")
+    };
+    let claude = |literal: &str, notes: &[&str], marks| {
+        lines(Provider::Claude, command(literal, None, notes), marks)
+    };
+    assert_eq!(claude(RESET, &[], none()), own);
+    assert_eq!(
+        codex("Not stated", None),
+        unknown("as the agent doesn't say")
+    );
+    let moved: &[&str] = &["Runs in the background.", FOLDER_MOVED];
+    assert_eq!(
+        claude(RESET, moved, none()),
+        unknown("as an earlier command may have changed it")
+    );
+    assert_eq!(
+        claude(RESET, &[FOLDER_OF_SUBAGENT], none()),
+        unknown("as a subagent can have its own")
+    );
+    // What the command itself does comes before what is known of the shell.
+    for notes in [&[][..], moved] {
         assert_eq!(
-            said,
+            claude("cd /work && git reset --hard", notes, there(Some(false))),
+            format!("- Folder: /work{MAIN}")
+        );
+        assert_eq!(
+            claude("cd .. && git reset --hard", notes, none()),
+            unknown("as the command itself can change it")
+        );
+    }
+    let main = PromptContext {
+        directory: "/work".into(),
+        ..none()
+    };
+    assert_eq!(
+        claude("cd .. && git reset --hard", &[], main),
+        format!(
+            "- Folder: not known, as the command itself can change it. It can be /work{MAIN} \
+             or another one"
+        )
+    );
+    for (literal, folder) in [
+        (RESET, "/work/tree"),
+        ("cd /mnt/slow && git reset --hard", "/mnt/slow"),
+        ("cd .. && git reset --hard", "/work/tree or another one"),
+    ] {
+        let late = PromptContext {
+            unread: true,
+            ..none()
+        };
+        assert_eq!(
+            claude(literal, &[], late),
             format!(
-                "not known, {why}: /work/tree or another one, such as the project's main \
-                 checkout, which may hold uncommitted work"
+                "- Folder: not known, as it couldn't be read in time: {folder}, which may hold \
+                 uncommitted work"
             )
         );
     }
-    // Neither says where, so the session's folder stands.
-    assert_eq!(told(Provider::Omp, command(None, &[]), None), marked);
+    let also = PromptContext {
+        also_in_worktree: Some(false),
+        device: Some("laptop".into()),
+        ..none()
+    };
     assert_eq!(
-        told(Provider::Claude, chat::Subject::default(), None),
-        marked
+        claude("git -C /work reset --hard", &[], also),
+        format!("- Folder: /work/tree on laptop{TREE}\n- Also names: /work on laptop{MAIN}")
     );
-
-    let (session, context) = asked(approval());
-    let told = input(
-        session,
-        &PromptContext {
-            names_main: vec!["/work".into()],
-            device: Some("laptop".into()),
-            ..context
-        },
-    );
-    assert!(
-        told.contains(&format!("\n- Also names: /work on laptop{MAIN}\n")),
-        "{told}"
-    );
+    // Not commands, though a tool's input can read like one.
+    let tool = chat::Subject {
+        literal: "cd .. && git reset --hard".into(),
+        ..Default::default()
+    };
+    assert_eq!(lines(Provider::Claude, tool, none()), own);
 }
 
 #[test]
@@ -905,6 +954,7 @@ fn a_yes_that_waits_hasnt_looked_or_is_taken_back_is_none() {
                 "Only the tests.",
                 "Only when the tests pass.",
                 "Only runs if you made a backup.",
+                "Only runs provided you made a backup.",
                 "Only deletes after you confirm.",
             ][..],
         ),

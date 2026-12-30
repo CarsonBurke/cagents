@@ -117,7 +117,9 @@ fn described(request: &chat::Request) -> PromptContext {
         directory: "/there".into(),
         worktree: None,
         runs_in_worktree: None,
-        names_main: Vec::new(),
+        also_in_worktree: None,
+        main_checkout: None,
+        unread: false,
         permission_mode: None,
         title: None,
     }
@@ -522,6 +524,7 @@ impl Here {
             progress: Default::default(),
             asked: Default::default(),
             devices: Default::default(),
+            folders: Mutex::default(),
         }));
         let broker = host.services().automations().unwrap();
         Self {
@@ -824,6 +827,7 @@ fn only_what_a_device_was_told_can_be_stopped_there() {
         progress: Default::default(),
         asked: Default::default(),
         devices: Default::default(),
+        folders: Mutex::default(),
     }));
     let decider = |id| Decider {
         automation: Uuid::from_u128(id),

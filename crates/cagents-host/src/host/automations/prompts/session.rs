@@ -9,10 +9,17 @@ use crate::{
     chat,
     host::{agent_execution, state::SharedHost},
     model::TerminalId,
-    project_location::{in_linked_worktree, main_checkout_around},
+    project_location::{in_linked_worktree, main_checkout},
 };
 use shared::RunsIn;
-use std::path::{Path, PathBuf};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 
 /// Why a prompt an automation granted is left for the person.
 pub(super) const WROTE: &str = "You wrote in the session while this waited";
@@ -53,12 +60,97 @@ pub(in crate::host::automations) fn waiting_prompts(
         .collect()
 }
 
-/// What the automation is told about `request`, which `session` waits on.
-/// `None` once the session closed.
+/// How long reading whose the folders of a prompt are may take. The agent
+/// chose them, so one can be on a mount that doesn't answer.
+const FOLDERS_LIMIT: Duration = Duration::from_secs(1);
+/// The most reads left behind on such mounts. Past it none is started.
+const MOST_STUCK: usize = 4;
+
+/// Whose the folders are that a prompt's command can act in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Folders {
+    worktree: Option<bool>,
+    runs_in_worktree: Option<bool>,
+    also_in_worktree: Option<bool>,
+    main_checkout: Option<PathBuf>,
+    pub(super) unread: bool,
+}
+
+impl Folders {
+    /// Of those not read in time.
+    pub(super) fn unread() -> Self {
+        Self {
+            unread: true,
+            ..Default::default()
+        }
+    }
+
+    /// Reads them for `request`, which `session` waits on, for
+    /// [`FOLDERS_LIMIT`] at most. Not for a caller that holds a lock or the
+    /// control admission.
+    pub(super) fn read(host: &SharedHost, session: TerminalId, request: &chat::Request) -> Self {
+        let (provider, directory) = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(record) = state.chats.get(&session) else {
+                return Self::unread();
+            };
+            let launch = &record.session().launch;
+            (launch.provider, launch.recipe.working_directory.clone())
+        };
+        let runs_in = match shared::runs_in(request, provider, &directory) {
+            Some(RunsIn::Folder(folder)) if folder != directory => Some(folder),
+            _ => None,
+        };
+        let also_in = shared::also_in(request);
+        static STUCK: AtomicUsize = AtomicUsize::new(0);
+        within(FOLDERS_LIMIT, &STUCK, move || Self {
+            worktree: in_linked_worktree(&directory),
+            runs_in_worktree: runs_in.as_deref().and_then(in_linked_worktree),
+            also_in_worktree: also_in.as_deref().and_then(in_linked_worktree),
+            main_checkout: main_checkout(&directory),
+            unread: false,
+        })
+        .unwrap_or_else(Self::unread)
+    }
+}
+
+/// What `read` finds, unless it takes longer than `limit`. It is then left to
+/// end by itself, counted in `running`.
+fn within<T: Send + 'static>(
+    limit: Duration,
+    running: &'static AtomicUsize,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    struct Running(&'static AtomicUsize);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let before = running.fetch_add(1, Ordering::AcqRel);
+    let counted = Running(running);
+    if before >= MOST_STUCK {
+        return None;
+    }
+    let (found, wait) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("prompt-folders".into())
+        .spawn(move || {
+            let read = read();
+            drop(counted);
+            let _ = found.send(read);
+        })
+        .ok()?;
+    wait.recv_timeout(limit).ok()
+}
+
+/// What the automation is told about `request`, which `session` waits on, with
+/// the `folders` read for it. `None` once the session closed.
 pub(super) fn context(
     host: &SharedHost,
     session: TerminalId,
     request: &chat::Request,
+    folders: Folders,
 ) -> Option<shared::PromptContext> {
     let (launch, handle) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -72,75 +164,19 @@ pub(super) fn context(
         let title = snapshot.title.clone().or_else(opening);
         (snapshot.permission_mode, title)
     });
-    let directory = launch.recipe.working_directory;
-    let runs_in = match shared::runs_in(request, launch.provider, &directory) {
-        Some(RunsIn::Folder(folder)) => Some(folder),
-        Some(RunsIn::Unknown(_)) | None => None,
-    };
-    let command = request.subject.as_ref().map(|asked| asked.literal.as_str());
     Some(shared::PromptContext {
         device: None,
         request: shared::without_secrets(request),
         provider: launch.provider,
-        worktree: in_linked_worktree(&directory),
-        runs_in_worktree: runs_in
-            .as_deref()
-            .filter(|folder| **folder != directory)
-            .and_then(in_linked_worktree),
-        names_main: command.map_or_else(Vec::new, |command| {
-            names_main(
-                command,
-                runs_in.as_deref(),
-                crate::device::home().map(PathBuf::as_path),
-            )
-        }),
-        directory,
+        directory: launch.recipe.working_directory,
+        worktree: folders.worktree,
+        runs_in_worktree: folders.runs_in_worktree,
+        also_in_worktree: folders.also_in_worktree,
+        main_checkout: folders.main_checkout,
+        unread: folders.unread,
         permission_mode,
         title,
     })
-}
-
-/// The most words of a command looked at for the paths it names.
-const MOST_PATHS: usize = 64;
-
-/// The main checkouts `command` names a path in, as `git -C` or `cd` does,
-/// besides the one of the folder it `runs_in`. It is read as words, not as a
-/// shell would, so a path put together from variables or with a space in it is
-/// missed: what this finds is said, and what it doesn't is not vouched for.
-fn names_main(command: &str, runs_in: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
-    let own = runs_in.and_then(main_checkout_around);
-    let mut found: Vec<PathBuf> = Vec::new();
-    let paths = command
-        .split(|character: char| character.is_whitespace() || "'\"`=;|&<>(){},".contains(character))
-        .filter_map(|word| match word.strip_prefix('-') {
-            // As in `-C/repository`.
-            Some(option) => option.find('/').map(|at| &option[at..]),
-            None => Some(word),
-        })
-        .filter(|word| word.contains('/') || matches!(*word, "~" | ".."))
-        .take(MOST_PATHS);
-    for path in paths {
-        let from_home = ["~", "$HOME"].iter().find_map(|name| {
-            let rest = path.strip_prefix(name)?;
-            (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/'))
-        });
-        let path = match (from_home, home, runs_in) {
-            (Some(rest), Some(home), _) => home.join(rest),
-            (Some(_), None, _) => continue,
-            (None, _, Some(folder)) => folder.join(path),
-            (None, _, None) if path.starts_with('/') => path.into(),
-            (None, _, None) => continue,
-        };
-        // It may name what isn't there yet, or a pattern.
-        let there = path.ancestors().find(|path| path.exists());
-        if let Some(checkout) = there.and_then(main_checkout_around)
-            && Some(&checkout) != own.as_ref()
-            && !found.contains(&checkout)
-        {
-            found.push(checkout);
-        }
-    }
-    found
 }
 
 /// Whether `outcome` lets the agent go on with what it asked.
@@ -405,60 +441,29 @@ pub(super) fn give(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
+    /// A read that never ends holds up nobody for longer than its limit, and
+    /// only so many are left behind.
     #[test]
-    fn a_command_that_names_a_main_checkout_is_told_apart() {
-        const NONE: [PathBuf; 0] = [];
-        let directory = tempfile::tempdir().unwrap();
-        let home = directory.path().canonicalize().unwrap();
-        let main = home.join("shop");
-        let tree = main.join(".worktrees/cart");
-        let private = main.join(".git/worktrees/cart");
-        for folder in [
-            &private,
-            &tree.join("src"),
-            &main.join("src"),
-            &home.join("plain"),
-        ] {
-            fs::create_dir_all(folder).unwrap();
+    fn a_folder_that_doesnt_answer_is_given_up() {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        const LONG: Duration = Duration::from_secs(30);
+        assert_eq!(within(LONG, &RUNNING, || 7), Some(7));
+        assert_eq!(RUNNING.load(Ordering::Acquire), 0);
+
+        let (mounts, mut waits) = (0..MOST_STUCK)
+            .map(|_| mpsc::channel::<()>())
+            .unzip::<_, _, Vec<_>, Vec<_>>();
+        for wait in waits.drain(..) {
+            let read = within(Duration::from_millis(1), &RUNNING, move || wait.recv());
+            assert!(read.is_none());
         }
-        fs::write(main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::write(private.join("commondir"), "../..\n").unwrap();
-        fs::write(
-            tree.join(".git"),
-            format!("gitdir: {}\n", private.display()),
-        )
-        .unwrap();
-        let names = |command: &str, runs_in: Option<&Path>| {
-            let command = command.replace("MAIN", main.to_str().unwrap());
-            names_main(&command, runs_in, Some(&home))
-        };
-        for reaches in [
-            "git -C MAIN reset --hard",
-            "git -CMAIN reset --hard",
-            "cd MAIN/src && git clean -fd",
-            "cd 'MAIN'; git reset --hard",
-            "git --git-dir=MAIN/.git --work-tree=MAIN reset --hard",
-            "git -C ../.. reset --hard",
-            "git -C ~/shop reset --hard",
-            "git -C \"$HOME/shop\" reset --hard && git -C MAIN clean -fd",
-            "rm -rf MAIN/gone/*.log",
-        ] {
-            assert_eq!(names(reaches, Some(&tree)), [main.clone()], "{reaches}");
+        assert_eq!(within(LONG, &RUNNING, || 7), None, "none is started");
+        assert_eq!(RUNNING.load(Ordering::Acquire), MOST_STUCK);
+        drop(mounts);
+        while RUNNING.load(Ordering::Acquire) > 0 {
+            std::thread::yield_now();
         }
-        for stays in [
-            "git reset --hard origin/main",
-            "rm -rf src/gone ./src",
-            "git -C MAIN/.worktrees/cart reset --hard",
-            "ls ~/plain /usr/bin",
-        ] {
-            assert_eq!(names(stays, Some(&tree)), NONE, "{stays}");
-        }
-        // Where it runs is said already.
-        assert_eq!(names("cat MAIN/src/a", Some(&main)), NONE);
-        // From a folder that isn't known, only a full path says which.
-        assert_eq!(names("cd ../.. && cat src/a", None), NONE);
-        assert_eq!(names("git -C MAIN reset --hard", None), [main.clone()]);
+        assert_eq!(within(LONG, &RUNNING, || 7), Some(7));
     }
 }

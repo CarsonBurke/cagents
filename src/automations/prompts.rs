@@ -413,10 +413,16 @@ pub struct PromptContext {
     /// The same of the folder [`runs_in`] says, where that is another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs_in_worktree: Option<bool>,
-    /// The main checkouts the command names a path in, besides the one it runs
-    /// in.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub names_main: Vec<std::path::PathBuf>,
+    /// The same of the folder [`also_in`] says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also_in_worktree: Option<bool>,
+    /// The main checkout of the project `directory` is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_checkout: Option<std::path::PathBuf>,
+    /// Whether these folders couldn't be read in time, as on a mount that
+    /// doesn't answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
     pub permission_mode: Option<String>,
     pub title: Option<String>,
 }
@@ -430,34 +436,56 @@ pub enum RunsIn {
 }
 
 /// Where the command of `request` would run, asked by a session of `provider`
-/// that started in `directory`. `None` if it asks to run none, or doesn't say.
+/// that started in `directory`. `None` if it asks to run none.
 pub fn runs_in(
     request: &chat::Request,
     provider: Provider,
     directory: &std::path::Path,
 ) -> Option<RunsIn> {
-    use chat::subject::{FOLDER, FOLDER_MOVED, FOLDER_OF_SUBAGENT};
-    let subject = request.subject.as_deref()?;
-    if let Some(folder) = subject.details.iter().find(|detail| detail.label == FOLDER) {
-        let folder = std::path::Path::new(&folder.value);
-        return Some(if folder.is_absolute() {
-            RunsIn::Folder(folder.to_owned())
-        } else {
-            RunsIn::Unknown("as the agent doesn't say")
-        });
+    use chat::{
+        shell::Place,
+        subject::{FOLDER, FOLDER_MOVED, FOLDER_OF_SUBAGENT},
+    };
+    let subject = asked_command(request)?;
+    match chat::shell::place(&subject.literal) {
+        Place::Folder(folder) => return Some(RunsIn::Folder(folder.into())),
+        Place::Unknown => return Some(RunsIn::Unknown("as the command itself can change it")),
+        Place::Start | Place::Also(_) => {}
     }
-    if provider != Provider::Claude || subject.literal.is_empty() {
-        return None;
-    }
+    let stated = subject.details.iter().find(|detail| detail.label == FOLDER);
+    let stated = stated.map(|folder| std::path::Path::new(&folder.value));
     // Claude never states it, so its adapter notes when it can't be told.
     let noted = |said: &str| subject.notes.iter().any(|note| note == said);
-    Some(if noted(FOLDER_MOVED) {
-        RunsIn::Unknown("as an earlier command may have changed it")
-    } else if noted(FOLDER_OF_SUBAGENT) {
-        RunsIn::Unknown("as a subagent can have its own")
-    } else {
-        RunsIn::Folder(directory.to_owned())
+    Some(match stated {
+        Some(folder) if folder.is_absolute() => RunsIn::Folder(folder.to_owned()),
+        None if provider == Provider::Claude => {
+            if noted(FOLDER_MOVED) {
+                RunsIn::Unknown("as an earlier command may have changed it")
+            } else if noted(FOLDER_OF_SUBAGENT) {
+                RunsIn::Unknown("as a subagent can have its own")
+            } else {
+                RunsIn::Folder(directory.to_owned())
+            }
+        }
+        _ => RunsIn::Unknown("as the agent doesn't say"),
     })
+}
+
+/// The other folder the command of `request` has Git work in.
+pub fn also_in(request: &chat::Request) -> Option<std::path::PathBuf> {
+    match chat::shell::place(&asked_command(request)?.literal) {
+        chat::shell::Place::Also(folder) => Some(folder.into()),
+        _ => None,
+    }
+}
+
+/// What `request` asks, if that is to run a command: a tool's input is a
+/// literal as well.
+fn asked_command(request: &chat::Request) -> Option<&chat::Subject> {
+    let subject = request.subject.as_deref()?;
+    let states = |detail: &chat::subject::Detail| detail.label == chat::subject::FOLDER;
+    (subject.details.iter().any(states) || subject.heading.ends_with(" wants to run a command"))
+        .then_some(subject)
 }
 
 /// Whose uncommitted work a folder has, by whether it is in a worktree.
@@ -546,15 +574,35 @@ pub fn input(session: TerminalId, prompt: &PromptContext) -> String {
         format!("{path}{on}{}", whose(worktree))
     };
     // The folder is the one a command runs in, or a reader takes the session's
-    // for it.
+    // for it. Where that isn't known, the main checkout comes first: the
+    // session's own is the one that looks safe.
     let place = match runs_in(request, prompt.provider, &prompt.directory) {
+        place if prompt.unread => {
+            let (path, or) = match &place {
+                Some(RunsIn::Folder(path)) => (path, ""),
+                Some(RunsIn::Unknown(_)) => (&prompt.directory, " or another one"),
+                None => (&prompt.directory, ""),
+            };
+            format!(
+                "not known, as it couldn't be read in time: {}{or}, which may hold uncommitted \
+                 work",
+                folder(path, None)
+            )
+        }
         Some(RunsIn::Folder(path)) if path != prompt.directory => {
             folder(&path, prompt.runs_in_worktree)
         }
-        Some(RunsIn::Unknown(why)) => format!(
-            "not known, {why}: {} or another one, such as the project's main checkout, which may hold uncommitted work",
-            folder(&prompt.directory, None)
-        ),
+        Some(RunsIn::Unknown(why)) => {
+            let own = &prompt.directory;
+            let either = match &prompt.main_checkout {
+                Some(main) if main != own => {
+                    format!("{}, {}", folder(main, Some(false)), folder(own, None))
+                }
+                Some(main) => folder(main, Some(false)),
+                None => format!("{}, which may hold uncommitted work,", folder(own, None)),
+            };
+            format!("not known, {why}. It can be {either} or another one")
+        }
         Some(RunsIn::Folder(_)) | None => folder(&prompt.directory, prompt.worktree),
     };
     let _ = write!(
@@ -562,8 +610,12 @@ pub fn input(session: TerminalId, prompt: &PromptContext) -> String {
         "\n- Agent: {}\n- Folder: {place}\n",
         prompt.provider.label(),
     );
-    for checkout in &prompt.names_main {
-        let _ = writeln!(body, "- Also names: {}", folder(checkout, Some(false)));
+    if let Some(also) = also_in(request) {
+        let _ = writeln!(
+            body,
+            "- Also names: {}",
+            folder(&also, prompt.also_in_worktree)
+        );
     }
     let _ = writeln!(
         body,
@@ -724,7 +776,7 @@ fn after_any<'a>(text: &'a str, words: &[&str]) -> Option<&'a str> {
 /// harmless is, then: "Only deletes it once you confirm".
 fn is_hedged(text: &str) -> bool {
     const HEDGES: &[&str] = &[
-        "if", "unless", "until", "once", "when", "after", "because", "but", "couldn't",
+        "if", "unless", "until", "once", "when", "after", "provided", "because", "but", "couldn't",
     ];
     let mut ended = false;
     text.split_inclusive(char::is_whitespace)
