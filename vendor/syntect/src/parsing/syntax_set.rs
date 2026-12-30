@@ -14,6 +14,7 @@ use std::io::{self, BufRead, BufReader};
 use std::mem;
 use std::path::Path;
 
+use super::plan::Plan;
 use super::regex::Regex;
 use crate::parsing::syntax_definition::ContextId;
 use once_cell::sync::OnceCell;
@@ -68,6 +69,10 @@ pub(crate) struct LazyContexts {
     #[serde(serialize_with = "ordered_map")]
     pub(crate) context_ids: HashMap<String, ContextId>,
     pub(crate) contexts: Vec<Context>,
+    /// One for each of `contexts` once it is asked for, `None` if its patterns
+    /// have to be searched for.
+    #[serde(skip)]
+    plans: Vec<OnceCell<Option<Plan>>>,
 }
 
 /// A syntax set builder is used for loading syntax definitions from the file
@@ -394,6 +399,15 @@ impl SyntaxSet {
             .ok_or(ParsingError::MissingContext(*context_id))
     }
 
+    pub(crate) fn plan(&self, context_id: &ContextId) -> Result<Option<&Plan>, ParsingError> {
+        let missing = || ParsingError::MissingContext(*context_id);
+        let syntax = self.syntaxes.get(context_id.syntax_index);
+        let plans = &syntax.ok_or_else(missing)?.lazy_contexts().plans;
+        let plan = plans.get(context_id.context_index).ok_or_else(missing)?;
+        let plan = plan.get_or_try_init(|| Plan::new(self, *context_id))?;
+        Ok(plan.as_ref())
+    }
+
     fn first_line_cache(&self) -> &FirstLineCache {
         self.first_line_cache
             .get_or_init(|| FirstLineCache::new(self.syntaxes()))
@@ -466,7 +480,10 @@ impl SyntaxReference {
 
 impl LazyContexts {
     fn deserialize(data: &[u8]) -> LazyContexts {
-        crate::dumps::from_reader(data).expect("data is not corrupt or out of sync with the code")
+        let mut lazy: LazyContexts = crate::dumps::from_reader(data)
+            .expect("data is not corrupt or out of sync with the code");
+        lazy.plans.resize_with(lazy.contexts.len(), OnceCell::new);
+        lazy
     }
 }
 
@@ -703,6 +720,7 @@ impl SyntaxSetBuilder {
             let lazy_contexts = LazyContexts {
                 context_ids: all_context_ids.remove(0),
                 contexts: all_contexts.remove(0),
+                plans: Vec::new(),
             };
 
             syntax.serialized_lazy_contexts = crate::dumps::dump_binary(&lazy_contexts);

@@ -424,7 +424,8 @@ libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
 cosmic-text = { path = "vendor/cosmic-text" }
 # Backport upstream long-line shaping fix until cosmic-text accepts its release.
 harfrust = { path = "vendor/harfrust" }
-# Come to the end of lines that are parsed for ever otherwise; see vendor/syntect/PROVENANCE.md.
+# Color code in a fraction of the time, and come to the end of lines that are parsed for ever
+# otherwise; see vendor/syntect/PROVENANCE.md.
 syntect = { path = "vendor/syntect" }
 # Link the CEF distribution scripts/cef-dist pins, in place; see vendor/cef-dll-sys/README.cagents.md.
 cef-dll-sys = { path = "vendor/cef-dll-sys" }

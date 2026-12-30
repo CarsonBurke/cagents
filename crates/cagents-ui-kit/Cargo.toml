@@ -111,6 +111,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
+# What the vendored syntect says about patterns is checked against it.
+regex-syntax = "0.8"
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
