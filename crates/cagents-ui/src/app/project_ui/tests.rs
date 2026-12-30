@@ -3492,6 +3492,47 @@ async fn a_deletion_given_up_while_it_waits_for_its_turn_never_begins() {
 }
 
 #[test]
+fn a_sidebar_confirmation_does_not_replace_a_dismissals_running_deletion() {
+    use candidates_selection_ui::Action as Group;
+
+    let (mut app, _directory, project, worktrees) = two_worktrees();
+    let first = &worktrees[0];
+    let [candidate, _] = candidates_in(&worktrees);
+    drop(app.ask_candidates_dismissal(vec![candidate.clone()]));
+    drop(app.update_candidates_selection(Group::DeleteWorktrees(true)));
+    app.project_ui
+        .answer_deletion_check(first.id, clean_review_of(first));
+    drop(app.update_candidates_selection(Group::Confirm));
+    assert!(!app.project_ui.is_deleting(first.id));
+
+    let target = app.project_target(project, Some(first.id)).unwrap();
+    drop(app.ask_worktree_deletion(target.clone(), Cause::Chosen));
+    app.project_ui
+        .answer_deletion_check(first.id, clean_review_of(first));
+    drop(app.update(Message::CandidatesUi(
+        crate::candidates_ui::Action::Dismissed {
+            delete_worktrees: true,
+            results: vec![(candidate.id, Ok(Box::new(candidate)))],
+        },
+    )));
+    let start = app.project_ui.deletions[&first.id].start.clone();
+    start.begin().unwrap();
+    let mut capture = app.capture_worktree_removal(&target);
+    capture.attempt = Some(start.clone());
+    assert!(app.project_ui.dialog.is_some());
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(app.project_ui.dialog.is_none());
+    assert!(start.same_attempt(&app.project_ui.deletions[&first.id].start));
+    drop(app.handle_project_action(Action::Deleted {
+        target,
+        capture: Box::new(capture),
+        result: Ok(Box::default()),
+    }));
+    assert!(!app.project_ui.deletion_running());
+    assert!(app.project_target(project, Some(first.id)).is_none());
+}
+
+#[test]
 fn a_failed_check_during_close_cannot_reuse_a_given_up_confirmation() {
     for begun in [false, true] {
         let (mut app, _directory, project, [first, _]) = two_worktrees();

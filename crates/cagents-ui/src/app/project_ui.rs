@@ -2929,6 +2929,11 @@ impl Cagents {
         cause: Cause,
     ) -> Option<WorktreeRemovalCapture> {
         let id = target.worktree?;
+        // A pending dismissal can have started deleting the same worktree
+        // since the sidebar asked. Its result still owns the row.
+        if self.project_ui.is_deleting(id) {
+            return None;
+        }
         // Git here would remove this computer's checkout at that path; every
         // route to a deletion, a selection's included, meets this.
         if self.refuse_project_elsewhere(target.project) {
