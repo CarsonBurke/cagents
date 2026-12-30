@@ -1370,7 +1370,8 @@ app-server items such as `commandExecution` and `fileChange`, and give the
 reply. An optional `"threadId"` UUID keeps the conversation's ID across
 captures, `"running"` holds the turn working mid-task, with its `"thinking"`
 streamed word by word meanwhile, and `"tokenUsage"` publishes its context
-counts. Without the file the thread is named `Offline tool rows`. A thread that
+counts. `"failure"` ends the turn on its `"message"` instead of the answer,
+after `"retries"` attempts to reconnect. Without the file the thread is named `Offline tool rows`. A thread that
 `home/.codex/session_index.jsonl` names, as a seeded workspace's are, keeps
 that name either way. The sidebar's row is the `Open channel NAME` target that
 `evidence drive click` takes, not screen text. For example, to capture a sent
@@ -1694,6 +1695,7 @@ does not sandbox the real executable's network access.
 | A pane Close the registry refuses and keeps the pane through | [`.cagents-fixture-refuse-close`](#a-refused-pane-close) |
 | A terminal that keeps its selection and Find results after a refused Clear scrollback | [`refuse-clear-scrollback`](#a-refused-scrollback-clear) |
 | Saved Claude terminals after a reboot, one of them cleared with `/clear` | [`tests/fixtures/cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot) |
+| A long Codex turn that lost its connection and failed, then another message after it, and one that failed on an unknown error | [`tests/fixtures/failed-turn-scene.sh`](../tests/fixtures/failed-turn-scene.sh), run as [`reboot-scene.sh`](#a-computer-that-lost-power) is, with `--codex tool-rows`; its header lists its shots |
 | A chat whose agent is gone, what a message sent there does, one whose start fails, and chats whose daemon aborts under an open window | [`tests/fixtures/ended-chat-scene.sh`](../tests/fixtures/ended-chat-scene.sh), run as [`reboot-scene.sh`](#a-computer-that-lost-power) is; its header lists its shots |
 | Five agents and a terminal cut off by a power cut or a crash of the background service: at work, with a message queued, with a background command, finished, and waiting for an answer | [`tests/fixtures/reboot-scene.sh`](#a-computer-that-lost-power) |
 | A saved terminal whose conversation another terminal holds, after the daemon restarted | [A saved terminal another pane resumed](#a-saved-terminal-another-pane-resumed) |

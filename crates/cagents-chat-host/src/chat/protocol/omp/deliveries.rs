@@ -757,6 +757,15 @@ mod tests {
         assert!(crate::chat::is_retry_notice(&second));
         assert_eq!(first.id, second.id);
         assert_ne!(first.id, later.id);
+        // Its last attempt failed: the reply's own failure says why.
+        let ended = |success: bool| json!({"type":"auto_retry_end","success":success,"attempt":1});
+        assert_eq!(
+            adapter.receive(ended(false)).unwrap().events,
+            [Event::ItemsRemoved {
+                ids: vec![later.id]
+            }]
+        );
+        assert!(adapter.receive(ended(true)).unwrap().events.is_empty());
         let mut notice = |level: &str| {
             let frame = json!({"type":"notice","level":level,"message":"Couldn't save\nDisk full"});
             shown(adapter.receive(frame).unwrap())

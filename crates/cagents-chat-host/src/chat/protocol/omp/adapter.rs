@@ -1505,15 +1505,16 @@ impl Adapter for Omp {
                     .map(|most| format!(" of {most}"))
                     .unwrap_or_default();
                 step.events.push(Event::Item(deliveries::notice(
-                    format!(
-                        "{}{}:{}",
-                        chat::OMP_RETRY_PREFIX,
-                        self.process_tag.0,
-                        self.retries
-                    ),
+                    self.retry_row(),
                     format!("The model didn't answer · retry {attempt}{of}"),
                     text(&frame, "errorMessage").trim(),
                 )));
+            }
+            // What the reply failed on says why, once.
+            "auto_retry_end" if frame["success"] == false && self.retries > 0 => {
+                step.events.push(Event::ItemsRemoved {
+                    ids: vec![self.retry_row()],
+                });
             }
             "retry_fallback_applied" => {
                 self.sequence += 1;

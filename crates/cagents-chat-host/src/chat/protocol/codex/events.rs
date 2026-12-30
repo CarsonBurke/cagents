@@ -2399,11 +2399,18 @@ impl Codex {
                 if method == "turn/completed" && current && turn["status"] == "interrupted" {
                     step.events.push(Event::Item(stopped_marker(turn_id)));
                 }
+                // Whether the conversation gets an item for what failed it.
+                let fails_in_view = turn["error"].is_object()
+                    && (self.is_child || current && turn["status"] == "failed" && !compacts);
                 // Its diff can no longer change, and its row says all of it. Nor
                 // is a lost connection being mended for it.
                 if method == "turn/completed" {
                     self.turn_diffs.remove(turn_id);
-                    self.outage_unanswered(Some(turn_id), &mut step);
+                    if fails_in_view {
+                        self.outage_failed(turn_id, &mut step);
+                    } else {
+                        self.outage_unanswered(Some(turn_id), &mut step);
+                    }
                 }
                 // Non-blocking questions can outlive their originating turn.
                 // Only serverRequest/resolved or thread closure invalidates them.
@@ -2436,7 +2443,7 @@ impl Codex {
                     } else if !self.is_child {
                         // Any later error replaces the conversation's own, so
                         // the conversation keeps which one ended the turn.
-                        if current && turn["status"] == "failed" && !compacts {
+                        if fails_in_view {
                             step.events.push(turn_failure(turn_id, message.clone()));
                         }
                         step.events.push(Event::Error {

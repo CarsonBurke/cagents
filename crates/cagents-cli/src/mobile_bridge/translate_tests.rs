@@ -299,6 +299,29 @@ fn a_codex_failure_is_told_without_the_code_above_its_words() {
     assert_eq!(text, &report);
 }
 
+/// The item gives way to the error on the phone, which knows it by its words.
+#[test]
+fn a_blocked_request_reads_on_the_phone_as_on_the_desktop() {
+    use cagents::agent::Provider;
+    let words = "stream disconnected before completion: Request blocked.";
+    let mut said = text("failed", words);
+    assert!(chat::failure::mark_provider_error(
+        Provider::Codex,
+        &mut said
+    ));
+    let mut failed = snapshot(vec![said]);
+    failed.error = Some(words.into());
+    let update = Mirror::new(Provider::Codex, place(), true)
+        .update("s", &failed, true)
+        .unwrap();
+    let blocked = "Codex's request was blocked.";
+    assert_eq!(update.state.error.as_deref(), Some(blocked));
+    let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
+        panic!("a report")
+    };
+    assert_eq!(body, blocked);
+}
+
 #[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
     let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);

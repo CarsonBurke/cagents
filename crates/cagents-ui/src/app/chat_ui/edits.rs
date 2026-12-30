@@ -33,6 +33,15 @@ pub(super) fn card_control(turn: &str, item: &str, change: usize) -> String {
     format!("edit-card.{turn}.{item}.{change}")
 }
 
+/// What stands over an exchange's cards.
+fn changed_files(count: usize) -> String {
+    if count == 1 {
+        "1 changed file".to_owned()
+    } else {
+        format!("{count} changed files")
+    }
+}
+
 /// The name of the control that shows the rest of the cards of the
 /// exchange with key `turn`.
 pub(super) fn more_control(turn: &str) -> String {
@@ -451,7 +460,7 @@ impl Runtime {
             .sum();
         let controls = usize::from(shown < tallies.len() || unfolded);
         let rows = shown + controls;
-        cards + controls as f32 * view::timeline_row() + rows.saturating_sub(1) as f32 * step::GAP_S
+        cards + (1 + controls) as f32 * view::timeline_row() + rows as f32 * step::GAP_S
     }
 
     /// `turn`'s cards: one for each file its edits changed, in the order it
@@ -552,23 +561,23 @@ impl Runtime {
             more,
             unfolded,
         } = self.turn_edits(turn);
-        let mut cards: Vec<Element<'static, Message>> = files
-            .into_iter()
-            .map(
-                |Card {
-                     file,
-                     key,
-                     item,
-                     control,
-                 }| {
-                    let id = card_control_id(target.card, &control);
-                    file.view(
-                        Some(action(Action::OpenEdit(target, key, item, control))),
-                        id,
-                    )
-                },
-            )
-            .collect();
+        let heading = design::caption(changed_files(files.len() + more))
+            .class(cosmic::theme::Text::Custom(design::muted_text));
+        let mut cards: Vec<Element<'static, Message>> = vec![heading.into()];
+        cards.extend(files.into_iter().map(
+            |Card {
+                 file,
+                 key,
+                 item,
+                 control,
+             }| {
+                let id = card_control_id(target.card, &control);
+                file.view(
+                    Some(action(Action::OpenEdit(target, key, item, control))),
+                    id,
+                )
+            },
+        ));
         let files = |count: usize| if count == 1 { "file" } else { "files" };
         let mut controls: Vec<Element<'static, Message>> = Vec::new();
         if more > 0 && !unfolded {
@@ -785,6 +794,12 @@ mod tests {
             "a deleted file's card says so, without its lines"
         );
         assert!(runtime.turn_edits_estimate(turn) > 0.0);
+    }
+
+    #[test]
+    fn the_cards_are_headed_by_how_many_files_changed() {
+        assert_eq!(super::changed_files(1), "1 changed file");
+        assert_eq!(super::changed_files(20), "20 changed files");
     }
 
     #[test]
@@ -1202,7 +1217,10 @@ mod tests {
         // body lines for the empty-patch card.
         assert_eq!(
             runtime.turn_edits_estimate(turn),
-            edit_card::estimate(0, 0, true) + edit_card::estimate(0, 0, false) + step::GAP_S
+            view::timeline_row()
+                + edit_card::estimate(0, 0, true)
+                + edit_card::estimate(0, 0, false)
+                + 2.0 * step::GAP_S
         );
     }
 

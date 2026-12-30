@@ -444,6 +444,9 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
             "Codex sign-in is no longer valid. Sign in to the account on your computer to continue.",
         );
     }
+    if let Some(blocked) = blocked_text(provider, message) {
+        return Cow::Owned(blocked);
+    }
     if provider == Provider::Codex {
         return Cow::Borrowed(codex_words(message));
     }
@@ -461,6 +464,14 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
         ClaudeLogin::Unrenewed => "Try again, or open this chat on your computer.",
     };
     Cow::Owned(format!("{}. {action}", login.summary()))
+}
+
+/// What the phone says of a request the provider's service turned down, as the
+/// desktop does: its words alone read as a lost connection.
+fn blocked_text(provider: Provider, message: &str) -> Option<String> {
+    chat::failure::Failure::parse(provider, message)
+        .filter(|failure| failure.kind == chat::failure::FailureKind::Blocked)
+        .map(|failure| format!("{}.", failure.summary))
 }
 
 /// A Codex failure in its own words, without the code its adapter may put
@@ -1375,6 +1386,12 @@ impl Mirror {
                 if words.len() < body.len() {
                     *body = words.to_owned();
                 }
+            }
+            if let Some(blocked) = chat::failure::provider_error_text(self.provider, source)
+                .and_then(|words| blocked_text(self.provider, words))
+                && let api::ItemBody::Delivery { body, .. } = &mut current.body
+            {
+                *body = blocked;
             }
             match held {
                 Some((_, held)) if !reset => {
