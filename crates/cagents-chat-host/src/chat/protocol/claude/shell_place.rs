@@ -6,7 +6,10 @@
 //! say so of a command whose folder isn't known.
 
 use super::*;
-use crate::chat::subject::{FOLDER_MOVED, FOLDER_OF_SUBAGENT};
+use crate::chat::{
+    shell::MOVERS,
+    subject::{FOLDER_MOVED, FOLDER_OF_SUBAGENT},
+};
 
 /// The calls of this process that may have moved its shell.
 #[derive(Debug, Default)]
@@ -79,9 +82,6 @@ fn says_where(command: &str) -> bool {
 /// Whether `command` may leave the shell in a folder other than `own`. It is
 /// read as words, not as a shell would, so it errs towards yes.
 fn may_move(command: &str, own: &Path) -> bool {
-    const MOVERS: [&str; 8] = [
-        "cd", "chdir", "pushd", "popd", "eval", "source", "z", "autojump",
-    ];
     // What a command can follow without a separator.
     const BEFORE: [&str; 11] = [
         "if", "then", "elif", "else", "while", "until", "do", "!", "time", "command", "builtin",

@@ -126,6 +126,129 @@ pub(crate) fn commands(line: &str) -> Option<Vec<Simple>> {
     commands_at(line, 0)
 }
 
+/// The commands that change a shell's folder, or can.
+pub const MOVERS: [&str; 8] = [
+    "cd", "chdir", "pushd", "popd", "eval", "source", "z", "autojump",
+];
+
+/// Where a line's commands act, going by the folder it starts in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// In that folder.
+    Start,
+    /// All of it in this one, which it goes to first.
+    Folder(String),
+    /// In that folder, and with `git -C` in this one.
+    Also(String),
+    /// In that folder or another one: it goes elsewhere in some way that isn't
+    /// a single full path, or can't be read.
+    Unknown,
+}
+
+/// Where `line` acts. A script or a program it runs can still go anywhere.
+pub fn place(line: &str) -> Place {
+    // What tells Git where to work besides its options and the folder.
+    const GIT_PLACES: [&str; 6] = [
+        "git_dir",
+        "git_work_tree",
+        "git_common_dir",
+        "git_index_file",
+        "git_config",
+        "core.worktree",
+    ];
+    fn base(word: &str) -> &str {
+        word.rsplit('/').next().unwrap_or(word)
+    }
+    // A full path that means itself, in quotes or not.
+    let plain = |path: &str| {
+        path.starts_with('/')
+            && !path.contains(|c: char| c.is_control() || "$`*?[]{}~\\<>()".contains(c))
+            && path.split('/').all(|part| part != "..")
+    };
+    let Some(simples) = commands(line) else {
+        return Place::Unknown;
+    };
+    let lower = line.to_ascii_lowercase();
+    if GIT_PLACES.iter().any(|name| lower.contains(name)) {
+        return Place::Unknown;
+    }
+    let first = simples.first().map(|simple| simple.argv.as_slice());
+    let goes = match first {
+        Some([cd, folder]) if cd == "cd" && plain(folder) => Some(folder),
+        _ => None,
+    };
+    let mut paths: Vec<&str> = Vec::new();
+    for simple in &simples[usize::from(goes.is_some())..] {
+        let argv = &simple.argv;
+        let has = |name: &str| argv.iter().any(|word| base(word) == name);
+        let shell = ["sh", "bash", "zsh", "dash", "ksh", "fish"]
+            .iter()
+            .any(|name| has(name));
+        // A script given as text, which `commands` didn't take apart.
+        let script = shell
+            && (simple.stdin != Stdin::Unknown
+                || argv.iter().any(|word| {
+                    word.strip_prefix('-')
+                        .is_some_and(|flags| !flags.starts_with('-') && flags.contains('c'))
+                }));
+        let git = has("git") || has("env");
+        if script
+            || simple.runs_hidden
+            || argv.iter().any(|word| substitutes(word))
+            || argv.iter().any(|word| MOVERS.contains(&word.as_str()))
+            || argv
+                .first()
+                .is_some_and(|name| name == "." || name.starts_with('$'))
+            || matches!(argv.as_slice(), [by, dot, ..] if dot == "." && ["command", "builtin"].contains(&by.as_str()))
+            || git && argv.iter().any(|word| word.contains('$'))
+        {
+            return Place::Unknown;
+        }
+        let mut words = argv.iter().map(String::as_str);
+        while let Some(word) = words.next().filter(|_| git) {
+            let path = match word.strip_prefix("-C") {
+                Some("") => words.next().unwrap_or_default(),
+                Some(path) => path,
+                None if ["--git-dir", "--work-tree", "--chdir"]
+                    .iter()
+                    .any(|option| word.starts_with(option)) =>
+                {
+                    return Place::Unknown;
+                }
+                None => continue,
+            };
+            if !plain(path) {
+                return Place::Unknown;
+            }
+            paths.push(path);
+        }
+    }
+    let Some(folder) = goes else {
+        return match paths.split_first() {
+            None => Place::Start,
+            Some((path, rest)) if rest.iter().all(|other| other == path) => {
+                Place::Also((*path).to_owned())
+            }
+            Some(_) => Place::Unknown,
+        };
+    };
+    // Only what follows after `&&`, or in a pipe with such, runs there for
+    // certain: the rest would run also if going there failed.
+    let gated = simples.len() == 1
+        || simples[0].required
+            && simples
+                .windows(2)
+                .all(|pair| pair[0].required || pair[1].stdin == Stdin::Pipe);
+    let loose = simples
+        .iter()
+        .any(|simple| simple.guarded || simple.background || simple.grouped);
+    if gated && !loose && paths.iter().all(|path| path == folder) {
+        Place::Folder(folder.clone())
+    } else {
+        Place::Unknown
+    }
+}
+
 /// The words that open or continue a compound command where a command name
 /// would be.
 const RESERVED: &[&str] = &[
@@ -1292,5 +1415,96 @@ mod tests {
         assert_eq!(unrolled(&looped(MAX_UNROLLED + 1)), None);
         // Background work is marked.
         assert!(commands("sleep 1 & cagents whoami").unwrap()[0].background);
+    }
+
+    /// Only a full path written out is told; anything else that can move the
+    /// shell or Git leaves the place unknown.
+    #[test]
+    fn a_line_acts_where_it_certainly_goes() {
+        let folder = |path: &str| Place::Folder(path.into());
+        let also = |path: &str| Place::Also(path.into());
+        for (line, expected) in [
+            ("git reset --hard", Place::Start),
+            ("echo \"cd /home/m\" && rm -rf build", Place::Start),
+            ("X=1 npm test 2>&1 | tail -5", Place::Start),
+            ("grep -C 3 todo /home/m/shop", Place::Start),
+            ("bash -c 'git reset --hard'", Place::Start),
+            ("cd /home/m/shop", folder("/home/m/shop")),
+            (
+                "cd /home/m/shop && git reset --hard",
+                folder("/home/m/shop"),
+            ),
+            (
+                "cd \"/home/m/my shop\" && git add . && git reset --hard | tail -1",
+                folder("/home/m/my shop"),
+            ),
+            (
+                "cd /home/m && git -C /home/m reset --hard",
+                folder("/home/m"),
+            ),
+            ("git -C /home/m/shop reset --hard", also("/home/m/shop")),
+            ("git -C'/home/m/shop' reset --hard", also("/home/m/shop")),
+            (
+                "git -C /home/m/shop fetch && /usr/bin/git -C /home/m/shop reset --hard",
+                also("/home/m/shop"),
+            ),
+        ] {
+            assert_eq!(place(line), expected, "{line}");
+        }
+        for start in [
+            "cd /home/m && cd shop",
+            "cd .. && cd ../shop",
+            "cd shop",
+            "cd /home/m/../shop",
+            "cd ${HOME}/shop",
+            "cd \"$HOME\"/shop",
+            "cd \"$(git rev-parse --git-common-dir)/..\"",
+            "cd `dirname /home/m/shop/x`",
+            "cd $OLDPWD",
+            "cd -",
+            "cd",
+            "cd ~/shop",
+            "cd ~/sh*",
+            "cd -P /home/m/shop",
+            "builtin cd /home/m/shop",
+            "pushd /home/m/shop",
+            "popd",
+            "D=/home/m/shop; cd $D",
+            "$GO /home/m/shop",
+            ". ./go.sh",
+            "source go.sh",
+            "eval 'cd /home/m/shop'",
+            "export GIT_DIR=/home/m/shop/.git",
+            "echo 'cd /home/m/shop' | sh",
+        ] {
+            let line = format!("{start} && git reset --hard");
+            assert_eq!(place(&line), Place::Unknown, "{line}");
+        }
+        for line in [
+            "cd /home/m/shop; git reset --hard",
+            "cd /home/m/shop || git reset --hard",
+            "cd /home/m/shop && true; git reset --hard",
+            "cd /home/m/shop & git reset --hard",
+            "(cd /home/m/shop && npm test) && git reset --hard",
+            "npm test && cd /home/m/shop && git reset --hard",
+            "cd /home/m/shop && git -C /home/m/site reset --hard",
+            "git -C ../../shop reset --hard",
+            "git -C../../shop reset --hard",
+            "git -C \"$MAIN\" reset --hard",
+            "git -C $(pwd) reset --hard",
+            "git -C /home/m/shop fetch && git -C /home/m/site reset --hard",
+            "git --git-dir=/home/m/shop/.git reset --hard",
+            "git --work-tree /home/m/shop reset --hard",
+            "git -c core.worktree=/home/m/shop reset --hard",
+            "GIT_DIR=/home/m/shop/.git git reset --hard",
+            "GIT_WORK_TREE=/home/m/shop git reset --hard",
+            "env -C ../shop git reset --hard",
+            "env --chdir=/home/m/shop git reset --hard",
+            "bash <<'EOF'\ncd /home/m/shop\ngit reset --hard\nEOF",
+            "for d in /home/m/shop; do git -C $d reset --hard; done",
+            "git reset --hard \"",
+        ] {
+            assert_eq!(place(line), Place::Unknown, "{line}");
+        }
     }
 }

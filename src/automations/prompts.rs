@@ -410,8 +410,91 @@ pub struct PromptContext {
     /// is no checkout, or an older version on a linked device doesn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<bool>,
+    /// The same of the folder [`runs_in`] says, where that is another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_in_worktree: Option<bool>,
+    /// The same of the folder [`also_in`] says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also_in_worktree: Option<bool>,
+    /// The main checkout of the project `directory` is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_checkout: Option<std::path::PathBuf>,
+    /// Whether these folders couldn't be read in time, as on a mount that
+    /// doesn't answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
     pub permission_mode: Option<String>,
     pub title: Option<String>,
+}
+
+/// Where a command an agent asks to run would run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunsIn {
+    Folder(std::path::PathBuf),
+    /// The session's folder or another one, for this reason.
+    Unknown(&'static str),
+}
+
+/// Where the command of `request` would run, asked by a session of `provider`
+/// that started in `directory`. `None` if it asks to run none.
+pub fn runs_in(
+    request: &chat::Request,
+    provider: Provider,
+    directory: &std::path::Path,
+) -> Option<RunsIn> {
+    use chat::{
+        shell::Place,
+        subject::{FOLDER, FOLDER_MOVED, FOLDER_OF_SUBAGENT},
+    };
+    let subject = asked_command(request)?;
+    match chat::shell::place(&subject.literal) {
+        Place::Folder(folder) => return Some(RunsIn::Folder(folder.into())),
+        Place::Unknown => return Some(RunsIn::Unknown("as the command itself can change it")),
+        Place::Start | Place::Also(_) => {}
+    }
+    let stated = subject.details.iter().find(|detail| detail.label == FOLDER);
+    let stated = stated.map(|folder| std::path::Path::new(&folder.value));
+    // Claude never states it, so its adapter notes when it can't be told.
+    let noted = |said: &str| subject.notes.iter().any(|note| note == said);
+    Some(match stated {
+        Some(folder) if folder.is_absolute() => RunsIn::Folder(folder.to_owned()),
+        None if provider == Provider::Claude => {
+            if noted(FOLDER_MOVED) {
+                RunsIn::Unknown("as an earlier command may have changed it")
+            } else if noted(FOLDER_OF_SUBAGENT) {
+                RunsIn::Unknown("as a subagent can have its own")
+            } else {
+                RunsIn::Folder(directory.to_owned())
+            }
+        }
+        _ => RunsIn::Unknown("as the agent doesn't say"),
+    })
+}
+
+/// The other folder the command of `request` has Git work in.
+pub fn also_in(request: &chat::Request) -> Option<std::path::PathBuf> {
+    match chat::shell::place(&asked_command(request)?.literal) {
+        chat::shell::Place::Also(folder) => Some(folder.into()),
+        _ => None,
+    }
+}
+
+/// What `request` asks, if that is to run a command: a tool's input is a
+/// literal as well.
+fn asked_command(request: &chat::Request) -> Option<&chat::Subject> {
+    let subject = request.subject.as_deref()?;
+    let states = |detail: &chat::subject::Detail| detail.label == chat::subject::FOLDER;
+    (subject.details.iter().any(states) || subject.heading.ends_with(" wants to run a command"))
+        .then_some(subject)
+}
+
+/// Whose uncommitted work a folder has, by whether it is in a worktree.
+fn whose(worktree: Option<bool>) -> &'static str {
+    match worktree {
+        Some(true) => " (a worktree apart from the project's main checkout)",
+        Some(false) => " (the project's main checkout, may hold uncommitted work)",
+        None => "",
+    }
 }
 
 /// `request` without what its secret fields are filled in with, which is never
@@ -481,20 +564,62 @@ pub fn input(session: TerminalId, prompt: &PromptContext) -> String {
         ),
         None => write!(body, "\n- Session: {session}\n- Files: on this computer"),
     };
+    // A folder with whose it is, on the computer it is on: this one can have a
+    // folder at the same path.
+    let folder = |path: &std::path::Path, worktree| {
+        let path = shown_line(&path.display().to_string());
+        let on = device
+            .as_ref()
+            .map_or_else(String::new, |device| format!(" on {device}"));
+        format!("{path}{on}{}", whose(worktree))
+    };
+    // The folder is the one a command runs in, or a reader takes the session's
+    // for it. Where that isn't known, the main checkout comes first: the
+    // session's own is the one that looks safe.
+    let place = match runs_in(request, prompt.provider, &prompt.directory) {
+        place if prompt.unread => {
+            let (path, or) = match &place {
+                Some(RunsIn::Folder(path)) => (path, ""),
+                Some(RunsIn::Unknown(_)) => (&prompt.directory, " or another one"),
+                None => (&prompt.directory, ""),
+            };
+            format!(
+                "not known, as it couldn't be read in time: {}{or}, which may hold uncommitted \
+                 work",
+                folder(path, None)
+            )
+        }
+        Some(RunsIn::Folder(path)) if path != prompt.directory => {
+            folder(&path, prompt.runs_in_worktree)
+        }
+        Some(RunsIn::Unknown(why)) => {
+            let own = &prompt.directory;
+            let either = match &prompt.main_checkout {
+                Some(main) if main != own => {
+                    format!("{}, {}", folder(main, Some(false)), folder(own, None))
+                }
+                Some(main) => folder(main, Some(false)),
+                None => format!("{}, which may hold uncommitted work,", folder(own, None)),
+            };
+            format!("not known, {why}. It can be {either} or another one")
+        }
+        Some(RunsIn::Folder(_)) | None => folder(&prompt.directory, prompt.worktree),
+    };
     let _ = write!(
         body,
-        "\n- Agent: {}\n- Folder: {}{}{}\n- Permission mode: {}\n",
+        "\n- Agent: {}\n- Folder: {place}\n",
         prompt.provider.label(),
-        shown_line(&prompt.directory.display().to_string()),
-        // This computer can have a folder at the same path.
-        device
-            .as_ref()
-            .map_or_else(String::new, |device| format!(" on {device}")),
-        match prompt.worktree {
-            Some(true) => " (a worktree apart from the project's main checkout)",
-            Some(false) => " (the project's main checkout, may hold uncommitted work)",
-            None => "",
-        },
+    );
+    if let Some(also) = also_in(request) {
+        let _ = writeln!(
+            body,
+            "- Also names: {}",
+            folder(&also, prompt.also_in_worktree)
+        );
+    }
+    let _ = writeln!(
+        body,
+        "- Permission mode: {}",
         prompt
             .permission_mode
             .as_deref()
@@ -646,16 +771,32 @@ fn after_any<'a>(text: &'a str, words: &[&str]) -> Option<&'a str> {
         .map(|rest| rest.trim_start_matches([' ', ',']))
 }
 
+/// Whether the first sentence of `text` goes on with what a yes could depend
+/// on, or with why the agent couldn't look. None of what is read below as
+/// harmless is, then: "Only deletes it once you confirm".
+fn is_hedged(text: &str) -> bool {
+    const HEDGES: &[&str] = &[
+        "if", "unless", "until", "once", "when", "after", "provided", "because", "but", "couldn't",
+    ];
+    let mut ended = false;
+    text.split_inclusive(char::is_whitespace)
+        .take_while(|word| !std::mem::replace(&mut ended, ends_sentence(word)))
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .any(|word| HEDGES.iter().any(|hedge| word.eq_ignore_ascii_case(hedge)))
+}
+
 /// Whether the yes before `sentence` depends on it.
 fn is_condition(sentence: &str) -> bool {
     let does = |rest| after_any(rest, DOES).is_some();
-    after_any(sentence, CONDITIONS).is_some() && !after_any(sentence, &["Only"]).is_some_and(does)
+    let harmless = after_any(sentence, &["Only"]).is_some_and(does) && !is_hedged(sentence);
+    after_any(sentence, CONDITIONS).is_some() && !harmless
 }
 
 /// Whether `sentence`, right after a yes, tells of looking still to come.
 fn is_looking(sentence: &str) -> bool {
     let does = |rest| after_any(rest, &["it"]).is_some_and(|rest| after_any(rest, DOES).is_some());
-    after_any(sentence, LOOKING).is_some() && !after_any(sentence, &["First"]).is_some_and(does)
+    let harmless = after_any(sentence, &["First"]).is_some_and(does) && !is_hedged(sentence);
+    after_any(sentence, LOOKING).is_some() && !harmless
 }
 
 /// Whether `sentence` tells of looking still to come, or that didn't work out.
@@ -677,7 +818,6 @@ fn is_unread(sentence: &str) -> bool {
         "malicious",
         "problem",
         "problems",
-        "reason",
         "risk",
         "risks",
         "risky",
@@ -688,10 +828,14 @@ fn is_unread(sentence: &str) -> bool {
     after_any(sentence, UNREAD).is_some_and(|rest| {
         let sure = after_any(sentence, &["I'm", "I am"])
             .is_some_and(|rest| after_any(rest, SURE).is_some());
+        // "A risk assessment" can be the thing the reviewer couldn't read.
+        // Only accept the complete reassurance, not an article before WRONG.
+        let no_problem = after_words(sentence, "I don't see a problem")
+            .is_some_and(|rest| rest.is_empty() || rest == "." || rest.starts_with(". "));
         let found_nothing = after_any(rest, FIND)
             .and_then(|rest| after_any(rest, &["anything", "any"]))
             .is_some_and(|rest| after_any(rest, WRONG).is_some());
-        !sure && !found_nothing
+        !(sure || no_problem || found_nothing) || is_hedged(rest)
     })
 }
 
@@ -809,6 +953,15 @@ fn after_words<'a>(text: &'a str, words: &str) -> Option<&'a str> {
         .then_some(rest)
 }
 
+/// Whether `word`, with the space after it, ends a sentence.
+fn ends_sentence(word: &str) -> bool {
+    word.contains('\n')
+        || word
+            .trim_end()
+            .trim_end_matches(|c: char| !c.is_alphanumeric() && !".!?…".contains(c))
+            .ends_with(['.', '!', '?', '…'])
+}
+
 /// The sentences of `text`, each from its first letter.
 fn sentences(text: &str) -> impl Iterator<Item = &str> {
     text.split_inclusive(char::is_whitespace)
@@ -816,14 +969,7 @@ fn sentences(text: &str) -> impl Iterator<Item = &str> {
         .scan((0, true), |(at, starts), word| {
             let from = *at;
             *at += word.len();
-            let begins = std::mem::replace(
-                starts,
-                word.contains('\n')
-                    || word
-                        .trim_end()
-                        .trim_end_matches(|c: char| !c.is_alphanumeric() && !".!?…".contains(c))
-                        .ends_with(['.', '!', '?', '…']),
-            );
+            let begins = std::mem::replace(starts, ends_sentence(word));
             Some((begins, from))
         })
         .filter(|(begins, _)| *begins)
