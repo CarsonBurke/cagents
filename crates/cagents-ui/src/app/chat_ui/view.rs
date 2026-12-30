@@ -1018,8 +1018,12 @@ enum Rhythm {
     /// An answer that ends what the agent had to say, which leaves room for
     /// its actions beneath its last line.
     Answer,
-    /// The next group of paragraphs in the same logical message.
-    Continuation(logical_prose::Seam),
+    /// The next group of paragraphs in the same logical message, and whether
+    /// it is the end of an answer.
+    Continuation {
+        seam: logical_prose::Seam,
+        answer: bool,
+    },
     /// What sets itself apart: the message that opens an exchange, or a part
     /// of the transcript of its own, such as a failure or the closing line.
     Opening,
@@ -1031,13 +1035,14 @@ impl Rhythm {
     fn gap(self, next: Rhythm) -> f32 {
         match (self, next) {
             (
-                Rhythm::Block | Rhythm::Answer | Rhythm::Continuation(_),
-                Rhythm::Continuation(seam),
+                Rhythm::Block | Rhythm::Answer | Rhythm::Continuation { .. },
+                Rhythm::Continuation { seam, .. },
             ) => match seam {
                 logical_prose::Seam::Paragraph => space::S,
                 logical_prose::Seam::Forced => 0.0,
             },
-            (_, Rhythm::Opening) | (Rhythm::Answer | Rhythm::Continuation(_), _) => step::GAP_L,
+            (_, Rhythm::Opening)
+            | (Rhythm::Answer | Rhythm::Continuation { answer: true, .. }, _) => step::GAP_L,
             (Rhythm::Line, Rhythm::Line) => step::GAP_XS,
             _ => step::GAP_M,
         }

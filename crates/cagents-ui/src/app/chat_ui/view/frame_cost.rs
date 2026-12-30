@@ -1376,6 +1376,13 @@ fn retained_coordination_cards_refresh_child_model_and_waiting_metadata() {
             chat::Role::Assistant,
             prose("Another answer".into(), false, chat::Phase::Final),
         ),
+        // The last answer is drawn by whether the agent may still go on from
+        // it, so what is compared below is not the last.
+        item(
+            "third-prompt".into(),
+            chat::Role::User,
+            prose("One more".into(), false, chat::Phase::Final),
+        ),
     ];
     let (mut runtime, _handle) = live_runtime(&items);
     Arc::make_mut(&mut runtime.snapshot)
@@ -1391,7 +1398,7 @@ fn retained_coordination_cards_refresh_child_model_and_waiting_metadata() {
             background: true,
             items: Vec::new(),
         });
-    assert_eq!(runtime.turns.len(), 2);
+    assert_eq!(runtime.turns.len(), 3);
     let dark = cosmic::theme::is_dark();
     let settings =
         crate::design::markdown_settings(&cosmic::theme::active(), crate::design::TEXT_TRANSCRIPT);

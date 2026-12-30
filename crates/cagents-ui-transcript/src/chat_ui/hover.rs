@@ -117,7 +117,8 @@ pub enum Place {
     /// Beneath `base`, at this part of its width.
     Beneath(iced::Alignment),
     /// Beneath `base`, with what `top` draws this far within its own start
-    /// lined up with `base`'s.
+    /// lined up with `base`'s. While that is out of view it is kept in view
+    /// over `base`, and stands at the end there, where a line may be blank.
     BeneathStart(f32),
     /// Beside the last line of a `base` that leaves room for it in its row,
     /// and otherwise beneath its end. Neither covers the words read next.
@@ -787,14 +788,17 @@ where
                     .at(self.anchor.size(), size, self.gap, self.max_width);
             let min_x = self.clip.x;
             let max_x = (self.clip.x + self.clip.width - size.width).max(min_x);
-            let x = raw.x.clamp(min_x, max_x);
             let clip_bottom = self.clip.y + self.clip.height;
-            let y = if raw.y + size.height <= clip_bottom {
-                raw.y
+            let (x, y) = if raw.y + size.height <= clip_bottom {
+                (raw.x, raw.y)
             } else {
-                (clip_bottom - size.height).max(self.anchor.y)
+                let x = match self.place {
+                    Place::BeneathStart(_) => self.anchor.x + self.anchor.width - size.width,
+                    Place::Beneath(_) | Place::Beside => raw.x,
+                };
+                (x, (clip_bottom - size.height).max(self.anchor.y))
             };
-            node.move_to(Point::new(x, y))
+            node.move_to(Point::new(x.clamp(min_x, max_x), y))
         }
 
         fn draw(
@@ -1813,6 +1817,46 @@ mod tests {
                 height: 24.0,
             }
         );
+    }
+
+    /// Held at the edge while the message's end is below it, the actions lie
+    /// over its words, so they leave the start of the line readable.
+    #[test]
+    fn actions_held_in_view_keep_off_the_start_of_the_line() {
+        use iced::widget::Space;
+
+        let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
+            Space::new().width(200.0).height(100.0),
+            Space::new().width(80.0).height(24.0),
+            true,
+            Place::BeneathStart(10.0),
+            2.0,
+        );
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let window = Size::new(400.0, 400.0);
+        let node =
+            element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, window));
+        for (shown, expected) in [
+            (400.0, Point::new(0.0, 102.0)),
+            (60.0, Point::new(120.0, 36.0)),
+        ] {
+            let viewport = iced::Rectangle::with_size(Size::new(400.0, shown));
+            let mut overlay = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .expect("pinned actions show");
+            let placed = overlay.as_overlay_mut().layout(&renderer, window);
+            assert_eq!(placed.bounds().position(), expected, "{shown} in view");
+        }
     }
 
     /// Beside a message that leaves room in its row, on its last line, where

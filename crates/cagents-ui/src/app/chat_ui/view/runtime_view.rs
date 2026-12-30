@@ -2384,13 +2384,16 @@ impl Runtime {
         }
     }
 
-    /// The items of the transcript on show: the agent's own, or those of the
-    /// subagent that is open.
-    pub(super) fn shown_items(&self) -> &[Arc<chat::Item>] {
+    /// The items of the transcript on show, the agent's own or those of the
+    /// subagent that is open, and whether that agent is still at work.
+    pub(super) fn shown_items(&self) -> (&[Arc<chat::Item>], bool) {
         self.selected_subagent
             .as_ref()
             .and_then(|id| self.snapshot.subagents.iter().find(|agent| &agent.id == id))
-            .map_or(&self.snapshot.items, |agent| &agent.items)
+            .map_or_else(
+                || (self.snapshot.items.as_slice(), self.at_work()),
+                |agent| (agent.items.as_slice(), agent.is_live()),
+            )
     }
 
     pub(super) fn child_item_revision(
@@ -2443,7 +2446,8 @@ impl Runtime {
                 .is_some_and(|last| last.id == item.id)
                 .hash(&mut revision);
         }
-        Self::stops_at(&agent.items, index, turn::slot_of(item)).hash(&mut revision);
+        Self::stops_at(&agent.items, index, turn::slot_of(item), agent.is_live())
+            .hash(&mut revision);
         if matches!(item.content, ItemContent::Text { thinking: true, .. }) {
             let finished = reasoning_finished(&agent.items, agent.is_running(), index);
             (
@@ -2804,7 +2808,13 @@ impl Runtime {
                         .coordination
                         .as_deref()
                         .is_some_and(|coordinated| coordinated.is_card());
-                    self.prose_rhythm(&agent.items, index, turn::slot_of(item), card)
+                    Self::prose_rhythm(
+                        &agent.items,
+                        index,
+                        turn::slot_of(item),
+                        card,
+                        agent.is_live(),
+                    )
                 };
                 let estimate = row_estimate(item, rhythm, footer, content_width);
                 let row_index = transcript.lazy(
