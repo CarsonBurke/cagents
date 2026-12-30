@@ -474,22 +474,7 @@ fn reference_change_recounts_moved_upstreams_without_rereading_status() {
     // own change event carries that news separately.
     fs::write(work.join("tracked.txt"), "dirty\n").unwrap();
     fs::write(feature_worktree.join("tracked.txt"), "dirty\n").unwrap();
-    let read = |snapshot: Snapshot| {
-        read_local_with_plan(
-            ProjectId::new(),
-            snapshot,
-            git_watch::Change {
-                references: true,
-                ..Default::default()
-            },
-            CancellationToken::default(),
-            None,
-            &HashMap::new(),
-        )
-        .unwrap()
-        .0
-    };
-    let updated = read(snapshot);
+    let updated = read_moved_refs(snapshot);
     // The worktree whose upstream stayed put keeps its recorded status
     // exactly: no status ran again to notice the dirty edit.
     assert_eq!(
@@ -517,12 +502,132 @@ fn reference_change_recounts_moved_upstreams_without_rereading_status() {
     );
     // A second identical change reuses the counted pair: the same
     // result, still without re-reading either status.
-    let updated = read(updated);
+    let updated = read_moved_refs(updated);
     assert_eq!(
         status_of(&updated, "refs/heads/main"),
         status_of(&before, "refs/heads/main")
     );
     assert_eq!(status_of(&updated, "refs/heads/feature"), feature);
+}
+
+/// Reads what a change of shared refs alone calls for.
+fn read_moved_refs(snapshot: Snapshot) -> Snapshot {
+    read_local_with_plan(
+        ProjectId::new(),
+        snapshot,
+        git_watch::Change {
+            references: true,
+            ..Default::default()
+        },
+        CancellationToken::default(),
+        None,
+        &HashMap::new(),
+    )
+    .unwrap()
+    .0
+}
+
+/// As every worktree is whose pull request merged and whose branch the
+/// remote then deleted: a commit anywhere must not read all of them again.
+#[test]
+fn reference_change_does_not_reread_a_worktree_whose_upstream_is_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (snapshot, seed, work, feature_worktree) = two_worktree_clone(root);
+    let before = status_of(&snapshot, "refs/heads/feature");
+    let origin = root.join("origin.git");
+    git(&origin, &["update-ref", "-d", "refs/heads/feature"]);
+    git(&work, &["fetch", "--prune", "origin"]);
+    // An edit that only a status would report.
+    fs::write(feature_worktree.join("tracked.txt"), "dirty\n").unwrap();
+    let gone = TrackingState::Unknown {
+        upstream: Some("origin/feature".into()),
+    };
+    let actual = RepositoryService::system("git")
+        .status_with_untracked(&feature_worktree, false, &CancellationToken::default())
+        .unwrap();
+    assert_eq!(actual.tracking, gone, "what a status says of it");
+
+    let mut updated = read_moved_refs(snapshot);
+    for _ in 0..2 {
+        let feature = status_of(&updated, "refs/heads/feature");
+        assert_eq!(feature.tracking, gone);
+        assert_eq!(feature.dirty, before.dirty, "no status ran");
+        updated = read_moved_refs(updated);
+    }
+
+    // The branch is pushed again with one commit more.
+    git(&seed, &["checkout", "feature"]);
+    git(&seed, &["commit", "--allow-empty", "-m", "advance feature"]);
+    git(&seed, &["push", origin.to_str().unwrap(), "feature"]);
+    git(&work, &["fetch", "origin"]);
+    let feature = status_of(&read_moved_refs(updated), "refs/heads/feature");
+    assert_eq!(
+        feature.tracking,
+        TrackingState::Compared {
+            upstream: "origin/feature".into(),
+            ahead: 0,
+            behind: 1,
+        }
+    );
+    assert_eq!(feature.dirty, before.dirty, "no status ran");
+}
+
+/// A branch can follow a local one, a name that stands for another ref, as
+/// after a remote renamed its default branch, or a ref with no remote in its
+/// name. The listing covers all of these, but no tags.
+#[test]
+fn reference_change_recounts_against_every_upstream_the_refs_tell_of() {
+    let service = RepositoryService::system("git");
+    for (remote, merge, moves, takes_status) in [
+        (".", "refs/heads/main", "refs/heads/main", false),
+        (
+            "origin",
+            "refs/heads/renamed",
+            "refs/remotes/origin/main",
+            false,
+        ),
+        (".", "refs/remotes/plain", "refs/remotes/plain", false),
+        (".", "refs/tags/moving", "refs/tags/moving", true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let (mut snapshot, _seed, work, feature_worktree) = two_worktree_clone(root);
+        git(
+            &work,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/renamed",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git(&work, &["update-ref", "refs/remotes/plain", "main"]);
+        git(&work, &["update-ref", "refs/tags/moving", "main"]);
+        git(&work, &["config", "branch.feature.remote", remote]);
+        git(&work, &["config", "branch.feature.merge", merge]);
+        let status = || {
+            service
+                .status_with_untracked(&feature_worktree, false, &CancellationToken::default())
+                .unwrap()
+        };
+        let before = status();
+        for (record, status) in &mut snapshot.worktrees {
+            if record.branch.as_deref() == Some("refs/heads/feature") {
+                *status = Some(before.clone());
+            }
+        }
+        git(&work, &["commit", "--allow-empty", "-m", "advance main"]);
+        git(&work, &["update-ref", moves, "main"]);
+        fs::write(feature_worktree.join("tracked.txt"), "dirty\n").unwrap();
+        let actual = status();
+        assert_ne!(actual.tracking, before.tracking, "{merge}");
+        assert_ne!(actual.dirty, before.dirty);
+
+        let feature = status_of(&read_moved_refs(snapshot), "refs/heads/feature");
+        assert_eq!(feature.tracking, actual.tracking, "{merge}");
+        let expected = if takes_status { &actual } else { &before };
+        assert_eq!(feature.dirty, expected.dirty, "{merge}");
+    }
 }
 
 #[test]
