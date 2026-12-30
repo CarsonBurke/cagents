@@ -158,6 +158,22 @@ fn own_parent(home: &Path, name: &str) -> io::Result<bool> {
     }
 }
 
+/// Removes `link` if it is the one an account gets to `source`, and there is
+/// nothing there any more. The next repair after `source` is back makes it
+/// again.
+pub(crate) fn remove_dead_link(link: &Path, source: &Path) -> io::Result<()> {
+    let absent = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    if !fs::read_link(link).is_ok_and(|target| target == source)
+        || !fs::metadata(link).is_err_and(|error| absent(&error))
+    {
+        return Ok(());
+    }
+    match fs::remove_file(link) {
+        Err(error) if !absent(&error) => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// Links each skill in `source` into `home`'s own skills folder `name`, where
 /// that holds nothing but such links and hidden entries.
 ///
@@ -165,21 +181,31 @@ fn own_parent(home: &Path, name: &str) -> io::Result<bool> {
 /// ones it brings in `.system`, and Finder leaves a `.DS_Store` in a folder it
 /// showed. Neither is a choice of the reader's, so the folder stays and gets
 /// theirs one by one. One with anything else in it is the account's own.
+///
+/// A link to a skill that has since been removed or renamed goes again.
 pub(crate) fn link_each_skill(source: &Path, home: &Path, name: &str) -> io::Result<()> {
     let destination = home.join(name);
-    if !fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.is_dir())
-        || !source.is_dir()
-    {
+    if !fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.is_dir()) {
         return Ok(());
     }
+    let mut links = Vec::new();
     let hidden = |name: &std::ffi::OsStr| name.as_encoded_bytes().starts_with(b".");
     for entry in fs::read_dir(&destination)? {
         let entry = entry?;
-        if !hidden(&entry.file_name())
-            && fs::read_link(entry.path()).ok() != Some(source.join(entry.file_name()))
-        {
+        if hidden(&entry.file_name()) {
+            continue;
+        }
+        let skill = source.join(entry.file_name());
+        if fs::read_link(entry.path()).ok().as_ref() != Some(&skill) {
             return Ok(());
         }
+        links.push((entry.path(), skill));
+    }
+    for (link, skill) in links {
+        remove_dead_link(&link, &skill)?;
+    }
+    if !source.is_dir() {
+        return Ok(());
     }
     for entry in fs::read_dir(source)? {
         let skill = entry?.file_name();
@@ -442,10 +468,24 @@ mod tests {
         write(&system.join("skills/review/SKILL.md"), "review");
         repair();
         assert_eq!(read("review/SKILL.md"), "review");
+        fs::rename(system.join("skills/review"), system.join("skills/check")).unwrap();
+        repair();
+        assert_eq!(read("check/SKILL.md"), "review");
+        assert!(!exists(&home.join("skills/review")));
+        fs::rename(system.join("skills"), system.join("away")).unwrap();
+        repair();
+        assert!(!exists(&home.join("skills/solve")));
+        assert_eq!(read(".system/x/SKILL.md"), "account");
+        fs::rename(system.join("away"), system.join("skills")).unwrap();
+        repair();
+        assert_eq!(read("solve/SKILL.md"), "solve");
         write(&home.join("skills/own/SKILL.md"), "own");
         write(&system.join("skills/late/SKILL.md"), "late");
+        fs::remove_dir_all(system.join("skills/check")).unwrap();
         repair();
         assert!(!exists(&home.join("skills/late")));
+        // Nothing is removed from a folder that is the account's own either.
+        assert!(exists(&home.join("skills/check")));
     }
 
     #[test]

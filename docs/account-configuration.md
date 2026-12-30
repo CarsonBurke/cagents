@@ -795,12 +795,13 @@ already running gets it when it next starts.
 
 Cagents never replaces a file or folder an account has of its own: to give one
 account different instructions, replace the link in its home with your own file, or
-with an empty file or folder to have none. A link you only delete comes back. To
-share yours again, remove that file. An account with a skill of its own in its
-skills folder doesn't get those of the same folder in the first account; for
-Antigravity that is `config/skills`, and the other skill folders still reach it.
-Accounts on another computer use the files on that computer, and a home you linked
-yourself is left as it is.
+with an empty file or folder to have none. A link you only delete comes back, and
+an empty `skills` folder is filled again; one skill of the account's own in it
+keeps yours out. To share yours again, remove what you put there. An account with a
+skill of its own in its skills folder doesn't get those of the same folder in the
+first account; for Antigravity that is `config/skills`, and the other skill folders
+still reach it. Accounts on another computer use the files on that computer, and a
+home you linked yourself is left as it is.
 
 Antigravity's hooks, plugins, MCP servers, settings and permissions stay separate
 in each account, because they can run commands, hold secrets or allow more. So do

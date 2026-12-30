@@ -443,14 +443,21 @@ fn retire_legacy(root: &Path) -> io::Result<()> {
 
 /// Older homes may have been created before personal skills existed. Adopt the
 /// live directory at launch once it exists, only when the account has no skills
-/// of its own beyond recognized fallback bundles. Never retarget existing links.
+/// of its own beyond recognized fallback bundles. Never retarget existing links,
+/// but drop ours to a skill or folder that is gone, which would keep out the
+/// bundle too. A linked `root` is somebody else's folder, and is left as it is.
 fn share_managed_skills(root: &Path, system: &Path) -> io::Result<()> {
     let system = std::path::absolute(system)?;
     let source = system.join("skills");
     let destination = root.join("skills");
-    if !root.is_dir()
-        || !source.is_dir()
-        || !crate::account::home::is_shareable(&source, root)
+    if !fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(());
+    }
+    if !source.is_dir() {
+        crate::account::home::remove_dead_link(&destination, &source)?;
+        return crate::account::home::link_each_skill(&source, root, "skills");
+    }
+    if !crate::account::home::is_shareable(&source, root)
         || root.canonicalize()? == system.canonicalize()?
     {
         return Ok(());
@@ -698,6 +705,17 @@ fn directory(path: &Path) -> io::Result<()> {
     match std::fs::create_dir(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        // Not a replacement of the person's, which "already exists" stands for.
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && fs::metadata(path)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is a link that leads nowhere", path.display()),
+            ))
+        }
         Err(error) => Err(error),
     }
 }
@@ -1237,6 +1255,65 @@ mod tests {
         }
         assert_eq!(fs::read(root.join("skills/.DS_Store")).unwrap(), b"finder");
         assert!(!installed(&system).exists());
+    }
+
+    #[test]
+    fn an_account_keeps_the_bundle_while_the_readers_skills_are_gone() {
+        for hidden_file in [false, true] {
+            let directory = crate::test_fixture::tempdir().unwrap();
+            let root = directory.path().join("account");
+            let system = directory.path().join("system");
+            fs::create_dir_all(root.join("skills")).unwrap();
+            if hidden_file {
+                fs::write(root.join("skills/.DS_Store"), b"finder").unwrap();
+            }
+            let personal = installed(&system);
+            fs::create_dir_all(personal.parent().unwrap()).unwrap();
+            fs::write(&personal, b"personal").unwrap();
+            let launch = || {
+                share_managed_skills(&root, &system).unwrap();
+                install_at(&root, false).unwrap();
+                fs::read(installed(&root)).unwrap()
+            };
+            assert_eq!(launch(), b"personal");
+            fs::rename(system.join("skills"), system.join("away")).unwrap();
+            assert_eq!(launch(), CONTENT.as_bytes());
+            fs::rename(system.join("away"), system.join("skills")).unwrap();
+            assert_eq!(launch(), b"personal");
+        }
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_is_not_taken_for_a_personal_skill() {
+        for name in ["skills", "skills/cagents"] {
+            let directory = crate::test_fixture::tempdir().unwrap();
+            let root = directory.path().join("root");
+            let link = root.join(name);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(directory.path().join("nowhere"), &link).unwrap();
+            // Any error but `AlreadyExists` is logged as a warning.
+            assert_eq!(
+                install_at(&root, false).unwrap_err().kind(),
+                io::ErrorKind::NotFound,
+                "{name}"
+            );
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        }
+    }
+
+    #[test]
+    fn a_linked_configuration_folder_gets_no_links_to_the_readers_skills() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        let root = directory.path().join("config");
+        let system = directory.path().join("system");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::create_dir_all(system.join("skills/solve")).unwrap();
+        install_at(&elsewhere, false).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
+        share_managed_skills(&root, &system).unwrap();
+        assert!(installed(&elsewhere).is_file());
+        assert!(!elsewhere.join("skills/solve").exists());
     }
 
     #[test]
