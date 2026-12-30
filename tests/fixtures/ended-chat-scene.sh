@@ -121,7 +121,8 @@ nohup "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" relaunch \
 evidence drive wait 'Tidy the docs' --timeout 90 >/dev/null
 sleep 8
 press 'Open channel Tidy the docs' || :
-sleep 4
+# A window says nothing of a chat it can't reach while its attempts go on.
+sleep 70
 shot ended
 [ "${1:-}" != end ] || exit 0
 
