@@ -1478,6 +1478,13 @@ fn user_bubble<'a>(
 }
 
 const MESSAGE_ACTION_PADDING: [f32; 2] = [2.0, 6.0];
+/// How far beneath a message its pill floats.
+const MESSAGE_ACTION_GAP: f32 = 2.0;
+// Beneath an open row's detail, the pill stays within the row's card.
+const _: () = assert!(
+    MESSAGE_ACTION_GAP + 2.0 * MESSAGE_ACTION_PADDING[0] + design::COMPACT_CONTROL_SIZE
+        <= step::DETAIL_FOOT
+);
 /// How far within the pill its first icon is drawn.
 pub(super) const MESSAGE_ACTION_INSET: f32 = MESSAGE_ACTION_PADDING[1]
     + (design::COMPACT_CONTROL_SIZE - design::COMPACT_ICON_SIZE as f32) / 2.0;
@@ -1491,7 +1498,43 @@ pub(super) fn message_actions<'a>(
     place: impl Into<super::hover::Place>,
     pinned: bool,
 ) -> Element<'a, Message> {
-    let floating = widget::container(actions)
+    super::hover::over_under(
+        message,
+        action_pill(actions),
+        pinned,
+        place.into(),
+        MESSAGE_ACTION_GAP,
+    )
+}
+
+/// [`message_actions`] for a row of the timeline, which has no room beneath
+/// it: at the end of its first line, before the chevron of one that
+/// `discloses`.
+fn row_actions<'a>(
+    row: Element<'a, Message>,
+    actions: Element<'a, Message>,
+    discloses: bool,
+    pinned: bool,
+) -> Element<'a, Message> {
+    let end = if discloses {
+        2.0 * step::GAP_S + design::COMPACT_ICON_SIZE as f32
+    } else {
+        step::GAP_S
+    };
+    super::hover::over_pinned(
+        row,
+        widget::container(action_pill(actions))
+            .padding(iced::Padding::from([2.0, end]).left(0.0))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start),
+        pinned,
+    )
+}
+
+fn action_pill(actions: Element<'_, Message>) -> widget::Container<'_, Message, cosmic::Theme> {
+    widget::container(actions)
         .padding(MESSAGE_ACTION_PADDING)
         .class(cosmic::theme::Container::custom(|theme| {
             widget::container::Style {
@@ -1508,8 +1551,7 @@ pub(super) fn message_actions<'a>(
                 },
                 ..Default::default()
             }
-        }));
-    super::hover::over_under(message, floating, pinned, place.into(), 2.0)
+        }))
 }
 
 /// How tall the pinned plan is allowed to grow.
