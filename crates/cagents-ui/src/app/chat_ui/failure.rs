@@ -2422,13 +2422,19 @@ impl Runtime {
     }
 
     fn timeline_notice_mark(&self, incident: &Incident, cleared: bool) -> HeadingMark {
-        let current = match (incident.kind, self.selected_subagent.as_deref()) {
-            (Some(FailureKind::AccountLimit), Some(child)) => {
-                incident.live_limit_children.contains(child)
+        heading_mark(incident.kind, self.notice_holds(incident, cleared), false)
+    }
+
+    /// Whether what a timeline notice says is still so, rather than a record
+    /// of what is over. A subagent's own report says so of its limit.
+    fn notice_holds(&self, incident: &Incident, cleared: bool) -> bool {
+        !cleared
+            && match (incident.kind, self.selected_subagent.as_deref()) {
+                (Some(FailureKind::AccountLimit), Some(child)) => {
+                    incident.live_limit_children.contains(child)
+                }
+                _ => incident.current(),
             }
-            _ => incident.current(),
-        };
-        heading_mark(incident.kind, !cleared && current, false)
     }
 
     /// Whether a timeline notice has anything to disclose beyond the `summary`
@@ -2465,7 +2471,7 @@ impl Runtime {
         let said = design::transcript(summary.clone()).width(Length::Fill);
         let mut words: Vec<Element<'static, Message>> = vec![
             // What is over is a record among the others.
-            if line == Line::Incident && (cleared || !incident.current()) {
+            if line == Line::Incident && !self.notice_holds(incident, cleared) {
                 said.class(cosmic::theme::Text::Custom(design::muted_text))
             } else {
                 said

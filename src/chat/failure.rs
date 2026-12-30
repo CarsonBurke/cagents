@@ -91,8 +91,8 @@ pub enum FailureKind {
     Capacity,
     Connection,
     Interrupted,
-    /// The provider's service turned the request itself down, such as for
-    /// what it holds.
+    /// The provider's service turned the request itself down, usually without
+    /// saying why.
     Blocked,
     /// The system stopped the provider because memory ran out.
     OutOfMemory,
@@ -1093,7 +1093,9 @@ impl<'a> Failure<'a> {
                 format!("{name} request was interrupted"),
                 "Check what was done before you continue.",
             ),
-            (FailureKind::Blocked, _) => (format!("{name}'s request was blocked"), ""),
+            // Rewording isn't known to help: the same request has gone
+            // through later, and the service gives no reason.
+            (FailureKind::Blocked, _) => (format!("{name}'s service refused to answer"), ""),
             (FailureKind::OutOfMemory, _) => (
                 format!("{program} stopped because the computer ran out of memory"),
                 "Free up some memory, then send a message to go on.",
@@ -3014,12 +3016,12 @@ mod tests {
             (
                 Provider::Codex,
                 "stream disconnected before completion: Request blocked.",
-                "Codex's request was blocked",
+                "Codex's service refused to answer",
             ),
             (
                 Provider::Claude,
                 "API Error: 400 Your request was blocked by our safety systems.",
-                "Claude's request was blocked",
+                "Claude's service refused to answer",
             ),
         ] {
             let failure = Failure::parse(provider, said).unwrap();

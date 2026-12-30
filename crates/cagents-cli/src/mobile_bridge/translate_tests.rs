@@ -301,25 +301,53 @@ fn a_codex_failure_is_told_without_the_code_above_its_words() {
 
 /// The item gives way to the error on the phone, which knows it by its words.
 #[test]
-fn a_blocked_request_reads_on_the_phone_as_on_the_desktop() {
+fn a_providers_error_is_named_on_the_phone_as_on_the_desktop() {
     use cagents::agent::Provider;
-    let words = "stream disconnected before completion: Request blocked.";
-    let mut said = text("failed", words);
-    assert!(chat::failure::mark_provider_error(
-        Provider::Codex,
-        &mut said
-    ));
-    let mut failed = snapshot(vec![said]);
-    failed.error = Some(words.into());
-    let update = Mirror::new(Provider::Codex, place(), true)
-        .update("s", &failed, true)
-        .unwrap();
-    let blocked = "Codex's request was blocked.";
-    assert_eq!(update.state.error.as_deref(), Some(blocked));
-    let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
-        panic!("a report")
+    let said = |provider, words: &str, error: &str| {
+        let mut item = text("failed", words);
+        assert!(chat::failure::mark_provider_error(provider, &mut item));
+        let mut failed = snapshot(vec![item]);
+        failed.error = Some(error.into());
+        let update = Mirror::new(provider, place(), true)
+            .update("s", &failed, true)
+            .unwrap();
+        let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
+            panic!("a report")
+        };
+        (update.state.error.unwrap(), body.clone())
     };
-    assert_eq!(body, blocked);
+    for (provider, words, shown) in [
+        (
+            Provider::Codex,
+            "stream disconnected before completion: Request blocked.",
+            "Codex's service refused to answer.",
+        ),
+        (
+            Provider::Codex,
+            "Unhandled frame 0x1f in decoder",
+            "Codex stopped with an error: Unhandled frame 0x1f in decoder",
+        ),
+        (
+            Provider::Omp,
+            "Unhandled frame 0x1f in decoder",
+            "Oh My Pi stopped with an error: Unhandled frame 0x1f in decoder",
+        ),
+        (
+            Provider::Claude,
+            "The model declined this one.",
+            "The model declined this one.",
+        ),
+    ] {
+        let both = (shown.to_owned(), shown.to_owned());
+        assert_eq!(said(provider, words, words), both);
+    }
+    // One about something else keeps its own words.
+    let (error, _) = said(
+        Provider::Codex,
+        "Unhandled frame",
+        "Couldn't rename the chat",
+    );
+    assert_eq!(error, "Couldn't rename the chat");
 }
 
 #[test]

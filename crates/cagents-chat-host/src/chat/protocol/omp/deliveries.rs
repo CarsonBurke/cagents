@@ -757,6 +757,10 @@ mod tests {
         assert!(crate::chat::is_retry_notice(&second));
         assert_eq!(first.id, second.id);
         assert_ne!(first.id, later.id);
+        // Stopping the wait leaves nothing else to say what it was for.
+        let stopped = json!({"type":"auto_retry_end","success":false,"attempt":1,
+            "finalError":"Retry cancelled"});
+        assert!(adapter.receive(stopped).unwrap().events.is_empty());
         // Its last attempt failed: the reply's own failure says why.
         let ended = |success: bool| json!({"type":"auto_retry_end","success":success,"attempt":1});
         assert_eq!(

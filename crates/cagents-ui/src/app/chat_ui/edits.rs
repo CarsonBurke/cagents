@@ -33,13 +33,9 @@ pub(super) fn card_control(turn: &str, item: &str, change: usize) -> String {
     format!("edit-card.{turn}.{item}.{change}")
 }
 
-/// What stands over an exchange's cards.
-fn changed_files(count: usize) -> String {
-    if count == 1 {
-        "1 changed file".to_owned()
-    } else {
-        format!("{count} changed files")
-    }
+/// What stands over an exchange's cards. One card says it all itself.
+fn changed_files(count: usize) -> Option<String> {
+    (count > 1).then(|| format!("{count} changed files"))
 }
 
 /// The name of the control that shows the rest of the cards of the
@@ -459,8 +455,10 @@ impl Runtime {
             })
             .sum();
         let controls = usize::from(shown < tallies.len() || unfolded);
-        let rows = shown + controls;
-        cards + (1 + controls) as f32 * view::timeline_row() + rows as f32 * step::GAP_S
+        let lines = controls + usize::from(changed_files(tallies.len()).is_some());
+        cards
+            + lines as f32 * view::timeline_row()
+            + (shown + lines).saturating_sub(1) as f32 * step::GAP_S
     }
 
     /// `turn`'s cards: one for each file its edits changed, in the order it
@@ -561,9 +559,14 @@ impl Runtime {
             more,
             unfolded,
         } = self.turn_edits(turn);
-        let heading = design::caption(changed_files(files.len() + more))
-            .class(cosmic::theme::Text::Custom(design::muted_text));
-        let mut cards: Vec<Element<'static, Message>> = vec![heading.into()];
+        let mut cards: Vec<Element<'static, Message>> = changed_files(files.len() + more)
+            .map(|heading| {
+                design::caption(heading)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into()
+            })
+            .into_iter()
+            .collect();
         cards.extend(files.into_iter().map(
             |Card {
                  file,
@@ -798,8 +801,8 @@ mod tests {
 
     #[test]
     fn the_cards_are_headed_by_how_many_files_changed() {
-        assert_eq!(super::changed_files(1), "1 changed file");
-        assert_eq!(super::changed_files(20), "20 changed files");
+        assert_eq!(super::changed_files(1), None);
+        assert_eq!(super::changed_files(20).unwrap(), "20 changed files");
     }
 
     #[test]

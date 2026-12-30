@@ -474,6 +474,23 @@ fn blocked_text(provider: Provider, message: &str) -> Option<String> {
         .map(|failure| format!("{}.", failure.summary))
 }
 
+/// What the phone says of an error a provider reported whose own words don't
+/// say what happened, as the desktop does. The phone has no details to open,
+/// so words nobody here knows follow. Claude Code writes its errors for its
+/// reader.
+fn named_failure(provider: Provider, words: &str) -> Option<String> {
+    blocked_text(provider, words).or_else(|| {
+        (provider != Provider::Claude && chat::failure::Failure::parse(provider, words).is_none())
+            .then(|| {
+                format!(
+                    "{} stopped with an error: {}",
+                    provider.label(),
+                    chat::failure::reported_text(words).trim()
+                )
+            })
+    })
+}
+
 /// A Codex failure in its own words, without the code its adapter may put
 /// above them.
 fn codex_words(message: &str) -> &str {
@@ -1329,7 +1346,19 @@ impl Mirror {
         let mut state = conversation_state(snapshot);
         let error = snapshot.error.as_deref();
         if let Some(message) = error {
-            state.error = Some(failure_text(self.provider, message).into_owned());
+            // The provider's own error, where the conversation has it as one:
+            // cagents' reports of anything else name what they are about.
+            let words = chat::failure::reported_text(message).trim();
+            let provider_said = snapshot.items.iter().rev().any(|item| {
+                chat::failure::provider_error_text(self.provider, item)
+                    .is_some_and(|said| chat::failure::reported_text(said).trim() == words)
+            });
+            state.error = Some(
+                provider_said
+                    .then(|| named_failure(self.provider, message))
+                    .flatten()
+                    .unwrap_or_else(|| failure_text(self.provider, message).into_owned()),
+            );
         }
         let held_end = self.ended;
         self.ended = snapshot.finished_at.map(|at| match self.ended {
@@ -1398,11 +1427,11 @@ impl Mirror {
                     *body = words.to_owned();
                 }
             }
-            if let Some(blocked) = chat::failure::provider_error_text(self.provider, source)
-                .and_then(|words| blocked_text(self.provider, words))
+            if let Some(named) = chat::failure::provider_error_text(self.provider, source)
+                .and_then(|words| named_failure(self.provider, words))
                 && let api::ItemBody::Delivery { body, .. } = &mut current.body
             {
-                *body = blocked;
+                *body = named;
             }
             match held {
                 Some((_, held)) if !reset => {

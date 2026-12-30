@@ -225,7 +225,8 @@ impl Runtime {
                 .any(|incident| self.ends_with(incident))
     }
 
-    /// When the reply stopped and what to do: `advice` is the failure's own.
+    /// When the reply stopped, whether what it had done is kept, and what to
+    /// do: `advice` is the failure's own.
     pub(super) fn failed_reply_text(&self, failed: FailedReply, advice: &str) -> Option<String> {
         let stopped = self
             .finished_stamp
@@ -240,11 +241,13 @@ impl Runtime {
         } else {
             "Write what to do next to continue."
         };
-        match stopped {
-            Some(stopped) if next.is_empty() => Some(stopped),
-            Some(stopped) => Some(format!("{stopped} {next}")),
-            None => (!next.is_empty()).then(|| next.to_owned()),
-        }
+        let sentences: Vec<&str> = stopped
+            .as_deref()
+            .into_iter()
+            .chain(failed.worked.then_some("Its work so far is kept."))
+            .chain((!next.is_empty()).then_some(next))
+            .collect();
+        (!sentences.is_empty()).then(|| sentences.join(" "))
     }
 
     /// Whether Try again is offered: never where it would set aside a draft.
@@ -785,6 +788,11 @@ mod tests {
                 "{said}"
             );
             assert!(said.contains("Stopped "), "{said}");
+            assert_eq!(
+                said.contains("Its work so far is kept."),
+                asks == CONTINUE,
+                "{said}"
+            );
             drop(app.handle_chat_ui(Action::TryAgain(target)));
             drop(app.handle_chat_ui(Action::TryAgain(target)));
             assert_eq!(sent(&app, card), [asks]);
@@ -833,6 +841,7 @@ mod tests {
             let shown = visible_text(&app, card).join("\n");
             assert_eq!(shown.matches(heading).count(), 1, "{shown}");
             assert!(!shown.contains(said), "{shown}");
+            assert!(shown.contains("Its work so far is kept."), "{shown}");
             let key = chat_runtime(&app, card).failure_ui.incidents[0].key.clone();
             drop(app.handle_chat_ui(Action::ToggleFailure(target, key.clone())));
             let details = chat_runtime(&app, card).failure_details(&key).unwrap();
@@ -853,7 +862,11 @@ mod tests {
             });
             assert!(offers(&app, card), "{provider:?}");
             let said = visible_text(&app, card).join("\n");
-            assert_eq!(said.matches("request was blocked").count(), 1, "{said}");
+            assert_eq!(
+                said.matches("service refused to answer").count(),
+                1,
+                "{said}"
+            );
             drop(app.handle_chat_ui(Action::TryAgain(target)));
             assert_eq!(sent(&app, card), [CONTINUE]);
         }
@@ -887,7 +900,11 @@ mod tests {
             });
             assert!(offers(&app, card), "{provider:?}");
             let said = visible_text(&app, card).join("\n");
-            assert_eq!(said.matches("request was blocked").count(), 1, "{said}");
+            assert_eq!(
+                said.matches("service refused to answer").count(),
+                1,
+                "{said}"
+            );
             publish(&mut app, target, &handle, |snapshot| {
                 // The oldest loaded row makes room.
                 snapshot.items.remove(0);
@@ -896,7 +913,11 @@ mod tests {
                 snapshot.error = None;
             });
             let said = visible_text(&app, card).join("\n");
-            assert_eq!(said.matches("request was blocked").count(), 1, "{said}");
+            assert_eq!(
+                said.matches("service refused to answer").count(),
+                1,
+                "{said}"
+            );
             assert_eq!(chat_runtime(&app, card).failure_ui.incidents.len(), 1);
         }
     }
@@ -925,7 +946,11 @@ mod tests {
         assert!(!incident.current());
         assert!(!runtime.failure_notice(incident, None).1, "a line");
         let said = visible_text(&app, card).join("\n");
-        assert_eq!(said.matches("request was blocked").count(), 1, "{said}");
+        assert_eq!(
+            said.matches("service refused to answer").count(),
+            1,
+            "{said}"
+        );
         assert!(!said.contains("Stopped "), "{said}");
     }
 

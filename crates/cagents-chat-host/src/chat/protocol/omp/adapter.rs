@@ -1510,8 +1510,13 @@ impl Adapter for Omp {
                     text(&frame, "errorMessage").trim(),
                 )));
             }
-            // What the reply failed on says why, once.
-            "auto_retry_end" if frame["success"] == false && self.retries > 0 => {
+            // What the reply failed on says why, once. Where the person stopped
+            // the wait instead, only the row says what it waited for.
+            "auto_retry_end"
+                if frame["success"] == false
+                    && frame["finalError"] != "Retry cancelled"
+                    && self.retries > 0 =>
+            {
                 step.events.push(Event::ItemsRemoved {
                     ids: vec![self.retry_row()],
                 });
