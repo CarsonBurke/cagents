@@ -790,7 +790,7 @@ fn a_message_goes_again_after_the_mode_chosen_meanwhile() {
             snapshot.permission_mode = Some("default".into());
         });
         chat.say("Go on");
-        let key = chat.going()[0].1.clone();
+        let key = chat.going()[0].1;
         chat.service_goes(fate, true);
         let target = chat.target();
         chat.update(Action::PermissionMode(target, "plan".into(), false));
