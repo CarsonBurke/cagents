@@ -875,13 +875,9 @@ fn a_session_with_a_cold_cache_says_so_only_where_it_matters() {
     let mut asking = untold.clone();
     asking.session.state = ActivityState::Approval;
     asking.request = Some(
-        serde_json::from_value(json!({
-            "kind": "Approval",
-            "summary": "Run cargo test?",
-            "asked_at_ms": 3 * HOUR,
-        }))
-        .unwrap(),
+        serde_json::from_value(json!({"kind": "Approval", "summary": "Run cargo test?"})).unwrap(),
     );
+    asking.request.as_mut().unwrap().asked_at_ms = Some(3 * HOUR);
     quiet(&asking, 4 * HOUR - 1);
     assert!(row(&asking, 4 * HOUR).contains("; cache cold (131k tokens); "));
     // Nor does one asked before its latest activity count from the request.
