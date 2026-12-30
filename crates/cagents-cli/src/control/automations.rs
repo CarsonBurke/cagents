@@ -3105,6 +3105,7 @@ mod tests {
                 ..Default::default()
             },
             diagnostic: None,
+            last_bytes: None,
         };
         assert_eq!(
             detail_human(&test_detail(base.clone(), Some(truncated_result)), 600_000),
