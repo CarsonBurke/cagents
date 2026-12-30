@@ -10648,7 +10648,7 @@ fn a_row_checks_the_folder_even_when_its_page_is_open() {
         let mut again = other.clone();
         again.revision += 1;
         again.definition.prompt = "Do yet something else".into();
-        let before = std::mem::replace(&mut state.selected, Some(again.clone()));
+        let before = state.selected.replace(again.clone());
         let read = sent(state.update(Action::Bot {
             id: bot.id,
             revision: again.revision,
