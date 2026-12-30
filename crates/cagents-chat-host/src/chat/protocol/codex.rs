@@ -820,6 +820,7 @@ fn create_inner(
             ahead: None,
             given: Vec::new(),
             next_mode_told: None,
+            access_told: None,
             left_told: String::new(),
             unarchives: false,
             awaited_mode: None,
@@ -1809,6 +1810,8 @@ struct Codex {
     given: Vec<mode_ahead::Given>,
     /// What [`Event::NextPermissionMode`] last said.
     next_mode_told: Option<String>,
+    /// What the reader was last told about work still holding a grant.
+    access_told: Option<chat::permission_mode::GrantedAccess>,
     /// What [`Event::LeftToDo`] last said, here or in the process before.
     left_told: String,
     /// Whether this is a fork that the process which made it can have left

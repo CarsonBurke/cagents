@@ -4,6 +4,25 @@
 use crate::agent::Provider;
 use crate::agent_execution::permission::codex_launch;
 
+/// Which work still has a grant beyond the permissions selected for new work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GrantHolder {
+    Turn,
+    Subagents,
+    Both,
+}
+
+/// An earlier grant can outlast a change of mode or the parent turn.
+/// This is only for display. It never authorizes an action.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GrantedAccess {
+    pub holder: GrantHolder,
+    /// The parent's mode while a turn is due, without anyone's extra grants.
+    pub turn_mode: Option<String>,
+    /// A read-only turn can already have its workspace file changes approved.
+    pub workspace_edits: bool,
+}
+
 /// The mode that has the agent explore and plan before it changes anything.
 pub const PLAN: &str = "plan";
 
@@ -175,14 +194,16 @@ pub const UNTIL_TURN_ENDS: &str = "In force until this turn ends";
 /// from the moment workspace write is chosen, but not its commands. Where no
 /// mode stands for what runs, it or a subagent can have been given access that it
 /// keeps.
-pub fn turn_keeps(provider: Provider, now: Option<&str>, next: &str) -> Option<String> {
+pub fn turn_keeps(
+    provider: Provider,
+    now: Option<&str>,
+    next: &str,
+    access: Option<&GrantedAccess>,
+) -> Option<String> {
     let asks = !now.is_some_and(|now| never_asks(provider, now));
     if asks && skips_approvals(next) {
         return None;
     }
-    let Some(now) = now else {
-        return Some("Work already given access keeps it until it ends.".into());
-    };
     let writes = provider == Provider::Codex
         && matches!(
             codex_launch(spec_mode(provider, next)),
@@ -191,6 +212,29 @@ pub fn turn_keeps(provider: Provider, now: Option<&str>, next: &str) -> Option<S
                 Some("workspace-write")
             )
         );
+    if let Some(grant) = access {
+        const CHILD: &str = "A subagent keeps its earlier access until it finishes.";
+        let edits = writes && grant.workspace_edits;
+        let mut kept = match grant.holder {
+            GrantHolder::Turn => "This turn keeps the access it was given until it ends.".into(),
+            GrantHolder::Both => {
+                "This turn and a subagent each keep their earlier access until they finish.".into()
+            }
+            GrantHolder::Subagents => match grant.turn_mode.as_deref() {
+                Some(mode) if mode != next && !edits => {
+                    format!("This turn keeps {}. {CHILD}", label(provider, mode))
+                }
+                _ => CHILD.into(),
+            },
+        };
+        if edits {
+            kept.push_str(" Files in this chat’s folder can change now.");
+        }
+        return Some(kept);
+    }
+    let Some(now) = now else {
+        return Some("Work already given access keeps it until it ends.".into());
+    };
     Some(if asks && writes && codex_reads_only(now) {
         "Files can change now. Commands still ask until this turn ends.".into()
     } else {
@@ -554,7 +598,7 @@ mod tests {
     /// something to say.
     #[test]
     fn a_turn_that_asks_goes_on_as_yolo_once_that_is_chosen() {
-        let keeps = |now, next| turn_keeps(Provider::Codex, now, next);
+        let keeps = |now, next| turn_keeps(Provider::Codex, now, next, None);
         assert_eq!(keeps(Some("untrusted/read-only"), "yolo"), None);
         assert_eq!(keeps(None, "yolo"), None);
         assert_eq!(
@@ -585,6 +629,40 @@ mod tests {
             keeps(Some("yolo"), "readOnly").as_deref(),
             Some("This turn keeps YOLO.")
         );
+    }
+
+    #[test]
+    fn workspace_edits_are_explained_only_with_a_current_grant_and_matching_selection() {
+        let keeps = |mode, edits| {
+            turn_keeps(
+                Provider::Codex,
+                None,
+                mode,
+                Some(&GrantedAccess {
+                    holder: GrantHolder::Subagents,
+                    turn_mode: Some("readOnly".into()),
+                    workspace_edits: edits,
+                }),
+            )
+        };
+        let reason = "A subagent keeps its earlier access until it finishes.";
+        assert_eq!(keeps("readOnly", true).as_deref(), Some(reason));
+        for (mode, edits) in [
+            ("untrusted/workspace-write", true),
+            ("workspaceWrite", false),
+        ] {
+            assert_eq!(
+                keeps(mode, edits),
+                Some(format!("This turn keeps Read only. {reason}"))
+            );
+        }
+        assert_eq!(
+            keeps("workspaceWrite", true),
+            Some(format!(
+                "{reason} Files in this chat’s folder can change now."
+            ))
+        );
+        assert_eq!(keeps("yolo", true), None);
     }
 
     /// Claude Code's read-only mode reads as Codex's does, and never asks.

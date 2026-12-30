@@ -2821,11 +2821,17 @@ impl Runtime {
         if snapshot.permission_mode.as_deref() == Some(next) {
             return None;
         }
+        // A new local choice or outgoing message doesn't revoke the
+        // existing grant, even while the provider is taking that choice.
+        if snapshot.granted_access.is_some()
+            && (snapshot.busy || snapshot.waiting_on_subagent_access())
+        {
+            return Some(next);
+        }
         if !snapshot.busy {
-            // A subagent can outlast the turn with more access than the mode.
-            return (snapshot.permission_mode.is_none()
-                && snapshot.next_permission_mode.as_deref() == Some(next)
-                && snapshot.a_subagent_runs())
+            // With an older host, wait for the reported choice and child.
+            return (snapshot.next_permission_mode.as_deref() == Some(next)
+                && snapshot.waiting_on_subagent_access())
             .then_some(next);
         }
         // A turn that a message sent after the choice begins has it already.
@@ -2844,12 +2850,21 @@ impl Runtime {
             self.session.launch.provider,
             self.snapshot.permission_mode.as_deref(),
             self.permission_mode_from_next_turn()?,
+            self.snapshot.granted_access.as_ref(),
         )
     }
 
     /// Whether the turn under way can be stopped to have the mode chosen at once.
     pub(super) fn stop_brings_mode(&self) -> bool {
-        self.snapshot.busy && self.turn_keeps_mode().is_some()
+        let snapshot = &self.snapshot;
+        // A busy turn can be newer than a subagent's grant. An older host
+        // cannot tell us whose grant it is, so don't promise to end it.
+        snapshot.busy
+            && snapshot.granted_access.as_ref().map_or_else(
+                || snapshot.permission_mode.is_some(),
+                |access| access.holder == chat::permission_mode::GrantHolder::Turn,
+            )
+            && self.turn_keeps_mode().is_some()
     }
 
     /// The reader's own message this window draws in the transcript ahead of

@@ -115,6 +115,42 @@ impl Codex {
         })
     }
 
+    /// Tell where the mode falls short even when a reconnect hasn't listed
+    /// the subagents yet. A later busy turn need not own an earlier grant.
+    pub(super) fn granted_access(&self) -> Option<chat::permission_mode::GrantedAccess> {
+        use chat::permission_mode::{GrantHolder, GrantedAccess};
+
+        if self.given.is_empty() {
+            return None;
+        }
+        let thread = self.thread.as_ref()?;
+        let parent = |given: &Given| &given.thread == thread;
+        let holder = if self.given.iter().all(parent) {
+            GrantHolder::Turn
+        } else if self.given.iter().any(parent) {
+            GrantHolder::Both
+        } else {
+            GrantHolder::Subagents
+        };
+        let workspace_edits = self.ahead.as_ref().is_some_and(|ahead| {
+            ahead.taken
+                && ahead
+                    .answers
+                    .as_deref()
+                    .and_then(permission_settings)
+                    .is_some_and(|settings| self.allows_workspace_edits(ahead, settings))
+        });
+        let turn_mode = self
+            .mode_of_turn()
+            .filter(|_| self.turn_is_due() && self.unconfirmed.is_none())
+            .map(str::to_owned);
+        Some(GrantedAccess {
+            holder,
+            turn_mode,
+            workspace_edits,
+        })
+    }
+
     /// The turns with more than their mode, for the next process.
     pub(super) fn given_left(&self) -> Option<Value> {
         (!self.given.is_empty()).then(|| {
@@ -433,6 +469,19 @@ impl Codex {
         })
     }
 
+    /// Whether this selection lets the adapter approve changes in the
+    /// chat's folder before the next turn. The path is still checked.
+    fn allows_workspace_edits(&self, ahead: &Ahead, settings: (&str, &str)) -> bool {
+        matches!(
+            settings,
+            ("on-request" | "on-failure" | "never", "workspaceWrite")
+        ) && self.mode_tells_all()
+            && ahead
+                .of_turn
+                .as_deref()
+                .is_some_and(chat::permission_mode::codex_reads_only)
+    }
+
     /// The answer `chosen` gives to `request`, where that is known.
     fn allowed_in(&self, chosen: &str, request: &PendingRequest, ahead: &Ahead) -> Option<String> {
         if request.for_a_person {
@@ -440,14 +489,9 @@ impl Codex {
         }
         let answer = match permission_settings(chosen)? {
             ("never", "dangerFullAccess") => self.full_access_allows(request)?,
-            ("on-request" | "on-failure" | "never", "workspaceWrite")
-                // A turn that can write there itself could swap a folder for a
-                // link between the look and the change.
-                if ahead
-                    .of_turn
-                    .as_deref()
-                    .is_some_and(chat::permission_mode::codex_reads_only) =>
-            {
+            // A turn that can write there itself could swap a folder for a
+            // link between the look and the change.
+            settings if self.allows_workspace_edits(ahead, settings) => {
                 self.workspace_allows(request)?
             }
             _ => return None,
@@ -499,7 +543,6 @@ impl Codex {
         let params = &request.frame["params"];
         if request.frame["method"] != "item/fileChange/requestApproval"
             || !params["grantRoot"].is_null()
-            || !self.mode_tells_all()
         {
             return None;
         }

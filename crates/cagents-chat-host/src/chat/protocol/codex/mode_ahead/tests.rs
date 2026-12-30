@@ -411,6 +411,118 @@ fn a_subagent_being_stopped_is_allowed_nothing() {
 
 const ACCESS: &str = "item/permissions/requestApproval";
 
+#[test]
+fn a_grant_names_its_holder_even_when_the_selected_mode_does_not_change() {
+    use chat::permission_mode::{GrantHolder, GrantedAccess};
+    let extra = |holder, workspace_edits| {
+        Some(GrantedAccess {
+            holder,
+            turn_mode: (holder != GrantHolder::Subagents).then(|| "readOnly".into()),
+            workspace_edits,
+        })
+    };
+    let mut codex = asking();
+    subagent(&mut codex, Some("readOnly"));
+    pick(&mut codex, "yolo");
+    for (holder, params) in [
+        (
+            GrantHolder::Turn,
+            json!({"permissions":{"network":{"enabled":true}}}),
+        ),
+        (
+            GrantHolder::Both,
+            json!({"threadId":"child","turnId":"child-turn","permissions":{"network":{"enabled":true}}}),
+        ),
+    ] {
+        let given = ask(&mut codex, ACCESS, params);
+        assert!(answered(&given).is_some());
+        assert_eq!(codex.access_told, extra(holder, false));
+        assert!(
+            given
+                .events
+                .contains(&Event::GrantedAccess(extra(holder, false)))
+        );
+    }
+    pick(&mut codex, "workspaceWrite");
+    // This narrows the thread's YOLO policy. It cannot take effect in
+    // this turn, even though the turn originally began in read only.
+    assert_eq!(codex.access_told, extra(GrantHolder::Both, false));
+    let folder = tempfile::tempdir().unwrap();
+    codex.cwd = folder.path().to_owned();
+    shown(&change(&mut codex, &folder.path().join("new"), json!({})));
+    let ended = boundary(&mut codex, "turn/completed", TURN);
+    assert!(
+        ended
+            .events
+            .contains(&Event::GrantedAccess(extra(GrantHolder::Subagents, false)))
+    );
+    assert_eq!(codex.access_told, extra(GrantHolder::Subagents, false));
+    let ended = child_boundary(&mut codex, "turn/completed", "child-turn");
+    assert!(ended.events.contains(&Event::GrantedAccess(None)));
+    assert_eq!(codex.access_told, None);
+}
+
+/// A fresh turn can change permissions without affecting a previous child's grant.
+fn working_with_granted_child(mode: &str) -> Codex {
+    let mut codex = working(mode);
+    subagent(&mut codex, Some("readOnly"));
+    codex.take_over_given(&json!([{"threadId":"child","turnId":"child-turn"}]));
+    codex.tell_next_mode(&mut Step::default());
+    codex
+}
+
+#[test]
+fn a_subagents_grant_does_not_hide_a_later_turns_own_permissions() {
+    use chat::permission_mode::GrantHolder;
+    for mode in ["workspaceWrite", "yolo"] {
+        let mut codex = working_with_granted_child(mode);
+        pick(&mut codex, "readOnly");
+        let access = codex.access_told.as_ref().unwrap();
+        assert_eq!(access.holder, GrantHolder::Subagents);
+        assert_eq!(access.turn_mode.as_deref(), Some(mode));
+        assert!(!access.workspace_edits);
+        assert_eq!(told(&codex).1, Some("readOnly"));
+        child_boundary(&mut codex, "turn/completed", "child-turn");
+        assert_eq!(codex.access_told, None);
+        assert_eq!(told(&codex), (Some(mode), Some("readOnly")));
+    }
+}
+
+#[test]
+fn a_later_read_only_turn_can_allow_edits_while_a_subagent_keeps_its_grant() {
+    let mut codex = working_with_granted_child("readOnly");
+    let folder = tempfile::tempdir().unwrap();
+    codex.cwd = folder.path().to_owned();
+    pick(&mut codex, "workspaceWrite");
+    let access = codex.access_told.as_ref().unwrap();
+    assert_eq!(access.turn_mode.as_deref(), Some("readOnly"));
+    assert!(access.workspace_edits);
+    allowed(&change(&mut codex, &folder.path().join("new"), json!({})));
+    shown(&command(&mut codex, json!({})));
+
+    // An unknown profile can require approval even for changes in the folder.
+    let mut codex = working_with_granted_child("readOnly");
+    codex.cwd = folder.path().to_owned();
+    pick(&mut codex, "workspaceWrite");
+    codex.confirmed_policy.config_asked();
+    codex.tell_next_mode(&mut Step::default());
+    assert!(!codex.access_told.as_ref().unwrap().workspace_edits);
+    shown(&change(&mut codex, &folder.path().join("new"), json!({})));
+}
+
+#[test]
+fn extra_access_survives_a_reconnect_before_any_child_is_listed_and_clears_at_exit() {
+    let mut previous = given_access(json!({"threadId":"child","turnId":"child-turn"}));
+    boundary(&mut previous, "turn/completed", TURN);
+    let (mut next, _) = next_process(&previous.left_told, None);
+    assert_eq!(
+        next.access_told.as_ref().map(|grant| grant.holder),
+        Some(chat::permission_mode::GrantHolder::Subagents)
+    );
+    assert!(next.settle_at_exit().contains(&Event::GrantedAccess(None)));
+    assert_eq!(next.access_told, None);
+}
+
 /// `codex` in a turn in which YOLO was picked, and then read only again. Before
 /// that, `asks` was given access.
 fn given_access(asks: Value) -> Codex {
@@ -459,6 +571,9 @@ fn access_given_to_a_subagent_stays_until_its_own_turn_ends() {
     ask(&mut codex, ACCESS, params);
     boundary(&mut codex, "turn/completed", TURN);
     assert_eq!(told(&codex), (Some("yolo"), None));
+    let grant = codex.access_told.as_ref().unwrap();
+    assert_eq!(grant.holder, chat::permission_mode::GrantHolder::Subagents);
+    assert_eq!(grant.turn_mode, None);
     // A mode picked once the turn is over is.
     pick(&mut codex, "readOnly");
     codex.settling = None;
