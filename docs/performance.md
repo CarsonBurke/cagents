@@ -1518,6 +1518,27 @@ over the old one, and an in-place writer is missed only if it keeps the same
 size within one timestamp tick. On any other filesystem the index is read
 again each time.
 
+What an index tracks is held by directory, and a directory that holds the same
+in several worktrees is held once, however deep it is. So a branch that adds a
+file costs the directories on the way to it, not another list of the whole
+checkout. The plan goes down only into directories that are on disk: one that a
+sparse checkout leaves out takes one look, and what is below it none. On fw16,
+optimized, with 150 worktrees of 44,800 files in 5,600 directories, 20 of them
+on disk, that each track one file of their own (before is `d725329819`):
+
+| | Before | After |
+| --- | --- | --- |
+| Heap and stacks once the project is loaded | 542 MiB | 29 MiB |
+| CPU to load it: the daemon, its Git | 20.7 s, 22.9 s | 8.9 s, 15.6 s |
+| CPU after a file is added to one worktree | 1.1 s, 3.3 s | 0.2 s, 0.1 s |
+| CPU after a file is added to another | 0.7 s, 3.8 s | 0.2 s, 0.1 s |
+| Directories watched | 580 | 4,060 |
+
+What Git is spared after a file is added comes from the watches. The worktrees
+had all changed within four minutes, so each was read every 15 s unless the
+budget reached it, and it now reaches all 150. With every directory on disk it
+would reach five of them, before as after.
+
 The daemon's first load on fw16, `dev-runtime`, 3 active worktrees,
 `c82fe6d5c` (before) against `eb04813f3` (after), a build of this change
 before review made it find shared censuses lazily and keep none on a

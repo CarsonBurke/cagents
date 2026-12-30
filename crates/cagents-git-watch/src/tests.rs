@@ -1,10 +1,40 @@
-use super::*;
+use super::{census::Directory, *};
 use cagents::fs_watch::filesystem::magic;
 use notify::event::{DataChange, ModifyKind};
 use std::time::{Duration, Instant};
 
-fn census(files: &[&str]) -> Arc<Census> {
-    Arc::new(Census::new(files.iter().map(|file| file.as_bytes()), false).unwrap())
+fn census(files: &[&str]) -> Census {
+    census_beside([], files)
+}
+
+/// A census of `files`, read while `known` ones are held.
+fn census_beside<'a>(known: impl IntoIterator<Item = &'a Census>, files: &[&str]) -> Census {
+    Census::new(
+        files.iter().map(|file| file.as_bytes()),
+        false,
+        &mut Directories::of(known),
+    )
+}
+
+/// The directories in which `worktree` tracks files, each before those in it.
+fn directories(worktree: &Worktree) -> Vec<PathBuf> {
+    let root = worktree.census.root.as_deref();
+    let mut next = Vec::from_iter(root.map(|root| (worktree.root.clone(), root)));
+    let mut found = Vec::new();
+    while let Some((path, directory)) = next.pop() {
+        let inside = directory.directories();
+        next.extend(inside.map(|(name, inside)| (path.join(name), inside)));
+        found.push(path);
+    }
+    found
+}
+
+/// Whether both censuses are one in memory.
+fn share(first: &Census, second: &Census) -> bool {
+    match (&first.root, &second.root) {
+        (Some(first), Some(second)) => Arc::ptr_eq(first, second),
+        _ => false,
+    }
 }
 
 fn project(root: &Path) -> Project {
@@ -96,7 +126,7 @@ fn acquiring_an_admin_watch_catches_up_worktree_and_operation_discovery() {
     std::fs::create_dir_all(&linked).unwrap();
     project.worktrees.truncate(1);
     project.worktrees[0].interest = Interest::Metadata;
-    project.worktrees[0].census = Arc::default();
+    project.worktrees[0].census = Census::default();
     project.administration =
         LinkedAdministration::read(&project.common_dir, &project.worktrees).unwrap();
 
@@ -420,27 +450,134 @@ fn a_rescan_rereads_a_checkout_whose_settings_changed_during_its_read() {
     assert!(checkout.needs_rescan(&read));
 }
 
+fn listed(census: &Census) -> Vec<String> {
+    let mut files = Vec::new();
+    census.each_file(|file| {
+        files.push(String::from_utf8(file.to_vec()).unwrap());
+        Some(())
+    });
+    files
+}
+
 #[test]
-fn path_sets_hold_sorted_unique_relative_paths() {
-    let census = census(&["src/b.rs", "README.md", "src/a/mod.rs", "src/b.rs"]);
+fn a_census_lists_files_as_the_index_does() {
+    // Compared with a directory's slash: `a-b/` and `a.b` come before `a/`.
+    let files = [
+        "README.md",
+        "a-b/x",
+        "a.b",
+        "a.old/deep/er/x",
+        "a/x",
+        "a/y/z",
+        "a0",
+        "ab/x",
+    ];
+    let mut shuffled = files.to_vec();
+    shuffled.extend(["a/x", "a.b"]);
+    shuffled.reverse();
+    let mut worktree = project(Path::new("/repo")).worktrees.remove(0);
+    worktree.census = census(&shuffled);
+    assert_eq!(listed(&worktree.census), files);
+    assert_eq!(worktree.census.files, files.len());
+
+    let tracks = |path: &str| worktree.tracks(&worktree.root.join(path));
+    for file in files {
+        assert_eq!(tracks(file), Some(Tracked::File), "{file}");
+        for directory in Path::new(file).ancestors().skip(1) {
+            let directory = directory.to_str().unwrap();
+            assert_eq!(tracks(directory), Some(Tracked::Directory), "{directory}");
+        }
+    }
+    for other in ["b", "a.b/x", "a/x/y", "a.old/x", "a/z", "readme.md"] {
+        assert_eq!(tracks(other), None, "{other}");
+    }
+}
+
+#[test]
+fn a_census_of_nothing_has_only_the_root_and_none_has_not_even_that() {
+    let mut worktree = project(Path::new("/repo")).worktrees.remove(0);
+    let root = worktree.root.clone();
+    worktree.census = census(&[]);
+    assert_eq!(worktree.tracks(&root), Some(Tracked::Directory));
+    assert_eq!(directories(&worktree), [root.clone()]);
+    assert!(listed(&worktree.census).is_empty());
+    worktree.census = Census::default();
+    assert_eq!(worktree.tracks(&root), None);
+    assert!(directories(&worktree).is_empty());
+}
+
+#[test]
+fn a_name_in_conflict_is_a_file_and_a_directory() {
+    let mut worktree = project(Path::new("/repo")).worktrees.remove(0);
+    worktree.census = census(&["src", "src/main.rs"]);
+    let root = worktree.root.clone();
+    assert_eq!(listed(&worktree.census), ["src", "src/main.rs"]);
+    assert_eq!(worktree.tracks(&root.join("src")), Some(Tracked::Directory));
     assert_eq!(
-        census.files.iter().collect::<Vec<_>>(),
-        ["README.md", "src/a/mod.rs", "src/b.rs"].map(Path::new)
+        worktree.tracks(&root.join("src/main.rs")),
+        Some(Tracked::File)
     );
+}
+
+#[test]
+fn an_added_file_leaves_every_other_directory_shared() {
+    fn at<'a>(census: &'a Census, path: &str) -> &'a Directory {
+        path.split('/').filter(|name| !name.is_empty()).fold(
+            census.root.as_deref().unwrap(),
+            |directory, name| {
+                let mut inside = directory.directories();
+                inside.find(|(known, _)| *known == name).unwrap().1
+            },
+        )
+    }
+    let files = [
+        "docs/index.md",
+        "src/app/view.rs",
+        "src/kit/row.rs",
+        "src/main.rs",
+    ];
+    let before = census(&files);
+    let mut more = files.to_vec();
+    more.push("src/app/new.rs");
+    let after = census_beside([&before], &more);
+    for (path, shared) in [
+        ("docs", true),
+        ("src/kit", true),
+        ("src/app", false),
+        ("src", false),
+        ("", false),
+    ] {
+        assert_eq!(
+            std::ptr::eq(at(&before, path), at(&after, path)),
+            shared,
+            "{path:?}"
+        );
+    }
+    assert_ne!(before, after);
+
+    // Without the file it is the first census again, also when nothing but
+    // the files tells so.
+    assert!(share(&census_beside([&after, &before], &files), &before));
+    assert_eq!(census(&files), before);
+
+    // Directories alike in all they hold are one within a census too.
+    let twice = census(&["first/src/main.rs", "second/src/main.rs"]);
+    assert!(std::ptr::eq(at(&twice, "first"), at(&twice, "second")));
+}
+
+#[test]
+fn paths_nothing_can_open_do_not_nest_a_census_without_a_bound() {
+    let longest = libc::PATH_MAX as usize;
+    let deep = "a/".repeat(longest / 2 - 1) + "f";
+    let deeper = "b/".repeat(200_000) + "f";
+    let mut worktree = project(Path::new("/repo")).worktrees.remove(0);
+    worktree.census = census(&[&deep, &deeper, "README.md"]);
+    assert_eq!(listed(&worktree.census), ["README.md", &deep]);
     assert_eq!(
-        census.directories.iter().collect::<Vec<_>>(),
-        ["", "src", "src/a"].map(Path::new)
+        worktree.tracks(&worktree.root.join(&deep)),
+        Some(Tracked::File)
     );
-    assert!(census.files.contains(Path::new("src/a/mod.rs")));
-    assert!(!census.files.contains(Path::new("src/a")));
-    assert!(!census.files.contains(Path::new("src/c.rs")));
-    assert!(census.directories.contains(Path::new("")));
-    let empty = Census::new([], false).unwrap();
-    assert!(!empty.files.contains(Path::new("")));
-    assert_eq!(
-        empty.directories.iter().collect::<Vec<_>>(),
-        [Path::new("")]
-    );
+    assert_eq!(worktree.census, census(&[&deep, "README.md"]));
 }
 
 fn git(root: &Path, arguments: &[&str]) -> String {
@@ -877,10 +1014,10 @@ fn plans_share_censuses_and_read_submodules_from_the_index() {
     let plan = read(None, &[]);
     let main = worktree(&plan, &first);
     assert!(
-        Arc::ptr_eq(&main.census, &worktree(&plan, &linked).census),
+        share(&main.census, &worktree(&plan, &linked).census),
         "identical indexes share one census"
     );
-    assert!(!Arc::ptr_eq(&main.census, &worktree(&plan, &other).census));
+    assert!(!share(&main.census, &worktree(&plan, &other).census));
     assert_eq!(
         worktree(&plan, &other).tracks(&other.join("README.md")),
         Some(Tracked::File)
@@ -901,7 +1038,7 @@ fn plans_share_censuses_and_read_submodules_from_the_index() {
 
     // Re-reading a worktree whose paths did not change keeps its census.
     let again = read(Some(&plan), &[main.id]);
-    assert!(Arc::ptr_eq(&worktree(&again, &first).census, &main.census));
+    assert!(share(&worktree(&again, &first).census, &main.census));
 
     // A gitlink is a submodule, whose contents only a periodic check sees.
     let head = git(&first, &["rev-parse", "HEAD"]);
@@ -1046,7 +1183,7 @@ fn replans_use_git_only_for_indexes_with_a_new_census() {
     let again = read(Some(&plan)).unwrap();
     assert!(recording.take().is_empty(), "no index was rewritten");
     for (worktree, old) in again.worktrees.iter().zip(&plan.worktrees) {
-        assert!(Arc::ptr_eq(&worktree.census, &old.census));
+        assert!(share(&worktree.census, &old.census));
     }
 
     // Staging a content edit replaces the index and keeps its census.
@@ -1055,7 +1192,7 @@ fn replans_use_git_only_for_indexes_with_a_new_census() {
     let edited = read(Some(&again)).unwrap();
     assert!(recording.take().is_empty());
     for (now, before) in edited.worktrees.iter().zip(&again.worktrees) {
-        assert!(Arc::ptr_eq(&now.census, &before.census));
+        assert!(share(&now.census, &before.census));
         assert_eq!(now.index != before.index, now.root == other);
     }
 
@@ -1114,6 +1251,33 @@ fn replans_use_git_only_for_indexes_with_a_new_census() {
 }
 
 #[test]
+fn an_edit_beside_directories_of_like_names_is_told_from_the_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path().canonicalize().unwrap();
+    let (common, records) = repository(&directory);
+    let first = directory.join("first");
+    for file in ["src-old/x", "src.old/y/z", "src.txt", "src0"] {
+        std::fs::create_dir_all(first.join(file).parent().unwrap()).unwrap();
+        std::fs::write(first.join(file), "").unwrap();
+    }
+    git(&first, &["add", "."]);
+    let recording = Arc::new(Recording::default());
+    let service = RepositoryService::new("git", recording.clone());
+    let read = reader(&service, magic::EXT4, &common, &records);
+    let before = read(None).unwrap();
+    recording.take();
+
+    std::fs::write(first.join("src.txt"), "edited").unwrap();
+    git(&first, &["add", "src.txt"]);
+    let after = read(Some(&before)).unwrap();
+    assert!(recording.take().is_empty());
+    for (now, old) in after.worktrees.iter().zip(&before.worktrees) {
+        assert!(share(&now.census, &old.census));
+        assert_eq!(now.index != old.index, now.root == first);
+    }
+}
+
+#[test]
 fn indexes_requiring_git_fall_back_to_a_census_read() {
     let directory = tempfile::tempdir().unwrap();
     let directory = directory.path().canonicalize().unwrap();
@@ -1128,7 +1292,7 @@ fn indexes_requiring_git_fall_back_to_a_census_read() {
         let after = read(Some(before)).unwrap();
         assert_eq!(recording.take(), ["ls-files"]);
         for (now, old) in after.worktrees.iter().zip(&before.worktrees) {
-            assert!(Arc::ptr_eq(&now.census, &old.census));
+            assert!(share(&now.census, &old.census));
         }
         after
     };
@@ -1164,7 +1328,7 @@ fn extended_and_sha256_indexes_keep_their_census_unless_conflicted() {
             let after = read(Some(before)).unwrap();
             assert_eq!(recording.take(), git_reads, "{object_format}");
             for (now, old) in after.worktrees.iter().zip(&before.worktrees) {
-                assert!(Arc::ptr_eq(&now.census, &old.census), "{object_format}");
+                assert!(share(&now.census, &old.census), "{object_format}");
             }
             after
         };
@@ -1261,7 +1425,7 @@ fn worktrees_watched_for_metadata_alone_never_read_their_index() {
     assert!(
         cold.worktrees
             .iter()
-            .all(|worktree| worktree.census.directories.iter().next().is_none())
+            .all(|worktree| worktree.census.root.is_none())
     );
     let projects = BTreeMap::from([(id, Arc::new(cold.clone()))]);
     let plan = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
@@ -1303,8 +1467,8 @@ fn a_worktree_the_budget_reaches_only_now_is_read() {
     let mut project = project(directory.path());
     for worktree in &mut project.worktrees {
         worktree.census = census(&["src/main.rs", "docs/index.md"]);
-        for directory in worktree.census.directories.iter() {
-            std::fs::create_dir_all(worktree.absolute(directory)).unwrap();
+        for directory in directories(worktree) {
+            std::fs::create_dir_all(directory).unwrap();
         }
         std::fs::create_dir_all(worktree.git_dir.join("refs")).unwrap();
     }
@@ -1416,8 +1580,8 @@ fn file_watches_go_to_active_then_shown_worktrees_whatever_the_project_order() {
             let mut project = project(&directory.path().join(name));
             for worktree in &mut project.worktrees {
                 worktree.census = census(&["src/main.rs", "docs/index.md"]);
-                for directory in worktree.census.directories.iter() {
-                    std::fs::create_dir_all(worktree.absolute(directory)).unwrap();
+                for directory in directories(worktree) {
+                    std::fs::create_dir_all(directory).unwrap();
                 }
                 std::fs::create_dir_all(worktree.git_dir.join("refs")).unwrap();
             }
@@ -1763,7 +1927,7 @@ fn events_from_external_linked_administration_reach_its_worktree() {
     let linked = &mut project.worktrees[1];
     linked.git_dir = PathBuf::from("/external/linked-admin");
     linked.interest = Interest::Metadata;
-    linked.census = Arc::default();
+    linked.census = Census::default();
     let linked_id = linked.id;
     let event = modified(linked.git_dir.join("locked"));
     let id = project.id;
@@ -1808,8 +1972,8 @@ fn a_spent_budget_still_watches_every_projects_worktree_list() {
             let shared = census(&files.iter().map(String::as_str).collect::<Vec<_>>());
             for worktree in &mut project.worktrees {
                 worktree.census = shared.clone();
-                for directory in worktree.census.directories.iter() {
-                    std::fs::create_dir_all(worktree.absolute(directory)).unwrap();
+                for directory in directories(worktree) {
+                    std::fs::create_dir_all(directory).unwrap();
                 }
                 std::fs::create_dir_all(worktree.git_dir.join("refs")).unwrap();
             }
@@ -1861,7 +2025,7 @@ fn a_spent_budget_still_watches_every_projects_worktree_list() {
             .any(|unwatched| unwatched.contains(&worktree.id))
     };
     for project in projects.values() {
-        let large = project.worktrees[0].census.directories.ends.len() > 2;
+        let large = directories(&project.worktrees[0]).len() > 2;
         for (index, worktree) in project.worktrees.iter().enumerate() {
             if large || index > 0 {
                 assert!(unwatched(worktree), "{:?}", worktree.root);
@@ -2024,7 +2188,7 @@ fn a_checkout_removed_without_git_or_a_reftable_write_is_seen() {
     // Only Git's bookkeeping is watched in it, so nothing of its census
     // claims the event from its parent directory.
     project.worktrees[1].interest = Interest::Metadata;
-    project.worktrees[1].census = Arc::default();
+    project.worktrees[1].census = Census::default();
     let linked = &project.worktrees[1];
     for kind in [
         EventKind::Remove(notify::event::RemoveKind::Folder),
@@ -2063,8 +2227,7 @@ fn oversized_sparse_censuses_bound_filesystem_work_and_owner_storage() {
     let files = (0..DEFAULT_DIRECTORY_BUDGET * 4)
         .map(|index| format!("module{index:06}/file.rs"))
         .collect::<Vec<_>>();
-    project.worktrees[0].census =
-        Arc::new(Census::new(files.iter().map(|s| s.as_bytes()), false).unwrap());
+    project.worktrees[0].census = census(&files.iter().map(String::as_str).collect::<Vec<_>>());
     let root = project.worktrees[0].root.clone();
     std::fs::create_dir_all(root.join(".git/refs")).unwrap();
     std::fs::create_dir_all(root.join(".git/worktrees")).unwrap();
@@ -2096,6 +2259,30 @@ fn oversized_sparse_censuses_bound_filesystem_work_and_owner_storage() {
         registrations.desired[&root.join(".git/worktrees")],
         RecursiveMode::NonRecursive
     );
+}
+
+#[test]
+fn what_a_missing_directory_would_hold_takes_nothing_from_the_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut project = project(directory.path());
+    project.worktrees.truncate(1);
+    // As in a sparse checkout, whose index lists what it leaves out.
+    let files = (0..100)
+        .map(|index| format!("absent/module{index}/file.rs"))
+        .chain(["src/main.rs".to_owned()])
+        .collect::<Vec<_>>();
+    project.worktrees[0].census = census(&files.iter().map(String::as_str).collect::<Vec<_>>());
+    let root = project.worktrees[0].root.clone();
+    for path in [".git/refs", ".git/worktrees", "src"] {
+        std::fs::create_dir_all(root.join(path)).unwrap();
+    }
+    let metadata = project.metadata_paths().len();
+    let projects = BTreeMap::from([(project.id, Arc::new(project))]);
+    // One look at the missing directory and a watch on the other.
+    let registrations = Registrations::within(&projects, metadata + 2);
+    assert!(registrations.desired.contains_key(&root.join("src")));
+    assert!(registrations.content_failures.is_empty());
+    assert!(registrations.unwatched.is_empty());
 }
 
 #[test]
@@ -2155,8 +2342,8 @@ fn nested_checkouts(directory: &Path, count: usize, files: &[&str]) -> Project {
     std::fs::create_dir_all(project.common_dir.join("refs/heads")).unwrap();
     for worktree in &project.worktrees {
         std::fs::create_dir_all(&worktree.git_dir).unwrap();
-        for directory in worktree.census.directories.iter() {
-            std::fs::create_dir_all(worktree.absolute(directory)).unwrap();
+        for directory in directories(worktree) {
+            std::fs::create_dir_all(directory).unwrap();
         }
     }
     project
@@ -2446,7 +2633,7 @@ fn native_watcher_observes_marker_changes_in_metadata_only_checkouts() {
     let mut project = project(directory.path());
     let linked = &mut project.worktrees[1];
     linked.interest = Interest::Metadata;
-    linked.census = Arc::default();
+    linked.census = Census::default();
     for path in [&project.common_dir, &linked.git_dir, &linked.root] {
         std::fs::create_dir_all(path).unwrap();
     }
@@ -2737,7 +2924,7 @@ fn registration_overflow_and_rearm_only_invalidate_affected_watches() {
     let directory = tempfile::tempdir().unwrap();
     let mut project = project(directory.path());
     project.worktrees[1].interest = Interest::Metadata;
-    project.worktrees[1].census = Arc::default();
+    project.worktrees[1].census = Census::default();
     project.worktrees.push(Worktree {
         id: WorktreeId::new(),
         root: directory.path().join("third"),
