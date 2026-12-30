@@ -389,11 +389,11 @@ fn only_an_unedited_reviewer_that_is_on_stays_on_as_it_gets_full_access() {
             builtin::default_at(PERMISSION_REVIEWER, version, target.clone()).unwrap()
         }
     };
-    for version in [1, 2, 3] {
-        assert!(brought(true, &at(version), &at(4), false));
-        assert!(!brought(false, &at(version), &at(4), false));
+    for version in [1, 2, 3, 4] {
+        assert!(brought(true, &at(version), &at(5), false));
+        assert!(!brought(false, &at(version), &at(5), false));
         // The same change as an edit of theirs waits for their yes.
-        assert!(!brought(true, &at(version), &at(4), true));
+        assert!(!brought(true, &at(version), &at(5), true));
     }
     let edited = |version| {
         move |target: &Target| {
@@ -404,8 +404,8 @@ fn only_an_unedited_reviewer_that_is_on_stays_on_as_it_gets_full_access() {
             definition
         }
     };
-    assert!(!brought(true, &edited(2), &at(4), false));
-    assert!(!brought(true, &at(2), &edited(4), false));
+    assert!(!brought(true, &edited(2), &at(5), false));
+    assert!(!brought(true, &at(2), &edited(5), false));
     assert!(!brought(
         true,
         &|target| merged(target, "never/read-only"),
