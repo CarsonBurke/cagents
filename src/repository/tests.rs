@@ -428,6 +428,20 @@ fn parses_worktree_porcelain_and_ignores_future_fields() {
 }
 
 #[test]
+fn worktrees_side_by_side_have_ids_that_hash_apart() {
+    use std::{
+        collections::HashSet,
+        hash::{BuildHasher, RandomState},
+    };
+    let hasher = RandomState::new();
+    let hashes: HashSet<u64> = (0..2_000)
+        .map(|number| PathBuf::from(format!("/work/app/.worktrees/issue-{number}")))
+        .map(|path| hasher.hash_one(stable_worktree_id(&path)))
+        .collect();
+    assert_eq!(hashes.len(), 2_000);
+}
+
+#[test]
 fn rejects_truncated_worktree_porcelain() {
     assert!(matches!(
         parse_worktree_list(b"worktree /repo"),

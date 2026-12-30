@@ -2196,7 +2196,18 @@ fn a_single_lookup_finds_the_nearest_known_or_listed_root() {
             );
         }
         app.refresh_worktree_paths();
+        app.view_topology_revision();
     }
+
+    // The set kept for the shared views is only gone by while it is current.
+    assert!(app.kept_worktree_roots().is_some());
+    *app.sidebar_model.projects[0].worktrees = vec![row("/repo-fix")];
+    let roots = app.lazy_worktree_roots();
+    assert_eq!(
+        roots.resolve(Path::new("/repo-fix/src")),
+        Some(Path::new("/repo-fix"))
+    );
+    assert_eq!(roots.resolve(Path::new("/gone/deep/src")), None);
 }
 
 /// Looking a directory's ancestors up names the worktree and project that
