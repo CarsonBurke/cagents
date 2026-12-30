@@ -40,7 +40,10 @@
 //!   link, and asks first, naming the file it leads to. Skill folders that
 //!   cannot be linked are on a list it reads. Its hooks and plugins run
 //!   commands, its MCP servers can hold secrets, and `settings.json`,
-//!   `config.json` and `projects` hold permissions: none is shared.
+//!   `config.json` and `projects` hold permissions: none is shared. Nor are
+//!   `config/agents`, whose files can bring any of these, and
+//!   `config/global_workflows`, since it is not known that no workflow can
+//!   have commands run without asking.
 //!
 //! A link is only ever created where the system home has the entry and the
 //! managed home does not, and never replaces anything, so the reader can
@@ -69,6 +72,8 @@ mod creation;
 pub use creation::NewHomeCreationReceipt;
 mod shared;
 use shared::link_shared;
+#[cfg(feature = "host")]
+pub(crate) use shared::{is_shareable, link_each_skill};
 pub use shared::{share_missing, shared_entries};
 
 // Legacy destructive fixtures only. Product discovery preserves old parked

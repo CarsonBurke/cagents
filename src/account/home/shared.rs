@@ -31,8 +31,6 @@ pub fn shared_entries(provider: Provider) -> &'static [&'static str] {
             "config/AGENTS.md",
             "config/rules",
             "config/skills",
-            "config/agents",
-            "config/global_workflows",
         ],
         // Neither has managed homes: Omp keeps all its sign-ins in its one
         // home, and Muse has one sign-in.
@@ -42,8 +40,6 @@ pub fn shared_entries(provider: Provider) -> &'static [&'static str] {
 
 const CODEX_CONFIG: &str = "config.toml";
 const CODEX_SKILLS: &str = "skills";
-/// The skills Codex unpacks into its home itself.
-const CODEX_OWN_SKILLS: &str = ".system";
 /// Where Antigravity is told of skill folders outside its configuration.
 const ANTIGRAVITY_SKILL_LIST: &str = "config/skills.json";
 
@@ -98,7 +94,7 @@ pub(super) fn link_shared(
         Provider::Codex => report(
             home,
             CODEX_SKILLS,
-            link_codex_skills(&system_home.join(CODEX_SKILLS), &home.join(CODEX_SKILLS)),
+            link_each_skill(&system_home.join(CODEX_SKILLS), home, CODEX_SKILLS),
         ),
         Provider::Antigravity => report(
             home,
@@ -120,11 +116,22 @@ fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// Whether an account at `home` can use `source` through a link: not if it
+/// leads nowhere, since the link would count as the account's own from then
+/// on, or back into the account, where the link could lead to itself.
+pub(crate) fn is_shareable(source: &Path, home: &Path) -> bool {
+    fs::canonicalize(source)
+        .is_ok_and(|source| fs::canonicalize(home).is_ok_and(|home| !source.starts_with(home)))
+}
+
 /// Links `home`'s `name` to `source`, unless there is no such source or the
 /// account has something there already.
 fn link(source: &Path, home: &Path, name: &str) -> io::Result<()> {
     let destination = home.join(name);
-    if !exists(source) || exists(&destination) || !own_parent(home, name)? {
+    // Codex's configuration is linked only when an account is made, so one
+    // whose target is absent just then, as in dotfiles, is linked all the same.
+    let shareable = is_shareable(source, home) || (name == CODEX_CONFIG && exists(source));
+    if !shareable || exists(&destination) || !own_parent(home, name)? {
         return Ok(());
     }
     match std::os::unix::fs::symlink(source, &destination) {
@@ -151,28 +158,33 @@ fn own_parent(home: &Path, name: &str) -> io::Result<bool> {
     }
 }
 
-/// Codex may have made an account's skills folder itself, for the skills it
-/// brings, before the reader had any. Such a folder is not a choice of the
-/// reader's, and Codex would make it again, so it stays and gets a link to
-/// each of the reader's skills. One with anything else in it is theirs.
-fn link_codex_skills(source: &Path, destination: &Path) -> io::Result<()> {
-    if !fs::symlink_metadata(destination).is_ok_and(|metadata| metadata.is_dir())
+/// Links each skill in `source` into `home`'s own skills folder `name`, where
+/// that holds nothing but such links and hidden entries.
+///
+/// Codex makes that folder itself, before the reader has any skills, for the
+/// ones it brings in `.system`, and Finder leaves a `.DS_Store` in a folder it
+/// showed. Neither is a choice of the reader's, so the folder stays and gets
+/// theirs one by one. One with anything else in it is the account's own.
+pub(crate) fn link_each_skill(source: &Path, home: &Path, name: &str) -> io::Result<()> {
+    let destination = home.join(name);
+    if !fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.is_dir())
         || !source.is_dir()
     {
         return Ok(());
     }
-    for entry in fs::read_dir(destination)? {
+    let hidden = |name: &std::ffi::OsStr| name.as_encoded_bytes().starts_with(b".");
+    for entry in fs::read_dir(&destination)? {
         let entry = entry?;
-        if entry.file_name() != CODEX_OWN_SKILLS
+        if !hidden(&entry.file_name())
             && fs::read_link(entry.path()).ok() != Some(source.join(entry.file_name()))
         {
             return Ok(());
         }
     }
     for entry in fs::read_dir(source)? {
-        let name = entry?.file_name();
-        if let Some(name) = name.to_str().filter(|name| !name.starts_with('.')) {
-            link(&source.join(name), destination, name)?;
+        let skill = entry?.file_name();
+        if let Some(skill) = skill.to_str().filter(|_| !hidden(&skill)) {
+            link(&source.join(skill), home, &format!("{name}/{skill}"))?;
         }
     }
     Ok(())
@@ -197,9 +209,11 @@ fn list_antigravity_skills(system_home: &Path, home: &Path) -> io::Result<()> {
             { "path": system_home.join("antigravity-cli/skills") },
         ],
     });
-    // Complete from the moment it has its name, as Antigravity may be reading.
+    // Complete from the moment it has its name, as Antigravity may be reading,
+    // and after a power loss, as it is never written again.
     let mut file = tempfile::NamedTempFile::new_in(destination.parent().unwrap_or(home))?;
     serde_json::to_writer_pretty(&mut file, &list)?;
+    file.as_file().sync_all()?;
     match file.persist_noclobber(&destination) {
         Err(error) if error.error.kind() != io::ErrorKind::AlreadyExists => Err(error.error),
         _ => Ok(()),
@@ -246,8 +260,6 @@ mod tests {
                 "config/AGENTS.md",
                 "config/rules/style.md",
                 "config/skills/solve/SKILL.md",
-                "config/agents/reviewer.md",
-                "config/global_workflows/ship.md",
             ],
             Provider::Omp | Provider::Muse => &[],
         }
@@ -262,6 +274,10 @@ mod tests {
         "config/config.json",
         "config/projects/one.json",
         "config/plugins/one/plugin.json",
+        // An agent can bring its own command policy, MCP servers and hooks,
+        // and a workflow may have commands run without asking.
+        "config/agents/reviewer.md",
+        "config/global_workflows/ship.md",
         "antigravity-cli/settings.json",
         "antigravity-cli/antigravity-oauth-token",
     ];
@@ -344,6 +360,43 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_would_lead_nowhere_or_back_is_not_made() {
+        let directory = tempfile::tempdir().unwrap();
+        let system = directory.path().join("system");
+        fs::create_dir(&system).unwrap();
+        let homes = Homes::at(directory.path().join("accounts"));
+        let (key, home) = homes.create(Provider::Codex, None).unwrap();
+        let elsewhere = directory.path().join("elsewhere.md");
+        write(&home.join("own/one.md"), "account's");
+        write(&system.join("skills/solve/SKILL.md"), "solve");
+        fs::create_dir(home.join("skills")).unwrap();
+        for (target, name) in [
+            (elsewhere.as_path(), "AGENTS.md"),
+            (&home.join("AGENTS.override.md"), "AGENTS.override.md"),
+            (&home.join("own"), "prompts"),
+            (&directory.path().join("nowhere"), "skills/gone"),
+            (&home.join("own"), "skills/back"),
+        ] {
+            symlink(target, system.join(name)).unwrap();
+        }
+        let repair = || share_missing(&homes, Provider::Codex, key, &system);
+        repair();
+        for name in [
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "prompts",
+            "skills/gone",
+            "skills/back",
+        ] {
+            assert!(!exists(&home.join(name)), "{name}");
+        }
+        assert!(home.join("skills/solve/SKILL.md").is_file());
+        write(&elsewhere, "there now");
+        repair();
+        assert_eq!(fs::read(home.join("AGENTS.md")).unwrap(), b"there now");
+    }
+
+    #[test]
     fn nothing_is_written_through_a_linked_configuration_folder() {
         let directory = tempfile::tempdir().unwrap();
         let system = directory.path().join("system");
@@ -380,6 +433,7 @@ mod tests {
         let homes = Homes::at(directory.path().join("accounts"));
         let (key, home) = homes.create(Provider::Codex, None).unwrap();
         write(&home.join("skills/.system/x/SKILL.md"), "account");
+        write(&home.join("skills/.DS_Store"), "");
         let repair = || share_missing(&homes, Provider::Codex, key, &system);
         repair();
         let read = |name: &str| fs::read_to_string(home.join("skills").join(name)).unwrap();

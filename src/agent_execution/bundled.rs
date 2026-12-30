@@ -222,7 +222,7 @@ fn selected_accounts(
     let antigravity = (provider == Some(Provider::Antigravity))
         .then(|| crate::agent::antigravity::selected_home(arguments).ok()?)
         .flatten();
-    [Provider::Claude, Provider::Codex]
+    crate::account::Account::PROVIDERS
         .into_iter()
         .filter_map(crate::account::home_variable)
         .filter_map(|variable| environment.get(variable).map(Path::new))
@@ -448,7 +448,11 @@ fn share_managed_skills(root: &Path, system: &Path) -> io::Result<()> {
     let system = std::path::absolute(system)?;
     let source = system.join("skills");
     let destination = root.join("skills");
-    if !root.is_dir() || !source.is_dir() || root.canonicalize()? == system.canonicalize()? {
+    if !root.is_dir()
+        || !source.is_dir()
+        || !crate::account::home::is_shareable(&source, root)
+        || root.canonicalize()? == system.canonicalize()?
+    {
         return Ok(());
     }
     match fs::symlink_metadata(&destination) {
@@ -457,7 +461,10 @@ fn share_managed_skills(root: &Path, system: &Path) -> io::Result<()> {
             retire_bundle(root, NAME, BUNDLED)?;
             match fs::remove_dir(&destination) {
                 Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => return Ok(()),
+                // Hidden entries may be all that is left, and stay.
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                    return crate::account::home::link_each_skill(&source, root, "skills");
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -1202,6 +1209,47 @@ mod tests {
             );
             share_managed_skills(&root, &system).unwrap();
         }
+    }
+
+    #[test]
+    fn a_hidden_file_in_a_managed_skills_folder_stays_and_keeps_no_skill_out() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let root = directory.path().join("account");
+        let system = directory.path().join("system");
+        fs::create_dir(&root).unwrap();
+        install_at(&root, false).unwrap();
+        fs::write(root.join("skills/.DS_Store"), b"finder").unwrap();
+        let add = |name: &str| {
+            let skill = system.join("skills").join(name).join("SKILL.md");
+            fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            fs::write(skill, name).unwrap();
+        };
+        // A launch shares, then installs the bundle, each time.
+        for name in ["solve", "late"] {
+            add(name);
+            share_managed_skills(&root, &system).unwrap();
+            install_at(&root, false).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("skills").join(name).join("SKILL.md")).unwrap(),
+                name
+            );
+            assert_eq!(fs::read(installed(&root)).unwrap(), CONTENT.as_bytes());
+        }
+        assert_eq!(fs::read(root.join("skills/.DS_Store")).unwrap(), b"finder");
+        assert!(!installed(&system).exists());
+    }
+
+    #[test]
+    fn a_skills_folder_the_reader_links_to_an_account_is_left_there() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let root = directory.path().join("account");
+        let system = directory.path().join("system");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&system).unwrap();
+        install_at(&root, false).unwrap();
+        std::os::unix::fs::symlink(root.join("skills"), system.join("skills")).unwrap();
+        share_managed_skills(&root, &system).unwrap();
+        assert_eq!(fs::read(installed(&root)).unwrap(), CONTENT.as_bytes());
     }
 
     #[test]

@@ -2680,10 +2680,11 @@ impl Acp {
 }
 
 /// What an agent lists in `available_commands_update`, its own commands
-/// apart from its skills (see [`Profile::commands`]).
+/// apart from its skills (see [`Profile::commands`]). Of skills with one name
+/// the first is kept, as a name is all they are asked for by.
 fn catalog(own: &[&str], listed: &Value) -> (Vec<SlashCommand>, Vec<chat::Skill>) {
     let mut commands: Vec<SlashCommand> = Vec::new();
-    let mut skills = Vec::new();
+    let mut skills: Vec<chat::Skill> = Vec::new();
     for entry in listed.as_array().into_iter().flatten().take(MAX_COMMANDS) {
         let Some(name) = entry["name"]
             .as_str()
@@ -2700,7 +2701,7 @@ fn catalog(own: &[&str], listed: &Value) -> (Vec<SlashCommand>, Vec<chat::Skill>
                 name: name.to_owned(),
                 description,
             });
-        } else {
+        } else if !skills.iter().any(|skill| skill.name == name) {
             skills.push(chat::Skill {
                 name: name.to_owned(),
                 description,

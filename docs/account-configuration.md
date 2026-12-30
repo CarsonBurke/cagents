@@ -786,17 +786,25 @@ links to the same files, so an edit counts for all of them:
 | --- | --- |
 | Claude | `CLAUDE.md`, `rules`, `skills`, `agents`, `commands` and `output-styles` of `~/.claude` |
 | Codex | `AGENTS.md`, `AGENTS.override.md`, `skills`, `agents`, `prompts` and `rules` of `~/.codex` |
-| Antigravity | `GEMINI.md`, `AGENTS.md` and `skills` of `~/.gemini`; the same, `rules`, `agents` and `global_workflows` of `~/.gemini/config`; the skills in `~/.agents/skills` and `~/.gemini/antigravity-cli/skills` |
+| Antigravity | `GEMINI.md`, `AGENTS.md` and `skills` of `~/.gemini`; the same and `rules` of `~/.gemini/config`; the skills in `~/.agents/skills` and `~/.gemini/antigravity-cli/skills` |
 
 Cagents adds what an account lacks when its daemon starts and before each launch,
-so something you write later reaches older accounts too. It never replaces a file
-or folder an account has of its own: to give one account different instructions,
-replace the link in its home with your own file. To share yours again, remove that
-file. Accounts on another computer use the files on that computer, and a home you
-linked yourself is left as it is.
+so something you write later reaches older accounts too. That includes Claude's
+`agents` and Codex's `rules`, which decide what commands may run. A chat that is
+already running gets it when it next starts.
+
+Cagents never replaces a file or folder an account has of its own: to give one
+account different instructions, replace the link in its home with your own file, or
+with an empty file or folder to have none. A link you only delete comes back. To
+share yours again, remove that file. An account with a skill of its own in its
+skills folder doesn't get those of the same folder in the first account; for
+Antigravity that is `config/skills`, and the other skill folders still reach it.
+Accounts on another computer use the files on that computer, and a home you linked
+yourself is left as it is.
 
 Antigravity's hooks, plugins, MCP servers, settings and permissions stay separate
-in each account, because they can run commands, hold secrets or allow more. For
+in each account, because they can run commands, hold secrets or allow more. So do
+its `agents`, whose files can bring any of these, and `global_workflows`. For
 skills Antigravity finds outside an account's home, cagents writes
 `config/skills.json` in that home. Paths in your own `~/.gemini/config/skills.json`
 must be absolute or begin with `~/` to work in every account.
