@@ -340,6 +340,11 @@ impl State {
             .filter(|_| !matches!(action, BotAction::Run | BotAction::Enable))
             .filter(|_| self.draft.is_none() && self.run.is_none() && !self.selected_unconfirmed());
         let Some(open) = open else {
+            // Selecting the same page normally waits for its history. A
+            // request to act on it needs a fresh read even then.
+            if self.pending.is_some() && self.can_open_run() {
+                self.make_way();
+            }
             let read = self.apply(Action::Select(id));
             self.do_once_read(id, action, Some(revision));
             return read;

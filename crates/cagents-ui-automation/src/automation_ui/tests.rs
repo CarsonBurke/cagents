@@ -10598,6 +10598,39 @@ fn a_row_checks_the_folder_even_when_its_page_is_open() {
     }
 }
 
+#[test]
+fn a_row_can_start_its_bot_while_the_open_page_is_loading_history() {
+    let bot = paused_bot();
+    for action in [BotAction::Enable, BotAction::Run] {
+        let mut state = State {
+            selected: Some(bot.clone()),
+            rows: vec![bot.summary(None)].into(),
+            pending: Some((0, Pending::History { append: false })),
+            ..State::default()
+        };
+        state.agree_to(&bot);
+        let read = sent(state.update(Action::Bot {
+            id: bot.id,
+            revision: bot.revision,
+            action,
+        }));
+        assert_eq!(read, Some(Request::Show { id: bot.id }));
+        // History arriving late cannot displace the start.
+        state.update(Action::Received {
+            sequence: 0,
+            result: Arc::new(Err("Couldn’t read history".into())),
+        });
+        let next = answer(&mut state, Ok(Response::Automation(Box::new(bot.clone()))));
+        assert!(matches!(
+            (action, next),
+            (
+                BotAction::Enable,
+                Some(Request::SetEnabled { enabled: true, .. })
+            ) | (BotAction::Run, Some(Request::RunNow { .. }))
+        ));
+    }
+}
+
 /// What is done now and then is in the menu, which any choice closes.
 #[test]
 fn an_automations_menu_holds_what_is_done_now_and_then() {
