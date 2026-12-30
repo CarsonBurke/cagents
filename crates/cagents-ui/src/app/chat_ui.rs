@@ -266,6 +266,7 @@ use stopped::{MissingCliAction, ProviderNote, install_provider_label};
 mod subagent_transcript;
 mod text_copy;
 mod thumbnails;
+mod time_worked;
 mod tool_text;
 mod turn;
 mod unanswered;

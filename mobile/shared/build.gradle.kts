@@ -37,10 +37,14 @@ kotlin {
 val apiFixture = rootProject.layout.projectDirectory.file("../crates/mobile-api/fixtures/v1.jsonl")
 // A pairing code as the computer writes it; see RecordedPairingCodeTest.
 val pairingCodeFixture = rootProject.layout.projectDirectory.file("../crates/mobile-api/fixtures/pairing-code-v1.txt")
+// How long an agent worked, by the rule the desktop shares; see TimeWorkedTest.
+val workedTimeFixture = rootProject.layout.projectDirectory.file("../crates/mobile-api/fixtures/worked-time.json")
 
 tasks.withType<Test>().configureEach {
     inputs.file(apiFixture).withPathSensitivity(PathSensitivity.NONE)
     inputs.file(pairingCodeFixture).withPathSensitivity(PathSensitivity.NONE)
+    inputs.file(workedTimeFixture).withPathSensitivity(PathSensitivity.NONE)
     systemProperty("cagents.mobileApiFixture", apiFixture.asFile.absolutePath)
     systemProperty("cagents.pairingCodeFixture", pairingCodeFixture.asFile.absolutePath)
+    systemProperty("cagents.workedTimeFixture", workedTimeFixture.asFile.absolutePath)
 }

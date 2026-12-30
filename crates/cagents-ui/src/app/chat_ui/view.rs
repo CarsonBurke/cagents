@@ -4637,7 +4637,10 @@ pub(super) fn delivery_names_agent(from: &str, sender: &str, summary: &str) -> b
             .any(|prefix| summary.trim_start().starts_with(prefix))
 }
 
-fn delivery_report_outcome<'a>(from: &str, heading: &'a str) -> Option<(&'a str, &'a str)> {
+pub(super) fn delivery_report_outcome<'a>(
+    from: &str,
+    heading: &'a str,
+) -> Option<(&'a str, &'a str)> {
     if !from.is_empty()
         || !["Agent ", "Workflow "]
             .iter()

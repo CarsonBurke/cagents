@@ -1,0 +1,301 @@
+[
+  {
+    "name": "without a wait, from the prompt to the answer",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "narration", "start": 1000, "at": 2000 },
+      { "is": "command", "start": 2000, "at": 30000 },
+      { "is": "words", "start": 65000, "at": 66000 }
+    ],
+    "answered": true,
+    "worked": 65000
+  },
+  {
+    "name": "a report sets the agent to work again after its turn ended",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 2000, "at": 3000 },
+      { "is": "words", "start": 59000, "at": 60000 },
+      { "is": "report", "start": 160000, "at": 160000 },
+      { "is": "command", "start": 165000, "at": 166000 },
+      { "is": "words", "start": 180000, "at": 181000 }
+    ],
+    "answered": true,
+    "worked": 80000
+  },
+  {
+    "name": "so does another agent's message that is no message of the reader's",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 2000, "at": 3000 },
+      { "is": "words", "start": 59000, "at": 60000 },
+      { "is": "system-message", "start": 160000, "at": 160000 },
+      { "is": "command", "start": 165000, "at": 166000 },
+      { "is": "words", "start": 180000, "at": 181000 }
+    ],
+    "answered": true,
+    "worked": 80000
+  },
+  {
+    "name": "so does a report that is no message of the reader's",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 2000, "at": 3000 },
+      { "is": "words", "start": 59000, "at": 60000 },
+      { "is": "system-report", "start": 160000, "at": 160000 },
+      { "is": "command", "start": 165000, "at": 166000 },
+      { "is": "words", "start": 180000, "at": 181000 }
+    ],
+    "answered": true,
+    "worked": 80000
+  },
+  {
+    "name": "so does a helper that ended with nothing to report",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 2000, "at": 3000 },
+      { "is": "words", "start": 59000, "at": 60000 },
+      { "is": "system-agent-ended", "start": 160000, "at": 160000 },
+      { "is": "command", "start": 165000, "at": 166000 },
+      { "is": "words", "start": 180000, "at": 181000 }
+    ],
+    "answered": true,
+    "worked": 80000
+  },
+  {
+    "name": "so does a command that ended",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 2000, "at": 3000 },
+      { "is": "words", "start": 59000, "at": 60000 },
+      { "is": "system-command-ended", "start": 160000, "at": 160000 },
+      { "is": "command", "start": 165000, "at": 166000 },
+      { "is": "words", "start": 180000, "at": 181000 }
+    ],
+    "answered": true,
+    "worked": 80000
+  },
+  {
+    "name": "another notice in between doesn't hide the wait",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 2000, "at": 3000 },
+      { "is": "words", "start": 59000, "at": 60000 },
+      { "is": "compacted", "start": 70000, "at": 70000 },
+      { "is": "report", "start": 160000, "at": 160000 },
+      { "is": "command", "start": 165000, "at": 166000 },
+      { "is": "words", "start": 180000, "at": 181000 }
+    ],
+    "answered": true,
+    "worked": 80000
+  },
+  {
+    "name": "only the first of several ends the wait",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 2000, "at": 3000 },
+      { "is": "words", "start": 59000, "at": 60000 },
+      { "is": "report", "start": 160000, "at": 160000 },
+      { "is": "report", "start": 162000, "at": 162000 },
+      { "is": "command", "start": 165000, "at": 166000 },
+      { "is": "words", "start": 180000, "at": 181000 }
+    ],
+    "answered": true,
+    "worked": 80000
+  },
+  {
+    "name": "one queued before the agent's last words were done waited on them",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 2000, "at": 3000 },
+      { "is": "words", "start": 59000, "at": 60000 },
+      { "is": "report", "start": 50000, "at": 160000 },
+      { "is": "command", "start": 165000, "at": 166000 },
+      { "is": "words", "start": 180000, "at": 181000 }
+    ],
+    "answered": true,
+    "worked": 180000
+  },
+  {
+    "name": "without the time the agent's turn ended, no time",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 2000, "at": 3000 },
+      { "is": "words", "start": 59000 },
+      { "is": "report", "start": 160000, "at": 160000 },
+      { "is": "words", "start": 180000, "at": 181000 }
+    ],
+    "answered": true,
+    "worked": null
+  },
+  {
+    "name": "a report in the middle of the work",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 2000, "at": 30000 },
+      { "is": "report", "start": 50000, "at": 50000 },
+      { "is": "command", "start": 60000, "at": 70000 },
+      { "is": "words", "start": 100000, "at": 101000 }
+    ],
+    "answered": true,
+    "worked": 100000
+  },
+  {
+    "name": "a report after narration",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "narration", "start": 29000, "at": 30000 },
+      { "is": "report", "start": 40000, "at": 40000 },
+      { "is": "words", "start": 100000, "at": 101000 }
+    ],
+    "answered": true,
+    "worked": 100000
+  },
+  {
+    "name": "out of usage until the limit lifted",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 1000, "at": 20000 },
+      { "is": "failed", "start": 30000, "at": 30000 },
+      { "is": "carried-on", "start": 7230000, "at": 7230000 },
+      { "is": "command", "start": 7231000, "at": 7240000 },
+      { "is": "words", "start": 7250000, "at": 7251000 }
+    ],
+    "answered": true,
+    "worked": 50000
+  },
+  {
+    "name": "out of usage after some words",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "words", "start": 10000, "at": 20000 },
+      { "is": "failed", "start": 30000, "at": 30000 },
+      { "is": "carried-on", "start": 7230000, "at": 7230000 },
+      { "is": "words", "start": 7240000, "at": 7241000 }
+    ],
+    "answered": true,
+    "worked": 40000
+  },
+  {
+    "name": "stopped by another agent, then sent on",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 1000, "at": 20000 },
+      { "is": "stopped-by-agent", "start": 25000, "at": 25000 },
+      { "is": "system-message", "start": 100000, "at": 100000 },
+      { "is": "words", "start": 110000, "at": 111000 }
+    ],
+    "answered": true,
+    "worked": 35000
+  },
+  {
+    "name": "stopped at an unknown time, then sent on",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 1000, "at": 20000 },
+      { "is": "stopped" },
+      { "is": "report", "start": 100000, "at": 100000 },
+      { "is": "words", "start": 110000, "at": 111000 }
+    ],
+    "answered": true,
+    "worked": 30000
+  },
+  {
+    "name": "a reply cut short for the next message didn't end there",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 1000, "at": 20000 },
+      { "is": "cut-short", "start": 21000, "at": 21000 },
+      { "is": "report", "start": 50000, "at": 50000 },
+      { "is": "words", "start": 60000, "at": 61000 }
+    ],
+    "answered": true,
+    "worked": 60000
+  },
+  {
+    "name": "without an answer, up to the last of the work",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 1000, "at": 20000 },
+      { "is": "thought", "start": 21000, "at": 24000 }
+    ],
+    "answered": false,
+    "worked": 24000
+  },
+  {
+    "name": "without an answer, up to the stop",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 1000, "at": 20000 },
+      { "is": "stopped", "start": 25000, "at": 25000 }
+    ],
+    "answered": false,
+    "worked": 25000
+  },
+  {
+    "name": "without an answer, stopped at an unknown time",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 1000, "at": 20000 },
+      { "is": "stopped" }
+    ],
+    "answered": false,
+    "worked": 20000
+  },
+  {
+    "name": "what came after a stop and led to nothing",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "start": 1000, "at": 20000 },
+      { "is": "stopped", "start": 25000, "at": 25000 },
+      { "is": "report", "start": 90000, "at": 90000 }
+    ],
+    "answered": false,
+    "worked": 25000
+  },
+  {
+    "name": "a question the reader took time to answer",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "question", "start": 10000, "at": 310000 },
+      { "is": "command", "start": 311000, "at": 315000 },
+      { "is": "words", "start": 320000, "at": 321000 }
+    ],
+    "answered": true,
+    "worked": 20000
+  },
+  {
+    "name": "two questions waiting at once",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "question", "start": 10000, "at": 100000 },
+      { "is": "question", "start": 20000, "at": 200000 },
+      { "is": "words", "start": 210000, "at": 211000 }
+    ],
+    "answered": true,
+    "worked": 20000
+  },
+  {
+    "name": "a question before a wait",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "question", "start": 10000, "at": 40000 },
+      { "is": "words", "start": 59000, "at": 60000 },
+      { "is": "report", "start": 160000, "at": 160000 },
+      { "is": "words", "start": 180000, "at": 181000 }
+    ],
+    "answered": true,
+    "worked": 50000
+  },
+  {
+    "name": "a question read back from history, which says only when it was answered",
+    "items": [
+      { "is": "prompt", "start": 0, "at": 0 },
+      { "is": "command", "at": 10000 },
+      { "is": "question", "at": 310000 },
+      { "is": "words", "at": 320000 }
+    ],
+    "answered": true,
+    "worked": 20000
+  }
+]

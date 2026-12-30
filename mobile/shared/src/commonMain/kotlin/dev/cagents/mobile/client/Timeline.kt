@@ -158,7 +158,8 @@ fun conversationTimeline(
     // message that wasn't sent, in the outcome; an error standing beside it
     // doesn't change how the turn ended.
     if (!state.busy && finished?.at != null) out += TimelineRow.Ended(finished.outcome, finished.at, stop)
-    return foldWork(out, working = state.busy, helpers = helpers, folds = folds)
+    val items = rows.mapNotNull { (it as? TranscriptRow.Of)?.item }
+    return foldWork(out, items, working = state.busy, helpers = helpers, folds = folds)
 }
 
 private fun workedKey(prompt: String) = "worked/$prompt"
@@ -190,11 +191,13 @@ interface Folds {
  * row, whose own line says as much; nor, while the agent is [working], the exchange
  * before its work when that has no answer: the messages after it may have
  * joined the same work, unless it had stopped or failed, or had folded
- * before.
+ * before. The line's time is counted from the [items] the rows were made of.
  */
-internal fun foldWork(rows: List<TimelineRow>, working: Boolean, helpers: Map<String, Subagent>, folds: Folds): List<TimelineRow> {
+internal fun foldWork(rows: List<TimelineRow>, items: List<Item>, working: Boolean, helpers: Map<String, Subagent>, folds: Folds): List<TimelineRow> {
     val heads = rows.indices.filter { rows[it].opensExchange }
     if (heads.size < 2) return rows
+    val places = HashMap<String, Int>(items.size)
+    items.forEachIndexed { at, item -> places.getOrPut(item.id) { at } }
     val out = ArrayList<TimelineRow>(rows.size)
     out += rows.subList(0, heads.first())
     for ((at, head) in heads.withIndex()) {
@@ -204,14 +207,29 @@ internal fun foldWork(rows: List<TimelineRow>, working: Boolean, helpers: Map<St
         out += prompt
         // Only the person's own messages, sent one after another, may stand between it and the newest.
         val mayGoOn = working && next != null && rows.subList(next, heads.last()).all { it.opensExchange }
-        val fold = if (next == null) null else fold(prompt.item, exchange, mayGoOn, helpers, folds)
+        val fold = if (next == null) {
+            null
+        } else {
+            fold(prompt.item, exchange, mayGoOn, helpers, folds) { answer ->
+                val from = places[prompt.item.id]
+                val to = places[(answer ?: (rows[next] as TimelineRow.Prompt).item).id]
+                if (from == null || to == null || from >= to) null else timeWorked(items.subList(from, to), answer)
+            }
+        }
         out += fold ?: exchange
     }
     return out
 }
 
-/** [exchange], the rows after [prompt], folded; null where it stays as it is. */
-private fun fold(prompt: Item, exchange: List<TimelineRow>, mayGoOn: Boolean, helpers: Map<String, Subagent>, folds: Folds): List<TimelineRow>? {
+/** [exchange], the rows after [prompt], folded; null where it stays as it is. [took] times the work up to an answer. */
+private fun fold(
+    prompt: Item,
+    exchange: List<TimelineRow>,
+    mayGoOn: Boolean,
+    helpers: Map<String, Subagent>,
+    folds: Folds,
+    took: (answer: Item?) -> Long?,
+): List<TimelineRow>? {
     if (exchange.any { row -> row.steps.any { stepStatus(it.body).isAtWork || helpers[it.id]?.status.isAtWork } }) return null
     val last = exchange.indexOfLast { it.isAnswer }
     val key = workedKey(prompt.id)
@@ -233,31 +251,10 @@ private fun fold(prompt: Item, exchange: List<TimelineRow>, mayGoOn: Boolean, he
         prompt = prompt.id,
         summary = if (steps.isEmpty()) "" else summary(steps, glyph),
         glyph = glyph,
-        tookMs = timeWorked(prompt, folded, answered),
+        tookMs = took(answered),
         open = shown,
     )
     return listOf(line) + (if (shown) folded else folded.slice(first)) + exchange.subList(answer, exchange.size)
-}
-
-/**
- * How long the agent worked on [folded], the rows between [prompt] and its [answer], as the desktop's `time_worked`
- * has it: from the message to the answer, or to the last of the work where there is none, less each wait between an
- * answer and what set the agent to work again. Null where a time that takes is missing.
- */
-private fun timeWorked(prompt: Item, folded: List<TimelineRow>, answer: Item?): Long? {
-    var began = prompt.at ?: prompt.startedAt ?: return null
-    var worked = 0L
-    var stretch = folded
-    for (at in 1..folded.lastIndex) {
-        if (!folded[at].isDelivery || !folded[at - 1].isAnswer) continue
-        val ended = folded[at - 1].endedAt ?: return null
-        worked += (ended - began).coerceAtLeast(0)
-        // What was queued for the agent can be older than its last words.
-        began = maxOf(folded[at].items.single().let { it.startedAt ?: it.at } ?: return null, ended)
-        stretch = folded.subList(at, folded.size)
-    }
-    val ended = (if (answer != null) answer.startedAt ?: answer.at else stretch.mapNotNull { it.endedAt }.maxOrNull()) ?: return null
-    return worked + (ended - began).coerceAtLeast(0)
 }
 
 /** Where the words of the group that ends with the answer at [last] start. */
@@ -330,14 +327,6 @@ private val TimelineRow.items: List<Item>
         else -> steps
     }
 
-/** When a row was last heard of. */
-private val TimelineRow.endedAt: Long?
-    get() = when (this) {
-        is TimelineRow.Prose -> item.at ?: item.startedAt
-        is TimelineRow.Prompt -> item.at ?: item.startedAt
-        else -> steps.mapNotNull { it.at ?: it.startedAt }.maxOrNull()
-    }
-
 /**
  * Whether to go on to the newest messages for someone [following] the end:
  * this is the first state to leave them out, as [leftOut] says of the one
@@ -347,11 +336,21 @@ fun ConversationState.leavesBehind(leftOut: Boolean, following: Boolean) = hasLa
 
 /** How the computer marks where a turn stopped: the notices `is_stopped_notice` in src/chat.rs knows, but
  * for a reply cut short for the next message, which goes on rather than ends there. */
-private val STOP_NOTICES = setOf("You stopped this turn", "cagents stopped this turn to update", "This turn was cut off")
+private val STOP_NOTICES = setOf(
+    "You stopped this turn",
+    "This turn was stopped",
+    "cagents stopped this turn",
+    "cagents stopped this turn to update",
+    "This turn was cut off",
+)
 
 /** What [this] says of a stop, when that is all it is. */
 val Item.stopNotice: String?
-    get() = (body as? ItemBody.Delivery)?.takeIf { it.delivery == DeliveryKind.Notice && it.body.isBlank() }?.summary?.takeIf { it in STOP_NOTICES }
+    get() = (body as? ItemBody.Delivery)
+        ?.takeIf { it.delivery == DeliveryKind.Notice && it.body.isBlank() && it.sender.isEmpty() }
+        // Another agent's stop names it.
+        ?.takeIf { if (it.from.isEmpty()) it.summary in STOP_NOTICES else it.summary == "${it.from} stopped this turn" }
+        ?.summary
 
 /** What [this] says of a request that failed, when the provider itself reported it: `mark_provider_error` in src/chat/failure.rs. */
 val Item.failure: String?
