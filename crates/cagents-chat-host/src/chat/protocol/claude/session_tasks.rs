@@ -261,7 +261,7 @@ impl Claude {
                     }
                     self.tasks.retain(|running| running != &task);
                     self.task_ended(&task, ToolStatus::Ended);
-                    self.foreground_tasks.retain(|known| known != &task);
+                    self.left_foreground(&task);
                     let row = ScopedId::new(None, &format!("claude-task:{task}"));
                     if self.tools.get(&row).and_then(|item| item.status)
                         == Some(ToolStatus::Running)

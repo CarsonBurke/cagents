@@ -1202,6 +1202,8 @@ struct Submission {
     /// Claude Code has reported this message as queued. Until then it is
     /// still being admitted, and a request to send it now would find nothing.
     admitted: bool,
+    /// When it did.
+    admitted_at: Option<Instant>,
     /// The courier steered it in from another session. It is not the
     /// person's to edit or remove, so it never joins the visible queue.
     courier: bool,
@@ -1219,6 +1221,13 @@ struct Submission {
     /// having said that it started. It may have run, so it never goes again
     /// by itself.
     missing: bool,
+}
+
+impl Submission {
+    fn admit(&mut self) {
+        self.admitted = true;
+        self.admitted_at.get_or_insert_with(Instant::now);
+    }
 }
 
 /// What becomes of a message being taken out of Claude Code's queue.
@@ -1733,6 +1742,8 @@ struct Claude {
     side_questions: bool,
     /// See [`SPARES_BACKGROUND_SINCE`].
     spares_background: bool,
+    /// See [`waiting_command`].
+    moves_commands: bool,
     /// The CLI's `system/init` advertises `interrupt_send_now_v1`. Any other
     /// CLI reads the same request as a plain interrupt, which would stop the
     /// turn and its background agents.
@@ -1991,7 +2002,7 @@ struct Claude {
     /// is that call's own progress, which its result settles, and never
     /// reaches the model. Moving it to the background makes it a background
     /// task like any other.
-    foreground_tasks: VecDeque<String>,
+    foreground_tasks: VecDeque<ForegroundCommand>,
     /// How each background task a call started ended, by that call, oldest
     /// first: its status, the exit status its summary gave, and the summary.
     /// A replayed launch acknowledgement is settled from it.
@@ -3986,11 +3997,16 @@ impl Claude {
                         &mut self.subagent_tasks,
                         frame["owned_by_subagent"].as_bool() == Some(true),
                     );
-                    remember(
-                        &mut self.foreground_tasks,
-                        string(frame, "task_type") == "local_bash"
-                            && frame["is_backgrounded"].as_bool() == Some(false),
-                    );
+                    self.left_foreground(task);
+                    if string(frame, "task_type") == "local_bash"
+                        && frame["is_backgrounded"].as_bool() == Some(false)
+                    {
+                        self.foreground_tasks
+                            .push_back(ForegroundCommand::new(task, frame["tool_use_id"].as_str()));
+                        if self.foreground_tasks.len() > MAX_TOOLS {
+                            self.foreground_tasks.pop_front();
+                        }
+                    }
                 }
                 let command = self.command_tasks.iter().any(|known| known == task);
                 // A subagent's task is work in that subagent's transcript,
@@ -4044,9 +4060,9 @@ impl Claude {
                     frame
                 };
                 if patch["is_backgrounded"].as_bool() == Some(true) {
-                    self.foreground_tasks.retain(|known| known != task);
+                    self.left_foreground(task);
                 }
-                let foreground = self.foreground_tasks.iter().any(|known| known == task);
+                let foreground = self.in_foreground(task);
                 if string(frame, "subtype") == "task_started"
                     && !self.started_tasks.iter().any(|known| known == task)
                 {
@@ -4096,7 +4112,7 @@ impl Claude {
                 if let Some(status) = ended {
                     self.tasks.retain(|running| running != task);
                     self.task_ended(task, status);
-                    self.foreground_tasks.retain(|known| known != task);
+                    self.left_foreground(task);
                 }
                 let resumed = ended.is_none() && waiting;
                 // A foreground command's summary repeats the command.
@@ -4436,6 +4452,8 @@ mod stop_markers;
 mod streamed_input;
 mod streaming;
 mod tool_bodies;
+mod waiting_command;
+use waiting_command::ForegroundCommand;
 
 #[cfg(test)]
 mod tests;
@@ -4449,6 +4467,8 @@ mod send_now_tests;
 
 #[cfg(test)]
 mod side_question_tests;
+#[cfg(test)]
+mod waiting_command_tests;
 
 #[cfg(test)]
 mod startup_history_retryability_tests {

@@ -2915,6 +2915,11 @@ otherwise, and `Ctrl+Shift+Enter` sends
 the other way. Claude Code reads messages midway from version 2.1.286; with an
 older one they wait and are sent together when the turn ends.
 
+From Claude Code 2.1.354, a message sent this way doesn't wait for one long shell
+command either: after a few seconds the command goes on in the background, Claude
+reads the message, and it hears when the command ends. Claude Code stops a command
+that runs in the background for 30 minutes.
+
 Everything waiting is listed in the queue above the composer, one line per
 message: its pictures, the start of its text, how many other files it carries and
 when it goes (**Next step** or **Next turn**). Pointing at a line, or tabbing to it,
