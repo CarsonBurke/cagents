@@ -516,19 +516,26 @@ pub fn says_more(label: &str, terms: &str) -> bool {
             .flat_map(char::to_lowercase)
             .collect::<String>()
     };
-    let (label, terms) = (plain(label), plain(terms));
-    // What an ACP agent's kinds of answer mean, where the button's own words
-    // already do. A button whose words don't, or say the opposite, keeps it.
-    let said: &[&str] = if terms == plain(super::ACP_ALLOW_ONCE_DESCRIPTION) {
-        &["allowonce"]
-    } else if terms == plain(super::ACP_REJECT_ONCE_DESCRIPTION) {
-        &["deny"]
-    } else if terms == plain(super::ACP_LASTING_DESCRIPTION) {
-        &["always", "never", "session"]
-    } else {
-        &[]
-    };
-    !terms.is_empty() && terms != label && !said.iter().any(|said| label.contains(said))
+    let terms = plain(terms);
+    if terms.is_empty() {
+        return false;
+    }
+    let label = plain(label);
+    if terms == label {
+        return false;
+    }
+    // Only the adapter's plain one-time labels say enough. A longer name
+    // can contradict the kind, as in “Deny forever” for a one-time refusal.
+    if terms == plain(super::ACP_ALLOW_ONCE_DESCRIPTION) {
+        return label != "allowonce";
+    }
+    if terms == plain(super::ACP_REJECT_ONCE_DESCRIPTION) {
+        return label != "deny";
+    }
+    terms != plain(super::ACP_LASTING_DESCRIPTION)
+        || !["always", "never", "session"]
+            .iter()
+            .any(|word| label.contains(word))
 }
 
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
@@ -671,6 +678,11 @@ mod tests {
         // An agent's own words for the answer don't say what it does.
         assert!(says_more("Yes, go ahead", once));
         assert!(says_more("Refuse this time", once));
+        assert!(says_more("Do not allow once", once));
+        let refuses = crate::chat::ACP_REJECT_ONCE_DESCRIPTION;
+        assert!(!says_more("Deny!", refuses));
+        assert!(says_more("Always deny", refuses));
+        assert!(says_more("Deny forever", refuses));
         assert!(says_more("Always allow", "Allows cargo test in this chat."));
     }
 
