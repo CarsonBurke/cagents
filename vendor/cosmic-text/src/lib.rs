@@ -136,8 +136,7 @@ mod render;
 pub use self::shape::*;
 mod shape;
 
-pub use self::shape_run_cache::*;
-mod shape_run_cache;
+mod shaped_runs;
 
 #[cfg(feature = "swash")]
 pub use self::swash::*;

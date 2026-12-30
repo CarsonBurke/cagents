@@ -39,3 +39,15 @@ fn paragraphs_end_where_bidi_analysis_ends_them() {
         assert_eq!(found, expected(text), "{text:?}");
     }
 }
+
+/// The separators are listed, as looking up every character's class is slow.
+#[test]
+fn every_paragraph_separator_is_known_and_nothing_else_is_one() {
+    let text: String = ('\0'..=char::MAX).collect();
+    let expected: Vec<_> = text
+        .split(|c| bidi_class(c) == BidiClass::B)
+        .map(str::len)
+        .collect();
+    let found: Vec<_> = BidiParagraphs::new(&text).map(str::len).collect();
+    assert_eq!(found, expected);
+}

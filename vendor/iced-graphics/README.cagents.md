@@ -14,6 +14,10 @@ The application regression compares native plain/rich paragraph bounds at narrow
 
 `editor_widget::tests::native_constructor_defers_shaping_to_the_viewport` checks that a long draft stays unshaped until the editor is laid out, and that laying it out shapes only its viewport. Remove this patch when the pinned upstream constructor stops shaping before it has bounds.
 
+# Buffers that start empty
+
+`Paragraph::with_text`, `Paragraph::with_spans` and `cache::Cache` make their buffer with `cosmic_text::Buffer::new_empty`. `Buffer::new` first shapes a line without text, which the text set next replaces. Remove this patch when the pinned upstream does the same.
+
 # Relative span size
 
 `text::to_span_attributes` converts a span to the cosmic-text attributes it

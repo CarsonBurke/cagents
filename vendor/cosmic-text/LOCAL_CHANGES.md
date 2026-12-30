@@ -312,3 +312,53 @@ each fallback font, so a long word no installed font has stalled for minutes.
 `take_fallback_glyphs` walks both lists once, with the same result. Both changes
 are covered by `tests/contained_panics.rs` (`mise run test:contracts`). Remove
 each when upstream does the same.
+
+Spare visual lines are bounded
+
+Layout reuses the visual lines the last layout left behind. All that any line ever
+needed were kept, and each later line cleared all of them again: after a line of
+1 MB, other text laid out with the same `FontSystem` took 22 to 39% more
+instructions. At most 64 are kept now. `tests/richtext_layout.rs`
+a_very_long_line_leaves_the_next_as_it_would_be checks that the next line comes out
+the same. Remove this patch when upstream bounds them.
+
+A run is shaped once and its glyphs are kept
+
+Shaping was most of the time it took to set text, and words recur: in one
+message, in the next, and all of them when a chat is shown again. A run is shaped
+from its own text alone, so `ShapedRuns` keeps the glyphs of every run of up to
+64 bytes, and `Shaping::run` gives each copy what its line adds: offsets, letter
+spacing, color, metadata, flags and metrics. A run is found by its text, the font
+its attributes ask for, their font features, the kind of shaping and the
+direction. It goes once 16,384 to 32,768 other glyphs have been added since it was
+last asked for, so the glyphs take at most 3 MB. `FontSystem::db_mut` forgets all
+runs, as another font may then serve them. This takes the place of upstream's
+`shape-run-cache` feature, which is off by default, keeps colors and metadata
+with the glyphs, and forgets nothing unless the application has it do so.
+
+What else a line cost then stood out:
+
+- `AttrsList` holds its spans in a sorted `Vec` instead of a `RangeMap`.
+  `span_at` also says how far a span reaches, so text in one span looks it up
+  once and not for each glyph. This dropped the `rangemap` dependency.
+- To see whether one style covers a word, every span of the line was compared with
+  it. A line of 60 KB in which each word has a color took 13.8 billion
+  instructions. It takes 72 million now that only the word's own spans are.
+- A line that isn't ASCII went through all of `unicode_bidi`. Without a character
+  that can change the direction it is one run from left to right, which
+  `may_change_direction` finds out first.
+- The probe for a ligature at a break between two marks asks for a kept run
+  instead of finding a font and shaping each time.
+- 32 shape plans are kept instead of 6. A font needs one for each script and set
+  of features, and a message with bold, italic and code in it uses more than 6.
+
+Glyphs and layout are the same as before, but for two cases. An ASCII word that
+starts in a span and ends without one was set in the first part's font
+throughout, such as the comma in `**bold**,` in the Markdown editor. Each part
+now has its own. And one character whose parts are in two styles takes the slant
+and the weight of the first.
+
+`tests/shaped_runs.rs` compares kept glyphs with newly shaped ones and checks the
+attribute list and the shortcut for directions; `tests/bidi_paragraphs.rs` checks
+the characters that end a paragraph (`mise run test:contracts`). Remove this patch
+when upstream keeps shaped runs by itself.

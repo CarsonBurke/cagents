@@ -49,7 +49,6 @@ no_std = [
     "swash?/libm",
 ]
 peniko = []
-shape-run-cache = []
 std = [
     "fontdb/memmap",
     "fontdb/std",
@@ -160,9 +159,6 @@ version = "0.4.29"
 [dependencies.modit]
 version = "0.1.5"
 optional = true
-
-[dependencies.rangemap]
-version = "1.7.1"
 
 [dependencies.rustc-hash]
 version = "2.1.1"

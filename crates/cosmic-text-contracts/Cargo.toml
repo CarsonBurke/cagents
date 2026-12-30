@@ -13,6 +13,7 @@ workspace = true
 cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
 unicode-script = "0.5.8"
+unicode-segmentation = "1.12.0"
 
 [[test]]
 name = "wrapped_ellipsis"
@@ -37,3 +38,7 @@ path = "../../vendor/cosmic-text/tests/contained_panics.rs"
 [[test]]
 name = "bidi_paragraphs"
 path = "../../vendor/cosmic-text/tests/bidi_paragraphs.rs"
+
+[[test]]
+name = "shaped_runs"
+path = "../../vendor/cosmic-text/tests/shaped_runs.rs"

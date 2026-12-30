@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use alloc::vec::Vec;
-use unicode_bidi::{bidi_class, BidiClass, ParagraphInfo};
+use unicode_bidi::ParagraphInfo;
+
+/// Whether `c` is a `Paragraph_Separator`, `BidiClass::B` (various newline characters).
+///
+/// cagents: there are seven, so finding them in a text needs no lookup in the
+/// table of classes for each of its characters.
+pub(crate) const fn separates_paragraphs(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2029}')
+}
 
 /// An iterator over the paragraphs in the input text.
 /// It is equivalent to [`core::str::Lines`] but follows `unicode-bidi` behaviour.
@@ -53,7 +61,7 @@ impl<'text> BidiParagraphs<'text> {
             let mut paragraphs = Vec::new();
             let mut start = 0;
             for (i, c) in text.char_indices() {
-                if bidi_class(c) == BidiClass::B {
+                if separates_paragraphs(c) {
                     let end = i + c.len_utf8();
                     paragraphs.push(ParagraphInfo {
                         range: start..end,
@@ -85,10 +93,7 @@ impl<'text> Iterator for BidiParagraphs<'text> {
         let mut char_indices = paragraph.char_indices();
         char_indices
             .next_back()
-            .and_then(|(i, c)| {
-                // `BidiClass::B` is a Paragraph_Separator (various newline characters)
-                (bidi_class(c) == BidiClass::B).then_some(i)
-            })
+            .and_then(|(i, c)| separates_paragraphs(c).then_some(i))
             .map_or(Some(paragraph), |i| Some(&paragraph[0..i]))
     }
 }

@@ -1,3 +1,4 @@
+use crate::shaped_runs::ShapedRuns;
 use crate::{Attrs, Font, FontMatchAttrs, HashMap, ShapeBuffer};
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
@@ -181,9 +182,8 @@ pub struct FontSystem {
     /// Buffer for use in `FontFallbackIter`.
     pub(crate) monospace_fallbacks_buffer: BTreeSet<MonospaceFallbackInfo>,
 
-    /// Cache for shaped runs
-    #[cfg(feature = "shape-run-cache")]
-    pub shape_run_cache: crate::ShapeRunCache,
+    /// Glyphs of the runs shaped lately.
+    pub(crate) shaped_runs: ShapedRuns,
 
     /// List of fallbacks
     pub(crate) dyn_fallback: Box<dyn Fallback>,
@@ -297,8 +297,7 @@ impl FontSystem {
             weight_axes: HashMap::default(),
             font_codepoint_support_info_cache: HashMap::default(),
             monospace_fallbacks_buffer: BTreeSet::default(),
-            #[cfg(feature = "shape-run-cache")]
-            shape_run_cache: crate::ShapeRunCache::default(),
+            shaped_runs: ShapedRuns::default(),
             shape_buffer: ShapeBuffer::default(),
             dyn_fallback: Box::new(impl_fallback),
             fallbacks,
@@ -383,6 +382,7 @@ impl FontSystem {
         self.shape_revision = Arc::new(());
         self.font_matches_cache.clear();
         self.weight_axes.clear();
+        self.shaped_runs.clear();
         &mut self.db
     }
 
