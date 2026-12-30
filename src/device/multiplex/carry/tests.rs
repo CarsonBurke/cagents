@@ -23,12 +23,17 @@ fn handed_on(session: Bridged) -> Bridged {
     unsafe { Bridged::read_back(file, input, output) }.unwrap()
 }
 
-/// A device that hands its session on at each ping.
-fn restless() -> (Attended, Arc<AtomicUsize>) {
+/// A device that hands its session on at every `nth` ping.
+fn restless(nth: usize) -> (Attended, Arc<AtomicUsize>) {
     let handovers = Arc::new(AtomicUsize::new(0));
     let counted = handovers.clone();
     let window = Attended::served(move |mut session, open, _| {
-        while let Some(left) = serve(session, open.clone(), || true)? {
+        let mut pings = 0;
+        let mut replaced = || {
+            pings += 1;
+            pings % nth == 0
+        };
+        while let Some(left) = serve(session, open.clone(), &mut replaced)? {
             counted.fetch_add(1, Ordering::SeqCst);
             session = handed_on(left);
         }
@@ -72,10 +77,22 @@ impl Upload {
     }
 }
 
-/// More than a stream's credit goes through in both directions, and each
-/// handover comes in the middle of a frame.
 #[test]
 fn no_byte_is_lost_or_repeated_over_many_handovers() {
+    assert!(!hand_on_while_uploading(1, &[0; 8]));
+}
+
+/// Each version packs from the first ping to its handover at the second, and
+/// what waits then is packed by the one that stops.
+#[test]
+fn no_byte_is_lost_or_repeated_between_versions_that_pack() {
+    assert!(hand_on_while_uploading(2, &packed::ping(0)));
+}
+
+/// More than a stream's credit goes through in both directions, and each
+/// handover comes in the middle of a frame. Returns whether any of it arrived
+/// packed.
+fn hand_on_while_uploading(nth: usize, ping: &[u8]) -> bool {
     const ROUNDS: usize = 40;
     const CHUNK: usize = 20_000;
     const { assert!(ROUNDS * CHUNK > 2 * WINDOW) };
@@ -84,7 +101,7 @@ fn no_byte_is_lost_or_repeated_over_many_handovers() {
         outbound.push(kind, 1, payload);
         Vec::from(outbound.bytes)
     };
-    let (mut window, handovers) = restless();
+    let (mut window, handovers) = restless(nth);
     let daemon = window.open(1);
     let echo = thread::spawn(move || {
         io::copy(&mut &daemon, &mut &daemon).unwrap();
@@ -109,7 +126,7 @@ fn no_byte_is_lost_or_repeated_over_many_handovers() {
         upload.credit -= CHUNK;
         upload.window.window.write_all(&rest).unwrap();
         upload.give_credit();
-        upload.window.say(Kind::Ping, 0, &[0; 8]);
+        upload.window.say(Kind::Ping, 0, ping);
         let mut frame = framed(Kind::Data, chunk);
         rest = frame.split_off(CHUNK / 2);
         upload.window.window.write_all(&frame).unwrap();
@@ -126,18 +143,22 @@ fn no_byte_is_lost_or_repeated_over_many_handovers() {
     echo.join().unwrap();
     let received = upload.received;
     assert!(received == sent, "{} of {}", received.len(), sent.len());
-    assert_eq!(handovers.load(Ordering::SeqCst), ROUNDS);
+    assert_eq!(handovers.load(Ordering::SeqCst), ROUNDS / nth);
     let Attended {
-        window, session, ..
+        window,
+        decoder,
+        session,
+        ..
     } = upload.window;
     window.shutdown(std::net::Shutdown::Write).unwrap();
     session.join().unwrap().unwrap();
+    decoder.has_unpacked()
 }
 
 /// Which half of a stream has ended goes along.
 #[test]
 fn a_half_closed_stream_goes_on_with_its_other_half() {
-    let (mut window, handovers) = restless();
+    let (mut window, handovers) = restless(1);
     let mut asked = window.open(1);
     let mut told = window.open(2);
     window.say(Kind::Eof, 1, &[]);
@@ -163,7 +184,7 @@ fn a_half_closed_stream_goes_on_with_its_other_half() {
 /// version serves it by then.
 #[test]
 fn a_stream_whose_service_left_ends_once_its_last_words_are_taken() {
-    let (mut window, handovers) = restless();
+    let (mut window, handovers) = restless(1);
     let mut service = window.open(1);
     service.write_all(b"last words").unwrap();
     drop(service);

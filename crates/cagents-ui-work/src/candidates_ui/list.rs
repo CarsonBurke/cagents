@@ -1244,7 +1244,7 @@ impl<'a> View<'a> {
         let (text, class): (Cow<'a, str>, TextClass) = if let Some(halt) = halt {
             let class: TextClass = match halt {
                 // It goes on without the person once there is usage again.
-                Halt::OutOfUsage(_) => design::muted_text,
+                Halt::OutOfUsage { .. } => design::muted_text,
                 Halt::Stopped(_) => design::warning_text,
             };
             (halt_words(halt, also.is_none(), calendar).into(), class)
@@ -1371,7 +1371,8 @@ impl<'a> View<'a> {
     ) -> Element<'a, Action> {
         if let Some((chat, halt)) = halt {
             let (state, more) = match halt {
-                Halt::OutOfUsage(_) => (AttentionState::Limited, None),
+                Halt::OutOfUsage { goes_on: true, .. } => (AttentionState::UsageWait, None),
+                Halt::OutOfUsage { .. } => (AttentionState::Limited, None),
                 Halt::Stopped(fact) => (AttentionState::of_left(fact), fact.detail.as_deref()),
             };
             if let Some(icon) = state.glyph() {
@@ -1879,7 +1880,7 @@ impl Place {
 /// room for `advice`, what the person can do about it.
 fn halt_words(halt: &Halt, advice: bool, calendar: &Calendar) -> String {
     match halt {
-        Halt::OutOfUsage(words) => words.clone(),
+        Halt::OutOfUsage { words, .. } => words.clone(),
         Halt::Stopped(fact) => {
             let mut words = fact.words.chars();
             let words: String = words
@@ -2148,7 +2149,10 @@ mod tests {
             stopped("crashed", None),
             "Crashed. Open its chat to carry on"
         );
-        let limited = Halt::OutOfUsage("Out of usage until 17:00".into());
+        let limited = Halt::OutOfUsage {
+            words: "Out of usage until 17:00".into(),
+            goes_on: false,
+        };
         assert_eq!(
             halt_words(&limited, true, &calendar),
             "Out of usage until 17:00"

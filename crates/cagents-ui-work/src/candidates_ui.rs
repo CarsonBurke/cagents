@@ -117,7 +117,11 @@ impl Seen {
 pub enum Halt {
     /// Its account has no usage left, as
     /// [`crate::usage_limit::out_of_usage`] says it.
-    OutOfUsage(String),
+    OutOfUsage {
+        words: String,
+        /// Whether it goes on by itself once there is some again.
+        goes_on: bool,
+    },
     /// It stopped before it was done, and nobody asked it to.
     Stopped(Fact),
 }
@@ -127,7 +131,7 @@ impl Halt {
     /// agents that stopped, by when.
     fn stopped_at(&self) -> (bool, Option<u64>) {
         match self {
-            Self::OutOfUsage(_) => (false, None),
+            Self::OutOfUsage { .. } => (false, None),
             Self::Stopped(fact) => (true, fact.at_ms),
         }
     }
@@ -1453,7 +1457,7 @@ impl State {
         session.waits_on_user()
             || match self.halts.get(&session.id) {
                 // Its provider can still call this work.
-                Some(Halt::OutOfUsage(_)) => false,
+                Some(Halt::OutOfUsage { .. }) => false,
                 // It is being tried again, which the daemon says next.
                 Some(Halt::Stopped(_)) => matches!(
                     session.state,
@@ -1523,7 +1527,7 @@ impl State {
         let until = match halt {
             // The time of one cut off can be from before its last changes.
             Halt::Stopped(fact) if fact.kind != CUT_OFF => fact.at_ms,
-            Halt::Stopped(_) | Halt::OutOfUsage(_) => None,
+            Halt::Stopped(_) | Halt::OutOfUsage { .. } => None,
         };
         let changed = |item: &crate::work::Item| {
             let others = item

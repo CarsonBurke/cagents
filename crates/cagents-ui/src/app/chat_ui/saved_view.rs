@@ -278,6 +278,15 @@ impl Runtime {
         }
     }
 
+    /// Whether what goes on a page with nothing on it comes by itself.
+    pub(super) fn page_is_on_its_way(&self) -> bool {
+        (!self.disconnected && matches!(self.connection, Connection::Connecting))
+            || match self.empty_page() {
+                EmptyPage::Starting | EmptyPage::OpeningSaved | EmptyPage::Quiet => true,
+                EmptyPage::Unbegun | EmptyPage::NeedsConnection => false,
+            }
+    }
+
     /// Whether the page began to wait for its agent too lately to say so.
     pub(super) fn page_is_quiet(&self) -> bool {
         matches!(
@@ -2170,6 +2179,36 @@ mod tests {
             preparation::drain_fixture(chat_runtime_mut(&mut app, card));
             assert_eq!(chat_runtime(&app, card).snapshot.items.len(), 2);
             assert_eq!(chat_runtime_attempt(&app, card), attempt);
+        }
+    }
+
+    /// The UI trace times a launch to the first frame in which its chats can be
+    /// read, or say why they can't.
+    #[test]
+    fn a_view_has_opened_once_its_chats_can_be_read() {
+        for readable in [true, false] {
+            let (mut app, card, _) = live_app_for(Provider::Claude, Some(THREAD));
+            let attempt = reopen(&mut app, card);
+            assert!(app.visible_panes_opening(), "the window has no size yet");
+            size(&mut app);
+            assert!(app.visible_panes_opening(), "the page is still empty");
+            waited(&mut app, attempt);
+            let view = opening(&app, card);
+            waited(&mut app, attempt);
+            assert!(app.visible_panes_opening(), "it only says that it opens");
+            if readable {
+                let handle = saved(&app, card, page("The shed is tidy."));
+                answer(&mut app, view, Ok(handle));
+                preparation::drain_fixture(chat_runtime_mut(&mut app, card));
+                assert!(app.chat_start_pending(card));
+            } else {
+                answer_start(&mut app, attempt, Err(chat::StartFailure::retry(REASON)));
+                answer(&mut app, view, Err(unreached()));
+            }
+            assert!(!app.visible_panes_opening(), "readable: {readable}");
+
+            chat_runtime_mut(&mut app, card).connection = Connection::AwaitingAdmission;
+            assert!(app.visible_panes_opening(), "its pane shows only the wait");
         }
     }
 

@@ -168,23 +168,12 @@ pub fn checkbox<'a, Message>(state: impl Into<CheckState>) -> Checkbox<'a, Messa
     Checkbox::new(state)
 }
 
-/// A setting that is on or off and takes effect at once. Add the label with
-/// `.label(..)`.
+/// A setting that is on or off and takes effect at once: the one switch, at
+/// one size, wherever it stands. Add the label with `.label(..)`.
 pub fn toggle<'a, Message>(on: bool) -> widget::Toggler<'a, Message> {
     widget::toggler(on)
-        .size(design::STATUS_ICON_SIZE)
         .text_size(design::text_body())
         .spacing(space::M)
-}
-
-/// A compact toggle for dense popover footers and inline rows (such as
-/// `Fast mode`), sized proportionally to 12–13px labels instead of a heavy
-/// settings-page switch.
-pub fn compact_toggle<'a, Message>(on: bool) -> widget::Toggler<'a, Message> {
-    widget::toggler(on)
-        .size(design::ROW_ICON_SIZE)
-        .text_size(design::text_description())
-        .spacing(space::S)
 }
 
 /// What a field is doing, which sets its edge and fill.
@@ -341,6 +330,92 @@ pub fn editor_card<'a, Message: Clone + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The handle tells on from off, so it stands out from its track whatever
+    /// accent the desktop has, pale, dark or grey, and the lit track stands
+    /// out from the pane.
+    #[test]
+    fn the_switch_shows_on_every_theme_and_accent() {
+        use iced::widget::toggler::{Catalog, Status};
+
+        let accents = [
+            "a8b8ff", "f7e062", "ffffff", "808080", "000000", "10104a", "ff0000",
+        ]
+        .map(|hex| {
+            hex.parse::<cosmic::cosmic_theme::palette::Srgb<u8>>()
+                .unwrap()
+        });
+        let mut themes = design::every_theme();
+        for (name, theme) in design::every_theme() {
+            for accent in accents {
+                let mut cosmic = theme.cosmic().clone();
+                cosmic.accent.base = accent.into_format().into();
+                themes.push((
+                    format!("{name} with {accent:x}"),
+                    cosmic::Theme::custom(std::sync::Arc::new(cosmic)),
+                ));
+            }
+        }
+        for (name, theme) in themes {
+            let color = |background| match background {
+                iced::Background::Color(color) => color,
+                iced::Background::Gradient(_) => panic!("{name}: a plain track"),
+            };
+            for is_toggled in [false, true] {
+                for status in [
+                    Status::Active { is_toggled },
+                    Status::Hovered { is_toggled },
+                ] {
+                    let style = theme.style(&(), status);
+                    let shows = design::contrast(color(style.background), color(style.foreground));
+                    assert!(shows >= 2.99, "{name}, {status:?}: {shows}");
+                }
+            }
+            let lit = theme.style(&(), Status::Active { is_toggled: true });
+            let lit = design::contrast(color(lit.background), design::base(&theme));
+            assert!(lit >= 2.99, "{name}: the lit track is {lit} on its pane");
+        }
+    }
+
+    /// Drawn small, it is still pressed from the top to the bottom of the 24
+    /// px it has in its row, which is no taller for it.
+    #[test]
+    fn a_switch_is_small_and_keeps_its_rows_height() {
+        use iced::advanced::{
+            Layout, Shell, Widget, clipboard, layout::Limits, mouse::Cursor, widget::Tree,
+        };
+        use iced::{Point, Size, mouse};
+
+        let mut switch: widget::Toggler<'_, bool> = toggle(false).on_toggle(|on| on);
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(&switch as &dyn Widget<bool, cosmic::Theme, cosmic::Renderer>);
+        let node = switch.layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, Size::new(300.0, 300.0)),
+        );
+        assert_eq!(node.size(), Size::new(30.0, 24.0));
+
+        for y in [1.0, 23.0] {
+            let mut messages = Vec::new();
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                switch.update(
+                    &mut tree,
+                    &iced::Event::Mouse(event),
+                    Layout::new(&node),
+                    Cursor::Available(Point::new(15.0, y)),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &iced::Rectangle::with_size(node.size()),
+                );
+            }
+            assert_eq!(messages, [true], "pressed at {y}");
+        }
+    }
 
     /// What empties a search doesn't make its field grow as it appears.
     #[test]

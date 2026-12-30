@@ -3249,13 +3249,13 @@ impl Runtime {
         self.resumes_in_place()
             && !self.disconnected
             && !self.closed_elsewhere
-            && self.start_blocked.is_none()
             && !self.capacity_refused()
             && !self.missing_cli_failed()
             && self.auth_error().is_none()
             && !self.terminal_handoff_stopped
             && !self.has_connected_saved_history(&self.snapshot)
-            && !self.offers_fresh_conversation()
+            && (self.agent_may_still_run()
+                || (self.start_blocked.is_none() && !self.offers_fresh_conversation()))
             && self.snapshot.read_only_reason.is_none()
     }
 

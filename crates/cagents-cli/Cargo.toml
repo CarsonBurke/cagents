@@ -57,3 +57,4 @@ cagents-window-keeper = { path = "../cagents-window-keeper" }
 cagents = { path = "../..", default-features = false, features = ["test-support"] }
 ed25519-dalek.workspace = true
 postcard = { workspace = true, features = ["use-std"] }
+zstd.workspace = true

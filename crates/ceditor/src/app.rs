@@ -2132,7 +2132,7 @@ impl Editor {
                     vec![settings_field(
                         "Language-server assistance",
                         "Semantic diagnostics, completion, and hover. Configure language_servers in the preferences file, then restart ceditor.",
-                        widget::toggler(self.language_server_assistance)
+                        ui_controls::field::toggle(self.language_server_assistance)
                             .label("Enable language servers".to_owned())
                             .on_toggle(Message::LanguageServerAssistance)
                             .into(),

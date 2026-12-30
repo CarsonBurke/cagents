@@ -3496,8 +3496,9 @@ with **Retry**. No message is sent again. One that was queued goes before the ne
 you send; one that may already have arrived is left out, and offers **Send again**.
 
 If the chat can't be brought back, it says what went wrong and keeps your message; **Retry**
-sends it. When cagents can't tell whether the agent is still running, it doesn't start it a
-second time: **Start a new chat** opens one with your message in it, without the earlier
+sends it. When the agent may still be running, cagents doesn't start it a second time.
+**Details** names the process that may be it, where it is known; once that has ended, send
+your message again. Or **Start a new chat**, with your message in it but without the earlier
 conversation. An agent that crashed says what happened until you send your next message.
 
 In a long chat, use **Load earlier history** to go back and **New activity**, shown
@@ -3590,7 +3591,9 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   point at the row for the rest. Tabs, the **Alt+Tab** list, the palette and the
   narrow sidebar use the same marks:
   - A **yellow mark**: an agent waits for you, with a question, an approval or
-    a plan.
+    a plan, or is out of usage and won't continue by itself.
+  - A **grey hourglass**: an agent is out of usage and continues by itself. The
+    row's tooltip says when, if that is known.
   - A **red mark**: a chat's last turn failed, crashed or was cut off. A row
     with both shows the yellow one. A turn you stopped yourself is never marked.
   - A **small dot**: something finished, and you haven't looked at it. The

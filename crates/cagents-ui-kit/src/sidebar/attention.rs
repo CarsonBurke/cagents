@@ -17,6 +17,9 @@ pub enum State {
     /// Doing nothing itself while a command or other task it left running,
     /// or a subagent's, goes on; what that is, the row's own line says.
     Background,
+    /// Out of usage, and going on by itself once there is some again. It asks
+    /// nothing of the person, unlike [`Self::Limited`].
+    UsageWait,
     Unread,
     Working,
     /// Unread news of a run that ended without its provider saying how:
@@ -24,7 +27,7 @@ pub enum State {
     /// look. Not a failure, since nothing is known to have gone wrong, and
     /// less pressing than a limit, which stops the agent until it resets.
     Unconfirmed,
-    /// A provider usage limit stops the agent until it resets.
+    /// A provider usage limit stops the agent, and it won't go on by itself.
     Limited,
     Failed,
     /// Waiting on the user for something its provider does not name.
@@ -46,12 +49,14 @@ pub enum Mark {
     Dot,
 }
 
-/// The palette a state is drawn in. Yellow is reserved for agents actively
-/// waiting on the user or stopped by a usage limit, red for failures, calm
-/// for work in progress, and the accent for unread updates (both finished and
-/// with an unknown outcome).
+/// The palette a state is drawn in. Yellow is reserved for agents that can't
+/// go on without the user: those waiting on them, and those a usage limit
+/// stopped for good. Red is for failures, calm for work in progress, the
+/// accent for unread updates (both finished and with an unknown outcome), and
+/// the muted ink of an informative icon for what asks nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
+    Quiet,
     Activity,
     News,
     Attention,
@@ -61,6 +66,7 @@ pub enum Tone {
 impl Tone {
     pub fn color(self) -> fn(&cosmic::Theme) -> cosmic::iced::Color {
         match self {
+            Self::Quiet => crate::design::muted_icon_color,
             Self::Activity => crate::design::activity_color,
             Self::News => crate::design::accent_color,
             Self::Attention => crate::design::warning_color,
@@ -79,8 +85,9 @@ pub struct Look {
 }
 
 impl State {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Background,
+        Self::UsageWait,
         Self::Unread,
         Self::Working,
         Self::Unconfirmed,
@@ -118,6 +125,11 @@ impl State {
                 Mark::Glyph(Icon::UsageLimit),
                 Tone::Attention,
                 "Out of usage",
+            ),
+            Self::UsageWait => (
+                Mark::Glyph(Icon::UsageWait),
+                Tone::Quiet,
+                "Waiting for usage",
             ),
             Self::Failed => (
                 Mark::Glyph(Icon::Error),
@@ -258,6 +270,9 @@ pub struct Summary {
     /// Those of `question` that a web page asks rather than an agent.
     pub pages: usize,
     pub limited: usize,
+    /// Those of `limited` that go on by themselves once there is usage; see
+    /// [`State::UsageWait`].
+    pub usage_wait: usize,
     /// Agents that do nothing themselves while something they left running
     /// goes on; see [`State::Background`].
     pub background: usize,
@@ -286,6 +301,7 @@ impl Summary {
             question: usize::from(activity == Some(ActivityState::Question)),
             pages: 0,
             limited: 0,
+            usage_wait: 0,
             background: usize::from(activity.is_some_and(ActivityState::runs_in_background)),
             left_running: usize::from(activity == Some(ActivityState::LeftRunning)),
         }
@@ -353,6 +369,22 @@ impl Summary {
         self
     }
 
+    /// A card whose agent goes on by itself once its account has usage again.
+    /// The limit says how its run ended, so news that only says that is
+    /// unknown adds nothing for the user to look into.
+    pub fn waiting_for_usage(mut self, waits: bool) -> Self {
+        if waits && self.limited != 0 {
+            self.usage_wait = self.limited;
+            self.unconfirmed = 0;
+        }
+        self
+    }
+
+    /// Those a usage limit stops that go on only once the user acts.
+    fn stuck(self) -> usize {
+        self.limited - self.usage_wait
+    }
+
     /// A card whose agent asked for something only the user can grant
     /// outside its provider's own prompts, such as scheduled work. It waits
     /// on the user's approval, which outranks whatever else it reports, and
@@ -386,7 +418,7 @@ impl Summary {
             Some(State::Waiting)
         } else if self.failed != 0 {
             Some(State::Failed)
-        } else if self.limited != 0 {
+        } else if self.stuck() != 0 {
             Some(State::Limited)
         } else if self.unconfirmed != 0 {
             Some(State::Unconfirmed)
@@ -394,6 +426,8 @@ impl Summary {
             Some(State::Working)
         } else if self.unread != 0 {
             Some(State::Unread)
+        } else if self.usage_wait != 0 {
+            Some(State::UsageWait)
         } else if self.background != 0 {
             Some(State::Background)
         } else {
@@ -417,11 +451,11 @@ impl Summary {
 
     /// What the Attention list puts in front of the user: an agent waiting
     /// for input, a failure, an unread run of unknown outcome, or a usage
-    /// limit. A finished chat nobody read yet is not: it needs nothing, and
+    /// limit it won't go on from by itself. A finished chat nobody read yet is not: it needs nothing, and
     /// its own row says it is new. Nor is work in progress, which waits in
     /// its own section.
     pub fn needs_attention(self) -> bool {
-        self.waiting != 0 || self.failed != 0 || self.unconfirmed != 0 || self.limited != 0
+        self.waiting != 0 || self.failed != 0 || self.unconfirmed != 0 || self.stuck() != 0
     }
 
     /// Whether an agent is held up until the user does something: an
@@ -496,6 +530,8 @@ impl Summary {
             .max(other.question)
             .min(self.waiting - self.approval - self.plan);
         self.pages = self.pages.max(other.pages).min(self.question);
+        // One view may know of the wait and another only of the limit.
+        self.usage_wait = self.usage_wait.max(other.usage_wait);
         self.limited = self.limited.max(other.limited);
         self.background = self.background.max(other.background);
         self.left_running = self
@@ -518,6 +554,7 @@ impl Summary {
         self.question += other.question;
         self.pages += other.pages;
         self.limited += other.limited;
+        self.usage_wait += other.usage_wait;
         self.background += other.background;
         self.left_running += other.left_running;
     }
@@ -537,6 +574,7 @@ impl Summary {
             .min(waiting - approval - plan);
         let failed = self.failed.saturating_sub(other.failed);
         let crashed = self.crashed.saturating_sub(other.crashed).min(failed);
+        let limited = self.limited.saturating_sub(other.limited);
         let background = self.background.saturating_sub(other.background);
         Self {
             unread: self.unread.saturating_sub(other.unread),
@@ -554,7 +592,11 @@ impl Summary {
             plan,
             question,
             pages: self.pages.saturating_sub(other.pages).min(question),
-            limited: self.limited.saturating_sub(other.limited),
+            limited,
+            usage_wait: self
+                .usage_wait
+                .saturating_sub(other.usage_wait)
+                .min(limited),
             background,
             left_running: self
                 .left_running
@@ -577,6 +619,7 @@ impl Summary {
         self.question -= other.question;
         self.pages -= other.pages;
         self.limited -= other.limited;
+        self.usage_wait -= other.usage_wait;
         self.background -= other.background;
         self.left_running -= other.left_running;
     }
@@ -642,8 +685,8 @@ impl Summary {
                 parts.push(counted(count, "chat", failure.word()));
             }
         }
-        if self.limited != 0 {
-            parts.push(agents(self.limited, State::Limited));
+        if self.stuck() != 0 {
+            parts.push(agents(self.stuck(), State::Limited));
         }
         if self.unconfirmed != 0 {
             parts.push(counted(
@@ -666,6 +709,9 @@ impl Summary {
         if self.unread != 0 {
             let plural = if self.unread == 1 { "" } else { "s" };
             parts.push(format!("{} unread chat{plural}", self.unread));
+        }
+        if self.usage_wait != 0 {
+            parts.push(agents(self.usage_wait, State::UsageWait));
         }
         if self.background != 0 {
             parts.push(agents(self.background, State::Background));
@@ -709,7 +755,7 @@ impl Summary {
                 parts.push(failure.label());
             }
         }
-        if self.limited != 0 {
+        if self.stuck() != 0 {
             parts.push(State::Limited.look().label);
         }
         if self.unconfirmed != 0 {
@@ -724,6 +770,9 @@ impl Summary {
         }
         if self.unread != 0 {
             parts.push("Unread");
+        }
+        if self.usage_wait != 0 {
+            parts.push(State::UsageWait.look().label);
         }
         if self.background != 0 {
             parts.push(State::Background.look().label);
@@ -973,8 +1022,8 @@ mod tests {
     }
 
     /// Every state has a mark of its own, so it is told apart without its
-    /// colour. Yellow is reserved for active waits and usage limits, red for
-    /// failures, calm for work in progress, and news (including unread runs of
+    /// colour. Yellow is reserved for active waits and limits an agent won't go
+    /// on from by itself, red for failures, calm for work in progress, and news (including unread runs of
     /// unknown outcome) takes the accent so it never looks like a waiting
     /// decision.
     #[test]
@@ -985,6 +1034,7 @@ mod tests {
                 Mark::Glyph(Icon::AgentBackground),
                 Tone::Activity,
             ),
+            (State::UsageWait, Mark::Glyph(Icon::UsageWait), Tone::Quiet),
             (State::Unread, Mark::Dot, Tone::News),
             (State::Working, Mark::Spinner, Tone::Activity),
             (
@@ -1296,6 +1346,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Out of usage asks for the user only where the agent won't go on by
+    /// itself, in every count and beside one that will.
+    #[test]
+    fn a_limit_it_goes_on_from_by_itself_asks_nothing() {
+        let idle = Some(ActivityState::Idle);
+        let stuck = Summary::card(idle, false, None).limited(true);
+        let waits = stuck.waiting_for_usage(true);
+        assert_eq!(stuck.waiting_for_usage(false), stuck);
+        assert_eq!(waits.state(), Some(State::UsageWait));
+        assert!(stuck.needs_attention() && !waits.needs_attention());
+        assert_eq!(waits.description(), "1 agent waiting for usage");
+        assert_eq!(waits.pane_description(), "Waiting for usage");
+        // Without a limit there is nothing to wait for.
+        let idle_card = Summary::card(idle, false, None);
+        assert_eq!(idle_card.waiting_for_usage(true), idle_card);
+        // News of how its run ended is read, not looked into.
+        let unread = Summary::card(idle, true, Some(Concern::Unconfirmed))
+            .limited(true)
+            .waiting_for_usage(true);
+        assert_eq!(unread.state(), Some(State::Unread));
+        assert!(!unread.needs_attention());
+
+        let mut both = waits;
+        both.add(stuck);
+        assert_eq!(both.state(), Some(State::Limited));
+        assert_eq!(
+            both.description(),
+            "1 agent out of usage, 1 agent waiting for usage"
+        );
+        assert_eq!(both.without(stuck).state(), Some(State::UsageWait));
+        both.remove(stuck);
+        assert_eq!(both, waits);
+        both.union(stuck);
+        assert_eq!(both, waits, "two views of one agent");
     }
 
     #[test]

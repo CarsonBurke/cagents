@@ -14,10 +14,18 @@
 #   ended-failed   after a message whose start failed
 #   ended-retried  after pressing Retry, where that is offered
 #
-# With `forgotten` the daemon also loses its record of the agent's process, so
-# it refuses the window the chat. It then can't prove that the process is gone
-# and refuses the message's start too: `ended-replied` shows that refusal, and
-# the scene stops there.
+# With `forgotten` the daemon also loses its record of the agent's process, and
+# the scene stops at `ended-replied`: nothing of the agent runs, so the message
+# starts it again. With `forgotten running` another process still has the
+# conversation open, and `ended-replied` shows the refusal. Four more shots:
+#
+#   ended-narrow   the refusal in a narrow pane
+#   ended-details  the refusal with its Details open
+#   ended-empty    the refusal without a message in the box
+#   ended-fresh    after pressing Start a new chat
+#
+# With `forgotten ends` that process ends instead, and `ended-again` shows what
+# sending the refused message once more does.
 #
 # With `abort` only the daemon goes, by the signal its stall watchdog ends it
 # with, while one chat is idle and another works, and is back three seconds
@@ -78,6 +86,21 @@ send() {
     evidence drive key Return >/dev/null
     [ -z "${2:-}" ] || evidence shot "$2"
     sleep 8
+}
+
+# size_pane TEST WIDTH: goes through the pane's width presets until its message
+# box passes `[ its width TEST WIDTH ]`.
+size_pane() {
+    local width
+    for _ in $(seq 10); do
+        width=$(evidence drive --observer a11y observe 2>/dev/null |
+            sed -nE 's/^ *\[a[0-9]+\] +[0-9]+, +[0-9]+ +([0-9]+)x[0-9]+ +Message \[entry\]$/\1/p' | tail -1)
+        [ -z "$width" ] || [ ! "$width" "$1" "$2" ] || return 0
+        evidence drive key alt+w >/dev/null
+        sleep 1
+    done
+    printf 'the pane did not get %s %s wide\n' "$1" "$2" >>"$said"
+    return 1
 }
 
 # reply TEXT: what the agent says to every message from here on.
@@ -170,7 +193,7 @@ end_agent agents
 sleep 4
 # The window first: native-evidence takes one that is killed for a failure.
 evidence nested niri msg action close-window >/dev/null
-sleep 2
+timeout 60 bash -c 'until [ -f "$1" ]; do sleep 0.2; done' - "$CAGENTS_EVIDENCE_TASK/session/app-exited"
 end_agent all
 sleep 1
 if [ "${1:-}" = forgotten ]; then
@@ -181,6 +204,18 @@ with sqlite3.connect(store) as db:
     for table in ("native_actor_cursors", "native_actor_ownerships"):
         db.execute(f"DELETE FROM {table}")
 PY
+fi
+if [ "${2:-}" = running ] || [ "${2:-}" = ends ]; then
+    transcript=$(find "$fx/home/.claude/projects" -name '*.jsonl' -printf '%T@ %f\n' | sort -n | tail -1)
+    conversation=${transcript##* }
+    mkdir -p "$fx/still-running"
+    cp /bin/sh "$fx/still-running/claude"
+    # It waits for a line that never comes.
+    mkfifo "$fx/still-running/wait"
+    (cd "$project" && exec "$fx/still-running/claude" -c 'read -r _' claude \
+        --resume "${conversation%.jsonl}" <>"$fx/still-running/wait") &
+    running=$!
+    trap 'kill "$running" 2>/dev/null || :' EXIT
 fi
 nohup "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" relaunch \
     </dev/null >"$CAGENTS_EVIDENCE_TASK/logs/ended-relaunch-${SIDE:-side}.log" 2>&1 &
@@ -195,7 +230,40 @@ shot ended
 reply 'I checked the links again. All of them work.'
 send 'Check the links once more' ended-sent
 shot ended-replied
-[ "${1:-}" != forgotten ] || exit 0
+if [ "${1:-}" = forgotten ]; then
+    case ${2:-} in
+    running)
+        # A pane fills the window unless a narrow one is beside it.
+        press 'New terminal here'
+        evidence drive key alt+w >/dev/null
+        press 'Chat pane Tidy the docs'
+        size_pane -lt 400
+        shot ended-narrow
+        size_pane -gt 500
+        press 'Show technical details'
+        shot ended-details
+        press 'Hide technical details'
+        press Message
+        evidence drive key ctrl+a >/dev/null
+        evidence drive key ctrl+x >/dev/null
+        shot ended-empty
+        press Message
+        evidence drive key ctrl+v >/dev/null
+        sleep 1
+        press 'Start a new chat'
+        sleep 4
+        shot ended-fresh
+        ;;
+    ends)
+        kill "$running"
+        press Message
+        evidence drive key Return >/dev/null
+        sleep 8
+        shot ended-again
+        ;;
+    esac
+    exit 0
+fi
 
 end_agent agents
 sleep 4

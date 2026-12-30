@@ -1188,6 +1188,8 @@ pub(super) struct State {
     receiver: async_channel::Receiver<(Target, Wake)>,
     generation: u64,
     phases: HashMap<CardId, Phase>,
+    /// What the chats that connect out of sight wait for.
+    ahead: start_line::Ahead,
     reopening_checkpoints: HashMap<CardId, pending_admission::ReopeningCheckpoint>,
     reopening_deadline: Option<Instant>,
     draft_checkpoints: HashMap<CardId, DraftStartCheckpoint>,
@@ -1424,6 +1426,7 @@ impl Default for State {
             receiver,
             generation: 0,
             phases: HashMap::new(),
+            ahead: start_line::Ahead::default(),
             reopening_checkpoints: HashMap::new(),
             reopening_deadline: None,
             draft_checkpoints: HashMap::new(),
@@ -1553,9 +1556,8 @@ impl State {
         state
     }
 
-    /// Whether `card` is still connecting to its conversation, for the UI
-    /// trace.
-    pub(super) fn connecting(&self, card: CardId) -> bool {
+    /// Whether `card` is still connecting to its conversation.
+    fn connecting(&self, card: CardId) -> bool {
         matches!(self.phases.get(&card), Some(Phase::Starting(_)))
     }
 
@@ -1632,6 +1634,7 @@ impl State {
             sender: _,
             receiver: _,
             generation: _,
+            ahead: _,
             reopening_deadline: _,
             abandoned: _,
             rebinding: _,
@@ -1779,7 +1782,7 @@ impl State {
             .chain(&self.rebinding)
             .map(|target| target.card)
             .chain(self.phases.iter().filter_map(|(card, phase)| {
-                if phase.waits_in_line() {
+                if phase.can_be_left() {
                     return None;
                 }
                 let holds = match phase {
@@ -4979,7 +4982,7 @@ pub(super) struct Runtime {
     mode_to_remember: Option<String>,
     held_choices: held_choice::HeldChoices,
     /// The composer revision whose message a start that failed was made for,
-    /// so that Retry sends it again.
+    /// so that Retry sends it again. `None` once that message has left the box.
     unsent_by_start: Option<u64>,
     branch_picker: bool,
     /// How a Send now whose messages read as being sent stands, and since
