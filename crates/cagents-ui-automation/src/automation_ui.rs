@@ -48,7 +48,7 @@ mod trigger_form;
 mod triggers;
 mod unsent;
 use bot_action::CHANGED_MEANWHILE;
-pub use bot_action::{AGREEMENT_EVENTS, Seen, enables_unread, run_by_hand};
+pub use bot_action::{AGREEMENT_EVENTS, Seen, enables_as_agreed, enables_unread, run_by_hand};
 use bot_action::{Agreement, Asked, OnPage};
 pub use cagents_ui_kit::bot::BotAction;
 use cagents_ui_kit::bot::{held_reason, interrupted};
@@ -2275,6 +2275,9 @@ pub struct State {
     import: Option<import_review::ImportReview>,
     /// What was written when the window last went, until its form opens.
     unsent: Vec<crate::automations::UnsentAutomation>,
+    /// What each automation did as the person last saved it or turned it on
+    /// here; see [`State::agree_to`].
+    agreed: BTreeMap<Uuid, String>,
     /// What it showed in the window's last process, until it shows that.
     returning: Option<Returning>,
     discard_draft: Option<HeldBack>,
@@ -5002,6 +5005,9 @@ impl State {
                 }
                 Ok(Response::Automation(automation)) => {
                     let id = automation.id;
+                    if self.agrees_by(&pending, &automation) {
+                        self.agree_to(&automation);
+                    }
                     if self.selected.as_ref().map(|selected| selected.id) != Some(id) {
                         self.forget_lifecycle();
                     }
@@ -5105,7 +5111,7 @@ impl State {
                         && let Some(read) = &self.selected
                         && let Some(asked) = asks.action.on_page(read)
                     {
-                        match asks.agreement(read) {
+                        match asks.agreement(read, self.agreed_to(id)) {
                             Agreement::Given => {
                                 // Its runs are read after that.
                                 self.changed = true;

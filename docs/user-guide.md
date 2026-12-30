@@ -1769,9 +1769,9 @@ file](#share-automations-as-a-file) says how projects and saved commands are mat
 
 Right-click a bot in the sidebar for the same actions, and to pin it. **Enable**
 and **Run now** there, and **Paused** at the end of its row, start it at once if
-you enabled it before and it hasn't been changed since. Otherwise its page opens,
-for you to read and turn it on there; one that follows a saved command always
-opens. The switch in the inspector beside a bot's chat does the same, with what turning it on
+it does what it did when you last saved it or turned it on. If an agent, the command
+line or another device changed that since, its page opens for you to read and turn it
+on there. The same goes for a saved command it follows. The switch in the inspector beside a bot's chat does the same, with what turning it on
 allows beside it. The search button above the list finds a name, a folder, what starts a
 bot or a state: try `paused`, `failed` or `waiting`.
 

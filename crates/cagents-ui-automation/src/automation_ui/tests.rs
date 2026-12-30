@@ -10624,13 +10624,22 @@ fn receipts_of_something_else_agree_to_nothing() {
     let mut commanded = bot.clone();
     commanded.definition.command = running(7);
     assert!(!bot_action::agreed_before(&commanded, &page.events));
+    // An edit it stayed on through, as a new name is, changed nothing of it.
+    let Response::Audit(mut edited) =
+        recorded(&bot, &[Cause::Disabled, Cause::Edited, Cause::Enabled])
+    else {
+        unreachable!()
+    };
+    assert!(!bot_action::agreed_before(&bot, &edited.events));
+    edited.events[1].enabled = true;
+    assert!(bot_action::agreed_before(&bot, &edited.events));
     let mut system = page.events;
     system[1].actor = LifecycleActor::System;
     assert!(!bot_action::agreed_before(&bot, &system));
 }
 
-/// Nothing on record says how a saved command read when it was agreed to, so
-/// its page always shows it first.
+/// The daemon's record doesn't say how a saved command read when it was agreed
+/// to, so its page shows it first unless this window knows.
 #[test]
 fn one_that_runs_a_command_is_shown_before_it_starts() {
     for enabled in [true, false] {
@@ -10649,6 +10658,70 @@ fn one_that_runs_a_command_is_shown_before_it_starts() {
         assert_eq!(state.take_focus(), None, "it is moved there once");
         assert_eq!(said(&state, "Look into what is new"), 1);
     }
+}
+
+/// What the person saved or turned on here is turned on again by one press
+/// anywhere, until something else changes what it does.
+#[test]
+fn what_the_person_made_of_a_bot_is_turned_on_by_one_press() {
+    let mut bot = paused_bot();
+    bot.definition.command = running(7);
+    let mut state = State {
+        selected: Some(bot.clone()),
+        ..State::default()
+    };
+    for (pending, agrees) in [
+        (Pending::Mutate, true),
+        (Pending::AddTrigger, true),
+        (Pending::Turn { on: true }, true),
+        (Pending::Turn { on: false }, false),
+        (Pending::Show { id: bot.id }, false),
+        (Pending::RefreshAutomation, false),
+    ] {
+        assert_eq!(state.agrees_by(&pending, &bot), agrees);
+    }
+    let mut reworded = bot.clone();
+    reworded.definition.command = running(8);
+    assert!(
+        !state.agrees_by(&Pending::Mutate, &reworded),
+        "its command changed meanwhile"
+    );
+    state.agree_to(&bot);
+
+    let pressed = |now: &Automation, action| {
+        let mut state = State {
+            rows: vec![now.summary(None)].into(),
+            list_status: ListStatus::Loaded,
+            agreed: state.agreed_bots().clone(),
+            ..State::default()
+        };
+        // The row was drawn before the edit.
+        sent(state.update(Action::Bot {
+            id: now.id,
+            revision: now.revision - 1,
+            action,
+        }));
+        let next = answer(&mut state, Ok(Response::Automation(Box::new(now.clone()))));
+        (starts(next.as_ref()), state.take_focus())
+    };
+    for action in [BotAction::Enable, BotAction::Run] {
+        assert_eq!(pressed(&bot, action), (true, None));
+        let mut looks = bot.clone();
+        looks.definition.name = "Another name".into();
+        looks.definition.agent.model = Some("another".into());
+        assert_eq!(pressed(&looks, action), (true, None));
+        // As the command was edited, or an agent or the command line edited it.
+        let mut changed = bot.clone();
+        changed.definition.prompt = "Do something else".into();
+        assert_eq!(pressed(&changed, action), (false, action.button_id()));
+    }
+    let agreed = state.agreed_to(bot.id);
+    assert!(enables_as_agreed(&bot, agreed));
+    assert!(!enables_as_agreed(&bot, None));
+    bot.blocked = Some("Its last run may still be going".into());
+    assert!(!enables_as_agreed(&bot, state.agreed_to(bot.id)));
+    state.forget_unsent(|_| true);
+    assert!(state.agreed_bots().is_empty());
 }
 
 /// One that is on already runs unattended as it is.

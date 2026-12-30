@@ -1623,6 +1623,36 @@ impl Definition {
             && self.precheck == other.precheck
     }
 
+    /// Names what its runs do and may do, for telling whether that changed since
+    /// a person agreed to it: not what it is called, how it looks, or which model
+    /// it asks. The instructions of a saved command are those that
+    /// [`Self::prompt`] holds, so this is to be of an automation as it is shown.
+    pub fn what_it_does(&self) -> String {
+        use sha2::Digest as _;
+        let agent = &self.agent;
+        let command = self
+            .command
+            .as_ref()
+            .map(|command| (command.id, &command.input, &command.question));
+        let does = serde_json::json!([
+            self.prompt,
+            command,
+            agent.provider,
+            agent.account,
+            agent.permission_mode,
+            agent.target.repository,
+            agent.target.directory,
+            self.bot.project_agnostic,
+            self.when,
+            self.bot.extra_triggers,
+            self.precheck,
+        ]);
+        sha2::Sha256::digest(does.to_string())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     /// Whether saving it in place of `saved` pauses the automation until the
     /// person agrees to it again. `folder_replaced` is whether another folder
     /// is now where `saved` runs: saving it unchanged then confirms that one.
@@ -2682,6 +2712,48 @@ mod tests {
             serde_json::to_value(FiringState::Succeeded).unwrap(),
             "succeeded"
         );
+    }
+
+    #[test]
+    fn what_a_bot_does_leaves_out_how_it_looks_and_its_model() {
+        let target = agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let definition = builtin::default(builtin::PERMISSION_REVIEWER, target).unwrap();
+        let changes = |change: fn(&mut Definition)| {
+            let mut changed = definition.clone();
+            change(&mut changed);
+            assert_ne!(changed, definition);
+            changed.what_it_does() != definition.what_it_does()
+        };
+        assert!(!changes(|it| it.name.push('!')));
+        assert!(!changes(|it| it.bot.pinned = true));
+        assert!(!changes(|it| it.agent.model = Some("another".into())));
+        assert!(!changes(|it| it.reuse_minutes = Some(17)));
+        assert!(changes(|it| it.prompt.push('!')));
+        assert!(changes(
+            |it| it.agent.permission_mode = Some("another".into())
+        ));
+        assert!(changes(|it| it.agent.target.directory = "/other".into()));
+        assert!(changes(|it| {
+            it.when = When::PermissionPrompt {
+                scope: PromptScope::Project,
+            }
+        }));
+        assert!(changes(|it| {
+            it.bot.extra_triggers.push(When::External { label: None });
+        }));
+        assert!(changes(|it| {
+            it.command = Some(CommandChoice {
+                id: Uuid::nil(),
+                name: String::new(),
+                revision: None,
+                input: None,
+                question: None,
+            });
+        }));
     }
 
     #[test]

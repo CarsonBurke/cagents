@@ -62,26 +62,29 @@ pub enum Action {
     },
 }
 
-/// Turns on bot `id` if the person saw it at `revision` and agreed to just that
-/// before, and gives it as it then is; nothing where its page, which has all of
-/// its instructions, has to be read first.
+/// Turns on bot `id` if it does what the person last `agreed` to in this window,
+/// or if they saw it at `revision` and turned on just that before, and gives it
+/// as it then is; nothing where its page, which has all of its instructions, has
+/// to be read first.
 fn enable_agreed(
     mut send: impl FnMut(Request) -> Result<Response, String>,
     id: Uuid,
     revision: u64,
+    agreed: Option<&str>,
 ) -> Result<Option<Automation>, String> {
     let automation = shown_bot(id, send(Request::Show { id })?)?;
-    let agreed = match send(Request::Audit {
-        id,
-        before: None,
-        limit: crate::automation_ui::AGREEMENT_EVENTS,
-    }) {
-        Ok(Response::Audit(page)) => {
-            crate::automation_ui::enables_unread(&automation, revision, &page.events)
-        }
-        // A record that can't be read says nothing, so the page is.
-        _ => false,
-    };
+    let agreed = crate::automation_ui::enables_as_agreed(&automation, agreed)
+        || match send(Request::Audit {
+            id,
+            before: None,
+            limit: crate::automation_ui::AGREEMENT_EVENTS,
+        }) {
+            Ok(Response::Audit(page)) => {
+                crate::automation_ui::enables_unread(&automation, revision, &page.events)
+            }
+            // A record that can't be read says nothing, so the page is.
+            _ => false,
+        };
     if !agreed {
         return Ok(None);
     }
@@ -90,7 +93,11 @@ fn enable_agreed(
         revision: automation.revision,
         enabled: true,
         confirmed: true,
-        shown_command: None,
+        shown_command: automation
+            .definition
+            .command
+            .as_ref()
+            .and_then(|command| command.revision),
     })? {
         Response::Automation(updated) => Ok(Some(*updated)),
         other => {
@@ -363,9 +370,15 @@ impl Cagents {
         self.bot_inspector.errors.remove(&id);
         self.bot_inspector.turning.insert(id, true);
         let context = transport::Context::capture();
+        let agreed = self.automation_ui.agreed_to(id).map(str::to_owned);
         iced::Task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                enable_agreed(|request| context.clone().request(request), id, revision)
+                enable_agreed(
+                    |request| context.clone().request(request),
+                    id,
+                    revision,
+                    agreed.as_deref(),
+                )
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
@@ -546,9 +559,13 @@ impl Cagents {
             }
             Action::MutationFinished { id, result } => {
                 self.bot_inspector.mutating.remove(&id);
-                self.bot_inspector.turning.remove(&id);
+                let turned = self.bot_inspector.turning.remove(&id);
                 match result.as_ref() {
                     Ok(Some(updated)) => {
+                        if turned == Some(true) {
+                            self.automation_ui.agree_to(updated);
+                            self.save_unsent_text();
+                        }
                         self.bot_inspector.cache.insert(id, updated.clone());
                         self.bot_inspector.errors.remove(&id);
                         self.automation_ui.changed_to(updated);
@@ -1244,6 +1261,7 @@ mod tests {
                 },
                 bot.id,
                 saw,
+                None,
             );
             (asked, result)
         };
@@ -1285,6 +1303,59 @@ mod tests {
         }
         let (_, refused) = ask(bot.revision, Some(agreed), Err("It changed"));
         assert_eq!(refused, Err("It changed".to_owned()));
+    }
+
+    /// What the person last made of a bot in this window is turned on without
+    /// asking what the daemon recorded, at the command they read.
+    #[test]
+    fn a_bot_that_does_what_was_agreed_to_here_is_enabled_at_once() {
+        let mut bot = crate::automation_ui::test_support::automation();
+        bot.enabled = false;
+        bot.definition.command = Some(crate::automations::CommandChoice {
+            id: Uuid::new_v4(),
+            name: "Release check".into(),
+            revision: Some(7),
+            input: None,
+            question: None,
+        });
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.bot_inspector.turning.insert(bot.id, true);
+        drop(app.handle_bot_inspector(Action::MutationFinished {
+            id: bot.id,
+            result: Arc::new(Ok(Some(bot.clone()))),
+        }));
+        // It is there when the window comes back, and keeps none open.
+        let left = app.unsent_text();
+        assert!(left.is_empty() && left.agreed_bots.contains_key(&bot.id));
+        app.automation_ui.restore_agreed(Default::default());
+        app.restore_unsent_text(left);
+
+        // An edit elsewhere isn't agreed to by pinning the bot here.
+        let mut edited = bot.clone();
+        edited.definition.prompt = "Do something else".into();
+        drop(app.handle_bot_inspector(Action::MutationFinished {
+            id: bot.id,
+            result: Arc::new(Ok(Some(edited.clone()))),
+        }));
+        for (now, turns_on) in [(&bot, true), (&edited, false)] {
+            let mut commands = Vec::new();
+            let on = enable_agreed(
+                |request| match request {
+                    Request::Show { .. } => Ok(Response::Automation(Box::new(now.clone()))),
+                    Request::Audit { .. } => Err("The record can't be read".into()),
+                    Request::SetEnabled { shown_command, .. } => {
+                        commands.push(shown_command);
+                        Ok(Response::Automation(Box::new(now.clone())))
+                    }
+                    other => panic!("{other:?}"),
+                },
+                bot.id,
+                bot.revision,
+                app.automation_ui.agreed_to(bot.id),
+            );
+            assert_eq!(on.unwrap().is_some(), turns_on);
+            assert_eq!(commands, if turns_on { vec![Some(7)] } else { vec![] });
+        }
     }
 
     /// It says what starts the bot, where, and what went wrong; while it is

@@ -42,6 +42,7 @@ impl Cagents {
             answers: self.unsent_answers(),
             automations: self.automation_ui.unsent(),
             commands: self.commands.pane.unsent(),
+            agreed_bots: self.automation_ui.agreed_bots().clone(),
             chat,
             chat_picture,
         }
@@ -62,6 +63,7 @@ impl Cagents {
             .restore_unsent_messages(unsent.merges);
         self.chat_ui.unsent_answers = unsent.answers;
         self.automation_ui.restore_unsent(unsent.automations);
+        self.automation_ui.restore_agreed(unsent.agreed_bots);
         self.commands.pane.restore_unsent(unsent.commands);
     }
 

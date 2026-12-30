@@ -42,7 +42,7 @@ impl OnPage for BotAction {
         if !matches!(self, Self::Run | Self::Enable) {
             Agreement::Given
         } else if automation.definition.command.is_some() {
-            // Nothing on record says how the command read then.
+            // The daemon's record doesn't say how the command read then.
             Agreement::Wanted
         } else if automation.enabled {
             Agreement::Given
@@ -70,9 +70,13 @@ pub(super) struct Asked {
 }
 
 impl Asked {
-    pub(super) fn agreement(self, automation: &Automation) -> Agreement {
+    /// `agreed` is what the automation did as the person last agreed to it here.
+    /// Without a `seen` revision, its page was asked for to be read.
+    pub(super) fn agreement(self, automation: &Automation, agreed: Option<&str>) -> Agreement {
         let starts = matches!(self.action, BotAction::Run | BotAction::Enable);
-        if starts && self.seen != Some(automation.revision) {
+        if starts && self.seen.is_some() && does_as_agreed(automation, agreed) {
+            Agreement::Given
+        } else if starts && self.seen != Some(automation.revision) {
             Agreement::Wanted
         } else {
             self.action.agreement(automation)
@@ -97,6 +101,18 @@ pub fn run_by_hand(
     })
 }
 
+/// Whether `automation`, as it is shown, does what it did as the person last
+/// `agreed` to it. A new name or model is no change to that.
+fn does_as_agreed(automation: &Automation, agreed: Option<&str>) -> bool {
+    agreed.is_some_and(|agreed| agreed == automation.definition.what_it_does())
+}
+
+/// Whether `automation` can be turned on wherever the person is, because it
+/// does what they last [`agreed`](State::agreed_to) to.
+pub fn enables_as_agreed(automation: &Automation, agreed: Option<&str>) -> bool {
+    BotAction::Enable.on_page(automation).is_some() && does_as_agreed(automation, agreed)
+}
+
 /// How many of the newest lifecycle events say whether something was agreed to.
 pub const AGREEMENT_EVENTS: usize = PAUSE_CAUSE_EVENTS;
 
@@ -113,7 +129,7 @@ pub fn enables_unread(
         seen: Some(saw),
     };
     BotAction::Enable.on_page(automation).is_some()
-        && asked.agreement(automation) == Agreement::OnRecord
+        && asked.agreement(automation, None) == Agreement::OnRecord
         && agreed_before(automation, events)
 }
 
@@ -129,7 +145,8 @@ pub(super) enum Agreement {
 }
 
 /// Whether a person turned `automation` on as it is now, by its newest
-/// lifecycle `events`: it has only been paused and turned on since.
+/// lifecycle `events`: it has only been paused and turned on since. An edit that
+/// left it on, as a new name does, changed nothing they agree to.
 pub(super) fn agreed_before(
     automation: &Automation,
     events: &[crate::automations::LifecycleEvent],
@@ -142,11 +159,9 @@ pub(super) fn agreed_before(
             .is_some_and(|newest| newest.revision == automation.revision)
         && events
             .iter()
-            .find(|event| {
-                matches!(
-                    event.cause,
-                    Cause::Enabled | Cause::Edited | Cause::Moved | Cause::Created
-                )
+            .find(|event| match event.cause {
+                Cause::Edited => !event.enabled,
+                cause => matches!(cause, Cause::Enabled | Cause::Moved | Cause::Created),
             })
             .is_some_and(|event| {
                 event.cause == Cause::Enabled && event.actor == LifecycleActor::UserManagement
@@ -173,6 +188,49 @@ impl Seen {
 }
 
 impl State {
+    /// Whether the reply to `pending` is what the person made of the automation
+    /// here, or turned on. One whose saved command changed since they read it
+    /// says something they haven't seen.
+    pub(super) fn agrees_by(&self, pending: &Pending, reply: &Automation) -> bool {
+        let shown = match pending {
+            Pending::Save => self
+                .draft
+                .as_ref()
+                .and_then(|draft| draft.agreed_command.clone().ok()),
+            Pending::Mutate
+            | Pending::AddTrigger
+            | Pending::Turn { on: true }
+            | Pending::SaveFolder(_)
+            | Pending::ResumeFolder(_) => self
+                .selected
+                .as_ref()
+                .filter(|shown| shown.id == reply.id)
+                .map(shown_command),
+            _ => None,
+        };
+        shown == Some(shown_command(reply))
+    }
+
+    /// The person saved `automation` or turned it on, as it is here. Until it
+    /// does something else, turning it on again takes one press anywhere.
+    pub fn agree_to(&mut self, automation: &Automation) {
+        self.agreed
+            .insert(automation.id, automation.definition.what_it_does());
+    }
+
+    /// What the automation `id` did as the person last agreed to it here.
+    pub fn agreed_to(&self, id: Uuid) -> Option<&str> {
+        self.agreed.get(&id).map(String::as_str)
+    }
+
+    pub fn agreed_bots(&self) -> &BTreeMap<Uuid, String> {
+        &self.agreed
+    }
+
+    pub fn restore_agreed(&mut self, agreed: BTreeMap<Uuid, String>) {
+        self.agreed = agreed;
+    }
+
     /// Does `action` with the automation `id` at once where its page is
     /// open, and otherwise opens that and does it once it is read.
     pub(super) fn act_on(&mut self, id: Uuid, revision: u64, action: BotAction) -> Option<Effect> {
@@ -188,7 +246,7 @@ impl State {
         };
         let pressed = action.on_page(open)?;
         let starts = matches!(action, BotAction::Run | BotAction::Enable);
-        if starts && open.revision != revision {
+        if starts && open.revision != revision && !does_as_agreed(open, self.agreed_to(id)) {
             // The page may show what the menu was drawn too early to know of.
             self.focus = action.button_id();
             return None;
