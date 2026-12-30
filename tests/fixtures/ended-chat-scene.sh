@@ -5,12 +5,18 @@
 # host, as reboot-scene.sh is (see docs/fixtures.md). It starts one
 # offline agent in a channel of the fixture project, ends it, kills every
 # process of the fixture's daemon, opens the window again and shows the chat;
-# then it sends a message there. The agent is ended once more, and its next start fails. Shots:
+# then it sends a message there. The agent is ended once more, and its next
+# start fails. Shots:
 #
 #   ended          the chat, its agent gone, with nothing pressed
 #   ended-replied  after a message sent there
 #   ended-failed   after a message whose start failed
 #   ended-retried  after pressing Retry, where that is offered
+#
+# With `forgotten` the daemon also loses its record of the agent's process, so
+# it refuses the window the chat. It then can't prove that the process is gone
+# and refuses the message's start too: `ended-replied` shows that refusal, and
+# the scene stops there.
 #
 # With `end` it stops at the first, for a phone paired with the fixture
 # (scripts/mobile-pair-fixture) to go on from. With `end-again` it only ends
@@ -119,6 +125,15 @@ evidence nested niri msg action close-window >/dev/null
 sleep 2
 end_agent all
 sleep 1
+if [ "${1:-}" = forgotten ]; then
+    python3 -I - "$fx/data" <<'PY'
+import pathlib, sqlite3, sys
+store, = pathlib.Path(sys.argv[1]).rglob("workspace-model.sqlite3")
+with sqlite3.connect(store) as db:
+    for table in ("native_actor_cursors", "native_actor_ownerships"):
+        db.execute(f"DELETE FROM {table}")
+PY
+fi
 nohup "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" relaunch \
     </dev/null >"$CAGENTS_EVIDENCE_TASK/logs/ended-relaunch-${SIDE:-side}.log" 2>&1 &
 evidence drive wait 'Tidy the docs' --timeout 90 >/dev/null
@@ -132,6 +147,7 @@ shot ended
 reply 'I checked the links again. All of them work.'
 send 'Check the links once more'
 shot ended-replied
+[ "${1:-}" != forgotten ] || exit 0
 
 end_agent agents
 sleep 4
