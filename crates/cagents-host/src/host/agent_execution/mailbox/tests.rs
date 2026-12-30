@@ -4061,6 +4061,62 @@ fn a_linked_computer_lists_the_sessions_here_until_it_is_forgotten() {
     fixture.actor.close();
 }
 
+/// A linked computer and a device may be of different releases, whichever is
+/// the older. Two that know the second revision tell what waking a session
+/// costs; with the first, the same sessions list without it.
+#[test]
+fn a_computer_and_a_device_of_different_releases_still_list_the_sessions() {
+    use crate::{
+        control::ControlClient,
+        device_trust::{LinkKey, Relay, RelayWatch, Request, relay_proof},
+        host::device_trust,
+        terminal_ipc::capabilities::Capability,
+    };
+
+    let mut fixture = Delivering::new(&[]);
+    let host = &fixture.host;
+    host.services()
+        .set_execution_registry(Some(fixture.registry.clone()));
+    let trust = fixture._directory.path().join("device-trust.json");
+    let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+    let register = Request::RegisterPeer {
+        peer,
+        label: "laptop".into(),
+        key: key.clone(),
+    };
+    device_trust::process_at(&trust, register).unwrap();
+    let listed = |id, older| {
+        let (stream, served) = std::os::unix::net::UnixStream::pair().unwrap();
+        let serving = host.clone();
+        std::thread::spawn(move || {
+            crate::host::client::serve_fixture_user(served, id, serving);
+        });
+        let mut computer = ControlClient::from_stream(stream).unwrap();
+        let nonce = device_trust::challenge(host, id).unwrap();
+        let proof = relay_proof(&key, &nonce, peer);
+        relay::serve_at(&trust, host, id, Relay::Authenticate { peer, proof }).unwrap();
+        assert!(computer.supports(Capability::DeviceSessionsV2));
+        if older {
+            computer.forget_capability(Capability::DeviceSessionsV2);
+        }
+        let watch = RelayWatch {
+            refused: Vec::new(),
+            seen: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let news = computer.relay_watch(watch, deadline).unwrap().unwrap();
+        news.directory.expect("it holds no list yet")
+    };
+
+    let mut both_new = listed(71, false);
+    let rest = both_new.rows[0].rest.expect("the chat rests");
+    assert_eq!(rest.context().unwrap().tokens, 42_000);
+    let one_older = listed(72, true);
+    both_new.rows[0].rest = None;
+    assert_eq!(one_older, both_new);
+    fixture.actor.close();
+}
+
 /// A computer waiting only for mail is not woken by the sessions, and one
 /// that lists them is by either.
 #[test]
