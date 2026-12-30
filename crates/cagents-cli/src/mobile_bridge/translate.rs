@@ -563,19 +563,21 @@ fn fast_mode(mode: Option<&chat::FastMode>) -> api::FastMode {
 }
 
 /// The permission mode the running turn keeps while another, which the state
-/// names, follows it.
-fn mode_until_turn_ends(snapshot: &chat::Snapshot) -> Option<&str> {
-    snapshot
-        .permission_mode
-        .as_deref()
-        .filter(|now| snapshot.busy && snapshot.permission_mode_ahead() != Some(*now))
+/// names, follows it, where the person would notice.
+fn mode_until_turn_ends(snapshot: &chat::Snapshot, provider: Provider) -> Option<&str> {
+    let now = snapshot.permission_mode.as_deref()?;
+    let next = snapshot.permission_mode_ahead()?;
+    (snapshot.busy
+        && next != now
+        && chat::permission_mode::turn_keeps(provider, Some(now), next).is_some())
+    .then_some(now)
 }
 
 /// What the conversation offers to switch to and run. A list the provider
 /// doesn't let the person choose from is left empty.
 pub fn catalog(snapshot: &chat::Snapshot, provider: Provider) -> api::Catalog {
     let capabilities = &snapshot.capabilities;
-    let ends = mode_until_turn_ends(snapshot);
+    let ends = mode_until_turn_ends(snapshot, provider);
     api::Catalog {
         models: if capabilities.model_selection {
             snapshot
@@ -1324,7 +1326,7 @@ impl Mirror {
             || !self
                 .catalog
                 .as_ref()
-                .is_some_and(|held| held.made(snapshot));
+                .is_some_and(|held| held.made(snapshot, self.provider));
         let newer = snapshot
             .has_later
             .then(|| Arc::new(newer_messages(snapshot)));
@@ -1400,7 +1402,7 @@ impl Mirror {
             return None;
         }
         if catalog_changed {
-            self.catalog = Some(CatalogSource::of(snapshot));
+            self.catalog = Some(CatalogSource::of(snapshot, self.provider));
         }
         if order_changed {
             self.order = order.clone();
@@ -1431,23 +1433,23 @@ struct CatalogSource {
 }
 
 impl CatalogSource {
-    fn of(snapshot: &chat::Snapshot) -> Self {
+    fn of(snapshot: &chat::Snapshot, provider: Provider) -> Self {
         Self {
             model_selection: snapshot.capabilities.model_selection,
             models: snapshot.models.clone(),
             permission_modes: snapshot.capabilities.permission_modes.clone(),
-            mode_until_turn_ends: mode_until_turn_ends(snapshot).map(str::to_owned),
+            mode_until_turn_ends: mode_until_turn_ends(snapshot, provider).map(str::to_owned),
             commands: snapshot.commands.clone(),
             skills: snapshot.skills.clone(),
         }
     }
 
     /// Whether `snapshot` makes the catalog this was taken for.
-    fn made(&self, snapshot: &chat::Snapshot) -> bool {
+    fn made(&self, snapshot: &chat::Snapshot, provider: Provider) -> bool {
         self.model_selection == snapshot.capabilities.model_selection
             && self.models == snapshot.models
             && self.permission_modes == snapshot.capabilities.permission_modes
-            && self.mode_until_turn_ends.as_deref() == mode_until_turn_ends(snapshot)
+            && self.mode_until_turn_ends.as_deref() == mode_until_turn_ends(snapshot, provider)
             && self.commands == snapshot.commands
             && self.skills == snapshot.skills
     }

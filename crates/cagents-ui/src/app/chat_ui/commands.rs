@@ -2841,6 +2841,16 @@ impl Runtime {
         (snapshot.next_permission_mode.as_deref() == Some(next) || chosen_in_turn()).then_some(next)
     }
 
+    /// What still differs until the turn under way ends, where a mode was
+    /// chosen during it; see [`chat::permission_mode::turn_keeps`].
+    pub(super) fn turn_keeps_mode(&self) -> Option<String> {
+        chat::permission_mode::turn_keeps(
+            self.session.launch.provider,
+            self.snapshot.permission_mode.as_deref(),
+            self.permission_mode_from_next_turn()?,
+        )
+    }
+
     /// The reader's own message this window draws in the transcript ahead of
     /// the conversation: a first message while its conversation starts, or
     /// one sent and not yet shown. Only one is prepared at a time.

@@ -6670,7 +6670,10 @@ fn follow_mode(
         .name("chat-mode".into())
         .spawn(move || {
             let begun = Instant::now();
-            while begun.elapsed() < patience && !handle.is_completed() {
+            // One that waits for the turn to end has all the time that takes.
+            while (begun.elapsed() < patience || handle.permission_modes().1.is_some())
+                && !handle.is_completed()
+            {
                 let Some(host) = host.upgrade() else {
                     return;
                 };

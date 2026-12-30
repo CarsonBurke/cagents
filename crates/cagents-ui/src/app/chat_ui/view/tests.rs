@@ -9169,7 +9169,22 @@ fn a_permission_mode_for_the_next_turn_says_so_in_the_footer() {
         );
     }
 
+    // One that allows more can't be taken for more than the turn has.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    let modes = &mut snapshot.capabilities.permission_modes;
+    modes.push("bypassPermissions".into());
+    snapshot.next_permission_mode = Some("bypassPermissions".into());
+    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
+    let text = laid.footer_text.join(" | ");
+    assert!(
+        text.contains("YOLO") && !text.contains("Next turn"),
+        "{text}"
+    );
+    let names = laid.footer_names.join(" | ");
+    assert!(names.contains("next turn YOLO"), "{names}");
+
     // With no turn left to wait for, it is the one that counts.
+    Arc::make_mut(&mut runtime.snapshot).next_permission_mode = Some("default".into());
     Arc::make_mut(&mut runtime.snapshot).busy = false;
     let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
     let text = laid.footer_text.join(" | ");
@@ -9339,10 +9354,9 @@ fn a_read_only_codex_chat_offers_edits_where_the_footer_has_room() {
     assert!(!offered(&runtime), "Codex doesn't offer it here");
 }
 
-/// Codex takes no change during a turn, so the button is gone until it ends.
-/// Nothing else in the footer moves for that.
+/// It works during a turn as well, so nothing comes, goes or moves with one.
 #[test]
-fn a_turn_hides_allow_edits_and_moves_nothing() {
+fn a_turn_keeps_allow_edits_where_it_is() {
     let roles = [
         "chat-model-picker",
         "chat-permission-picker",
@@ -9354,12 +9368,11 @@ fn a_turn_hides_allow_edits_and_moves_nothing() {
             Arc::make_mut(&mut runtime.snapshot).busy = busy;
             lay_out(&runtime, width, Some(fixture_accounts()), &roles)
         };
-        let mut resting = laid(false);
+        let resting = laid(false);
         let turn = laid(true);
-        assert!(resting.controls.remove(ALLOW_EDITS_CONTROL).is_some());
+        assert!(turn.controls.contains_key(ALLOW_EDITS_CONTROL));
         assert_eq!(turn.controls, resting.controls, "at {width}");
         assert_eq!(turn.footer.height, resting.footer.height);
-        assert!(!turn.footer_names.iter().any(|name| name == "Allow edits"));
     }
 }
 
@@ -9401,10 +9414,9 @@ fn permissions_codex_does_not_name_are_said_to_be_its_own() {
     assert_eq!(says(&runtime), (false, true));
 }
 
-/// One press asks for edits in this chat only.
-/// During a turn, which Codex takes no change in, a press sends nothing.
+/// One press asks for edits in this chat only, whether or not a turn runs.
 #[test]
-fn allow_edits_takes_one_press_and_only_between_turns() {
+fn allow_edits_takes_one_press_at_any_time() {
     use iced::{advanced::Layout, mouse};
     for busy in [false, true] {
         let (mut runtime, _handle) = furnished_codex(Some("readOnly"));
@@ -9434,8 +9446,7 @@ fn allow_edits_takes_one_press_and_only_between_turns() {
                 Message::ChatUi(Action::AllowEdits(target)) if *target == runtime.target
             )
         });
-        assert_eq!(asked, !busy);
-        assert!(!busy || messages.is_empty());
+        assert!(asked, "busy {busy}");
     }
 }
 

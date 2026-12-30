@@ -50536,111 +50536,72 @@ fn a_settings_choice_racing_first_start_explains_the_wait_for_the_current_pane()
     assert!(runtime.commands.is_idle());
 }
 
-#[test]
-fn a_permission_choice_racing_a_codex_turn_explains_the_wait() {
-    let (mut app, card, target) = live_app_for(Provider::Codex, Some("choices"));
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    let snapshot = Arc::make_mut(&mut runtime.snapshot);
-    snapshot.ready = true;
-    snapshot.busy = true;
-    snapshot.capabilities.permission_modes =
-        vec!["yolo".into(), "workspaceWrite".into(), "readOnly".into()];
-    snapshot.permission_mode = Some("workspaceWrite".into());
-    runtime.permission_picker = true;
-
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "yolo".into(), true)));
-    let runtime = chat_runtime(&app, card);
-    assert_eq!(
-        runtime.composer_note(),
-        Some(
-            "YOLO allows more than this turn does. Choose it once the turn ends, or stop the turn first."
-        )
-    );
-    assert!(runtime.commands.is_idle());
-    assert!(!runtime.permission_picker);
-    assert_eq!(runtime.chosen_permission_mode(), Some("workspaceWrite"));
-
-    // One that allows less is taken, for the next turn.
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into(), true)));
-    let runtime = chat_runtime(&app, card);
-    assert!(!runtime.commands.is_idle());
-    assert_eq!(runtime.permission_mode_from_next_turn(), Some("readOnly"));
-}
-
-/// During a Codex turn the picker offers what allows less, and says of the
-/// others when they can be chosen. One already chosen can be taken back.
-#[test]
-fn a_codex_turn_opens_the_permission_picker_with_the_modes_it_takes() {
+/// A Codex chat in the middle of a turn that runs in `mode`.
+fn codex_in_a_turn(mode: &str) -> (Cagents, CardId, Target) {
     let (mut app, card, target) = live_app_for(Provider::Codex, Some("choices"));
     let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
     snapshot.ready = true;
     snapshot.busy = true;
     snapshot.capabilities.permission_modes =
-        vec!["yolo".into(), "workspaceWrite".into(), "readOnly".into()];
-    snapshot.permission_mode = Some("workspaceWrite".into());
-    let limits = |app: &Cagents| {
-        let snapshot = &chat_runtime(app, card).snapshot;
-        chat::permission_mode::turn_limits(Provider::Codex, snapshot)
-    };
+        vec!["readOnly".into(), "workspaceWrite".into(), "yolo".into()];
+    snapshot.permission_mode = Some(mode.into());
+    (app, card, target)
+}
+
+#[test]
+fn any_permission_mode_is_taken_in_one_press_during_a_codex_turn() {
+    for (mode, keeps) in [
+        ("yolo", None),
+        ("workspaceWrite", Some("This turn keeps Read only.")),
+    ] {
+        let (mut app, card, target) = codex_in_a_turn("readOnly");
+        app.chat_runtime_mut(target).unwrap().permission_picker = true;
+        drop(app.handle_chat_ui(Action::PermissionMode(target, mode.into(), true)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer_note(), None);
+        assert!(!runtime.commands.is_idle(), "it is sent at once");
+        assert_eq!(runtime.chosen_permission_mode(), Some(mode));
+        assert_eq!(runtime.turn_keeps_mode().as_deref(), keeps);
+    }
+}
+
+/// During a Codex turn the picker offers every mode, and says what still
+/// differs until the turn ends only where something does.
+#[test]
+fn a_codex_turn_opens_the_permission_picker_with_every_mode() {
+    let (mut app, card, target) = codex_in_a_turn("workspaceWrite");
     let mode = |mode: &str| card_control_id(card, &format!("chat-permission-mode-{mode}"));
+    let close = card_control_id(card, "chat-permission-close");
+    let modes = [mode("readOnly"), mode("workspaceWrite"), mode("yolo")];
 
     drop(app.open_chat_control(crate::workspace_widget::GlobalShortcut::ChatPermissions));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.permission_picker);
     assert_eq!(runtime.composer_note(), None);
-    assert_eq!(
-        runtime.permission_controls(true),
-        [
-            card_control_id(card, "chat-permission-close"),
-            mode("readOnly")
-        ]
-    );
-    assert_eq!(
-        limits(&app).as_deref(),
-        Some("Permissions that allow more can be chosen once this turn ends.")
-    );
+    let mut offered = vec![close.clone()];
+    offered.extend(modes.clone());
+    assert_eq!(runtime.permission_controls(true), offered);
+
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.next_permission_mode = Some("yolo".into());
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.permission_controls(true), offered);
 
     let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
     snapshot.next_permission_mode = Some("readOnly".into());
     let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.permission_mode_from_next_turn(), Some("readOnly"));
     assert_eq!(
-        runtime.permission_controls(true),
-        [
-            card_control_id(card, "chat-permission-close"),
-            card_control_id(card, permissions::STOP_TURN_CONTROL),
-            mode("workspaceWrite"),
-            mode("readOnly")
-        ]
+        runtime.turn_keeps_mode().as_deref(),
+        Some("This turn keeps Workspace write.")
     );
+    offered.insert(1, card_control_id(card, permissions::STOP_TURN_CONTROL));
+    assert_eq!(runtime.permission_controls(true), offered);
     // Enter keeps the choice, rather than taking it back.
     drop(app.enter_chat_picker(target));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
         runtime.permission_controls(true)[runtime.picker_focus],
         mode("readOnly")
-    );
-    assert_eq!(
-        chat::permission_mode::from_the_next_turn(
-            Provider::Codex,
-            Some("workspaceWrite"),
-            "readOnly"
-        ),
-        "This turn keeps Workspace write. Read only starts with the next one."
-    );
-
-    // Nothing allows more than this.
-    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
-    snapshot.permission_mode = Some("yolo".into());
-    assert_eq!(limits(&app), None);
-
-    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
-    snapshot.next_permission_mode = None;
-    snapshot.busy = false;
-    assert_eq!(
-        chat_runtime(&app, card).permission_controls(true).len(),
-        4,
-        "every mode is offered once the turn ends"
     );
 }
 

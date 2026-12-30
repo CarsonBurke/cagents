@@ -1,0 +1,431 @@
+use super::super::tests::adapter;
+use super::super::{Adapter, Command};
+use super::*;
+use serde_json::{Value, json};
+
+const TURN: &str = "turn-1";
+
+/// A thread in `mode`, with a turn under way.
+fn working(mode: &str) -> Codex {
+    let mut codex = adapter();
+    codex
+        .confirmed_policy
+        .config_read(&json!({"config":{}}), false);
+    report(&mut codex, "never", "dangerFullAccess");
+    codex.confirmed_policy.attached(&json!({
+        "approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"},
+        "activePermissionProfile":null}));
+    pick(&mut codex, mode);
+    // As it is once no turn could still begin in the mode before.
+    codex.settling = None;
+    boundary(&mut codex, "turn/started", TURN);
+    assert_eq!(codex.permission_mode.as_deref(), Some(mode));
+    codex
+}
+
+fn asking() -> Codex {
+    working("readOnly")
+}
+
+fn report(codex: &mut Codex, approval: &str, sandbox: &str) -> Step {
+    codex
+        .receive(
+            json!({"method":"thread/settings/updated","params":{"threadId":"thread-exact",
+            "threadSettings":{"approvalPolicy":approval,"sandboxPolicy":{"type":sandbox},
+                "activePermissionProfile":null}}}),
+        )
+        .unwrap()
+}
+
+fn boundary(codex: &mut Codex, method: &str, turn: &str) -> Step {
+    let status = if method == "turn/started" {
+        "inProgress"
+    } else {
+        "completed"
+    };
+    codex
+        .receive(json!({"method":method,"params":{
+            "threadId":"thread-exact","turn":{"id":turn,"status":status,"items":[]}}}))
+        .unwrap()
+}
+
+/// The person picks `mode`, and Codex takes it for the turns that follow.
+fn pick(codex: &mut Codex, mode: &str) -> Step {
+    let picked = codex.mode_chosen_by_person(mode.into()).unwrap();
+    let asked = picked
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "thread/settings/update")
+        .expect("Codex is asked at once")
+        .clone();
+    let mut answered = codex
+        .receive(json!({"id":asked["id"],"result":{}}))
+        .unwrap();
+    let (approval, sandbox) = permission_settings(mode).unwrap();
+    let reported = report(codex, approval, sandbox);
+    answered.events.extend(reported.events);
+    answered.writes.extend(reported.writes);
+    answered
+}
+
+fn ask(codex: &mut Codex, method: &str, params: Value) -> Step {
+    let mut asked = json!({"threadId":"thread-exact","turnId":TURN,"itemId":"item"});
+    asked
+        .as_object_mut()
+        .unwrap()
+        .extend(params.as_object().unwrap().clone());
+    codex
+        .receive(json!({"id":"ask","method":method,"params":asked}))
+        .unwrap()
+}
+
+fn command(codex: &mut Codex, params: Value) -> Step {
+    let mut asked = json!({"command":"cargo test","cwd":"/project"});
+    asked
+        .as_object_mut()
+        .unwrap()
+        .extend(params.as_object().unwrap().clone());
+    ask(codex, "item/commandExecution/requestApproval", asked)
+}
+
+fn change(codex: &mut Codex, path: &Path, params: Value) -> Step {
+    codex
+        .receive(json!({"method":"item/started","params":{
+            "threadId":"thread-exact","turnId":TURN,
+            "item":{"type":"fileChange","id":"item","status":"inProgress",
+                "changes":[{"path":path,"diff":"new","kind":{"type":"add"}}]}}}))
+        .unwrap();
+    ask(codex, "item/fileChange/requestApproval", params)
+}
+
+/// What cagents answered Codex's request.
+fn answered(step: &Step) -> Option<&Value> {
+    step.writes
+        .iter()
+        .find(|frame| frame["id"] == "ask" && frame["method"].is_null())
+        .map(|frame| &frame["result"])
+}
+
+#[track_caller]
+fn allowed(step: &Step) {
+    assert_eq!(answered(step), Some(&json!({"decision":"accept"})));
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Request(_) | Event::RequestResolved { .. })),
+        "nothing appears and goes again"
+    );
+}
+
+#[track_caller]
+fn shown(step: &Step) {
+    assert_eq!(answered(step), None);
+    assert!(
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::Request(_))),
+        "the person is asked"
+    );
+}
+
+fn modes(step: &Step) -> (Option<Option<&str>>, Option<Option<&str>>) {
+    let mut modes = (None, None);
+    for event in &step.events {
+        match event {
+            Event::PermissionMode(mode) => modes.0 = Some(mode.as_deref()),
+            Event::NextPermissionMode(mode) => modes.1 = Some(mode.as_deref()),
+            _ => {}
+        }
+    }
+    modes
+}
+
+#[test]
+fn a_turn_keeps_its_mode_until_it_ends_and_the_next_has_the_one_picked() {
+    let mut codex = asking();
+    let picked = pick(&mut codex, "yolo");
+    assert_eq!(modes(&picked), (Some(Some("readOnly")), Some(Some("yolo"))));
+    let offered = codex.capabilities().permission_modes;
+    assert_eq!(offered, ["readOnly", "workspaceWrite", "yolo"]);
+    let ended = boundary(&mut codex, "turn/completed", TURN);
+    assert_eq!(modes(&ended), (Some(Some("yolo")), Some(None)));
+    boundary(&mut codex, "turn/started", "turn-2");
+    // Codex itself never asks there, and nothing is answered for the person.
+    shown(&command(&mut codex, json!({"turnId":"turn-2"})));
+}
+
+#[test]
+fn only_the_persons_own_pick_allows_more_during_a_turn() {
+    let mut codex = asking();
+    let mode = || "yolo".to_owned();
+    codex
+        .command(Command::SetPermissionMode { mode: mode() })
+        .expect_err("an agent or the daemon asks for it");
+    shown(&command(&mut codex, json!({})));
+    codex.mode_chosen_by_person(mode()).unwrap();
+}
+
+#[test]
+fn full_access_allows_what_the_turn_asks_and_what_it_asked_already() {
+    let mut codex = asking();
+    shown(&command(&mut codex, json!({})));
+    let picked = codex.mode_chosen_by_person("yolo".into()).unwrap();
+    assert_eq!(answered(&picked), None, "Codex can still refuse the mode");
+    let update = picked.writes[0].clone();
+    codex
+        .receive(json!({"id":update["id"],"result":{}}))
+        .unwrap();
+    let taken = report(&mut codex, "never", "dangerFullAccess");
+    assert_eq!(answered(&taken), Some(&json!({"decision":"accept"})));
+    assert!(
+        taken
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::RequestResolved { .. })),
+        "the one on screen goes"
+    );
+    allowed(&command(&mut codex, json!({})));
+    allowed(&change(&mut codex, Path::new("/elsewhere/new"), json!({})));
+    allowed(&command(
+        &mut codex,
+        json!({"command":null,"networkApprovalContext":{"host":"crates.io","protocol":"https"},
+            "reason":"Network access to \"crates.io\" requires approval"}),
+    ));
+}
+
+#[test]
+fn full_access_gives_no_answer_that_outlasts_the_turn() {
+    let mut codex = asking();
+    pick(&mut codex, "yolo");
+    let access = json!({"permissions":{"network":{"enabled":true}}});
+    let step = ask(&mut codex, "item/permissions/requestApproval", access);
+    assert_eq!(answered(&step).unwrap()["scope"], "turn");
+    shown(&command(
+        &mut codex,
+        json!({"availableDecisions":["acceptForSession","decline"]}),
+    ));
+    let mut codex = asking();
+    pick(&mut codex, "yolo");
+    allowed(&command(
+        &mut codex,
+        json!({"availableDecisions":["acceptForSession","accept","decline"]}),
+    ));
+    shown(&change(
+        &mut codex,
+        Path::new("/project/new"),
+        json!({"grantRoot":"/project"}),
+    ));
+}
+
+#[test]
+fn what_full_access_itself_refuses_or_does_not_know_is_shown() {
+    for params in [
+        json!({"command":"git push","reason":"`git push` requires approval by policy"}),
+        json!({"command":"git push","reason":"`git push` requires approval: it publishes"}),
+        json!({"command":"rm -rf target"}),
+        json!({"command":"bash -lc 'cd x && /bin/r\"m\" target --force'"}),
+        json!({"command":"rm target -Rf"}),
+        json!({"kind":"writeStdin"}),
+        json!({"kind":"humanCommand"}),
+        json!({"kind":"later"}),
+        json!({"kind":7}),
+        json!({"command":null}),
+    ] {
+        let mut codex = asking();
+        pick(&mut codex, "yolo");
+        shown(&command(&mut codex, params));
+    }
+    for command_line in ["rm target", "cargo fmt", "farm -f", "ls -f"] {
+        let mut codex = asking();
+        pick(&mut codex, "yolo");
+        allowed(&command(&mut codex, json!({"command":command_line})));
+    }
+}
+
+#[test]
+fn a_tools_call_is_allowed_once_and_forms_and_questions_stay_the_persons() {
+    let form = |meta: Value, properties: Value| {
+        json!({"serverName":"files","mode":"form","message":"Allow?","_meta":meta,
+            "requestedSchema":{"type":"object","properties":properties}})
+    };
+    let approval = json!({"codex_approval_kind":"mcp_tool_call","persist":["session","always"]});
+    let method = "mcpServer/elicitation/request";
+    let mut codex = asking();
+    pick(&mut codex, "yolo");
+    let step = ask(&mut codex, method, form(approval.clone(), json!({})));
+    let answer = answered(&step).unwrap();
+    assert_eq!(answer["action"], "accept");
+    assert!(answer["_meta"].is_null(), "only this call");
+    let field = json!({"name":{"type":"string"}});
+    for asked in [form(Value::Null, json!({})), form(approval, field)] {
+        let mut codex = asking();
+        pick(&mut codex, "yolo");
+        shown(&ask(&mut codex, method, asked));
+    }
+    shown(&ask(
+        &mut codex,
+        "item/tool/requestUserInput",
+        json!({"questions":[{"id":"q","header":"Which","question":"Which?",
+            "options":[{"label":"One","description":""}]}]}),
+    ));
+}
+
+#[test]
+fn another_turns_request_is_never_answered() {
+    let mut codex = asking();
+    pick(&mut codex, "yolo");
+    shown(&command(&mut codex, json!({"turnId":"turn-0"})));
+    shown(&command(&mut codex, json!({"turnId":null})));
+    // One that starts before the first is reported to have ended.
+    boundary(&mut codex, "turn/started", "turn-2");
+    shown(&command(&mut codex, json!({"turnId":"turn-2"})));
+    shown(&command(&mut codex, json!({})));
+}
+
+#[test]
+fn a_stricter_pick_ends_it_before_codex_has_heard_of_it() {
+    let mut codex = asking();
+    pick(&mut codex, "yolo");
+    allowed(&command(&mut codex, json!({})));
+    codex.mode_chosen_by_person("readOnly".into()).unwrap();
+    shown(&command(&mut codex, json!({})));
+
+    // Picked while the wider one is still on its way: that one's answer and
+    // report give nothing.
+    let mut codex = asking();
+    let picked = codex.mode_chosen_by_person("yolo".into()).unwrap();
+    codex.mode_chosen_by_person("readOnly".into()).unwrap();
+    codex
+        .receive(json!({"id":picked.writes[0]["id"],"result":{}}))
+        .unwrap();
+    report(&mut codex, "never", "dangerFullAccess");
+    shown(&command(&mut codex, json!({})));
+
+    // An unknown mode, or one an agent asks for, ends it as well.
+    let mut codex = asking();
+    pick(&mut codex, "yolo");
+    codex.mode_chosen_by_person("future".into()).unwrap_err();
+    shown(&command(&mut codex, json!({})));
+}
+
+#[test]
+fn a_mode_changed_elsewhere_ends_it() {
+    let mut codex = asking();
+    pick(&mut codex, "yolo");
+    report(&mut codex, "on-request", "workspaceWrite");
+    shown(&command(&mut codex, json!({})));
+    report(&mut codex, "never", "dangerFullAccess");
+    shown(&command(&mut codex, json!({})));
+}
+
+#[test]
+fn stopping_the_turn_ends_it() {
+    let mut codex = asking();
+    pick(&mut codex, "yolo");
+    codex.command(Command::Interrupt).unwrap();
+    shown(&command(&mut codex, json!({})));
+}
+
+#[test]
+fn a_mode_codex_refuses_answers_nothing() {
+    let mut codex = asking();
+    let picked = codex.mode_chosen_by_person("yolo".into()).unwrap();
+    let refused = codex
+        .receive(json!({"id":picked.writes[0]["id"],
+            "error":{"code":-32600,"message":"not allowed here"}}))
+        .unwrap();
+    assert_eq!(answered(&refused), None);
+    shown(&command(&mut codex, json!({})));
+    assert_eq!(codex.permission_mode.as_deref(), Some("readOnly"));
+}
+
+#[test]
+fn a_new_connection_starts_without_it() {
+    let mut codex = asking();
+    pick(&mut codex, "yolo");
+    codex.initialize().unwrap();
+    assert!(codex.ahead.is_none());
+}
+
+#[test]
+fn a_subagent_is_answered_for_only_in_the_mode_of_the_turn() {
+    for (mode, answers) in [
+        (Some("readOnly"), true),
+        (Some("untrusted/read-only"), false),
+        (Some("workspaceWrite"), false),
+        (None, false),
+    ] {
+        let mut codex = asking();
+        let mut child = adapter();
+        child.thread = Some("child".into());
+        child.is_child = true;
+        child.permission_mode = mode.map(str::to_owned);
+        codex.children.insert("child".into(), Box::new(child));
+        codex
+            .receive(json!({"method":"turn/started","params":{"threadId":"child",
+                "turn":{"id":"child-turn","status":"inProgress","items":[]}}}))
+            .unwrap();
+        pick(&mut codex, "yolo");
+        let step = command(
+            &mut codex,
+            json!({"threadId":"child","turnId":"child-turn"}),
+        );
+        assert_eq!(answered(&step).is_some(), answers, "{mode:?}");
+        // Its earlier turn, and an agent nobody here knows.
+        for (thread, turn) in [("child", "child-turn-0"), ("stranger", "child-turn")] {
+            let step = command(&mut codex, json!({"threadId":thread,"turnId":turn}));
+            assert_eq!(answered(&step), None);
+        }
+    }
+}
+
+#[test]
+fn workspace_write_allows_changes_in_the_folder_alone() {
+    let folder = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/there"), "").unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("leads-out")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("file"), root.join("src/link")).unwrap();
+    let within = |codex: &mut Codex| {
+        codex.cwd = root.to_owned();
+        pick(codex, "workspaceWrite");
+    };
+    let asks = |path: &Path| {
+        let mut codex = asking();
+        within(&mut codex);
+        change(&mut codex, path, json!({}))
+    };
+    for path in ["new", "src/there", "src/deep/er/new"] {
+        allowed(&asks(&root.join(path)));
+    }
+    for path in [
+        "leads-out/new",
+        "src/link",
+        "src/../../new",
+        "src",
+        ".git/config",
+        "src/.Codex/new",
+        ".agents/new",
+    ] {
+        shown(&asks(&root.join(path)));
+    }
+    shown(&asks(&outside.path().join("new")));
+    shown(&asks(Path::new("src/there")));
+
+    // What a command does can't be told, and a folder stays granted.
+    let mut codex = asking();
+    within(&mut codex);
+    shown(&command(&mut codex, json!({})));
+    shown(&change(
+        &mut codex,
+        &root.join("new"),
+        json!({"grantRoot":root}),
+    ));
+    // A turn that writes there itself could make a link after the look.
+    let mut codex = working("untrusted/workspace-write");
+    within(&mut codex);
+    shown(&change(&mut codex, &root.join("new"), json!({})));
+}

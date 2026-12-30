@@ -4367,6 +4367,7 @@ pub(super) fn adapter() -> Codex {
         confirmed_policy: Default::default(),
         switch: None,
         settling: None,
+        ahead: None,
         next_mode_told: None,
         left_told: String::new(),
         unarchives: false,
@@ -9941,15 +9942,21 @@ fn permission_picker_updates_both_codex_policies() {
             }}))
             .unwrap()
     };
-    for (approval, sandbox, mode) in [
-        ("on-failure", "workspaceWrite", "on-failure/workspace-write"),
+    for (approval, sandbox, mode, place) in [
+        (
+            "on-failure",
+            "workspaceWrite",
+            "on-failure/workspace-write",
+            2,
+        ),
         (
             "on-request",
             "dangerFullAccess",
             "on-request/danger-full-access",
+            2,
         ),
-        ("never", "workspaceWrite", "never/workspace-write"),
-        ("untrusted", "readOnly", "untrusted/read-only"),
+        ("never", "workspaceWrite", "never/workspace-write", 2),
+        ("untrusted", "readOnly", "untrusted/read-only", 0),
     ] {
         let custom = updated(&mut adapter, json!(approval), sandbox);
         assert!(
@@ -9957,7 +9964,9 @@ fn permission_picker_updates_both_codex_policies() {
                 .events
                 .contains(&Event::PermissionMode(Some(mode.into())))
         );
-        let offered = ["readOnly", "workspaceWrite", "yolo", mode];
+        // Among them by how much it allows.
+        let mut offered = vec!["readOnly", "workspaceWrite", "yolo"];
+        offered.insert(place, mode);
         assert!(
             custom
                 .events

@@ -37,6 +37,7 @@ mod goal;
 mod hooks;
 mod images;
 mod left_to_do;
+mod mode_ahead;
 mod mode_in_force;
 mod mode_switch;
 mod on_failure;
@@ -816,6 +817,7 @@ fn create_inner(
             confirmed_policy: confirmed::ConfirmedPolicy::default(),
             switch: None,
             settling: None,
+            ahead: None,
             next_mode_told: None,
             left_told: String::new(),
             unarchives: false,
@@ -1799,6 +1801,9 @@ struct Codex {
     switch: Option<mode_switch::Switch>,
     /// The narrower mode Codex took last, until no turn can have the one before.
     settling: Option<mode_in_force::Settling>,
+    /// The turn under way, where the person chose a mode during it that allows
+    /// more.
+    ahead: Option<mode_ahead::Ahead>,
     /// What [`Event::NextPermissionMode`] last said.
     next_mode_told: Option<String>,
     /// What [`Event::LeftToDo`] last said, here or in the process before.

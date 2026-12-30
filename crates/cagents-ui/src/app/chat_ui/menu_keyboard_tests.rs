@@ -52,8 +52,7 @@ fn a_footer_picker_opened_with_enter_takes_the_keyboard_and_gives_it_back() {
 
 /// The permission menu keeps the arrows and Tab to itself, so they reach its
 /// Make default too, between the last mode and Close, and Enter presses it.
-/// During a turn, which only takes a mode that allows less, the menu opens on
-/// that one.
+/// It is the same during a turn.
 #[test]
 fn the_arrows_reach_make_default_in_the_permission_menu() {
     for busy in [false, true] {
@@ -71,8 +70,7 @@ fn the_arrows_reach_make_default_in_the_permission_menu() {
         let mut keyboard = Keyboard::new(&mut app);
         keyboard.focus(&card_control_id(card, PERMISSION_PICKER_CONTROL));
         keyboard.press(Named::Enter);
-        let entered =
-            permissions::mode_control_id(card, if busy { "readOnly" } else { "workspaceWrite" });
+        let entered = permissions::mode_control_id(card, "workspaceWrite");
         assert_eq!(keyboard.focused(), Some(entered), "busy: {busy}");
         keyboard.press(Named::ArrowDown);
         assert_eq!(keyboard.focused(), Some(make_default.clone()));
@@ -933,8 +931,8 @@ fn opening_permissions_skips_close_across_tabs_approvals_unlisted_modes_and_clic
         );
     }
 
-    // 3. During a Codex turn when modes wait for the turn to end, a pending
-    // approval still takes initial focus ahead of Close.
+    // 3. With no mode known to be the current one, a pending approval takes
+    // initial focus ahead of Close.
     {
         let mut app = context_inspector_test_app(false);
         let card = live_chat_for_provider(&mut app, Provider::Codex, Some("session"));
@@ -957,7 +955,7 @@ fn opening_permissions_skips_close_across_tabs_approvals_unlisted_modes_and_clic
             snapshot.busy = true;
             snapshot.capabilities.permission_modes =
                 vec!["readOnly".into(), "workspaceWrite".into()];
-            snapshot.permission_mode = Some("workspaceWrite".into());
+            snapshot.permission_mode = None;
             snapshot.requests = vec![chat::Request {
                 kind: chat::RequestKind::Approval,
                 id: "approval".into(),

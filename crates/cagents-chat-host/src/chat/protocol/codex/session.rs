@@ -1799,15 +1799,16 @@ impl Codex {
             // The thread's own pair stays offered beside the named modes, so
             // that it reads as chosen and can be chosen again.
             permission_modes: if self.direct_input {
-                NAMED_MODES
+                let mut modes: Vec<String> = NAMED_MODES
                     .iter()
                     .map(|(name, _, _)| (*name).to_owned())
-                    .chain(
-                        self.permission_mode
-                            .clone()
-                            .filter(|mode| !NAMED_MODES.iter().any(|(name, _, _)| name == mode)),
-                    )
-                    .collect()
+                    .collect();
+                for mode in self.modes_in_use() {
+                    if !modes.contains(mode) {
+                        modes.push(mode.clone());
+                    }
+                }
+                chat::permission_mode::in_order(crate::agent::Provider::Codex, modes)
             } else {
                 Vec::new()
             },
@@ -2031,7 +2032,9 @@ impl Codex {
         {
             self.mode_unreported = None;
         }
-        step.events.push(Event::PermissionMode(mode));
+        // A turn under way can have less than the thread has by now.
+        let shown = self.mode_of_turn().map(str::to_owned);
+        step.events.push(Event::PermissionMode(shown));
         self.tell_let_go(step);
         let offers = self.capabilities();
         if offers != offered {
@@ -2745,7 +2748,10 @@ impl Codex {
     /// before it asks. A child's items are its own, and while its history
     /// loads they wait beside it. Beside them are the places of those whose
     /// kind this version doesn't know, with the kind as Codex gave it.
-    fn asked_changes(&self, params: &Value) -> Option<(Vec<FileChange>, Vec<(usize, String)>)> {
+    pub(super) fn asked_changes(
+        &self,
+        params: &Value,
+    ) -> Option<(Vec<FileChange>, Vec<(usize, String)>)> {
         let turn = params["turnId"].as_str()?;
         let item = params["itemId"].as_str()?;
         let thread = params["threadId"].as_str()?;
@@ -2937,8 +2943,7 @@ impl Codex {
                 // An agent it started can have a mode of its own.
                 if !child
                     && self
-                        .permission_mode
-                        .as_deref()
+                        .mode_of_turn()
                         .is_some_and(chat::permission_mode::codex_reads_only)
                 {
                     let why = "This chat is read-only, so Codex asks before it changes a file.";

@@ -1355,6 +1355,13 @@ fn a_permission_mode_chosen_during_a_turn_shows_at_once() {
     assert_eq!(modes[1], usual[1]);
     assert_eq!(mirror.update("s", &held, false), None);
 
+    // What a turn that asks is asked about goes by YOLO at once.
+    let mut asks = held.clone();
+    asks.permission_mode = Some("readOnly".into());
+    asks.next_permission_mode = Some("yolo".into());
+    let catalog = catalog(&asks, provider);
+    assert_eq!(catalog.permission_modes, usual);
+
     held.busy = false;
     held.permission_mode = held.next_permission_mode.take();
     let ended = mirror.update("s", &held, false).unwrap();
