@@ -2,14 +2,16 @@
 
 #![allow(clippy::too_many_arguments)]
 
+use crate::bidi_para::separates_paragraphs;
 use crate::fallback::FontFallbackIter;
+use crate::shaped_runs::Setting;
 use crate::{
-    math, Align, Attrs, AttrsList, CacheKeyFlags, Color, DecorationMetrics, DecorationSpan,
-    Ellipsize, EllipsizeHeightLimit, Family, Font, FontSystem, GlyphDecorationData, Hinting,
-    InlineBox, InlinePadding, LayoutGlyph, LayoutLine, Metrics, Wrap,
+    math, Align, Attrs, AttrsList, AttrsOwned, CacheKeyFlags, Color, DecorationMetrics,
+    DecorationSpan, Ellipsize, EllipsizeHeightLimit, Family, Font, FontSystem, GlyphDecorationData,
+    Hinting, InlineBox, InlinePadding, LayoutGlyph, LayoutLine, Metrics, Wrap,
 };
 #[cfg(not(feature = "std"))]
-use alloc::{format, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 
 use alloc::{
     boxed::Box,
@@ -55,44 +57,74 @@ impl Shaping {
     #[cfg(not(feature = "swash"))]
     pub(crate) const PLAIN: Self = Self::Advanced;
 
+    /// Shapes `line[range]`, all of it in one font, and gives each glyph what
+    /// its span adds to the text's own.
     fn run(
         self,
         glyphs: &mut Vec<ShapeGlyph>,
         font_system: &mut FontSystem,
         line: &str,
         attrs_list: &AttrsList,
-        start_run: usize,
-        end_run: usize,
+        range: Range<usize>,
         span_rtl: bool,
     ) {
+        let first = glyphs.len();
+        let (mut held, mut attrs) = attrs_list.span_at(range.start);
+        self.text(glyphs, font_system, &line[range.clone()], attrs, span_rtl);
+        for glyph in &mut glyphs[first..] {
+            glyph.start += range.start;
+            glyph.end += range.start;
+            if !held.contains(&glyph.start) {
+                (held, attrs) = attrs_list.span_at(glyph.start);
+            }
+            glyph.x_advance += attrs.letter_spacing_opt.map_or(0.0, |spacing| spacing.0);
+            //TODO: color should not be related to shaping
+            glyph.color_opt = attrs.color_opt;
+            glyph.metadata = attrs.metadata;
+            glyph.cache_key_flags |= attrs.cache_key_flags;
+            glyph.metrics_opt = attrs.metrics_opt.map(Into::into);
+        }
+    }
+
+    /// Appends the glyphs of `run` at offsets from its start, as its text and
+    /// the font of `attrs` alone give them.
+    ///
+    /// cagents: words recur, so the glyphs are kept for the next time.
+    fn text(
+        self,
+        glyphs: &mut Vec<ShapeGlyph>,
+        font_system: &mut FontSystem,
+        run: &str,
+        attrs: &AttrsOwned,
+        rtl: bool,
+    ) {
+        let setting = Setting {
+            attrs,
+            shaping: self,
+            rtl,
+        };
+        if let Some(kept) = font_system.shaped_runs.get(run, &setting) {
+            glyphs.reserve_exact(kept.len());
+            glyphs.extend_from_slice(kept);
+            return;
+        }
+        let first = glyphs.len();
+        let attrs = attrs.as_attrs();
         match self {
             #[cfg(feature = "swash")]
-            Self::Basic => shape_skip(font_system, glyphs, line, attrs_list, start_run, end_run),
-            #[cfg(not(feature = "shape-run-cache"))]
-            Self::Advanced => shape_run(
-                glyphs,
-                font_system,
-                line,
-                attrs_list,
-                start_run,
-                end_run,
-                span_rtl,
-            ),
-            #[cfg(feature = "shape-run-cache")]
-            Self::Advanced => shape_run_cached(
-                glyphs,
-                font_system,
-                line,
-                attrs_list,
-                start_run,
-                end_run,
-                span_rtl,
-            ),
+            Self::Basic => shape_skip(font_system, glyphs, run, &attrs),
+            Self::Advanced => shape_run(glyphs, font_system, run, &attrs, rtl),
         }
+        font_system
+            .shaped_runs
+            .insert(run, &setting, &glyphs[first..]);
     }
 }
 
-const NUM_SHAPE_PLANS: usize = 6;
+/// cagents: a font has a plan for each script and set of features, so a text
+/// with bold, italic and code in it already takes more than the six there were,
+/// and made new ones all the time. A plan costs as much as shaping many words.
+const NUM_SHAPE_PLANS: usize = 32;
 
 /// How many visual lines are kept for the next line that is laid out.
 const SPARE_VISUAL_LINES: usize = 64;
@@ -135,14 +167,10 @@ fn shape_fallback(
     scratch: &mut ShapeBuffer,
     glyphs: &mut Vec<ShapeGlyph>,
     font: &Font,
-    line: &str,
-    attrs_list: &AttrsList,
-    start_run: usize,
-    end_run: usize,
+    run: &str,
+    attrs: &Attrs,
     span_rtl: bool,
 ) -> Vec<usize> {
-    let run = &line[start_run..end_run];
-
     let font_scale = font.metrics().units_per_em as f32;
     let ascent = font.metrics().ascent / font_scale;
     let descent = -font.metrics().descent / font_scale;
@@ -167,8 +195,6 @@ fn shape_fallback(
     let rtl = matches!(buffer.direction(), harfrust::Direction::RightToLeft);
     assert_eq!(rtl, span_rtl);
 
-    let attrs = attrs_list.get_span(start_run);
-    let has_spans = !attrs_list.spans.is_empty();
     let mut rb_font_features = Vec::new();
 
     // Convert attrs::Feature to harfrust::Feature
@@ -222,28 +248,20 @@ fn shape_fallback(
     glyphs.reserve(glyph_infos.len());
     let glyph_start = glyphs.len();
     for (info, pos) in glyph_infos.iter().zip(glyph_positions.iter()) {
-        let start_glyph = start_run + info.cluster as usize;
+        let start_glyph = info.cluster as usize;
 
         if info.glyph_id == 0 {
             missing.push(start_glyph);
         }
 
-        let glyph_attrs;
-        let attrs = if has_spans {
-            glyph_attrs = attrs_list.get_span(start_glyph);
-            &glyph_attrs
-        } else {
-            &attrs
-        };
-        let x_advance = pos.x_advance as f32 / font_scale
-            + attrs.letter_spacing_opt.map_or(0.0, |spacing| spacing.0);
+        let x_advance = pos.x_advance as f32 / font_scale;
         let y_advance = pos.y_advance as f32 / font_scale;
         let x_offset = pos.x_offset as f32 / font_scale;
         let y_offset = pos.y_offset as f32 / font_scale;
 
         glyphs.push(ShapeGlyph {
             start: start_glyph,
-            end: end_run, // Set later
+            end: run.len(), // Set later
             x_advance,
             y_advance,
             x_offset,
@@ -254,11 +272,11 @@ fn shape_fallback(
             font_id: font.id(),
             font_weight: attrs.weight,
             glyph_id: info.glyph_id.try_into().expect("failed to cast glyph ID"),
-            //TODO: color should not be related to shaping
-            color_opt: attrs.color_opt,
-            metadata: attrs.metadata,
-            cache_key_flags: override_fake_italic(attrs.cache_key_flags, font, attrs),
-            metrics_opt: attrs.metrics_opt.map(Into::into),
+            // What its span adds is set by `Shaping::run`.
+            color_opt: None,
+            metadata: 0,
+            cache_key_flags: override_fake_italic(CacheKeyFlags::empty(), font, attrs),
+            metrics_opt: None,
             break_after: false,
         });
     }
@@ -362,10 +380,8 @@ fn take_fallback_glyphs(
 fn shape_run(
     glyphs: &mut Vec<ShapeGlyph>,
     font_system: &mut FontSystem,
-    line: &str,
-    attrs_list: &AttrsList,
-    start_run: usize,
-    end_run: usize,
+    run: &str,
+    attrs: &Attrs,
     span_rtl: bool,
 ) {
     // Re-use the previous script buffer if possible.
@@ -374,7 +390,6 @@ fn shape_run(
         scripts.clear();
         scripts
     };
-    let run = &line[start_run..end_run];
     // ASCII scripts are Common or Latin, neither of which guides fallback.
     if !run.is_ascii() {
         for c in run.chars() {
@@ -391,9 +406,7 @@ fn shape_run(
 
     log::trace!("      Run {:?}: '{}'", &scripts, run);
 
-    let attrs = attrs_list.get_span(start_run);
-
-    let fonts = font_system.get_font_matches(&attrs);
+    let fonts = font_system.get_font_matches(attrs);
 
     let default_families = [&attrs.family];
     let mut font_iter = FontFallbackIter::new(
@@ -410,11 +423,9 @@ fn shape_run(
     let glyph_start = glyphs.len();
     let mut missing: BTreeSet<usize> = {
         let scratch = font_iter.shape_caches();
-        shape_fallback(
-            scratch, glyphs, &font, line, attrs_list, start_run, end_run, span_rtl,
-        )
-        .into_iter()
-        .collect()
+        shape_fallback(scratch, glyphs, &font, run, attrs, span_rtl)
+            .into_iter()
+            .collect()
     };
 
     while !missing.is_empty() {
@@ -428,16 +439,7 @@ fn shape_run(
         );
         let mut fb_glyphs = Vec::new();
         let scratch = font_iter.shape_caches();
-        let fb_missing = shape_fallback(
-            scratch,
-            &mut fb_glyphs,
-            &font,
-            line,
-            attrs_list,
-            start_run,
-            end_run,
-            span_rtl,
-        );
+        let fb_missing = shape_fallback(scratch, &mut fb_glyphs, &font, run, attrs, span_rtl);
         take_fallback_glyphs(
             glyphs,
             glyph_start,
@@ -449,89 +451,20 @@ fn shape_run(
     }
 
     // Debug missing font fallbacks
-    font_iter.check_missing(&line[start_run..end_run]);
-
-    /*
-    for glyph in glyphs.iter() {
-        log::trace!("'{}': {}, {}, {}, {}", &line[glyph.start..glyph.end], glyph.x_advance, glyph.y_advance, glyph.x_offset, glyph.y_offset);
-    }
-    */
+    font_iter.check_missing(run);
 
     // Restore the scripts buffer.
     font_system.shape_buffer.scripts = scripts;
-}
-
-#[cfg(feature = "shape-run-cache")]
-fn shape_run_cached(
-    glyphs: &mut Vec<ShapeGlyph>,
-    font_system: &mut FontSystem,
-    line: &str,
-    attrs_list: &AttrsList,
-    start_run: usize,
-    end_run: usize,
-    span_rtl: bool,
-) {
-    use crate::{AttrsOwned, ShapeRunKey};
-
-    let run_range = start_run..end_run;
-    let mut key = ShapeRunKey {
-        text: line[run_range.clone()].to_string(),
-        default_attrs: AttrsOwned::new(&attrs_list.defaults()),
-        attrs_spans: Vec::new(),
-    };
-    for (attrs_range, attrs) in attrs_list.spans.overlapping(&run_range) {
-        if attrs == &key.default_attrs {
-            // Skip if attrs matches default attrs
-            continue;
-        }
-        let start = max(attrs_range.start, start_run).saturating_sub(start_run);
-        let end = min(attrs_range.end, end_run).saturating_sub(start_run);
-        if end > start {
-            let range = start..end;
-            key.attrs_spans.push((range, attrs.clone()));
-        }
-    }
-    if let Some(cache_glyphs) = font_system.shape_run_cache.get(&key) {
-        for mut glyph in cache_glyphs.iter().cloned() {
-            // Adjust glyph start and end to match run position
-            glyph.start += start_run;
-            glyph.end += start_run;
-            glyphs.push(glyph);
-        }
-        return;
-    }
-
-    // Fill in cache if not already set
-    let mut cache_glyphs = Vec::new();
-    shape_run(
-        &mut cache_glyphs,
-        font_system,
-        line,
-        attrs_list,
-        start_run,
-        end_run,
-        span_rtl,
-    );
-    glyphs.extend_from_slice(&cache_glyphs);
-    for glyph in cache_glyphs.iter_mut() {
-        // Adjust glyph start and end to remove run position
-        glyph.start -= start_run;
-        glyph.end -= start_run;
-    }
-    font_system.shape_run_cache.insert(key, cache_glyphs);
 }
 
 #[cfg(feature = "swash")]
 fn shape_skip(
     font_system: &mut FontSystem,
     glyphs: &mut Vec<ShapeGlyph>,
-    line: &str,
-    attrs_list: &AttrsList,
-    start_run: usize,
-    end_run: usize,
+    run: &str,
+    attrs: &Attrs,
 ) {
-    let attrs = attrs_list.get_span(start_run);
-    let fonts = font_system.get_font_matches(&attrs);
+    let fonts = font_system.get_font_matches(attrs);
 
     let default_families = [&attrs.family];
     let mut font_iter = FontFallbackIter::new(
@@ -546,7 +479,7 @@ fn shape_skip(
     let font = font_iter.next().expect("no default font found");
     let glyph_start = glyphs.len();
 
-    shape_skip_glyphs(glyphs, &font, line, attrs_list, start_run, end_run);
+    shape_skip_glyphs(glyphs, &font, run, attrs);
 
     // If any glyphs are missing and the user has specified a font,
     // fall back to a default font (SansSerif or Monospace)
@@ -583,24 +516,17 @@ fn shape_skip(
                 if glyph.glyph_id != 0 {
                     continue;
                 }
-                let codepoint = line[glyph.start..glyph.end].chars().next().unwrap_or('\0');
+                let codepoint = run[glyph.start..glyph.end].chars().next().unwrap_or('\0');
                 let glyph_id = fb_charmap.map(codepoint);
                 if glyph_id != 0 {
-                    let span_attrs = attrs_list.get_span(glyph.start);
                     glyph.glyph_id = glyph_id;
                     glyph.font_id = fb_font.id();
                     glyph.font_monospace_em_width = fb_font.monospace_em_width();
                     glyph.ascent = fb_metrics.ascent / fb_scale;
                     glyph.descent = fb_metrics.descent / fb_scale;
-                    glyph.x_advance = fb_glyph_metrics.advance_width(glyph_id)
-                        + span_attrs
-                            .letter_spacing_opt
-                            .map_or(0.0, |spacing| spacing.0);
-                    glyph.cache_key_flags = override_fake_italic(
-                        span_attrs.cache_key_flags,
-                        fb_font.as_ref(),
-                        &span_attrs,
-                    );
+                    glyph.x_advance = fb_glyph_metrics.advance_width(glyph_id);
+                    glyph.cache_key_flags =
+                        override_fake_italic(CacheKeyFlags::empty(), fb_font.as_ref(), attrs);
                 }
             }
         }
@@ -608,14 +534,7 @@ fn shape_skip(
 }
 
 #[cfg(feature = "swash")]
-fn shape_skip_glyphs(
-    glyphs: &mut Vec<ShapeGlyph>,
-    font: &Font,
-    line: &str,
-    attrs_list: &AttrsList,
-    start_run: usize,
-    end_run: usize,
-) {
+fn shape_skip_glyphs(glyphs: &mut Vec<ShapeGlyph>, font: &Font, run: &str, attrs: &Attrs) {
     let font_id = font.id();
     let font_monospace_em_width = font.monospace_em_width();
     let swash_font = font.as_swash();
@@ -626,40 +545,32 @@ fn shape_skip_glyphs(
 
     let ascent = metrics.ascent / f32::from(metrics.units_per_em);
     let descent = metrics.descent / f32::from(metrics.units_per_em);
+    let cache_key_flags = override_fake_italic(CacheKeyFlags::empty(), font, attrs);
 
-    glyphs.extend(
-        line[start_run..end_run]
-            .char_indices()
-            .map(|(chr_idx, codepoint)| {
-                let glyph_id = charmap.map(codepoint);
-                let x_advance = glyph_metrics.advance_width(glyph_id)
-                    + attrs_list
-                        .get_span(start_run + chr_idx)
-                        .letter_spacing_opt
-                        .map_or(0.0, |spacing| spacing.0);
-                let attrs = attrs_list.get_span(start_run + chr_idx);
+    glyphs.extend(run.char_indices().map(|(chr_idx, codepoint)| {
+        let glyph_id = charmap.map(codepoint);
 
-                ShapeGlyph {
-                    start: chr_idx + start_run,
-                    end: chr_idx + start_run + codepoint.len_utf8(),
-                    x_advance,
-                    y_advance: 0.0,
-                    x_offset: 0.0,
-                    y_offset: 0.0,
-                    ascent,
-                    descent,
-                    font_monospace_em_width,
-                    font_id,
-                    font_weight: attrs.weight,
-                    glyph_id,
-                    color_opt: attrs.color_opt,
-                    metadata: attrs.metadata,
-                    cache_key_flags: override_fake_italic(attrs.cache_key_flags, font, &attrs),
-                    metrics_opt: attrs.metrics_opt.map(Into::into),
-                    break_after: false,
-                }
-            }),
-    );
+        ShapeGlyph {
+            start: chr_idx,
+            end: chr_idx + codepoint.len_utf8(),
+            x_advance: glyph_metrics.advance_width(glyph_id),
+            y_advance: 0.0,
+            x_offset: 0.0,
+            y_offset: 0.0,
+            ascent,
+            descent,
+            font_monospace_em_width,
+            font_id,
+            font_weight: attrs.weight,
+            glyph_id,
+            // What its span adds is set by `Shaping::run`.
+            color_opt: None,
+            metadata: 0,
+            cache_key_flags,
+            metrics_opt: None,
+            break_after: false,
+        }
+    }));
 }
 
 fn override_fake_italic(
@@ -761,19 +672,33 @@ impl ShapeGlyph {
 /// Beyond [`Attrs::compatible`], a run breaks at the edges of a span with inline
 /// padding or an inline box, so no ligature or cluster crosses them and the room
 /// lands on the span's own edge glyphs.
-fn shapes_with(attrs: &Attrs, other: &Attrs) -> bool {
+fn shapes_with(attrs: &AttrsOwned, other: &AttrsOwned) -> bool {
     attrs.compatible(other)
-        && (attrs == other
-            || (attrs.inline_padding_opt.is_none()
-                && other.inline_padding_opt.is_none()
-                && attrs.inline_box_opt.is_none()
-                && other.inline_box_opt.is_none()))
+        && ((attrs.inline_padding_opt.is_none()
+            && other.inline_padding_opt.is_none()
+            && attrs.inline_box_opt.is_none()
+            && other.inline_box_opt.is_none())
+            || attrs == other)
+}
+
+/// Whether all text in `range` can be shaped in one run.
+fn shapes_as_one(attrs_list: &AttrsList, range: &Range<usize>) -> bool {
+    let (first_held, first) = attrs_list.span_at(range.start);
+    let mut at = first_held.end;
+    while at < range.end {
+        let (held, attrs) = attrs_list.span_at(at);
+        if !shapes_with(first, attrs) {
+            return false;
+        }
+        at = held.end;
+    }
+    true
 }
 
 /// The byte ranges of `line` laid out as inline boxes, with their widths in EM,
 /// in source order. Spans without a box between them take the defaults'.
 fn inline_boxes(attrs_list: &AttrsList, line_len: usize) -> Vec<(Range<usize>, f32)> {
-    let default = attrs_list.defaults().inline_box_opt;
+    let default = attrs_list.owned_defaults().inline_box_opt;
     let spans = attrs_list.spans_iter();
     if default.is_none()
         && attrs_list
@@ -825,6 +750,65 @@ fn decoration_metrics(font: &Font) -> (DecorationMetrics, DecorationMetrics, f32
         },
         metrics.ascent / upem,
     )
+}
+
+/// Whether the font sets the marks on both sides of `at` as more than the two
+/// next to each other, as fonts for code do with "|>" and "!=".
+///
+/// `glyphs` is what it needs for a while, for the next call to use again.
+fn joins_marks(
+    font_system: &mut FontSystem,
+    line: &str,
+    attrs_list: &AttrsList,
+    at: usize,
+    glyphs: &mut Vec<ShapeGlyph>,
+) -> bool {
+    let is_mark = |at: usize| {
+        line.as_bytes()
+            .get(at)
+            .is_some_and(u8::is_ascii_punctuation)
+    };
+    if at == 0 || !is_mark(at - 1) || !is_mark(at) {
+        return false;
+    }
+    let marks = &line[at - 1..=at];
+    let (_, attrs) = attrs_list.span_at(at);
+    glyphs.clear();
+    Shaping::Advanced.text(glyphs, font_system, marks, attrs, false);
+
+    // 1. If we have fewer glyphs than chars, it's definitely a ligature (e.g. -> becoming 1 arrow).
+    if glyphs.len() < marks.len() {
+        return true;
+    }
+
+    // 2. If we have the same number of glyphs, they might be contextual alternates (e.g. |> becoming 2 special glyphs).
+    // Check if the glyphs match the standard "cmap" (character to glyph) mapping.
+    // If they differ, the shaper substituted them, so we should keep them together.
+    #[cfg(feature = "swash")]
+    if glyphs.len() == marks.len() {
+        return glyphs.iter().zip(marks.chars()).any(|(glyph, mark)| {
+            font_system
+                .get_font(glyph.font_id, glyph.font_weight)
+                .is_some_and(|font| font.as_swash().charmap().map(mark) != glyph.glyph_id)
+        });
+    }
+    false
+}
+
+/// Whether `c` can give part of a line another direction, or end a paragraph.
+///
+/// cagents: a line without any such character is one paragraph from left to
+/// right, as numbers and neutrals take on the direction of what surrounds them.
+fn may_change_direction(c: char) -> bool {
+    use unicode_bidi::BidiClass::{AL, AN, FSI, LRE, LRI, LRO, PDF, PDI, R, RLE, RLI, RLO};
+
+    separates_paragraphs(c)
+        // Hebrew is the first script from right to left, and starts here.
+        || c >= '\u{590}'
+            && matches!(
+                unicode_bidi::bidi_class(c),
+                R | AL | AN | LRE | RLE | LRO | RLO | PDF | LRI | RLI | FSI | PDI
+            )
 }
 
 /// span index used in `VlRange` to indicate this range is the ellipsis.
@@ -941,44 +925,36 @@ impl ShapeWord {
 
         let span_rtl = level.is_rtl();
 
-        // Fast path optimization: For simple ASCII words, skip expensive grapheme iteration
-        let is_simple_ascii =
-            word.is_ascii() && !word.chars().any(|c| c.is_ascii_control() && c != '\t');
-
-        if is_simple_ascii && !word.is_empty() && {
-            let attrs_start = attrs_list.get_span(word_range.start);
-            attrs_list.spans_iter().all(|(other_range, other_attrs)| {
-                word_range.end <= other_range.start
-                    || other_range.end <= word_range.start
-                    || shapes_with(&attrs_start, &other_attrs.as_attrs())
-            })
-        } {
-            shaping.run(
-                &mut glyphs,
-                font_system,
-                line,
-                attrs_list,
-                word_range.start,
-                word_range.end,
-                span_rtl,
-            );
+        // cagents: most words are of one font, so their graphemes don't matter.
+        if shapes_as_one(attrs_list, &word_range) {
+            if !word.is_empty() {
+                shaping.run(
+                    &mut glyphs,
+                    font_system,
+                    line,
+                    attrs_list,
+                    word_range,
+                    span_rtl,
+                );
+            }
         } else {
             // Complex text path: Full grapheme iteration and attribute processing
             let mut start_run = word_range.start;
-            let mut attrs = attrs_list.defaults();
+            let mut attrs = attrs_list.owned_defaults();
             for (egc_i, _egc) in word.grapheme_indices(true) {
                 let start_egc = word_range.start + egc_i;
-                let attrs_egc = attrs_list.get_span(start_egc);
-                if !shapes_with(&attrs, &attrs_egc) {
-                    shaping.run(
-                        &mut glyphs,
-                        font_system,
-                        line,
-                        attrs_list,
-                        start_run,
-                        start_egc,
-                        span_rtl,
-                    );
+                let (_, attrs_egc) = attrs_list.span_at(start_egc);
+                if !shapes_with(attrs, attrs_egc) {
+                    if start_run < start_egc {
+                        shaping.run(
+                            &mut glyphs,
+                            font_system,
+                            line,
+                            attrs_list,
+                            start_run..start_egc,
+                            span_rtl,
+                        );
+                    }
 
                     start_run = start_egc;
                     attrs = attrs_egc;
@@ -990,8 +966,7 @@ impl ShapeWord {
                     font_system,
                     line,
                     attrs_list,
-                    start_run,
-                    word_range.end,
+                    start_run..word_range.end,
                     span_rtl,
                 );
             }
@@ -1232,6 +1207,7 @@ impl ShapeSpan {
         // An inline box is one word: no break inside it, and its whitespace
         // neither hangs nor counts as blank.
         let boxes = inline_boxes(attrs_list, line.len());
+        let mut marks = Vec::new();
         let mut start_word = 0;
         for (end_lb, _) in unicode_linebreak::linebreaks(span) {
             let at = span_range.start + end_lb;
@@ -1243,70 +1219,8 @@ impl ShapeSpan {
                 continue;
             }
             // Check if this break opportunity splits a likely ligature (e.g. "|>" or "!=")
-            if end_lb > 0 && end_lb < span.len() {
-                let start_idx = span_range.start;
-                let pre_char = span[..end_lb].chars().last();
-                let post_char = span[end_lb..].chars().next();
-
-                if let (Some(c1), Some(c2)) = (pre_char, post_char) {
-                    // Only probe if both are punctuation (optimization for coding ligatures)
-                    if c1.is_ascii_punctuation() && c2.is_ascii_punctuation() {
-                        let probe_text = format!("{}{}", c1, c2);
-                        let attrs = attrs_list.get_span(start_idx + end_lb);
-                        let fonts = font_system.get_font_matches(&attrs);
-                        let default_families = [&attrs.family];
-
-                        let mut font_iter = FontFallbackIter::new(
-                            font_system,
-                            &fonts,
-                            &default_families,
-                            &[],
-                            &probe_text,
-                            attrs.weight,
-                        );
-
-                        if let Some(font) = font_iter.next() {
-                            let mut glyphs = Vec::new();
-                            let scratch = font_iter.shape_caches();
-                            shape_fallback(
-                                scratch,
-                                &mut glyphs,
-                                &font,
-                                &probe_text,
-                                attrs_list,
-                                0,
-                                probe_text.len(),
-                                false,
-                            );
-
-                            // 1. If we have fewer glyphs than chars, it's definitely a ligature (e.g. -> becoming 1 arrow).
-                            if glyphs.len() < probe_text.chars().count() {
-                                continue;
-                            }
-
-                            // 2. If we have the same number of glyphs, they might be contextual alternates (e.g. |> becoming 2 special glyphs).
-                            // Check if the glyphs match the standard "cmap" (character to glyph) mapping.
-                            // If they differ, the shaper substituted them, so we should keep them together.
-                            #[cfg(feature = "swash")]
-                            if glyphs.len() == probe_text.chars().count() {
-                                let charmap = font.as_swash().charmap();
-                                let mut is_modified = false;
-                                for (i, c) in probe_text.chars().enumerate() {
-                                    let std_id = charmap.map(c);
-                                    if glyphs[i].glyph_id != std_id {
-                                        is_modified = true;
-                                        break;
-                                    }
-                                }
-
-                                if is_modified {
-                                    // Ligature/Contextual Alternate detected!
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
+            if end_lb < span.len() && joins_marks(font_system, line, attrs_list, at, &mut marks) {
+                continue;
             }
 
             let mut start_lb = end_lb;
@@ -1376,11 +1290,11 @@ impl ShapeSpan {
 
         // Early-out: skip font lookup and span iteration when no decorations exist.
         // For plain text (the common case) this is a single bool check.
-        let any_decoration = attrs_list.defaults().text_decoration.has_decoration()
+        let any_decoration = attrs_list.owned_defaults().text_decoration.has_decoration()
             || attrs_list.spans_iter().any(|(range, attr_owned)| {
                 let start = range.start.max(span_range.start);
                 let end = range.end.min(span_range.end);
-                start < end && attr_owned.as_attrs().text_decoration.has_decoration()
+                start < end && attr_owned.text_decoration.has_decoration()
             });
 
         if any_decoration {
@@ -1791,14 +1705,13 @@ impl ShapeLine {
         // Printable ASCII and horizontal tabs form a single LTR run. With
         // no RTL character or directional control, numbers and neutrals
         // resolve to the same level as the paragraph.
-        let needs_bidi = line
-            .bytes()
-            .any(|byte| !matches!(byte, b'\t' | b' '..=b'~'));
+        let is_plain = line.bytes().all(|byte| matches!(byte, b'\t' | b' '..=b'~'));
+        let needs_bidi = !is_plain && line.chars().any(may_change_direction);
         // Reuse only words whose glyphs are shaped independently of their
         // neighbors and position. Tabs and inline padding modify advances
         // after shaping, and bidi can change the direction of untouched text.
         let can_remember = remember_words
-            && !needs_bidi
+            && is_plain
             && line.len() >= MIN_WORD_REUSE_BYTES
             && attrs_list.spans.is_empty()
             && attrs_list.defaults().inline_padding_opt.is_none()
@@ -1904,7 +1817,7 @@ impl ShapeLine {
         Self::mark_code_breaks(&mut spans, line, attrs_list);
 
         // Adjust for tabs
-        if !can_remember {
+        if line.contains('\t') {
             let mut x = 0.0;
             for span in &mut spans {
                 for word in &mut span.words {
@@ -2631,6 +2544,23 @@ impl ShapeLine {
         }
     }
 
+    /// The words of a range, each with those of its glyphs that are in it.
+    fn words_in(&self, r: &VlRange) -> impl Iterator<Item = (&ShapeWord, &[ShapeGlyph])> + '_ {
+        let words = self.get_span_words(r.span);
+        let (start, end) = (r.start, r.end);
+        // If ending_glyph is not 0 we need to include glyphs from the ending_word
+        (start.word..end.word + usize::from(end.glyph != 0)).map(move |i| {
+            let word = &words[i];
+            let from = if i == start.word { start.glyph } else { 0 };
+            let to = if i == end.word {
+                end.glyph
+            } else {
+                word.glyphs.len()
+            };
+            (word, &word.glyphs[from..to])
+        })
+    }
+
     fn byte_range_of_vlrange(&self, r: &VlRange) -> Option<(usize, usize)> {
         debug_assert_ne!(r.span, ELLIPSIS_SPAN);
         let words = self.get_span_words(r.span);
@@ -3335,9 +3265,15 @@ impl ShapeLine {
 
             let new_order = self.reorder(&visual_line.ranges);
 
-            let mut glyphs = cached_glyph_sets
-                .pop()
-                .unwrap_or_else(|| Vec::with_capacity(1));
+            let mut glyphs = cached_glyph_sets.pop().unwrap_or_default();
+            glyphs.reserve_exact(
+                visual_line
+                    .ranges
+                    .iter()
+                    .flat_map(|range| self.words_in(range))
+                    .map(|(_, glyphs)| glyphs.len())
+                    .sum(),
+            );
             let mut x = start_x;
             let mut y = 0.;
             let mut max_ascent: f32 = 0.;
@@ -3404,7 +3340,6 @@ impl ShapeLine {
                                  max_descent: &mut f32| {
                 for r in visual_line.ranges[range.clone()].iter() {
                     let is_ellipsis = r.span == ELLIPSIS_SPAN;
-                    let span_words = self.get_span_words(r.span);
                     let deco_spans: &[(Range<usize>, GlyphDecorationData)] = if is_ellipsis {
                         &[]
                     } else {
@@ -3413,16 +3348,7 @@ impl ShapeLine {
                     // Cursor into deco_spans — advances forward as glyphs are
                     // emitted in byte order, giving amortized O(1) lookup.
                     let mut deco_cursor: usize = 0;
-                    // If ending_glyph is not 0 we need to include glyphs from the ending_word
-                    for i in r.start.word..r.end.word + usize::from(r.end.glyph != 0) {
-                        let word = &span_words[i];
-                        let included_glyphs = match (i == r.start.word, i == r.end.word) {
-                            (false, false) => &word.glyphs[..],
-                            (true, false) => &word.glyphs[r.start.glyph..],
-                            (false, true) => &word.glyphs[..r.end.glyph],
-                            (true, true) => &word.glyphs[r.start.glyph..r.end.glyph],
-                        };
-
+                    for (word, included_glyphs) in self.words_in(r) {
                         for glyph in included_glyphs {
                             // Use overridden font size
                             let font_size = glyph.metrics_opt.map_or(font_size, |x| x.font_size);

@@ -4,7 +4,6 @@
 use alloc::vec::Vec;
 use core::hash::{Hash, Hasher};
 use core::ops::Range;
-use rangemap::RangeMap;
 use smol_str::SmolStr;
 
 use crate::{CacheKeyFlags, Metrics};
@@ -523,6 +522,14 @@ pub struct AttrsOwned {
 }
 
 impl AttrsOwned {
+    /// See [`Attrs::compatible`].
+    pub(crate) fn compatible(&self, other: &Self) -> bool {
+        self.weight == other.weight
+            && self.style == other.style
+            && self.stretch == other.stretch
+            && self.family_owned == other.family_owned
+    }
+
     pub fn new(attrs: &Attrs) -> Self {
         Self {
             color_opt: attrs.color_opt,
@@ -565,7 +572,9 @@ impl AttrsOwned {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct AttrsList {
     defaults: AttrsOwned,
-    pub(crate) spans: RangeMap<usize, AttrsOwned>,
+    /// cagents: in order, none of them empty or overlapping, and no two that
+    /// touch with the same attributes.
+    pub(crate) spans: Vec<(Range<usize>, AttrsOwned)>,
 }
 
 impl AttrsList {
@@ -573,13 +582,17 @@ impl AttrsList {
     pub fn new(defaults: &Attrs) -> Self {
         Self {
             defaults: AttrsOwned::new(defaults),
-            spans: RangeMap::new(),
+            spans: Vec::new(),
         }
     }
 
     /// Get the default [Attrs]
     pub fn defaults(&self) -> Attrs<'_> {
         self.defaults.as_attrs()
+    }
+
+    pub(crate) const fn owned_defaults(&self) -> &AttrsOwned {
+        &self.defaults
     }
 
     /// Get the current attribute spans
@@ -589,7 +602,7 @@ impl AttrsList {
 
     /// Get an iterator over the current attribute spans
     pub fn spans_iter(&self) -> impl Iterator<Item = (&Range<usize>, &AttrsOwned)> + '_ {
-        self.spans.iter()
+        self.spans.iter().map(|(range, attrs)| (range, attrs))
     }
 
     /// Clear the current attribute spans
@@ -604,55 +617,87 @@ impl AttrsList {
             return;
         }
 
-        self.spans.insert(range, AttrsOwned::new(attrs));
+        let attrs = AttrsOwned::new(attrs);
+        // cagents: spans mostly come in order, each after the last.
+        match self.spans.last_mut() {
+            Some((last, last_attrs)) if last.end == range.start && *last_attrs == attrs => {
+                last.end = range.end;
+            }
+            Some((last, _)) if last.end > range.start => self.overwrite(range, attrs),
+            _ => self.spans.push((range, attrs)),
+        }
+    }
+
+    /// Gives `range` these attributes among spans it may overlap, and joins it
+    /// to those it touches that have the same.
+    fn overwrite(&mut self, range: Range<usize>, attrs: AttrsOwned) {
+        let first = self
+            .spans
+            .partition_point(|(span, _)| span.end < range.start);
+        let last = self
+            .spans
+            .partition_point(|(span, _)| span.start <= range.end);
+        let met: Vec<_> = self.spans.drain(first..last).collect();
+
+        let mut joined = range.clone();
+        let (mut before, mut after) = (None, None);
+        for (span, others) in met {
+            if others == attrs {
+                joined = joined.start.min(span.start)..joined.end.max(span.end);
+                continue;
+            }
+            if span.start < range.start {
+                before = Some((span.start..range.start, others.clone()));
+            }
+            if span.end > range.end {
+                after = Some((range.end..span.end, others));
+            }
+        }
+        self.spans.splice(
+            first..first,
+            before.into_iter().chain([(joined, attrs)]).chain(after),
+        );
     }
 
     /// Get the attribute span for an index
     ///
     /// This returns a span that contains the index
     pub fn get_span(&self, index: usize) -> Attrs<'_> {
-        self.spans
-            .get(&index)
-            .map(|v| v.as_attrs())
-            .unwrap_or(self.defaults.as_attrs())
+        self.span_at(index).1.as_attrs()
+    }
+
+    /// cagents: the attributes at `index`, and the range around it they hold
+    /// for: their span's, or for the defaults that between two spans.
+    pub(crate) fn span_at(&self, index: usize) -> (Range<usize>, &AttrsOwned) {
+        let next = self.spans.partition_point(|(span, _)| span.end <= index);
+        let (before, after) = self.spans.split_at(next);
+        match after.first() {
+            Some((span, attrs)) if span.start <= index => (span.clone(), attrs),
+            after => {
+                let start = before.last().map_or(0, |(span, _)| span.end);
+                let end = after.map_or(usize::MAX, |(span, _)| span.start);
+                (start..end, &self.defaults)
+            }
+        }
     }
 
     /// Split attributes list at an offset
-    #[allow(clippy::missing_panics_doc)]
     pub fn split_off(&mut self, index: usize) -> Self {
-        let mut new = Self::new(&self.defaults.as_attrs());
-        let mut removes = Vec::new();
-
-        //get the keys we need to remove or fix.
-        for span in self.spans.iter() {
-            if span.0.end <= index {
-                continue;
-            }
-
-            if span.0.start >= index {
-                removes.push((span.0.clone(), false));
-            } else {
-                removes.push((span.0.clone(), true));
+        let first = self.spans.partition_point(|(span, _)| span.end <= index);
+        let mut spans = self.spans.split_off(first);
+        if let Some((span, attrs)) = spans.first_mut() {
+            if span.start < index {
+                self.spans.push((span.start..index, attrs.clone()));
+                span.start = index;
             }
         }
-
-        for (key, resize) in removes {
-            let (range, attrs) = self
-                .spans
-                .get_key_value(&key.start)
-                .map(|v| (v.0.clone(), v.1.clone()))
-                .expect("attrs span not found");
-            self.spans.remove(key);
-
-            if resize {
-                new.spans.insert(0..range.end - index, attrs.clone());
-                self.spans.insert(range.start..index, attrs);
-            } else {
-                new.spans
-                    .insert(range.start - index..range.end - index, attrs);
-            }
+        for (span, _) in &mut spans {
+            *span = span.start - index..span.end - index;
         }
-        new
+        Self {
+            defaults: self.defaults.clone(),
+            spans,
+        }
     }
 
     /// Resets the attributes with new defaults.
