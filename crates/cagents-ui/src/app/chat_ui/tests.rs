@@ -50552,6 +50552,32 @@ fn any_permission_mode_is_taken_in_one_press_during_a_codex_turn() {
     }
 }
 
+/// A mode for the next turn is with the agent, which keeps it, and not held
+/// here: a message that waits for that turn still goes by itself, also from the
+/// next window.
+#[test]
+fn a_message_waiting_with_a_mode_for_the_next_turn_goes_by_itself() {
+    let (mut app, card, target) = codex_in_a_turn("readOnly");
+    drop(app.handle_chat_ui(Action::PermissionMode(
+        target,
+        "workspaceWrite".into(),
+        true,
+    )));
+    assert!(chat_runtime(&app, card).held_choices.is_empty());
+    settle(&mut app, card, Ok(()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.permission_mode = Some("readOnly".into());
+    snapshot.next_permission_mode = Some("workspaceWrite".into());
+    runtime.followups.push(followup(0, "Go on", &[]));
+    assert!(runtime.turn_keeps_mode().is_some());
+    assert_eq!(
+        waiting_for(&runtime.update_held_prompts(false)),
+        [("Go on", HeldFor::Turn)]
+    );
+}
+
 /// During a Codex turn the picker offers every mode, and says what still
 /// differs until the turn ends only where something does.
 #[test]
