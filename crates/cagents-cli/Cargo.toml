@@ -47,6 +47,7 @@ tempfile.workspace = true
 tracing.workspace = true
 url = { workspace = true, features = ["serde"] }
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
+unicode-segmentation.workspace = true
 unicode-width.workspace = true
 uuid = { workspace = true, features = ["serde", "v4"] }
 

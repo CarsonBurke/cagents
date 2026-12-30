@@ -26,15 +26,26 @@ const WIDE: Bounds = Bounds {
     width: usize::MAX,
 };
 
-/// Whether `line` keeps to `width`, or exceeds it only by what a row never
-/// cuts: with a cold cache, by no more than a whole ID takes.
+/// Only the shell's full ID can push a cold row of [`large_directory`]
+/// past the margin. Check that it gave up everything else first.
 fn fits(line: &str, width: usize) -> bool {
-    let most = if line.contains("; cache cold (") {
-        width + uuid::fmt::Hyphenated::LENGTH
-    } else {
-        width
+    if line.width() <= width {
+        return true;
+    }
+    let Some((columns, context)) = line.split_once('"') else {
+        return false;
     };
-    line.width() <= most
+    let Some((title, activity)) = context.split_once("\"; active ") else {
+        return false;
+    };
+    let Some((age, rest)) = activity.split_once("; cache cold (553k tokens)") else {
+        return false;
+    };
+    // ID, provider, state, label (or four columns and a key), and gaps.
+    columns.width() <= 36 + 8 + 7 + 15 + 4 * 2
+        && title.width() <= MIN_TITLE_WIDTH
+        && age.width() <= "18 hr ago".len()
+        && matches!(rest, "" | "; resets in 5 hr")
 }
 
 /// [`list_human`]'s text for `rows`, uncut.
@@ -453,6 +464,29 @@ fn a_crowded_row_gives_way_by_what_matters_least() {
             "\"a title that go…\"; active 1 hr ago; cache cold (553k tokens)"
         );
     }
+}
+
+/// A reason whose last grapheme is wider than its characters still
+/// gives way. With several reasons the short one leaves room for the rest.
+#[test]
+fn a_row_cuts_each_reason_to_its_share() {
+    let parts = vec![
+        Part::Title("x".repeat(20)),
+        Part::Reason(format!("{}#\u{fe0f}…", "a".repeat(26))),
+    ];
+    let row = fitted(parts, MIN_CONTEXT_WIDTH);
+    assert_eq!(row, format!("\"{}…\"; {}…", "x".repeat(15), "a".repeat(19)));
+    assert_eq!(row.width(), MIN_CONTEXT_WIDTH);
+
+    let parts = vec![
+        Part::Reason("a".repeat(60)),
+        Part::Reason("short".into()),
+        Part::Reason("b".repeat(90)),
+    ];
+    assert_eq!(
+        fitted(parts, 70),
+        format!("{}…; short; {}…", "a".repeat(30), "b".repeat(29))
+    );
 }
 
 /// A row names its account only where that is short of its allowance or

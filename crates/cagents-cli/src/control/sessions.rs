@@ -2015,6 +2015,36 @@ fn essential_width(parts: &[Part]) -> usize {
         .unwrap_or(0)
 }
 
+/// Shorten the longest reasons first. Give each its share of the columns
+/// left, starting with the shortest so any room it spares goes to the rest.
+/// Clip each at most once, however long a provider's message is.
+fn shorten_reasons(parts: &mut [Part], over: usize) {
+    if over == 0 {
+        return;
+    }
+    let mut reasons: Vec<_> = parts
+        .iter_mut()
+        .filter_map(|part| match part {
+            Part::Reason(text) => Some((text.width(), text)),
+            _ => None,
+        })
+        .collect();
+    reasons.sort_by_key(|(width, _)| *width);
+    let mut room = reasons
+        .iter()
+        .map(|(width, _)| width)
+        .sum::<usize>()
+        .saturating_sub(over);
+    let count = reasons.len();
+    for (index, (width, text)) in reasons.into_iter().enumerate() {
+        let share = room.div_ceil(count - index).max(MIN_REASON_WIDTH);
+        if width > share {
+            *text = super::format::clip(text, share);
+        }
+        room = room.saturating_sub(text.width());
+    }
+}
+
 /// `parts` in at most `room` columns, or as many as [`essential_width`] says:
 /// the title cut first, down to [`READABLE_TITLE_WIDTH`], then where it runs
 /// left out, then reasons cut down to [`MIN_REASON_WIDTH`], then the project
@@ -2052,18 +2082,8 @@ fn fitted(mut parts: Vec<Part>, room: usize) -> String {
     };
     give_way(&mut parts, Rank::Directory);
     give_way(&mut parts, Rank::View);
-    // The longest reason first, column by column.
-    while over(&parts, readable) > 0
-        && let Some(reason) = parts
-            .iter_mut()
-            .filter_map(|part| match part {
-                Part::Reason(reason) if reason.width() > MIN_REASON_WIDTH => Some(reason),
-                _ => None,
-            })
-            .max_by_key(|reason| reason.width())
-    {
-        *reason = super::format::clip(reason, reason.width() - 1);
-    }
+    let excess = over(&parts, readable);
+    shorten_reasons(&mut parts, excess);
     // Across projects it says where the row is, so it gives way last.
     give_way(&mut parts, Rank::Project);
     let title_width = title_width(&parts);
