@@ -104,6 +104,21 @@ pub fn run_by_hand(
     })
 }
 
+/// The menu can ask a reviewer to take another look at prompts that already
+/// wait. This starts no separate run, even if the reviewer is at work.
+pub(super) fn answer_waiting(automation: &Automation) -> Option<Result<(), &'static str>> {
+    automation.definition.answers_when_run().then(|| {
+        let blocked = held_reason(
+            automation.blocked.is_some(),
+            false,
+            interrupted(automation.paused_because.as_deref()),
+        );
+        blocked
+            .or((!automation.enabled).then_some("Turn it on first"))
+            .map_or(Ok(()), Err)
+    })
+}
+
 /// Why a bot's page opened where a press away from it was to start the bot: the
 /// person is to read it first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,8 +358,11 @@ impl State {
         let automation = self
             .selected
             .as_ref()
-            .filter(|open| open.id == shown.automation)
-            .filter(|open| action.on_page(open).is_some())?;
+            .filter(|open| open.id == shown.automation)?;
+        let answers = !enable && matches!(answer_waiting(automation), Some(Ok(())));
+        if !answers {
+            action.on_page(automation)?;
+        }
         // It is about what the person has gone on from.
         self.notice = None;
         self.read_first = None;
@@ -363,9 +381,14 @@ impl State {
             return self.request(Pending::Turn { on: true }, request);
         }
         let (id, execution_revision) = (automation.id, automation.execution_revision);
-        let request = self.manual_request(id, execution_revision);
+        let (pending, request) = if answers {
+            self.focus = Some(remove_opener_id());
+            (Pending::AnswerWaiting, Uuid::new_v4())
+        } else {
+            (Pending::Mutate, self.manual_request(id, execution_revision))
+        };
         self.request(
-            Pending::Mutate,
+            pending,
             Request::RunNow {
                 id,
                 execution_revision,

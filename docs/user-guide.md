@@ -2190,8 +2190,9 @@ transcript, such as "Allowed by Permission reviewer: …", or "Permission review
 couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
 **Decisions** on the automation's page, where selecting one opens its chat. Runs that
 decided nothing, such as failed ones, are under **Runs**; **Run history** has
-them all. `cagents automation run-now` has it answer what is waiting, including prompts it
-left for you or that waited before you turned it on. A waiting prompt says whether an automation will
+them all. On the bot’s page, choose **⋯** then **Answer waiting prompts** to have it
+answer prompts it left for you or that waited before you turned it on. In a terminal,
+use `cagents automation run-now`. A waiting prompt says whether an automation will
 decide it or has left it for you, and offers **Turn off for this chat**, which also
 holds when you resume it; when no prompt is waiting, use
 `cagents automation session SESSION_ID off` (or `on`). Only you can change these

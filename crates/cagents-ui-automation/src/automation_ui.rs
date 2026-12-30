@@ -75,6 +75,8 @@ use triggers::{KINDS, TriggerRow, trigger_rows, triggers_card};
 const PAGE: usize = 50;
 const CANCELLATION_REQUESTED: &str =
     "Cancellation requested. The run updates when the cancellation is confirmed.";
+/// Shown until the reviewer reports its next decision.
+const ANSWERING: &str = "Answering the prompts waiting for you.";
 /// Said after saving an automation that is paused, and only while it is.
 const SAVED_PAUSED: &str = "Saved. It’s off until you turn it on.";
 /// Follows what was said of a save that went on without the devices chosen.
@@ -624,6 +626,8 @@ enum Pending {
     /// after all, or changed since the draft opened on it.
     Resave,
     Mutate,
+    /// Asks a reviewer to answer prompts that were already waiting.
+    AnswerWaiting,
     /// Turns the open automation on or off, which its switch shows at once.
     Turn {
         on: bool,
@@ -713,6 +717,7 @@ impl Pending {
                 | Self::ChooseDevices
                 | Self::EnableSaved { .. }
                 | Self::Mutate
+                | Self::AnswerWaiting
                 | Self::Turn { .. }
                 | Self::CheckTriggers { .. }
                 | Self::EditTriggers { .. }
@@ -4867,6 +4872,11 @@ impl State {
                 {
                     match result {
                         Ok(Response::PromptDecisions(list)) => {
+                            if self.notice.as_deref() == Some(ANSWERING)
+                                && decisions.list.as_ref() != Some(&list)
+                            {
+                                self.notice = None;
+                            }
                             decisions.list = Some(list);
                             decisions.error = None;
                         }
@@ -5007,6 +5017,13 @@ impl State {
                         self.more_failure = Some(error);
                         return None;
                     }
+                    let nothing = crate::automations::prompts::NOTHING_WAITS;
+                    if matches!(pending, Pending::AnswerWaiting)
+                        && error.lines().any(|line| line == nothing)
+                    {
+                        self.notice = Some(format!("{nothing}."));
+                        return None;
+                    }
                     // No poll retries a run or an automation the person asked
                     // for and could not open, so a poll's success must not
                     // erase why it did not.
@@ -5027,6 +5044,7 @@ impl State {
                     if matches!(
                         pending,
                         Pending::Mutate
+                            | Pending::AnswerWaiting
                             | Pending::Turn { .. }
                             | Pending::CheckTriggers { .. }
                             | Pending::EditTriggers { .. }
@@ -5441,6 +5459,10 @@ impl State {
                         "Unexpected automation approval response".into(),
                         pending.command(),
                     );
+                }
+                Ok(Response::PromptAnswering(_)) if matches!(pending, Pending::AnswerWaiting) => {
+                    self.notice = Some(ANSWERING.into());
+                    self.changed = true;
                 }
                 Ok(Response::PromptAnswering(_) | Response::PromptDecisions(_)) => {
                     self.set_error(

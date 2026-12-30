@@ -10169,6 +10169,75 @@ fn an_automation_only_events_start_is_not_run_by_hand() {
     assert!(runs(&state));
 }
 
+/// Answering what waits is one press: turning it on agreed to what it does.
+#[test]
+fn a_reviewers_menu_can_ask_for_the_prompts_already_waiting() {
+    let mut state = reviewing(Vec::new());
+    let reviewer = state.selected.as_ref().unwrap();
+    let id = reviewer.id;
+    let press = Action::RunNow(Seen::of(reviewer));
+    assert_eq!(bot_action::answer_waiting(reviewer), Some(Ok(())));
+    state.update(Action::Menu(true));
+    let sent_now = sent(state.update(press.clone()));
+    assert!(state.menu_open.is_none());
+    assert_eq!(state.take_focus(), Some(remove_opener_id()));
+    assert!(state.manual_requests.is_empty(), "no new run to retry");
+    assert!(
+        matches!(sent_now, Some(Request::RunNow { id: asked, confirmed: true, .. }) if asked == id)
+    );
+    assert!(state.question().is_none());
+    answer(
+        &mut state,
+        Ok(Response::PromptAnswering(Default::default())),
+    );
+    assert_eq!(state.notice.as_deref(), Some(ANSWERING));
+    assert!(state.error.is_none());
+
+    // Its next decision says more than that it was asked to.
+    state.pending = None;
+    let read = state.read_decisions();
+    assert!(read.is_some());
+    answer(
+        &mut state,
+        Ok(Response::PromptDecisions(vec![decision(
+            Outcome::Approved,
+            "Edit a.rs",
+            "",
+        )])),
+    );
+    assert!(state.notice.is_none());
+
+    // That nothing waits is no failure.
+    state.pending = None;
+    state.update(press.clone());
+    answer(
+        &mut state,
+        Err(format!(
+            "Couldn't run it.\n{}",
+            crate::automations::prompts::NOTHING_WAITS
+        )),
+    );
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("No prompt is waiting that it can answer.")
+    );
+    assert!(state.error.is_none());
+
+    state.pending = None;
+    state.selected.as_mut().unwrap().enabled = false;
+    assert_eq!(
+        bot_action::answer_waiting(state.selected.as_ref().unwrap()),
+        Some(Err("Turn it on first"))
+    );
+    assert!(state.update(press.clone()).is_none());
+    let bot = state.selected.as_mut().unwrap();
+    bot.enabled = true;
+    bot.definition.bot.extra_triggers = vec![shell_trigger("true")];
+    bot.revision += 1;
+    assert_eq!(bot_action::answer_waiting(bot), None);
+    assert!(state.update(press).is_none(), "an old press cannot start a run");
+}
+
 /// The switch shows what it was turned to until that failed, which it says.
 #[test]
 fn a_switch_that_fails_goes_back_and_says_why() {
