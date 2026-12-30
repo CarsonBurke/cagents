@@ -21,7 +21,8 @@
 #
 # With `abort` only the daemon goes, by the signal its stall watchdog ends it
 # with, while one chat is idle and another works, and is back three seconds
-# later. The window stays open throughout. Shots:
+# later. The window stays open throughout. The agents' helper processes live on,
+# unless `abort helpers` has them go the same way. Shots:
 #
 #   abort-idle, abort-working    each chat 15 seconds after that
 #   abort-idle-replied, abort-working-replied    after a message sent there
@@ -87,7 +88,7 @@ reply() {
 
 # end_agent WHICH: kills the fixture's processes that descend from its daemon
 # for `agents`, the daemon and all of them for `all`, and aborts the daemon
-# alone for `daemon`.
+# alone for `daemon`, or with its agents' helpers for `helpers`.
 end_agent() {
     local pids
     read -ra pids <<<"$(python3 -I - "$CAGENTS_EVIDENCE_TASK/rt" "$1" <<'PY'
@@ -107,11 +108,20 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
 found = set(daemons)
 while more := {pid for pid, parent in parents.items() if parent in found} - found:
     found |= more
-print(*sorted({"all": found, "agents": found - daemons, "daemon": daemons}[sys.argv[2]]))
+alone = {pid for pid in daemons if parents[pid] not in daemons}
+print(*sorted({"all": found, "agents": found - daemons, "daemon": alone, "helpers": daemons}[sys.argv[2]]))
 PY
 )"
     [ "${#pids[@]}" -gt 0 ] || { echo 'nothing to end in this session' >&2; exit 1; }
-    if [ "$1" = daemon ]; then kill -ABRT "${pids[@]}"; else kill -KILL "${pids[@]}"; fi
+    case $1 in
+    daemon | helpers)
+        # A core takes longer to write than the daemon is to be away: the
+        # kernel leaves out one limited to a byte.
+        for pid in "${pids[@]}"; do prlimit --pid "$pid" --core=1; done
+        kill -ABRT "${pids[@]}"
+        ;;
+    *) kill -KILL "${pids[@]}" ;;
+    esac
 }
 
 if [ "${1:-}" = end-again ]; then
@@ -139,11 +149,9 @@ if [ "${1:-}" = abort ]; then
         --prompt 'Check every page' >/dev/null
     sleep 6
     press 'Open channel Check the pages'
-    end_agent daemon
+    end_agent "${2:-daemon}"
     sleep 3
-    # An abort leaves the kernel a core to write first, so the window can find
-    # the next daemon before this does.
-    evidence cli daemon start >>"$said" 2>&1 || :
+    evidence cli daemon start >>"$said" 2>&1
     sleep 15
     shot abort-working
     reply 'All the pages are in order.'
