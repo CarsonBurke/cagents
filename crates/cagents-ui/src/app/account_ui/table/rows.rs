@@ -2164,10 +2164,14 @@ pub(super) fn login_caption(login: &Login) -> &'static str {
     }
 }
 
-/// Room for a pending sign-in's Use code and Dismiss.
-pub(super) const LOGIN_ACTIONS_WIDTH: f32 = 120.0;
+const USE_CODE: &str = "Use a code instead";
 
-pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
+/// Room for a pending sign-in's Use a code instead and Dismiss.
+pub(super) const LOGIN_ACTIONS_WIDTH: f32 = 192.0;
+
+/// The row of a sign-in that isn't an account yet. One that waits on Codex's
+/// page `by_browser` can go on with a code, on whichever computer has one.
+pub(super) fn login_row<'a>(login: &'a Login, by_browser: bool) -> Element<'a, Message> {
     let phase = login_caption(login);
     let glyph: Element<'a, Message> = if matches!(
         login.phase,
@@ -2216,9 +2220,9 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
                 Action::UseCodeForBlockedLogin(login.key)
             })
         });
-        // Keep Dismiss in place when Use code is disabled under the pointer.
+        // Keep Dismiss in place when the code is disabled under the pointer.
         widget::row::with_children(vec![
-            crate::ui_controls::button::quiet("Use code")
+            crate::ui_controls::button::quiet(USE_CODE)
                 .on_press_maybe(use_code)
                 .into(),
             crate::ui_controls::icon_button(Icon::Close, "Dismiss failed sign-in")
@@ -2247,10 +2251,16 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
         ])
         .into()
     } else if matches!(login.phase, LoginPhase::Waiting | LoginPhase::Unfinished) {
-        crate::ui_controls::icon_button(Icon::Close, "Cancel sign-in")
+        let use_code = (by_browser && login.can_use_code()).then(|| {
+            crate::ui_controls::button::quiet(USE_CODE)
+                .on_press(Message::AccountUi(Action::UseCodeInstead(login.key)))
+                .into()
+        });
+        let cancel = crate::ui_controls::icon_button(Icon::Close, "Cancel sign-in")
             .compact()
             .on_press(cancel())
-            .into()
+            .into();
+        widget::row::with_children(use_code.into_iter().chain([cancel])).into()
     } else {
         iced::widget::Space::new().into()
     };
