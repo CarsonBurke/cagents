@@ -571,6 +571,15 @@ fn a_page_gives_way_only_to_a_chat_of_its_bot_that_was_asked_for() {
     settle(&mut app);
     close(&mut app, run);
 
+    // Nor does one after a run they asked for was refused.
+    assert_eq!(shown(&app), [page]);
+    app.expect_bot_chat(id);
+    app.no_bot_chat_comes(id);
+    let run = runs.start(&mut app);
+    assert_eq!(shown(&app), [page, run]);
+    settle(&mut app);
+    close(&mut app, run);
+
     // The run they ask for does.
     assert_eq!(shown(&app), [page]);
     app.expect_bot_chat(id);
@@ -862,7 +871,7 @@ fn a_chat_the_person_opens_in_a_bots_place_is_the_bots_and_can_start_after_a_res
     assert!(!app.shared_chat_creation_revoked(chat, None));
 }
 
-/// A chat may ask something after its run ended, or under a paused bot.
+/// A chat may ask something after its run ended, or under a bot that is off.
 #[test]
 fn a_bots_row_says_what_the_chats_in_its_place_do() {
     use crate::sidebar::AttentionSummary;
@@ -883,8 +892,8 @@ fn a_bots_row_says_what_the_chats_in_its_place_do() {
         let row = &app.sidebar_model.bots[0];
         (row.end, row.unread)
     };
-    assert_eq!(row(0, 0), (Some(End::Paused), false));
-    assert_eq!(row(0, 1), (Some(End::Paused), true));
+    assert_eq!(row(0, 0), (Some(End::Off), false));
+    assert_eq!(row(0, 1), (Some(End::Off), true));
     assert_eq!(row(1, 0), (Some(End::WaitsForInput), false));
 }
 

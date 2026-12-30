@@ -50,7 +50,7 @@ struct WakeState {
 
 /// Why an automation that goes on in the same chat stops after its provider
 /// exited in the middle of two runs of it in a row, and what to do.
-const EXITED_AGAIN: &str = "Its provider ended in the middle of two runs in a row, so its chat may be what stops it. End the chat, then enable the automation again. Its next run starts a new chat.";
+const EXITED_AGAIN: &str = "Its provider ended in the middle of two runs in a row, so its chat may be what stops it. End the chat, then turn the automation on again. Its next run starts a new chat.";
 
 #[derive(Default)]
 struct Wake {
@@ -3222,7 +3222,7 @@ impl Handle {
             Ok(agent_execution::Reconciliation::UserOwned) => {
                 registry.block_automation_release(
                     firing.id,
-                    "You took over this chat. End it, then enable the automation again.".into(),
+                    "You took over this chat. End it, then turn the automation on again.".into(),
                     now,
                 )?;
                 return Ok(false);
@@ -3265,7 +3265,7 @@ impl Handle {
             Err(error) => {
                 let news = registry.block_automation_release(
                     firing.id,
-                    "The run ended, but its chat can't be used again as it is. End the chat, then enable the automation again.".into(),
+                    "The run ended, but its chat can't be used again as it is. End the chat, then turn the automation on again.".into(),
                     now,
                 )?;
                 if news {

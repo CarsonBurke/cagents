@@ -462,6 +462,7 @@ impl StartProblem {
     }
 
     /// Why it paused the automation, or refuses to start it, and what to do.
+    /// Windows, also of other versions, know [`Self::Folder`] by these words.
     pub fn why_paused(self) -> &'static str {
         match self {
             Self::Folder => {
@@ -474,22 +475,22 @@ impl StartProblem {
                 "A different folder is now where its folder was. If it's the right folder, confirm it to let the automation run."
             }
             Self::Account => {
-                "cagents couldn't use its account. Check the account under Edit, then enable the automation again."
+                "cagents couldn't use its account. Check the account under Edit, then turn the automation on again."
             }
             Self::Permission => {
-                "Its agent doesn't have the chosen permission mode. Choose another under Edit, then enable the automation again."
+                "Its agent doesn't have the chosen permission mode. Choose another under Edit, then turn the automation on again."
             }
             Self::Schedule => {
-                "cagents couldn't work out when it runs next. Check its schedule under Edit, then enable the automation again."
+                "cagents couldn't work out when it runs next. Check its schedule under Edit, then turn the automation on again."
             }
             Self::Request => {
-                "cagents couldn't send its instructions. Its last run says why. Change them under Edit, then enable the automation again."
+                "cagents couldn't send its instructions. Its last run says why. Change them under Edit, then turn the automation on again."
             }
             Self::Command => {
-                "Its saved command was removed, or now needs something this automation doesn't give it. Its last run says which. Change the command under Edit, then enable the automation again."
+                "Its saved command was removed, or now needs something this automation doesn't give it. Its last run says which. Change the command under Edit, then turn the automation on again."
             }
             Self::Other => {
-                "Its last run couldn't start. Open that run to see why, then enable the automation again."
+                "Its last run couldn't start. Open that run to see why, then turn the automation on again."
             }
         }
     }
@@ -498,7 +499,7 @@ impl StartProblem {
 /// Said in place of [`LifecycleCause::why_paused`] once what blocked the
 /// automation is over.
 pub const NOTHING_HOLDS_IT: &str =
-    "Nothing holds this automation up any more. Enable it to carry on.";
+    "Nothing holds this automation up any more. Turn it on to carry on.";
 
 /// Said of a run skipped because the one before it was asking the person
 /// something.
@@ -558,20 +559,22 @@ impl LifecycleCause {
     /// about it; `None` for a receipt that doesn't pause it. `stopped_by` is
     /// what kept the run of a [`Self::StartPaused`] from starting. Fixed text,
     /// so the page, the list, a notification and the CLI can all show it.
+    /// Windows, also of other versions, know [`Self::PrecheckInterrupted`] and
+    /// [`Self::ReleaseBlocked`] by these words.
     pub fn why_paused(self, stopped_by: Option<StartProblem>) -> Option<&'static str> {
         Some(match self {
             Self::ProjectClosed | Self::ProjectUnavailable => {
-                "It was paused because its project was closed. Enable it again once the project is open."
+                "It was paused because its project was closed. Turn it on again once the project is open."
             }
             Self::StartPaused => stopped_by.unwrap_or(StartProblem::Other).why_paused(),
             Self::PrecheckInterrupted => {
                 "cagents can't tell whether its first command has ended. Restart the computer it runs on, then enable the automation again."
             }
             Self::PrecheckPaused => {
-                "The computer it runs on restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
+                "The computer it runs on restarted before the result of its first command was saved. Check what the command did, then turn the automation on again."
             }
             Self::RunInterrupted => {
-                "Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again."
+                "Its last run was cut off. Check what its chat got done, end that chat, then turn the automation on again."
             }
             Self::ReleaseBlocked => {
                 "Its last run is over, but its chat is still open. End that chat, then enable the automation again."
@@ -600,8 +603,8 @@ impl LifecycleCause {
         match self {
             Self::Created => "Created",
             Self::Edited => "Edited",
-            Self::Enabled => "Enabled",
-            Self::Disabled => "Disabled",
+            Self::Enabled => "Turned on",
+            Self::Disabled => "Turned off",
             Self::Removed => "Removed",
             Self::ProjectClosed => "Project closed",
             Self::StartPaused => "Paused before launch",
@@ -1423,7 +1426,7 @@ impl Definition {
         let at = self.trigger_place(id)?;
         if self.bot.extra_triggers.is_empty() {
             return Err(
-                "A bot needs a trigger. Edit this one, or give the bot another before you remove it; to stop the bot, pause it"
+                "A bot needs a trigger. Edit this one, or give the bot another before you remove it; to stop the bot, turn it off"
                     .into(),
             );
         }
@@ -1524,12 +1527,6 @@ impl Definition {
             .all(|when| when.scope() == Some(PromptScope::Everywhere))
     }
 
-    /// Whether an event in any project starts it, whatever else does.
-    pub fn reaches_every_project(&self) -> bool {
-        self.all_triggers()
-            .any(|when| when.scope() == Some(PromptScope::Everywhere))
-    }
-
     /// Whether running it by hand has it answer the prompts that wait, which it
     /// does only while it is on, rather than giving it a run of its own.
     pub fn answers_when_run(&self) -> bool {
@@ -1627,6 +1624,39 @@ impl Definition {
             && self.bot.project_agnostic == other.bot.project_agnostic
             && self.bot.extra_triggers == other.bot.extra_triggers
             && self.precheck == other.precheck
+    }
+
+    /// Names what its runs do and may do, for telling whether that changed since
+    /// a person agreed to it: not what it is called, how it looks, or which model
+    /// it asks, and not whether its account was chosen by hand. Nor does it name
+    /// the linked devices it answers, which only a person can choose. The
+    /// instructions of a saved command are those that [`Self::prompt`] holds,
+    /// so this is to be of an automation as it is shown.
+    fn what_it_does(&self, folder: &DirectoryIdentity) -> String {
+        let agent = &self.agent;
+        let command = self
+            .command
+            .as_ref()
+            .map(|command| (command.id, &command.input, &command.question));
+        let does = serde_json::json!([
+            self.prompt,
+            command,
+            // Reusing a chat gives later runs access to earlier messages.
+            self.session_mode,
+            agent.provider,
+            agent.account,
+            agent.permission_mode,
+            agent.target.repository,
+            agent.target.directory,
+            // The project's own folder instead of a worktree, say.
+            agent.target.placement,
+            folder,
+            self.bot.project_agnostic,
+            self.when,
+            self.bot.extra_triggers,
+            self.precheck,
+        ]);
+        crate::digest::sha256_hex(does.to_string())
     }
 
     /// Whether saving it in place of `saved` pauses the automation until the
@@ -1965,6 +1995,13 @@ pub struct TriggerNote {
 }
 
 impl Automation {
+    /// What the person agreed to run, including which folder was at its path.
+    /// Saving the same instructions there after replacing that folder changes
+    /// what the daemon would let them run against.
+    pub fn what_it_does(&self) -> String {
+        self.definition.what_it_does(&self.target_identity)
+    }
+
     /// The runs it holds, which are under way or not let go of yet.
     pub fn held(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.active_firing
@@ -2688,6 +2725,66 @@ mod tests {
             serde_json::to_value(FiringState::Succeeded).unwrap(),
             "succeeded"
         );
+    }
+
+    #[test]
+    fn what_a_bot_does_leaves_out_how_it_looks_and_its_model() {
+        let target = agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let definition = builtin::default(builtin::PERMISSION_REVIEWER, target).unwrap();
+        let folder = DirectoryIdentity {
+            device: 1,
+            inode: 2,
+        };
+        let agreed = definition.what_it_does(&folder);
+        assert_ne!(
+            agreed,
+            definition.what_it_does(&DirectoryIdentity {
+                device: 1,
+                inode: 3
+            }),
+        );
+        let changes = |change: fn(&mut Definition)| {
+            let mut changed = definition.clone();
+            change(&mut changed);
+            assert_ne!(changed, definition);
+            changed.what_it_does(&folder) != agreed
+        };
+        assert!(!changes(|it| it.name.push('!')));
+        assert!(!changes(|it| it.bot.pinned = true));
+        assert!(!changes(|it| it.agent.model = Some("another".into())));
+        assert!(!changes(|it| it.reuse_minutes = Some(17)));
+        assert!(changes(|it| it.session_mode = SessionMode::Fresh));
+        assert!(changes(|it| it.prompt.push('!')));
+        assert!(changes(
+            |it| it.agent.permission_mode = Some("another".into())
+        ));
+        assert!(changes(|it| it.agent.target.directory = "/other".into()));
+        assert!(changes(|it| {
+            it.agent.target.placement = Some(agent_execution::Placement::Channel(
+                crate::model::ChannelId::new(),
+            ));
+        }));
+        assert!(changes(|it| {
+            it.when = When::PermissionPrompt {
+                scope: PromptScope::Project,
+            }
+        }));
+        assert!(changes(|it| {
+            it.bot.extra_triggers.push(When::External { label: None });
+        }));
+        assert!(changes(|it| {
+            it.command = Some(CommandChoice {
+                id: Uuid::nil(),
+                name: String::new(),
+                revision: None,
+                input: None,
+                question: None,
+            });
+        }));
     }
 
     #[test]
@@ -3436,11 +3533,6 @@ impl Summary {
 
     pub fn answers_when_run(&self) -> bool {
         self.has_permission_prompt() && !self.starts_without_app_event()
-    }
-
-    pub fn reaches_every_project(&self) -> bool {
-        self.app_events()
-            .any(|when| when.scope() == Some(PromptScope::Everywhere))
     }
 
     pub fn answers_everywhere(&self) -> bool {

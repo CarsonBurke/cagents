@@ -5,7 +5,8 @@
 use cosmic::iced::Task;
 
 use super::{
-    BTreeSet, Draft, Effect, PAGE, Pending, PromptScope, State, Uuid, When, formatting::button,
+    Automation, BTreeSet, Draft, Effect, PAGE, Pending, PromptScope, State, Uuid, When,
+    formatting::button,
 };
 use crate::{
     automations::{
@@ -272,6 +273,18 @@ impl DevicesRow {
         self.devices.every || self.devices.devices.iter().any(answered)
     }
 
+    /// The computers whose prompts the bot answers once this is saved, if not
+    /// only its own.
+    fn answered_on(&self) -> Option<String> {
+        let devices = self.devices.devices.iter();
+        let names = devices.filter(|device| self.answers(device));
+        computers(
+            host(),
+            self.chosen == Chosen::All,
+            names.map(|device| device.device.as_str()),
+        )
+    }
+
     /// Why the bot doesn't answer `device`, where one could think it does: in
     /// the list, and after the device's name.
     fn lack(&self, device: &Device) -> Option<(&'static str, &'static str)> {
@@ -354,6 +367,24 @@ fn host() -> Option<&'static str> {
     crate::device::selected().map(|device| device.name.as_str())
 }
 
+/// The computers whose prompts a bot on `host`, or on this one, answers, unless
+/// that is the only one: `every` linked device, or `devices`.
+fn computers<'a>(
+    host: Option<&str>,
+    every: bool,
+    devices: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let own = host.map_or("this computer".into(), shown_line);
+    let devices: Vec<_> = devices.map(shown_line).collect();
+    Some(match &devices[..] {
+        _ if every => format!("{own} and every linked device"),
+        [] => return None,
+        [one] => format!("{own} and {one}"),
+        [one, other] => format!("{own}, {one} and {other}"),
+        more => format!("{own} and {} linked devices", more.len()),
+    })
+}
+
 /// Where the bot decides: `host`, or this computer.
 fn footer(host: Option<&str>) -> String {
     match host {
@@ -398,6 +429,12 @@ impl Draft {
                 .saved
                 .as_ref()
                 .is_some_and(|saved| saved.all_triggers().any(When::answers_every_project))
+    }
+
+    /// The computers whose prompts it answers as the form stands, as far as they
+    /// were read and are not only its own.
+    pub(super) fn answered_on(&self) -> Option<String> {
+        self.devices.row.as_ref()?.answered_on()
     }
 
     /// What to say where saving ends its answering other devices, because it
@@ -491,6 +528,60 @@ impl Draft {
 }
 
 impl State {
+    /// Whether the devices whose prompts `automation` answers are to be read, to
+    /// say so before it is turned on. The answer is an
+    /// [`Action::AnswersRead`](super::Action::AnswersRead).
+    pub fn answers_to_read(&mut self, automation: &Automation) -> bool {
+        let mut triggers = automation.definition.all_triggers();
+        if automation.enabled || !triggers.any(When::answers_every_project) {
+            return false;
+        }
+        let read = self.answers.get(&automation.id);
+        if read.is_some_and(|(revision, _)| *revision == automation.revision) {
+            return false;
+        }
+        // What was read before shows until then.
+        let before = self.answers.remove(&automation.id).and_then(|(_, on)| on);
+        self.answers
+            .insert(automation.id, (automation.revision, before));
+        true
+    }
+
+    pub(super) fn answers_read(&mut self, automation: Uuid, result: Result<Devices, String>) {
+        let Some((_, on)) = self.answers.get_mut(&automation) else {
+            return;
+        };
+        *on = match result {
+            Ok(devices) => computers(
+                host(),
+                devices.every,
+                devices
+                    .devices
+                    .iter()
+                    .filter(|device| answered(device))
+                    .map(|device| device.device.as_str()),
+            ),
+            Err(_) => {
+                let own = host().map_or("this computer".into(), shown_line);
+                Some(format!("{own} and any device you chose for it"))
+            }
+        };
+    }
+
+    /// The computers whose prompts `automation` answers, as far as they were
+    /// read and are not only its own.
+    pub(super) fn answered_on(&self, automation: Uuid) -> Option<String> {
+        self.answers.get(&automation)?.1.clone()
+    }
+
+    /// Has the devices `automation` answers read again, as after they changed.
+    pub fn forget_answers(&mut self, automation: Uuid) {
+        if let Some((revision, _)) = self.answers.get_mut(&automation) {
+            // None is saved at this one.
+            *revision = 0;
+        }
+    }
+
     /// The linked devices the open form is to show and hasn't asked for. The
     /// answer is an [`Action::DevicesRead`](super::Action::DevicesRead).
     pub fn devices_to_read(&mut self) -> Option<DevicesRead> {
@@ -619,7 +710,7 @@ impl State {
         // One that was on has only Save, which turns it on again.
         let (press, on) = match draft.filter(|_| off) {
             Some(draft) if draft.enabled => ("Save again", " to turn it on"),
-            Some(draft) if draft.enables => ("Save and enable again", " to turn it on"),
+            Some(draft) if draft.enables => ("Save and turn on again", " to turn it on"),
             _ => ("Save again", ""),
         };
         let new = draft.is_some_and(|draft| draft.devices.new);
@@ -656,6 +747,9 @@ impl State {
             return None;
         }
         let form = self.draft.take();
+        if let Some(id) = self.selected.as_ref().map(|saved| saved.id) {
+            self.forget_answers(id);
+        }
         self.saved(form).or_else(|| {
             let id = self.selected.as_ref()?.id;
             self.request(
