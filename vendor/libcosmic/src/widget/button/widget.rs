@@ -56,6 +56,7 @@ pub struct Button<'a, Message> {
     force_enabled: bool,
     focus_stop: bool,
     tab_stop: bool,
+    acts_on_press: bool,
     #[cfg(feature = "a11y")]
     current: bool,
 }
@@ -83,6 +84,7 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
             force_enabled: false,
             focus_stop: false,
             tab_stop: true,
+            acts_on_press: false,
             #[cfg(feature = "a11y")]
             current: false,
         }
@@ -101,6 +103,7 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
             force_enabled: false,
             focus_stop: false,
             tab_stop: true,
+            acts_on_press: false,
             #[cfg(feature = "a11y")]
             current: false,
             #[cfg(feature = "a11y")]
@@ -270,6 +273,17 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
     #[inline]
     pub fn tab_stop(mut self, tab_stop: bool) -> Self {
         self.tab_stop = tab_stop;
+        self
+    }
+
+    /// Has the mouse do what `on_press` gives as it is pressed, rather than as
+    /// it is let go over the [`Button`], for one that only shows something
+    /// else, such as a list's row. A press can't be taken back by moving away,
+    /// so not for one that makes, changes or deletes anything. A finger, which
+    /// may be about to scroll, still acts as it lifts.
+    #[inline]
+    pub fn acts_on_press(mut self, acts_on_press: bool) -> Self {
+        self.acts_on_press = acts_on_press;
         self
     }
 
@@ -467,14 +481,18 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
             return;
         }
 
+        let (on_press, on_press_down) = match event {
+            Event::Mouse(_) if self.acts_on_press => (None, self.on_press.as_deref()),
+            _ => (self.on_press.as_deref(), self.on_press_down.as_deref()),
+        };
         update(
             self.id.clone(),
             event,
             layout,
             cursor,
             shell,
-            self.on_press.as_deref(),
-            self.on_press_down.as_deref(),
+            on_press,
+            on_press_down,
             || tree.state.downcast_mut::<State>(),
         )
     }

@@ -86,6 +86,19 @@ says it is selected. `current_rows_say_they_are_selected` in
 `the_current_tab_says_it_is_selected` in
 `crates/cagents-ui-kit/src/ui_controls/tabs.rs` cover it.
 
+# A button can act as it is pressed
+
+A button acts when the mouse is let go over it, so that a press can be taken
+back by moving away. For one that only shows something else, such as a row of a
+list, that is a wait and little more: a click takes a hand about a tenth of a
+second, and a touchpad that taps to click says that the button is up 180 ms
+after the finger has lifted, since the tap could still become a drag.
+`Button::acts_on_press` has the mouse do what `on_press` gives as it goes down.
+A finger still acts as it lifts, as it may be about to scroll, and the keyboard
+and assistive technology press the button as before.
+`a_button_that_acts_on_press_acts_once_however_it_is_pressed` in
+`crates/cagents-ui-kit/src/ui_controls/button.rs` covers it.
+
 # The settings portal reconnects with a backoff
 
 `desktop_settings` reconnected to the desktop settings portal as soon as both
