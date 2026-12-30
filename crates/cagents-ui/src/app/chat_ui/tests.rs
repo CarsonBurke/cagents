@@ -27407,6 +27407,7 @@ fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
         let mut stopped = (*handle.snapshot()).clone();
         stopped.generation += 1;
         stopped.exited = true;
+        stopped.has_earlier = outcome == "history read";
         stopped.session_id = Some(KNOWN_THREAD.into());
         stopped.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
         handle.publish_snapshot_for_test(stopped);
