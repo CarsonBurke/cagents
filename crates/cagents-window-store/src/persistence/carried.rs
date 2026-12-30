@@ -894,18 +894,28 @@ pub(super) fn connect(path: &Path, access: OpenFlags) -> Result<Connection> {
     Ok(connection)
 }
 
-/// Opens the file for writing. This connection never waits for the disk: not
-/// as it commits, nor to fold the log into the database, nor as it closes.
+/// Opens the file for writing. This connection doesn't wait for the disk as it
+/// commits, to fold the log into the database, or as it closes.
 /// [`sync_changes`] does all that on a thread of its own.
+///
+/// It does wait when it creates the file, and when it starts the log over: the
+/// log's new header is on the disk before anything follows it. Otherwise a
+/// power cut could leave the old header before a log that was already cut, and
+/// SQLite would lay the old pages behind it over newer ones.
+///
+/// A log that starts over is cut to what was written since. SQLite would leave
+/// it as long as it was, and [`sync`] would fold it into the database each time
+/// from then on.
 fn open(path: &Path) -> Result<Connection> {
     prepare_private_database(path)?;
     let connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let found = check_schema(&connection)?;
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     connection.execute_batch(
-        "PRAGMA synchronous = OFF;
+        "PRAGMA synchronous = NORMAL;
          PRAGMA journal_mode = WAL;
-         PRAGMA wal_autocheckpoint = 0;",
+         PRAGMA wal_autocheckpoint = 0;
+         PRAGMA journal_size_limit = 0;",
     )?;
     let journal: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
     if !journal.eq_ignore_ascii_case("wal") {
@@ -1728,6 +1738,32 @@ mod tests {
         assert_eq!(
             window.read().take::<String>(CarriedKey::Window, "draft"),
             text(&longer, false)
+        );
+    }
+
+    #[test]
+    fn a_log_that_was_folded_is_not_folded_again_until_it_is_long_again() {
+        let window = Window::new();
+        let mut connection = open(&window.path()).unwrap();
+        // `OFF` wouldn't sync the header of a log that starts over.
+        let synchronous: i64 = connection
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1);
+        let mut log_after = |text: &str, change| {
+            let json = Some(serde_json::to_string(text).unwrap().into());
+            let name = (CarriedKey::Window, "draft");
+            write(&mut connection, &[(name, Value { json, change })], change).unwrap();
+            fs::metadata(sqlite_sidecar_path(&window.path(), "-wal"))
+                .unwrap()
+                .len()
+        };
+        assert!(log_after(&"x".repeat(FOLD_LOG_AT as usize), 1) > FOLD_LOG_AT);
+        sync(&window.path()).unwrap();
+        assert!(log_after("short", 2) < FOLD_LOG_AT);
+        assert_eq!(
+            window.read().take::<String>(CarriedKey::Window, "draft"),
+            text("short", false)
         );
     }
 
