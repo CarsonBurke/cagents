@@ -462,7 +462,7 @@ impl StartProblem {
     }
 
     /// Why it paused the automation, or refuses to start it, and what to do.
-    /// Earlier versions know [`Self::Folder`] by its words.
+    /// Windows, also of other versions, know [`Self::Folder`] by these words.
     pub fn why_paused(self) -> &'static str {
         match self {
             Self::Folder => {
@@ -559,6 +559,8 @@ impl LifecycleCause {
     /// about it; `None` for a receipt that doesn't pause it. `stopped_by` is
     /// what kept the run of a [`Self::StartPaused`] from starting. Fixed text,
     /// so the page, the list, a notification and the CLI can all show it.
+    /// Windows, also of other versions, know [`Self::PrecheckInterrupted`] and
+    /// [`Self::ReleaseBlocked`] by these words.
     pub fn why_paused(self, stopped_by: Option<StartProblem>) -> Option<&'static str> {
         Some(match self {
             Self::ProjectClosed | Self::ProjectUnavailable => {
@@ -1251,26 +1253,6 @@ pub struct UnsentDevices {
     pub by_hand: Vec<String>,
 }
 
-/// What a bot did as a person last agreed to it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgreedBot {
-    /// By its [`Definition::what_it_does`].
-    pub does: String,
-    /// The devices it answered then, once they were read. Only one that answers
-    /// every project has any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub devices: Option<prompts::devices::Answered>,
-}
-
-impl AgreedBot {
-    /// Whether answering `devices` was agreed to.
-    pub fn covers(&self, devices: &prompts::devices::Devices) -> bool {
-        self.devices
-            .as_ref()
-            .is_some_and(|agreed| agreed.covers(devices))
-    }
-}
-
 fn readable_definition<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Box<Definition>>, D::Error> {
@@ -1646,10 +1628,10 @@ impl Definition {
 
     /// Names what its runs do and may do, for telling whether that changed since
     /// a person agreed to it: not what it is called, how it looks, or which model
-    /// it asks, and not whether its account was chosen by hand. Which linked
-    /// devices it answers isn't in it: [`AgreedBot`] has those beside it. The instructions
-    /// of a saved command are those that [`Self::prompt`] holds, so this is to be
-    /// of an automation as it is shown.
+    /// it asks, and not whether its account was chosen by hand. Nor does it name
+    /// the linked devices it answers, which only a person can choose. The
+    /// instructions of a saved command are those that [`Self::prompt`] holds,
+    /// so this is to be of an automation as it is shown.
     pub fn what_it_does(&self) -> String {
         use sha2::Digest as _;
         let agent = &self.agent;

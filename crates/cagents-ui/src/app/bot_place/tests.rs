@@ -571,6 +571,15 @@ fn a_page_gives_way_only_to_a_chat_of_its_bot_that_was_asked_for() {
     settle(&mut app);
     close(&mut app, run);
 
+    // Nor does one after a run they asked for was refused.
+    assert_eq!(shown(&app), [page]);
+    app.expect_bot_chat(id);
+    app.no_bot_chat_comes(id);
+    let run = runs.start(&mut app);
+    assert_eq!(shown(&app), [page, run]);
+    settle(&mut app);
+    close(&mut app, run);
+
     // The run they ask for does.
     assert_eq!(shown(&app), [page]);
     app.expect_bot_chat(id);

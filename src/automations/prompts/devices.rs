@@ -4,7 +4,7 @@
 //! The choice is kept with this computer's links. The device keeps its own
 //! record of whom it gives prompts to, and what that says is what holds.
 
-use std::{borrow::Cow, collections::BTreeSet};
+use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -84,38 +84,6 @@ pub struct Device {
     pub connection: Option<RelayState>,
 }
 
-impl Device {
-    /// Whether the automation answers its prompts.
-    pub fn is_answered(&self) -> bool {
-        matches!(self.standing, Standing::Telling | Standing::Allowed)
-    }
-}
-
-/// The devices whose prompts an automation answered at some time.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Answered {
-    /// Also each one that a person links later.
-    pub every: bool,
-    pub devices: BTreeSet<String>,
-}
-
-impl Answered {
-    pub fn of(devices: &Devices) -> Self {
-        let answered = devices.devices.iter().filter(|device| device.is_answered());
-        Self {
-            every: devices.every,
-            devices: answered.map(|device| device.device.clone()).collect(),
-        }
-    }
-
-    /// Whether answering `now` goes no further than this. One that was
-    /// stopped or unlinked since is no reason to ask again.
-    pub fn covers(&self, now: &Devices) -> bool {
-        let now = Self::of(now);
-        self.every || (!now.every && now.devices.is_subset(&self.devices))
-    }
-}
-
 /// What one linked device is to an automation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,32 +107,6 @@ pub enum Standing {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn answering_fewer_devices_is_covered_and_another_is_not() {
-        let now = |every, names: &[(&str, Standing)]| Devices {
-            every,
-            devices: names
-                .iter()
-                .map(|(name, standing)| Device {
-                    device: (*name).into(),
-                    standing: *standing,
-                    connection: None,
-                })
-                .collect(),
-        };
-        use Standing::{Allowed, NotChosen, Stopped, Telling};
-        let laptop = Answered::of(&now(false, &[("laptop", Allowed), ("office", NotChosen)]));
-        assert!(laptop.covers(&now(false, &[("laptop", Telling), ("office", NotChosen)])));
-        assert!(laptop.covers(&now(false, &[("laptop", Stopped)])));
-        assert!(laptop.covers(&Devices::default()));
-        assert!(!laptop.covers(&now(false, &[("laptop", Allowed), ("office", Telling)])));
-        assert!(!laptop.covers(&now(true, &[("laptop", Allowed)])));
-        // One linked since was part of every device.
-        let every = Answered::of(&now(true, &[("laptop", Allowed)]));
-        assert!(every.covers(&now(true, &[("laptop", Allowed), ("office", Allowed)])));
-        assert!(every.covers(&now(false, &[("office", Allowed)])));
-    }
 
     /// The messages were recorded without these.
     #[test]
