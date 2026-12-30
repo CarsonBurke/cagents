@@ -1234,8 +1234,12 @@ class ReleaseCut(unittest.TestCase):
         release.write_text(release.read_text().replace("REHEARSAL_SECONDS=7200", "REHEARSAL_SECONDS=2"))
         self.tool(self.bin / "git", r"""#!/bin/bash
 if [[ " $* " == *" ls-remote "* ]]; then
+    # This git holds the output pipe open even after its shell exits on TERM.
+    trap "" TERM
     touch "$FIXTURE/started-check"
-    exec sleep 60
+    sleep 8
+    touch "$FIXTURE/outlived-the-timeout"
+    exit 1
 fi
 exec /usr/bin/git "$@"
 """)
@@ -1243,6 +1247,7 @@ exec /usr/bin/git "$@"
         self.assertTrue((self.root / "started-check").exists(), result.stderr)
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assertIn("rehearsal timed out", result.stderr)
+        self.assertFalse((self.root / "outlived-the-timeout").exists())
         self.assertFalse((self.root / "ssh.log").exists())
 
     def test_the_host_times_out_the_draft_download_without_the_clients_help(self):

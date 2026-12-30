@@ -1347,18 +1347,29 @@ try:
 except Stop:
     pass
 except subprocess.TimeoutExpired:
-    print(f"release: rehearsal timed out after {sys.argv[1]} seconds", file=sys.stderr)
+    with contextlib.suppress(OSError):
+        print(f"release: rehearsal timed out after {sys.argv[1]} seconds", file=sys.stderr)
 
 # The shell asks the host to stop as well. Bound that SSH call too.
 for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(number, signal.SIG_IGN)
-with contextlib.suppress(ProcessLookupError):
-    os.killpg(child.pid, signal.SIGTERM)
-try:
-    child.wait(timeout=120)
-except subprocess.TimeoutExpired:
+def kill_group(*_):
     with contextlib.suppress(ProcessLookupError):
         os.killpg(child.pid, signal.SIGKILL)
+
+if child.returncode is None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(child.pid, signal.SIGTERM)
+    signal.signal(signal.SIGALRM, kill_group)
+    signal.alarm(120)
+    # The shell can exit while a child still holds an output pipe. Where
+    # available, keep its PID reserved until the group has been stopped.
+    if hasattr(os, "WNOWAIT") and hasattr(os, "waitid"):
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+    else:
+        child.wait()
+    signal.alarm(0)
+    kill_group()
     child.wait()
 sys.exit(128 + interrupted if interrupted else 124)
 ' "$REHEARSAL_SECONDS" "$ROOT_DIR/scripts/release" "${ARGUMENTS[@]}"
@@ -1422,12 +1433,11 @@ rehearse() {
     # Copied apart from any rehearsal running there; the run moves it into
     # place once it holds the lock.
     incoming=incoming-$VERSION-$$-$RANDOM
+    # An interrupt must also stop the host and remove a partial copy.
+    trap 'stop_rehearsal "$incoming"' INT TERM
     on_host "$incoming" <<'HOST' || fail "cannot prepare $BUILD_HOST for the rehearsal"
 mkdir -p -- ~/.cache/cagents-release-rehearsal/"$2"
 HOST
-    # Interrupted here, stop the run there too: it would hold the lock and
-    # the desktop for minutes, its output going nowhere.
-    trap 'stop_rehearsal "$incoming"' INT TERM
     if ((${#files[@]})) && ! scp -q -- "${files[@]}" "$BUILD_HOST:.cache/cagents-release-rehearsal/$incoming/"; then
         on_host "$incoming" <<<'rm -rf -- ~/.cache/cagents-release-rehearsal/"$2"' || :
         fail "cannot copy the cut to $BUILD_HOST"
