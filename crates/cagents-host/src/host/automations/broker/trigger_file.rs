@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Checks, CommandTrigger, CommandTriggerKey, CommandTriggers, Held, TriggerCommand, TriggerId,
-    TriggerOutput, TriggerTime,
+    Checks, CommandTrigger, CommandTriggerKey, CommandTriggers, Discarded, Held, TriggerCommand,
+    TriggerId, TriggerOutput, TriggerTime,
 };
 
 pub(super) const NAME: &str = "automation-triggers.json";
@@ -70,11 +70,21 @@ struct SavedTrigger {
     note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     held: Option<SavedOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discarded: Option<SavedDiscard>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedDiscard {
+    from: TriggerCommand,
+    digest: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct SavedOutput {
     request: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    found: Option<Uuid>,
     text: String,
     digest: String,
     from: TriggerCommand,
@@ -103,8 +113,13 @@ pub(super) fn encode(
             },
             checks: trigger.checks.clone(),
             note: trigger.note.clone(),
+            discarded: trigger.discarded.as_ref().map(|discarded| SavedDiscard {
+                from: discarded.from.clone(),
+                digest: discarded.digest.to_hex().to_string(),
+            }),
             held: trigger.held.as_ref().map(|held| SavedOutput {
                 request: held.request,
+                found: (held.found != held.request).then_some(held.found),
                 text: held.output.text.clone(),
                 digest: held.output.digest.to_hex().to_string(),
                 from: held.from.clone(),
@@ -142,12 +157,15 @@ pub(super) fn set_aside(path: &Path, now_ms: u64) -> PathBuf {
 /// Adds what was `read` late to `triggers`, where that isn't known better by
 /// now.
 pub(super) fn join(triggers: &mut CommandTriggers, read: CommandTriggers) {
-    for (key, late) in read {
+    for (key, mut late) in read {
         let Some(there) = triggers.get_mut(&key) else {
             triggers.insert(key, late);
             continue;
         };
-        if late.held.is_none() {
+        if let Some(discarded) = late.discarded.take() {
+            there.carry_discard(discarded);
+        }
+        if late.held.as_ref().is_none_or(|held| there.gave_up(held)) {
             continue;
         }
         if there.held.is_none() && !there.checking {
@@ -214,13 +232,23 @@ fn read_trigger(
     let mut trigger = CommandTrigger::new(now.after(wait));
     trigger.checks = saved.checks;
     trigger.note = saved.note;
+    let digest = |hex: String| {
+        blake3::Hash::from_hex(hex)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    };
+    if let Some(discarded) = saved.discarded {
+        trigger.discarded = Some(Discarded {
+            from: discarded.from,
+            digest: digest(discarded.digest)?,
+        });
+    }
     if let Some(held) = saved.held {
-        let digest = blake3::Hash::from_hex(held.digest)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let digest = digest(held.digest)?;
         trigger.held = Some(Held {
             // The same request as before, so that a run which took it up just
             // before the daemon ended isn't started twice.
             request: held.request,
+            found: held.found.unwrap_or(held.request),
             ..Held::new(
                 TriggerOutput {
                     text: held.text,

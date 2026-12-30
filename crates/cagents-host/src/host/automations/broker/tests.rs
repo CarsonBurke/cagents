@@ -4651,20 +4651,34 @@ fn poll_command_triggers_cancels_in_flight_on_pause_and_claim_allows_saved_comma
         .unwrap()
     };
 
-    // Broker-initiated command trigger claim (check_shown_command = false,
-    // require_enabled = true) succeeds even when shown_command is None.
+    // A command trigger can claim its held output without a shown command.
+    let key = (enabled.id, enabled.execution_revision, 2);
+    let from = TriggerCommand {
+        command: "sleep 30".into(),
+        directory: enabled.definition.agent.target.directory.clone(),
+    };
+    let output = TriggerOutput {
+        text: "new mail".into(),
+        digest: blake3::hash(b"new mail"),
+    };
+    handle.take_up_check(&host, key, Duration::from_secs(60), from, Ok(output));
+    let request = handle.0.command_triggers.lock().unwrap()[&key]
+        .held
+        .as_ref()
+        .unwrap()
+        .request;
     let (claim, launching) = handle
         .claim_manual_with(
             enabled.id,
             enabled.execution_revision,
-            Trigger::Manual {
-                request: Uuid::new_v4(),
-            }
-            .into(),
+            Started {
+                trigger: Trigger::Manual { request },
+                by: Some(key.2),
+            },
             None,
             true,
             None,
-            false,
+            Some((key.2, request)),
             Some("new mail"),
             Some("Command · poll"),
             true,
@@ -4673,6 +4687,16 @@ fn poll_command_triggers_cancels_in_flight_on_pause_and_claim_allows_saved_comma
         )
         .unwrap();
     assert!(claim.accepted.is_some());
+    // A late discard cannot take something from a run which has claimed it.
+    handle.discard_found(&host, enabled.id, &request.to_string());
+    assert_eq!(
+        handle.0.command_triggers.lock().unwrap()[&key]
+            .held
+            .as_ref()
+            .unwrap()
+            .run,
+        Some(claim.firing.id)
+    );
     drop(launching);
 
     // Spawn an in-flight trigger on a second bot, then pause it and verify its
@@ -5540,6 +5564,215 @@ fn what_a_trigger_holds_follows_its_place_and_can_be_discarded() {
             .trigger_notes(bot.id, &definition_of(&handle, bot.id), false)
             .is_empty()
     );
+}
+
+#[test]
+fn discarding_waits_for_different_output_even_after_a_restart_or_a_failed_check() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, folder) = command_bot(directory.path(), &handle, automation.definition, "cat news");
+    let key = (bot.id, bot.execution_revision, 1);
+    let path = directory.path().join(trigger_file::NAME);
+    *handle.0.trigger_file.lock().unwrap() = Some(TriggerFile {
+        path: path.clone(),
+        unread: None,
+    });
+    let news = folder.join("news");
+    let original = "Work that the person discarded";
+    std::fs::write(&news, original).unwrap();
+
+    // No run can take up what the command found.
+    let control = Arc::clone(host.control_gate());
+    let exclusive = control.exclusive();
+    assert_eq!(check_command(&handle, &host, bot.id), 0);
+    drop(exclusive);
+    let item = || {
+        handle
+            .trigger_notes(bot.id, &bot.definition, true)
+            .pop()
+            .unwrap()
+            .holds
+            .unwrap()
+    };
+    let found = item();
+    let read = || {
+        trigger_file::read(&path, TriggerTime::now(), service::now().unwrap())
+            .unwrap()
+            .0
+    };
+    let original_file = read();
+    let copied = {
+        let mut timers = handle.0.command_triggers.lock().unwrap();
+        let trigger = timers.get_mut(&key).unwrap();
+        // This request is spent but it still holds the same item.
+        trigger.settle(
+            Asked::Unsent {
+                why: "Busy".into(),
+                failed: false,
+            },
+            TriggerTime::now(),
+        );
+        trigger.held.clone().unwrap()
+    };
+    assert_ne!(copied.request.to_string(), found);
+    handle.save_triggers();
+    *handle.0.command_triggers.lock().unwrap() = read();
+    assert_eq!(item(), found);
+    handle.discard_found(&host, bot.id, &found);
+    assert!(!holds(&handle));
+    assert!(!std::fs::read_to_string(&path).unwrap().contains(original));
+
+    // A retry worker that copied it before the discard still has to claim it.
+    let old_claim = handle.run_now_inner(
+        bot.id,
+        bot.execution_revision,
+        copied.request,
+        true,
+        None,
+        Some(1),
+        Some(crate::automations::ExternalTrigger {
+            input: Some(copied.output.text),
+            source: Some(copied.source),
+        }),
+    );
+    assert!(
+        old_claim
+            .unwrap_err()
+            .to_string()
+            .contains("no longer holds")
+    );
+    assert!(runs_of(&handle, bot.id).is_empty());
+
+    // An earlier file read and a late reply on an old revision can't revive it.
+    let mut saved = read();
+    trigger_file::join(&mut saved, original_file);
+    assert!(saved[&key].held.is_none());
+    *handle.0.command_triggers.lock().unwrap() = saved;
+    let old = (bot.id, 0, 1);
+    handle.take_up_check(
+        &host,
+        old,
+        Duration::ZERO,
+        command_of(&bot),
+        Ok(TriggerOutput {
+            text: original.into(),
+            digest: blake3::hash(original.as_bytes()),
+        }),
+    );
+    handle.carry_triggers();
+    assert!(!holds(&handle));
+
+    assert_eq!(check_command(&handle, &host, bot.id), 0);
+    std::fs::remove_file(&news).unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 0);
+    std::fs::write(&news, original).unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 0);
+    assert!(!holds(&handle));
+
+    std::fs::write(&news, "new work").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 1);
+    assert!(read()[&key].discarded.is_none());
+    end_runs(&handle, bot.id);
+    std::fs::write(&news, original).unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 2);
+}
+
+#[test]
+fn a_discard_is_for_one_trigger_even_if_two_print_the_same_thing() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, _) = command_bot(
+        directory.path(),
+        &handle,
+        automation.definition,
+        "printf work",
+    );
+    let edit = |change: &dyn Fn(&mut crate::automations::Definition)| {
+        let mut registry = handle.0.registry.lock().unwrap();
+        let now = registry.automation(bot.id).unwrap();
+        let mut definition = now.definition;
+        change(&mut definition);
+        let edited = registry
+            .edit_automation(bot.id, now.revision, definition, 400, now.target_identity)
+            .unwrap();
+        registry
+            .set_event_automation_enabled(bot.id, edited.revision, true, true, 410)
+            .unwrap()
+    };
+    let command = |command: &str, interval| When::ShellCommand {
+        command: command.into(),
+        interval_seconds: interval,
+        timeout_seconds: 5,
+    };
+    let edited =
+        edit(&|bot| assert_eq!(bot.add_trigger(command("printf %s work", 10)).unwrap(), 2));
+    let control = Arc::clone(host.control_gate());
+    let exclusive = control.exclusive();
+    assert_eq!(check_command(&handle, &host, bot.id), 0);
+    let items = || {
+        handle
+            .trigger_notes(bot.id, &edited.definition, true)
+            .into_iter()
+            .map(|note| (note.index, note.holds.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let before = items();
+    assert_eq!(before.len(), 2);
+    assert_ne!(before[0].1, before[1].1);
+    let legacy = blake3::hash(b"work").to_hex();
+    handle.discard_found(&host, bot.id, legacy.as_str());
+    assert_eq!(items(), before, "an old window can't tell them apart");
+    handle.discard_found(&host, bot.id, &before[0].1);
+    assert_eq!(items(), before[1..]);
+    handle.discard_found(&host, bot.id, legacy.as_str());
+    assert!(items().is_empty());
+    // A new interval doesn't change what the command prints.
+    edit(&|bot| {
+        bot.edit_trigger(1, command("printf work", 60)).unwrap();
+    });
+    assert_eq!(check_command(&handle, &host, bot.id), 0);
+    assert!(items().is_empty());
+    // Another command is free to bring the same text.
+    let changed = edit(&|bot| {
+        bot.edit_trigger(1, command("printf 'work'", 60)).unwrap();
+    });
+    assert_eq!(check_command(&handle, &host, bot.id), 0);
+    let after = items();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].0, 0);
+    handle.discard_found(&host, bot.id, &before[0].1);
+    assert_eq!(items(), after, "a stale button names the earlier item");
+    drop(exclusive);
+
+    // A late file read can bring older work alongside the second
+    // trigger's discard. Only the work can move to another trigger.
+    let now = TriggerTime::now();
+    let mut late = CommandTrigger::new(now);
+    late.held = Some(Held::new(
+        TriggerOutput {
+            text: "other".into(),
+            digest: blake3::hash(b"other"),
+        },
+        TriggerCommand {
+            command: "printf %s work".into(),
+            ..command_of(&bot)
+        },
+        "Command".into(),
+        now,
+    ));
+    let second = (bot.id, changed.execution_revision, 2);
+    {
+        let mut timers = handle.0.command_triggers.lock().unwrap();
+        trigger_file::join(&mut timers, CommandTriggers::from([(second, late)]));
+        assert!(timers[&second].discarded.is_some());
+    }
+    let replaced = edit(&|bot| {
+        assert_eq!(bot.add_trigger(command("printf %s work", 60)).unwrap(), 3);
+        bot.remove_trigger(2).unwrap();
+    });
+    handle.carry_triggers();
+    let timers = handle.0.command_triggers.lock().unwrap();
+    let third = &timers[&(bot.id, replaced.execution_revision, 3)];
+    assert!(third.discarded.is_none());
+    assert_eq!(third.held.as_ref().unwrap().output.text, "other");
 }
 
 /// Each command is due when it was, whatever becomes of the bot's other

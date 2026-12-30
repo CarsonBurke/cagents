@@ -1821,6 +1821,11 @@ usually within a minute. When the command exits with zero, a run starts and is
 given its output. The same output starts another run no sooner than 5 minutes after
 the last one ended, and waits longer each time it comes again, up to an hour.
 
+If a run can't start yet, the bot holds the output and waits before checking
+that command again. Choose **Discard what it found** to give up this item.
+The command keeps checking at its usual interval. Until a successful check
+prints something different, the bot ignores that output, even after a restart.
+
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory. If it exits with zero, the prompt is sent; any other exit skips the
 run. If it runs out of time, the run fails. If cagents stops while the command runs,

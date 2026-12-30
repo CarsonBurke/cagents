@@ -210,6 +210,8 @@ struct CommandTrigger {
     /// What its command found, until a run takes it up: the command may have
     /// taken it from where it was, so it isn't run again before that.
     held: Option<Held>,
+    /// While the same command still prints exactly what the person gave up.
+    discarded: Option<Discarded>,
 }
 
 /// A trigger command with its times, and where it runs. It stays due when it was
@@ -229,9 +231,25 @@ struct TriggerCommand {
     directory: PathBuf,
 }
 
+/// Remember the command and the digest of its full output, never the text
+/// the person discarded. A fault or a nonzero exit says nothing new.
+struct Discarded {
+    from: TriggerCommand,
+    digest: blake3::Hash,
+}
+
+impl Discarded {
+    fn matches(&self, from: &TriggerCommand, output: &TriggerOutput) -> bool {
+        self.from == *from && self.digest == output.digest
+    }
+}
+
 /// Output of a trigger command that no run has taken up.
 #[derive(Clone)]
 struct Held {
+    /// Which item the person can discard. Two commands may print the same
+    /// thing, and asking again for a run may change its request.
+    found: Uuid,
     /// What its run is asked for with, so that asking again starts no second.
     request: Uuid,
     /// The run claimed with that, until it is known whether it took this up.
@@ -248,8 +266,10 @@ impl Held {
     const LONGEST: Duration = Duration::from_secs(5 * 60);
 
     fn new(output: TriggerOutput, from: TriggerCommand, source: String, now: TriggerTime) -> Self {
+        let request = Uuid::new_v4();
         Self {
-            request: Uuid::new_v4(),
+            found: request,
+            request,
             run: None,
             output,
             from,
@@ -278,6 +298,20 @@ impl Held {
         );
         self.refusals = self.refusals.saturating_add(1);
     }
+}
+
+/// A worker can claim only the item it started with, under that very
+/// trigger and revision. A retry or an edit may have replaced it.
+fn still_held(
+    timers: &mut CommandTriggers,
+    key: CommandTriggerKey,
+    request: Uuid,
+) -> Option<&mut Held> {
+    timers
+        .get_mut(&key)?
+        .held
+        .as_mut()
+        .filter(|held| held.request == request)
 }
 
 /// The trigger whose output is asked for with `request`, wherever it is now.
@@ -339,7 +373,34 @@ impl CommandTrigger {
             quiet_since: None,
             note: None,
             held: None,
+            discarded: None,
         }
+    }
+
+    /// An earlier revision or a late file read mustn't restore output
+    /// the person has since discarded.
+    fn gave_up(&self, held: &Held) -> bool {
+        self.discarded
+            .as_ref()
+            .is_some_and(|discarded| discarded.matches(&held.from, &held.output))
+    }
+
+    /// A discard read late still applies unless something else has taken
+    /// its place. A run that has already claimed the item gets to keep it.
+    fn carry_discard(&mut self, discarded: Discarded) {
+        if self.discarded.is_some() {
+            return;
+        }
+        if let Some(held) = &self.held {
+            if held.run.is_some() || !discarded.matches(&held.from, &held.output) {
+                return;
+            }
+            self.held = None;
+            self.note = None;
+        } else if self.started.is_some() {
+            return;
+        }
+        self.discarded = Some(discarded);
     }
 
     /// Takes up which run its bot has under way, if any.
@@ -384,6 +445,7 @@ impl CommandTrigger {
     /// leaves the output as new as it was.
     fn checked(
         &mut self,
+        from: &TriggerCommand,
         found: &Result<TriggerOutput, TriggerFailure>,
         skipped: bool,
         now: TriggerTime,
@@ -396,6 +458,14 @@ impl CommandTrigger {
         }
         match found {
             Ok(output) => {
+                if self
+                    .discarded
+                    .as_ref()
+                    .is_some_and(|discarded| discarded.matches(from, output))
+                {
+                    return false;
+                }
+                self.discarded = None;
                 let waits = self.started.as_ref().is_some_and(|started| {
                     started.digest == output.digest && !started.may_repeat(now)
                 });
@@ -1011,7 +1081,7 @@ impl Handle {
             automation.next,
             confirmed,
             shown_command,
-            own_trigger.is_none(),
+            own_trigger.map(|by| (by, request)),
             trigger_input.as_deref(),
             trigger_source.as_deref(),
             require_enabled,
@@ -1319,7 +1389,7 @@ impl Handle {
             next,
             confirmed,
             shown_command,
-            true,
+            None,
             input,
             trigger_source,
             false,
@@ -1337,7 +1407,7 @@ impl Handle {
         next: Option<crate::automations::Occurrence>,
         confirmed: bool,
         shown_command: Option<u64>,
-        check_shown_command: bool,
+        command_request: Option<(TriggerId, Uuid)>,
         input: Option<&str>,
         trigger_source: Option<&str>,
         require_enabled: bool,
@@ -1345,10 +1415,21 @@ impl Handle {
         now: u64,
     ) -> Result<(Claimed, Option<PendingLaunch<'_>>), String> {
         self.claim_off_schedule(|registry| {
-            if check_shown_command {
+            // Discard takes the registry first too. A worker may have
+            // copied the output long before it reached this claim.
+            if let Some((by, request)) = command_request {
+                let mut timers = self
+                    .0
+                    .command_triggers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if still_held(&mut timers, (id, revision, by), request).is_none() {
+                    return Err("The trigger no longer holds that output.".into());
+                }
+            } else {
                 registry.require_shown_command(id, shown_command)?;
             }
-            registry.claim_automation_triggered(
+            let claim = registry.claim_automation_triggered(
                 id,
                 revision,
                 None,
@@ -1360,7 +1441,20 @@ impl Handle {
                 require_enabled,
                 route,
                 now,
-            )
+            )?;
+            // Publish the claim before releasing the registry, without
+            // holding the timers over the database write.
+            if let Some((by, request)) = command_request {
+                let mut timers = self
+                    .0
+                    .command_triggers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(held) = still_held(&mut timers, (id, revision, by), request) {
+                    held.run = Some(claim.firing.id);
+                }
+            }
+            Ok(claim)
         })
     }
 
@@ -1694,8 +1788,17 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .map(|(key, trigger)| {
-                let from = trigger.held.as_ref().map(|held| held.from.clone());
-                (*key, trigger.checks.clone(), from)
+                let from = trigger
+                    .held
+                    .as_ref()
+                    .map(|held| held.from.clone())
+                    .or_else(|| {
+                        trigger
+                            .discarded
+                            .as_ref()
+                            .map(|discarded| discarded.from.clone())
+                    });
+                (*key, trigger.checks.clone(), from, trigger.held.is_some())
             })
             .collect();
         if known.is_empty() {
@@ -1710,7 +1813,7 @@ impl Handle {
             let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
             known
                 .into_iter()
-                .filter_map(|(key, checks, from)| {
+                .filter_map(|(key, checks, from, holds)| {
                     let (id, revision, trigger) = key;
                     let bot = match registry.automation(id) {
                         Ok(bot) => bot,
@@ -1720,7 +1823,7 @@ impl Handle {
                         // One that can't be read may still be there.
                         Err(_) => return None,
                     };
-                    if bot.execution_revision == revision && from.is_none() {
+                    if bot.execution_revision == revision && !holds {
                         return None;
                     }
                     let now = &bot.definition;
@@ -1741,7 +1844,13 @@ impl Handle {
                             // what brought this.
                             let same = now.trigger(trigger).is_some_and(is_it);
                             same.then_some(trigger)
-                                .or_else(|| Some(now.triggers().find(|(_, when)| is_it(when))?.0))
+                                .or_else(|| {
+                                    // A discard belongs only to this trigger.
+                                    if !holds {
+                                        return None;
+                                    }
+                                    Some(now.triggers().find(|(_, when)| is_it(when))?.0)
+                                })
                                 .filter(|_| *directory == from.directory)
                         }
                     };
@@ -1770,6 +1879,9 @@ impl Handle {
                 if timers
                     .get(&place.key)
                     .is_some_and(|there| there.held.is_some() || there.checking)
+                    && timers
+                        .get(&key)
+                        .is_none_or(|trigger| trigger.discarded.is_none() || trigger.held.is_some())
                 {
                     continue;
                 }
@@ -1777,6 +1889,12 @@ impl Handle {
                     continue;
                 };
                 changed = true;
+                // We may have chosen another trigger for what it held, then
+                // seen the discard before applying that move. A discard
+                // never belongs to a different trigger of the same command.
+                if key.2 != place.key.2 {
+                    trigger.discarded = None;
+                }
                 // Its bot may be another now, so it is asked at once.
                 if let Some(held) = &mut trigger.held {
                     held.retry = now;
@@ -1787,11 +1905,18 @@ impl Handle {
                         trigger.due = now;
                     }
                     timers.insert(place.key, trigger);
-                } else if trigger.held.is_some() {
+                } else if trigger.held.is_some() || trigger.discarded.is_some() {
                     let there = timers
                         .entry(place.key)
                         .or_insert_with(|| CommandTrigger::new(now));
-                    there.held = trigger.held;
+                    if let Some(discarded) = trigger.discarded {
+                        there.carry_discard(discarded);
+                    }
+                    let Some(held) = trigger.held else { continue };
+                    if there.gave_up(&held) {
+                        continue;
+                    }
+                    there.held = Some(held);
                     there.note = trigger.note;
                     if place.unchanged {
                         // What found this was its latest check.
@@ -1842,7 +1967,7 @@ impl Handle {
         });
         let skipped = before.is_some_and(|run| self.was_skipped(run));
         let now = TriggerTime::now();
-        let (told, holds) = {
+        let (told, save) = {
             let mut timers = self
                 .0
                 .command_triggers
@@ -1861,7 +1986,8 @@ impl Handle {
             trigger.checking = false;
             trigger.due = trigger.due.later(now.after(interval));
             let noted = trigger.note.clone();
-            if trigger.checked(&found, skipped, now)
+            let discarded = trigger.discarded.is_some();
+            if trigger.checked(&from, &found, skipped, now)
                 && let Ok(output) = found
             {
                 let preview: String = from
@@ -1876,9 +2002,12 @@ impl Handle {
                 let source = format_command_trigger_source(&preview);
                 trigger.held = Some(Held::new(output, from, source, now));
             }
-            (trigger.note != noted, trigger.held.is_some())
+            (
+                trigger.note != noted,
+                trigger.held.is_some() || discarded != trigger.discarded.is_some(),
+            )
         };
-        if told || holds || interval >= REMEMBERED_INTERVAL {
+        if told || save || interval >= REMEMBERED_INTERVAL {
             self.save_triggers();
         }
         if told {
@@ -2080,7 +2209,7 @@ impl Handle {
                         Some(_) if !enabled => WAITS_FOR_BOT.into(),
                         _ => trigger.note.clone()?,
                     },
-                    holds: holds.map(|held| held.output.digest.to_hex().to_string()),
+                    holds: holds.map(|held| held.found.to_string()),
                 })
             })
             .collect()
@@ -2089,28 +2218,42 @@ impl Handle {
     /// Gives up the output `found`, as [`crate::automations::TriggerNote`]
     /// names it, that `bot` holds. One that a run has is left to that run.
     pub(super) fn discard_found(&self, host: &SharedHost, bot: Uuid, found: &str) {
-        let mut discarded = false;
-        for ((id, ..), trigger) in self
-            .0
-            .command_triggers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter_mut()
         {
-            if *id == bot
-                && trigger.held.as_ref().is_some_and(|held| {
-                    held.run.is_none() && held.output.digest.to_hex().as_str() == found
-                })
-            {
-                trigger.held = None;
-                trigger.note = None;
-                discarded = true;
+            // Serialize with claim_manual_with, including the moment it
+            // records which run has this. Neither lock is held over saving.
+            let _registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+            let mut timers = self
+                .0
+                .command_triggers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let item = Uuid::parse_str(found).ok();
+            let legacy = blake3::Hash::from_hex(found).ok();
+            let mut matches = timers.iter_mut().filter_map(|((id, ..), trigger)| {
+                if *id != bot {
+                    return None;
+                }
+                let held = trigger.held.as_ref()?;
+                // A window opened on an earlier daemon has only a digest.
+                // It can name an item only if the match is unambiguous.
+                let named = item == Some(held.found) || legacy == Some(held.output.digest);
+                (held.run.is_none() && named).then_some(trigger)
+            });
+            let Some(trigger) = matches.next() else {
+                return;
+            };
+            if matches.next().is_some() {
+                return;
             }
+            let held = trigger.held.take().expect("matched held output");
+            trigger.discarded = Some(Discarded {
+                from: held.from,
+                digest: held.output.digest,
+            });
+            trigger.note = None;
         }
-        if discarded {
-            self.save_triggers();
-            tell_windows(host);
-        }
+        self.save_triggers();
+        tell_windows(host);
     }
 
     /// Makes a claim on a thread other than the scheduler's, whose tick can
