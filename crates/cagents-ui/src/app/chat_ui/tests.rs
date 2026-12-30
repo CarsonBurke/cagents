@@ -26447,6 +26447,7 @@ fn sending_to_a_chat_that_ended_resumes_it_and_delivers() {
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
     let live = finish_parked_resume(&mut app, card, true);
     let back = chat_runtime(&app, card).target;
+    app.chat_runtime_mut(back).unwrap().show(true);
     publish(&mut app, back, &live, |snapshot| snapshot.error = None);
     assert!(!ended(&app));
     let runtime = chat_runtime(&app, card);
