@@ -83,15 +83,16 @@ fn budget_key(host: &str) -> String {
 pub use crate::github_rate_limit::wait_for;
 pub use crate::github_rate_limit::{RateLimit, now};
 
-/// Where this process shares its GitHub cooldowns, once it has chosen to.
-static SHARED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// Where this process shares its GitHub cooldowns, and where it shares what
+/// GitHub answered, once it has chosen to.
+static SHARED: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
 /// When each credential scope, host and resource last took on the shared
 /// cooldown, so a burst of reads costs one file read.
 static ADOPTED: LazyLock<Mutex<HashMap<(String, String), u64>>> = LazyLock::new(Default::default);
 /// How long a process goes on its own budget before reading the shared one.
 const ADOPT_EVERY: u64 = 5;
 
-/// Shares this process's GitHub cooldowns and cross-process disk caches
+/// Shares this process's GitHub cooldowns and what GitHub answered it
 /// (`repo-resolutions`, `sidebar-listings`, `branch-heads`, `numbered-items`),
 /// through the host budget the agents' `cagents gh` keeps, with every other
 /// window, daemon, and editor on the account: a rate limit one of them meets
@@ -101,7 +102,8 @@ const ADOPT_EVERY: u64 = 5;
 /// caches apart.
 pub fn share_cooldowns() {
     if let Ok(root) = crate::github_status::state_root() {
-        let _ = SHARED.set(root);
+        let answers = repo_cache::directory(&root);
+        let _ = SHARED.set((root, answers));
     }
 }
 
@@ -134,12 +136,22 @@ pub(crate) fn adopt_shared(host: &str) {
 }
 
 #[cfg(not(test))]
-pub(super) fn shared_root() -> Option<PathBuf> {
+fn shared_root() -> Option<PathBuf> {
     #[cfg(feature = "test-support")]
     if let Some(root) = TEST_SHARED.with(|root| root.borrow().clone()) {
         return Some(root);
     }
-    SHARED.get().cloned()
+    SHARED.get().map(|(root, _)| root.clone())
+}
+
+/// Where [`repo_cache`]'s files are, for a process that shares them.
+#[cfg(not(test))]
+pub(super) fn shared_answers() -> Option<PathBuf> {
+    #[cfg(feature = "test-support")]
+    if let Some(root) = TEST_SHARED.with(|root| root.borrow().clone()) {
+        return Some(root);
+    }
+    SHARED.get().map(|(_, answers)| answers.clone())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -149,8 +161,13 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) fn shared_root() -> Option<PathBuf> {
+fn shared_root() -> Option<PathBuf> {
     TEST_SHARED.with(|root| root.borrow().clone())
+}
+
+#[cfg(test)]
+pub(super) fn shared_answers() -> Option<PathBuf> {
+    shared_root()
 }
 
 /// Gives this thread's reads a shared directory of their own, for tests here

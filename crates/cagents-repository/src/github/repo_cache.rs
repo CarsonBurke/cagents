@@ -1,9 +1,9 @@
-//! Cross-process disk caches for GitHub forge reads (`gh repo view`, sidebar
+//! Cross-process caches for GitHub forge reads (`gh repo view`, sidebar
 //! listings, branch-head resolutions, and numbered PR/issue lookups).
 //!
 //! Shared across `cagentsd`, `cagents-ui`, `ceditor`, and `cagents-cli` via
-//! `polling::shared_root()` so multiple processes polling the same checkouts
-//! do not repeat identical GraphQL/REST queries.
+//! `polling::shared_answers()` so multiple processes polling the same
+//! checkouts do not repeat identical GraphQL/REST queries.
 use super::{GitHubRepoKey, PullRequest, SidebarListing, numbered::Issue};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -63,6 +63,40 @@ const NUMBERED_ITEMS: CacheSpec = CacheSpec {
     max_entries: 1024,
     max_bytes: 2 * 1024 * 1024,
 };
+
+/// Where processes leave these for one another: on Linux in the user's
+/// runtime directory, which is in memory, else in `state`. None of it is used
+/// for longer than a day and most for minutes, but every listing of a busy
+/// repository writes some megabytes of it.
+pub(super) fn directory(state: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Ok(runtime) = crate::user_runtime::runtime_directory() {
+        remove_unused(state);
+        return runtime.join("cagents-github");
+    }
+    state.to_owned()
+}
+
+/// Removes what older versions kept in `state`, once none has written there
+/// for as long as any of it is used. They may still run beside this one.
+#[cfg(target_os = "linux")]
+fn remove_unused(state: &Path) {
+    const USED_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    for spec in [
+        &REPO_RESOLUTIONS,
+        &SIDEBAR_LISTINGS,
+        &BRANCH_HEADS,
+        &NUMBERED_ITEMS,
+    ] {
+        let path = state.join(spec.cache_file);
+        let unused = std::fs::symlink_metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|written| written.elapsed().is_ok_and(|age| age > USED_FOR));
+        if unused {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct VersionedDiskCache<T> {
@@ -767,6 +801,25 @@ mod tests {
             lookup_entry::<(u64, String)>(&root, &spec, "newest", |_| true).map(|entry| entry.0),
             Some(30)
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn what_older_versions_kept_goes_once_none_of_them_uses_it() {
+        let state = tempfile::tempdir().unwrap();
+        let file = |spec: &CacheSpec| state.path().join(spec.cache_file);
+        for spec in [&BRANCH_HEADS, &NUMBERED_ITEMS] {
+            std::fs::write(file(spec), "{}").unwrap();
+        }
+        let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(172_800);
+        File::options()
+            .write(true)
+            .open(file(&BRANCH_HEADS))
+            .and_then(|unused| unused.set_modified(two_days_ago))
+            .unwrap();
+        remove_unused(state.path());
+        assert!(!file(&BRANCH_HEADS).exists());
+        assert!(file(&NUMBERED_ITEMS).exists());
     }
 
     #[test]
