@@ -2157,6 +2157,43 @@ fn a_blocked_agent_pane_offers_close_but_not_fresh() {
     }
 }
 
+/// An agent that may still run keeps its pane. The new chat opens beside it,
+/// with the unsent message, and starts nothing by itself.
+#[test]
+fn an_agent_that_may_still_run_offers_a_new_chat_beside_its_pane() {
+    let (mut app, card) =
+        blocked_app_with(true, true, true, blocked_recovery::Reopen::AfterRestart);
+    let source = app.chat_return_session(card).unwrap();
+    app.workspace_model
+        .agents
+        .push(crate::app::channel_ui::close_tests::agent(&source));
+    let offered = buttons(&app, card);
+    assert!(
+        offered.contains(&("Start a new chat".to_owned(), true)),
+        "{offered:?}"
+    );
+    let before = app.cards.keys().copied().collect::<HashSet<_>>();
+    drop(app.handle_chat_ui(Action::StartFresh(card)));
+    let opened = app
+        .cards
+        .keys()
+        .copied()
+        .filter(|card| !before.contains(card))
+        .collect::<Vec<_>>();
+    let [new] = opened[..] else {
+        panic!("{} new panes", opened.len());
+    };
+    let fresh = chat_runtime(&app, new);
+    assert!(fresh.is_draft());
+    assert_ne!(fresh.session.id, source.id);
+    assert_eq!(fresh.session.launch.session_id, None);
+    assert_eq!(fresh.composer.text().trim_end(), "Keep this unsent note.");
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert!(!app.workspace_model.agents[0].closed);
+}
+
 /// A pane that explains why its conversation couldn't open does not also
 /// invite a first message, as if the conversation were simply empty.
 #[test]

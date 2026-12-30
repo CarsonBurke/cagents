@@ -32,6 +32,7 @@
 #
 # What the window showed goes to logs/ended-SIDE.txt in the task.
 set -euo pipefail
+trap 'echo "ended-chat-scene: line $LINENO failed" >&2' ERR
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 . "$here/lib/fixture-home.sh"
 export CAGENTS_EVIDENCE_TOOL=${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}
@@ -140,7 +141,9 @@ if [ "${1:-}" = abort ]; then
     press 'Open channel Check the pages'
     end_agent daemon
     sleep 3
-    evidence cli daemon start >/dev/null
+    # An abort leaves the kernel a core to write first, so the window can find
+    # the next daemon before this does.
+    evidence cli daemon start >>"$said" 2>&1 || :
     sleep 15
     shot abort-working
     reply 'All the pages are in order.'

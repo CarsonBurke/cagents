@@ -995,6 +995,12 @@ impl Cagents {
             return Task::none();
         };
         let requested = requested.clone();
+        if self
+            .chat_return_session(card)
+            .is_some_and(|source| self.chat_runs_as_open_agent(card, &source))
+        {
+            return self.start_beside_agent(card);
+        }
         // The runtime may have learned the provider identity since the saved
         // descriptor was published. Close that exact owner, and separately
         // guard the canonical descriptor against replacement during cleanup.
@@ -1030,6 +1036,47 @@ impl Cagents {
                 result,
             ))
         })
+    }
+
+    /// Whether `card` was refused because its last process may still run.
+    pub(super) fn agent_may_still_run(&self, card: CardId) -> bool {
+        let refused = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => runtime.start_blocked,
+            _ => self.blocked_failure(card).map(|blocked| blocked.reopen),
+        };
+        refused == Some(Reopen::AfterRestart)
+    }
+
+    /// Opens a new chat beside an open agent's pane and moves the unsent
+    /// message there. The agent keeps its pane, since it may still run.
+    fn start_beside_agent(&mut self, card: CardId) -> Task<Message> {
+        let Some(mut session) = self
+            .chat_return_session(card)
+            .and_then(|source| source.fresh_start())
+        else {
+            return Task::none();
+        };
+        session.id = TerminalId::new();
+        if self.refuse_chat_workspace_write(card) || self.refuse_chat_for_deleting_card(card) {
+            return Task::none();
+        }
+        let (text, attachments) = match self.cards.get_mut(&card) {
+            Some(CardRuntime::Chat(runtime)) => {
+                let text = runtime.composer.text().trim_end().to_owned();
+                let attachments = runtime.take_attachments();
+                runtime.replace_draft(text_editor::Content::new());
+                (text, attachments)
+            }
+            _ => (
+                self.chat_ui.drafts.remove(&card).unwrap_or_default(),
+                self.chat_ui
+                    .draft_attachments
+                    .remove(&card)
+                    .unwrap_or_default(),
+            ),
+        };
+        let prompt = cagents_ui_composer::history::Prompt { text, attachments };
+        self.insert_chat_with_draft(session, card, prompt)
     }
 
     fn show_fresh_draft(&mut self, card: CardId, draft: chat::Session) -> Task<Message> {
