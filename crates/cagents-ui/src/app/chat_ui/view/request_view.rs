@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::app::chat_ui::request_card::{
-    Card, Drawn, Face, FileEvent, FileView, OpenChoices, leads, refusal, set_out,
+    Card, Drawn, Face, FileEvent, FileView, OpenChoices, leading_button, refusal, set_out,
 };
 use crate::app::chat_ui::request_keys::CardFocus;
 use crate::chat::subject::{Answered, says_more, spelled_out};
@@ -772,7 +772,7 @@ impl<'a> RequestCard<'a> {
     }
 
     fn answerable(&self) -> bool {
-        self.available && !self.settling
+        self.available && !self.settling && self.card.is_none_or(|card| card.read().is_some())
     }
 
     /// The note a refusal carries: why, or what to do instead. Enter refuses
@@ -1065,7 +1065,7 @@ impl<'a> RequestCard<'a> {
 
     /// What the button of `choice` does that its label doesn't say, in the
     /// words under the buttons. The line of a card's leading yes needs no name
-    /// to go by. An agent can name even a one-time refusal "Always refuse".
+    /// to go by.
     fn terms(&self, choice: &'a chat::Choice) -> Option<Element<'a, Message>> {
         let line = |terms: Cow<'a, str>| {
             design::caption(terms)
@@ -1077,7 +1077,8 @@ impl<'a> RequestCard<'a> {
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .into()
         };
-        let alone = leads(self.request, self.card).is_some_and(|yes| yes.id == choice.id);
+        let first = leading_button(self.request, self.card);
+        let alone = first.is_some_and(|yes| yes.id == choice.id);
         if alone
             && self.request.kind == chat::RequestKind::Plan
             && let Some(mode) = chat::plan_approval_mode(&choice.id)
@@ -1085,6 +1086,14 @@ impl<'a> RequestCard<'a> {
             // Only Claude's plans name one.
             let mode = chat::permission_mode::label(Provider::Claude, mode);
             return Some(muted(format!("Then: {mode}").into()));
+        }
+        // Our own refusal buttons say enough. An ACP agent names its own,
+        // and can give a one-time refusal a name that says the opposite.
+        if first.is_some()
+            && choice.description != chat::ACP_REJECT_ONCE_DESCRIPTION
+            && refusal(self.request).is_some_and(|no| no.id == choice.id)
+        {
+            return None;
         }
         if !lists_terms(self.request, choice) {
             return None;
@@ -2067,6 +2076,16 @@ mod tests {
         assert_eq!(on(&known, &answers).main_answer().unwrap().id, "yes");
         let mut reading = Cards::default();
         reading.follow(std::slice::from_ref(&request), SyntaxTheme::default());
+        let pending = on(&reading, &answers);
+        assert!(pending.main_answer().is_none());
+        assert!(!pending.answerable());
+        let (said, buttons) = read(pending);
+        assert_eq!(buttons, read(on(&known, &answers)).1);
+        assert!(!said.iter().any(|line| line.ends_with(RULE)));
+        // Even a patch the request says is complete can fail to load.
+        let serial = reading.get("ask").unwrap().serial;
+        reading.take(serial, vec![Drawn::Unseen].into(), SyntaxTheme::default());
+        assert!(on(&reading, &answers).answerable());
         assert!(
             set_out(&request, None)
                 .iter()
@@ -2127,7 +2146,15 @@ mod tests {
         let answers = Answers::new();
         let muted = |request: &chat::Request| read(on(&cards(request), &answers)).0;
         let mut request = plan(1);
-        assert!(muted(&request).contains(&"Then: Ask before edits".into()));
+        request.actions[2].description = "Claude stays in plan mode and revises the plan.".into();
+        let said = muted(&request);
+        assert!(said.contains(&"Then: Ask before edits".into()));
+        assert!(
+            !said
+                .iter()
+                .any(|line| line.contains("Claude stays in plan mode")),
+            "{said:?}"
+        );
         // It is said of a plan with no other way to approve it too.
         request.actions.remove(0);
         assert!(muted(&request).contains(&"Then: Ask before edits".into()));

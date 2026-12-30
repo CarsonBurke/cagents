@@ -59,9 +59,10 @@ pub(super) struct Face<'a> {
     pub(super) others: Option<(Answered, Vec<&'a chat::Choice>)>,
 }
 
-/// The narrowest yes to `request`, where a card may set it above the others:
-/// none where it can't show the request whole.
-pub(super) fn leads<'a>(
+/// The narrowest yes to lay out first. Keep its disabled split button in
+/// place while a patch is read, so a tall list of terms doesn't flash and
+/// disappear. Only [`Card::main_answer`] can recommend it, after reading.
+pub(super) fn leading_button<'a>(
     request: &'a chat::Request,
     card: Option<&Card>,
 ) -> Option<&'a chat::Choice> {
@@ -69,7 +70,7 @@ pub(super) fn leads<'a>(
         matches!(
             request.kind,
             chat::RequestKind::Approval | chat::RequestKind::Plan
-        ) && card.is_some_and(Card::shows_whole)
+        ) && card.is_some_and(|card| card.read().is_none() || card.shows_whole())
     })
 }
 
@@ -86,7 +87,7 @@ pub(super) fn set_out<'a>(request: &'a chat::Request, card: Option<&Card>) -> Ve
         choice,
         others: None,
     };
-    let Some(allow) = leads(request, card) else {
+    let Some(allow) = leading_button(request, card) else {
         return ordered.into_iter().map(alone).collect();
     };
     let deny = refusal(request);

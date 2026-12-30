@@ -89,7 +89,7 @@ impl Runtime {
     pub(super) fn waiting_for_keys(&self) -> Option<(&Card, widget::Id)> {
         self.request_cards
             .in_order()
-            .filter(|card| !self.commands.answering(&card.request.id))
+            .filter(|card| card.read().is_some() && !self.commands.answering(&card.request.id))
             .filter_map(|card| {
                 let control = if card.request.kind == chat::RequestKind::Question {
                     view::question_start_id(self.target, &card.request, &self.answers)
@@ -454,7 +454,7 @@ impl Cagents {
             return iced::widget::operation::focus(self.card_keyboard_focus(target.card))
                 .map(cosmic::Action::App);
         }
-        if runtime.commands.answering(&card.request.id) {
+        if card.read().is_none() || runtime.commands.answering(&card.request.id) {
             return Task::none();
         }
         if runtime.denial_notes.contains(&card.request.id) {
@@ -1155,6 +1155,16 @@ mod tests {
         assert_eq!(set_out(&card.request, Some(card)).len(), 2);
         chat.does(Action::RefuseRequest(chat.target, card.serial));
         assert!(chat.sent().is_none());
+    }
+
+    #[test]
+    fn a_change_takes_no_answer_keys_until_it_is_read() {
+        let mut chat = Chat::asked(&[change("one")]);
+        assert!(chat.runtime().waiting_for_keys().is_none());
+        chat.does(Action::RefuseRequest(chat.target, chat.serial("one")));
+        assert!(chat.sent().is_none());
+        chat.runtime_mut().request_cards.read_for_test();
+        assert_eq!(chat.answers(enter(false)), answer("one", chat::DENY));
     }
 
     #[test]
