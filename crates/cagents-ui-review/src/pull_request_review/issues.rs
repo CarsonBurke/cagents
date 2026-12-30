@@ -677,9 +677,11 @@ impl State {
         }
     }
 
-    /// [`Self::search_id`], while a list shows with nothing of it open.
+    /// [`Self::search_id`], while a list shows with nothing of it open. A pane
+    /// that can read no repository has no field to search.
     pub fn list_search(&self) -> Option<widget::Id> {
-        (self.subject().is_none() && self.issues.open.is_none()).then(|| self.search_id())
+        (self.source.is_some() && self.subject().is_none() && self.issues.open.is_none())
+            .then(|| self.search_id())
     }
 
     fn issue_list_id(&self) -> widget::Id {
@@ -782,6 +784,8 @@ impl State {
     fn leave_issue(&mut self) {
         if let Some(mut open) = self.issues.open.take() {
             open.request.cancel();
+            // Written here while another pane posted what it held.
+            open.drop_settled_draft();
         }
         self.drop_rows_of_other_state();
     }
