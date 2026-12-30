@@ -961,7 +961,9 @@ impl toggler::Catalog for Theme {
             )
         } else {
             let handle = if cosmic.is_dark && !cosmic.is_high_contrast {
-                over(ink.with_alpha(0.75), surface)
+                // It lights up with its track, and so stays as clear of it.
+                let hovered = matches!(status, toggler::Status::Hovered { .. });
+                over(ink.with_alpha(if hovered { 0.9 } else { 0.75 }), surface)
             } else {
                 lightest
             };
