@@ -1450,11 +1450,19 @@ class Proof(torture.TortureRun):
         """Note when the old service went, and whose turns it left."""
         leg["ended_at"] = time.time() - (time.monotonic() - monotonic)
         tokens = [*self.held.values(), *self.others.held.values()]
-        leg["turns_in_hand"] = len(turns_in_hand(self.whole_ledger(), tokens, leg["ended_at"]))
+        working = turns_in_hand(self.whole_ledger(), tokens, leg["ended_at"])
+        leg["turns_in_hand"] = len(working)
         leg["chats_to_work"] = self.to_work
-        if not leg["turns_in_hand"]:
+        if not working:
             self.record_failure("nothing_at_work", "harness", "every turn was over when the service changed; a longer "
                                 "--hold helps", kill_index=leg["leg"])
+            return
+        # A Claude turn alone cannot show that the new service took over a running Codex chat.
+        active = {self.others.chats[name] for name, token in self.others.held.items() if token in working}
+        for provider in sorted(set(self.others.chats.values()) - active):
+            self.record_failure("nothing_at_work", "harness",
+                                f"no {provider} turn was running when the service changed; a longer --hold helps",
+                                kill_index=leg["leg"])
 
     def allow_runs(self):
         """Every chat has a turn at once, which is more than the default limit."""

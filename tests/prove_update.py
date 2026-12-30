@@ -597,6 +597,27 @@ class Others(unittest.TestCase):
         self.assertEqual(run.failures, [("turn_cut", "omp-1: o"), ("next_prompt_refused", "omp-1: no")])
         self.assertEqual(others.runs, {"after-codex-1-1": "run of after-codex-1-1"})
 
+    def test_each_provider_needs_a_turn_in_hand_on_each_leg(self):
+        run = FakeProof()
+        run.others = proof.OtherChats(run, ["codex"], 2)
+        run.to_work = 3
+        for leg in (1, 2):
+            run.held = {"chat-1": f"claude-{leg}"}
+            run.others.held = {"codex-1": f"first-{leg}", "codex-2": f"second-{leg}"}
+            run.note(1.0, f"claude-{leg}", "prompt_start")
+            run.note(1.0, f"first-{leg}", "prompt_start", "prompt_done")
+            run.note(1.0, f"second-{leg}", "prompt_start")
+            if leg == 2:
+                run.note(2.0, "second-2", "prompt_done")
+            report = {"leg": leg}
+            proof.Proof.service_ended(run, report, time.monotonic())
+            self.assertEqual(report["turns_in_hand"], 2 if leg == 1 else 1)
+            if leg == 1:
+                self.assertEqual(run.failures, [])
+        failure, = run.failures
+        self.assertEqual(failure[0], "nothing_at_work")
+        self.assertIn("codex", failure[1])
+
     def test_a_turn_that_ended_before_the_switch_proves_nothing_about_it(self):
         run = FakeProof()
         others = proof.OtherChats(run, ["muse"], 1)
