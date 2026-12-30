@@ -116,6 +116,9 @@ impl Claude {
                     && message.deferred.is_some()
                     && message.hold.is_none()
                     && !message.missing
+                    // A turn Claude starts by itself may be the last a bot's
+                    // chat stays open for, as its run's own turn is.
+                    && (!message.courier || self.turn_is_user_prompt)
                     && !message.released
                     // Claude Code keeps a command for the turn's end.
                     && !message.input.preview.text.trim_start().starts_with('/')

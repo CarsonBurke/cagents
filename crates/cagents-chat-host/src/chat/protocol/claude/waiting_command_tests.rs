@@ -20,6 +20,7 @@ fn on_version(version: &str) -> Claude {
     };
     adapter.receive(init(version)).unwrap();
     confirm_courier_turn(&mut adapter);
+    adapter.turn_is_user_prompt = true;
     adapter
         .receive(json!({"type":"stream_event","event":{"type":"message_stop"}}))
         .unwrap();
@@ -459,6 +460,30 @@ fn a_runs_command_is_left_alone() {
     // It is the run that keeps the command where it is.
     adapter.execution.take().expect("the run goes on");
     assert_eq!(moved(&mut adapter, 60 * MINUTE).len(), 1);
+}
+
+/// After a bot's run its chat stays open for what its subagents still report,
+/// and closes with the turn Claude starts for the last of them.
+#[test]
+fn another_agents_message_leaves_a_turn_claude_started_alone() {
+    let mut adapter = waiting_on_command();
+    end_turn(&mut adapter);
+    adapter
+        .receive(
+            json!({"type":"user","uuid":"report","origin":{"kind":"task-notification"},
+            "message":{"role":"user","content":"<task-notification>\n<task-id>agent</task-id>\n<status>completed</status>\n<summary>Agent \"Look\" completed</summary>\n</task-notification>"}}),
+        )
+        .unwrap();
+    confirm_courier_turn(&mut adapter);
+    adapter
+        .receive(json!({"type":"stream_event","event":{"type":"message_stop"}}))
+        .unwrap();
+    run(&mut adapter, "build");
+    courier(&mut adapter, "I rebased main");
+    assert!(moved(&mut adapter, 60 * MINUTE).is_empty());
+
+    queue(&mut adapter, "And the docs?", PromptMode::Steer, true);
+    assert_eq!(moved(&mut adapter, 8 * SECOND).len(), 1, "the person's");
 }
 
 #[test]
