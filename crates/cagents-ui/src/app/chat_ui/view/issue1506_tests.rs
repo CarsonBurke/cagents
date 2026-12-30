@@ -2076,6 +2076,58 @@ fn open_deliveries_show_no_sender_address() {
     }
 }
 
+/// A permission request sent to a reviewer reads as the chat that asks and
+/// what it asks for, with the time; opened, all of it is there.
+#[test]
+fn a_permission_request_is_a_line_that_opens_to_the_whole_of_it() {
+    let asked = chat::Item {
+        id: "asked".into(),
+        role: Role::User,
+        at: Some(1_700_000_000_000),
+        started_at: None,
+        content: ItemContent::Delivery {
+            kind: chat::DeliveryKind::Message,
+            from: "Clean up old builds".into(),
+            sender: "5f0c1a52".into(),
+            summary: "Asks permission for: rm -rf ~/old-builds ~/".into(),
+            body: "Free disk space by deleting old builds".into(),
+        },
+    };
+    let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&asked));
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    let drawn = |app: &mut Cagents| {
+        let live = app.chat_runtime_mut(target).unwrap();
+        preparation::drain_fixture(live);
+        report_surface(live, &asked.id)
+    };
+    let surface = drawn(&mut app);
+    let closed = surface.text;
+    for text in ["Clean up old builds", "rm -rf ~/old-builds ~/"] {
+        assert!(closed.iter().any(|drawn| drawn == text), "{closed:?}");
+    }
+    assert!(
+        surface.accessible.iter().any(|name| name.starts_with(
+            "Show delivery details: Clean up old builds: rm -rf ~/old-builds ~/ \u{b7} "
+        )),
+        "{:?}",
+        surface.accessible
+    );
+    assert!(!closed.iter().any(|text| text.contains("Message from")));
+    assert!(!closed.iter().any(|text| text.contains("Free disk space")));
+    drop(app.handle_chat_ui(Action::Toggle(target, asked.id.clone().into())));
+    let open = drawn(&mut app).text;
+    for text in [
+        "rm -rf ~/old-builds ~/",
+        "Free disk space by deleting old builds",
+        "Open Clean up old builds",
+    ] {
+        assert!(open.iter().any(|drawn| drawn == text), "{open:?}");
+    }
+}
+
 /// A report whose provider named its sender only by an ID, with no summary,
 /// is headed by the agent's name where this conversation lists the agent,
 /// and otherwise as another agent's; the ID is never the heading.

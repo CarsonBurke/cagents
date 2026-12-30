@@ -23,16 +23,16 @@ use std::{
 use uuid::Uuid;
 
 use super::{
-    ACTIVE_RECHECK, By, Claim, Handle, Key, LOST, Ledger, Turn, UNREAD, agent_execution, chat,
-    failed, record, superseded, unanswered, withdrawn,
+    ACTIVE_RECHECK, By, Claim, Handle, Key, LOST, Ledger, Turn, UNREAD, Unused, agent_execution,
+    chat, failed, record, superseded, unanswered, withdrawn,
 };
 use crate::{
     agent_execution::State as RunState,
     automations::{
         FiringState, TriggerId,
         prompts::{
-            self as shared, Decision, Outcome, PromptContext, Verdict,
-            remote::{Answer, Answered, Decider, Named, Reply, Request, Waiting},
+            self as shared, Decision, Offered, Outcome, PromptContext, Said,
+            remote::{Answer, Answered, Decider, Named, Reply, Request, Verdict, Waiting},
         },
     },
     control::{ControlClient, ControlError},
@@ -60,7 +60,7 @@ const REFRESH: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const BETWEEN_WATCHES: Duration = Duration::from_secs(1);
 /// How many runs may decide one device's prompts within [`BUDGET_WINDOW_MS`].
 /// Each is a chat of this computer's account.
-const RUN_BUDGET: usize = 30;
+const RUN_BUDGET: usize = 120;
 const BUDGET_WINDOW_MS: u64 = 60 * 60 * 1000;
 /// How long a run may decide one device's prompts while another device's wait
 /// for the same automation.
@@ -70,9 +70,11 @@ const SHARE_MS: u64 = 10 * 60 * 1000;
 const ARM_ROUNDS: usize = 16;
 /// How long a run is tried to be ended while the daemon admits no work.
 const CANCEL_TRIES: usize = 20;
+const AGAIN: &str =
+    "The device can't tell what you wrote there since, so the request is decided again";
 const UNHEARD: &str =
     "The connection was lost as the answer was sent, so what became of it isn't known";
-const SPENT: &str = "Its prompts took 30 runs in an hour, the most allowed";
+const SPENT: &str = "It reached its limit of 120 requests an hour from this device";
 const SLOW: &str = "Its run took over 10 minutes while another device's prompts waited";
 const MOVED: &str = "The session kept moving on while the automation was deciding";
 
@@ -574,7 +576,7 @@ struct Pending {
     key: Key,
     request: chat::Request,
     /// What is recorded here, once the device said what became of it. Its ID
-    /// is the answer's.
+    /// is the answer's, and until then its outcome is what was decided.
     decision: Decision,
     prompt: Named,
     look: Uuid,
@@ -601,6 +603,8 @@ struct Desk {
     /// The look each prompt a run decides was described by.
     looks: BTreeMap<Key, Uuid>,
     untold: VecDeque<Untold>,
+    /// What runs said that came to nothing, which their chats are still to say.
+    unused: Vec<Unused>,
     /// When the runs of the last [`BUDGET_WINDOW_MS`] started, but for those
     /// that gave way; from the history at first.
     runs: Option<VecDeque<u64>>,
@@ -615,6 +619,7 @@ impl Desk {
             names: BTreeMap::new(),
             looks: BTreeMap::new(),
             untold: VecDeque::new(),
+            unused: Vec::new(),
             runs: None,
         }
     }
@@ -661,7 +666,18 @@ impl Desk {
                         (key, waits.prompt.clone())
                     })
                     .collect();
-                let pending = prompts
+                // A device on an earlier release offers questions and plans too,
+                // and stops once it is told that they are the person's.
+                let (decidable, theirs): (Vec<_>, Vec<_>) = prompts
+                    .into_iter()
+                    .partition(|waits| Offered::of(&waits.request).is_some());
+                for waits in theirs {
+                    let told = |untold: &Untold| matches!(untold, Untold::Leave(prompt, _) if *prompt == waits.prompt);
+                    if !self.untold.iter().any(told) {
+                        self.untold.push_back(Untold::Leave(waits.prompt, None));
+                    }
+                }
+                let pending = decidable
                     .into_iter()
                     .map(|waits| (by, waits.prompt.session, waits.request));
                 self.ledger.observe(pending, [], now);
@@ -731,7 +747,12 @@ impl Desk {
                 };
                 let registry = agent_execution::registry(&host).map_err(Failure::Failed)?;
                 self.follow_run(owner, &host, &registry, now);
-                self.deliver(&registry, control, ask, now)?;
+                let delivered = self.deliver(&registry, control, ask, now);
+                // Before the next run begins under it.
+                for unused in std::mem::take(&mut self.unused) {
+                    unused.say(&host, &registry);
+                }
+                delivered?;
                 // What waited before this connection was made may be gone.
                 if read.is_some() {
                     self.begin(owner, &host, &registry, ask, now)?;
@@ -819,6 +840,7 @@ impl Desk {
         let Some(turn) = self.ledger.turn(owner).cloned() else {
             return;
         };
+        let (key, request) = (&turn.key, &turn.request);
         let read = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             registry.automation_firing(turn.firing).map(|firing| {
@@ -832,9 +854,7 @@ impl Desk {
                 tracing::warn!(%error, automation = %owner, "lost a run answering a device's prompts");
                 self.ledger.end_turn(owner);
                 let by = self.by(Some(turn.firing), None);
-                for (_, key, request) in &turn.prompts {
-                    self.try_again(registry, key, request, LOST, by, now);
-                }
+                self.try_again(registry, key, request, LOST, by, now);
                 return;
             }
         };
@@ -860,15 +880,13 @@ impl Desk {
                 // Nothing came of it, so it isn't held against the device.
                 runs.pop_back();
             }
-            for (_, key, request) in &turn.prompts {
-                if to_another {
-                    // One that takes this long each time is the person's in the end.
-                    if !self.ledger.retry_unread(key, request, now) {
-                        self.leave(registry, key, request, SLOW, by, now);
-                    }
-                } else if !to_mine || !self.ledger.give_back(key, request) {
-                    self.record(registry, superseded(key, request, by, now));
+            if to_another {
+                // One that takes this long each time is the person's in the end.
+                if !self.ledger.retry_unread(key, request, now) {
+                    self.leave(registry, key, request, SLOW, by, now);
                 }
+            } else if !to_mine || !self.ledger.give_back(key, request) {
+                self.record(registry, superseded(key, request, by, now));
             }
             return;
         }
@@ -878,8 +896,7 @@ impl Desk {
         if state == Some(RunState::Succeeded) {
             self.ledger.recovered(owner, now);
             let run = run.expect("it ended");
-            let verdicts = shared::parse_verdicts(&run.result.text);
-            self.take_verdicts(registry, &turn, verdicts, by, now);
+            self.take(registry, &turn, Said::of(&run), by, now);
             return;
         }
         let error = run
@@ -891,57 +908,64 @@ impl Desk {
             Some(state) => matches!(state, RunState::Failed | RunState::Interrupted),
             None => firing.state != FiringState::Cancelled,
         } || handle.0.devices.has_stalled(owner, turn.firing);
-        for (_, key, request) in &turn.prompts {
-            if updating && self.ledger.give_back(key, request) {
-                // The update stopped it, which is no fault of the prompt's.
-            } else if again {
-                self.try_again(registry, key, request, &error, by, now);
-            } else {
-                self.leave(registry, key, request, &error, by, now);
-            }
+        if updating && self.ledger.give_back(key, request) {
+            // The update stopped it, which is no fault of the prompt's.
+        } else if again {
+            self.try_again(registry, key, request, &error, by, now);
+        } else {
+            self.leave(registry, key, request, &error, by, now);
         }
     }
 
-    /// Has each of a run's verdicts told to the device.
-    fn take_verdicts(
+    /// Has what a run said about its prompt told to the device.
+    fn take(
         &mut self,
         registry: &agent_execution::SharedRegistry,
         turn: &Turn,
-        verdicts: Result<shared::Verdicts, String>,
+        said: Result<Said, String>,
         by: By,
         now: u64,
     ) {
-        for (reference, key, request) in &turn.prompts {
-            let verdict = verdicts
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|verdicts| verdicts.get(reference));
-            let verdict = match verdict {
-                Ok(verdict) => verdict,
-                Err(error) => {
-                    self.leave(registry, key, request, &error, by, now);
-                    continue;
-                }
-            };
-            let named = self.names.get(key).cloned();
-            let (Some(prompt), Some(look), true) = (
-                named,
-                self.looks.remove(key),
-                self.ledger.is_current(key, request),
-            ) else {
-                self.record(registry, superseded(key, request, by, now));
-                continue;
-            };
-            self.untold.push_back(Untold::Answer(Box::new(Pending {
-                key: key.clone(),
-                request: request.clone(),
-                decision: super::decision(key, request, by, now),
-                prompt,
-                look,
-                verdict,
-                sent: false,
-            })));
-        }
+        let (key, request) = (&turn.key, &turn.request);
+        let resolved = said.and_then(|said| {
+            let verdict = Verdict::of(request, &said)?;
+            Ok((shared::resolve(request, &said)?.outcome, verdict))
+        });
+        let look = self.looks.remove(key);
+        let current = self.ledger.is_current(key, request);
+        let (outcome, verdict) = match resolved {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let decision = if current {
+                    failed(key, request, &error, by, now)
+                } else {
+                    superseded(key, request, by, now)
+                };
+                self.unused.push(Unused::of(decision));
+                self.leave(registry, key, request, &error, by, now);
+                return;
+            }
+        };
+        let (Some(prompt), Some(look), true) = (self.names.get(key).cloned(), look, current) else {
+            let decision = superseded(key, request, by, now);
+            if outcome != Outcome::Deferred {
+                self.unused.push(Unused::of(decision.clone()));
+            }
+            self.record(registry, decision);
+            return;
+        };
+        self.untold.push_back(Untold::Answer(Box::new(Pending {
+            key: key.clone(),
+            request: request.clone(),
+            decision: Decision {
+                outcome,
+                ..super::decision(key, request, by, now)
+            },
+            prompt,
+            look,
+            verdict,
+            sent: false,
+        })));
     }
 
     /// Tells the device everything it is still to be told, and records what it
@@ -1034,6 +1058,7 @@ impl Desk {
                 // Written on the device, so shown as anything it says is.
                 action.iter_mut().for_each(shared::fit_reason);
                 shared::fit_reason(&mut reason);
+                let decided = decision.outcome;
                 let decision = if unheard {
                     unanswered(&key, &request, Outcome::Failed, UNHEARD, by, decision.at_ms)
                 } else {
@@ -1044,12 +1069,19 @@ impl Desk {
                         ..decision
                     }
                 };
+                if decision.outcome != decided {
+                    let mut unused = Unused::of(decision.clone());
+                    unused.unsure = unheard;
+                    self.unused.push(unused);
+                }
                 self.record(registry, decision);
             }
             // A device says so when it can't tell whether something was written
             // in the session since the look, as after it restarted. One that keeps
             // saying so is tried only so often.
             Ok(Reply::DecideAgain) => {
+                self.unused
+                    .push(Unused::of(failed(&key, &request, AGAIN, by, now)));
                 if !self.ledger.retry_unread(&key, &request, now) {
                     self.leave(registry, &key, &request, MOVED, by, now);
                 }
@@ -1101,48 +1133,37 @@ impl Desk {
             runs.pop_front();
         }
         if runs.len() >= RUN_BUDGET {
-            for (key, request) in &due {
-                self.leave(registry, key, request, SPENT, self.by(None, None), now);
-            }
+            let (key, request) = due;
+            self.leave(registry, &key, &request, SPENT, self.by(None, None), now);
             return Ok(());
         }
-        let mut turn = Turn::default();
-        let mut contexts = Vec::new();
-        for (key, request) in due {
-            let Some(prompt) = self.names.get(&key).cloned() else {
-                continue;
-            };
-            let by = self.by.id;
-            match ask(Request::Look { by, prompt }, REQUEST)? {
-                // What is judged is what is recorded and answered.
-                Reply::Look(look) if look.context.request == request => {
-                    let reference = format!("P{}", contexts.len() + 1);
-                    self.looks.insert(key.clone(), look.id);
-                    let session = key.0;
-                    turn.prompts.push((reference.clone(), key, request));
-                    let context = PromptContext {
-                        reference,
-                        device: Some(self.device.clone()),
-                        ..look.context
-                    };
-                    contexts.push((session, context));
-                }
-                // One that is gone is no longer offered at the next watch.
-                Reply::Look(_) | Reply::Gone | Reply::Unread => {
-                    if !self.ledger.retry_unread(&key, &request, now) {
-                        self.leave(registry, &key, &request, UNREAD, self.by(None, None), now);
-                    }
-                }
-                Reply::NotAllowed => return Err(End::Stopped(vec![by])),
-                _ => return Err(out_of_turn()),
-            }
-        }
-        if contexts.is_empty() {
+        let (key, request) = due;
+        let Some(prompt) = self.names.get(&key).cloned() else {
             devices.waits_no_more(self.by.id, &self.device);
             return Ok(());
-        }
-        let count = u32::try_from(contexts.len()).unwrap_or(u32::MAX);
-        let input = shared::input(&contexts);
+        };
+        let by = self.by.id;
+        let context = match ask(Request::Look { by, prompt }, REQUEST)? {
+            // What is judged is what is recorded and answered.
+            Reply::Look(look) if look.context.request == request => {
+                self.looks.insert(key.clone(), look.id);
+                PromptContext {
+                    device: Some(self.device.clone()),
+                    ..look.context
+                }
+            }
+            // One that is gone is no longer offered at the next watch.
+            Reply::Look(_) | Reply::Gone | Reply::Unread => {
+                if !self.ledger.retry_unread(&key, &request, now) {
+                    self.leave(registry, &key, &request, UNREAD, self.by(None, None), now);
+                }
+                devices.waits_no_more(self.by.id, &self.device);
+                return Ok(());
+            }
+            Reply::NotAllowed => return Err(End::Stopped(vec![by])),
+            _ => return Err(out_of_turn()),
+        };
+        let input = shared::input(key.0, &context);
         let fired = owner.when_free(host, registry, &self.by, now, |broker| {
             let device = Some(self.device.as_str());
             let Active {
@@ -1152,8 +1173,7 @@ impl Desk {
                 ..
             } = self.by;
             let by = Some(trigger);
-            let firing =
-                broker.fire_on_prompts(id, execution_revision, by, count, &input, device)?;
+            let firing = broker.fire_on_prompts(id, execution_revision, by, 1, &input, device)?;
             if firing.state.is_active() {
                 return Ok(firing.id);
             }
@@ -1164,7 +1184,13 @@ impl Desk {
         });
         match fired {
             Ok(Some(firing)) => {
-                turn.firing = firing;
+                let turn = Turn {
+                    firing,
+                    key,
+                    request,
+                    // The device counts what is written there.
+                    written: 0,
+                };
                 self.runs.get_or_insert_default().push_back(now);
                 devices.waits_no_more(self.by.id, &self.device);
                 self.ledger.begin(self.by.id, turn, now);
@@ -1175,9 +1201,7 @@ impl Desk {
             Err(error) => {
                 tracing::warn!(%error, automation = %self.by.id, "an automation could not start answering a device's prompts");
                 devices.waits_no_more(self.by.id, &self.device);
-                for (_, key, request) in &turn.prompts {
-                    self.try_again(registry, key, request, &error, self.by(None, None), now);
-                }
+                self.try_again(registry, &key, &request, &error, self.by(None, None), now);
             }
         }
         Ok(())
@@ -1211,9 +1235,7 @@ impl Desk {
             return;
         };
         let by = self.by(Some(turn.firing), None);
-        for (_, key, request) in &turn.prompts {
-            self.record(&registry, withdrawn(key, request, by, now));
-        }
+        self.record(&registry, withdrawn(&turn.key, &turn.request, by, now));
         for _ in 0..CANCEL_TRIES {
             if owner.0.devices.closed() || end_run(&host, self.by.id, turn.firing) {
                 return;

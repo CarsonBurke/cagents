@@ -85,6 +85,7 @@ impl Child {
             truncated,
             usage,
             mut diagnostic,
+            last_bytes: _,
         } = run.result;
         let report_truncated = truncate(&mut text, REPORT_PREVIEW_BYTES) || truncated;
         if let Some(diagnostic) = &mut diagnostic {
@@ -141,6 +142,7 @@ mod tests {
             result: ResultSummary {
                 text: "é".repeat(REPORT_PREVIEW_BYTES),
                 truncated: false,
+                last_bytes: None,
                 usage: crate::chat::Usage {
                     input_tokens: 7,
                     output_tokens: 9,

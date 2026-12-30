@@ -4156,8 +4156,12 @@ pub fn delivery_sender(from: &str, sender: &str) -> String {
 /// A delivery's heading as plain text. A named sender leads, followed by
 /// the summary it wrote, as in `Message from tester: Suite passes`; an
 /// unnamed one is described by the harness's own summary where it wrote one,
-/// such as `Agent "Review" finished`, and otherwise by its identifier.
+/// such as `Agent "Review" finished`, and otherwise by its identifier. A
+/// permission request is the chat that asks, then what it asks for.
 pub fn delivery_heading(kind: DeliveryKind, from: &str, sender: &str, summary: &str) -> String {
+    if let Some(asked) = crate::agent_execution::mailbox::asks_permission(kind, sender, summary) {
+        return format!("{}: {asked}", delivery_sender(from, sender));
+    }
     match (kind, from.is_empty(), summary.is_empty()) {
         (DeliveryKind::Notice, _, false) | (_, true, false) => summary.into(),
         (DeliveryKind::Notice, _, true) => "Background work changed state".into(),

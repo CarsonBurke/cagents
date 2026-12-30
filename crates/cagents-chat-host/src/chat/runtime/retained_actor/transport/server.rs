@@ -227,6 +227,9 @@ impl Server {
                 build
                     .capabilities
                     .push(crate::agent_execution::mailbox::CAGENTS_FRAMES_CAPABILITY.into());
+                build
+                    .capabilities
+                    .push(crate::agent_execution::mailbox::PERMISSION_FRAMES_CAPABILITY.into());
             }
             let identity = ActorIdentity {
                 instance: uuid::Uuid::new_v4(),
@@ -1237,6 +1240,9 @@ impl Server {
                         None,
                         None,
                     ),
+                    InputPayload::Note(note) => {
+                        (super::super::super::ActorCommand::Note(note), None, None)
+                    }
                     InputPayload::Pending(answer) => (
                         super::super::super::ActorCommand::Pending(answer),
                         None,

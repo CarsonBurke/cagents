@@ -495,7 +495,7 @@ fn an_update_leaves_a_reviewer_with_changed_triggers_on_and_only_reading() {
 }
 
 /// The third version had full access already, so one with another trigger takes
-/// the fourth's instructions, with nothing added to them, and stays on.
+/// the latest's instructions, with nothing added to them, and stays on.
 #[test]
 fn an_update_keeps_a_third_reviewer_with_an_added_trigger_on() {
     use crate::{
@@ -563,7 +563,7 @@ fn an_update_leaves_a_reviewer_on_whose_added_trigger_was_removed() {
     assert!(seed_from(&host, None));
     let after = reviewer(&host);
     assert!(after.enabled);
-    assert_eq!(after.definition.builtin.as_ref().unwrap().version, 4);
+    assert_eq!(after.definition.builtin.as_ref().unwrap().version, 5);
     assert_eq!(after.definition.bot, before.definition.bot);
     assert!(builtin::unedited(&after.definition));
 }

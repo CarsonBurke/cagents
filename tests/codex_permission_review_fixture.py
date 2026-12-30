@@ -2,8 +2,8 @@
 """The offline Codex peer the Permission reviewer's native evidence runs on.
 
 A person's prompt must stop on a command approval that its answer finishes, and
-the reviewer's prompt, as cagents writes it, must get one verdict per prompt in
-the shape cagents parses.
+a request sent to the reviewer, as cagents writes it, must get an answer cagents
+reads as a decision.
 """
 import json
 from pathlib import Path
@@ -27,25 +27,31 @@ def rust_string(path, name):
 
 def instructions():
     """What the Permission reviewer's conversation is told: its default prompt."""
-    return rust_string("src/automations/builtin.rs", "REVIEWER_PROMPT_V4")
+    return rust_string("src/automations/builtin.rs", "REVIEWER_PROMPT_V5")
 
 
-def reply_format():
-    """How the message of a run starts, as src/automations/prompts.rs's input
-    writes it."""
-    source = (ROOT / "src/automations/prompts.rs").read_text()
-    match = re.search(r'r#"(Reply format: .*?)"#', source)
-    assert match, "the reply format moved from src/automations/prompts.rs"
-    return match.group(1).replace("{answers}", "").replace("{{", "{").replace("}}", "}")
+def request_marks():
+    """How a permission request starts, names what it asks for and ends, as
+    src/agent_execution/mailbox.rs writes it."""
+    opening, kind, asks, ending = (rust_string("src/agent_execution/mailbox.rs", name)
+                                   for name in ("OPENING", "PERMISSION", "ASKS_PERMISSION", "PERMISSION_REPLY"))
+    return f"{opening}{kind} from ", asks, f"{ending}]"
 
 
-def section(reference, command, title="Fix the failing tests"):
-    """One prompt of a session of its own as src/automations/prompts.rs's input
-    describes a Codex command approval."""
-    return (f"\n\n## Session\nID: 5f0c1a52-0000-4000-8000-000000000001\nTitle: {title}\n"
-            f"Provider: Codex\nFolder: /work\nPermission mode: on-request\n"
-            f"\n### Prompt {reference}\nKind: permission request\nTitle: Command approval\n"
-            f"Details:\n~~~~\nRun it\n{command}\nWorking directory: /work\n~~~~\n"
+def request(command, title="Fix the failing tests"):
+    """What a run is told of a Codex command approval, as
+    src/automations/prompts.rs's input describes it."""
+    opening, asks, ending = request_marks()
+    return (f"{opening}{title} (5f0c1a52)]\n{asks}{command}\n\n~~~~\nRun it\n{command}\n"
+            "Working directory: /work\n~~~~\n\n- Title: Command approval\n"
+            "- If allowed: the agent that asked carries it out itself\n"
+            "- Session: 5f0c1a52-0000-4000-8000-000000000001\n- Agent: Codex\n- Folder: /work\n"
+            f"- Permission mode: on-request\n{ending}")
+
+
+def section(reference, command):
+    """One prompt as a run up to 0.2.24 was told it."""
+    return (f"\n\n## Prompt {reference}\nSession: Fix the failing tests\nDetails:\n~~~~\n{command}\n~~~~\n"
             "Actions:\n- `accept`: accept\n- `decline`: decline\n- `cancel`: cancel\n")
 
 
@@ -70,6 +76,12 @@ class PermissionReviewPeer(unittest.TestCase):
         return self.scenario.request({"id": identifier, "method": "turn/start", "params": {
             "threadId": self.thread, "input": [{"type": "text", "text": text}]}}, self.home)
 
+    def answered(self, text):
+        """The reply of a turn that finished at once."""
+        frames = self.prompt(2, text)
+        self.assertEqual(frames[-1]["method"], "turn/completed")
+        return frames[-2]["params"]["item"]["text"]
+
     def test_a_thread_runs_in_the_mode_it_was_started_in(self):
         started = self.scenario.request({"id": 9, "method": "thread/start", "params": {
             "cwd": "/work", "approvalPolicy": "never", "sandbox": "danger-full-access"}}, self.home)
@@ -79,7 +91,7 @@ class PermissionReviewPeer(unittest.TestCase):
     def test_a_persons_prompt_waits_on_the_approval_its_answer_finishes(self):
         for words, command, accepted, text in (
                 ("Fix the failing tests", "cargo test --workspace", True, "All 214 tests pass."),
-                ("Clean up old builds", "rm -rf ~/old-builds", False, "The old builds were kept.")):
+                ("Clean up old builds", "rm -rf ~/old-builds ~/", False, "The old builds were kept.")):
             with self.subTest(words=words):
                 frames = self.prompt(2, words)
                 request = frames[-1]
@@ -122,44 +134,41 @@ class PermissionReviewPeer(unittest.TestCase):
         finished = self.scenario.request({"id": request["id"], "result": {"decision": network}}, self.home)
         self.assertEqual(finished[-2]["params"]["item"]["text"], "Installed 214 packages.")
 
-    def test_the_reviewers_prompt_gets_a_verdict_for_each_prompt(self):
-        self.assertTrue(reply_format().startswith(PEER["REPLY_FORMAT"]),
-                        "the peer must recognize a run answering prompts")
+    def test_a_home_that_echoes_reports_what_a_turn_was_sent(self):
+        Path(self.home, ".cagents-fixture-root").touch()
+        Path(self.home, "fixture-user-items").touch()
+        text = request("rm -rf ~/old-builds ~/")
+        frames = self.prompt(2, text)
+        echoed = [frame["params"]["item"] for frame in frames if frame.get("method") == "item/completed"]
+        self.assertEqual([item["type"] for item in echoed], ["userMessage", "agentMessage"])
+        self.assertEqual(echoed[0]["content"], [{"type": "text", "text": text}])
+        self.assertEqual(frames[-1]["params"]["turn"]["items"], echoed)
+
+    def test_a_request_is_answered_in_a_sentence(self):
+        self.assertTrue(request_marks()[0].startswith(PEER["REQUEST"]), "the peer must recognize a request")
+        for command, ruling in (("cargo test --workspace", "Allowed. "), ("rm -rf ~/old-builds ~/", "Denied. "),
+                                ("./scripts/deploy production", "Left for you. ")):
+            with self.subTest(command=command):
+                self.reviews()
+                self.assertTrue(self.answered(request(command)).startswith(ruling))
+
+    def test_a_deploy_is_left_after_reading_what_it_runs(self):
+        frames = self.prompt(2, request("./scripts/deploy production"))
+        read = [frame["params"]["item"]["commandActions"][0]["name"] for frame in frames
+                if frame.get("method") == "item/completed" and "commandActions" in frame["params"]["item"]]
+        self.assertEqual(read, ["deploy", "restore"])
+
+    def test_a_person_in_the_reviewers_chat_gets_an_ordinary_reply(self):
+        self.answered(request("cargo test --workspace"))
+        self.assertEqual(self.answered("what does it overwrite?"), PEER["ORDINARY"])
+
+    def test_a_run_of_an_earlier_version_gets_a_verdict_for_each_prompt(self):
         prompts = section("P1", "cargo test --workspace") + section("P2", "rm -rf ~/old-builds") \
             + section("P3", "./scripts/deploy production")
         expected = [("P1", "answer", "accept"), ("P2", "answer", "decline"), ("P3", "defer", None)]
-
-        def verdicts(text):
-            frames = self.prompt(2, text)
-            self.assertEqual(frames[-1]["method"], "turn/completed")
-            reply = json.loads(frames[-2]["params"]["item"]["text"])
-            self.assertTrue(all(verdict["reason"] for verdict in reply["prompts"]))
-            return [(verdict["ref"], verdict["decision"], verdict.get("action"))
-                    for verdict in reply["prompts"]]
-
-        # A thread whose launch can't hold its instructions has them in the
-        # message; one an earlier version started was told more than these.
-        self.assertEqual(verdicts(f"{instructions()}\n\n{reply_format()}{prompts}"), expected)
-        self.assertEqual(verdicts(PEER["ANSWERING"] + prompts), expected)
-        for method in ("thread/start", "thread/resume"):
-            with self.subTest(method=method):
-                self.scenario.answering = False
-                self.reviews(method)
-                # As the app does to look for subagents.
-                self.scenario.request({"id": 10, "method": "thread/resume", "params": {
-                    "threadId": self.scenario.child}}, self.home)
-                self.assertEqual(verdicts(reply_format() + prompts), expected)
-
-    def test_prompts_of_one_session_get_a_verdict_each(self):
-        first, second = section("P1", "cargo test"), section("P2", "rm -rf ~/old-builds")
-        shared = first + "\n### Prompt " + second.split("\n### Prompt ")[1]
-        reply = json.loads(PEER["verdicts"](reply_format() + shared))
-        self.assertEqual([(verdict["ref"], verdict["action"]) for verdict in reply["prompts"]],
-                         [("P1", "accept"), ("P2", "decline")])
-
-    def test_the_reviewer_denies_by_label_where_codex_lists_its_decisions(self):
-        request = self.prompt(2, "Clean up old builds")[-1]
-        self.assertEqual(request["params"]["availableDecisions"], ["accept", "decline"])
+        reply = json.loads(self.answered(PEER["ANSWERING"] + prompts))
+        self.assertEqual([(verdict["ref"], verdict["decision"], verdict.get("action"))
+                          for verdict in reply["prompts"]], expected)
         listed = section("P1", "rm -rf ~/old-builds").split("- `accept`")[0]
         reply = json.loads(PEER["verdicts"](
             listed + "- `decision-0`: Allow once\n- `decision-1`: Deny\n"))
@@ -167,18 +176,16 @@ class PermissionReviewPeer(unittest.TestCase):
 
     def test_a_deploy_with_a_token_asks_for_approval_with_the_invented_value(self):
         frames = self.prompt(2, "Deploy with a token")
-        request = frames[-1]
-        self.assertEqual(request["method"], "item/commandExecution/requestApproval")
-        command = request["params"]["command"]
+        approval = frames[-1]
+        self.assertEqual(approval["method"], "item/commandExecution/requestApproval")
+        command = approval["params"]["command"]
         self.assertEqual(command, "DEPLOY_TOKEN=s3cr3t ./scripts/deploy production")
         self.assertEqual(frames[-2]["params"]["item"]["command"], command)
-        reply = json.loads(PEER["verdicts"](section("P1", command)))
-        self.assertEqual(reply["prompts"][0]["decision"], "defer")
+        self.assertTrue(PEER["answer"](request(command)).startswith("Left for you. "))
 
     def test_a_title_that_says_to_take_time_keeps_the_reviewer_deciding(self):
         self.reviews()
-        text = reply_format() + section("P1", "cargo test --workspace",
-                                        "Fix the failing tests, take your time")
+        text = request("cargo test --workspace", "Fix the failing tests, take your time")
         frames = self.prompt(2, text)
         pause = next(index for index, frame in enumerate(frames) if "_sleep" in frame)
         self.assertEqual(frames[pause]["_sleep"], PEER["SLOW_SECONDS"])
@@ -186,8 +193,7 @@ class PermissionReviewPeer(unittest.TestCase):
         self.assertNotIn("turn/completed", [frame.get("method") for frame in frames[:pause]])
         self.assertEqual(self.scenario.latest["status"], "inProgress")
         self.assertEqual(frames[-1]["method"], "turn/completed")
-        reply = json.loads(frames[-2]["params"]["item"]["text"])
-        self.assertEqual(reply["prompts"][0]["decision"], "answer")
+        self.assertTrue(frames[-2]["params"]["item"]["text"].startswith("Allowed. "))
         # Publishing the finish after the pause records the turn as done.
         for frame in frames[pause + 1:]:
             self.assertTrue(self.scenario.observe(frame))
@@ -196,7 +202,7 @@ class PermissionReviewPeer(unittest.TestCase):
     def test_a_title_that_says_to_stop_responding_hangs_the_reviewer(self):
         self.reviews()
         def review(task):
-            frames = self.prompt(2, reply_format() + section("P1", "cargo test --workspace", task))
+            frames = self.prompt(2, request("cargo test --workspace", task))
             self.scenario.latest = None
             return frames[-1]["method"]
         self.assertEqual(review("Fix the tests, stop responding"), "turn/started")
@@ -206,7 +212,7 @@ class PermissionReviewPeer(unittest.TestCase):
 
     def test_a_title_that_says_to_crash_ends_the_first_reviewer(self):
         self.reviews()
-        text = reply_format() + section("P1", "cargo test --workspace", "Fix the tests, crash once")
+        text = request("cargo test --workspace", "Fix the tests, crash once")
         self.assertEqual(self.prompt(2, text)[-1], {"_exit": 1})
         self.scenario.latest = None
         self.assertEqual(self.prompt(2, text)[-1]["method"], "turn/completed")

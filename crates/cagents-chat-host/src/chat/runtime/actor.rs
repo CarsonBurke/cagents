@@ -1397,6 +1397,10 @@ impl Actor {
                         }
                     }
                 }
+                ActorCommand::Note(note) => {
+                    let _ = reply.send(self.record_note(*note).map_err(Rejection::Refused));
+                    continue;
+                }
                 ActorCommand::Pending(pending) => {
                     let crate::chat::PendingAnswer {
                         expected,

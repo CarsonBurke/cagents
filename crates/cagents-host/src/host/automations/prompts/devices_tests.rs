@@ -3,7 +3,10 @@ use crate::{
     automations::{
         SessionMode,
         builtin::{self, PERMISSION_REVIEWER, PERMISSION_REVIEWER_ID},
-        prompts::{VerdictKind, devices::Standing, remote::Look, remote::Waits},
+        prompts::{
+            devices::Standing,
+            remote::{Look, Waits},
+        },
     },
     host::{
         agent_execution::tests::{eventually, fixture, isolated},
@@ -108,7 +111,6 @@ fn request(id: &str) -> chat::Request {
 
 fn described(request: &chat::Request) -> PromptContext {
     PromptContext {
-        reference: String::new(),
         device: None,
         request: request.clone(),
         provider: crate::agent::Provider::Claude,
@@ -119,10 +121,8 @@ fn described(request: &chat::Request) -> PromptContext {
     }
 }
 
-fn verdicts() -> Result<shared::Verdicts, String> {
-    shared::parse_verdicts(
-        r#"{"prompts": [{"ref": "P1", "decision": "answer", "action": "allow", "reason": "The task says so."}]}"#,
-    )
+fn yes() -> Result<Said, String> {
+    Said::read("Allowed. The task says so.")
 }
 
 fn approved() -> Result<Reply, Failure> {
@@ -197,24 +197,22 @@ impl Deciding {
         !self.desk.ledger.due(LATER).is_empty()
     }
 
-    /// A run decides what is due, having been told of it, with `verdicts`.
-    fn decide(&mut self, verdicts: Result<shared::Verdicts, String>) {
+    /// A run says `said` of what is due, having been told of it.
+    fn decide(&mut self, said: Result<Said, String>) {
         let owner = self.desk.by.id;
         let due = self.desk.ledger.due(LATER).remove(&owner).unwrap();
-        let mut turn = Turn {
+        let (key, request) = due;
+        self.desk.looks.insert(key.clone(), Uuid::new_v4());
+        let turn = Turn {
             firing: Uuid::new_v4(),
-            ..Turn::default()
+            key,
+            request,
+            written: 0,
         };
-        for (key, request) in due {
-            self.desk.looks.insert(key.clone(), Uuid::new_v4());
-            let reference = format!("P{}", turn.prompts.len() + 1);
-            turn.prompts.push((reference, key, request));
-        }
         self.desk.ledger.begin(owner, turn.clone(), 0);
         self.desk.ledger.end_turn(owner);
         let by = self.desk.by(Some(turn.firing), None);
-        self.desk
-            .take_verdicts(&self.registry, &turn, verdicts, by, 1);
+        self.desk.take(&self.registry, &turn, said, by, 1);
     }
 
     fn deliver(&mut self, device: &mut Device) -> Result<(), End> {
@@ -247,7 +245,7 @@ fn the_history_says_what_the_device_made_of_an_answer() {
     for outcome in [Outcome::Approved, Outcome::Superseded, Outcome::Deferred] {
         let (mut deciding, mut device) = (Deciding::new(), Device::asking(&["r1"]));
         deciding.watch(&mut device);
-        deciding.decide(verdicts());
+        deciding.decide(yes());
         assert!(deciding.recorded().is_empty(), "only the device knows");
         device.becomes.push_back(became(outcome));
         deciding.told(&mut device);
@@ -256,6 +254,8 @@ fn the_history_says_what_the_device_made_of_an_answer() {
         assert_eq!(decision.outcome, outcome);
         assert_eq!(decision.device.as_deref(), Some(DEVICE));
         assert_eq!(decision.id, device.answers[0].id);
+        let unused = usize::from(outcome != Outcome::Approved);
+        assert_eq!(deciding.desk.unused.len(), unused, "{outcome:?}");
         assert!(!deciding.is_due(), "it is decided once");
         deciding.watch(&mut device);
         assert!(!deciding.is_due(), "though the device still shows it");
@@ -272,7 +272,7 @@ fn an_answer_whose_reply_was_lost_is_sent_again_as_the_same() {
     ] {
         let (mut deciding, mut device) = (Deciding::new(), Device::asking(&["r1"]));
         deciding.watch(&mut device);
-        deciding.decide(verdicts());
+        deciding.decide(yes());
         device.becomes = [Err(Failure::Failed("lost".into())), again].into();
         assert!(matches!(
             deciding.deliver(&mut device),
@@ -294,7 +294,7 @@ fn an_answer_whose_reply_was_lost_is_sent_again_as_the_same() {
 fn an_answer_a_stopping_device_refused_was_not_applied() {
     let (mut deciding, mut device) = (Deciding::new(), Device::asking(&["r1"]));
     deciding.watch(&mut device);
-    deciding.decide(verdicts());
+    deciding.decide(yes());
     let stopping = Failure::Refused(ControlError::Remote {
         code: ProtocolErrorCode::DaemonShutdownCommitted,
         message: "stopping".into(),
@@ -313,13 +313,13 @@ fn a_device_that_keeps_moving_on_has_its_prompt_left_for_the_person() {
     let (mut deciding, mut device) = (Deciding::new(), Device::asking(&["r1"]));
     deciding.watch(&mut device);
     for _ in 0..3 {
-        deciding.decide(verdicts());
+        deciding.decide(yes());
         device.becomes.push_back(Ok(Reply::DecideAgain));
         deciding.told(&mut device);
         assert!(deciding.is_due(), "it is tried again");
         assert!(deciding.recorded().is_empty());
     }
-    deciding.decide(verdicts());
+    deciding.decide(yes());
     device.becomes.push_back(Ok(Reply::DecideAgain));
     deciding.told(&mut device);
     assert!(!deciding.is_due());
@@ -328,16 +328,28 @@ fn a_device_that_keeps_moving_on_has_its_prompt_left_for_the_person() {
 }
 
 #[test]
-fn a_reply_that_says_nothing_of_a_prompt_leaves_it_for_the_person() {
+fn a_reply_that_decides_nothing_leaves_its_prompt_for_the_person() {
     let (mut deciding, mut device) = (Deciding::new(), Device::asking(&["r1", "r2"]));
     deciding.watch(&mut device);
-    // It speaks of the first only.
-    deciding.decide(verdicts());
+    deciding.decide(yes());
+    // One prompt has one run, so the next waits for another.
+    assert!(deciding.is_due());
+    deciding.decide(Said::read("Allowed, but only the tests."));
     device.becomes.push_back(approved());
     deciding.told(&mut device);
     assert_eq!(device.answers.len(), 1);
     assert_eq!(device.answers[0].prompt.digest, "r1");
-    assert_eq!(device.answers[0].verdict.decision, VerdictKind::Answer);
+    assert_eq!(
+        serde_json::to_value(&device.answers[0].verdict).unwrap(),
+        serde_json::json!({
+            "ref": "",
+            "decision": "answer",
+            "action": "allow",
+            "answers": [],
+            "reason": "The task says so.",
+        }),
+        "as a device of any release reads it"
+    );
     let [(left, why)] = &device.left[..] else {
         panic!("{:?}", device.left)
     };
@@ -348,6 +360,26 @@ fn a_reply_that_says_nothing_of_a_prompt_leaves_it_for_the_person() {
         .find(|decision| decision.outcome == Outcome::Failed)
         .unwrap();
     assert_eq!(why.as_ref(), Some(&failed.reason));
+    assert_eq!(deciding.desk.unused.len(), 1, "the chat of the second");
+}
+
+/// A device on an earlier release offers its questions and plans.
+#[test]
+fn what_only_a_person_answers_is_left_there_without_a_run() {
+    let (mut deciding, mut device) = (Deciding::new(), Device::asking(&["r1", "r2", "r3"]));
+    device.waiting[0].kind = chat::RequestKind::Question;
+    device.waiting[1].kind = chat::RequestKind::Plan;
+    deciding.watch(&mut device);
+    // Seen again before the device was told, it is told once.
+    deciding.watch(&mut device);
+    deciding.told(&mut device);
+    assert_eq!(device.left, [("r1".into(), None), ("r2".into(), None)]);
+    assert!(deciding.recorded().is_empty());
+    deciding.decide(yes());
+    device.becomes.push_back(approved());
+    deciding.told(&mut device);
+    assert_eq!(device.answers[0].prompt.digest, "r3");
+    assert!(!deciding.is_due());
 }
 
 #[test]
@@ -356,12 +388,13 @@ fn a_prompt_answered_there_first_is_told_nothing() {
     deciding.watch(&mut device);
     let owner = deciding.desk.by.id;
     let due = deciding.desk.ledger.due(0).remove(&owner).unwrap();
-    let [(key, request)] = <[_; 1]>::try_from(due).unwrap();
+    let (key, request) = due;
     deciding.desk.looks.insert(key.clone(), Uuid::new_v4());
     let turn = Turn {
         firing: Uuid::new_v4(),
-        prompts: vec![("P1".into(), key, request)],
-        ..Turn::default()
+        key,
+        request,
+        written: 0,
     };
     deciding.desk.ledger.begin(owner, turn.clone(), 0);
     device.waiting.clear();
@@ -369,9 +402,8 @@ fn a_prompt_answered_there_first_is_told_nothing() {
     assert!(!deciding.desk.ledger.turn_is_live(owner), "its run is over");
     deciding.desk.ledger.end_turn(owner);
     let by = deciding.desk.by(Some(turn.firing), None);
-    deciding
-        .desk
-        .take_verdicts(&deciding.registry, &turn, verdicts(), by, 1);
+    deciding.desk.take(&deciding.registry, &turn, yes(), by, 1);
+    assert_eq!(deciding.desk.unused.len(), 1, "its chat says so");
     deciding.told(&mut device);
     assert!(device.answers.is_empty());
     assert_eq!(deciding.recorded()[0].outcome, Outcome::Superseded);
@@ -382,7 +414,7 @@ fn nothing_is_sent_once_it_is_off_here_or_stopped_there() {
     // Off here: the answer never leaves.
     let (mut deciding, mut device) = (Deciding::new(), Device::asking(&["r1"]));
     deciding.watch(&mut device);
-    deciding.decide(verdicts());
+    deciding.decide(yes());
     deciding
         .registry
         .lock()
@@ -401,7 +433,7 @@ fn nothing_is_sent_once_it_is_off_here_or_stopped_there() {
     // Told to stop before the registry says so.
     let (mut deciding, mut device) = (Deciding::new(), Device::asking(&["r1"]));
     deciding.watch(&mut device);
-    deciding.decide(verdicts());
+    deciding.decide(yes());
     deciding.control.stop();
     assert!(matches!(deciding.deliver(&mut device), Err(End::Done)));
     assert!(device.answers.is_empty());
@@ -409,7 +441,7 @@ fn nothing_is_sent_once_it_is_off_here_or_stopped_there() {
     // Stopped there.
     let (mut deciding, mut device) = (Deciding::new(), Device::asking(&["r1"]));
     deciding.watch(&mut device);
-    deciding.decide(verdicts());
+    deciding.decide(yes());
     device.allowed = false;
     assert!(matches!(
         deciding.deliver(&mut device),
@@ -438,7 +470,7 @@ fn what_waited_as_it_was_turned_on_is_left_for_the_person() {
 fn what_a_device_says_it_did_is_shown_on_one_plain_line() {
     let (mut deciding, mut device) = (Deciding::new(), Device::asking(&["r1"]));
     deciding.watch(&mut device);
-    deciding.decide(verdicts());
+    deciding.decide(yes());
     device.becomes.push_back(Ok(Reply::Answered(Answered {
         outcome: Outcome::Approved,
         action: Some("Allow\u{202e}".into()),

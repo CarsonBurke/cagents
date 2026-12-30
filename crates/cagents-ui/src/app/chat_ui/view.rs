@@ -4599,6 +4599,14 @@ fn delivery_message_line(
     })
 }
 
+/// When a permission request came, by the clock: `09:12`, and the day too once
+/// it isn't today.
+fn request_time(item: &chat::Item) -> Option<disclosure::Elapsed> {
+    let at = crate::ui_controls::timestamp_ms(item.started_at.or(item.at)?)?;
+    let time = crate::ui_controls::Calendar::now().clock(at);
+    Some(time.strip_prefix("today ").unwrap_or(&time).into())
+}
+
 /// The session a message came from, where its row can open it: a cagents
 /// message names its sender by the first eight hex digits of the session's
 /// ID, followed by the computer it is on when that is another, which this

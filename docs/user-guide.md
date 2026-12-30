@@ -2112,11 +2112,20 @@ Agents can't use these commands to list or answer requests.
 
 An automation can start when an agent asks for permission instead of on a schedule:
 choose **An agent asks for permission** as its **Trigger**, and **Every project**
-or one of them under **Projects**. Its runs then answer the permission prompts and
-questions your chats stop on there. Its prompt, which you write, says what to allow,
-refuse or leave for you. Whatever it says, cagents lets an automation only pick one of
-the answers a prompt offers, never one that lasts beyond the agent's current turn, and
-never lets it type a secret.
+or one of them under **Projects**. Its runs then answer the permission requests your
+chats stop on there. Its prompt, which you write, says what to allow, deny or leave for
+you. Questions, forms and plans always go straight to you; up to 0.2.24 an automation
+could answer those too.
+
+Each request arrives in the automation's chat as one line: the chat that asked, what it
+wants to run or change, and when. Open it for the whole request. The agent looks into it
+as it would into any task, then answers in a sentence, such as "Denied. The last argument
+deletes your home directory." You can write to it there.
+
+cagents acts on the answer only when it starts with "Allowed.", "Denied." or "Left for
+you."; anything else, such as a yes on a condition, leaves the request for you. A yes
+allows the request once, never for longer. A line under the answer says so when it
+couldn't be used, as when you had answered first.
 
 Its chat is given the prompt once, as its agent's own instructions, so it isn't among
 its messages and stays when the conversation is summarized. After you edit the prompt,
@@ -2131,16 +2140,16 @@ An automation you wrote or edited before then now has them at the end of its pro
 to change or delete as you like. A **Permission reviewer** you edited is also told there
 how to judge without the session's task, which it is no longer sent.
 
-Each run is given the requests that wait: what each asks, its answers, and which chat
-asks it, by its ID, title, agent, folder and permission mode, and by its device if that
-is a linked one. It is also told whether the folder is a worktree or the project's main
-checkout. It isn't given what was said there, so it doesn't know what you ruled
-out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s prompt
-tells it when to; say so in your own if you want that. The command doesn't work in
-Codex's **Read only** mode. A request that Codex marks as one a person has to decide is
-always left for you, as is a Codex request of a kind cagents doesn't know. One that
-offers no way to allow it without lasting past the turn, such as a file change that also
-asks for a folder, it can refuse or leave for you.
+Each run is given one request: what it asks, and which chat asks it, by its ID, title,
+agent, folder and permission mode, and by its device if that is a linked one. It is also
+told whether the folder is a worktree or the project's main checkout, and which computer
+its files are on. A file changed after the agent read it isn't read again before the
+allowed command runs. It isn't given what was said there, so it doesn't know what you
+ruled out unless it looks with `cagents transcript ID`. The **Permission reviewer**'s
+prompt tells it when to; say so in your own if you want that. The command doesn't work
+in Codex's **Read only** mode. A request that Codex marks as one a person has to decide is
+always left for you, as is a Codex request of a kind cagents doesn't know, and one that
+offers no way to allow it just once, such as a file change that also asks for a folder.
 
 Its agent runs in the permission mode you choose, as any automation's does. In a mode
 that asks, a request of its own waits for you, and the ones after it wait too; it is
@@ -2161,13 +2170,12 @@ You can answer a prompt at any time; if you answer first, the automation's answe
 dropped. If you write in the chat while a request waits there and it would have allowed
 that, the request is left for you, also after cagents restarted. A prompt has no
 time limit: when many arrive at once, they wait their turn. One is left for you when the
-automation can't tell what you'd want, when it asks about more than a run can read, such
-as a very large patch, when it has no way to refuse only that request, when it was
-already waiting as you turned the automation on, and when its own runs keep failing
+automation can't tell what you'd want, when it is too long for a run to be shown whole,
+such as a very large patch, when it was already waiting as you turned the automation on, and when its own runs keep failing
 while others are decided. After a failed run its prompts are tried again. While every
 run fails, as in an outage, they wait up to 25 minutes between tries until one works;
 you are notified of the first failure only. Each decision appears in the chat's
-transcript, such as "Approved by Permission reviewer: …", or "Permission reviewer
+transcript, such as "Allowed by Permission reviewer: …", or "Permission reviewer
 couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
 **Decisions** on the automation's page, where selecting one opens its chat. Runs that
 decided nothing, such as failed ones, are under **Unfinished runs**; **Run history** has
@@ -2288,9 +2296,8 @@ turn it on, edit it, run it or remove it like any automation you wrote. Both run
 Codex, which has to be installed and signed in.
 
 - **Permission reviewer** answers permission prompts for you, in every project. It
-  blocks what's plainly harmful and leaves questions, forms and plans to you, as well
-  as resetting a project's main checkout and a linked device's scripts, which it can't
-  read. It runs on Codex with full access; edit it to choose another permission mode.
+  denies what's plainly harmful and leaves to you resetting a project's main checkout
+  and what runs a linked device's files, such as a script, which it can't read. It runs on Codex with full access; edit it to choose another permission mode.
 - **Merged worktree check** tells you whether a merged worktree is safe to delete, or
   still has uncommitted changes, commits the pull request doesn't have, or ignored
   files worth keeping, such as `.env`. It runs read-only on Codex, in any project in

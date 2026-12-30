@@ -3119,6 +3119,7 @@ impl Runtime {
             first,
             &heading,
         );
+        let request = cagents::agent_execution::mailbox::asks_permission(*kind, sender, summary);
         // An agent's report is told by its glyph and outcome, so its row
         // names the agent as every row of the timeline does, in the row's
         // own words, without the "Agent" and quotes the provider's heading
@@ -3138,21 +3139,29 @@ impl Runtime {
                 },
                 kept: name,
             },
-            // Open, the message itself is beneath its row.
-            None => (stopped.is_none() && remainder.is_empty() && !expanded)
-                .then(|| {
-                    delivery_message_line(
-                        *kind,
-                        title,
-                        summary,
-                        body,
-                        cached.message_preview.as_deref(),
-                    )
-                })
-                .flatten()
-                .unwrap_or_else(|| {
-                    disclosure::Headline::Text(title.chars().take(DELIVERY_TITLE_CHARS).collect())
-                }),
+            None => match request {
+                Some(asked) => disclosure::Headline::Request {
+                    from: chat::delivery_sender(from, sender),
+                    asked: asked.chars().take(DELIVERY_TITLE_CHARS).collect(),
+                },
+                // Open, the message itself is beneath its row.
+                None => (stopped.is_none() && remainder.is_empty() && !expanded)
+                    .then(|| {
+                        delivery_message_line(
+                            *kind,
+                            title,
+                            summary,
+                            body,
+                            cached.message_preview.as_deref(),
+                        )
+                    })
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        disclosure::Headline::Text(
+                            title.chars().take(DELIVERY_TITLE_CHARS).collect(),
+                        )
+                    }),
+            },
         };
         let disclosure = delivery_opens(
             has_body,
@@ -3163,7 +3172,9 @@ impl Runtime {
         let elapsed = report
             .then(|| self.subagent(sender))
             .flatten()
-            .and_then(|agent| agent_elapsed(agent, &self.shared_source_clock));
+            .and_then(|agent| agent_elapsed(agent, &self.shared_source_clock))
+            // A request says when it came, to be found by it.
+            .or_else(|| request.and_then(|_| request_time(item)));
         // The row's name says what the row shows, the start of what was
         // said too.
         let previewed = match &headline {

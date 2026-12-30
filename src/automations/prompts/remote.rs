@@ -22,7 +22,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Outcome, PromptContext, Verdict};
+use super::{Offered, Outcome, PERSONS, PromptContext, Ruling, Said};
 use crate::{chat, model::TerminalId};
 
 /// The most automations of one computer a device's prompts go to.
@@ -152,6 +152,94 @@ pub struct Answer {
     /// The [`Look`] it was decided on.
     pub look: Uuid,
     pub verdict: Verdict,
+}
+
+/// A decision as it travels: the words of a time when an automation chose an
+/// action itself, which every release reads and writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verdict {
+    /// Which prompt of its run it was about. No longer read.
+    #[serde(rename = "ref")]
+    reference: String,
+    decision: Decided,
+    #[serde(default)]
+    action: Option<String>,
+    /// What an earlier release's automation filled in.
+    #[serde(default)]
+    answers: Vec<chat::Answer>,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Decided {
+    Answer,
+    Defer,
+}
+
+impl Verdict {
+    /// What `said` decides about `request`, for the device it waits on.
+    pub fn of(request: &chat::Request, said: &Said) -> Result<Self, String> {
+        let action = match said.ruling {
+            Ruling::Leave => None,
+            ruling => {
+                let offered = Offered::of(request).ok_or(PERSONS)?;
+                Some(if ruling == Ruling::Allow {
+                    offered.allow
+                } else {
+                    offered.deny
+                })
+            }
+        };
+        Ok(Self {
+            reference: String::new(),
+            decision: if action.is_some() {
+                Decided::Answer
+            } else {
+                Decided::Defer
+            },
+            action: action.map(|action| action.id.clone()),
+            answers: Vec::new(),
+            reason: said.reason.clone(),
+        })
+    }
+
+    /// What it says of `request`. The device answers in its own way from that,
+    /// so an action counts only for whether it allows or refuses this request
+    /// alone, and nothing filled in is ever passed on.
+    pub fn said(&self, request: &chat::Request) -> Result<Said, String> {
+        let ruling = match (self.decision, &self.action) {
+            (Decided::Defer, _) => Ruling::Leave,
+            (Decided::Answer, None) => {
+                return Err("The automation answered without choosing an action".into());
+            }
+            (Decided::Answer, Some(id)) => {
+                let offered = Offered::of(request).ok_or(PERSONS)?;
+                let mut answers = self.answers.iter().flat_map(|answer| &answer.values);
+                if answers.any(|value| !value.trim().is_empty()) {
+                    return Err("It filled in what only you can".into());
+                }
+                let chosen = request.actions.iter().find(|choice| choice.id == *id);
+                match chosen {
+                    Some(choice) if choice == offered.allow => Ruling::Allow,
+                    Some(choice)
+                        if super::may_choose(request, choice)
+                            && request.declined_by(choice) == Some(true) =>
+                    {
+                        Ruling::Deny
+                    }
+                    Some(choice) => {
+                        return Err(format!("Only you can choose {:?}", choice.label));
+                    }
+                    None => return Err(format!("The prompt offers no action {id:?}")),
+                }
+            }
+        };
+        let mut reason = super::one_line(&self.reason);
+        crate::agent_execution::truncate(&mut reason, super::MAX_REASON_BYTES);
+        Ok(Said { ruling, reason })
+    }
 }
 
 /// What became of an [`Answer`].

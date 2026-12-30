@@ -71,7 +71,6 @@ pub(super) fn context(
         (snapshot.permission_mode, title)
     });
     Some(shared::PromptContext {
-        reference: String::new(),
         device: None,
         request: shared::without_secrets(request),
         provider: launch.provider,
@@ -148,6 +147,51 @@ pub(super) fn say(host: &SharedHost, expected: chat::Request, decision: &Decisio
     if let Err(error) = said {
         let error = String::from(error);
         tracing::debug!(%error, session = %decision.session, "a session wasn't told that its prompt couldn't be decided");
+    }
+}
+
+/// What a run's reply came to when it wasn't carried out, to be said under it:
+/// read by itself, it would tell the person of an answer nobody gave.
+pub(super) struct Unused {
+    decision: Decision,
+    /// Whether it may have been carried out after all.
+    pub(super) unsure: bool,
+}
+
+impl Unused {
+    pub(super) fn of(decision: Decision) -> Self {
+        Self {
+            decision,
+            unsure: false,
+        }
+    }
+
+    /// Adds the row to the chat of the run, if that is still open. It starts
+    /// nothing there, and a chat whose helper predates it goes without.
+    pub(super) fn say(&self, host: &SharedHost, registry: &agent_execution::SharedRegistry) {
+        let Some(agent) = self.decision.reviewer else {
+            return;
+        };
+        let agent = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent(agent);
+        let Some(session) = agent.ok().and_then(|agent| agent.session) else {
+            return;
+        };
+        let handle = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chats
+            .get(&session.id())
+            .map(|record| record.handle());
+        let Some(handle) = handle else {
+            return;
+        };
+        if let Err(error) = handle.note(shared::unused_note(&self.decision, self.unsure)) {
+            let error = String::from(error);
+            tracing::debug!(%error, session = %session.id(), "a chat wasn't told that its answer wasn't used");
+        }
     }
 }
 

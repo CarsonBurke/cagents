@@ -693,7 +693,7 @@ impl<'a> RequestCard<'a> {
         }
         rows.push(self.answered_by());
         if let Some(note) = self.prompt_answering.clone() {
-            rows.push(prompt_answering_view(self.target, note));
+            rows.extend(prompt_answering_view(self.target, self.request, note));
         }
         rows
     }
@@ -1368,22 +1368,34 @@ fn lists_terms(request: &chat::Request, choice: &chat::Choice) -> bool {
 }
 
 /// Whether the automation that answers this session's prompts will answer
-/// this one, with the session's own switch for it. Shown only while one is
-/// on. A failed change of the switch says why beneath it, since the person
-/// pressed it here.
+/// `request`, with the session's own switch for it. Shown only while one is
+/// on, and not on a request that never goes to it, such as a question. A failed
+/// change of the switch says why beneath it, since the person pressed it here.
 pub(super) fn prompt_answering_view<'a>(
     target: Target,
+    request: &chat::Request,
     note: crate::prompt_answering_ui::PromptNote,
-) -> Element<'a, Message> {
+) -> Option<Element<'a, Message>> {
     use crate::prompt_answering_ui::PromptReview;
+    use cagents::automations::prompts::{Offered, is_too_large};
     let name = &note.name;
-    if note.review == PromptReview::PersonOnly {
-        return design::caption(format!(
+    let never = if note.review == PromptReview::PersonOnly {
+        Some(format!(
             "{name} does not approve requests outside the sandbox"
         ))
-        .class(cosmic::theme::Text::Custom(design::muted_text))
-        .into();
+    } else if is_too_large(request) {
+        Some(format!("Too large for {name}"))
+    } else {
+        None
+    };
+    if let Some(never) = never {
+        return Some(
+            design::caption(never)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+        );
     }
+    Offered::of(request)?;
     let (note_text, switch, enabled) = match note.review {
         PromptReview::Deciding => (
             format!("{name} is deciding this; you can answer first"),
@@ -1423,14 +1435,14 @@ pub(super) fn prompt_answering_view<'a>(
     .spacing(step::GAP_S)
     .align_y(Alignment::Center)
     .wrap();
-    match note.error {
+    Some(match note.error {
         Some(error) => {
             widget::column::with_children(vec![row.into(), design::failure_caption(&error)])
                 .spacing(step::GAP_XS)
                 .into()
         }
         None => row.into(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1626,6 +1638,49 @@ mod tests {
         assert_eq!(rings.len(), 3, "{rings:?}");
         for (ring, content) in rings {
             assert!(ring.is_within(&content), "{ring:?} in {content:?}");
+        }
+    }
+
+    /// What a card says of the bot that answers its chat's requests: nothing
+    /// where the request never goes to one.
+    #[test]
+    fn a_card_names_the_reviewer_only_where_it_could_answer() {
+        use crate::prompt_answering_ui::{PromptNote, PromptReview};
+        let says = |request: &chat::Request, review| {
+            let (cards, answers) = (cards(request), Answers::new());
+            let (said, buttons) = read(RequestCard {
+                prompt_answering: Some(PromptNote {
+                    review,
+                    name: "Permission reviewer".into(),
+                    error: None,
+                }),
+                ..on(&cards, &answers)
+            });
+            (
+                said.into_iter()
+                    .filter(|text| text.contains("Permission reviewer"))
+                    .collect::<Vec<_>>(),
+                buttons.iter().any(|name| name.contains("for this chat")),
+            )
+        };
+        let left = vec!["Permission reviewer left this for you".to_owned()];
+        assert_eq!(
+            says(&asks(vec![edit("a.rs", 3)]), PromptReview::Left),
+            (left, true)
+        );
+        assert_eq!(
+            says(&asks(vec![too_large("b.rs")]), PromptReview::Left),
+            (vec!["Too large for Permission reviewer".to_owned()], false)
+        );
+        let question = chat::Request {
+            kind: chat::RequestKind::Question,
+            subject: None,
+            ..asks(Vec::new())
+        };
+        for request in [question, plan(1)] {
+            for review in [PromptReview::Left, PromptReview::Queued, PromptReview::Off] {
+                assert_eq!(says(&request, review), (Vec::new(), false), "{review:?}");
+            }
         }
     }
 

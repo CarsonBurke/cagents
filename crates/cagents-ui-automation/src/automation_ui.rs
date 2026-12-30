@@ -6240,16 +6240,9 @@ impl State {
             return titled(
                 "Decisions",
                 section.push(card(vec![
-                    widget::column::with_children([
-                        crate::design::heading("No decisions yet").into(),
-                        crate::design::description(
-                            "Each prompt it approves, denies, answers or leaves for you appears here.",
-                        )
+                    crate::design::heading("No decisions yet")
+                        .width(Length::Fill)
                         .into(),
-                    ])
-                    .spacing(crate::design::rhythm::LABEL_TO_DESCRIPTION)
-                    .width(Length::Fill)
-                    .into(),
                 ])),
             );
         }

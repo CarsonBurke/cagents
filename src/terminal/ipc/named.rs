@@ -2815,8 +2815,10 @@ mod tests {
     #[test]
     fn device_prompts_frames_match_the_recording() {
         use crate::automations::prompts::{
-            Outcome, PromptContext, Verdict, VerdictKind,
-            remote::{Answer, Answered, Decider, Look, Named, Reply, Request, Waiting, Waits},
+            Outcome, PromptContext, Ruling, Said,
+            remote::{
+                Answer, Answered, Decider, Look, Named, Reply, Request, Verdict, Waiting, Waits,
+            },
         };
 
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
@@ -2844,7 +2846,6 @@ mod tests {
         };
         let context = PromptContext {
             device: None,
-            reference: String::new(),
             request: request.clone(),
             provider: crate::agent::Provider::Claude,
             directory: "/work/parser".into(),
@@ -2867,6 +2868,23 @@ mod tests {
             serde_json::from_value::<PromptContext>(sent).unwrap(),
             context
         );
+        // As every release writes and reads a decision, whatever a run replied.
+        let refusable = crate::chat::Request {
+            actions: [("allow", "Allow"), ("deny", "Deny")]
+                .map(|(id, label)| crate::chat::Choice {
+                    id: id.into(),
+                    label: label.into(),
+                    description: String::new(),
+                })
+                .into(),
+            ..request.clone()
+        };
+        let said = Said {
+            ruling: Ruling::Allow,
+            reason: "It only runs the tests".into(),
+        };
+        let verdict = Verdict::of(&refusable, &said).unwrap();
+        assert_eq!(verdict.said(&refusable), Ok(said));
         let requests = vec![
             Request::SetAllowed {
                 peer: id(4),
@@ -2889,13 +2907,7 @@ mod tests {
                 by,
                 prompt: prompt.clone(),
                 look: id(5),
-                verdict: Verdict {
-                    reference: String::new(),
-                    decision: VerdictKind::Answer,
-                    action: Some("allow".into()),
-                    answers: Vec::new(),
-                    reason: "It only runs the tests".into(),
-                },
+                verdict: verdict.clone(),
             }),
             Request::Leave {
                 by,

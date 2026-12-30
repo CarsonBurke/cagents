@@ -1589,6 +1589,26 @@ impl Registry {
         Ok(changed)
     }
 
+    /// Whether `run` of an automation answers a permission prompt.
+    pub(crate) fn run_answers_prompt(&self, run: crate::model::RunId) -> Result<bool, String> {
+        let record: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM automation_firings WHERE run_id=?1",
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let firing: Option<Firing> = record.map(|record| decode(&record)).transpose()?;
+        Ok(firing.is_some_and(|firing| {
+            matches!(
+                firing.trigger,
+                crate::automations::Trigger::PermissionPrompts { .. }
+            )
+        }))
+    }
+
     pub(crate) fn automation_records_console(
         &self,
         run: crate::model::RunId,
@@ -1805,6 +1825,7 @@ impl Registry {
             .map_err(|error| error.to_string())?,
         )?;
         run.result.text = said;
+        run.result.last_bytes = None;
         run.result.bound();
         tx.execute(
             "UPDATE agent_runs SET record=?2 WHERE id=?1",
@@ -3359,11 +3380,18 @@ pub(super) fn run_said(db: &Connection, firing: &Firing) -> Result<Option<String
     let Some(run) = firing.run.filter(|_| !firing.state.is_active()) else {
         return Ok(None);
     };
-    // A preview looks at no more than this many bytes of it.
+    let answers = matches!(
+        firing.trigger,
+        crate::automations::Trigger::PermissionPrompts { .. }
+    );
+    let query = if answers {
+        "SELECT json_extract(record,'$.result') FROM agent_runs WHERE id=?1"
+    } else {
+        // A preview looks at no more than this many bytes of it.
+        "SELECT substr(json_extract(record,'$.result.text'),1,8192) FROM agent_runs WHERE id=?1"
+    };
     let text: Option<String> = db
-        .prepare_cached(
-            "SELECT substr(json_extract(record,'$.result.text'),1,8192) FROM agent_runs WHERE id=?1",
-        )
+        .prepare_cached(query)
         .and_then(|mut query| {
             query
                 .query_row([run.to_string()], |row| row.get(0))
@@ -3371,20 +3399,21 @@ pub(super) fn run_said(db: &Connection, firing: &Firing) -> Result<Option<String
         })
         .map_err(|error| error.to_string())?
         .flatten();
-    // One that answers prompts replies in JSON for the daemon; what it gives as
-    // its reasons is what it said.
-    let answers = matches!(
-        firing.trigger,
-        crate::automations::Trigger::PermissionPrompts { .. }
-    );
+    let text = match text {
+        Some(result) if answers => {
+            let result: crate::agent_execution::ResultSummary =
+                serde_json::from_str(&result).map_err(|error| error.to_string())?;
+            // Up to 0.2.24 it replied in JSON for the daemon; what it gave as
+            // its reasons is what it said. Since then it decides in its last
+            // message, after what it says on the way there.
+            Some(match crate::automations::prompts::reasons(&result.text) {
+                Some(said) => said.replace("\n\n", " "),
+                None => result.last_message().unwrap_or(&result.text).to_owned(),
+            })
+        }
+        text => text,
+    };
     Ok(text
-        .and_then(|text| {
-            if answers {
-                crate::automations::prompts::reasons(&text).map(|said| said.replace("\n\n", " "))
-            } else {
-                Some(text)
-            }
-        })
         .map(|text| crate::notifications::presentation::result_line(&text))
         .filter(|said| !said.is_empty()))
 }
@@ -4967,7 +4996,12 @@ fn accept_firing(
             .as_ref()
             .map_or_else(String::new, |work| work.prompt(&instructions)),
         Some(input) if stands => input,
-        Some(input) => format!("{}\n\n{input}", instructions.trim_end()),
+        // A permission request comes first, as its reader looks for it.
+        Some(input) => {
+            crate::agent_execution::mailbox::permission_frame_with(&input, &instructions)
+                .filter(|_| standing.is_some())
+                .unwrap_or_else(|| format!("{}\n\n{input}", instructions.trim_end()))
+        }
         None => instructions.to_string(),
     };
     let request = Submit {

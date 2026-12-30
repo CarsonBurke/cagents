@@ -15768,8 +15768,8 @@ fn a_childs_file_change_approval_shows_its_patch_even_while_its_history_loads() 
 }
 
 #[test]
-fn a_reviewers_verdict_is_the_decision_codex_reads_never_its_position() {
-    use crate::automations::prompts::{Outcome, Verdict, VerdictKind, resolve};
+fn a_reviewers_reply_is_the_decision_codex_reads_never_its_position() {
+    use crate::automations::prompts::{Outcome, Said, resolve};
     let asked = || {
         let mut codex = adapter();
         let request = codex
@@ -15795,30 +15795,14 @@ fn a_reviewers_verdict_is_the_decision_codex_reads_never_its_position() {
             .unwrap();
         (codex, request)
     };
-    for (action, decided) in [
-        ("decision-0", Some((Outcome::Denied, "decline"))),
-        ("decision-1", None),
-        ("decision-2", Some((Outcome::Approved, "accept"))),
-        ("decision-3", Some((Outcome::Denied, "cancel"))),
-        ("decision-4", None),
-        ("decision-5", None),
+    for (reply, action, outcome, sent) in [
+        ("Denied", "decision-0", Outcome::Denied, "decline"),
+        ("Allowed", "decision-2", Outcome::Approved, "accept"),
     ] {
         let (mut codex, request) = asked();
         assert!(!request.only_a_person_answers());
-        let verdict = Verdict {
-            reference: "P1".into(),
-            decision: VerdictKind::Answer,
-            action: Some(action.into()),
-            answers: Vec::new(),
-            reason: "It downloads code.".into(),
-        };
-        let resolution = resolve(&request, &verdict);
-        let Some((outcome, sent)) = decided else {
-            assert!(resolution.is_err(), "{action}: {resolution:?}");
-            assert!(!request.answers_alone(action), "{action}");
-            continue;
-        };
-        let resolution = resolution.unwrap();
+        let said = Said::read(&format!("{reply}. It downloads code.")).unwrap();
+        let resolution = resolve(&request, &said).unwrap();
         assert_eq!(resolution.outcome, outcome, "{action}");
         assert_eq!(resolution.reason, "It downloads code.");
         assert_eq!(
@@ -15827,6 +15811,10 @@ fn a_reviewers_verdict_is_the_decision_codex_reads_never_its_position() {
         );
         let step = codex.command(resolution.answer.unwrap()).unwrap();
         assert_eq!(step.writes[0]["result"]["decision"], sent);
+    }
+    let (_, request) = asked();
+    for lasting in ["decision-1", "decision-4", "decision-5"] {
+        assert!(!request.answers_alone(lasting), "{lasting}");
     }
 }
 
@@ -16059,26 +16047,21 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
 
 #[test]
 fn a_reviewers_answer_is_the_one_codex_reads_whatever_decisions_it_lists() {
-    use crate::automations::prompts::{Outcome, Verdict, VerdictKind, may_choose, resolve};
+    use crate::automations::prompts::{Offered, Outcome, Ruling, Said, resolve};
     let rule = json!({"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["cargo"]}});
     let network = |action: &str| {
         json!({"applyNetworkPolicyAmendment": {"network_policy_amendment": {
             "host": "example.test", "action": action}}})
     };
-    // Each list, with the decisions that refuse and whether it may be allowed.
-    for (decisions, refusals, allowed) in [
-        (None, vec!["cancel", "decline"], true),
-        (Some(json!(["accept", "decline"])), vec!["decline"], true),
-        (Some(json!(["cancel", "accept"])), vec!["cancel"], true),
-        (
-            Some(json!(["accept", rule, "cancel"])),
-            vec!["cancel"],
-            true,
-        ),
+    // Each list, with the decision that refuses, if one of these may be given.
+    for (decisions, refusal) in [
+        (None, Some("decline")),
+        (Some(json!(["accept", "decline"])), Some("decline")),
+        (Some(json!(["cancel", "accept"])), Some("cancel")),
+        (Some(json!(["accept", rule, "cancel"])), Some("cancel")),
         (
             Some(json!(["decline", rule, "accept", "cancel"])),
-            vec!["decline", "cancel"],
-            true,
+            Some("decline"),
         ),
         (
             Some(json!([
@@ -16088,11 +16071,10 @@ fn a_reviewers_answer_is_the_one_codex_reads_whatever_decisions_it_lists() {
                 network("deny"),
                 "cancel"
             ])),
-            vec!["cancel"],
-            true,
+            Some("cancel"),
         ),
-        (Some(json!(["accept"])), vec![], false),
-        (Some(json!(["accept", network("deny")])), vec![], false),
+        (Some(json!(["accept"])), None),
+        (Some(json!(["accept", network("deny")])), None),
     ] {
         let ask = || {
             let mut codex = adapter();
@@ -16114,44 +16096,28 @@ fn a_reviewers_answer_is_the_one_codex_reads_whatever_decisions_it_lists() {
             (codex, request.unwrap())
         };
         let (_, request) = ask();
-        let mut refused = Vec::new();
-        for action in request
-            .actions
-            .iter()
-            .filter(|action| may_choose(&request, action))
-        {
-            let resolution = resolve(
-                &request,
-                &Verdict {
-                    reference: "P1".into(),
-                    decision: VerdictKind::Answer,
-                    action: Some(action.id.clone()),
-                    answers: Vec::new(),
-                    reason: "Test verdict".into(),
-                },
-            )
-            .unwrap();
-            let (mut codex, _) = ask();
-            let declines = codex.answer_declines(&request.id, &action.id);
-            let Some(answer) = resolution.answer else {
-                assert_eq!(resolution.outcome, Outcome::Deferred);
-                assert!(!declines && !allowed, "{decisions:?}: {action:?}");
-                continue;
+        assert_eq!(Offered::of(&request).is_some(), refusal.is_some());
+        let Some(refusal) = refusal else { continue };
+        for (ruling, outcome, decision) in [
+            (Ruling::Allow, Outcome::Approved, "accept"),
+            (Ruling::Deny, Outcome::Denied, refusal),
+        ] {
+            let said = Said {
+                ruling,
+                reason: String::new(),
             };
-            assert_eq!(
-                resolution.outcome == Outcome::Denied,
-                declines,
-                "{decisions:?}: {action:?}"
-            );
+            let resolution = resolve(&request, &said).unwrap();
+            assert_eq!(resolution.outcome, outcome);
+            let answer = resolution.answer.unwrap();
+            let crate::chat::Command::Answer { action, .. } = &answer else {
+                panic!("{answer:?}")
+            };
+            let (mut codex, _) = ask();
+            let declines = codex.answer_declines(&request.id, action);
+            assert_eq!(declines, ruling == Ruling::Deny, "{decisions:?}");
             let sent = codex.command(answer).unwrap().writes[0]["result"]["decision"].clone();
-            if declines {
-                refused.push(sent);
-            } else {
-                assert!(allowed, "{decisions:?}: {action:?}");
-                assert_eq!(sent, "accept");
-            }
+            assert_eq!(sent, decision, "{decisions:?}");
         }
-        assert_eq!(refused, refusals, "{decisions:?}");
     }
 }
 
