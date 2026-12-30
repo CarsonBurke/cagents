@@ -6810,12 +6810,26 @@ fn a_worktree_being_deleted_still_tells_its_sessions_news() {
     };
     let news = "2 agents working\nConsole disconnected\n\
                 Waiting for a background command: cargo build";
-    let kept = worktree_tooltip(&row, false, None, &state).plain();
+    let kept = worktree_tooltip(&row, false, None, &state);
     assert!(kept.ends_with(news), "{kept}");
     row.deletion = Some(RowDeletion::Deleting);
     assert_eq!(
-        worktree_tooltip(&row, false, None, &state).plain(),
+        project_list::deletion_tooltip(
+            &worktree_tooltip(&row, false, None, &state),
+            row.deletion.as_ref()
+        )
+        .plain(),
         format!("{kept}\nDeleting…")
+    );
+}
+
+#[test]
+fn a_row_words_how_long_ago_its_chats_were_active() {
+    let now = 1_790_000_000_000;
+    let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
+    assert_eq!(
+        project_list::last_active_line(now - 5 * 60_000, &calendar).unwrap(),
+        "Last active 5 min ago"
     );
 }
 

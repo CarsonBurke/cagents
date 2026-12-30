@@ -3745,6 +3745,8 @@ pub(super) struct WorktreeRowState {
     pub(super) unfinished: Option<Unfinished>,
     /// What its chats left running while they do nothing themselves.
     pub(super) background: Option<Arc<str>>,
+    /// When its chats were last at work, once none is.
+    pub(super) last_active: Option<u64>,
 }
 
 impl WorktreeRowState {
@@ -4285,8 +4287,48 @@ pub(super) fn rail_deletion_badges(
     }
 }
 
+/// `control` with its row's tooltip, and when the row's chats were last at
+/// work, which is worded as the tip opens.
+fn row_tooltip(
+    control: impl Into<Element<'static, SidebarAction>>,
+    tooltip: String,
+    last_active: Option<u64>,
+    new_slot: bool,
+    deletion: Option<&RowDeletion>,
+    description: String,
+) -> Element<'static, SidebarAction> {
+    let tip = move |tooltip: &str, deletion: Option<&RowDeletion>| {
+        deletion_tooltip(
+            &with_new_slot_hint(Cow::Borrowed(tooltip), new_slot),
+            deletion,
+        )
+    };
+    let Some(at) = last_active else {
+        return crate::interaction::tooltip_described(
+            control,
+            tip(&tooltip, deletion),
+            description,
+        );
+    };
+    let deletion = deletion.cloned();
+    crate::interaction::tooltip_worded_on_open(
+        control,
+        move || match last_active_line(at, &crate::ui_controls::Calendar::now()) {
+            Some(line) => tip(&format!("{tooltip}\n{line}"), deletion.as_ref()),
+            None => tip(&tooltip, deletion.as_ref()),
+        },
+        description,
+    )
+}
+
+/// When a row's chats were last at work: `Last active 2 days ago`.
+pub(super) fn last_active_line(at: u64, calendar: &crate::ui_controls::Calendar) -> Option<String> {
+    let at = crate::ui_controls::timestamp_ms(at)?;
+    Some(format!("Last active {}", calendar.recent(at).in_sentence()))
+}
+
 /// A row's tooltip, with the deletion its mark stands for.
-fn deletion_tooltip(
+pub(super) fn deletion_tooltip(
     tooltip: &str,
     deletion: Option<&RowDeletion>,
 ) -> crate::interaction::TipBody<'static> {
@@ -4509,14 +4551,14 @@ pub(super) fn channel_view(
         )]
     });
     let action = with_end_controls(
-        crate::interaction::tooltip_described(
+        row_tooltip(
             action,
-            deletion_tooltip(
-                &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), offers.new_slot),
-                deletion,
-            ),
+            channel.tooltip.to_string(),
+            channel.last_active,
+            offers.new_slot,
+            deletion,
             // The name says all the tip does; so for a pane's row too.
-            "",
+            String::new(),
         ),
         controls,
         grid,
@@ -4713,7 +4755,6 @@ pub(super) fn card_view(
         tip.push_str(&scheduled_line(scheduled));
     }
     let new_slot = nav.opens_in_new_slot(SelectionRow::Card(card.id));
-    let tip = with_new_slot_hint(Cow::Owned(tip), new_slot).into_owned();
     let control = grid
         .control(content, drawn_followed_card == Some(card.id))
         .id(card.open_id.clone())
@@ -4724,7 +4765,14 @@ pub(super) fn card_view(
         ));
     RowInteraction::selectable(
         grid.mount(card_context_controls(
-            crate::interaction::tooltip_described(control, tip, ""),
+            row_tooltip(
+                control,
+                tip,
+                nav.row_last_active(ChatRow::Card(card.id)),
+                new_slot,
+                None,
+                String::new(),
+            ),
             card.id,
             modal_open,
             unfinished.is_some_and(|left| left.settles),
@@ -5473,7 +5521,7 @@ pub(super) fn worktree_tooltip(
     primary: bool,
     failure: Option<&str>,
     row_state: &WorktreeRowState,
-) -> crate::interaction::TipBody<'static> {
+) -> String {
     let news = worktree_news(row_state);
     let mut tooltip = if failure.is_some() {
         worktree.unavailable_tooltip()
@@ -5499,7 +5547,7 @@ pub(super) fn worktree_tooltip(
         tooltip.push('\n');
         tooltip.push_str(&line);
     }
-    deletion_tooltip(&tooltip, worktree.deletion.as_ref())
+    tooltip
 }
 
 /// What a worktree's own state contributes to an indicator, as inputs rather
@@ -5654,9 +5702,12 @@ pub(super) fn worktree_view(
     } else {
         chrome.description.to_string()
     };
-    let action = crate::interaction::tooltip_described(
+    let action = row_tooltip(
         action,
         worktree_tooltip(worktree, primary, failure, &row_state),
+        row_state.last_active,
+        false,
+        deletion,
         description,
     );
     let controls = failed_deletion_controls(

@@ -1,6 +1,6 @@
-//! What a chat was last asked and what it last said, in a line each, for a
-//! list of agents that opens none of them. This version draws no such list; the
-//! daemon still answers for a window from before its Agents page was removed.
+//! What a chat was last asked and what it last said, in a line each, and when,
+//! without opening it. This version's window reads only the times; the daemon
+//! still gives the words to one from before its Agents page was removed.
 //!
 //! The words are the conversation's, so they are as private as it is: they
 //! are bounded where they are made, saved only beside the daemon's other
@@ -72,6 +72,11 @@ pub struct Reply {
 }
 
 impl Latest {
+    /// When the chat was last known to work, unless it still does.
+    pub fn active_at(&self) -> Option<u64> {
+        self.finished_at.or(self.started_at)
+    }
+
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
