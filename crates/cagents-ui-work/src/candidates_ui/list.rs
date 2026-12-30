@@ -850,7 +850,7 @@ impl<'a> View<'a> {
 
         let mut about = Vec::with_capacity(6);
         if row.fold.is_some()
-            && state.several_projects
+            && state.listing.names_projects
             && state.facts.avatars.contains_key(&row.card.project)
         {
             about.push(tooltip(
@@ -1129,6 +1129,14 @@ impl<'a> View<'a> {
         Some((became.label()?.into(), class))
     }
 
+    /// A row under a fold has no project heading. Without a picture, its
+    /// second line names the project, which the accessible name reads too.
+    fn project_in_words(&self, row: &Row) -> bool {
+        row.fold.is_some()
+            && self.state.listing.names_projects
+            && !self.state.facts.avatars.contains_key(&row.card.project)
+    }
+
     /// What a row says beneath its title: what the work is about, and beside
     /// that the one thing that most stands in its way, which is an agent there
     /// that waits for the person, what became of problems sent back to its
@@ -1148,10 +1156,7 @@ impl<'a> View<'a> {
         let state = self.state;
         let row = entry.row;
         let mut lead = Vec::new();
-        if row.fold.is_some()
-            && state.several_projects
-            && !state.facts.avatars.contains_key(&row.card.project)
-        {
+        if self.project_in_words(row) {
             lead.push(state.facts.project_name(&row.card.project).into_owned());
         }
         if row.namesake
@@ -1435,7 +1440,7 @@ impl<'a> View<'a> {
             )),
             None => name.push("local".to_owned()),
         }
-        if state.several_projects {
+        if state.listing.names_projects && !self.project_in_words(row) {
             name.push(state.facts.project_name(&row.card.project).into_owned());
         }
         // What keeps the agent from going on is among the words.
