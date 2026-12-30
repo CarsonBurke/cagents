@@ -2522,10 +2522,7 @@ fn finish_exited_attachment(
             if record.handle().lost_helper() {
                 Ending::Lost
             } else if record.handle().provider_parked()
-                || (followed
-                    && source.terminal.is_none()
-                    && record.paired_terminal.is_none()
-                    && super::resumes_ended(&record.handle()))
+                || (followed && super::resumes_ended(&record.handle()))
             {
                 Ending::Reopening
             } else {
@@ -4269,6 +4266,8 @@ fn remove_closed_resident(
             );
         }
         if ending == Ending::Reopening {
+            // Keep the exact pair together for a retry. Its worker is closed
+            // with a receipt above and retired with this record on adoption.
             state.chats[&source.id].stream().retired_for_resume = true;
             return Ok(());
         }

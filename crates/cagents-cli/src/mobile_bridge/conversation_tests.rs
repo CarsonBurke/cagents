@@ -191,6 +191,7 @@ fn start_scripted(
                 .map_err(|error| Failure::DaemonLost(error.to_string()))?;
             Ok(Opening {
                 session,
+                resume_note: None,
                 notice,
                 stream,
                 protocol: PROTOCOL_VERSION,
@@ -206,7 +207,7 @@ fn start_scripted(
 /// How the daemon answers one more time the watch opens the conversation:
 /// which it is asked for and whether to resume it, and what comes of it.
 type Reopening = (
-    (TerminalId, bool),
+    (TerminalId, OpenFor<'static>),
     Result<(chat::Session, UnixStream), api::Error>,
 );
 
@@ -250,7 +251,7 @@ fn follow_reading(
     daemon.set_read_timeout(Some(WAIT)).unwrap();
     let mut daemon = Daemon(daemon);
     let (outbox, lines) = Outbox::new();
-    let first: Reopening = ((session.id, false), Ok((session.clone(), bridge)));
+    let first: Reopening = ((session.id, OpenFor::Read), Ok((session.clone(), bridge)));
     let mut openings = std::iter::once(first).chain(reopenings);
     let watch = Watch::start(
         1,
@@ -266,6 +267,7 @@ fn follow_reading(
                 .map_err(|error| Failure::DaemonLost(error.to_string()))?;
             Ok(Opening {
                 session,
+                resume_note: None,
                 notice: None,
                 stream,
                 protocol: PROTOCOL_VERSION,
@@ -344,7 +346,10 @@ fn a_message_to_a_paused_conversation_resumes_it_and_goes_to_what_took_its_place
     let (watch, mut daemon, lines, shown) = follow(
         &paused,
         parked(),
-        vec![((paused.id, true), Ok((successor.clone(), bridge)))],
+        vec![(
+            (paused.id, OpenFor::ResumeParked),
+            Ok((successor.clone(), bridge)),
+        )],
     );
     assert!(!shown.state.exited && shown.state.ready);
     assert_eq!(shown.state.activity, api::Activity::Idle);
@@ -393,12 +398,16 @@ fn ended() -> chat::Snapshot {
 #[test]
 fn a_message_starts_an_ended_agent_again_for_a_phone_that_may_start_work() {
     let gone = session();
-    let successor = session();
+    let mut successor = session();
+    successor.launch.session_id = ended().session_id;
     let (bridge, mut resumed) = link();
     let (watch, _daemon, lines, shown) = follow_from(
         &gone,
         ended(),
-        vec![((gone.id, true), Ok((successor.clone(), bridge)))],
+        vec![(
+            (gone.id, OpenFor::Restart("resumable")),
+            Ok((successor.clone(), bridge)),
+        )],
         Start {
             starts_work: true,
             ..Start::default()
@@ -407,7 +416,13 @@ fn a_message_starts_an_ended_agent_again_for_a_phone_that_may_start_work() {
     assert!(!shown.state.exited && shown.state.ready);
     let key = uuid::Uuid::new_v4();
     assert!(watch.send(message(2, "Go on", key)));
-    resumed.attach(&successor, chat::Snapshot::default());
+    resumed.attach(
+        &successor,
+        chat::Snapshot {
+            session_id: ended().session_id,
+            ..Default::default()
+        },
+    );
     let sent = resumed.receive();
     assert!(
         matches!(
@@ -422,20 +437,97 @@ fn a_message_starts_an_ended_agent_again_for_a_phone_that_may_start_work() {
     answer(&lines, 2).unwrap();
 }
 
+#[test]
+fn an_ended_chat_keeps_the_reason_for_a_failed_start_until_a_retry_succeeds() {
+    let gone = session();
+    let mut successor = session();
+    successor.launch.session_id = ended().session_id;
+    let (bridge, mut resumed) = link();
+    let start = (gone.id, OpenFor::Restart("resumable"));
+    let reason = api_error(
+        api::ErrorCode::NotAllowed,
+        "Claude is signed out of this account.",
+    );
+    let (watch, _daemon, lines, _) = follow_from(
+        &gone,
+        ended(),
+        vec![
+            (start, Err(reason.clone())),
+            (start, Ok((successor.clone(), bridge))),
+        ],
+        Start {
+            starts_work: true,
+            ..Start::default()
+        },
+    );
+    let key = uuid::Uuid::new_v4();
+    assert!(watch.send(message(2, "Try again", key)));
+    let failed = change(&lines);
+    assert_eq!(failed.state.error.as_ref(), Some(&reason.message));
+    assert!(failed.state.ready && !failed.state.exited);
+    assert_eq!(answer(&lines, 2).unwrap_err(), reason);
+
+    assert!(watch.send(message(3, "Try again", key)));
+    resumed.attach(
+        &successor,
+        chat::Snapshot {
+            session_id: ended().session_id,
+            ready: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(change(&lines).state.error, None);
+    let sent = resumed.receive();
+    assert!(matches!(
+        &sent.request,
+        ClientRequest::ChatDeliver { chat_id, delivery, .. } if *chat_id == successor.id && *delivery == key
+    ));
+    resumed.respond(&sent, ServerResponse::Accepted);
+    answer(&lines, 3).unwrap();
+}
+
 /// No opening is offered, so asking the daemon to resume it would fail here.
 #[test]
 fn a_phone_that_may_not_start_work_is_told_so_when_it_writes_to_an_ended_agent() {
     let gone = session();
-    let (watch, mut daemon, lines, shown) = follow(&gone, ended(), Vec::new());
+    let mut snapshot = ended();
+    snapshot.capabilities.model_selection = true;
+    snapshot.capabilities.permission_modes = vec!["plan".into()];
+    snapshot.capabilities.fast_mode = true;
+    snapshot.capabilities.compact = true;
+    snapshot.models = vec![chat::Model {
+        id: "opus".into(),
+        label: "Opus".into(),
+        reasoning: Vec::new(),
+    }];
+    let (watch, mut daemon, lines, shown) = follow(&gone, snapshot, Vec::new());
     assert!(!shown.state.exited && shown.state.ready);
     assert!(watch.send(message(2, "Go on", uuid::Uuid::new_v4())));
     let refused = answer(&lines, 2).unwrap_err();
     assert_eq!(refused.code, api::ErrorCode::NotAllowed);
     assert!(refused.message.contains("start work"), "{refused:?}");
 
+    for (id, command) in (3..).zip([
+        chat::Command::SetModel {
+            model: "opus".into(),
+            reasoning: None,
+        },
+        chat::Command::SetPermissionMode {
+            mode: "plan".into(),
+        },
+        chat::Command::SetFastMode { enabled: true },
+        chat::Command::Compact,
+    ]) {
+        assert!(watch.send(Command::Chat {
+            id,
+            command,
+            key: None
+        }));
+        assert_eq!(answer(&lines, id).unwrap_err(), refused);
+    }
     // It goes on following the conversation, and the daemon was sent nothing.
     assert!(watch.send(Command::Chat {
-        id: 3,
+        id: 7,
         command: chat::Command::Interrupt,
         key: None,
     }));
@@ -462,8 +554,8 @@ fn a_chat_whose_agent_ends_stays_followed_only_while_a_message_starts_it_again()
         &live,
         chat::Snapshot::default(),
         vec![
-            ((live.id, false), Ok((live.clone(), still))),
-            ((live.id, false), over),
+            ((live.id, OpenFor::Read), Ok((live.clone(), still))),
+            ((live.id, OpenFor::Read), over),
         ],
         Start::default(),
     );
@@ -498,23 +590,43 @@ fn a_chat_whose_agent_ends_stays_followed_only_while_a_message_starts_it_again()
 #[test]
 fn a_message_does_not_go_to_another_conversation_that_took_the_chats_place() {
     let gone = session();
-    let mut other = session();
-    other.launch.session_id = Some("another".into());
-    let (bridge, _resumed) = link();
-    let (watch, _daemon, lines, _) = follow_from(
-        &gone,
-        ended(),
-        vec![((gone.id, true), Ok((other, bridge)))],
-        Start {
-            starts_work: true,
-            ..Start::default()
-        },
-    );
-    assert!(watch.send(message(2, "Go on", uuid::Uuid::new_v4())));
-    assert_eq!(
-        answer(&lines, 2).unwrap_err().code,
-        api::ErrorCode::NotWatchable
-    );
+    for id in [None, Some("another".into()), ended().session_id] {
+        let mut other = session();
+        other.launch.session_id = id;
+        let (bridge, mut resumed) = link();
+        let (watch, _daemon, lines, _) = follow_from(
+            &gone,
+            ended(),
+            vec![(
+                (gone.id, OpenFor::Restart("resumable")),
+                Ok((other.clone(), bridge)),
+            )],
+            Start {
+                starts_work: true,
+                ..Start::default()
+            },
+        );
+        assert!(watch.send(message(2, "Go on", uuid::Uuid::new_v4())));
+        if other.launch.session_id == ended().session_id {
+            // The descriptor matched but the provider has moved on.
+            resumed.attach(
+                &other,
+                chat::Snapshot {
+                    session_id: Some("another".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            answer(&lines, 2).unwrap_err().code,
+            api::ErrorCode::NotWatchable
+        );
+        assert!(
+            read_frame::<ClientEnvelope>(&mut resumed.0)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[test]
@@ -527,7 +639,7 @@ fn a_message_that_cannot_resume_a_paused_conversation_is_refused_with_the_daemon
     let (watch, mut daemon, lines, _) = follow(
         &paused,
         parked(),
-        vec![((paused.id, true), Err(reason.clone()))],
+        vec![((paused.id, OpenFor::ResumeParked), Err(reason.clone()))],
     );
     assert!(watch.send(message(2, "Go on", uuid::Uuid::new_v4())));
     assert_eq!(answer(&lines, 2).unwrap_err(), reason);
@@ -559,7 +671,10 @@ fn messages_the_provider_paused_before_taking_are_each_delivered_once_more_in_or
     let (watch, mut daemon, lines, _) = follow(
         &paused,
         chat::Snapshot::default(),
-        vec![((paused.id, true), Ok((successor.clone(), bridge)))],
+        vec![(
+            (paused.id, OpenFor::ResumeParked),
+            Ok((successor.clone(), bridge)),
+        )],
     );
     let keys = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
     assert!(watch.send(message(2, "First", keys[0])));
@@ -606,7 +721,7 @@ fn a_paused_conversation_resumed_elsewhere_under_its_own_identity_stays_followed
     let (watch, mut daemon, lines, _) = follow(
         &paused,
         parked(),
-        vec![((paused.id, false), Ok((paused.clone(), bridge)))],
+        vec![((paused.id, OpenFor::Read), Ok((paused.clone(), bridge)))],
     );
     daemon.notify(ServerMessage::MobileChanged {
         topic: MobileWatch::Conversation(paused.id),
@@ -1091,6 +1206,9 @@ fn a_chat_left_in_the_inventory_for_cleanup_does_not_override_the_phone_lookup()
         .unwrap();
     });
     let mut control = ControlClient::from_stream(stream).unwrap();
+    // An older peer can look up a chat and wake it from idle, but must
+    // receive no request to start an ended agent.
+    assert_eq!(control.restart_hosted_chat(id, "resumable").unwrap(), None);
     assert_eq!(hosted(&mut control, id).unwrap(), None);
     server.join().unwrap();
 }
@@ -1333,6 +1451,7 @@ fn own_watch(
                 .map_err(|error| Failure::DaemonLost(error.to_string()))?;
             Ok(Opening {
                 session,
+                resume_note: None,
                 notice: None,
                 stream,
                 protocol: PROTOCOL_VERSION,

@@ -1135,6 +1135,65 @@ mod tests {
             std::fs::read_to_string(path.parent().unwrap().join("prompts")).unwrap(),
             "prompt\nprompt\n",
         );
+
+        // The next time this ordinary pane stops, a failed phone start leaves
+        // its watch in place. A window can then resume it without leaving the
+        // stopped record behind.
+        send(successor, "EXIT_NOW").unwrap();
+        agent_execution::tests::eventually(
+            || replacement.is_completed(),
+            "the ordinary pane's agent never ended",
+        );
+        let ended = host.lock().unwrap().chats[&successor].current_session();
+        let phone = 21;
+        let _watcher = host.lock().unwrap().register_client(phone);
+        crate::host::chat::process(
+            &host,
+            phone,
+            ClientRequest::ChatAttach {
+                session: ended.clone(),
+            },
+        )
+        .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(
+                phone,
+                crate::terminal_ipc::MobileWatch::Conversation(successor),
+            )
+            .unwrap();
+        let refusal = path.parent().unwrap().join("refuse-start-once");
+        std::fs::write(&refusal, "").unwrap();
+        assert!(
+            agent_execution::resume_ended(
+                &host,
+                successor,
+                ended.launch.session_id.as_deref().unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            !refusal.exists(),
+            "the start must have reached the provider"
+        );
+        assert!(host.watchers().mobile_follows(successor));
+        let ServerResponse::ChatResumePrepared { session } =
+            call(ClientRequest::ChatPrepareResume { source: ended }).unwrap()
+        else {
+            panic!("the window could not prepare the stopped chat");
+        };
+        let ServerResponse::ChatAttached { session, .. } = call(ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        })
+        .unwrap() else {
+            panic!("the window could not reopen the stopped chat");
+        };
+        assert_ne!(session.id, successor);
+        assert!(!host.lock().unwrap().chats.contains_key(&successor));
+        assert!(!host.watchers().mobile_follows(successor));
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
@@ -3230,10 +3289,28 @@ mod tests {
             "listing and opening a chat must not start its agent"
         );
 
+        // A stale view of a parked chat cannot authorize a fresh start.
+        assert!(matches!(
+            control.hosted_chat(source.id, true),
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::NotAdmitted,
+                ..
+            })
+        ));
+        assert!(matches!(
+            control.restart_hosted_chat(source.id, "unrelated"),
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::NotAdmitted,
+                ..
+            })
+        ));
+
         // The first replacement exits before confirming the conversation.
         // The watch still names the original chat and can send again.
         std::fs::write(path.parent().unwrap().join("refuse-start-once"), "").unwrap();
-        let refusal = control.hosted_chat(source.id, true).unwrap_err();
+        let refusal = control
+            .restart_hosted_chat(source.id, &conversation)
+            .unwrap_err();
         assert!(
             matches!(
                 refusal,
@@ -3250,7 +3327,11 @@ mod tests {
             control.hosted_chat(source.id, false).unwrap().unwrap().id,
             source.id
         );
-        let resumed = control.hosted_chat(source.id, true).unwrap().unwrap();
+        let resumed = control
+            .restart_hosted_chat(source.id, &conversation)
+            .unwrap()
+            .unwrap()
+            .session;
         assert_ne!(resumed.id, source.id);
         assert!(!host.lock().unwrap().chats.contains_key(&source.id));
         assert!(!host.watchers().mobile_follows(source.id));

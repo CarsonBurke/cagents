@@ -489,8 +489,13 @@ list under another id with the same `lineage`; the watch keeps following it.
 A conversation whose provider ended is served the same way while a pane on the
 computer shows it and it can be resumed: it stays in the session list, without
 `exited`.
-A phone that may not start work can read it, and what would resume it is
-refused with `not_allowed`.
+Reading it starts nothing. Sending, compacting and changing the model, fast
+mode or permission mode can restart the agent. A phone that may not start work
+can read it, and what would restart it is refused with `not_allowed`.
+If a start fails while the phone follows the chat, the watch keeps the reason
+in `state.error` with the unsent draft. A successful restart clears that reason.
+If restarting moved queued messages to the computer's draft, a system message
+in the watch says so.
 
 A change that the computer was still making when its watch ended, such as when
 the conversation was unwatched or watched again, is answered with

@@ -219,6 +219,33 @@ fn an_expired_login_says_where_to_sign_in_without_terminal_commands() {
 }
 
 #[test]
+fn a_resume_notice_stays_at_the_handoff_and_is_sent_only_once() {
+    let mut mirror = Mirror::new(Provider::Codex, place(), false);
+    let mut held = snapshot(vec![text("earlier", "Previous reply")]);
+    let mut earlier = snapshot(vec![text("older", "First reply")]);
+    earlier.has_later = true;
+    mirror.update("chat", &earlier, true).unwrap();
+    let reason = "Queued messages moved to the draft on the computer.";
+    mirror.resumed(Some(reason.into()));
+    assert!(mirror.update("chat", &earlier, false).is_none());
+    let notice = mirror.update("chat", &held, false).unwrap();
+    assert_eq!(notice.order.unwrap(), ["earlier", "cagents:resume-note"]);
+    assert!(matches!(
+        &notice.items[1..],
+        [api::Item { role: api::Role::System, body: api::ItemBody::Text { text, .. }, .. }] if text == reason
+    ));
+    assert!(mirror.update("chat", &held, false).is_none());
+    held.items.push(Arc::new(text("later", "Next reply")));
+    let next = mirror.update("chat", &held, false).unwrap();
+    assert_eq!(
+        next.order.unwrap(),
+        ["earlier", "cagents:resume-note", "later"]
+    );
+    assert_eq!(next.items.len(), 1);
+    assert_eq!(next.items[0].id, "later");
+}
+
+#[test]
 fn a_claude_failure_reads_the_same_in_its_item_and_the_error() {
     use cagents::agent::Provider;
     let shown = |code: &str, words: &str| {

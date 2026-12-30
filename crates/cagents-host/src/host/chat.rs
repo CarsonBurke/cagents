@@ -195,6 +195,8 @@ impl Availability {
 pub(super) fn resumes_ended(handle: &Handle) -> bool {
     handle.is_completed()
         && !handle.is_read_only_history()
+        && !handle.is_close_only()
+        && !handle.lost_helper()
         && handle.confirmed_session_id().is_some()
 }
 

@@ -187,12 +187,21 @@ impl Current {
     }
 }
 
-/// Connects to the daemon and finds the conversation, resumed first where the
-/// flag says so.
-type Open = dyn FnMut(TerminalId, bool) -> Result<Opening, Failure> + Send;
+/// Only a phone allowed to start work can ask for an ended agent to restart.
+/// Waking an idle provider is a separate request, even when the phone's last
+/// view of that provider is out of date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenFor<'a> {
+    Read,
+    ResumeParked,
+    Restart(&'a str),
+}
+
+type Open = dyn FnMut(TerminalId, OpenFor<'_>) -> Result<Opening, Failure> + Send;
 
 struct Opening {
     session: chat::Session,
+    resume_note: Option<String>,
     notice: Option<uuid::Uuid>,
     stream: UnixStream,
     /// The protocol the daemon speaks on it.
@@ -222,7 +231,7 @@ impl Watch {
             outbox,
             detail,
             from,
-            move |stop, chat_id, resume| {
+            move |stop, chat_id, purpose| {
                 let mut control = ControlClient::connect_observing_socket(&socket, |stream| {
                     stop.register(stream)
                 })
@@ -232,10 +241,18 @@ impl Watch {
                         "The computer's cagents background service was replaced.".into(),
                     ));
                 }
-                let session = if resume {
-                    control.hosted_chat(chat_id, true).map_err(daemon_lost)?
-                } else {
-                    hosted(&mut control, chat_id).map_err(daemon_lost)?
+                let (session, resume_note) = match purpose {
+                    OpenFor::Read => hosted(&mut control, chat_id)
+                        .map_err(daemon_lost)?
+                        .map(|session| (session, None)),
+                    OpenFor::ResumeParked => control
+                        .hosted_chat(chat_id, true)
+                        .map_err(daemon_lost)?
+                        .map(|session| (session, None)),
+                    OpenFor::Restart(conversation) => control
+                        .restart_hosted_chat(chat_id, conversation)
+                        .map_err(daemon_lost)?
+                        .map(|reply| (reply.session, reply.note)),
                 }
                 .ok_or_else(|| {
                     Failure::Refused(api_error(
@@ -255,6 +272,7 @@ impl Watch {
                 let (stream, proof, next_request_id) = control.into_unsubscribed_stream();
                 Ok(Opening {
                     session,
+                    resume_note,
                     notice,
                     stream,
                     protocol,
@@ -273,7 +291,7 @@ impl Watch {
         outbox: Outbox,
         detail: Arc<details::Shared>,
         from: Start,
-        mut open: impl FnMut(&WatchSocket, TerminalId, bool) -> Result<Opening, Failure>
+        mut open: impl FnMut(&WatchSocket, TerminalId, OpenFor<'_>) -> Result<Opening, Failure>
         + Send
         + 'static,
         ended: impl FnOnce(TerminalId, Option<String>) + Send + 'static,
@@ -292,13 +310,14 @@ impl Watch {
                     Box::new(move |chat_id, resume| open(&opening, chat_id, resume));
                 let Opening {
                     session,
+                    resume_note: _,
                     notice,
                     stream,
                     protocol,
                     proof,
                     next_request_id,
                     own_window,
-                } = match open(chat_id, false) {
+                } = match open(chat_id, OpenFor::Read) {
                     Ok(opening) => opening,
                     Err(failure) => {
                         let failure = if speaking.active() {
@@ -772,7 +791,19 @@ impl Connection {
     ///
     /// What the previous connection was asked is left for [`Self::ask_again`].
     fn reopen(&mut self, followed: &mut Followed, resume: bool) -> Result<(), api::Error> {
-        let attached = (self.open)(self.chat_id, resume)
+        let purpose = if !resume {
+            OpenFor::Read
+        } else if self.starts_work
+            && followed.snapshot.exited
+            && !followed.snapshot.provider_parked
+            && let Some(conversation) = followed.snapshot.session_id.as_deref()
+        {
+            OpenFor::Restart(conversation)
+        } else {
+            OpenFor::ResumeParked
+        };
+        let restarting = matches!(purpose, OpenFor::Restart(_));
+        let attached = (self.open)(self.chat_id, purpose)
             .map_err(|failure| match failure {
                 Failure::Refused(error) => error,
                 Failure::DaemonLost(message) => api_error(api::ErrorCode::Unavailable, &message),
@@ -780,19 +811,20 @@ impl Connection {
             .and_then(|opening| {
                 // What took its place can run another conversation, which
                 // what is written here isn't meant for.
-                let (held, found) = (
-                    &followed.snapshot.session_id,
-                    &opening.session.launch.session_id,
-                );
-                if opening.session.id != self.chat_id
-                    && held.is_some()
-                    && found.is_some()
-                    && held != found
-                {
-                    return Err(api_error(
+                let held = followed.snapshot.session_id.as_ref();
+                let moved = opening.session.id != self.chat_id;
+                let wrong_conversation = || {
+                    api_error(
                         api::ErrorCode::NotWatchable,
                         "This chat's agent now runs another conversation.",
-                    ));
+                    )
+                };
+                if opening.session.launch.provider != followed.mirror.provider
+                    || ((moved || restarting)
+                        && held.is_some()
+                        && held != opening.session.launch.session_id.as_ref())
+                {
+                    return Err(wrong_conversation());
                 }
                 let previous = (
                     std::mem::replace(&mut self.stream, opening.stream),
@@ -803,12 +835,19 @@ impl Connection {
                 let attached = self
                     .attach(opening.session, Some(&followed.snapshot))
                     .and_then(|snapshot| {
+                        if held.is_some()
+                            && (moved || restarting || snapshot.session_id.is_some())
+                            && held != snapshot.session_id.as_ref()
+                        {
+                            return Err(wrong_conversation());
+                        }
                         self.read_frames().map_err(|error| unavailable(&error))?;
                         Ok(snapshot)
                     });
                 match attached {
                     Ok(snapshot) => {
                         let _ = previous.0.shutdown(Shutdown::Both);
+                        followed.mirror.resumed(opening.resume_note);
                         Ok(snapshot)
                     }
                     Err(error) => {
@@ -827,6 +866,12 @@ impl Connection {
                 Ok(())
             }
             Err(error) => {
+                if restarting && error.code != api::ErrorCode::NotWatchable {
+                    // The app also shows the refusal briefly. Keep it beside
+                    // the conversation and draft until the next start.
+                    followed.mirror.resume_failure = Some(error.message.clone());
+                    self.publish(followed, None);
+                }
                 // Stopped meanwhile, which only reached the other connection.
                 if self.socket.register(&self.stream).is_err() {
                     let _ = self.stream.shutdown(Shutdown::Both);
@@ -841,7 +886,7 @@ impl Connection {
     /// read, as the first can come before the daemon has noted the end. One
     /// that can't be asked about stays as it is: a message to it asks again.
     fn goes_on(&mut self) -> bool {
-        let found = (self.open)(self.chat_id, false);
+        let found = (self.open)(self.chat_id, OpenFor::Read);
         // The connection just opened took the place of the one in use.
         if self.socket.register(&self.stream).is_err() {
             let _ = self.stream.shutdown(Shutdown::Both);
