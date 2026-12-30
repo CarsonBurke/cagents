@@ -2071,6 +2071,7 @@ mod tests {
             terminal: false,
             state: RowState::Working,
             owner,
+            rest: None,
         }
     }
 

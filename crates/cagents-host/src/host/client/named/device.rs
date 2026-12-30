@@ -261,15 +261,38 @@ pub(super) fn sessions(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::device_trust::Sessions;
+    let answer = sessions_answer(host, client_id, payload::<Sessions>(frame)?)?;
+    reply::<Sessions>(frame, proof, answer, Vec::new())
+}
+
+/// [`sessions`] with what waking each costs.
+pub(super) fn sessions_v2(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::device_trust::{SessionsReplyV2, SessionsV2};
+    let SessionsV2(request) = payload(frame)?;
+    let answer = sessions_answer(host, client_id, request)?;
+    let answer = SessionsReplyV2::of(answer, crate::host::agent_execution::now());
+    reply::<SessionsV2>(frame, proof, answer, Vec::new())
+}
+
+fn sessions_answer(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: crate::device_trust::Sessions,
+) -> Result<crate::device_trust::SessionsReply, ProtocolError> {
     use crate::device_trust::{Sessions, SessionsReply};
     // Each kind is admitted by itself.
-    let answer = match payload::<Sessions>(frame)? {
+    Ok(match request {
         Sessions::Watch(watch) => SessionsReply::News(relay_watch(host, client_id, watch)?),
         Sessions::Elsewhere { authority } => {
             SessionsReply::Elsewhere(elsewhere(host, client_id, authority)?)
         }
-    };
-    reply::<Sessions>(frame, proof, answer, Vec::new())
+    })
 }
 
 /// Waits, as [`relay`]'s watch does, for mail and changes to the sessions

@@ -4138,8 +4138,15 @@ impl ControlClient {
         request: crate::device_trust::RelayWatch,
         deadline: Instant,
     ) -> Result<Option<crate::device_trust::RelayNews>, ControlError> {
-        use crate::device_trust::{Sessions, SessionsReply};
-        match self.request_named_until(Sessions::Watch(request), deadline)? {
+        use crate::device_trust::{Sessions, SessionsReply, SessionsV2};
+        let request = Sessions::Watch(request);
+        let reply = if self.supports(SessionsV2::CAPABILITY) {
+            self.request_named_until(SessionsV2(request), deadline)?
+                .map(|reply| reply.into_reply(crate::chat::now_ms().unwrap_or_default()))
+        } else {
+            self.request_named_until(request, deadline)?
+        };
+        match reply {
             Some(SessionsReply::News(news)) => Ok(Some(news)),
             Some(SessionsReply::Elsewhere(_)) => Err(ControlError::UnexpectedMessage {
                 expected: "a device's mail and sessions",

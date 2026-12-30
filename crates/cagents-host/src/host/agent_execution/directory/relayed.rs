@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     agent_execution::HostedSession,
-    device_trust::{DirectoryRow, RelayDirectory, RowOwner, RowState},
+    device_trust::{DirectoryRow, RelayDirectory, RowOwner, RowRest, RowState},
 };
 
 /// What `peer`, a linked computer, is told of the live sessions here: those
@@ -21,7 +21,8 @@ pub(in crate::host::agent_execution) fn relayed(
         &Authority::default(),
         Wanted::Scope(Scope::All),
         false,
-        false,
+        // How long a cache lasts is learned for each account.
+        true,
     )?;
     leave_out_prompt_answerers(host, &mut listing.sessions)?;
     let standings: HashMap<TerminalId, Standing> = standings(host).into_iter().collect();
@@ -53,6 +54,15 @@ pub(in crate::host::agent_execution) fn relayed(
 /// computer's sessions have here to the ones they have there.
 fn row(member: Member, name: Option<String>, theirs: &BTreeMap<Lineage, Lineage>) -> DirectoryRow {
     let state = member.shown().map_or(RowState::Unknown, RowState::from);
+    // At work its cache holds, and its times change all the while: the list
+    // would too.
+    let working = matches!(
+        state,
+        RowState::Working | RowState::Starting | RowState::Stopping
+    );
+    let rest = (!working)
+        .then(|| RowRest::of(member.active_at, member.context, member.cache))
+        .flatten();
     let entry = member.session;
     let owner = match entry
         .delegation
@@ -83,6 +93,7 @@ fn row(member: Member, name: Option<String>, theirs: &BTreeMap<Lineage, Lineage>
         terminal: entry.surface == Surface::Terminal,
         state,
         owner,
+        rest,
     }
 }
 
@@ -171,5 +182,36 @@ mod tests {
             assert!(!said.contains(&another.to_string()), "{said}");
             assert!(!said.contains("/private"), "{said}");
         }
+    }
+
+    /// What waking a session costs is told once it rests. While it works its
+    /// times change with every request, and each change would send the list
+    /// again.
+    #[test]
+    fn a_row_tells_what_waking_costs_once_the_session_rests() {
+        use crate::agent_execution::directory::{ContextUsage, PromptCache, TtlBasis};
+        let mut member = member(None);
+        member.active_at = Some(5);
+        member.context = Some(ContextUsage {
+            tokens: 90_000,
+            budget: Some(200_000),
+        });
+        member.cache = Some(PromptCache {
+            requested_at: 4,
+            ttl_ms: 3,
+            basis: TtlBasis::Observed,
+            context_tokens: 90_000,
+        });
+        let told = |member: &Member| row(member.clone(), None, &BTreeMap::new()).rest;
+        assert_eq!(told(&member), None);
+
+        member.session.state = ActivityState::Idle;
+        let rest = told(&member).unwrap();
+        assert_eq!(rest.active_at, member.active_at);
+        assert_eq!(rest.context(), member.context);
+        assert_eq!(rest.cache(), member.cache);
+
+        (member.active_at, member.context, member.cache) = (None, None, None);
+        assert_eq!(told(&member), None);
     }
 }

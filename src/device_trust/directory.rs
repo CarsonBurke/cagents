@@ -19,7 +19,10 @@ use crate::{
         ActivityState,
         standing::{Failure, Standing},
     },
-    agent_execution::{Authority, Lineage, directory::Shown},
+    agent_execution::{
+        Authority, Lineage,
+        directory::{ContextUsage, PromptCache, Shown, TtlBasis},
+    },
     model::{AgentId, RunId, TerminalId},
 };
 
@@ -27,7 +30,8 @@ use crate::{
 pub const MAX_ROWS: usize = 512;
 /// The most text the rows of one device carry between them, in bytes.
 pub const MAX_TEXT_BYTES: usize = 512 * 1024;
-/// The most a row takes encoded beside its text: its IDs, tags and lengths.
+/// The most a row takes encoded beside its text: its IDs, tags, lengths
+/// and [`RowRest`].
 const ROW_BYTES: usize = 256;
 /// The most one device's list takes encoded.
 pub const MAX_DIRECTORY_BYTES: usize = MAX_TEXT_BYTES + (MAX_ROWS + 1) * ROW_BYTES;
@@ -59,6 +63,159 @@ pub enum Sessions {
 pub enum SessionsReply {
     News(RelayNews),
     Elsewhere(Vec<DeviceSessions>),
+}
+
+/// [`Sessions`] through the `device.sessions.v2` capability, whose answer
+/// tells what waking each session costs too. A daemon that offers it offers
+/// `device.sessions.v1` as well.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionsV2(pub Sessions);
+
+/// Answers a [`SessionsV2`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionsReplyV2 {
+    reply: SessionsReply,
+    /// The answering computer's clock, in Unix milliseconds, which the times
+    /// in `rests` are by.
+    now: u64,
+    /// [`DirectoryRow::rest`] of each row in `reply`, in their order.
+    rests: Vec<Option<RowRest>>,
+}
+
+impl SessionsReplyV2 {
+    pub fn of(reply: SessionsReply, now: u64) -> Self {
+        let rests = match &reply {
+            SessionsReply::News(news) => news
+                .directory
+                .iter()
+                .flat_map(|directory| &directory.rows)
+                .map(|row| row.rest)
+                .collect(),
+            SessionsReply::Elsewhere(devices) => devices
+                .iter()
+                .flat_map(|device| &device.rows)
+                .map(|row| row.row.rest)
+                .collect(),
+        };
+        Self { reply, now, rests }
+    }
+
+    /// The reply with what it tells of each row in it. What a device tells is
+    /// turned to this computer's clock, which reads `here`, since the two may
+    /// differ; its own daemon already did so for the rest.
+    pub fn into_reply(self, here: u64) -> SessionsReply {
+        let Self {
+            mut reply,
+            now,
+            rests,
+        } = self;
+        let mut rests = rests.into_iter();
+        match &mut reply {
+            SessionsReply::News(news) => {
+                for row in news.directory.iter_mut().flat_map(|list| &mut list.rows) {
+                    row.rest = rests.next().flatten().map(|rest| rest.by_clock(now, here));
+                }
+            }
+            SessionsReply::Elsewhere(devices) => {
+                for row in devices.iter_mut().flat_map(|device| &mut device.rows) {
+                    row.row.rest = rests.next().flatten();
+                }
+            }
+        }
+        reply
+    }
+}
+
+/// What tells how much waking a session that does nothing costs. Its layout
+/// is the relay's own, as [`DirectoryRow`]'s is, and frozen for
+/// `device.sessions.v2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowRest {
+    /// Unix milliseconds of its last observed activity.
+    pub active_at: Option<u64>,
+    pub context: Option<RowContext>,
+    pub cache: Option<RowCache>,
+}
+
+/// See [`ContextUsage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowContext {
+    pub tokens: u64,
+    pub budget: Option<u64>,
+}
+
+/// See [`PromptCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowCache {
+    pub requested_at: u64,
+    pub ttl_ms: u64,
+    pub basis: RowCacheBasis,
+    pub context_tokens: u64,
+}
+
+/// See [`TtlBasis`]. A guess is the reader's to make, so none is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RowCacheBasis {
+    Assumed,
+    Observed,
+    Reported,
+}
+
+impl RowRest {
+    /// None where nothing is known.
+    pub fn of(
+        active_at: Option<u64>,
+        context: Option<ContextUsage>,
+        cache: Option<PromptCache>,
+    ) -> Option<Self> {
+        let rest = Self {
+            active_at,
+            context: context.map(|ContextUsage { tokens, budget }| RowContext { tokens, budget }),
+            cache: cache.and_then(|cache| {
+                Some(RowCache {
+                    requested_at: cache.requested_at,
+                    ttl_ms: cache.ttl_ms,
+                    basis: match cache.basis {
+                        TtlBasis::Assumed => RowCacheBasis::Assumed,
+                        TtlBasis::Observed => RowCacheBasis::Observed,
+                        TtlBasis::Reported => RowCacheBasis::Reported,
+                        TtlBasis::Guessed => return None,
+                    },
+                    context_tokens: cache.context_tokens,
+                })
+            }),
+        };
+        (rest.active_at.is_some() || rest.context.is_some() || rest.cache.is_some()).then_some(rest)
+    }
+
+    pub fn context(&self) -> Option<ContextUsage> {
+        self.context
+            .map(|RowContext { tokens, budget }| ContextUsage { tokens, budget })
+    }
+
+    pub fn cache(&self) -> Option<PromptCache> {
+        self.cache.map(|cache| PromptCache {
+            requested_at: cache.requested_at,
+            ttl_ms: cache.ttl_ms,
+            basis: match cache.basis {
+                RowCacheBasis::Assumed => TtlBasis::Assumed,
+                RowCacheBasis::Observed => TtlBasis::Observed,
+                RowCacheBasis::Reported => TtlBasis::Reported,
+            },
+            context_tokens: cache.context_tokens,
+        })
+    }
+
+    /// With its times by a clock that reads `here` when the one they are by
+    /// reads `there`. None is later than `here`, whatever was sent.
+    fn by_clock(mut self, there: u64, here: u64) -> Self {
+        let turned = |at: u64| here.saturating_sub(there.saturating_sub(at));
+        self.active_at = self.active_at.map(turned);
+        if let Some(cache) = &mut self.cache {
+            cache.requested_at = turned(cache.requested_at);
+        }
+        self
+    }
 }
 
 /// Waits for mail as [`super::Relay::Watch`] does, and for the device's
@@ -111,6 +268,10 @@ pub struct DirectoryRow {
     pub terminal: bool,
     pub state: RowState,
     pub owner: RowOwner,
+    /// What waking it costs, where it does nothing. `device.sessions.v1` has
+    /// no place for it, so [`SessionsReplyV2`] carries it beside the rows.
+    #[serde(skip)]
+    pub rest: Option<RowRest>,
 }
 
 /// What a listing says a session is doing. Frozen for
@@ -238,7 +399,9 @@ impl RelayDirectory {
     pub fn of(rows: Vec<DirectoryRow>) -> Self {
         use sha2::Digest;
         let (rows, left_out) = bounded(rows);
-        let encoded = postcard::to_stdvec(&(&rows, left_out)).expect("rows encode into memory");
+        let rests: Vec<_> = rows.iter().map(|row| row.rest).collect();
+        let encoded =
+            postcard::to_stdvec(&(&rows, left_out, rests)).expect("rows encode into memory");
         Self {
             digest: sha2::Sha256::digest(&encoded).into(),
             rows,
@@ -497,6 +660,7 @@ mod tests {
             terminal: false,
             state: RowState::Idle,
             owner: RowOwner::Person,
+            rest: None,
         }
     }
 
@@ -564,6 +728,7 @@ mod tests {
             .map(|number| DirectoryRow {
                 name: Some(wide.clone()),
                 project: Some(wide.clone()),
+                rest: Some(largest_rest()),
                 ..row(number, &wide)
             })
             .collect();
@@ -571,7 +736,12 @@ mod tests {
         let kept = directory.rows.len();
         assert!(kept < MAX_ROWS, "{kept}");
         assert_eq!(directory.left_out as usize, MAX_ROWS - kept);
-        let encoded = postcard::to_stdvec(&directory).unwrap();
+        let news = RelayNews {
+            mail: Vec::new(),
+            directory: Some(directory.clone()),
+        };
+        let reply = SessionsReplyV2::of(SessionsReply::News(news), u64::MAX);
+        let encoded = postcard::to_stdvec(&reply).unwrap();
         assert!(encoded.len() <= MAX_DIRECTORY_BYTES);
         let bound: usize = directory.rows.iter().map(DirectoryRow::encoded_bound).sum();
         assert!(encoded.len() <= bound);
@@ -585,7 +755,79 @@ mod tests {
             owner: RowOwner::Yours(Lineage(session)),
             ..row(1, "Fix login")
         };
-        assert!(postcard::to_stdvec(&full).unwrap().len() <= full.encoded_bound());
+        let encoded = postcard::to_stdvec(&(&full, Some(largest_rest()))).unwrap();
+        assert!(encoded.len() <= full.encoded_bound());
+    }
+
+    fn largest_rest() -> RowRest {
+        RowRest {
+            active_at: Some(u64::MAX),
+            context: Some(RowContext {
+                tokens: u64::MAX,
+                budget: Some(u64::MAX),
+            }),
+            cache: Some(RowCache {
+                requested_at: u64::MAX,
+                ttl_ms: u64::MAX,
+                basis: RowCacheBasis::Reported,
+                context_tokens: u64::MAX,
+            }),
+        }
+    }
+
+    /// A device's clock may be hours off. How long ago something was is what
+    /// it tells, so that is what this computer keeps, by its own clock.
+    #[test]
+    fn a_devices_times_are_read_by_the_clock_here() {
+        const HOUR: u64 = 60 * 60 * 1000;
+        let rest = |active_at| RowRest {
+            active_at: Some(active_at),
+            context: None,
+            cache: Some(RowCache {
+                requested_at: active_at - HOUR,
+                ttl_ms: HOUR,
+                basis: RowCacheBasis::Reported,
+                context_tokens: 90_000,
+            }),
+        };
+        let here = 100 * HOUR;
+        let read = |there: u64, active_at| {
+            let mut rows = vec![row(1, "Fix login"), row(2, "Fix logout")];
+            rows[1].rest = Some(rest(active_at));
+            let news = RelayNews {
+                mail: Vec::new(),
+                directory: Some(RelayDirectory::of(rows)),
+            };
+            let reply = SessionsReplyV2::of(SessionsReply::News(news), there);
+            let sent = postcard::to_stdvec(&reply).unwrap();
+            let reply: SessionsReplyV2 = postcard::from_bytes(&sent).unwrap();
+            let SessionsReply::News(news) = reply.into_reply(here) else {
+                panic!("news is answered with news");
+            };
+            let rows = news.directory.unwrap().received().rows;
+            assert_eq!(rows[0].rest, None);
+            rows[1].rest.unwrap()
+        };
+        for there in [50 * HOUR, 100 * HOUR, 200 * HOUR] {
+            assert_eq!(read(there, there - 2 * HOUR), rest(here - 2 * HOUR));
+        }
+        // Nothing happened later than now.
+        assert_eq!(read(50 * HOUR, 70 * HOUR).active_at, Some(here));
+
+        // This computer's daemon already turned what it holds.
+        let mut held = row(1, "Fix login");
+        held.rest = Some(rest(2 * HOUR));
+        let elsewhere = SessionsReply::Elsewhere(vec![DeviceSessions {
+            device: "buildbox".into(),
+            state: RelayState::Connected,
+            rows: vec![ElsewhereRow {
+                row: held,
+                yours: false,
+            }],
+            left_out: 0,
+        }]);
+        let reply = SessionsReplyV2::of(elsewhere.clone(), 50 * HOUR);
+        assert_eq!(reply.into_reply(here), elsewhere);
     }
 
     #[test]
@@ -593,6 +835,11 @@ mod tests {
         let digest = |title| RelayDirectory::of(vec![row(1, title)]).digest;
         assert_eq!(digest("Fix login"), digest("Fix login"));
         assert_ne!(digest("Fix login"), digest("Fix logout"));
+        let rested = DirectoryRow {
+            rest: Some(largest_rest()),
+            ..row(1, "Fix login")
+        };
+        assert_ne!(digest("Fix login"), RelayDirectory::of(vec![rested]).digest);
     }
 
     /// Each state's position is on the wire, and each reads on the computer

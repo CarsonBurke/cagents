@@ -1466,6 +1466,16 @@ impl Operation for crate::device_trust::Sessions {
     }
 }
 
+/// [`crate::device_trust::Sessions`] with what waking each session costs.
+impl Operation for crate::device_trust::SessionsV2 {
+    const CAPABILITY: Capability = Capability::DeviceSessionsV2;
+    type Reply = crate::device_trust::SessionsReplyV2;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRevision;
 
@@ -5630,7 +5640,8 @@ mod tests {
             agent_execution::{Authority, Lineage},
             device_trust::{
                 DeviceSessions, DirectoryRow, ElsewhereRow, RelayDirectory, RelayNews, RelayState,
-                RelayWatch, RelayedMail, RowOwner, RowState, Sessions, SessionsReply,
+                RelayWatch, RelayedMail, RowCache, RowCacheBasis, RowContext, RowOwner, RowRest,
+                RowState, Sessions, SessionsReply, SessionsReplyV2, SessionsV2,
             },
             model::{AgentId, MessageId, RunId},
         };
@@ -5648,6 +5659,7 @@ mod tests {
             terminal: true,
             state: RowState::Working,
             owner: RowOwner::Yours(Lineage(session(1))),
+            rest: None,
         };
         let other = DirectoryRow {
             session: session(14),
@@ -5661,6 +5673,19 @@ mod tests {
             terminal: false,
             state: RowState::Stopping,
             owner: RowOwner::Other,
+            rest: Some(RowRest {
+                active_at: Some(20),
+                context: Some(RowContext {
+                    tokens: 21,
+                    budget: Some(22),
+                }),
+                cache: Some(RowCache {
+                    requested_at: 23,
+                    ttl_ms: 24,
+                    basis: RowCacheBasis::Observed,
+                    context_tokens: 25,
+                }),
+            }),
         };
         let news = (
             Sessions::Watch(RelayWatch {
@@ -5715,29 +5740,78 @@ mod tests {
             ]),
         );
 
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/wire-formats/capabilities/device.sessions.v1.json"
-        ))
-        .unwrap();
-        let proof = HostSessionProof {
-            host_session_id: "session".into(),
-            boot_id: "boot".into(),
-            host_incarnation: "incarnation".into(),
-        };
-        let feature = Sessions::CAPABILITY;
-        assert_eq!(fixture["feature"], feature.name());
-        for (index, (request, reply)) in [news, elsewhere].into_iter().enumerate() {
-            let sent = NamedEnvelope::new(311, 42, proof.clone(), feature, &request).unwrap();
-            let answered = NamedEnvelope::new(311, 42, proof.clone(), feature, &reply).unwrap();
-            for (name, envelope) in [("requests", &sent), ("responses", &answered)] {
+        // The replies as they are read back. Recorded with
+        // CAGENTS_RECORD_WIRE_FORMAT=1.
+        fn read<T: Operation + PartialEq + std::fmt::Debug>(
+            exchanges: [(T, T::Reply); 2],
+        ) -> [T::Reply; 2] {
+            let proof = HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            };
+            let feature = T::CAPABILITY;
+            let framed = |envelope: &NamedEnvelope| {
                 let mut bytes = Vec::new();
                 write_frame(&mut bytes, &envelope.wire()).unwrap();
-                let recorded = fixture[name][index].as_str().unwrap();
-                assert_eq!(hex(&bytes), recorded, "{name} {index}");
+                hex(&bytes)
+            };
+            let (mut requests, mut responses) = (Vec::new(), Vec::new());
+            let replies = exchanges.map(|(request, reply)| {
+                let sent = NamedEnvelope::new(311, 42, proof.clone(), feature, &request).unwrap();
+                let answered = NamedEnvelope::new(311, 42, proof.clone(), feature, &reply).unwrap();
+                requests.push(framed(&sent));
+                responses.push(framed(&answered));
+                assert_eq!(sent.decode_payload::<T>().unwrap(), request);
+                answered.decode_payload::<T::Reply>().unwrap()
+            });
+            let current = serde_json::json!({
+                "feature": feature.name(),
+                "requests": requests,
+                "responses": responses,
+            });
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/wire-formats/capabilities")
+                .join(format!("{}.json", feature.name()));
+            if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+                let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+                std::fs::write(&path, text).unwrap();
+            } else {
+                let recorded: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                assert_eq!(current, recorded);
             }
-            assert_eq!(sent.decode_payload::<Sessions>().unwrap(), request);
-            assert_eq!(answered.decode_payload::<SessionsReply>().unwrap(), reply);
+            replies
         }
+
+        // The first revision has no place for what waking a session costs.
+        let without = |reply: &SessionsReply| {
+            let mut reply = reply.clone();
+            match &mut reply {
+                SessionsReply::News(news) => {
+                    for row in &mut news.directory.as_mut().unwrap().rows {
+                        row.rest = None;
+                    }
+                }
+                SessionsReply::Elsewhere(devices) => {
+                    for row in devices.iter_mut().flat_map(|device| &mut device.rows) {
+                        row.row.rest = None;
+                    }
+                }
+            }
+            reply
+        };
+        let first = read([news.clone(), elsewhere.clone()]);
+        assert_eq!(first, [without(&news.1), without(&elsewhere.1)]);
+
+        let second = |(request, reply): &(Sessions, SessionsReply)| {
+            (
+                SessionsV2(request.clone()),
+                SessionsReplyV2::of(reply.clone(), 30),
+            )
+        };
+        let second = read([second(&news), second(&elsewhere)]).map(|reply| reply.into_reply(30));
+        assert_eq!(second, [news.1, elsewhere.1]);
     }
 
     #[test]

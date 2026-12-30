@@ -118,6 +118,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         crate::device_trust::Relay,
         crate::device_trust::RelayStatuses,
         crate::device_trust::Sessions,
+        crate::device_trust::SessionsV2,
         crate::mobile::access::Request,
         crate::terminal::typing::Typing,
         crate::work::PlanClearing,
