@@ -710,7 +710,7 @@ impl State {
         // One that was on has only Save, which turns it on again.
         let (press, on) = match draft.filter(|_| off) {
             Some(draft) if draft.enabled => ("Save again", " to turn it on"),
-            Some(draft) if draft.enables => ("Save and enable again", " to turn it on"),
+            Some(draft) if draft.enables => ("Save and turn on again", " to turn it on"),
             _ => ("Save again", ""),
         };
         let new = draft.is_some_and(|draft| draft.devices.new);

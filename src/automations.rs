@@ -498,7 +498,7 @@ impl StartProblem {
 /// Said in place of [`LifecycleCause::why_paused`] once what blocked the
 /// automation is over.
 pub const NOTHING_HOLDS_IT: &str =
-    "Nothing holds this automation up any more. Enable it to carry on.";
+    "Nothing holds this automation up any more. Turn it on to carry on.";
 
 /// Said of a run skipped because the one before it was asking the person
 /// something.
@@ -561,7 +561,7 @@ impl LifecycleCause {
     pub fn why_paused(self, stopped_by: Option<StartProblem>) -> Option<&'static str> {
         Some(match self {
             Self::ProjectClosed | Self::ProjectUnavailable => {
-                "It was paused because its project was closed. Enable it again once the project is open."
+                "It was paused because its project was closed. Turn it on again once the project is open."
             }
             Self::StartPaused => stopped_by.unwrap_or(StartProblem::Other).why_paused(),
             Self::PrecheckInterrupted => {
@@ -1423,7 +1423,7 @@ impl Definition {
         let at = self.trigger_place(id)?;
         if self.bot.extra_triggers.is_empty() {
             return Err(
-                "A bot needs a trigger. Edit this one, or give the bot another before you remove it; to stop the bot, pause it"
+                "A bot needs a trigger. Edit this one, or give the bot another before you remove it; to stop the bot, turn it off"
                     .into(),
             );
         }
@@ -1625,8 +1625,9 @@ impl Definition {
 
     /// Names what its runs do and may do, for telling whether that changed since
     /// a person agreed to it: not what it is called, how it looks, or which model
-    /// it asks. The instructions of a saved command are those that
-    /// [`Self::prompt`] holds, so this is to be of an automation as it is shown.
+    /// it asks, and not whether its account was chosen by hand. The instructions
+    /// of a saved command are those that [`Self::prompt`] holds, so this is to be
+    /// of an automation as it is shown.
     pub fn what_it_does(&self) -> String {
         use sha2::Digest as _;
         let agent = &self.agent;

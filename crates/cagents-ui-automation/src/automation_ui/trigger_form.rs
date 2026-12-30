@@ -117,7 +117,8 @@ impl TriggerForm {
         }
     }
 
-    pub(super) fn view(&self, busy: bool) -> Element<'_, Action> {
+    /// `revision` is that of the automation it is drawn beside.
+    pub(super) fn view(&self, busy: bool, revision: u64) -> Element<'_, Action> {
         let mut form = widget::column::with_capacity(5)
             .spacing(space::S)
             .width(Length::Fill)
@@ -140,7 +141,7 @@ impl TriggerForm {
                 .id(id)
                 .on_input(move |value| Action::TriggerForm(edit(value)));
             if !busy {
-                typed = typed.on_submit(|_| Action::AddTrigger);
+                typed = typed.on_submit(move |_| Action::AddTrigger { revision });
             }
             widget::column::with_children([crate::design::caption(name).into(), typed.into()])
                 .spacing(space::XXS)
@@ -203,7 +204,7 @@ impl TriggerForm {
         form = form.push(widget::id_container(
             widget::row::with_children([
                 button::primary("Add")
-                    .on_press_maybe((!busy).then_some(Action::AddTrigger))
+                    .on_press_maybe((!busy).then_some(Action::AddTrigger { revision }))
                     .into(),
                 button::secondary("Cancel")
                     .on_press(Action::CloseTriggerForm)

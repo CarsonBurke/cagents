@@ -156,7 +156,7 @@ impl State {
                 && !run.chat_detached
                 && !firing.trigger.outlives_interruption();
             let note = stuck.or(if cut_off {
-                Some("Its bot is paused because this run was cut off. Check what its chat got done, end that chat, then enable the bot again.")
+                Some("Its bot was turned off because this run was cut off. Check what its chat got done, end that chat, then turn the bot on again.")
             } else if firing.awaits_subagents() {
                 // Its own note says what keeps it open.
                 None
@@ -186,7 +186,7 @@ impl State {
         {
             reasons.push(
                 crate::design::body(
-                    "The bot is paused, but this run was started by hand, so it still goes on.",
+                    "The bot is off, but this run was started by hand, so it still goes on.",
                 )
                 .into(),
             );

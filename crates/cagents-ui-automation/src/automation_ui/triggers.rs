@@ -232,10 +232,12 @@ pub(super) fn allows<'a>(
         .count()
         + usize::from(first_runs);
     if commands > 0 {
-        let its = if commands == 1 { "command" } else { "commands" };
-        said.push(format!(
-            "Runs its {its} as you, outside the agent's permissions."
-        ));
+        let runs = if commands == 1 {
+            "a command"
+        } else {
+            "commands"
+        };
+        said.push(format!("Runs {runs} on your computer without asking."));
     }
     (!said.is_empty()).then(|| said.join(" "))
 }
@@ -270,22 +272,29 @@ fn starts(when: &When, calendar: &Calendar) -> String {
 impl State {
     /// What is read before `automation` is turned on, unless its triggers and
     /// its place say all of it.
-    pub fn before_enabling(&self, automation: &Automation) -> Option<String> {
+    pub(super) fn before_enabling(&self, automation: &Automation) -> Option<String> {
         let definition = &automation.definition;
-        let project = folder_name(self.main_checkout(&definition.agent.target.repository));
-        let allows = allows(
-            definition.all_triggers(),
-            &project,
-            definition.precheck.is_some(),
-            &definition.prompt,
-            self.answered_on(automation.id),
-        );
+        let allows = self.allows(automation);
         // What answering is needs no telling twice.
         let purpose = purpose(definition).filter(|_| !definition.has_permission_prompt());
         match (purpose, allows) {
             (Some(purpose), Some(allows)) => Some(format!("{purpose} {allows}")),
             (purpose, allows) => allows.or(purpose.map(str::to_owned)),
         }
+    }
+
+    /// What having `automation` on lets it do, where that is more than its agent
+    /// may.
+    pub fn allows(&self, automation: &Automation) -> Option<String> {
+        let definition = &automation.definition;
+        let project = folder_name(self.main_checkout(&definition.agent.target.repository));
+        allows(
+            definition.all_triggers(),
+            &project,
+            definition.precheck.is_some(),
+            &definition.prompt,
+            self.answered_on(automation.id),
+        )
     }
 
     pub fn glance(&self, automation: &Automation, calendar: &Calendar) -> Glance {
@@ -416,7 +425,7 @@ mod tests {
         };
         assert_eq!(said(&bot), None);
         bot.bot.extra_triggers = vec![command(60)];
-        let command_runs = "Runs its command as you, outside the agent's permissions.";
+        let command_runs = "Runs a command on your computer without asking.";
         assert_eq!(said(&bot).unwrap(), command_runs);
         let prompts = |scope| When::PermissionPrompt { scope };
         bot.bot.extra_triggers = vec![
@@ -432,7 +441,7 @@ mod tests {
         bot.prompt = "Finish {item} as {mode}".into();
         assert_eq!(
             said(&bot).unwrap(),
-            "Allows or denies what agents ask permission for, in every project. May merge what you mark “Steward and merge”. Runs its commands as you, outside the agent's permissions."
+            "Allows or denies what agents ask permission for, in every project. May merge what you mark “Steward and merge”. Runs commands on your computer without asking."
         );
         bot.prompt = "Finish {item}".into();
         assert!(!said(&bot).unwrap().contains("merge"));

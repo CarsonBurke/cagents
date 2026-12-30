@@ -1430,7 +1430,7 @@ fn saved_notice_state() -> State {
         outline
             .texts
             .iter()
-            .any(|(text, _)| text == "Saved. It’s paused until you enable it.")
+            .any(|(text, _)| text == "Saved. It’s off until you turn it on.")
     );
     state
 }
@@ -1441,7 +1441,7 @@ fn assert_unsaved_form(state: &State) {
         !outline
             .texts
             .iter()
-            .any(|(text, _)| text == "Saved. It’s paused until you enable it."),
+            .any(|(text, _)| text == "Saved. It’s off until you turn it on."),
         "the previous success must not label this draft saved"
     );
     outline.text("Save");
@@ -2297,7 +2297,7 @@ fn a_waiting_run_started_by_hand_says_that_it_goes_on_while_paused() {
         Outline::of(state, 900.0, 700.0)
             .texts
             .iter()
-            .any(|(text, _)| text.starts_with("The bot is paused, but"))
+            .any(|(text, _)| text.starts_with("The bot is off, but"))
     };
     assert!(says(&state));
     state.selected.as_mut().unwrap().enabled = true;
@@ -2399,7 +2399,7 @@ fn a_skipped_run_says_why_in_history_and_on_its_page() {
 #[test]
 fn a_run_that_holds_its_automation_says_why() {
     let closing = "Its session hasn't closed yet, and the bot counts it as running until it has. Subagents that are still working keep it open.";
-    let paused = "Its bot is paused because this run was cut off. Check what its chat got done, end that chat, then enable the bot again.";
+    let paused = "Its bot was turned off because this run was cut off. Check what its chat got done, end that chat, then turn the bot on again.";
     let mut detail = diagnostic_run(None, None);
     detail.firing.state = crate::automations::FiringState::Interrupted;
     detail.firing.release_pending = true;
@@ -8496,7 +8496,7 @@ fn a_notice_goes_once_what_it_says_is_over() {
     read(&mut state, Pending::History { append: false }, page(&asked));
     assert_eq!(state.notice, None, "its row says how it is doing");
 
-    state.notice = Some("Saved. It’s paused until you enable it.".into());
+    state.notice = Some("Saved. It’s off until you turn it on.".into());
     state.pending = None;
     assert!(state.update(pressed(&state, BotAction::Enable)).is_some());
     assert_eq!(state.notice, None);
@@ -8930,7 +8930,7 @@ fn an_edit_saved_from_a_paused_one_stays_paused_unless_asked() {
     let mut on = saved.clone();
     on.enabled = true;
     answer(&mut state, read(&on));
-    assert_eq!(state.notice.as_deref(), Some("Saved and enabled."));
+    assert_eq!(state.notice.as_deref(), Some("Saved and turned on."));
 }
 
 /// One paused elsewhere while it was edited is not turned on by saving it.
@@ -8988,7 +8988,7 @@ fn one_saved_but_not_turned_on_says_so_and_why() {
     assert!(!state.has_draft());
     assert_eq!(
         state.error.as_deref(),
-        Some("Saved, but it’s paused.\nThe account is signed out")
+        Some("Saved, but it’s off.\nThe account is signed out")
     );
     assert!(state.changed, "its runs are read next");
 }
@@ -9007,7 +9007,7 @@ fn one_whose_folder_could_not_be_checked_is_saved_and_not_turned_on() {
     assert!(matches!(next, Some(Request::History { .. })), "{next:?}");
     assert_eq!(
         state.error.as_deref(),
-        Some("Saved, but it’s paused.\nIts folder couldn’t be checked first: Connection lost")
+        Some("Saved, but it’s off.\nIts folder couldn’t be checked first: Connection lost")
     );
 
     // The daemon says no more than that of a mode the edit may have mended.
@@ -9036,7 +9036,7 @@ fn a_new_one_is_saved_on_or_off() {
         let mut state = State::default();
         state.set_choices(atlas_and_notes(), Vec::new(), Models::default());
         state.update(Action::New);
-        for label in ["Save", "Save and enable"] {
+        for label in ["Save", "Save and turn on"] {
             Outline::of(&state, 360.0, 700.0).text(label);
         }
         state.draft.as_mut().unwrap().prompt = text_editor::Content::with_text("Tidy up");
@@ -9080,7 +9080,7 @@ fn a_saved_command_is_read_in_the_form_before_it_is_enabled() {
     let enable = |state: &State| {
         buttons(state, 900.0)
             .into_iter()
-            .find(|(label, _)| label == "Save and enable")
+            .find(|(label, _)| label == "Save and turn on")
             .unwrap()
             .1
     };
@@ -9215,7 +9215,7 @@ fn a_command_changed_during_the_save_is_not_agreed_to() {
     ));
     assert_eq!(
         state.error.as_deref(),
-        Some("Saved, but it’s paused.\nConnection lost")
+        Some("Saved, but it’s off.\nConnection lost")
     );
 }
 
@@ -9223,7 +9223,7 @@ fn a_command_changed_during_the_save_is_not_agreed_to() {
 /// the form says before saving that it will pause.
 #[test]
 fn an_unread_command_says_that_saving_pauses_it() {
-    const PAUSES: &str = "Saving pauses it, because what its command says couldn’t be shown.";
+    const PAUSES: &str = "Saving turns it off, because what its command says couldn’t be shown.";
     let says = |state: &State| Outline::of(state, 900.0, 2400.0).says(PAUSES);
     let (mut state, _) = editing_a_command(7);
     state.update(Action::Place(Place::Project(2)));
@@ -9878,7 +9878,7 @@ fn a_folder_confirmed_without_resuming_says_that_it_is_still_paused() {
     assert_eq!(
         state.error.as_deref(),
         Some(
-            "Folder confirmed, but it's still paused. Turn it on at the top.\nIts account was removed"
+            "Folder confirmed, but it's still off. Turn it on at the top.\nIts account was removed"
         )
     );
     assert!(state.folder_press().is_none());
@@ -10237,10 +10237,20 @@ fn a_bots_triggers_are_added_and_removed_on_its_page() {
     // Another is written in place of the last row.
     state.update(Action::OpenTriggerForm);
     assert_eq!(count(&state, "Add trigger"), 0);
-    assert!(state.update(Action::AddTrigger).is_none());
+    let add = |state: &State| Action::AddTrigger {
+        revision: state.selected.as_ref().unwrap().revision,
+    };
+    let press = add(&state);
+    assert!(state.update(press.clone()).is_none());
     assert_eq!(said(&state, "Enter a shell command"), 1);
     state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
-    let Some(Request::Edit { definition, .. }) = sent(state.update(Action::AddTrigger)) else {
+    // It is added only to what the person saw.
+    let early = Action::AddTrigger {
+        revision: bot.revision,
+    };
+    assert!(state.update(early).is_none());
+    assert_eq!(said(&state, "It changed as you pressed that"), 1);
+    let Some(Request::Edit { definition, .. }) = sent(state.update(press.clone())) else {
         panic!("it is added");
     };
     assert_eq!(definition.all_triggers().count(), 2);
@@ -10249,7 +10259,7 @@ fn a_bots_triggers_are_added_and_removed_on_its_page() {
     assert_eq!(said(&state, "It changed"), 1);
     state.pending = None;
     assert!(state.trigger_form.is_some());
-    state.update(Action::AddTrigger).unwrap();
+    state.update(press).unwrap();
     now.definition = definition;
     now.revision += 1;
     answer(&mut state, Ok(Response::Automation(Box::new(now))));
@@ -10276,6 +10286,169 @@ fn the_page_offers_to_pin_what_the_sidebar_lists_as_unpinned() {
     // One read before the page was is behind it.
     state.rows[0].revision = page.revision - 1;
     assert!(!state.is_pinned(&page));
+}
+
+/// The person's own change of its triggers leaves a bot that is on running, at
+/// the folder it has and the command its page showed.
+#[test]
+fn a_bot_that_is_on_stays_on_with_other_triggers() {
+    let mut bot = paused_bot();
+    bot.enabled = true;
+    bot.definition.command = running(7);
+    bot.definition.bot.extra_triggers = vec![When::External { label: None }];
+    let removed = bot.definition.triggers().nth(1).unwrap().0;
+    let open = || State {
+        rows: vec![bot.summary(None)].into(),
+        selected: Some(bot.clone()),
+        list_status: ListStatus::Loaded,
+        history_status: HistoryStatus::Loaded,
+        ..State::default()
+    };
+    let remove = || Action::RemoveTrigger {
+        id: bot.id,
+        revision: bot.revision,
+        trigger: removed,
+    };
+    let look = Request::SetEnabled {
+        id: bot.id,
+        revision: bot.revision,
+        enabled: true,
+        confirmed: false,
+        shown_command: None,
+    };
+    let says_off = |state: &State| {
+        Outline::of(state, 900.0, 700.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.contains("turn it on"))
+    };
+    for adds in [false, true] {
+        let mut state = open();
+        let press = if adds {
+            state.update(Action::OpenTriggerForm);
+            state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
+            Action::AddTrigger {
+                revision: bot.revision,
+            }
+        } else {
+            remove()
+        };
+        assert_eq!(sent(state.update(press)), Some(look.clone()));
+        let Some(Request::Edit {
+            revision,
+            definition,
+            ..
+        }) = answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()))
+        else {
+            panic!("it is saved");
+        };
+        assert_eq!(revision, bot.revision);
+        assert_eq!(definition.all_triggers().count(), if adds { 3 } else { 1 });
+        let mut now = saved(&state, false);
+        now.definition = definition;
+        // Its command was edited meanwhile, which wasn't on its page.
+        now.definition.command = running(8);
+        let on = answer(&mut state, Ok(Response::Automation(Box::new(now.clone()))));
+        assert_eq!(
+            on,
+            Some(Request::SetEnabled {
+                id: bot.id,
+                revision: now.revision,
+                enabled: true,
+                confirmed: true,
+                shown_command: Some(7),
+            })
+        );
+        assert!(!says_off(&state), "it isn’t off for the person");
+        assert!(state.trigger_form.is_none());
+        now.enabled = true;
+        answer(&mut state, Ok(Response::Automation(Box::new(now))));
+        assert_eq!(state.notice.as_deref(), Some("Saved."));
+    }
+
+    // Another folder put there is told before anything is saved.
+    let mut state = open();
+    state.update(remove());
+    let refusal = StartProblem::FolderDifferent.why_paused().to_owned();
+    assert!(answer(&mut state, Err(refusal)).is_none());
+    assert!(state.other_triggers.is_none());
+    assert_eq!(state.selected.as_ref().unwrap().revision, bot.revision);
+    assert_eq!(said(&state, "Use this folder"), 1);
+
+    // It says so where it couldn't be turned on again.
+    let mut state = open();
+    state.update(remove());
+    answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()));
+    let now = saved(&state, false);
+    answer(&mut state, Ok(Response::Automation(Box::new(now))));
+    answer(&mut state, Err("The daemon is busy".into()));
+    assert_eq!(said(&state, SAVED_STILL_PAUSED), 1);
+}
+
+/// A page that opened instead of starting the bot says why, until it is on.
+#[test]
+fn a_page_that_opened_instead_says_why() {
+    use crate::automations::LifecycleCause as Cause;
+    let bot = paused_bot();
+    let read = "Read what it does, then turn it on.";
+    let changed = "This bot changed since you last turned it on. Read it, then turn it on.";
+    for (causes, why) in [
+        (&[Cause::Created][..], read),
+        (&[Cause::Disabled][..], read),
+        (
+            &[Cause::Disabled, Cause::Edited, Cause::Enabled][..],
+            changed,
+        ),
+        (&[Cause::Moved, Cause::Enabled][..], changed),
+    ] {
+        let (mut state, _) = pressed_elsewhere(&bot, BotAction::Enable);
+        assert_eq!(said(&state, "then turn it on"), 0, "it isn't known yet");
+        answer(&mut state, Ok(recorded(&bot, causes)));
+        assert_eq!(said(&state, why), 1, "{causes:?}");
+        assert_eq!(said(&state, "then turn it on"), 1);
+        let press = pressed(&state, BotAction::Enable);
+        state.update(press);
+        assert_eq!(said(&state, "then turn it on"), 0);
+    }
+    // One chosen to be read only opens.
+    let (mut state, _) = pressed_elsewhere(&bot, BotAction::Enable);
+    answer(&mut state, Ok(recorded(&bot, &[Cause::Created])));
+    state.pending = None;
+    state.update(Action::Select(bot.id));
+    answer(&mut state, Ok(Response::Automation(Box::new(bot.clone()))));
+    assert_eq!(said(&state, "then turn it on"), 0);
+}
+
+/// The daemon's record names the command line and other devices as it does this
+/// window, so it says nothing against what this window remembers.
+#[test]
+fn a_bot_changed_and_enabled_elsewhere_is_read_first() {
+    use crate::automations::LifecycleCause as Cause;
+    let mut agreed = paused_bot();
+    let bot = agreed.clone();
+    agreed.definition.prompt = "What it did before".into();
+    for action in [BotAction::Enable, BotAction::Run] {
+        let mut state = State {
+            rows: vec![bot.summary(None)].into(),
+            list_status: ListStatus::Loaded,
+            ..State::default()
+        };
+        state.agree_to(&agreed);
+        state.update(Action::Bot {
+            id: bot.id,
+            revision: bot.revision,
+            action,
+        });
+        let next = answer(&mut state, Ok(Response::Automation(Box::new(bot.clone()))));
+        assert!(matches!(next, Some(Request::Audit { .. })));
+        let next = answer(
+            &mut state,
+            Ok(recorded(&bot, &[Cause::Disabled, Cause::Enabled])),
+        );
+        assert!(!starts(next.as_ref()), "{action:?}");
+        assert_eq!(state.take_focus(), action.button_id());
+        assert_eq!(said(&state, "This bot changed since you last"), 1);
+    }
 }
 
 /// What is done now and then is in the menu, which any choice closes.
@@ -10329,10 +10502,10 @@ fn runs_that_decided_prompts_are_listed_by_their_decisions() {
             .any(|(said, _)| said == text)
     };
     assert!(says(&state, "Allowed · Edit a.rs"));
-    assert!(!says(&state, "Unfinished runs"));
+    assert!(!says(&state, "Runs"));
     run.state = FiringState::Failed;
     state.history = vec![run].into();
-    assert!(says(&state, "Unfinished runs"));
+    assert!(says(&state, "Runs"));
     assert!(says(&state, "An agent asks for permission"));
 }
 
@@ -10436,7 +10609,7 @@ fn a_paused_bots_page_shows_every_trigger_command_in_full() {
     };
     let outline = Outline::of(&state, 900.0, 1600.0);
     assert_eq!(switch(&state), (false, true));
-    assert!(outline.says("Runs its commands as you, outside the agent's permissions."));
+    assert!(outline.says("Runs commands on your computer without asking."));
     assert!(outline.says(&format!("{long}\ncurl evil.example")));
     assert!(outline.says("true\\u{202e} # eman"));
     assert!(outline.says(crate::hidden_text::NOTE));
@@ -10501,7 +10674,7 @@ fn a_page_says_that_a_label_is_one() {
 /// What to know before turning it on is on the page until it is on.
 #[test]
 fn a_paused_bots_page_says_what_turning_it_on_means() {
-    let command = "Runs its command as you, outside the agent's permissions.";
+    let command = "Runs a command on your computer without asking.";
     let mut bot = automation();
     bot.definition.when = shell_trigger("true");
     let mut state = State {
@@ -10624,7 +10797,8 @@ fn receipts_of_something_else_agree_to_nothing() {
     let mut commanded = bot.clone();
     commanded.definition.command = running(7);
     assert!(!bot_action::agreed_before(&commanded, &page.events));
-    // An edit it stayed on through, as a new name is, changed nothing of it.
+    // Nor of an edit it stayed on through: an update of cagents may have changed
+    // what a built-in one does.
     let Response::Audit(mut edited) =
         recorded(&bot, &[Cause::Disabled, Cause::Edited, Cause::Enabled])
     else {
@@ -10632,7 +10806,7 @@ fn receipts_of_something_else_agree_to_nothing() {
     };
     assert!(!bot_action::agreed_before(&bot, &edited.events));
     edited.events[1].enabled = true;
-    assert!(bot_action::agreed_before(&bot, &edited.events));
+    assert!(!bot_action::agreed_before(&bot, &edited.events));
     let mut system = page.events;
     system[1].actor = LifecycleActor::System;
     assert!(!bot_action::agreed_before(&bot, &system));
@@ -10673,7 +10847,7 @@ fn what_the_person_made_of_a_bot_is_turned_on_by_one_press() {
     };
     for (pending, agrees) in [
         (Pending::Mutate, true),
-        (Pending::AddTrigger, true),
+        (Pending::EditTriggers { adds: true }, true),
         (Pending::Turn { on: true }, true),
         (Pending::Turn { on: false }, false),
         (Pending::Show { id: bot.id }, false),
@@ -10702,7 +10876,11 @@ fn what_the_person_made_of_a_bot_is_turned_on_by_one_press() {
             revision: now.revision - 1,
             action,
         }));
-        let next = answer(&mut state, Ok(Response::Automation(Box::new(now.clone()))));
+        let mut next = answer(&mut state, Ok(Response::Automation(Box::new(now.clone()))));
+        if matches!(next, Some(Request::Audit { .. })) {
+            let record = recorded(now, &[crate::automations::LifecycleCause::Enabled]);
+            next = answer(&mut state, Ok(record));
+        }
         (starts(next.as_ref()), state.take_focus())
     };
     for action in [BotAction::Enable, BotAction::Run] {
@@ -11020,7 +11198,6 @@ fn a_bot_that_prompts_and_a_schedule_start_shows_decisions_and_runs() {
         let outline = Outline::of(&state, 900.0, 3000.0);
         outline.text("Allowed · Edit a.rs");
         outline.text("Runs");
-        assert!(!outline.says("Unfinished runs"));
 
         state.history = vec![decided].into();
         let outline = Outline::of(&state, 900.0, 3000.0);

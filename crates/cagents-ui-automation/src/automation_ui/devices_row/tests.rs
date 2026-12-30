@@ -412,7 +412,7 @@ fn a_new_bot_goes_on_for_this_computer_only() {
         (false, "Save again for this computer only."),
         (
             true,
-            "Save and enable again to turn it on for this computer only.",
+            "Save and turn on again to turn it on for this computer only.",
         ),
     ] {
         let (mut state, mut saved) = form();
@@ -451,7 +451,7 @@ fn devices_that_were_not_saved_say_what_turns_the_bot_on() {
     assert_eq!(fails(false, true, false), says("Save again to turn it on."));
     assert_eq!(
         fails(true, false, false),
-        says("Save and enable again to turn it on.")
+        says("Save and turn on again to turn it on.")
     );
     // It is to stay off, or is on already.
     assert_eq!(fails(false, false, false), says("Save again."));
@@ -673,7 +673,7 @@ fn ticks_that_cannot_be_read_do_not_hold_the_bot_back() {
         });
         assert_eq!(
             state.error.as_deref(),
-            Some("Saved, but it’s paused. Your choice of devices wasn’t applied.\nNo answer")
+            Some("Saved, but it’s off. Your choice of devices wasn’t applied.\nNo answer")
         );
         state.pending = Some((sequence, pending));
         saved.enabled = true;

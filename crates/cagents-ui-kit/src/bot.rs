@@ -29,8 +29,8 @@ impl BotAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::Run => "Run now",
-            Self::Enable => "Enable",
-            Self::Pause => "Pause",
+            Self::Enable => "Turn on",
+            Self::Pause => "Turn off",
             Self::Edit => "Edit",
             Self::Duplicate => "Duplicate",
             Self::Export => "Export…",
@@ -51,18 +51,32 @@ impl BotAction {
     }
 }
 
+/// How large a bot's [`switch`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Size {
+    /// Among the controls of its page.
+    Page,
+    /// Beside a line of text.
+    Beside,
+}
+
 /// The switch that turns the bot `name` on or off by what `turn` gives, unless
 /// it can't be turned on because it is `refused`. What that agrees to is to be
 /// read near it.
 pub fn switch<'a, Message: 'static>(
     name: &str,
+    size: Size,
     on: bool,
     refused: Option<&'static str>,
     id: widget::Id,
     turn: Option<impl Fn(bool) -> Message + 'a>,
 ) -> Element<'a, Message> {
     let turned = widget::Id::new(format!("bot.switch.{name}.{on}"));
-    let switch = field::toggle(on)
+    let toggle = match size {
+        Size::Page => field::toggle(on),
+        Size::Beside => field::compact_toggle(on),
+    };
+    let switch = toggle
         .spacing(0.0)
         .name(name)
         .id(id)
@@ -197,16 +211,37 @@ pub enum End {
     /// It goes on by itself once there is usage, a free slot, its model or a
     /// connection.
     WaitsItsTurn,
+    /// cagents turned it off, and says why.
     Paused,
+    /// It is off because nobody turned it on, or a person turned it off.
+    Off,
+}
+
+/// How `row` reads while it is off.
+fn off(row: &Summary) -> End {
+    if row.paused_because.is_some() {
+        End::Paused
+    } else {
+        End::Off
+    }
 }
 
 impl End {
+    /// What says that a bot is off, if this does.
+    pub fn off_label(self) -> Option<&'static str> {
+        match self {
+            Self::Paused => Some("Paused"),
+            Self::Off => Some("Off"),
+            _ => None,
+        }
+    }
+
     pub fn of(row: &Summary) -> Option<Self> {
         // One held back before it started says what for in its row's tip.
         let last = row.last_state.filter(|_| row.waiting.is_none());
         match last {
             Some(FiringState::Waiting) => Some(Self::WaitsForInput),
-            _ if !row.enabled => Some(Self::Paused),
+            _ if !row.enabled => Some(off(row)),
             _ if row.waiting.is_some() && waits_for_person(row).is_none() => {
                 Some(Self::WaitsItsTurn)
             }
@@ -255,7 +290,10 @@ pub fn facts(row: &Summary, calendar: &Calendar) -> String {
     let others = row.trigger_count.saturating_sub(1);
     [
         Some(place(row).into_owned()),
-        (!row.enabled).then(|| "Paused".to_owned()),
+        (!row.enabled)
+            .then(|| off(row).off_label())
+            .flatten()
+            .map(str::to_owned),
         last_label(row).map(str::to_owned),
         // An event says what starts it; a schedule, when. Pausing ends the run
         // that waits then, so one waiting under a paused bot was started by
@@ -305,7 +343,9 @@ pub fn trigger_words(row: &Summary) -> String {
 /// The states a search finds `row` by.
 pub fn states(row: &Summary) -> Vec<String> {
     [
+        // Either word finds it.
         (!row.enabled).then_some("Paused"),
+        (!row.enabled).then_some("Off"),
         row.waiting.is_some().then_some("Waiting"),
         last_label(row),
     ]

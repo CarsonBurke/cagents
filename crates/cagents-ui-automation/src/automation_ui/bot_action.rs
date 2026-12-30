@@ -76,6 +76,9 @@ impl Asked {
         let starts = matches!(self.action, BotAction::Run | BotAction::Enable);
         if starts && self.seen.is_some() && does_as_agreed(automation, agreed) {
             Agreement::Given
+        } else if starts && self.seen.is_some() && agreed.is_some() && !automation.enabled {
+            // It does something else since, which its page says.
+            Agreement::OnRecord
         } else if starts && self.seen != Some(automation.revision) {
             Agreement::Wanted
         } else {
@@ -101,6 +104,57 @@ pub fn run_by_hand(
     })
 }
 
+/// Why a bot's page opened where a press away from it was to start the bot: the
+/// person is to read it first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReadFirst {
+    automation: Uuid,
+    action: BotAction,
+    /// It changed since they last turned it on.
+    changed: bool,
+}
+
+impl ReadFirst {
+    /// Whether it is still so of `shown`.
+    pub(super) fn of(self, shown: &Automation) -> bool {
+        self.automation == shown.id && (self.action == BotAction::Run || !shown.enabled)
+    }
+
+    pub(super) fn says(self) -> &'static str {
+        match (self.changed, self.action) {
+            (true, BotAction::Run) => {
+                "This bot changed since you last turned it on. Read it, then run it."
+            }
+            (false, BotAction::Run) => "Read what it does, then run it.",
+            (true, _) => "This bot changed since you last turned it on. Read it, then turn it on.",
+            (false, _) => "Read what it does, then turn it on.",
+        }
+    }
+}
+
+/// Whether `automation`, which doesn't do what the person `agreed` to here,
+/// changed since they last turned it on, as far as its newest lifecycle
+/// `events` tell.
+pub fn changed_since_on(
+    automation: &Automation,
+    agreed: Option<&str>,
+    events: &[crate::automations::LifecycleEvent],
+) -> bool {
+    use crate::automations::{LifecycleActor, LifecycleCause as Cause};
+    let last_on = events.iter().position(|event| {
+        event.automation == automation.id
+            && event.cause == Cause::Enabled
+            && event.actor == LifecycleActor::UserManagement
+    });
+    last_on.is_some_and(|last_on| {
+        agreed.is_some_and(|agreed| agreed != automation.definition.what_it_does())
+            || events[..last_on].iter().any(|event| match event.cause {
+                Cause::Edited => !event.enabled,
+                cause => cause == Cause::Moved,
+            })
+    })
+}
+
 /// Whether `automation`, as it is shown, does what it did as the person last
 /// `agreed` to it. A new name or model is no change to that.
 fn does_as_agreed(automation: &Automation, agreed: Option<&str>) -> bool {
@@ -111,6 +165,18 @@ fn does_as_agreed(automation: &Automation, agreed: Option<&str>) -> bool {
 /// does what they last [`agreed`](State::agreed_to) to.
 pub fn enables_as_agreed(automation: &Automation, agreed: Option<&str>) -> bool {
     BotAction::Enable.on_page(automation).is_some() && does_as_agreed(automation, agreed)
+}
+
+/// Whether `automation`, which the person `saw` at that revision, can be run
+/// wherever they are: it is on, so it starts by itself as it is.
+pub fn runs_as_agreed(automation: &Automation, saw: u64, agreed: Option<&str>) -> bool {
+    let asked = Asked {
+        action: BotAction::Run,
+        seen: Some(saw),
+    };
+    automation.enabled
+        && BotAction::Run.on_page(automation).is_some()
+        && asked.agreement(automation, agreed) == Agreement::Given
 }
 
 /// How many of the newest lifecycle events say whether something was agreed to.
@@ -138,15 +204,15 @@ pub fn enables_unread(
 pub(super) enum Agreement {
     /// It starts nothing, or what already runs unattended.
     Given,
-    /// The person may have agreed to exactly this before.
+    /// The daemon's record says whether the person agreed to exactly this
+    /// before, where nothing is remembered here, or since when it changed.
     OnRecord,
     /// The person has to see it first.
     Wanted,
 }
 
 /// Whether a person turned `automation` on as it is now, by its newest
-/// lifecycle `events`: it has only been paused and turned on since. An edit that
-/// left it on, as a new name does, changed nothing they agree to.
+/// lifecycle `events`: it has only been paused and turned on since.
 pub(super) fn agreed_before(
     automation: &Automation,
     events: &[crate::automations::LifecycleEvent],
@@ -159,9 +225,11 @@ pub(super) fn agreed_before(
             .is_some_and(|newest| newest.revision == automation.revision)
         && events
             .iter()
-            .find(|event| match event.cause {
-                Cause::Edited => !event.enabled,
-                cause => matches!(cause, Cause::Enabled | Cause::Moved | Cause::Created),
+            .find(|event| {
+                matches!(
+                    event.cause,
+                    Cause::Enabled | Cause::Edited | Cause::Moved | Cause::Created
+                )
             })
             .is_some_and(|event| {
                 event.cause == Cause::Enabled && event.actor == LifecycleActor::UserManagement
@@ -198,7 +266,7 @@ impl State {
                 .as_ref()
                 .and_then(|draft| draft.agreed_command.clone().ok()),
             Pending::Mutate
-            | Pending::AddTrigger
+            | Pending::EditTriggers { .. }
             | Pending::Turn { on: true }
             | Pending::SaveFolder(_)
             | Pending::ResumeFolder(_) => self
@@ -216,6 +284,16 @@ impl State {
     pub fn agree_to(&mut self, automation: &Automation) {
         self.agreed
             .insert(automation.id, automation.definition.what_it_does());
+    }
+
+    /// Has the page of the automation `id` say why it opened instead of doing
+    /// `action`, until that is done or another is chosen.
+    pub fn say_read_first(&mut self, id: Uuid, action: BotAction, changed: bool) {
+        self.read_first = Some(ReadFirst {
+            automation: id,
+            action,
+            changed,
+        });
     }
 
     /// What the automation `id` did as the person last agreed to it here.
@@ -249,6 +327,7 @@ impl State {
         if starts && open.revision != revision && !does_as_agreed(open, self.agreed_to(id)) {
             // The page may show what the menu was drawn too early to know of.
             self.focus = action.button_id();
+            self.say_read_first(id, action, false);
             return None;
         }
         self.apply(pressed)
@@ -268,6 +347,7 @@ impl State {
             .filter(|open| action.on_page(open).is_some())?;
         // It is about what the person has gone on from.
         self.notice = None;
+        self.read_first = None;
         if Seen::of(automation) != shown {
             self.set_error(CHANGED_MEANWHILE.into(), true);
             return None;
@@ -283,14 +363,7 @@ impl State {
             return self.request(Pending::Turn { on: true }, request);
         }
         let (id, execution_revision) = (automation.id, automation.execution_revision);
-        // One whose reply was lost is asked for again rather than twice.
-        let request = self
-            .manual_requests
-            .get(&id)
-            .filter(|(revision, _)| *revision == execution_revision)
-            .map_or_else(Uuid::new_v4, |(_, request)| *request);
-        self.manual_requests
-            .insert(id, (execution_revision, request));
+        let request = self.manual_request(id, execution_revision);
         self.request(
             Pending::Mutate,
             Request::RunNow {

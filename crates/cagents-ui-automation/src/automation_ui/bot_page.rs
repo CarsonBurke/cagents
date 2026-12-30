@@ -308,13 +308,14 @@ impl State {
         controls.push(self.more_control(selected, held, busy));
         let on = match self.pending {
             Some((_, Pending::Turn { on })) => on,
-            _ => selected.enabled,
+            _ => self.stays_on(selected),
         };
         let id = selected.id;
         // A press while another request is under way is dropped where every
         // command is, and leaves the keyboard here.
         controls.push(cagents_ui_kit::bot::switch(
             &crate::hidden_text::shown_line(&selected.definition.name),
+            cagents_ui_kit::bot::Size::Page,
             on,
             blocked.filter(|_| !selected.enabled),
             enable_button_id(),
@@ -330,6 +331,16 @@ impl State {
             crate::hidden_text::shown_line(&selected.definition.name),
             controls,
         )
+    }
+
+    /// Whether `selected` is on, or was as the person changed it and is turned on
+    /// again right now.
+    fn stays_on(&self, selected: &Automation) -> bool {
+        selected.enabled
+            || matches!(
+                self.pending,
+                Some((_, Pending::EnableSaved { was_on: true, .. }))
+            )
     }
 
     /// Why `selected` can't be run by hand or removed yet.
@@ -422,7 +433,7 @@ impl State {
             .as_ref()
             .filter(|form| form.bot == selected.id);
         let last = match form {
-            Some(form) => Some(form.view(busy)),
+            Some(form) => Some(form.view(busy, selected.revision)),
             None => (definition.bot.extra_triggers.len() < crate::automations::MAX_EXTRA_TRIGGERS)
                 .then(|| {
                     crate::ui_controls::button::quiet("Add trigger")
@@ -439,9 +450,14 @@ impl State {
     /// What isn't among its settings: what it is for, what turning it on would
     /// let it do, and why it is held up.
     fn standing<'a>(&'a self, selected: &'a Automation, busy: bool) -> Option<Element<'a, Action>> {
-        let mut said: Vec<Element<'_, Action>> = Vec::with_capacity(5);
+        let mut said: Vec<Element<'_, Action>> = Vec::with_capacity(6);
+        said.extend(
+            self.read_first
+                .filter(|asks| asks.of(selected))
+                .map(|asks| crate::design::body(asks.says()).into()),
+        );
         let builtin = selected.definition.builtin.as_ref();
-        said.extend(if selected.enabled {
+        said.extend(if self.stays_on(selected) {
             triggers::purpose(&selected.definition)
                 .map(|purpose| crate::design::body(purpose).into())
         } else {
@@ -583,14 +599,7 @@ impl State {
                 .is_some()
                 .then(|| button("Older runs", Action::MoreHistory, !busy)),
         );
-        Some(titled(
-            if only_decides {
-                "Unfinished runs"
-            } else {
-                "Runs"
-            },
-            content,
-        ))
+        Some(titled("Runs", content))
     }
 
     /// Who and what changed it, on request.

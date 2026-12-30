@@ -1692,7 +1692,7 @@ channel you came from is as you left it. Choose the bot again to go to its lates
 chat.
 
 To make one, choose **+** above the list, say what the agent should do, when, and
-in which project or worktree, then choose **Save and enable**, or **Save** to leave it paused. With
+in which project or worktree, then choose **Save and turn on**, or **Save** to leave it off. With
 **None** as its **Project**, its runs share a folder of their own, and it goes on
 with no project open. It can
 start every hour, day, weekday or week, or on a cron expression. A time can be
@@ -1738,12 +1738,12 @@ keeps the account it is on. Choose an account to keep every run on it. A line
 under the account says so where runs may still move, as they can for automations
 saved by an older cagents; choose the account again there to keep every run on it.
 
-A new automation starts with **Save and enable**, or stays paused with **Save**.
-Saving a change to one that is on leaves it on, and one that is paused stays paused
-unless you choose **Save and enable**. When it is saved but can't be turned on, its
+A new automation starts with **Save and turn on**, or stays off with **Save**.
+Saving a change to one that is on leaves it on, and one that is off stays off
+unless you choose **Save and turn on**. When it is saved but can't be turned on, its
 page says why. If another folder is now where it works, the form says so before it
 saves a change to what it runs. If one that is on follows a saved command whose text
-couldn't be read, the form says that saving will pause it.
+couldn't be read, the form says that saving will turn it off.
 
 **Model** lists what the agent offers on its account, as a chat does. To use one that
 isn't listed, choose **Another model…** and type its ID.
@@ -1763,15 +1763,17 @@ before you share it.
 **Import** beside it reads such a file and shows, for each bot in it, what starts it,
 every command it would run, what its agent may do, and the project it goes in. Clear
 the ones you don't want, and choose a project where none of yours matches. They are
-added paused; read what each would run before you enable it, above all if someone
+added turned off; read what each would run before you turn it on, above all if someone
 else wrote the file. [Share automations as a
 file](#share-automations-as-a-file) says how projects and saved commands are matched.
 
-Right-click a bot in the sidebar for the same actions, and to pin it. **Enable**
-and **Run now** there, and **Paused** at the end of its row, start it at once if
+Right-click a bot in the sidebar for the same actions, and to pin it. **Turn on**
+and **Run now** there, and **Off** or **Paused** at the end of its row, start it at once if
 it does what it did when you last saved it or turned it on. If an agent, the command
 line or another device changed that since, its page opens for you to read and turn it
-on there. The same goes for a saved command it follows. The switch in the inspector beside a bot's chat does the same, with what turning it on
+on there. The same goes for a saved command it follows. A window that hasn't seen you save or
+turn on the bot goes by the bot's history instead, which counts the command line and your
+other devices as you. The switch in the inspector beside a bot's chat does the same, with what turning it on
 allows beside it. The search button above the list finds a name, a folder, what starts a
 bot or a state: try `paused`, `failed` or `waiting`.
 
@@ -2095,7 +2097,7 @@ notification, unless you turned those off. **Review request** opens **Approve
 scheduled work?** with the prompt, schedule, directory, channel, account, model,
 permissions and any command it runs first. It also says when runs won't show in
 the window by themselves. Hidden characters are written out, such as `\u{200b}`.
-**Approve and enable** creates the automation; **Decline** creates nothing. The agent
+**Approve and turn on** creates the automation; **Decline** creates nothing. The agent
 is told which you chose.
 
 You can also answer from a terminal:
@@ -2187,7 +2189,7 @@ you are notified of the first failure only. Each decision appears in the chat's
 transcript, such as "Allowed by Permission reviewer: …", or "Permission reviewer
 couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
 **Decisions** on the automation's page, where selecting one opens its chat. Runs that
-decided nothing, such as failed ones, are under **Unfinished runs**; **Run history** has
+decided nothing, such as failed ones, are under **Runs**; **Run history** has
 them all. `cagents automation run-now` has it answer what is waiting, including prompts it
 left for you or that waited before you turned it on. A waiting prompt says whether an automation will
 decide it or has left it for you, and offers **Turn off for this chat**, which also
