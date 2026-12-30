@@ -1204,7 +1204,7 @@ vec![settings_group("", "", fields),            settings_group(
                     setting_field(
                         "Reset all settings",
                         reset_detail(context.device, context.trust_unreadable),
-                        ui_controls::button::destructive("Reset…")
+                        ui_controls::button::secondary("Reset…")
                             .name("Reset all settings")
                             .id(widget::Id::new("settings.reset"))
                             .on_press(Action::ResetSettings)
