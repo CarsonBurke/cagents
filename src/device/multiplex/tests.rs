@@ -705,8 +705,6 @@ fn only_an_unknown_flag_means_the_device_has_no_multiplexing() {
 
 #[test]
 fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
-    use std::os::unix::fs::PermissionsExt;
-
     let directory = tempfile::tempdir().unwrap();
     for (file, executable, no_start) in [
         (DEFAULT_EXECUTABLE, DEFAULT_EXECUTABLE, false),
@@ -715,12 +713,11 @@ fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
     ] {
         let path = directory.path().join(file);
         // Record the exact invocation, then wait on stdin without sending Hello.
-        fs::write(
+        crate::test_fixture::write_script(
             &path,
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >&2\nexec /bin/cat >/dev/null\n",
         )
         .unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         let mut transport = transport(directory.path());
         let config = Arc::get_mut(&mut transport).unwrap();
         config.device.executable = executable.into();
