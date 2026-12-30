@@ -59,8 +59,36 @@ pub static PROFILE: Profile = Profile {
     skill_reach: chat::SkillReach::Anywhere,
 };
 
-/// What `agy acp` takes as `agy` does, with a value.
-const CARRIED_VALUES: &[&str] = &["--add-dir", "--agent", "--log-file"];
+/// `agy acp` silently skips relative paths. Expand them in the chat's
+/// environment, without resolving symlinks or consulting the daemon's home.
+fn added_directory(launch: &Launch, value: &str) -> Result<PathBuf, &'static str> {
+    if value.is_empty() || value.contains('\0') {
+        return Err("Antigravity needs a folder for --add-dir");
+    }
+    let path = Path::new(value);
+    let directory = if let Ok(rest) = path.strip_prefix("~") {
+        let home = launch
+            .recipe
+            .environment
+            .get("HOME")
+            .filter(|_| !launch.recipe.unset_environment.contains("HOME"))
+            .map(Path::new)
+            .filter(|home| home.is_absolute())
+            .ok_or("Antigravity needs an absolute HOME to expand ~ in --add-dir")?;
+        if rest.as_os_str().is_empty() {
+            home.to_owned()
+        } else {
+            home.join(rest)
+        }
+    } else {
+        launch.recipe.working_directory.join(path)
+    };
+    if !directory.is_absolute() {
+        return Err("Antigravity needs an absolute working directory for a relative --add-dir");
+    }
+    Ok(directory)
+}
+
 fn launch(launch: &Launch) -> Result<Startup, String> {
     let mut settings = Settings::default();
     let mut arguments = vec!["acp".to_owned(), "--disable-telemetry".to_owned()];
@@ -122,7 +150,15 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
             HOME_OPTION | ACP_HOME_ALIAS => {
                 value()?;
             }
-            _ if CARRIED_VALUES.contains(&name) => {
+            "--add-dir" => {
+                let directory = added_directory(launch, &value()?)?;
+                let directory = directory
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "Antigravity needs a folder name it can read for --add-dir")?;
+                arguments.extend([name.to_owned(), directory]);
+            }
+            "--agent" | "--log-file" => {
                 let value = value()?;
                 arguments.extend([name.to_owned(), value]);
             }
@@ -389,18 +425,16 @@ pub(super) fn bypass_settings(
     previous: Option<Arc<SettingsDocument>>,
 ) -> Option<PermissionSettings> {
     let root = settings_root(launch)?;
-    let working = Path::new(&launch.recipe.working_directory);
     let mut arguments_left = arguments.iter();
-    let mut directories = vec![working.to_owned()];
+    let mut directories = vec![launch.recipe.working_directory.clone()];
+    // launch emits a separate value for every option, even when the
+    // original used '='. A value named "--add-dir" isn't another option.
     while let Some(argument) = arguments_left.next() {
-        if argument == "--add-dir" {
-            let home = launch.recipe.environment.get("HOME");
-            directories.extend(arguments_left.next().map(|added| {
-                match (added.strip_prefix("~/"), home) {
-                    (Some(inside), Some(home)) => Path::new(home).join(inside),
-                    _ => working.join(added),
-                }
-            }));
+        if Provider::Antigravity.is_value_option(argument) {
+            let value = arguments_left.next()?;
+            if argument == "--add-dir" {
+                directories.push(added_directory(launch, value).ok()?);
+            }
         }
     }
     let elsewhere = elsewhere(&root, &directories);
@@ -775,6 +809,70 @@ mod tests {
             session_id: session.map(str::to_owned),
             draft_model: None,
         }
+    }
+
+    #[test]
+    fn added_directories_use_the_chat_folder_and_its_own_home() {
+        let mut chat = launch_of(
+            &[
+                "--add-dir",
+                "../shared work",
+                "--add-dir=~/lib",
+                "--add-dir",
+                "~",
+                "--add-dir=~//child",
+                "--add-dir",
+                "~other",
+                "--add-dir=/absolute",
+                "--log-file",
+                "relative.log",
+            ],
+            None,
+        );
+        chat.recipe
+            .environment
+            .insert("HOME".into(), "/chat home".into());
+        assert_eq!(
+            launch(&chat).unwrap().arguments,
+            [
+                "acp",
+                "--disable-telemetry",
+                "--add-dir",
+                "/work/../shared work",
+                "--add-dir",
+                "/chat home/lib",
+                "--add-dir",
+                "/chat home",
+                "--add-dir",
+                "/chat home/child",
+                "--add-dir",
+                "/work/~other",
+                "--add-dir",
+                "/absolute",
+                "--log-file",
+                "relative.log",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unresolved_added_directory_is_reported_before_launch() {
+        for directory in ["~", "~/work"] {
+            let mut chat = launch_of(&["--add-dir", directory], None);
+            chat.recipe.unset_environment.insert("HOME".into());
+            assert!(launch(&chat).is_err());
+            chat.recipe.unset_environment.clear();
+            chat.recipe.environment.remove("HOME");
+            assert!(launch(&chat).is_err());
+            chat.recipe
+                .environment
+                .insert("HOME".into(), "relative".into());
+            assert!(launch(&chat).is_err());
+        }
+        assert!(launch(&launch_of(&["--add-dir="], None)).is_err());
+        let mut chat = launch_of(&["--add-dir=lib"], None);
+        chat.recipe.working_directory = "relative".into();
+        assert!(launch(&chat).is_err());
     }
 
     #[test]
