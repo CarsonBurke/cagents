@@ -912,7 +912,7 @@ private fun CheckRow(check: Check, onOpen: (() -> Unit)?) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val (icon, tint, state) = when (check.state) {
         CheckState.Failed -> Triple(Icons.Outlined.ErrorOutline, MaterialTheme.colorScheme.error, "failed")
-        CheckState.Pending -> Triple(Icons.Outlined.HourglassEmpty, status.attention, "running")
+        CheckState.Pending -> Triple(Icons.Outlined.HourglassEmpty, quiet, "running")
         CheckState.Passed -> Triple(Icons.Outlined.CheckCircle, status.success, "passed")
         CheckState.Cancelled -> Triple(Icons.Outlined.Block, quiet, "cancelled")
         CheckState.Skipped -> Triple(Icons.Outlined.Block, quiet, "skipped")

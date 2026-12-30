@@ -373,52 +373,65 @@ private fun OlderRow(count: Int, all: Boolean, open: Boolean, onToggle: () -> Un
 }
 
 /** What holds [WorkItem] up, in a short sentence, and how it is coloured and marked. */
-internal data class HeldUp(val text: String, val problem: Boolean, val mark: Mark) {
+internal data class HeldUp(val text: String, val tone: Tone, val mark: Mark) {
+    /** Whether something went wrong, it waits for the person, or it only says how the work stands. */
+    enum class Tone { Problem, NeedsYou, Quiet }
+
     enum class Mark { Agent, Conflicts, Failed, Review, Unpushed, Other }
 }
 
+@Composable
+private fun HeldUp.Tone.color(): Color = when (this) {
+    HeldUp.Tone.Problem -> MaterialTheme.colorScheme.error
+    HeldUp.Tone.NeedsYou -> LocalStatusColors.current.attention
+    HeldUp.Tone.Quiet -> MaterialTheme.colorScheme.onSurfaceVariant
+}
+
 /**
- * Why [item] doesn't go on without the person, or null when nothing keeps it:
- * what an agent on it, in [state], asks comes first, since nothing else moves
- * until that is answered. What an agent is putting right isn't held up.
+ * What [item] waits for or lacks, or null for neither: what an agent on it, in
+ * [state], asks comes first, since nothing else moves until that is answered.
+ * What an agent is putting right isn't held up.
  */
 internal fun heldUp(item: WorkItem, state: RowState?): HeldUp? {
     val pullRequest = item.pullRequest
     if (pullRequest != null && pullRequest.state != PullRequestState.Open) return null
-    if (state?.needsYou == true || state == RowState.Limited) {
-        val text = when (state) {
-            RowState.Failed -> "Its agent stopped on an error."
-            RowState.Limited -> "Its agent is out of usage."
-            else -> "${rowStateLabel(state)}."
+    // Not where its computer asks for the person.
+    val waitsForUsage = state == RowState.Limited && !item.stepNeedsYou
+    if (state?.needsYou == true || waitsForUsage) {
+        val (text, tone) = when (state) {
+            RowState.Failed -> "Its agent stopped on an error." to HeldUp.Tone.Problem
+            // It goes on without the person once there is usage again.
+            RowState.Limited -> "Its agent is out of usage." to HeldUp.Tone.Quiet
+            else -> "${rowStateLabel(state)}." to HeldUp.Tone.NeedsYou
         }
-        return HeldUp(text, problem = state == RowState.Failed, HeldUp.Mark.Agent)
+        return HeldUp(text, tone, HeldUp.Mark.Agent)
     }
     if (state == RowState.Working || item.nextStep?.group == NextStepGroup.UnderWay) return null
     // Said in full by the computer where it tried to put it right and couldn't.
     val said = item.stepText()?.takeIf { item.stepNeedsYou }?.let { if (it.last() in ".!?…") it else "$it." }
     if (pullRequest != null) {
-        if (pullRequest.conflicts) return HeldUp(said ?: "Has merge conflicts.", problem = true, HeldUp.Mark.Conflicts)
+        if (pullRequest.conflicts) return HeldUp(said ?: "Has merge conflicts.", HeldUp.Tone.Problem, HeldUp.Mark.Conflicts)
         val failed = pullRequest.checks?.failed ?: 0
-        if (failed > 0) return HeldUp(said ?: if (failed == 1) "1 check fails." else "$failed checks fail.", problem = true, HeldUp.Mark.Failed)
-        if (pullRequest.review == ReviewState.ChangesRequested) return HeldUp(said ?: "A reviewer asked for changes.", problem = true, HeldUp.Mark.Review)
+        if (failed > 0) return HeldUp(said ?: if (failed == 1) "1 check fails." else "$failed checks fail.", HeldUp.Tone.Problem, HeldUp.Mark.Failed)
+        if (pullRequest.review == ReviewState.ChangesRequested) return HeldUp(said ?: "A reviewer asked for changes.", HeldUp.Tone.Problem, HeldUp.Mark.Review)
     }
-    if (item.unpushed) return HeldUp(said ?: "Has commits that aren’t pushed.", problem = false, HeldUp.Mark.Unpushed)
-    if (said != null) return HeldUp(said, problem = false, HeldUp.Mark.Other)
+    // Nobody is about to merge a draft, so what it lacks can wait.
+    val lacks = if (said == null && pullRequest?.draft == true) HeldUp.Tone.Quiet else HeldUp.Tone.NeedsYou
+    if (item.unpushed) return HeldUp(said ?: "Has commits that aren’t pushed.", lacks, HeldUp.Mark.Unpushed)
+    if (said != null) return HeldUp(said, HeldUp.Tone.NeedsYou, HeldUp.Mark.Other)
     val cancelled = pullRequest?.checks?.takeIf { it.pending == 0 }?.cancelled ?: 0
-    if (cancelled > 0) return HeldUp(if (cancelled == 1) "1 check was cancelled." else "$cancelled checks were cancelled.", problem = false, HeldUp.Mark.Other)
-    if (item.uncommitted > 0) return HeldUp("Has changes that aren’t committed.", problem = false, HeldUp.Mark.Other)
+    if (cancelled > 0) return HeldUp(if (cancelled == 1) "1 check was cancelled." else "$cancelled checks were cancelled.", lacks, HeldUp.Mark.Other)
+    if (item.uncommitted > 0) return HeldUp("Has changes that aren’t committed.", HeldUp.Tone.Quiet, HeldUp.Mark.Other)
     return null
 }
 
 /** Whether [item] can be merged as it is, as far as its computer knows. */
 internal fun readyToMerge(item: WorkItem, held: HeldUp?): Boolean =
-    held == null && item.pullRequest?.state == PullRequestState.Open && item.nextStep?.group == NextStepGroup.ReadyToMerge
+    (held == null || held.tone == HeldUp.Tone.Quiet) && item.pullRequest?.state == PullRequestState.Open && item.nextStep?.group == NextStepGroup.ReadyToMerge
 
-/** What stands before an item: what holds it up, that an agent is on it, that it is ready to merge, or what it is. */
+/** What stands before an item: that an agent works on it, that it is ready to merge, how its agent stands otherwise, what holds it up, or what it is. */
 @Composable
 private fun WorkRowMark(item: WorkItem, held: HeldUp?, state: RowState?, modifier: Modifier) {
-    val status = LocalStatusColors.current
-    if (state != null && (held == null || held.mark == HeldUp.Mark.Agent)) return RowStateMark(state, modifier)
     val pullRequest = item.pullRequest
     val glyph = when (held?.mark) {
         HeldUp.Mark.Conflicts -> Icons.Outlined.Warning
@@ -428,8 +441,11 @@ private fun WorkRowMark(item: WorkItem, held: HeldUp?, state: RowState?, modifie
         else -> null
     }
     when {
-        held != null -> Icon(glyph ?: workMark(pullRequest), null, modifier, tint = if (held.problem) MaterialTheme.colorScheme.error else status.attention)
-        readyToMerge(item, held) -> Icon(Icons.Outlined.Check, null, modifier, tint = status.success)
+        // An agent at work may be changing it, which its computer notices a little later.
+        readyToMerge(item, held) && state != RowState.Working -> Icon(Icons.Outlined.Check, null, modifier, tint = LocalStatusColors.current.success)
+        state != null && (held == null || held.mark == HeldUp.Mark.Agent) -> RowStateMark(state, modifier)
+        // What a draft lacks can wait because it is one, so its mark says that.
+        held != null -> Icon(glyph?.takeIf { held.tone != HeldUp.Tone.Quiet } ?: workMark(pullRequest), null, modifier, tint = held.tone.color())
         // Green says that it is ready.
         pullRequest?.state == PullRequestState.Open -> Icon(workMark(pullRequest), null, modifier, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         else -> Icon(workMark(pullRequest), null, modifier, tint = workTint(pullRequest))
@@ -495,7 +511,7 @@ private fun WorkRow(
                 Text(relativeAge(item.touchedAt, now).orEmpty(), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
             }
             if (held != null || summary != null) {
-                val tint = if (held?.problem == true) colors.error else LocalStatusColors.current.attention
+                val tint = held?.tone?.color() ?: Color.Unspecified
                 Text(
                     buildAnnotatedString {
                         held?.let { withStyle(SpanStyle(color = tint)) { append(it.text) } }

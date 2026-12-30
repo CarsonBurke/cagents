@@ -32,7 +32,6 @@ import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
-import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.NotificationsNone
@@ -231,7 +230,7 @@ private fun GlyphMark(glyph: StepGlyph) {
         StepGlyph.Succeeded -> { { Icon(Icons.Outlined.Check, "Finished", Modifier.size(16.dp), tint = status.success) } }
         StepGlyph.Denied -> { { Icon(Icons.Outlined.Block, "Denied", Modifier.size(16.dp), tint = ink) } }
         StepGlyph.Stopped, StepGlyph.Ended -> { { Icon(Icons.Outlined.StopCircle, "Stopped", Modifier.size(16.dp), tint = ink) } }
-        StepGlyph.Waiting -> { { Icon(Icons.Outlined.HourglassEmpty, "Waiting on background work", Modifier.size(16.dp), tint = status.attention) } }
+        StepGlyph.Waiting -> { { Icon(DesktopMark.Background, "Waiting on background work", Modifier.size(16.dp), tint = status.working) } }
         StepGlyph.Failed, StepGlyph.PartlyFailed, StepGlyph.None -> return
     }
     Spacer(Modifier.width(8.dp))

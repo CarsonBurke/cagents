@@ -43,12 +43,32 @@ class WorkFactsTest {
     }
 
     @Test
+    fun onlyWhatWaitsForThePersonIsYellow() {
+        fun tone(item: WorkItem, state: RowState? = null) = heldUp(item, state)?.tone
+        val item = WorkItem("i", pullRequest = open)
+        assertEquals(HeldUp.Tone.NeedsYou, tone(item, RowState.Question))
+        assertEquals(HeldUp.Tone.NeedsYou, tone(item.copy(unpushed = true)), "merging would leave them out")
+        assertEquals(HeldUp.Tone.Problem, tone(item.copy(pullRequest = open.copy(conflicts = true))))
+        assertEquals(HeldUp.Tone.Quiet, tone(item.copy(uncommitted = 1)))
+        assertEquals(HeldUp.Tone.Quiet, tone(item, RowState.Limited), "it goes on by itself")
+        val cancelled = open.copy(checks = CheckCounts(passed = 3, cancelled = 1))
+        assertEquals(HeldUp.Tone.NeedsYou, tone(item.copy(pullRequest = cancelled)))
+        val draft = item.copy(pullRequest = cancelled.copy(draft = true))
+        assertEquals(HeldUp.Tone.Quiet, tone(draft), "nobody is about to merge it")
+        assertEquals(HeldUp.Tone.Quiet, tone(draft.copy(unpushed = true)))
+        val sentBack = NextStep(NextStepGroup.NeedsYou, "Its agent couldn't fix `test`")
+        assertEquals(HeldUp.Tone.NeedsYou, tone(draft.copy(unpushed = true, nextStep = sentBack)), "its computer asks for the person")
+    }
+
+    @Test
     fun onlyWhatCanBeMergedIsMarkedReady() {
         val passed = WorkItem("i", pullRequest = open.copy(checks = CheckCounts(passed = 3)))
         assertFalse(readyToMerge(passed, null), "it may still wait for a review")
         val ready = passed.copy(nextStep = NextStep(NextStepGroup.ReadyToMerge))
         assertTrue(readyToMerge(ready, null))
         assertFalse(readyToMerge(ready, heldUp(ready, RowState.Approval)))
+        val uncommitted = ready.copy(uncommitted = 1)
+        assertTrue(readyToMerge(uncommitted, heldUp(uncommitted, null)), "a file nobody committed doesn't keep it from being merged")
     }
 
     @Test
@@ -57,6 +77,15 @@ class WorkFactsTest {
         assertNull(held(failing, RowState.Working))
         assertNull(held(failing.copy(nextStep = NextStep(NextStepGroup.UnderWay, "An agent works on it"))))
         assertEquals("Its agent is out of usage.", held(failing, RowState.Limited))
+    }
+
+    @Test
+    fun anAgentOutOfUsageDoesNotHideWhatTheComputerSays() {
+        val tried = WorkItem("i", pullRequest = open.copy(conflicts = true), nextStep = NextStep(NextStepGroup.NeedsYou, "Still conflicts with `main` after two tries"))
+        assertEquals("Still conflicts with main after two tries.", held(tried, RowState.Limited), "it asks for the person")
+        val ready = WorkItem("i", pullRequest = open, nextStep = NextStep(NextStepGroup.ReadyToMerge))
+        assertTrue(readyToMerge(ready, heldUp(ready, RowState.Limited)), "it can be merged without that agent")
+        assertEquals("Its agent is out of usage.", held(ready, RowState.Limited), "what it was last asked for may be missing")
     }
 
     @Test
