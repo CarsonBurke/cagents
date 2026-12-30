@@ -6479,9 +6479,7 @@ fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
             unread: attention.unread != 0,
             activity: attention.activity(),
             has_panes: true,
-            scheduled: None,
-            unfinished: None,
-            background: None,
+            ..WorktreeRowState::default()
         };
         let name = worktree_accessible_name(&row, false, false, &state).into_owned();
         assert_eq!(
