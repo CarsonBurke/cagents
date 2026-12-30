@@ -81,7 +81,7 @@ struct State {
     wait: Option<ActivityState>,
     /// Whether a usage limit stops the conversation, as the daemon judges
     /// it: the same judgment that marks its tab and sidebar row.
-    limited: bool,
+    limited: Option<crate::sidebar::AttentionState>,
     busy: bool,
     /// Whether the turn was told to stop, by the provider's account or by a
     /// Stop of the reader's it has yet to act on.
@@ -401,7 +401,8 @@ impl Runtime {
             exited: snapshot.exited && !returns,
             owns_listener: snapshot.exited && !returns && self.session.owns_codex_listener(),
             wait,
-            limited: self.usage_limit.is_some() || self.goes_on_after_limit(),
+            limited: (self.usage_limit.is_some() || self.goes_on_after_limit())
+                .then(|| self.limit_state()),
             busy: snapshot.busy,
             stopping: self.stopping_turn(),
             overdue_stop: self.overdue_stop(),
@@ -462,7 +463,7 @@ impl State {
     /// report stays until the next turn.
     fn errs(&self, text: Text<&str>, failure: Option<&chat::failure::Failure<'_>>) -> bool {
         text.reported_errors().next().is_some()
-            && (self.limited
+            && (self.limited.is_some()
                 || failure
                     .is_none_or(|failure| failure.kind != chat::failure::FailureKind::AccountLimit))
     }
@@ -630,13 +631,8 @@ impl State {
         // as the daemon judges it, so the two never disagree. A wait outranks
         // it there, so it does here too. When it resets is said where the
         // conversation says what it waits for.
-        let limited = self.limited && self.wait.is_none();
-        let limit_label = limited.then(|| {
-            crate::sidebar::AttentionState::Limited
-                .look()
-                .label
-                .to_owned()
-        });
+        let limited = self.limited.filter(|_| self.wait.is_none());
+        let limit_label = limited.map(|limited| limited.look().label.to_owned());
         // The person is asked for something, which a failure doesn't hide,
         // but for one that their answer can't go anywhere past.
         let named = active.as_ref().filter(|failure| {
@@ -718,14 +714,16 @@ impl State {
                 None => format!("{failed} failed"),
             });
         }
-        if working + waiting + on_background_work + failed > 0 || failure_label.is_some() || limited
+        if working + waiting + on_background_work + failed > 0
+            || failure_label.is_some()
+            || limited.is_some()
         {
             return (
-                if limited {
+                if let Some(limited) = limited {
                     // A usage limit waits on a reset or another account,
                     // not on a fix: the limit's own mark, not a failure's,
                     // and the tab's, which a limit outranks work on too.
-                    crate::sidebar::AttentionState::Limited.glyph()
+                    limited.glyph()
                 } else if working > 0 || self.busy {
                     Some(Icon::AgentWorking)
                 } else if failure_label.is_some() || failed > 0 {

@@ -935,6 +935,7 @@ impl SidebarState {
             self.has_card_update(card),
             self.update_concerns.get(&card).copied(),
         )
+        .waiting_for_usage(self.usage_waits.contains(&card))
         .page_asking(self.page_dialogs.contains(&card))
     }
 

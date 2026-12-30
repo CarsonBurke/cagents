@@ -985,7 +985,10 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
         state.set_halts(halts.iter().cloned().collect());
         state
     };
-    let limit = Halt::OutOfUsage("Out of usage until 17:00".into());
+    let limit = Halt::OutOfUsage {
+        words: "Out of usage until 17:00".into(),
+        goes_on: false,
+    };
 
     let author = state(&item, &[(session(1), cut_off(None))]);
     let name = row_name(&author);
@@ -1306,7 +1309,10 @@ fn a_row_says_both_that_its_agent_stopped_and_what_blocks_the_work() {
     assert_eq!(conflicting.matches("merge conflicts").count(), 1);
     let reviewed = name(
         |pull_request| pull_request.review = Some(work::Review::ChangesRequested),
-        Halt::OutOfUsage("Out of usage".into()),
+        Halt::OutOfUsage {
+            words: "Out of usage".into(),
+            goes_on: false,
+        },
     );
     assert!(
         reviewed.contains(", Out of usage, Changes requested, "),
@@ -1320,7 +1326,13 @@ fn the_selected_work_whose_agents_stopped_is_marked_as_done() {
     let mut state = listed(vec![candidate(1, "One", 10), candidate(2, "Two", 20)]);
     state.set_halts(HashMap::from([
         (session(1), cut_off(None)),
-        (session(2), Halt::OutOfUsage("Out of usage".into())),
+        (
+            session(2),
+            Halt::OutOfUsage {
+                words: "Out of usage".into(),
+                goes_on: false,
+            },
+        ),
     ]));
     assert!(state.update(Action::SettleSelected).is_empty());
     state.update(Action::SelectAll);
@@ -5626,7 +5638,10 @@ fn commits_not_pushed_are_yellow_once_they_are_left_for_the_person() {
         let mut state = viewing(board(&["atlas"], vec![item]), Vec::new());
         // The row says beside the commits that an agent is out of usage.
         let limited = there.as_ref().filter(|there| there.standing.is_some());
-        let out_of_usage = Halt::OutOfUsage("Out of usage until 17:00".into());
+        let out_of_usage = Halt::OutOfUsage {
+            words: "Out of usage until 17:00".into(),
+            goes_on: false,
+        };
         state.set_halts(
             limited
                 .map(|there| (there.id, out_of_usage))

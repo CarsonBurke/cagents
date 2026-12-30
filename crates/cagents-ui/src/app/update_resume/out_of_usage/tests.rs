@@ -330,7 +330,7 @@ fn a_turn_off_screen_changes_what_is_said_of_the_wait() {
             assert_eq!(
                 matches!(
                     app.candidates_ui.halted().get(&chat),
-                    Some(Halt::OutOfUsage(_))
+                    Some(Halt::OutOfUsage { goes_on: true, .. })
                 ),
                 waits,
                 "{state:?}, turn_ran: {turn_ran}"
