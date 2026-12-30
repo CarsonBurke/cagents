@@ -1,52 +1,48 @@
-//! Compact tracked-path sets, index census snapshots, status-read evidence, and worktree metadata.
+//! What each worktree's index tracks, status-read evidence, and worktree metadata.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::*;
 
-/// Paths relative to a worktree root, sorted and kept in one allocation. A
-/// large checkout tracks tens of thousands of paths, and each watcher owner
-/// holds them for every worktree.
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
-pub(super) struct PathSet {
-    pub(super) text: Box<[u8]>,
-    /// Where each path ends in `text`.
-    pub(super) ends: Box<[u32]>,
+/// Names in the order of their bytes, kept in one allocation.
+#[derive(PartialEq, Eq, Hash)]
+struct Names {
+    text: Box<[u8]>,
+    /// Where each name ends in `text`.
+    ends: Box<[usize]>,
 }
 
-impl PathSet {
-    pub(super) fn new<'a>(paths: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, String> {
-        let mut paths = paths.into_iter().collect::<Vec<_>>();
-        paths.sort_unstable();
-        paths.dedup();
-        let mut text = Vec::with_capacity(paths.iter().map(|path| path.len()).sum());
-        let mut ends = Vec::with_capacity(paths.len());
-        for path in paths {
-            text.extend_from_slice(path);
-            ends.push(
-                u32::try_from(text.len())
-                    .map_err(|_| "the worktree tracks too many paths to watch".to_owned())?,
-            );
+impl Names {
+    fn new(names: &[&[u8]]) -> Self {
+        let mut end = 0;
+        Self {
+            text: names.concat().into(),
+            ends: names
+                .iter()
+                .map(|name| {
+                    end += name.len();
+                    end
+                })
+                .collect(),
         }
-        Ok(Self {
-            text: text.into(),
-            ends: ends.into(),
-        })
     }
 
-    pub(super) fn get(&self, index: usize) -> &[u8] {
+    fn get(&self, index: usize) -> &[u8] {
         let start = index
             .checked_sub(1)
-            .map_or(0, |previous| self.ends[previous] as usize);
-        &self.text[start..self.ends[index] as usize]
+            .map_or(0, |previous| self.ends[previous]);
+        &self.text[start..self.ends[index]]
     }
 
-    pub(super) fn contains(&self, path: &Path) -> bool {
-        let path = path.as_os_str().as_bytes();
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.ends.len()).map(|index| self.get(index))
+    }
+
+    fn contains(&self, name: &[u8]) -> bool {
         let (mut low, mut high) = (0, self.ends.len());
         while low < high {
             let middle = low + (high - low) / 2;
-            match self.get(middle).cmp(path) {
+            match self.get(middle).cmp(name) {
                 Ordering::Less => low = middle + 1,
                 Ordering::Equal => return true,
                 Ordering::Greater => high = middle,
@@ -54,27 +50,132 @@ impl PathSet {
         }
         false
     }
+}
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = &Path> {
-        (0..self.ends.len()).map(|index| Path::new(OsStr::from_bytes(self.get(index))))
+/// What an index tracks in one directory and below.
+#[derive(PartialEq, Eq)]
+pub(super) struct Directory {
+    /// Of the names and of what is inside, so that directories that differ
+    /// mostly show it at once.
+    digest: u64,
+    /// In the index's order, for which a directory's name ends in a slash.
+    names: Names,
+    /// The directories in it, by the place of their names.
+    inside: Box<[(usize, Arc<Directory>)]>,
+}
+
+impl Directory {
+    fn new(names: Names, inside: Box<[(usize, Arc<Self>)]>) -> Self {
+        let mut hasher = DefaultHasher::new();
+        (&names, &inside).hash(&mut hasher);
+        Self {
+            digest: hasher.finish(),
+            names,
+            inside,
+        }
+    }
+
+    /// Each directory in it, with its name.
+    pub(super) fn directories(&self) -> impl DoubleEndedIterator<Item = (&OsStr, &Self)> {
+        self.inside.iter().map(|(index, directory)| {
+            let name = self.names.get(*index);
+            (OsStr::from_bytes(&name[..name.len() - 1]), &**directory)
+        })
+    }
+
+    fn directory(&self, name: &[u8]) -> Option<&Self> {
+        let place = self.inside.binary_search_by(|(index, _)| {
+            let known = self.names.get(*index);
+            let (start, rest) = known.split_at(name.len().min(known.len()));
+            start.cmp(name).then_with(|| rest.cmp(b"/"))
+        });
+        Some(&self.inside[place.ok()?].1)
+    }
+
+    /// All names in it, with what is in those that are directories.
+    fn entries(&self) -> impl Iterator<Item = (&[u8], Option<&Self>)> {
+        let mut inside = self.inside.iter().peekable();
+        self.names.iter().enumerate().map(move |(index, name)| {
+            let directory = inside.next_if(|(place, _)| *place == index);
+            (name, directory.map(|(_, directory)| &**directory))
+        })
     }
 }
 
-impl std::fmt::Debug for PathSet {
+impl Hash for Directory {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.digest.hash(state);
+    }
+}
+
+impl std::fmt::Debug for Directory {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "PathSet({} paths)", self.ends.len())
+        write!(formatter, "Directory({} names)", self.names.ends.len())
     }
 }
 
-/// What a worktree's index tracks. Branches rarely add or remove files, so
-/// most worktrees of a repository track the same paths and share one census,
-/// which a re-plan that finds them unchanged keeps as well. A worktree whose
-/// files are not watched has the empty census, read from nothing.
-#[derive(Debug, Default, PartialEq, Eq, Hash)]
+/// Finds a directory by all that is tracked in it, so that worktrees which
+/// track the same there hold it once.
+#[derive(Default)]
+pub(super) struct Directories(HashSet<Arc<Directory>>);
+
+impl Directories {
+    /// Those that `censuses` hold.
+    pub(super) fn of<'a>(censuses: impl IntoIterator<Item = &'a Census>) -> Self {
+        let mut known = Self::default();
+        let mut next = censuses
+            .into_iter()
+            .filter_map(|census| census.root.as_ref())
+            .collect::<Vec<_>>();
+        while let Some(directory) = next.pop() {
+            // With one that is known already, so is all that is inside.
+            if known.0.insert(directory.clone()) {
+                next.extend(directory.inside.iter().map(|(_, directory)| directory));
+            }
+        }
+        known
+    }
+
+    /// The directory that has all of `files` in it or below. They are in the
+    /// index's order, and its own path is the first `start` bytes of each.
+    fn holding(&mut self, files: &[&[u8]], start: usize) -> Arc<Directory> {
+        let mut names = Vec::new();
+        let mut inside = Vec::new();
+        let mut rest = files;
+        while let Some((file, others)) = rest.split_first() {
+            let name = &file[start..];
+            let Some(slash) = name.iter().position(|byte| *byte == b'/') else {
+                names.push(name);
+                rest = others;
+                continue;
+            };
+            let name = &name[..=slash];
+            // The index lists what is in a directory in one piece.
+            let count = rest.partition_point(|file| file[start..].starts_with(name));
+            let (files, others) = rest.split_at(count);
+            inside.push((names.len(), self.holding(files, start + name.len())));
+            names.push(name);
+            rest = others;
+        }
+        let directory = Directory::new(Names::new(&names), inside.into());
+        if let Some(known) = self.0.get(&directory) {
+            return known.clone();
+        }
+        let directory = Arc::new(directory);
+        self.0.insert(directory.clone());
+        directory
+    }
+}
+
+/// What a worktree's index tracks. A branch adds or removes files in a few
+/// directories, and has all others, and what they hold, in common with the
+/// repository's other worktrees.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Census {
-    pub(super) files: PathSet,
-    /// Every directory on the way to a file; the root is the empty path.
-    pub(super) directories: PathSet,
+    /// None for a worktree whose files are not watched: its index is not read.
+    pub(super) root: Option<Arc<Directory>>,
+    /// How many files there are.
+    pub(super) files: usize,
     pub(super) submodules: bool,
 }
 
@@ -82,20 +183,62 @@ impl Census {
     pub(super) fn new<'a>(
         files: impl IntoIterator<Item = &'a [u8]>,
         submodules: bool,
-    ) -> Result<Self, String> {
-        let files = PathSet::new(files)?;
-        let directories = PathSet::new(
-            files
-                .iter()
-                .flat_map(|file| file.ancestors().skip(1))
-                .chain([Path::new("")])
-                .map(|directory| directory.as_os_str().as_bytes()),
-        )?;
-        Ok(Self {
-            files,
-            directories,
+        known: &mut Directories,
+    ) -> Self {
+        let mut files = files
+            .into_iter()
+            // Nothing can open or watch a longer path. This also bounds how
+            // deep directories nest, whatever a repository tracks.
+            .filter(|file| file.len() < libc::PATH_MAX as usize)
+            .collect::<Vec<_>>();
+        files.sort_unstable();
+        files.dedup();
+        Self {
+            root: Some(known.holding(&files, 0)),
+            files: files.len(),
             submodules,
-        })
+        }
+    }
+
+    /// Calls `visit` with the path of each file, in the index's order, for as
+    /// long as it returns `Some`.
+    pub(super) fn each_file(&self, mut visit: impl FnMut(&[u8]) -> Option<()>) -> Option<()> {
+        let mut path = Vec::new();
+        let mut open = Vec::from_iter(self.root.iter().map(|root| (0, root.entries())));
+        while let Some((start, entries)) = open.last_mut() {
+            let Some((name, directory)) = entries.next() else {
+                open.pop();
+                continue;
+            };
+            path.truncate(*start);
+            path.extend_from_slice(name);
+            match directory {
+                Some(directory) => open.push((path.len(), directory.entries())),
+                None => visit(&path)?,
+            }
+        }
+        Some(())
+    }
+
+    /// Whether `path`, relative to the root, is a file or a directory on the
+    /// way to one.
+    fn tracks(&self, path: &Path) -> Option<Tracked> {
+        let mut directory = self.root.as_deref()?;
+        let mut names = path
+            .as_os_str()
+            .as_bytes()
+            .split(|byte| *byte == b'/')
+            .filter(|name| !name.is_empty());
+        while let Some(name) = names.next() {
+            match directory.directory(name) {
+                Some(inside) => directory = inside,
+                None => {
+                    let file = names.next().is_none() && directory.names.contains(name);
+                    return file.then_some(Tracked::File);
+                }
+            }
+        }
+        Some(Tracked::Directory)
     }
 }
 
@@ -422,7 +565,7 @@ pub struct Worktree {
     pub git_dir: PathBuf,
     pub(super) metadata: WorktreeMetadata,
     pub(super) interest: Interest,
-    pub(super) census: Arc<Census>,
+    pub(super) census: Census,
     /// The index `census` was read from, taken before reading it: a write
     /// that lands during the read changes it, so the next plan reads again.
     pub(super) index: Option<FileIdentity>,
@@ -473,24 +616,7 @@ impl Worktree {
 
     /// Whether `path` is a tracked file or a directory on the way to one.
     pub(super) fn tracks(&self, path: &Path) -> Option<Tracked> {
-        let relative = path.strip_prefix(&self.root).ok()?;
-        if self.census.directories.contains(relative) {
-            Some(Tracked::Directory)
-        } else {
-            self.census
-                .files
-                .contains(relative)
-                .then_some(Tracked::File)
-        }
-    }
-
-    /// `relative` beneath the root; `join("")` would append a separator.
-    pub(super) fn absolute(&self, relative: &Path) -> PathBuf {
-        if relative.as_os_str().is_empty() {
-            self.root.clone()
-        } else {
-            self.root.join(relative)
-        }
+        self.census.tracks(path.strip_prefix(&self.root).ok()?)
     }
 }
 

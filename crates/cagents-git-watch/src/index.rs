@@ -58,13 +58,12 @@ fn matches_entries(bytes: &[u8], oid_bytes: usize, census: &Census) -> Option<()
     let (header, mut entries) = data.split_first_chunk::<12>()?;
     let version = u32::from_be_bytes(header[4..8].try_into().ok()?);
     let count = u32::from_be_bytes(header[8..12].try_into().ok()?) as usize;
-    if &header[..4] != b"DIRC" || !matches!(version, 2 | 3) || count != census.files.ends.len() {
+    if &header[..4] != b"DIRC" || !matches!(version, 2 | 3) || count != census.files {
         return None;
     }
 
     let mut gitlinks = false;
-    for index in 0..count {
-        let path = census.files.get(index);
+    census.each_file(|path| {
         let mode = u32::from_be_bytes(entries.get(24..28)?.try_into().ok()?);
         match mode {
             0o100644 | 0o100755 | 0o120000 => {}
@@ -97,7 +96,8 @@ fn matches_entries(bytes: &[u8], oid_bytes: usize, census: &Census) -> Option<()
             return None;
         }
         entries = entries.get(entry_end..)?;
-    }
+        Some(())
+    })?;
     // Split and sparse indexes use required (lowercase) extensions and can
     // represent paths outside the entries above. Let Git interpret them.
     while !entries.is_empty() {

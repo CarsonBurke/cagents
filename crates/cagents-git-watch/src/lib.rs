@@ -33,8 +33,8 @@ mod index;
 mod link_probe;
 
 use census::{
-    Census, FileIdentity, LinkedAdministration, Tracked, WORKTREE_METADATA_DIRECTORIES,
-    WorktreeMetadata, directory_identity,
+    Census, Directories, FileIdentity, LinkedAdministration, Tracked,
+    WORKTREE_METADATA_DIRECTORIES, WorktreeMetadata, directory_identity,
 };
 pub use census::{Interest, StatusRead, Worktree, checkout_removed};
 use configuration::{Bearing, Moved, Settings};
@@ -253,11 +253,9 @@ impl Project {
             .flat_map(|previous| &previous.worktrees)
             .map(|worktree| (worktree.id, worktree))
             .collect::<HashMap<_, _>>();
-        // Most worktrees of a repository track the same paths: one census
-        // serves them all, found by its contents rather than compared with
-        // every worktree's in turn. Hashing a census reads all of its paths,
-        // so the known ones are indexed only once an index is actually read.
-        let mut censuses: Option<HashSet<Arc<Census>>> = None;
+        // Looked up by what is in them, and so gathered only once an index is
+        // actually read.
+        let mut directories: Option<Directories> = None;
         let mut worktrees = Vec::new();
         for record in records.iter().filter(|record| !record.bare) {
             let interest = interest(record.id);
@@ -305,7 +303,7 @@ impl Project {
                     git_dir,
                     metadata,
                     interest,
-                    census: Arc::default(),
+                    census: Census::default(),
                     index: None,
                     polling: None,
                 });
@@ -341,25 +339,13 @@ impl Project {
                     let paths = git
                         .index_paths(&record.path, cancellation)
                         .map_err(|error| error.to_string())?;
-                    let census = Arc::new(Census::new(
+                    Census::new(
                         paths.paths.iter().map(|path| path.as_os_str().as_bytes()),
                         paths.gitlinks,
-                    )?);
-                    let censuses = censuses.get_or_insert_with(|| {
-                        let mut shared = HashSet::new();
-                        retained
-                            .values()
-                            .filter(|worktree| shared.insert(Arc::as_ptr(&worktree.census)))
-                            .map(|worktree| worktree.census.clone())
-                            .collect()
-                    });
-                    match censuses.get(&census) {
-                        Some(known) => known.clone(),
-                        None => {
-                            censuses.insert(census.clone());
-                            census
-                        }
-                    }
+                        directories.get_or_insert_with(|| {
+                            Directories::of(retained.values().map(|worktree| &worktree.census))
+                        }),
+                    )
                 }
             };
             let worktree_polling = if census.submodules {
@@ -1340,38 +1326,30 @@ impl Registrations {
         checks: &mut usize,
         inspect: &mut impl FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
     ) -> bool {
-        let mut blocked = BTreeSet::new();
-        // The census includes every ancestor, sorted before its children.
-        // One no-follow check per directory suffices; a non-directory
-        // ancestor excludes its entire subtree without reopening it.
-        for relative in worktree.census.directories.iter() {
+        // One no-follow check per directory suffices. What is in one that is
+        // missing, or is none, is never looked at.
+        let root = worktree.census.root.as_deref();
+        let mut next = Vec::from_iter(root.map(|root| (worktree.root.clone(), root)));
+        while let Some((path, directory)) = next.pop() {
             if *candidates == 0 {
                 self.content_failure(id, worktree.id, WATCH_LIMIT);
                 return false;
             }
             *candidates -= 1;
-            if relative
-                .ancestors()
-                .any(|ancestor| blocked.contains(ancestor))
-            {
-                continue;
-            }
             match self.claim(
                 id,
-                worktree.absolute(relative),
+                path.clone(),
                 RecursiveMode::NonRecursive,
                 limit,
                 checks,
                 inspect,
             ) {
-                Claim::Watched => {}
-                Claim::Absent => {
-                    blocked.insert(relative.to_owned());
+                Claim::Watched => {
+                    let inside = directory.directories().rev();
+                    next.extend(inside.map(|(name, inside)| (path.join(name), inside)));
                 }
-                Claim::Unreadable(error) => {
-                    self.content_failure(id, worktree.id, &error);
-                    blocked.insert(relative.to_owned());
-                }
+                Claim::Absent => {}
+                Claim::Unreadable(error) => self.content_failure(id, worktree.id, &error),
                 Claim::Exhausted => {
                     self.content_failure(id, worktree.id, WATCH_LIMIT);
                     return false;
