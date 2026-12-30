@@ -1070,12 +1070,8 @@ impl Runtime {
                     .into()
                 }
             };
-            let mut pointed = widget::mouse_area(row_element);
-            if let Some(marks) = marks {
-                pointed = pointed.on_enter(marks);
-            }
             rows.push(crate::ui_controls::listbox::option(
-                pointed,
+                crate::ui_controls::pointed(row_element, marks),
                 chosen == Some(index),
             ));
         }

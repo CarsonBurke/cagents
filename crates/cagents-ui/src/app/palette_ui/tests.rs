@@ -76,8 +76,7 @@ fn a_dialog_a_palette_entry_opens_hands_tab_back_when_it_closes() {
 }
 
 /// One result is highlighted, whichever of the pointer and the keys moved
-/// last: the pointer moves the row Enter takes and draws nothing of its own,
-/// but one resting where the palette opens beneath it moves nothing.
+/// last: the pointer moves the row Enter takes and draws nothing of its own.
 #[test]
 fn the_pointer_moves_the_row_enter_takes() {
     for theme in [cosmic::Theme::light(), cosmic::Theme::dark()] {
@@ -90,29 +89,13 @@ fn the_pointer_moves_the_row_enter_takes() {
     let mut app = super::super::tests::context_inspector_test_app(false);
     drop(app.update(Message::Palette(Action::Open)));
     assert_eq!(app.selected_palette_index(), Some(0));
-    let mut point = |index, x| {
-        let at = iced::Point::new(x, 4.0);
-        drop(app.update(Message::Palette(Action::Pointed { index, at })));
-        app.selected_palette_index()
-    };
-    assert_eq!(point(2, 10.0), Some(0), "it rests there");
-    assert_eq!(point(2, 10.0), Some(0), "and still does");
-    assert_eq!(point(2, 11.0), Some(2));
-    assert_eq!(point(1, 11.0), Some(1));
+    drop(app.update(Message::Palette(Action::Pointed(1))));
+    assert_eq!(app.selected_palette_index(), Some(1));
     drop(app.step_palette_selection(ListStep::Next));
     assert_eq!(
         app.selected_palette_index(),
         Some(2),
         "the keys go on from it"
-    );
-    drop(app.update(Message::Palette(Action::Close)));
-    drop(app.update(Message::Palette(Action::Open)));
-    let at = iced::Point::new(12.0, 4.0);
-    drop(app.update(Message::Palette(Action::Pointed { index: 2, at })));
-    assert_eq!(
-        app.selected_palette_index(),
-        Some(0),
-        "it opened beneath it"
     );
 }
 

@@ -1022,9 +1022,10 @@ impl Editor {
             ))
             .on_press(message);
             // The pointer moves the row Enter takes, as the arrows do.
-            widget::mouse_area(button)
-                .on_enter(Message::QuickOpenPointed(index))
-                .into()
+            cagents_ui_kit::ui_controls::pointed(
+                button,
+                (index != selected).then_some(Message::QuickOpenPointed(index)),
+            )
         };
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
         let mut caption: Option<String>;
