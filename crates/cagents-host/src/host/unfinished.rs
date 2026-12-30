@@ -37,6 +37,7 @@
 //! SQLite is the writer thread's alone.
 
 mod latest;
+pub(in crate::host) use latest::goes_on;
 mod picked;
 mod store;
 

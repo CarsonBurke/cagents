@@ -968,12 +968,10 @@ fn changed_for_instance(
             }
             return;
         }
-        if matches!(
-            &update,
-            Update::Activity { .. } | Update::Latest(_) | Update::ConversationNameChanged
-        ) && let Some(flush) = host.services().transcript_flush()
+        if let Some(news) = transcript_flush::News::of(&update)
+            && let Some(flush) = host.services().transcript_flush()
         {
-            flush.changed(id, stream.current_session().launch);
+            flush.changed(id, stream.current_session().launch, news);
         }
         match &update {
             Update::Activity { state, .. } if !stream.handle.is_ending() => {

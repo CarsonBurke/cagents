@@ -11,9 +11,13 @@
 //! the next one or for the kernel. Its subagents' own files are left to the
 //! kernel. Muse flushes its own after every record.
 //!
-//! Nothing waits for it: a change is handed to one thread, which alone looks
-//! for files and touches the disk. A disk that hangs holds up that thread and
-//! no chat.
+//! To flush a few new lines, a file system writes many times as much of its own
+//! records, and files flushed at the same moment share most of those. So the
+//! chats with something new are flushed together, in rounds some seconds apart.
+//! Only a prompt, or where a turn begins or ends, doesn't wait for the next one.
+//!
+//! No chat waits for any of it: a change is handed to one thread, and a disk
+//! that hangs holds up only that one.
 
 use std::{
     collections::BTreeMap,
@@ -21,51 +25,84 @@ use std::{
     io,
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
-    agent::Provider,
-    chat::Launch,
+    agent::{ActivityState, Provider},
+    chat::{Launch, latest::Latest, runtime::Update},
     host::{
         service::{self, Next},
-        state::HostState,
+        state::{HostState, side_by_side},
+        unfinished,
     },
     model::TerminalId,
 };
 
 const SERVICE: &str = "cagents-transcript-flush";
 
-/// The wait before each look at a conversation that changed. Its provider can
-/// write a moment after it reported the change, and one that is only starting
-/// has no file for a while.
+/// How long after it changed a conversation is looked at. Its provider can
+/// write seconds after it reported the change, and other things before: Claude
+/// Code writes a message only once the whole of it is finished. One that is
+/// only starting has no file for a while.
 const LOOKS: [Duration; 3] = [
     Duration::from_millis(500),
     Duration::from_secs(5),
-    Duration::from_secs(10),
+    Duration::from_secs(15),
 ];
 
-/// The least time between two looks at one conversation, however often it
-/// changes.
+/// The least time between two rounds, however often conversations change.
 const BETWEEN: Duration = Duration::from_secs(5);
 
-/// How long a conversation is remembered after its last look, so that the next
-/// one keeps its distance and flushes no more than what is new.
+/// The least time between two rounds when what is new presses.
+const PRESSING: Duration = Duration::from_secs(1);
+
+/// How long a conversation is remembered after it changed, so that its next
+/// look flushes no more than what is new.
 const REMEMBERED: Duration = Duration::from_secs(60 * 60);
 
 /// How many changes wait for the thread. More come only while the disk holds
 /// it up, and are let go.
 const WAITING: usize = 256;
 
+/// What a chat reported that its provider writes down.
+pub(in crate::host) enum News {
+    Activity(ActivityState),
+    Latest(Arc<Latest>),
+    Name,
+    /// Whatever it was, an earlier daemon heard it.
+    Unknown,
+}
+
+impl News {
+    pub(in crate::host) fn of(update: &Update) -> Option<Self> {
+        match update {
+            Update::Activity { state, .. } => Some(Self::Activity(*state)),
+            Update::Latest(latest) => Some(Self::Latest(Arc::clone(latest))),
+            Update::ConversationNameChanged => Some(Self::Name),
+            _ => None,
+        }
+    }
+}
+
+struct Change {
+    chat: TerminalId,
+    launch: Launch,
+    news: News,
+}
+
 #[derive(Clone)]
-pub(in crate::host) struct Handle(SyncSender<(TerminalId, Launch)>);
+pub(in crate::host) struct Handle(SyncSender<Change>);
 
 impl Handle {
-    /// The conversation `launch` names, in `chat`, has something new. Never
-    /// waits, so it may be called under any lock.
-    pub(in crate::host) fn changed(&self, chat: TerminalId, launch: Launch) {
-        if self.0.try_send((chat, launch)).is_err() {
+    /// The conversation `launch` names, in `chat`, has `news`. Never waits, so
+    /// it may be called under any lock.
+    pub(in crate::host) fn changed(&self, chat: TerminalId, launch: Launch, news: News) {
+        if self.0.try_send(Change { chat, launch, news }).is_err() {
             tracing::debug!(%chat, "a conversation's file is left to the kernel to write out");
         }
     }
@@ -76,7 +113,7 @@ pub(in crate::host) fn start() -> io::Result<Handle> {
     let (handle, changes) = mpsc::sync_channel(WAITING);
     let mut worker = Worker {
         changes,
-        conversations: BTreeMap::new(),
+        rounds: Rounds::default(),
     };
     service::spawn(SERVICE, Duration::from_secs(1), move || worker.step())?;
     Ok(Handle(handle))
@@ -87,19 +124,19 @@ pub(in crate::host) fn start() -> io::Result<Handle> {
 /// this one.
 pub(in crate::host) fn reattached(state: &HostState, id: TerminalId) {
     if let (Some(flush), Some(record)) = (state.services.transcript_flush(), state.chats.get(&id)) {
-        flush.changed(id, record.current_session().launch);
+        flush.changed(id, record.current_session().launch, News::Unknown);
     }
 }
 
 struct Worker {
-    changes: Receiver<(TerminalId, Launch)>,
-    conversations: BTreeMap<TerminalId, Conversation>,
+    changes: Receiver<Change>,
+    rounds: Rounds,
 }
 
 impl Worker {
+    /// Waits for the next change or the next round, whichever comes first.
     fn step(&mut self) -> Next {
-        let due = self.conversations.values().filter_map(|chat| chat.due);
-        let change = match due.min() {
+        let change = match self.rounds.due() {
             Some(due) => self
                 .changes
                 .recv_timeout(due.saturating_duration_since(Instant::now())),
@@ -110,85 +147,180 @@ impl Worker {
         };
         let now = Instant::now();
         match change {
-            Ok((chat, launch)) => {
-                self.conversations
-                    .retain(|_, conversation| !conversation.is_forgotten(now));
-                self.conversations
-                    .entry(chat)
-                    .or_insert_with(|| Conversation::new(launch.clone()))
-                    .changed(launch, now);
-            }
+            Ok(change) => self.rounds.changed(change, now),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Next::Stop,
         }
-        // One in each step, so changes don't pile up behind a slow disk, and the
-        // one that waited longest, so that none is passed over.
-        let due = self
-            .conversations
-            .iter_mut()
-            .filter(|(_, conversation)| conversation.due.is_some_and(|due| due <= now))
-            .min_by_key(|(_, conversation)| conversation.due);
-        if let Some((&chat, conversation)) = due {
-            // Before the look, so that one that panics isn't due again at once.
-            conversation.looking(now);
-            conversation.look(chat);
+        if self.rounds.due().is_some_and(|due| due <= now) {
+            look(self.rounds.begin(now));
         }
         Next::Continue
     }
 }
 
+/// When conversations are looked at, and which of them together.
+#[derive(Default)]
+struct Rounds {
+    conversations: BTreeMap<TerminalId, Conversation>,
+    /// When the last round began.
+    last: Option<Instant>,
+}
+
+impl Rounds {
+    fn changed(&mut self, change: Change, now: Instant) {
+        self.conversations
+            .retain(|_, conversation| !conversation.is_forgotten(now));
+        let Change { chat, launch, news } = change;
+        self.conversations
+            .entry(chat)
+            .or_insert_with(|| Conversation::new(launch.clone(), now))
+            .changed(launch, news, now);
+    }
+
+    /// When the next round begins.
+    fn due(&self) -> Option<Instant> {
+        let after = |least: Duration, look: Option<Instant>| {
+            look.map(|due| self.last.map_or(due, |last| due.max(last + least)))
+        };
+        let conversations = self.conversations.values();
+        conversations
+            .flat_map(|chat| [after(BETWEEN, chat.due), after(PRESSING, chat.pressing)])
+            .flatten()
+            .min()
+    }
+
+    /// Begins a round, with every conversation whose look is due before another
+    /// round may follow, so that none waits longer because of this one. Those
+    /// that aren't due yet still have that look too: their providers may only
+    /// write by then.
+    fn begin(&mut self, now: Instant) -> Vec<(TerminalId, &mut Conversation)> {
+        self.last = Some(now);
+        self.conversations
+            .iter_mut()
+            .filter(|(_, conversation)| conversation.due.is_some_and(|due| due <= now + BETWEEN))
+            .map(|(&chat, conversation)| {
+                // Before the look, so that one that panics isn't due again at once.
+                conversation.looking(now);
+                (chat, conversation)
+            })
+            .collect()
+    }
+}
+
 struct Conversation {
     launch: Launch,
-    /// When it is looked at next. `None` once it had all its looks.
+    activity: Option<ActivityState>,
+    latest: Option<Arc<Latest>>,
+    changed: Instant,
+    /// When it last had something new that presses.
+    pressed: Option<Instant>,
+    /// When it is to be looked at next. `None` once it had all its looks.
     due: Option<Instant>,
-    /// How many of [`LOOKS`] it had since it changed last.
-    looks: usize,
-    looked: Option<Instant>,
+    /// When it is to be looked at for what presses, without the wait between
+    /// rounds.
+    pressing: Option<Instant>,
     flushed: Option<Flushed>,
 }
 
 impl Conversation {
-    fn new(launch: Launch) -> Self {
+    fn new(launch: Launch, now: Instant) -> Self {
         Self {
             launch,
+            activity: None,
+            latest: None,
+            changed: now,
+            pressed: None,
             due: None,
-            looks: 0,
-            looked: None,
+            pressing: None,
             flushed: None,
         }
     }
 
     /// It has something new. A look that is due sooner stays, so one that
     /// changes all the time is still looked at.
-    fn changed(&mut self, launch: Launch, now: Instant) {
+    fn changed(&mut self, launch: Launch, news: News, now: Instant) {
         let soon = now + LOOKS[0];
-        let soon = self
-            .looked
-            .map_or(soon, |looked| soon.max(looked + BETWEEN));
-        self.launch = launch;
+        if self.presses(news) {
+            self.pressed = Some(now);
+            self.pressing.get_or_insert(soon);
+        }
+        self.changed = now;
         self.due = Some(self.due.map_or(soon, |due| due.min(soon)));
-        self.looks = 0;
+        self.launch = launch;
+    }
+
+    /// Takes in `news`. Whether it is what a person would miss most: what they
+    /// or another agent asked, or where a turn began, stopped for them or ended.
+    fn presses(&mut self, news: News) -> bool {
+        match news {
+            News::Activity(state) => self.activity.replace(state) != Some(state),
+            News::Latest(latest) => {
+                let before = self.latest.replace(Arc::clone(&latest));
+                before.is_none_or(|before| !unfinished::goes_on(&before, &latest))
+            }
+            News::Name => false,
+            News::Unknown => true,
+        }
     }
 
     /// It is looked at `now`, which settles when it is again.
     fn looking(&mut self, now: Instant) {
-        self.looked = Some(now);
-        self.looks += 1;
-        self.due = LOOKS.get(self.looks).map(|&wait| now + wait);
+        let looks = LOOKS.map(|wait| self.changed + wait);
+        self.due = looks.into_iter().find(|&due| due > now);
+        // One thing can press right after another, and isn't in the file yet.
+        let pressing = self.pressed.map(|pressed| pressed + LOOKS[0]);
+        self.pressing = pressing.filter(|&due| due > now);
     }
 
     fn is_forgotten(&self, now: Instant) -> bool {
-        self.due.is_none()
-            && self
-                .looked
-                .is_none_or(|looked| now.saturating_duration_since(looked) > REMEMBERED)
+        self.due.is_none() && now.saturating_duration_since(self.changed) > REMEMBERED
     }
+}
 
-    fn look(&mut self, chat: TerminalId) {
-        match flush(&self.launch, self.flushed.as_ref()) {
-            Ok(Some(flushed)) => self.flushed = Some(flushed),
-            Ok(None) => {}
+/// A file with something new.
+struct Grown<'a> {
+    chat: TerminalId,
+    conversation: &'a mut Conversation,
+    file: File,
+    found: Flushed,
+}
+
+/// Looks at `conversations`, and flushes the files that have something new, all
+/// at the same time.
+fn look(conversations: Vec<(TerminalId, &mut Conversation)>) {
+    let mut grown = Vec::new();
+    for (chat, conversation) in conversations {
+        // One that panics takes no other's look along.
+        let found = service::attempt(SERVICE, || {
+            open(&conversation.launch, conversation.flushed.as_ref())
+                .map_err(|error| error.to_string())
+        });
+        match found {
+            Ok(Some((file, found))) if conversation.flushed.as_ref() != Some(&found) => {
+                grown.push(Grown {
+                    chat,
+                    conversation,
+                    file,
+                    found,
+                });
+            }
+            // It is as it was, or not there yet.
+            Ok(_) => {}
             Err(error) => {
+                tracing::debug!(%chat, %error, "a conversation's file could not be opened");
+            }
+        }
+    }
+    let flushed = side_by_side::each(&grown, |grown| {
+        let provider = grown.conversation.launch.provider;
+        let last = grown.conversation.flushed.as_ref();
+        flush(&grown.file, &grown.found, provider, last)
+    });
+    for (grown, flushed) in grown.into_iter().zip(flushed) {
+        match flushed {
+            Ok(()) => grown.conversation.flushed = Some(grown.found),
+            Err(error) => {
+                let chat = grown.chat;
                 tracing::debug!(%chat, %error, "a conversation's file could not be flushed");
             }
         }
@@ -211,9 +343,9 @@ impl Flushed {
     }
 }
 
-/// Flushes the file of the conversation `launch` names, unless it is still as
-/// it was `last`. `None` where there is no such file yet.
-fn flush(launch: &Launch, last: Option<&Flushed>) -> io::Result<Option<Flushed>> {
+/// The file of the conversation `launch` names, and what it is now. `None` where
+/// there is no such file yet. `last` is what it was flushed as.
+fn open(launch: &Launch, last: Option<&Flushed>) -> io::Result<Option<(File, Flushed)>> {
     // Looked up each time, as Codex can go on with a thread in another file.
     // Oh My Pi's takes a look through every folder, so only once it is gone.
     let known = last
@@ -242,18 +374,26 @@ fn flush(launch: &Launch, last: Option<&Flushed>) -> io::Result<Option<Flushed>>
         modified: metadata.modified()?,
         path,
     };
-    if last == Some(&found) {
-        return Ok(Some(found));
-    }
+    Ok(Some((file, found)))
+}
+
+/// Flushes `file`, which `provider` made and `found` describes. `last` is what
+/// it was flushed as before.
+fn flush(
+    file: &File,
+    found: &Flushed,
+    provider: Provider,
+    last: Option<&Flushed>,
+) -> io::Result<()> {
     if last.is_some_and(|last| (&last.path, last.inode) == (&found.path, found.inode)) {
         file.sync_data()?;
     } else {
         file.sync_all()?;
-        flush_directories(launch.provider, &found.path);
+        flush_directories(provider, &found.path);
     }
     #[cfg(test)]
     tests::FLUSHED.lock().unwrap().push(found.clone());
-    Ok(Some(found))
+    Ok(())
 }
 
 /// Flushes the directories `provider` may have made for a new `file`, and the

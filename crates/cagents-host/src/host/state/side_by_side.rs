@@ -1,7 +1,8 @@
-//! Restores several sessions at once.
+//! Does several things at once that each mostly wait.
 //!
 //! No window shows anything until every session is back, and each spends most
-//! of its time waiting for its own helper or provider to answer.
+//! of its time waiting for its own helper or provider to answer. Files flushed
+//! at the same time share most of what a file system writes for that.
 
 use std::{
     convert::Infallible,
@@ -60,16 +61,22 @@ fn run_bounded<T: Sync, R: Send, E: Send>(
         }
         finished
     };
+    let caller = thread::current();
+    // Tells what they work for, except on the thread that began the process.
+    let name = caller
+        .name()
+        .filter(|name| *name != "main")
+        .unwrap_or("cagents-helper");
     let mut finished = thread::scope(|scope| {
         // This thread works too, so one item needs no other, and a thread
         // that cannot be had costs only time.
         let others: Vec<_> = (1..limit.min(items.len()))
             .filter_map(|_| {
                 thread::Builder::new()
-                    .name("cagents-restore".into())
+                    .name(name.into())
                     .spawn_scoped(scope, run)
                     .inspect_err(|error| {
-                        tracing::warn!(%error, "restoring fewer sessions at once");
+                        tracing::warn!(%error, "fewer than wanted run side by side");
                     })
                     .ok()
             })

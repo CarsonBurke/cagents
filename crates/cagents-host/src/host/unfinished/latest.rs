@@ -9,6 +9,14 @@ use crate::{
     model::TerminalId,
 };
 
+/// Whether `latest` is still the exchange `before` was, under way, with only
+/// something else said on the way.
+pub(in crate::host) fn goes_on(before: &Latest, latest: &Latest) -> bool {
+    latest.finished_at.is_none()
+        && (&before.asked, before.started_at, before.finished_at)
+            == (&latest.asked, latest.started_at, None)
+}
+
 #[derive(Debug)]
 pub(super) struct Exchanges {
     /// Each with the change that brought it, by this daemon's count.
@@ -56,11 +64,7 @@ impl Exchanges {
         // What an agent says on its way is only for whoever is looking: a
         // write for each of its messages would keep the disk busy, and the
         // daemon that restarts reads how the work ended.
-        let on_its_way = latest.finished_at.is_none()
-            && before.is_some_and(|before| {
-                (&before.asked, before.started_at, before.finished_at)
-                    == (&latest.asked, latest.started_at, None)
-            });
+        let on_its_way = before.is_some_and(|before| goes_on(before, &latest));
         let change = self.change();
         self.entries.insert(id, (change, latest));
         if !on_its_way {
