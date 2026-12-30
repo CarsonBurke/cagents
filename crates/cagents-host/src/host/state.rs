@@ -3218,6 +3218,12 @@ impl HostState {
         self.watchers_state.mobile_chat_ended(id);
     }
 
+    /// Takes `id`'s record out of the host.
+    ///
+    /// Dropping the last handle to a local actor waits for its worker, and the
+    /// worker's last update locks the host. A record dropped under the lock
+    /// can therefore stop the daemon for good.
+    #[must_use = "drop the record only after unlocking the host"]
     pub(super) fn remove_chat(&mut self, id: TerminalId) -> Option<super::chat::Record> {
         let record = self.chats.remove(&id)?;
         self.services.sandbox_approvals().remove_chat(id);

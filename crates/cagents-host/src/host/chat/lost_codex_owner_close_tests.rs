@@ -170,6 +170,19 @@ impl Fixture {
 /// ended with its turn, which a test cannot start without a provider.
 #[cfg(target_os = "linux")]
 fn finished_actor(root: &std::path::Path) -> chat::runtime::Handle {
+    let handle = history_actor(root, |_| {});
+    handle.close().unwrap();
+    assert!(handle.is_completed() && !handle.owns_work());
+    handle
+}
+
+/// A local actor that read its history and owns no work, whose worker still
+/// runs and tells `notify` when it ends.
+#[cfg(target_os = "linux")]
+fn history_actor(
+    root: &std::path::Path,
+    notify: impl Fn(chat::runtime::Update) + Send + Sync + 'static,
+) -> chat::runtime::Handle {
     let session_id = "12345678-1234-4234-8234-123456789abc";
     let project = root.join("missing-project");
     let launch = chat::Launch {
@@ -213,7 +226,7 @@ fn finished_actor(root: &std::path::Path) -> chat::runtime::Handle {
         initial,
         store,
         launch.session_id.clone(),
-        |_| {},
+        notify,
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -224,8 +237,7 @@ fn finished_actor(root: &std::path::Path) -> chat::runtime::Handle {
         assert!(Instant::now() < deadline, "history reader did not finish");
         thread::sleep(Duration::from_millis(10));
     }
-    handle.close().unwrap();
-    assert!(handle.is_completed() && !handle.owns_work());
+    assert!(!handle.owns_work());
     handle
 }
 
@@ -1136,33 +1148,66 @@ fn a_finished_resident_whose_owner_ended_closes() {
     };
     let fixture = Fixture::new(&root);
     let handle = finished_actor(&root);
-    fixture
-        .host
-        .lock()
-        .unwrap()
-        .chats
-        .insert(fixture.source.id, {
-            let __exec_instance = uuid::Uuid::new_v4();
-            let __session = fixture.source.clone();
-            let __handle = handle;
-            let __stream = crate::host::chat::presentation::ChatStream::shared(
-                __handle.clone(),
-                __exec_instance,
-                &__session,
-                BTreeMap::new(),
-                BTreeMap::new(),
-            );
-            super::Record {
-                console_recipe: None,
-                paired_terminal: None,
-                source_process: None,
-                completion_observed: true,
-                stream: __stream,
-            }
-        });
+    install(&fixture, handle);
     close_retained_from_pane(&fixture.host, &fixture.source).unwrap();
     fixture.assert_settled();
     assert!(!fixture.socket().parent().unwrap().exists());
+}
+
+/// Installs `handle` as the finished resident of `fixture`'s conversation.
+#[cfg(target_os = "linux")]
+fn install(fixture: &Fixture, handle: chat::runtime::Handle) {
+    let stream = crate::host::chat::presentation::ChatStream::shared(
+        handle,
+        uuid::Uuid::new_v4(),
+        &fixture.source,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    );
+    fixture.host.lock().unwrap().chats.insert(
+        fixture.source.id,
+        super::Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: true,
+            stream,
+        },
+    );
+}
+
+/// The daemon stopped itself when a pane closed as its actor was ending: Close
+/// dropped the record while it held the host, which waits for the actor's
+/// worker, and the worker's last update waited for the host.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_resident_whose_last_update_waits_for_the_host_closes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Some(root) = isolated("a_resident_whose_last_update_waits_for_the_host_closes") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let id = fixture.source.id;
+    let installed = Arc::new(AtomicBool::new(false));
+    let told_after_removal = Arc::new(AtomicBool::new(false));
+    let handle = history_actor(&root, {
+        let host = Arc::downgrade(&fixture.host);
+        let (installed, told) = (installed.clone(), told_after_removal.clone());
+        move |_| {
+            if installed.load(Ordering::Acquire)
+                && let Some(host) = host.upgrade()
+                && !host.lock().unwrap().chats.contains_key(&id)
+            {
+                told.store(true, Ordering::Release);
+            }
+        }
+    });
+    install(&fixture, handle);
+    installed.store(true, Ordering::Release);
+    close_retained_from_pane(&fixture.host, &fixture.source).unwrap();
+    // Dropping the record joined the worker, so its last update has been told.
+    assert!(told_after_removal.load(Ordering::Acquire));
+    fixture.assert_settled();
 }
 
 /// An open agent bound to `fixture`'s conversation, with its capability, as

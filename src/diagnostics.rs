@@ -24,7 +24,7 @@ mod daemon_trace;
 pub use daemon_trace::install as install_daemon_tracing;
 #[cfg(feature = "host")]
 #[doc(hidden)]
-pub use daemon_trace::record_left_running;
+pub use daemon_trace::{record_left_running, record_lock_stall};
 mod chat_send;
 pub use chat_send::ChatSendRefusal;
 #[cfg(feature = "ui")]
@@ -319,6 +319,13 @@ pub enum Event {
     LeftRunning {
         pid: i32,
         reason: SourceText,
+    },
+    /// The daemon stopped itself: the hold on `lock` taken at `holder` kept
+    /// other work waiting past the limit.
+    LockStall {
+        lock: SourceText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<SourceText>,
     },
     PersistenceStarted,
     PersistenceFailed {
@@ -1296,6 +1303,16 @@ fn event_label(value: &Event) -> String {
         }
         Event::LeftRunning { pid, ref reason } => {
             format!("left process {pid} running: {}", reason.as_str())
+        }
+        Event::LockStall {
+            ref lock,
+            ref holder,
+        } => {
+            let holder = holder.as_ref().map_or("unknown", SourceText::as_str);
+            format!(
+                "stopped itself: lock {} was never released (taken at {holder})",
+                lock.as_str()
+            )
         }
         Event::PersistenceStarted => "persistence started".into(),
         Event::PersistenceFailed {

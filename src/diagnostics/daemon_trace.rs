@@ -2,12 +2,14 @@
 use super::{Event, Product, Recorder, SourceText, TraceLevel, bounded, source_path, transient};
 use std::{
     io,
+    panic::Location,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 use tracing::{Level, Subscriber};
 use tracing_subscriber::{
@@ -115,10 +117,9 @@ fn start(mut recorder: Recorder) -> io::Result<(Events, Writer)> {
     ))
 }
 
-/// Appends that a stop left `pid` running. The daemon's helpers have no
-/// subscriber, so this writes for itself, from whichever process stopped it.
-#[doc(hidden)]
-pub fn record_left_running(pid: i32, reason: &'static str) {
+/// Appends `event` to the daemon's log from whichever thread or process it is
+/// called in, without the subscriber.
+fn append_now(event: Event) {
     // A test must not write to the log of whoever runs it.
     if cfg!(any(test, feature = "test-support")) {
         return;
@@ -131,12 +132,52 @@ pub fn record_left_running(pid: i32, reason: &'static str) {
                 crate::version(),
             )
         })
-        .and_then(|mut recorder| {
-            let reason = SourceText(bounded(reason));
-            recorder.append_with_gap(Event::LeftRunning { pid, reason }, &mut 0)
-        });
+        .and_then(|mut recorder| recorder.append_with_gap(event, &mut 0));
     if recorded.is_err() {
         eprintln!("{LOG_UNAVAILABLE}");
+    }
+}
+
+/// Appends that a stop left `pid` running. The daemon's helpers have no
+/// subscriber, so this writes for itself, from whichever process stopped it.
+#[doc(hidden)]
+pub fn record_left_running(pid: i32, reason: &'static str) {
+    append_now(Event::LeftRunning {
+        pid,
+        reason: SourceText(bounded(reason)),
+    });
+}
+
+/// How long a daemon about to abort waits for its reason to be written. A
+/// stuck disk or a stopped writer must not keep it from ending.
+const STALL_WRITE_LIMIT: Duration = Duration::from_secs(5);
+
+/// Records the lock the daemon is about to abort over, and where it was taken.
+/// Returns once that is on disk, or after [`STALL_WRITE_LIMIT`].
+#[doc(hidden)]
+pub fn record_lock_stall(lock: &'static str, holder: Option<&'static Location<'static>>) {
+    let event = lock_stall(lock, holder);
+    within(STALL_WRITE_LIMIT, move || append_now(event));
+}
+
+fn lock_stall(lock: &'static str, holder: Option<&'static Location<'static>>) -> Event {
+    Event::LockStall {
+        lock: SourceText(bounded(lock)),
+        holder: holder.map(SourceText::location),
+    }
+}
+
+/// Runs `work` on its own thread and waits for it at most `limit`.
+fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
+    let (done, finished) = mpsc::sync_channel(1);
+    let spawned = thread::Builder::new()
+        .name("cagents-last-record".into())
+        .spawn(move || {
+            work();
+            let _ = done.send(());
+        });
+    if spawned.is_ok() {
+        let _ = finished.recv_timeout(limit);
     }
 }
 
@@ -222,5 +263,36 @@ mod tests {
             ] if at.as_str().contains("daemon_trace.rs:") && name.as_str() == "The restarted conversation did not take over its agent"
         ));
         assert_ne!(records[0].run, records[1].run);
+    }
+
+    #[test]
+    fn a_lock_stall_names_its_lock_and_holder() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("diagnostics/daemon-events");
+        let mut recorder = Recorder::open(&directory, Product::Daemon).unwrap();
+        recorder
+            .append(lock_stall("host_state", Some(Location::caller())))
+            .unwrap();
+        let text = fs::read_to_string(directory.join("cagentsd.0.jsonl")).unwrap();
+        let record: super::super::Record = serde_json::from_str(text.trim_end()).unwrap();
+        assert!(matches!(
+            record.event,
+            Event::LockStall { lock, holder: Some(holder) }
+                if lock.as_str() == "host_state" && holder.as_str().contains("daemon_trace.rs:")
+        ));
+    }
+
+    #[test]
+    fn a_last_record_that_cannot_be_written_does_not_hold_its_caller() {
+        let (release, held) = mpsc::channel::<()>();
+        within(Duration::from_millis(20), move || {
+            let _ = held.recv();
+        });
+        // `within` returned while the write was still stuck.
+        release.send(()).unwrap();
+
+        let (wrote, written) = mpsc::channel();
+        within(Duration::from_secs(30), move || wrote.send(()).unwrap());
+        written.try_recv().unwrap();
     }
 }

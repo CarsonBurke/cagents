@@ -532,7 +532,11 @@ fn close_retained_inner(
         }) {
             return Err("The exact hosted attachment changed during native cleanup; replacement was preserved".into());
         }
-        if let Some(actor) = actor {
+        // `actor` and its record each hold a handle to the actor. Dropping the
+        // last one waits for its worker, whose last update may be waiting for
+        // the host, so both outlive the lock.
+        let mut retired = None;
+        if let Some(actor) = &actor {
             if state.chats.get(&source.id).is_some_and(|record| {
                 record.execution_instance() != actor.instance
                     || !record.handle().same_actor(&actor.handle)
@@ -542,7 +546,7 @@ fn close_retained_inner(
                         .into(),
                 );
             }
-            state.remove_chat(source.id);
+            retired = state.remove_chat(source.id);
         }
         state.native_closing.remove(&source.id);
         state.settle_native_adoption(source.id);
@@ -550,6 +554,7 @@ fn close_retained_inner(
             notifications.retire(source.id);
         }
         drop(state);
+        drop(retired);
         if let Some(super::retained_actor::ClosedStartup { startup, .. }) = local_startup {
             super::retained_actor::forget_startup(host, &startup.source, &startup.context);
         }
