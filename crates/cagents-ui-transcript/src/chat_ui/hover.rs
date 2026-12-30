@@ -1565,6 +1565,76 @@ mod tests {
         }
     }
 
+    /// A frame can carry the pointer's new place before its own event does,
+    /// and scrolling brings a message to a pointer that never moves. Nothing
+    /// else asks for a frame in a chat at rest, so the one that first finds
+    /// the pointer over a message, or the keyboard in its actions, shows
+    /// them, and asks for no other.
+    #[test]
+    fn actions_show_in_the_frame_that_first_finds_them_wanted() {
+        use iced::advanced::{clipboard, renderer, widget::Id};
+        use iced::runtime::{
+            UserInterface,
+            user_interface::{Cache, State},
+        };
+        use iced::widget::{Space, stack};
+
+        let over_message = mouse::Cursor::Available(Point::new(20.0, 20.0));
+        for (wanted, cursor, focus) in [
+            ("the pointer", over_message, false),
+            ("the keyboard", mouse::Cursor::Unavailable, true),
+        ] {
+            let drawn = std::rc::Rc::new(std::cell::Cell::new(0));
+            let copy = Id::new("copy");
+            let mut renderer = headless_renderer();
+            let button = cosmic::widget::button::custom(Space::new())
+                .id(copy.clone())
+                .on_press(());
+            let mut ui = UserInterface::build(
+                over_under(
+                    Space::new().width(350.0).height(40.0),
+                    iced::widget::container(stack![button, Element::new(Drawn(drawn.clone()))])
+                        .width(100.0)
+                        .height(24.0),
+                    false,
+                    Place::Beside,
+                    4.0,
+                ),
+                Size::new(400.0, 400.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            if focus {
+                ui.operate(&renderer, &mut operation::focusable::focus::<()>(copy));
+            }
+            let mut tell = |event, renderer: &mut cosmic::Renderer| {
+                let (state, _) = ui.update(
+                    &[event],
+                    cursor,
+                    renderer,
+                    &mut clipboard::Null,
+                    &mut Vec::new(),
+                );
+                drawn.set(0);
+                ui.draw(
+                    renderer,
+                    &cosmic::Theme::dark(),
+                    &renderer::Style::default(),
+                    cursor,
+                );
+                let State::Updated { redraw_request, .. } = state else {
+                    panic!("the interface is still the one it was built as");
+                };
+                (redraw_request, drawn.get() > 0)
+            };
+            let frame =
+                || iced::Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+            let (asked, shown) = tell(frame(), &mut renderer);
+            assert!(shown, "{wanted} brings the actions up");
+            assert_eq!(asked, window::RedrawRequest::Wait, "{wanted} is settled");
+        }
+    }
+
     /// The actions show while they have the keyboard, so a frame after focus
     /// moves to them they are both laid out in the row and raised over it.
     /// Tab counts them once, or it comes back to them instead of moving on.

@@ -65,3 +65,16 @@ interaction, and `draw` and `operate` lay out the overlay they collect.
 `the_actions_the_pointer_moves_to_are_laid_out_as_themselves` in
 `crates/cagents-ui-transcript/src/chat_ui/hover.rs` covers both, for a button
 and for a container. Remove this when upstream lays out the overlay it draws.
+
+## An overlay is drawn in the frame that raises it
+
+Upstream's `draw` skips overlays unless one was up when an `update` began. A
+widget that raises its overlay while it handles `RedrawRequested`, as message
+actions do when that frame is the first to find the pointer over the message
+or the keyboard in them, then stayed hidden until something else asked for a
+frame, which in a window at rest nothing does. `draw` now always asks the
+widgets for their overlay, as every `update` already does.
+
+`actions_show_in_the_frame_that_first_finds_them_wanted` in
+`crates/cagents-ui-transcript/src/chat_ui/hover.rs` covers it. Remove this when
+upstream draws an overlay raised during a redraw.

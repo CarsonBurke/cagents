@@ -600,10 +600,8 @@ where
             &viewport,
         );
 
-        if self.overlay.is_none() {
-            return;
-        }
-
+        // The last update can have raised the first overlay itself, after it
+        // looked for one, so `self.overlay` can't say there is none.
         let overlay = self
             .root
             .as_widget_mut()
