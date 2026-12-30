@@ -294,6 +294,39 @@ fn disabling_previews_clears_retained_text_without_changing_acknowledgement() {
 }
 
 #[test]
+fn a_request_keeps_its_kind_when_previews_go() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("notifications.sqlite3")).unwrap();
+    let mut asked = event(TerminalId::new(), "one");
+    asked.evidence.kind = Kind::Waiting;
+    asked.content = Some(Content {
+        conversation: "Private conversation".into(),
+        preview: "Private question".into(),
+        request: Some(crate::notifications::RequestType::Question),
+    });
+    let notice = journal.record(asked, false).unwrap().unwrap();
+    journal.clear_content().unwrap();
+    let kept = journal.list().unwrap()[0].event.content.clone();
+    assert_eq!(
+        kept,
+        notice.event.content.clone().and_then(Content::unquoted)
+    );
+    assert_eq!(
+        kept.unwrap().request,
+        Some(crate::notifications::RequestType::Question)
+    );
+    let withdrawn = journal.group_withdrawals().unwrap();
+    assert!(withdrawn.contains(&notice.id));
+
+    // What says no more than that isn't withdrawn again.
+    for id in withdrawn {
+        journal.finish_group_withdrawal(id).unwrap();
+    }
+    journal.clear_content().unwrap();
+    assert!(journal.group_withdrawals().unwrap().is_empty());
+}
+
+#[test]
 fn an_acknowledged_or_evicted_notice_keeps_its_portal_cleanup_after_reopening() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("attention.sqlite");

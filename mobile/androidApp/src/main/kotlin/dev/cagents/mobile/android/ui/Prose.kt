@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
@@ -51,6 +52,7 @@ import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.math.Formula
 import dev.cagents.mobile.android.math.MATH_SCALE
 import dev.cagents.mobile.android.math.Typeset
+import kotlin.math.ceil
 
 // ---------------------------------------------------------------------------
 // A block's text as it shows: its words set as [inlineRuns] reads them, its
@@ -88,12 +90,12 @@ internal fun Prose(text: String, whole: Boolean, style: TextStyle, color: Color,
     }
 }
 
-/** A table cell's [text], in which a formula is at most [room] wide. A cell is asked how wide it would be, so it can't wait to know its own room. */
+/** A table cell wraps at [room], unless a formula needs more room even at the smallest readable scale. */
 @Composable
 internal fun CellText(text: String, whole: Boolean, style: TextStyle, room: Dp, textAlign: TextAlign, modifier: Modifier = Modifier) {
     val runs = remember(text, whole) { inlineRuns(text, stars = whole, lines = false) }
     if (runs.none { it.math != null }) {
-        Text(annotated(runs), style = style, textAlign = textAlign, modifier = modifier)
+        Text(annotated(runs), style = style, textAlign = textAlign, modifier = modifier.widthIn(max = room))
     } else {
         WithFormulas(typeset(runs, display = false), style, LocalContentColor.current, room, modifier, textAlign)
     }
@@ -171,7 +173,11 @@ private fun trimmed(runs: List<SetRun>): List<SetRun> {
     return shown
 }
 
-/** Words with formulas in their lines, each on the words' baseline and, with what closes it, no wider than [room]. */
+/** A line that can scroll, such as a table's or display math's, need only shrink a formula a little. */
+internal fun formulaScale(width: Float, room: Float, canScroll: Boolean): Float =
+    (room / width).coerceIn(if (canScroll) SMALLEST else 0f, 1f)
+
+/** Words with formulas on their baseline. In a table, [cellAlignment] says where to set them in the cell. */
 @Composable
 private fun WithFormulas(
     runs: List<SetRun>,
@@ -179,22 +185,31 @@ private fun WithFormulas(
     color: Color,
     room: Dp,
     modifier: Modifier = Modifier,
-    textAlign: TextAlign? = null,
+    cellAlignment: TextAlign? = null,
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     val middle = middleOf(style)
     val widthOf = widthOfWords(style)
     val content = HashMap<String, InlineTextContent>()
+    val density = LocalDensity.current
+    val em = with(density) { (style.fontSize * MATH_SCALE).toPx() }
+    val width = with(density) { room.toPx() }
+    var widest = 0
     runs.forEachIndexed { index, set ->
         val formula = set.formula ?: return@forEachIndexed
-        val em = with(LocalDensity.current) { (style.fontSize * MATH_SCALE).toPx() }
         val closing = runs.getOrNull(index + 1)?.run?.takeIf { it.math == null && !it.code }?.let { closingPunctuation(it.text) }.orEmpty()
-        val width = with(LocalDensity.current) { room.toPx() }
         // A run of marks as long as a line, such as dot leaders, wraps instead.
         val after = widthOf(closing).takeIf { it < width / 4 } ?: 0
-        val fit = minOf(1f, (width - after) / (formula.width * em))
+        val fit = formulaScale(formula.width * em, width - after, canScroll = cellAlignment != null)
+        if (cellAlignment != null) widest = maxOf(widest, ceil(formula.width * (em * fit)).toInt() + after)
         val ink = if (set.run.link?.let(::isWebAddress) == true) linkColor else color
         content[idOf(index)] = inlineFormula(formula, em * fit, middle, ink)
+    }
+    // The table asks each cell for its intrinsic widths before it assigns a column.
+    // Let words wrap at the usual limit, but keep the widest box and its punctuation together.
+    val bounds = if (cellAlignment == null) modifier else {
+        val least = with(density) { widest.toDp() }
+        modifier.widthIn(min = least, max = maxOf(least, room))
     }
     // Lines keep their height, and only one with a taller formula grows.
     val lines = (style.lineHeightStyle ?: LineHeightStyle.Default).copy(mode = LineHeightStyle.Mode.Minimum)
@@ -202,9 +217,9 @@ private fun WithFormulas(
         annotated(runs),
         style = style.copy(lineHeightStyle = lines),
         color = color,
-        textAlign = textAlign,
+        textAlign = cellAlignment,
         inlineContent = content,
-        modifier = modifier.semantics { contentDescription = spoken(runs.map { it.run }) },
+        modifier = bounds.semantics { contentDescription = spoken(runs.map { it.run }) },
     )
 }
 
@@ -215,7 +230,7 @@ private fun DisplayFormula(math: MathSource, formula: Formula, closing: String, 
     val density = LocalDensity.current
     val em = with(density) { (style.fontSize * MATH_SCALE).toPx() }
     val free = with(density) { room.toPx() } - widthOfWords(style)(closing)
-    val fit = (free / (formula.width * em)).coerceIn(SMALLEST, 1f)
+    val fit = formulaScale(formula.width * em, free, canScroll = true)
     val scrolls = formula.width * em * fit > free + 1
     val background = MaterialTheme.colorScheme.background
     val thumb = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
