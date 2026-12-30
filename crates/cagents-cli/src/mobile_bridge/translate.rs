@@ -340,16 +340,18 @@ fn run_state(state: State) -> api::RunState {
     }
 }
 
-/// Whether the daemon let the conversation's idle provider go, which the
-/// next message resumes.
-pub fn parked(snapshot: &chat::Snapshot) -> bool {
-    snapshot.exited && snapshot.provider_parked && snapshot.read_only_reason.is_none()
+/// Whether the next message resumes the conversation: the daemon let its idle
+/// provider go, or its provider ended once it had an ID to resume it by.
+pub fn resumable(snapshot: &chat::Snapshot) -> bool {
+    snapshot.exited
+        && (snapshot.provider_parked || snapshot.session_id.is_some())
+        && snapshot.read_only_reason.is_none()
 }
 
 pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
-    let parked = parked(snapshot);
-    // It paused because nothing was going on.
-    let state = if parked {
+    let resumable = resumable(snapshot);
+    // Nothing goes on in it, whatever its provider last reported.
+    let state = if resumable {
         ActivityState::Idle
     } else {
         snapshot.activity()
@@ -363,9 +365,9 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
         background: background(state, left.as_ref()),
         standing: conversation_standing(snapshot, state),
         busy: snapshot.busy,
-        ready: snapshot.ready || parked,
+        ready: snapshot.ready || resumable,
         can_attach_image: snapshot.capabilities.attachments,
-        exited: snapshot.exited && !parked,
+        exited: snapshot.exited && !resumable,
         error: snapshot.error.clone(),
         read_only: snapshot.read_only_reason.clone(),
         has_earlier: snapshot.has_earlier,
@@ -1246,7 +1248,7 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
 const NEWER_MESSAGES: &str = "cagents:newer-messages";
 
 fn newer_messages(snapshot: &chat::Snapshot) -> chat::Item {
-    let over = (snapshot.exited && !parked(snapshot)) || snapshot.read_only_reason.is_some();
+    let over = (snapshot.exited && !resumable(snapshot)) || snapshot.read_only_reason.is_some();
     chat::Item {
         started_at: None,
         id: NEWER_MESSAGES.into(),

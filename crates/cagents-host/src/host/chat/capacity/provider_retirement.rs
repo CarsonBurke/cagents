@@ -3114,6 +3114,143 @@ mod tests {
         target_os = "macos",
         ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
     )]
+    fn a_phone_lists_an_ended_chat_while_a_pane_shows_it_and_resumes_it_by_name() {
+        use crate::{
+            agent_execution::Placement,
+            control::{ControlClient, ControlError},
+            model::{CardId, CardKind, ChannelId},
+            terminal_ipc::MobileWatch,
+            workspace_model::{ModelEdit, views::Pane},
+        };
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let project = path.parent().unwrap().join("project");
+        let accepted =
+            agent_execution::submit(&host, &Authority::default(), request.clone()).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        let exiting = agent_execution::submit(
+            &host,
+            &Authority::default(),
+            Submit {
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "EXIT_NOW".into(),
+                idempotency_key: "exit".into(),
+                ..request
+            },
+        )
+        .unwrap();
+        settled(&host, exiting.run.id);
+        agent_execution::tests::eventually(|| handle.is_completed(), "the provider never exited");
+        assert!(!handle.provider_parked());
+
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let shared = Arc::clone(&host);
+        let server =
+            std::thread::spawn(move || crate::host::client::serve_fixture_user(peer, 19, shared));
+        let mut control = ControlClient::from_stream(stream).unwrap();
+        let listed = || {
+            agent_execution::sessions_for_phone(&host, &Authority::default())
+                .unwrap()
+                .into_iter()
+                .find(|member| member.session.id == source.id)
+        };
+
+        // No pane shows it, so it has ended for the phone too.
+        assert_eq!(listed(), None);
+        for resume in [false, true] {
+            assert!(matches!(
+                control.hosted_chat(source.id, resume),
+                Err(ControlError::Remote {
+                    code: ProtocolErrorCode::TerminalNotFound,
+                    ..
+                })
+            ));
+        }
+
+        let channel = ChannelId::new();
+        {
+            let model = agent_execution::registry(&host).unwrap();
+            let mut model = model.lock().unwrap();
+            model
+                .apply(&ModelEdit::CreateChannel {
+                    id: channel,
+                    repository: project.clone(),
+                    title: "Login".into(),
+                    title_source: Default::default(),
+                    checkout: None,
+                })
+                .unwrap();
+            model
+                .apply(&ModelEdit::SeedView {
+                    scope: Placement::Channel(channel),
+                    closed: vec![],
+                    panes: vec![Pane {
+                        id: CardId::from_uuid(accepted.agent.id.as_uuid()),
+                        title: "Worker".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 1.0,
+                        kind: CardKind::Chat(source.clone()),
+                        scope: Some(project),
+                    }],
+                })
+                .unwrap();
+        }
+        let member = listed().expect("a pane shows the ended chat");
+        assert!(!member.exited, "a message goes on with it: {member:?}");
+        let found = control.hosted_chat(source.id, false).unwrap().unwrap();
+        assert_eq!(found.id, source.id);
+        let watching = 17;
+        let _phone = host.lock().unwrap().register_client(watching);
+        crate::host::chat::process(
+            &host,
+            watching,
+            ClientRequest::ChatAttach {
+                session: source.clone(),
+            },
+        )
+        .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(watching, MobileWatch::Conversation(source.id))
+            .expect("an ended chat can be opened on the phone");
+        assert!(
+            handle.is_completed(),
+            "listing and opening a chat must not start its agent"
+        );
+
+        let resumed = control.hosted_chat(source.id, true).unwrap().unwrap();
+        assert_eq!(
+            resumed.launch.session_id.as_deref(),
+            Some(conversation.as_str())
+        );
+        let running = host.lock().unwrap().chats[&resumed.id].handle();
+        assert!(running.is_ready() && running.provider_running());
+        assert_eq!(
+            std::fs::read_to_string(path.parent().unwrap().join("spawns"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        drop(control);
+        server.join().unwrap();
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_prompt_racing_an_idle_close_reopens_the_same_conversation_once() {
         if isolated_retained() {
             return;

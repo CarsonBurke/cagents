@@ -217,6 +217,15 @@ fn follow(
     snapshot: chat::Snapshot,
     reopenings: Vec<Reopening>,
 ) -> (Watch, Daemon, Lines, api::ConversationUpdate) {
+    follow_from(session, snapshot, reopenings, Start::default())
+}
+
+fn follow_from(
+    session: &chat::Session,
+    snapshot: chat::Snapshot,
+    reopenings: Vec<Reopening>,
+    from: Start,
+) -> (Watch, Daemon, Lines, api::ConversationUpdate) {
     let (bridge, daemon) = UnixStream::pair().unwrap();
     daemon.set_read_timeout(Some(WAIT)).unwrap();
     let mut daemon = Daemon(daemon);
@@ -228,7 +237,7 @@ fn follow(
         session.id,
         outbox,
         Arc::default(),
-        Start::default(),
+        from,
         move |stop, chat_id, resume| {
             let (asked, opened) = openings.next().expect("no further opening");
             assert_eq!((chat_id, resume), asked);
@@ -347,6 +356,74 @@ fn a_message_to_a_paused_conversation_resumes_it_and_goes_to_what_took_its_place
     assert!(matches!(
         read.request,
         ClientRequest::ChatRead { chat_id, .. } if chat_id == successor.id
+    ));
+}
+
+/// A conversation whose provider ended, which can be resumed.
+fn ended() -> chat::Snapshot {
+    chat::Snapshot {
+        provider_parked: false,
+        session_id: Some("resumable".into()),
+        ..parked()
+    }
+}
+
+#[test]
+fn a_message_starts_an_ended_agent_again_for_a_phone_that_may_start_work() {
+    let gone = session();
+    let successor = session();
+    let (bridge, mut resumed) = link();
+    let (watch, _daemon, lines, shown) = follow_from(
+        &gone,
+        ended(),
+        vec![((gone.id, true), Ok((successor.clone(), bridge)))],
+        Start {
+            starts_work: true,
+            ..Start::default()
+        },
+    );
+    assert!(!shown.state.exited && shown.state.ready);
+    let key = uuid::Uuid::new_v4();
+    assert!(watch.send(message(2, "Go on", key)));
+    resumed.attach(&successor, chat::Snapshot::default());
+    let sent = resumed.receive();
+    assert!(
+        matches!(
+            &sent.request,
+            ClientRequest::ChatDeliver { chat_id, delivery, .. }
+                if *chat_id == successor.id && *delivery == key
+        ),
+        "{:?}",
+        sent.request
+    );
+    resumed.respond(&sent, ServerResponse::Accepted);
+    answer(&lines, 2).unwrap();
+}
+
+/// No opening is offered, so asking the daemon to resume it would fail here.
+#[test]
+fn a_phone_that_may_not_start_work_is_told_so_when_it_writes_to_an_ended_agent() {
+    let gone = session();
+    let (watch, mut daemon, lines, shown) = follow(&gone, ended(), Vec::new());
+    assert!(!shown.state.exited && shown.state.ready);
+    assert!(watch.send(message(2, "Go on", uuid::Uuid::new_v4())));
+    let refused = answer(&lines, 2).unwrap_err();
+    assert_eq!(refused.code, api::ErrorCode::NotAllowed);
+    assert!(refused.message.contains("start work"), "{refused:?}");
+
+    // It goes on following the conversation, and the daemon was sent nothing.
+    assert!(watch.send(Command::Chat {
+        id: 3,
+        command: chat::Command::Interrupt,
+        key: None,
+    }));
+    let next = daemon.receive();
+    assert!(matches!(
+        next.request,
+        ClientRequest::ChatCommand {
+            command: chat::Command::Interrupt,
+            ..
+        }
     ));
 }
 
@@ -1526,6 +1603,7 @@ fn a_phone_that_comes_back_to_a_conversation_finds_its_place() {
         let from = |returning| Start {
             place: place.clone(),
             returning,
+            starts_work: false,
         };
         let (watch, daemon, lines, shown) = if moved {
             moved_back(&session, from(None))

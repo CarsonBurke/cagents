@@ -769,11 +769,21 @@ fn a_paused_conversation_takes_what_an_idle_one_does() {
     assert!(state.ready && !state.exited);
     assert_eq!(state.activity, api::Activity::Idle);
 
-    // One that ended, or only shows its history, stays read-only.
+    // So does one whose provider ended in a conversation it can be resumed in.
+    let ended = chat::Snapshot {
+        provider_parked: false,
+        session_id: Some("resumable".into()),
+        ..paused.clone()
+    };
+    assert_eq!(answerable(&ended, model.clone()).unwrap(), model);
+    let state = translate::conversation_state(&ended);
+    assert!(state.ready && !state.exited);
+
+    // One that never had an ID, or only shows its history, stays read-only.
     for ended in [
         chat::Snapshot {
-            provider_parked: false,
-            ..paused.clone()
+            session_id: None,
+            ..ended
         },
         chat::Snapshot {
             read_only_reason: Some("Open elsewhere".into()),

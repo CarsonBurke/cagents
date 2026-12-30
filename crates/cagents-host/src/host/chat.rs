@@ -190,6 +190,14 @@ impl Availability {
     }
 }
 
+/// Whether the agent of `handle` ended and a message can start it again in the
+/// conversation its provider confirmed.
+pub(super) fn resumes_ended(handle: &Handle) -> bool {
+    handle.is_completed()
+        && !handle.is_read_only_history()
+        && handle.confirmed_session_id().is_some()
+}
+
 /// Snapshot the identities of running actors, paging readers and pending transitions.
 pub(super) fn hosted_transcript_sessions(
     host: &SharedHost,
@@ -1264,9 +1272,11 @@ fn changed_for_instance(
         }
     }
     let released = completed && !record.handle().owns_work();
-    // A phone goes on showing a conversation whose idle provider was let go,
-    // which its next message resumes.
-    let mobile_ended = released && !record.returning_terminal() && !handle.provider_parked();
+    // A phone goes on showing a conversation that its next message resumes.
+    let mobile_ended = released
+        && !record.returning_terminal()
+        && !handle.provider_parked()
+        && !resumes_ended(&handle);
     let archive = host.exited_queue_archive();
     let queue_ended = (completed
         && !record.returning_terminal()

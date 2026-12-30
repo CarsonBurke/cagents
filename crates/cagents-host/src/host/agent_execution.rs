@@ -6031,6 +6031,40 @@ pub(in crate::host) fn session_listing(
     directory::listing_with_answerers(host, authority, listed, answerers)
 }
 
+/// The sessions a phone lists: those that run, and the chats a pane shows whose
+/// agent a message starts again.
+pub(in crate::host) fn sessions_for_phone(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<Vec<crate::agent_execution::directory::Member>, String> {
+    directory::for_phone(host, authority)
+}
+
+/// Whether a phone can go on with chat `id`, whose agent ended: a message
+/// starts it again, and a pane shows it.
+pub(in crate::host) fn goes_on_from_phone(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Result<bool, String> {
+    Ok(host.chat_presentation().resumes_ended(id)
+        && !registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chat_placement(id)?
+            .panes
+            .is_empty())
+}
+
+/// Starts the ended agent of chat `id` again, as asked for by the person, and
+/// says which session its conversation goes on in. The caller holds control
+/// admission.
+pub(in crate::host) fn resume_ended(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Result<TerminalId, String> {
+    resume::resume(host, &Authority::default(), &id.to_string()).map(|resumed| resumed.session)
+}
+
 /// What every agent is doing that is hosted or was stopped by something; see
 /// [`crate::terminal_ipc::named::AgentStandings`].
 pub(in crate::host) fn standings(

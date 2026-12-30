@@ -586,17 +586,20 @@ pub(super) fn hosted(
     reply::<HostedChat>(frame, proof, session, Vec::new())
 }
 
-/// The conversation `chat` and its provider, unless that ended for good.
+/// The conversation `chat` and its provider, unless that ended for good: no
+/// message starts it again, or no pane shows it any more.
 fn hosted_session(
     host: &SharedHost,
     chat: TerminalId,
 ) -> Result<(crate::chat::Session, crate::chat::runtime::Handle), ProtocolError> {
     use crate::host::chat::Availability;
+    let goes_on = crate::host::agent_execution::goes_on_from_phone(host, chat)
+        .map_err(|message| agent_acceptance_refusal(message.into()))?;
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     state
         .chats
         .get(&chat)
-        .filter(|_| state.chat_availability(chat) != Availability::Exited)
+        .filter(|_| goes_on || state.chat_availability(chat) != Availability::Exited)
         .map(|record| (record.current_session(), record.handle()))
         .ok_or_else(|| {
             ProtocolError::new(
@@ -608,8 +611,9 @@ fn hosted_session(
 }
 
 /// Resumes `chat` where the daemon let its provider go while it was idle, as
-/// the mailbox does for a message to it, and answers once it can be written
-/// to. The caller holds no control admission, so nothing waits behind this.
+/// the mailbox does for a message to it, or where its provider ended, and
+/// answers once it can be written to. The caller holds no control admission,
+/// so nothing waits behind this.
 fn resume_hosted(
     host: &SharedHost,
     client_id: ClientId,
@@ -643,6 +647,11 @@ fn resume_hosted(
                         crate::host::agent_execution::reopen_parked(host, chat, &parked)
                             .map_err(refused)?
                     {
+                        break hosted_session(host, resumed)?;
+                    }
+                    if availability == Availability::Exited {
+                        let resumed = crate::host::agent_execution::resume_ended(host, chat)
+                            .map_err(refused)?;
                         break hosted_session(host, resumed)?;
                     }
                 }

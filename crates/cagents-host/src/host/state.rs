@@ -3174,7 +3174,8 @@ impl HostState {
                     || (record.handle().is_completed()
                         && !record.handle().owns_work()
                         && !record.handle().provider_parked()
-                        && !record.returning_terminal())
+                        && !record.returning_terminal()
+                        && !super::chat::resumes_ended(&record.handle()))
             })
         {
             return Err(not_found(chat));

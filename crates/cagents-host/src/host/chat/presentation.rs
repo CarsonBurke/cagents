@@ -718,6 +718,18 @@ impl SharedChatPresentation {
             .collect()
     }
 
+    /// Whether the agent of chat `id` ended and a message can start it again.
+    pub(in crate::host) fn resumes_ended(&self, id: TerminalId) -> bool {
+        let Some(stream) = self.streams.lock().get(&id).cloned() else {
+            return false;
+        };
+        let (handle, returning) = {
+            let stream = stream.lock();
+            (stream.handle.clone(), stream.returning_terminal)
+        };
+        !returning && super::resumes_ended(&handle)
+    }
+
     /// Captures one hosted chat worker for point directory lookup without
     /// acquiring `HostMutex<HostState>`.
     pub(in crate::host) fn hosted_entry(

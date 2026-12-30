@@ -124,6 +124,8 @@ pub struct Start {
     /// Whether the person is returning to the conversation they had open,
     /// where the app says so.
     pub returning: Option<bool>,
+    /// Whether the phone may start an agent that ended.
+    pub starts_work: bool,
 }
 
 /// A running watch. Dropping it ends the watch, and nothing about the
@@ -339,6 +341,7 @@ impl Watch {
                     loading: None,
                     early: None,
                     place: from.place,
+                    starts_work: from.starts_work,
                 };
                 let end = connection.run(id, session, notice, from.returning);
                 worker_stop.stop();
@@ -519,6 +522,8 @@ struct Connection {
     early: Option<Arrived>,
     /// Where the phone is, for when it comes back to the conversation.
     place: Place,
+    /// Whether the phone may start an agent that ended.
+    starts_work: bool,
 }
 
 /// What a watch holds of its conversation between daemon messages.
@@ -1042,8 +1047,12 @@ impl Connection {
             return Ok(());
         }
         let admitted = admissible(&followed.snapshot, command).and_then(|command| {
-            let resumed = translate::parked(&followed.snapshot) && command.resumes_parked();
+            let resumed = translate::resumable(&followed.snapshot) && command.resumes_parked();
             if resumed {
+                // Going on with what was only paused starts nothing new.
+                if !followed.snapshot.provider_parked && !self.starts_work {
+                    return Err(super::not_allowed("start work"));
+                }
                 self.reopen(followed, true)?;
             }
             Ok((command, resumed))
@@ -1240,7 +1249,8 @@ impl Connection {
                 } if chat_id == self.chat_id => {
                     // A paused conversation may have been resumed elsewhere
                     // under the same identity.
-                    if translate::parked(&followed.snapshot) && self.reopen(followed, false).is_ok()
+                    if translate::resumable(&followed.snapshot)
+                        && self.reopen(followed, false).is_ok()
                     {
                         return self.ask_again(followed, None);
                     }
@@ -1573,7 +1583,7 @@ impl Connection {
             (window.ended() && followed.snapshot.has_later).then(|| {
                 api_error(
                     api::ErrorCode::NotAllowed,
-                    if translate::parked(&followed.snapshot) {
+                    if translate::resumable(&followed.snapshot) {
                         "Send a message to resume this chat at its newest messages."
                     } else if followed.snapshot.exited {
                         "This chat ended while its newest messages weren't shown."
@@ -1861,7 +1871,7 @@ fn nothing_earlier(window: &OwnWindow, snapshot: &chat::Snapshot) -> Option<api:
             "The earlier messages are still loading. They show here if they come.",
         ),
         None if window.ended() && snapshot.has_earlier => {
-            if snapshot.exited || translate::parked(snapshot) {
+            if snapshot.exited || translate::resumable(snapshot) {
                 return Some(earlier_withheld(snapshot));
             } else {
                 // It is moving to another process, such as for an update.
@@ -1905,7 +1915,7 @@ pub(super) fn admissible(
             | Command::Compact
     );
     if settles
-        && ((snapshot.exited && !translate::parked(snapshot))
+        && ((snapshot.exited && !translate::resumable(snapshot))
             || snapshot.read_only_reason.is_some())
     {
         return refuse("This chat is read-only.");
@@ -2134,7 +2144,7 @@ const RESUME_FOR_EARLIER: &str = "Send a message to resume this chat, then load 
 /// Why the messages before those of `snapshot`, whose provider is gone, can't
 /// be loaded.
 fn earlier_withheld(snapshot: &chat::Snapshot) -> api::Error {
-    let message = if snapshot.exited && !translate::parked(snapshot) {
+    let message = if snapshot.exited && !translate::resumable(snapshot) {
         "This chat ended. Its earlier messages can't be loaded here."
     } else {
         RESUME_FOR_EARLIER

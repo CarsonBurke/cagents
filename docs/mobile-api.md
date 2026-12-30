@@ -486,6 +486,11 @@ as any other idle one. What needs the provider, such as `send`, resumes it
 first and is answered once that is done; when it can't be resumed, the error
 says why and nothing was sent. The conversation may then go on in the session
 list under another id with the same `lineage`; the watch keeps following it.
+A conversation whose provider ended is served the same way while a pane on the
+computer shows it and it can be resumed: it stays in the session list, without
+`exited`.
+A phone that may not start work can read it, and what would resume it is
+refused with `not_allowed`.
 
 A change that the computer was still making when its watch ended, such as when
 the conversation was unwatched or watched again, is answered with
