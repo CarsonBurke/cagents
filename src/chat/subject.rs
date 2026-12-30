@@ -510,12 +510,9 @@ pub fn spelled_out(text: &str) -> Cow<'_, str> {
 /// Whether `terms` tell the person something `label` doesn't: a line under
 /// the answers only repeats a button otherwise.
 pub fn says_more(label: &str, terms: &str) -> bool {
-    let plain = |text: &str| {
-        text.chars()
-            .filter(|character| character.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect::<String>()
-    };
+    // Match the ACP adapter's spelling rules. A symbol such as ≠ can
+    // change a label's meaning even when every word stays the same.
+    let plain = |text: &str| text.trim().trim_end_matches(['.', '!']).to_lowercase();
     let terms = plain(terms);
     if terms.is_empty() {
         return false;
@@ -527,7 +524,7 @@ pub fn says_more(label: &str, terms: &str) -> bool {
     // Only the adapter's plain one-time labels say enough. An agent can
     // call a lasting permission “Allow once, never remember”.
     match label.as_str() {
-        "allowonce" => terms != plain(super::ACP_ALLOW_ONCE_DESCRIPTION),
+        "allow once" => terms != plain(super::ACP_ALLOW_ONCE_DESCRIPTION),
         "deny" => terms != plain(super::ACP_REJECT_ONCE_DESCRIPTION),
         _ => true,
     }
@@ -670,6 +667,9 @@ mod tests {
         assert!(!says_more("Allow once", "Allow once."));
         let once = crate::chat::ACP_ALLOW_ONCE_DESCRIPTION;
         assert!(!says_more("Allow once", once));
+        assert!(!says_more("  ALLOW ONCE! ", once));
+        assert!(says_more("≠ Allow once", once));
+        assert!(says_more("Allow once?", once));
         // An agent's own words for the answer don't say what it does.
         assert!(says_more("Yes, go ahead", once));
         assert!(says_more("Refuse this time", once));
@@ -689,6 +689,7 @@ mod tests {
             assert!(says_more(label, lasting), "{label}");
         }
         assert!(!says_more(lasting, lasting));
+        assert!(says_more("🚫 Remembered after this request", lasting));
         assert!(says_more("Always allow", "Allows cargo test in this chat."));
     }
 
