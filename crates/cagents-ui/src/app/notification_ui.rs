@@ -61,12 +61,48 @@ pub enum Action {
         operation: uuid::Uuid,
         result: Result<Box<TerminalSession>, ()>,
     },
+    /// Which bot the run of an opened notice is of, if that could be read.
+    RunBotFound {
+        run: RunId,
+        bot: Option<uuid::Uuid>,
+        generation: u64,
+        view: u64,
+        focused: Option<CardId>,
+    },
     ReviewsReported(Result<(), String>),
     /// Where the notices of this window's device appear, when that changes.
     DeviceNoticesAppear(device_desktop::Place),
     Test,
     Tested(Result<TestOutcome, String>),
     Failed(String),
+}
+
+fn run_not_opened() -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Asked,
+        "Close any open dialog and finish any open edit, then open this run from Run history under Bots.",
+    )
+}
+
+/// Reads which bot `run` is of. What went wrong is for the page to say, which
+/// reads the run itself.
+fn find_run_bot(run: RunId) -> iced::Task<Option<uuid::Uuid>> {
+    use super::automation_ui::{open_run_on_client, transport};
+    let context = transport::Context::capture();
+    iced::Task::future(async move {
+        tokio::task::spawn_blocking(move || {
+            let request = crate::automations::Request::ShowRun { run };
+            match open_run_on_client(context, request, false, false) {
+                Ok((crate::automations::Response::Detail(detail), ..)) => {
+                    Some(detail.firing.automation)
+                }
+                _ => None,
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    })
 }
 
 fn lifecycle_backend() -> Option<(String, String, String)> {
@@ -263,7 +299,7 @@ pub(super) struct State {
     inbox_activation: Option<(crate::agent_execution::Lineage, uuid::Uuid)>,
     session_activation: Option<TerminalId>,
     merged_worktree_activation: Option<(crate::notifications::MergedWorktree, u64)>,
-    activation_generation: u64,
+    pub(super) activation_generation: u64,
     activation_attempt: Option<(Weak<WorkspaceState>, bool, uuid::Uuid, u64)>,
     #[cfg(test)]
     activation_attempts: usize,
@@ -1726,16 +1762,46 @@ impl Cagents {
                 Task::none()
             }
             Action::Activated(Target::AgentRun(run)) => {
+                let raise = self.activate_main_window(None);
                 if !self.can_open_in_automations() {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "Close any open dialog and finish any open edit, then open this run from Run history under Bots.",
-                    ));
-                    return self.activate_main_window(None);
+                    self.status = Some(run_not_opened());
+                    return raise;
                 }
-                let open = self.open_bots_page(bot_place::BotPlace::Shared);
-                let read = self.update_automation_ui(crate::automation_ui::Action::InspectRun(run));
-                Task::batch([open, read, self.activate_main_window(None)])
+                let generation = self.notification_ui.activation_generation;
+                let view = self.workspace_view_generation;
+                let focused = self.workspace.focused();
+                Task::batch([
+                    find_run_bot(run).map(move |bot| {
+                        cosmic::Action::App(Message::NotificationUi(Action::RunBotFound {
+                            run,
+                            bot,
+                            generation,
+                            view,
+                            focused,
+                        }))
+                    }),
+                    raise,
+                ])
+            }
+            Action::RunBotFound {
+                run,
+                bot,
+                generation,
+                view,
+                focused,
+            } => {
+                // Another notice was opened, or the person went on elsewhere.
+                if generation != self.notification_ui.activation_generation
+                    || view != self.workspace_view_generation
+                    || focused != self.workspace.focused()
+                {
+                    return Task::none();
+                }
+                if !self.can_open_in_automations() {
+                    self.status = Some(run_not_opened());
+                    return Task::none();
+                }
+                self.open_bot_run(run, bot)
             }
             Action::Test => {
                 if std::mem::replace(&mut self.notification_ui.testing, true) {

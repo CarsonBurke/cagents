@@ -888,39 +888,68 @@ fn a_bots_row_says_what_the_chats_in_its_place_do() {
     assert_eq!(row(1, 0), (Some(End::WaitsForInput), false));
 }
 
-/// The place isn't known until the run is read.
 #[test]
 fn a_run_opened_from_a_notification_is_shown_in_its_bots_place() {
     use crate::notifications::Target;
-    let root = tempfile::tempdir().unwrap();
-    let (mut app, ..) = on_a_channel(root.path());
-    let bot = bot("One");
-    list(&mut app, std::slice::from_ref(&bot));
-    let mut automation = automation();
-    automation.id = bot.id;
-    let run = crate::model::RunId::new();
-    drop(app.update_notifications(notification_ui::Action::Activated(Target::AgentRun(run))));
-    assert_eq!(app.shown_bot_place(), Some(BotPlace::Shared));
+    // The bot is read before the page opens, unless that fails.
+    for known in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _, panes) = on_a_channel(root.path());
+        let bot = bot("One");
+        list(&mut app, std::slice::from_ref(&bot));
+        let mut automation = automation();
+        automation.id = bot.id;
+        let run = crate::model::RunId::new();
+        drop(app.update_notifications(notification_ui::Action::Activated(Target::AgentRun(run))));
+        assert_eq!(app.shown_bot_place(), None);
+        assert_eq!(shown(&app), panes);
 
-    let read = app.automation_ui.update(Action::InspectRun(run));
-    let Some(Effect::Request { sequence, .. }) = read else {
-        panic!("the run is read");
-    };
-    let detail = crate::automations::RunDetail {
-        firing: crate::automation_ui::test_support::firing(&automation),
-        definition: automation.definition,
-        agent: None,
-        run: None,
-        chat_detached: false,
-        prompt: None,
-    };
-    drop(app.update(Message::AutomationReceived {
-        sequence,
-        result: Arc::new(Ok(Response::Detail(Box::new(detail)))),
-        receipt_source: None,
-        open_from: None,
-    }));
-    assert_eq!(app.shown_bot_place(), Some(BotPlace::Bot(bot.id)));
-    assert_eq!(shown(&app), [page(&app)]);
-    assert_eq!(marked(&app), [bot.id]);
+        let generation = app.notification_ui.activation_generation;
+        let view = app.workspace_view_generation;
+        let focused = app.workspace.focused();
+        let found = |generation, view, focused| notification_ui::Action::RunBotFound {
+            run,
+            bot: known.then_some(bot.id),
+            generation,
+            view,
+            focused,
+        };
+        // The person has gone on.
+        drop(app.update_notifications(found(generation.wrapping_sub(1), view, focused)));
+        drop(app.update_notifications(found(generation, view.wrapping_sub(1), focused)));
+        let elsewhere = Some(CardId::new());
+        drop(app.update_notifications(found(generation, view, elsewhere)));
+        assert_eq!(app.shown_bot_place(), None);
+
+        drop(app.update_notifications(found(generation, view, focused)));
+        let place = if known {
+            BotPlace::Bot(bot.id)
+        } else {
+            BotPlace::Shared
+        };
+        assert_eq!(app.shown_bot_place(), Some(place));
+        assert_eq!(shown(&app), [page(&app)]);
+
+        let read = app.automation_ui.update(Action::InspectRun(run));
+        let Some(Effect::Request { sequence, .. }) = read else {
+            panic!("the run is read");
+        };
+        let detail = crate::automations::RunDetail {
+            firing: crate::automation_ui::test_support::firing(&automation),
+            definition: automation.definition,
+            agent: None,
+            run: None,
+            chat_detached: false,
+            prompt: None,
+        };
+        drop(app.update(Message::AutomationReceived {
+            sequence,
+            result: Arc::new(Ok(Response::Detail(Box::new(detail)))),
+            receipt_source: None,
+            open_from: None,
+        }));
+        assert_eq!(app.shown_bot_place(), Some(BotPlace::Bot(bot.id)));
+        assert_eq!(shown(&app), [page(&app)]);
+        assert_eq!(marked(&app), [bot.id]);
+    }
 }
