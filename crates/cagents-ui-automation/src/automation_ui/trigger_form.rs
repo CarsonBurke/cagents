@@ -151,9 +151,9 @@ impl TriggerForm {
         match self.kind {
             SHELL_COMMAND_TRIGGER => {
                 if selected.enabled {
-                    form = form.push(crate::design::caption(
-                        "This bot is on. Adding this command lets it run as you, outside the agent’s permissions.",
-                    ));
+                    // Adding it is all it takes; the page says it of one
+                    // that is off.
+                    form = form.push(crate::design::caption(super::triggers::RUNS_COMMAND));
                 }
                 form = form
                     .push(typed(

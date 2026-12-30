@@ -10398,7 +10398,7 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
         let mut state = open();
         let press = if adds {
             state.update(Action::OpenTriggerForm);
-            assert_eq!(said(&state, "outside the agent’s permissions"), 1);
+            assert_eq!(said(&state, triggers::RUNS_COMMAND), 1);
             state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
             Action::AddTrigger {
                 revision: bot.revision,
@@ -10470,6 +10470,20 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
     answer(&mut state, Err(refusal));
     assert!(state.trigger_form.is_some());
     assert_eq!(said(&state, "Use this folder"), 1);
+
+    // A restart gives the same folder another device number.
+    let mut state = open();
+    state.agree_to(&bot);
+    state.update(remove());
+    answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()));
+    let mut now = saved(&state, false);
+    now.target_identity.device += 1;
+    let next = answer(&mut state, Ok(Response::Automation(Box::new(now.clone()))));
+    assert!(matches!(
+        next,
+        Some(Request::SetEnabled { enabled: true, .. })
+    ));
+    assert!(enables_as_agreed(&now, state.agreed_to(now.id)));
 
     // A replacement between checking the folder and saving the trigger
     // isn't agreed to, and the switch stays off.
@@ -10559,27 +10573,32 @@ fn a_bot_changed_and_enabled_elsewhere_is_read_first() {
     }
 }
 
-/// A page left open behind a chat is no reason to run what was changed
-/// elsewhere. The row may already have caught up with the new revision.
+/// A page left open behind a chat is no reason to start what was changed
+/// elsewhere, though the row caught up with it. Once the page has said so, the
+/// row's switch works as the page's own does.
 #[test]
 fn a_row_checks_the_folder_even_when_its_page_is_open() {
     let bot = paused_bot();
-    for enabled in [false, true] {
-        let mut other = bot.clone();
-        other.enabled = enabled;
-        other.target_identity.inode += 1;
-        other.revision += 1;
+    let mut other = bot.clone();
+    other.target_identity.inode += 1;
+    other.revision += 1;
+    let open = |other: &Automation| {
         let mut state = State {
             selected: Some(other.clone()),
             rows: vec![other.summary(None)].into(),
             ..State::default()
         };
         state.agree_to(&bot);
-        let read = sent(state.update(Action::Bot {
+        state
+    };
+    for action in [BotAction::Enable, BotAction::Run] {
+        let mut state = open(&other);
+        let press = Action::Bot {
             id: bot.id,
             revision: other.revision,
-            action: BotAction::Run,
-        }));
+            action,
+        };
+        let read = sent(state.update(press.clone()));
         assert_eq!(read, Some(Request::Show { id: bot.id }));
         let next = answer(
             &mut state,
@@ -10589,45 +10608,57 @@ fn a_row_checks_the_folder_even_when_its_page_is_open() {
         let record = recorded(&other, &[crate::automations::LifecycleCause::Enabled]);
         let next = answer(&mut state, Ok(record));
         assert!(!starts(next.as_ref()));
-        assert_eq!(state.take_focus(), BotAction::Run.button_id());
-        assert!(!runs_as_agreed(
-            &other,
-            other.revision,
-            state.agreed_to(other.id)
-        ));
+        assert_eq!(state.take_focus(), action.button_id());
+        assert_eq!(said(&state, "This bot changed since you last"), 1);
+        assert!(starts(sent(state.update(press)).as_ref()), "{action:?}");
     }
+
+    // One that is on starts by itself as it is.
+    other.enabled = true;
+    let mut state = open(&other);
+    let run = sent(state.update(Action::Bot {
+        id: bot.id,
+        revision: other.revision,
+        action: BotAction::Run,
+    }));
+    assert!(matches!(run, Some(Request::RunNow { .. })));
+    let agreed = state.agreed_to(other.id);
+    assert!(runs_as_agreed(&other, other.revision, agreed));
 }
 
+/// A press in its row isn't lost to what the open page is reading.
 #[test]
-fn a_row_can_start_its_bot_while_the_open_page_is_loading_history() {
+fn a_row_can_start_its_bot_while_the_open_page_is_loading() {
     let bot = paused_bot();
-    for action in [BotAction::Enable, BotAction::Run] {
-        let mut state = State {
-            selected: Some(bot.clone()),
-            rows: vec![bot.summary(None)].into(),
-            pending: Some((0, Pending::History { append: false })),
-            ..State::default()
-        };
-        state.agree_to(&bot);
-        let read = sent(state.update(Action::Bot {
-            id: bot.id,
-            revision: bot.revision,
-            action,
-        }));
-        assert_eq!(read, Some(Request::Show { id: bot.id }));
-        // History arriving late cannot displace the start.
-        state.update(Action::Received {
-            sequence: 0,
-            result: Arc::new(Err("Couldn’t read history".into())),
-        });
-        let next = answer(&mut state, Ok(Response::Automation(Box::new(bot.clone()))));
-        assert!(matches!(
-            (action, next),
-            (
-                BotAction::Enable,
-                Some(Request::SetEnabled { enabled: true, .. })
-            ) | (BotAction::Run, Some(Request::RunNow { .. }))
-        ));
+    for (pending, unconfirmed) in [
+        (Pending::History { append: false }, None),
+        (Pending::Reload, Some(bot.id)),
+    ] {
+        for action in [BotAction::Enable, BotAction::Run] {
+            let mut state = State {
+                selected: Some(bot.clone()),
+                rows: vec![bot.summary(None)].into(),
+                pending: Some((0, pending)),
+                unconfirmed,
+                ..State::default()
+            };
+            state.agree_to(&bot);
+            let mut next = sent(state.update(Action::Bot {
+                id: bot.id,
+                revision: bot.revision,
+                action,
+            }));
+            // What was being read can't displace the start.
+            state.update(Action::Received {
+                sequence: 0,
+                result: Arc::new(Err("Couldn’t read history".into())),
+            });
+            if unconfirmed.is_some() {
+                assert_eq!(next, Some(Request::Show { id: bot.id }));
+                next = answer(&mut state, Ok(Response::Automation(Box::new(bot.clone()))));
+            }
+            assert!(starts(next.as_ref()), "{pending:?} {action:?}");
+        }
     }
 }
 

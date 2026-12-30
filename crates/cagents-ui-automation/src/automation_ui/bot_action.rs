@@ -76,7 +76,7 @@ impl Asked {
         let starts = matches!(self.action, BotAction::Run | BotAction::Enable);
         if starts && self.seen.is_some() && does_as_agreed(automation, agreed) {
             Agreement::Given
-        } else if starts && self.seen.is_some() && agreed.is_some() {
+        } else if starts && self.seen.is_some() && agreed.is_some() && !automation.enabled {
             // It does something else since, which its page says.
             Agreement::OnRecord
         } else if starts && self.seen != Some(automation.revision) {
@@ -174,6 +174,12 @@ pub fn changed_since_on(
 /// `agreed` to it. A new name or model is no change to that.
 fn does_as_agreed(automation: &Automation, agreed: Option<&str>) -> bool {
     agreed.is_some_and(|agreed| agreed == automation.what_it_does())
+}
+
+/// Whether `saved`, which was `before`, still runs in the folder it ran in. The
+/// device's number tells nothing, as the same folder gets another at a restart.
+pub(super) fn in_same_folder(before: &Automation, saved: &Automation) -> bool {
+    before.target_identity.inode == saved.target_identity.inode
 }
 
 /// Whether `automation` can be turned on wherever the person is, because it
@@ -283,9 +289,7 @@ impl State {
             Pending::EditTriggers { .. } => self
                 .selected
                 .as_ref()
-                .filter(|shown| {
-                    shown.id == reply.id && shown.target_identity == reply.target_identity
-                })
+                .filter(|shown| shown.id == reply.id && in_same_folder(shown, reply))
                 .map(shown_command),
             Pending::Mutate
             | Pending::Turn { on: true }
@@ -329,19 +333,28 @@ impl State {
         self.agreed = agreed;
     }
 
-    /// A row may have the bot's page open behind a chat. A press there to
-    /// start it still has to check agreement, including what a saved command
-    /// says now. Other actions can use the open page at once.
+    /// Does `action` with the automation `id` at once where its page is
+    /// open, and otherwise opens that and does it once it is read. A page may
+    /// be open behind a chat, so one that is off and does something else than
+    /// the person agreed to is read again first, until its page has said so.
     pub(super) fn act_on(&mut self, id: Uuid, revision: u64, action: BotAction) -> Option<Effect> {
+        let starts = matches!(action, BotAction::Run | BotAction::Enable);
+        let agreed = self.agreed_to(id);
         let open = self
             .selected
             .as_ref()
             .filter(|open| open.id == id)
-            .filter(|_| !matches!(action, BotAction::Run | BotAction::Enable))
+            .filter(|open| {
+                !starts
+                    || open.enabled
+                    || agreed.is_none()
+                    || does_as_agreed(open, agreed)
+                    || self.read_first.is_some_and(|read| read.of(open))
+            })
             .filter(|_| self.draft.is_none() && self.run.is_none() && !self.selected_unconfirmed());
         let Some(open) = open else {
-            // Selecting the same page normally waits for its history. A
-            // request to act on it needs a fresh read even then.
+            // Choosing the page that is open waits for what it is reading,
+            // which this press can't.
             if self.pending.is_some() && self.can_open_run() {
                 self.make_way();
             }
@@ -350,6 +363,12 @@ impl State {
             return read;
         };
         let pressed = action.on_page(open)?;
+        if starts && open.revision != revision && !does_as_agreed(open, agreed) {
+            // The page may show what the menu was drawn too early to know of.
+            self.focus = action.button_id();
+            self.say_read_first(id, action, false);
+            return None;
+        }
         self.apply(pressed)
     }
 

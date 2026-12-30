@@ -71,12 +71,7 @@ fn more_choices<'a>(
         let icon = Icon::Permission.handle();
         let label = "Answer waiting prompts";
         choices.push(keyboard_list_row(match allowed {
-            Ok(()) => popover_item(
-                icon,
-                label,
-                "Includes prompts it left for you",
-                Action::RunNow(Seen::of(selected)),
-            ),
+            Ok(()) => popover_item(icon, label, "", Action::RunNow(Seen::of(selected))),
             Err(why) => popover_item_unavailable(icon, label, why),
         }));
     }

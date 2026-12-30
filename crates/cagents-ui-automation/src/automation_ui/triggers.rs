@@ -196,6 +196,9 @@ pub(super) fn purpose(definition: &Definition) -> Option<&'static str> {
         .then(|| builtin::description(&builtin.key))?
 }
 
+/// What a person agrees to with a trigger that runs a command.
+pub(super) const RUNS_COMMAND: &str = "Runs a command on your computer without asking.";
+
 /// What a person agrees to by having a bot on that `triggers` start in
 /// `project`: what it decides, merges or runs for them. `first_runs` says that
 /// a command comes before each run, and `prompt` is what its agent is told.
@@ -232,12 +235,11 @@ pub(super) fn allows<'a>(
         .count()
         + usize::from(first_runs);
     if commands > 0 {
-        let runs = if commands == 1 {
-            "a command"
+        said.push(if commands == 1 {
+            RUNS_COMMAND.to_owned()
         } else {
-            "commands"
-        };
-        said.push(format!("Runs {runs} on your computer without asking."));
+            "Runs commands on your computer without asking.".to_owned()
+        });
     }
     (!said.is_empty()).then(|| said.join(" "))
 }

@@ -5197,7 +5197,7 @@ impl State {
                         {
                             // The folder can change between the check and the
                             // edit. The trigger was saved, not that consent.
-                            if before.target_identity != saved.target_identity {
+                            if !bot_action::in_same_folder(&before, saved) {
                                 self.set_error(
                                     format!("{SAVED_STILL_PAUSED} Its folder changed. Check it before turning it on."),
                                     true,
