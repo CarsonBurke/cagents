@@ -572,12 +572,14 @@ impl Cagents {
         })
     }
 
-    /// Computes the forecasts again on the blocking pool, while the pane or
-    /// a popover shows them: the figures may have moved, the history file
-    /// may have grown, and a reading ages into staleness by itself.
-    pub(super) fn refresh_forecasts(&mut self) -> Task<Message> {
-        let shown =
-            self.utility_card(&CardKind::Accounts).is_some() || self.accounts_popup_is_open();
+    /// Computes the forecasts again on the blocking pool, while the pane, a
+    /// popover or a composer's account choice shows them: the figures may
+    /// have moved, the history file may have grown, and a reading ages into
+    /// staleness by itself.
+    pub(in crate::app) fn refresh_forecasts(&mut self) -> Task<Message> {
+        let shown = self.utility_card(&CardKind::Accounts).is_some()
+            || self.accounts_popup_is_open()
+            || self.chat_account_choice_is_open();
         if !shown {
             return Task::none();
         }
@@ -5472,6 +5474,7 @@ impl Cagents {
                 accounts: &offered.accounts,
                 current: running,
                 says_reset: self.settings.show_reset_countdown,
+                forecasts: Some(&self.account_ui.forecasts),
             },
             held,
             rerouted: current
@@ -5504,6 +5507,13 @@ impl Cagents {
                         .is_some_and(|account| &account.id == id)
             })
             .count()
+    }
+
+    /// Whether a composer lists the accounts its conversation could run on.
+    fn chat_account_choice_is_open(&self) -> bool {
+        self.cards.values().any(
+            |card| matches!(card, CardRuntime::Chat(runtime) if runtime.account_picker_is_open()),
+        )
     }
 
     /// Whether a conversation on `provider` is open in some pane.

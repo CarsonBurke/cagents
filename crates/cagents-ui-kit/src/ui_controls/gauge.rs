@@ -556,11 +556,27 @@ pub fn budget_radial_toned<'a, Message: 'a>(
     fraction: f32,
     tone: Option<crate::design::Tone>,
 ) -> Element<'a, Message> {
-    Element::new(BudgetRadial { fraction, tone })
+    Element::new(BudgetRadial {
+        fraction: Some(fraction),
+        tone,
+    })
 }
 
+/// The ring of a budget nothing is known of: broken, so that it isn't read as
+/// an empty one.
+pub fn unknown_radial<'a, Message: 'a>() -> Element<'a, Message> {
+    Element::new(BudgetRadial {
+        fraction: None,
+        tone: None,
+    })
+}
+
+/// How many arcs the ring of an unknown budget is broken into.
+const UNKNOWN_ARCS: u8 = 6;
+
 struct BudgetRadial {
-    fraction: f32,
+    /// None where it isn't known.
+    fraction: Option<f32>,
     tone: Option<crate::design::Tone>,
 }
 
@@ -578,26 +594,29 @@ pub struct RadialGaugeCache {
 
 impl RadialGaugeCache {
     /// Draws a radial gauge ring at `bounds` using cached geometry when
-    /// `fraction`, `tone`, `theme`, and `bounds.size()` are unchanged.
+    /// `fraction`, `tone`, `theme`, and `bounds.size()` are unchanged. The
+    /// ring of an unknown fraction is broken.
     pub fn draw(
         &self,
         renderer: &mut cosmic::Renderer,
         theme: &cosmic::Theme,
         bounds: cosmic::iced::Rectangle,
         viewport: &cosmic::iced::Rectangle,
-        fraction: f32,
+        fraction: impl Into<Option<f32>>,
         tone: Option<crate::design::Tone>,
     ) {
         use cosmic::iced::advanced::Renderer as _;
         use cosmic::iced::advanced::graphics::geometry::Renderer as _;
         use cosmic::widget::canvas;
 
+        let fraction = fraction.into();
         let radius = (bounds.width.min(bounds.height) - crate::design::RADIAL_GAUGE_STROKE) / 2.0;
         if radius <= 0.0 || !bounds.intersects(viewport) {
             return;
         }
         let key = RadialKey {
-            sweep: radial_sweep(fraction),
+            known: fraction.is_some(),
+            sweep: fraction.and_then(radial_sweep),
             track: crate::design::track(theme),
             used: tone.map_or_else(
                 || crate::design::accent_color(theme),
@@ -614,7 +633,20 @@ impl RadialGaugeCache {
             // gauge has to read as a whole for its filled part to mean
             // anything.
             let mut track = canvas::path::Builder::new();
-            track.circle(frame.center(), radius);
+            if key.known {
+                track.circle(frame.center(), radius);
+            } else {
+                let step = std::f32::consts::TAU / UNKNOWN_ARCS as f32;
+                for arc in 0..UNKNOWN_ARCS {
+                    let start = arc as f32 * step;
+                    track.arc(canvas::path::Arc {
+                        center: frame.center(),
+                        radius,
+                        start_angle: cosmic::iced::Radians(start),
+                        end_angle: cosmic::iced::Radians(start + step * 0.55),
+                    });
+                }
+            }
             frame.stroke(&track.build(), stroke.with_color(key.track));
             if let Some((start, end)) = key.sweep {
                 let mut used = canvas::path::Builder::new();
@@ -636,6 +668,7 @@ impl RadialGaugeCache {
 
 #[derive(Clone, Copy, PartialEq)]
 struct RadialKey {
+    known: bool,
     sweep: Option<(f32, f32)>,
     track: iced::Color,
     used: iced::Color,

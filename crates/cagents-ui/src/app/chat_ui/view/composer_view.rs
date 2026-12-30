@@ -1372,11 +1372,13 @@ impl Runtime {
                     .into()
             }
         };
-        // The account's usage stands where its avatar would: the allowance
-        // it has least of, a figure a reader acts on before sending, where an
-        // avatar only repeats the name beside it. An account with no current
-        // figure keeps the avatar.
+        // An unknown figure has the same broken ring as in the list. Keep
+        // the avatar for an unknown home or a limit already explained above.
         let gauge = accounts.gauge;
+        let unread = accounts
+            .choices
+            .current_unread()
+            .filter(|_| gauge.is_none() && self.said_out_of_usage().is_none());
         let shorter_warning = || -> Option<Element<'a, Message>> {
             if !named || self.said_out_of_usage().is_some() {
                 return None;
@@ -1397,6 +1399,7 @@ impl Runtime {
                 Some(gauge) => {
                     crate::ui_controls::budget_radial_toned(gauge.fraction, gauge.tone.ring_tone())
                 }
+                None if unread.is_some() => crate::ui_controls::unknown_radial(),
                 None if passive => crate::ui_controls::passive_icon(
                     Icon::Avatar.handle(),
                     design::COMPACT_ICON_SIZE,
@@ -1406,9 +1409,10 @@ impl Runtime {
                     .into(),
             }
         };
-        let usage = |tip: crate::interaction::RichTip<'static>| match gauge {
-            Some(gauge) => gauge.detail(tip),
-            None => tip,
+        let usage = |tip: crate::interaction::RichTip<'static>| match (gauge, unread) {
+            (Some(gauge), _) => gauge.detail(tip),
+            (_, Some(reason)) => tip.note(reason.to_owned()),
+            _ => tip,
         };
         if transitioning || !self.choosing() || !accounts.choosable {
             // Manual choices are made before the first message. Automatic
@@ -1556,17 +1560,22 @@ impl Runtime {
                 .enumerate()
                 .map(|(rank, (index, choice))| {
                     let mut row: Vec<Element<'a, Message>> = Vec::new();
-                    match choice.usage_fraction {
-                        Some(fraction) => row.push(crate::ui_controls::budget_radial_toned(
+                    let outlook = choice.outlook();
+                    let ring = match choice.usage_fraction {
+                        Some(fraction) => crate::ui_controls::budget_radial_toned(
                             fraction,
                             choice.tone.ring_tone(),
-                        )),
-                        None => row.push(
-                            iced::widget::Space::new()
-                                .width(design::RADIAL_GAUGE_SIZE)
-                                .into(),
                         ),
-                    }
+                        None => crate::ui_controls::unknown_radial(),
+                    };
+                    let about = choice
+                        .unread
+                        .map(str::to_owned)
+                        .or_else(|| Some(outlook.as_ref()?.detail.clone()));
+                    row.push(match about {
+                        Some(about) => crate::interaction::tooltip_above(ring, about),
+                        None => ring,
+                    });
                     let mut text: Vec<Element<'a, Message>> =
                         vec![crate::ui_controls::fade_text(choice.label).into()];
                     let mut captions: Vec<Element<'a, Message>> = Vec::new();
@@ -1577,7 +1586,30 @@ impl Runtime {
                                 .into(),
                         );
                     }
-                    if let Some(resets_in) = choice.resets_in {
+                    // One that won't last says when it runs out in place of
+                    // when it resets, which its tip says too.
+                    let mut shorter = choice.shorter;
+                    if let Some(outlook) = outlook
+                        && let Some(runs_out) = outlook.runs_out
+                    {
+                        let time = design::caption(runs_out)
+                            .class(cosmic::theme::Text::Custom(design::muted_text));
+                        let caption: Element<'a, Message> =
+                            match shorter.take_if(|_| outlook.shorter) {
+                                Some(limit) => widget::row::with_children(vec![
+                                    design::caption(limit.figure())
+                                        .class(limit.tone.alert_class())
+                                        .into(),
+                                    time.into(),
+                                ])
+                                .spacing(space::S)
+                                .wrap()
+                                .vertical_spacing(1)
+                                .into(),
+                                None => time.into(),
+                            };
+                        captions.push(crate::interaction::tooltip_above(caption, outlook.detail));
+                    } else if let Some(resets_in) = choice.resets_in {
                         // Whichever limit leads, the week or not, the tip
                         // names it.
                         captions.push(crate::interaction::tooltip_above(
@@ -1586,7 +1618,7 @@ impl Runtime {
                             resets_in.tip.as_str(),
                         ));
                     }
-                    if let Some(shorter) = choice.shorter {
+                    if let Some(shorter) = shorter {
                         captions.push(
                             design::caption(shorter.text.as_str())
                                 .class(shorter.tone.alert_class())
@@ -1598,6 +1630,7 @@ impl Runtime {
                             widget::row::with_children(captions)
                                 .spacing(space::S)
                                 .wrap()
+                                .vertical_spacing(1)
                                 .into(),
                         );
                     }
