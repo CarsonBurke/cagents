@@ -573,9 +573,9 @@ the device from the next connection on, so `400000` takes about eight seconds
 over a 3 MiB image. `download-bytes-per-second` paces what the device sends
 this computer the same way, so `2000000` takes about five seconds over a
 10 MiB file a device window opens here. What is sent counts as SSH would
-compress it, when it was asked to. A connection idle for a while
-banks at most a second of its rate, so a transfer that starts late is still
-paced. Remove the files for full speed.
+compress it, when it was asked to. An idle connection banks at most a second
+of its rate, or enough for one byte if that takes longer, so a transfer that
+starts late is still paced. Remove the files for full speed.
 
 For latency on small requests, write a positive number of milliseconds to
 `devices/fixture-device/link-delay-ms`. Each new connection delays bytes by

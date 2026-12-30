@@ -56,10 +56,12 @@ class Direction:
             return 0, math.ceil((ready_at - now) * 1000)
         if not self.rate:
             return len(chunk), 200
-        elapsed = now - self.started
-        # An idle link banks at most one second of bandwidth.
-        self.sent = max(self.sent, (elapsed - 1) * self.rate)
-        available = int((elapsed * self.rate - self.sent) / taken)
+        # Bank a second of bandwidth, or enough to send one byte if
+        # compression makes even that take longer.
+        earned = (now - self.started) * self.rate
+        bank = min(earned - self.sent, max(self.rate, taken))
+        self.sent = earned - bank
+        available = int(bank / taken)
         return min(len(chunk), available), 20 if available <= 0 else 200
 
     def write(self, fd, allowance):

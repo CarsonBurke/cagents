@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import re
+import runpy
 import select
 import shutil
 import sqlite3
@@ -614,6 +615,13 @@ class FixtureDevice(Home):
         result = self.run_command([*self.matched_caller(), str(self.ssh), "-o", "Compression=yes",
                                    "--", "fixture-device", "wc -c"], input=sent)
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "200000"), result.stderr)
+
+    def test_a_slow_link_can_afford_one_byte_even_when_compression_adds_bytes(self):
+        direction = runpy.run_path(str(FIXTURES / "lib/fixture-link.py"))["Direction"]
+        link = direction(rate=1, delay=0, started=0, compressed=True)
+        link.append(b"abc", 0)
+        self.assertEqual(link.allowance(1)[0], 0)
+        self.assertEqual(link.allowance(100)[0], 1)
 
     def test_link_delay_applies_in_both_directions_and_preserves_eof(self):
         (self.device / "link-delay-ms").write_text("250\n")
