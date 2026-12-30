@@ -68,6 +68,9 @@ pub(in crate::host) struct ChatStream {
     /// The terminal such a chat still waits for: one that started, but
     /// couldn't be shown in the chat's place.
     pub(in crate::host) returning_to: Option<crate::model::TerminalId>,
+    /// Its helper retired for a resume, but the phone still needs its last
+    /// presentation until a successor has actually taken over.
+    pub(super) retired_for_resume: bool,
     /// Whether this attachment has already queued a `provider_ended` update
     /// for its confirmed provider exit or retirement.
     pub(in crate::host) provider_end_noted: bool,
@@ -105,6 +108,7 @@ impl ChatStream {
                 observations,
                 returning_terminal: false,
                 returning_to: None,
+                retired_for_resume: false,
                 provider_end_noted: false,
                 start_mode: StartMode::Unknown,
                 starts_unnoted: false,
@@ -1215,6 +1219,13 @@ impl Record {
 
     pub(in crate::host) fn execution_instance(&self) -> uuid::Uuid {
         self.stream().execution_instance
+    }
+
+    /// A parked chat or an ended one retained through a resume attempt.
+    /// Neither needs closing again when its successor takes over.
+    pub(in crate::host) fn awaits_successor(&self) -> bool {
+        let stream = self.stream();
+        stream.retired_for_resume || stream.handle.provider_parked()
     }
 
     pub(in crate::host) fn has_subscriber(&self, client: ClientId) -> bool {

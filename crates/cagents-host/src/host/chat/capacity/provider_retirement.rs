@@ -3230,7 +3230,31 @@ mod tests {
             "listing and opening a chat must not start its agent"
         );
 
+        // The first replacement exits before confirming the conversation.
+        // The watch still names the original chat and can send again.
+        std::fs::write(path.parent().unwrap().join("refuse-start-once"), "").unwrap();
+        let refusal = control.hosted_chat(source.id, true).unwrap_err();
+        assert!(
+            matches!(
+                refusal,
+                ControlError::Remote {
+                    code: ProtocolErrorCode::NotAdmitted,
+                    ..
+                }
+            ),
+            "{refusal:?}"
+        );
+        assert!(listed().is_some_and(|member| !member.exited));
+        assert!(host.watchers().mobile_follows(source.id));
+        assert_eq!(
+            control.hosted_chat(source.id, false).unwrap().unwrap().id,
+            source.id
+        );
         let resumed = control.hosted_chat(source.id, true).unwrap().unwrap();
+        assert_ne!(resumed.id, source.id);
+        assert!(!host.lock().unwrap().chats.contains_key(&source.id));
+        assert!(!host.watchers().mobile_follows(source.id));
+        assert_eq!(listed(), None);
         assert_eq!(
             resumed.launch.session_id.as_deref(),
             Some(conversation.as_str())
@@ -3242,7 +3266,7 @@ mod tests {
                 .unwrap()
                 .lines()
                 .count(),
-            2
+            3
         );
         drop(control);
         server.join().unwrap();

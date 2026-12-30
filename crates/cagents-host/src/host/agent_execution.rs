@@ -5058,11 +5058,11 @@ impl<'a> RestartAttachment<'a> {
     pub(super) fn follow(self, host: &SharedHost) -> bool {
         match adopt_resumed(host, &self) {
             Ok(changed) => {
-                if let Err(error) = retire_superseded_parked_predecessors(host, &self) {
+                if let Err(error) = retire_superseded_predecessors(host, &self) {
                     tracing::warn!(
                         chat = %self.session.id,
                         %error,
-                        "could not retire superseded parked predecessor chat"
+                        "could not retire superseded predecessor chat"
                     );
                 }
                 changed
@@ -5079,12 +5079,12 @@ impl<'a> RestartAttachment<'a> {
     }
 }
 
-/// Remove parked predecessor records of `restart` that no open agent still
-/// owns. `Ending::ReopeningParked` keeps a parked retained actor in
+/// Remove predecessor records of `restart` that no open agent still
+/// owns. `Ending::Reopening` keeps a parked or watched chat in
 /// `HostState::chats` until its prepared successor starts; managed agents
 /// remove it in [`adopt_successor`], while ordinary panes follow through here
 /// once the successor is live so no older pane-less half stays behind.
-fn retire_superseded_parked_predecessors(
+fn retire_superseded_predecessors(
     host: &SharedHost,
     restart: &RestartAttachment<'_>,
 ) -> Result<(), String> {
@@ -5124,10 +5124,11 @@ fn retire_superseded_parked_predecessors(
                     continue;
                 }
                 let superseded =
-                    state.chat_availability(predecessor) == super::chat::Availability::Parked
+                    state.chat_availability(predecessor) != super::chat::Availability::Retiring
                         && state.chats.get(&predecessor).is_some_and(|record| {
                             let previous = record.current_session();
-                            previous.launch.provider == successor.launch.provider
+                            record.awaits_successor()
+                                && previous.launch.provider == successor.launch.provider
                                 && previous.launch.session_id.as_ref().is_none_or(|id| {
                                     Some(id) == successor.launch.session_id.as_ref()
                                 })
@@ -5306,7 +5307,7 @@ fn adopt_successor(
             if predecessor.id != successor.id
                 && !state.chat_spawning.contains_key(&predecessor.id)
                 && state.chats.get(&predecessor.id).is_some_and(|record| {
-                    record.handle().provider_parked()
+                    record.awaits_successor()
                         && crate::agent_execution::same_chat_process(&record.session(), predecessor)
                 })
             {
