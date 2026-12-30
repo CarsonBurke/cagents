@@ -805,6 +805,70 @@ fn a_pane_whose_device_is_away_has_no_transcript_location() {
         Err(transcript_location::Unavailable::MetadataMissing)
     ));
 }
+/// The card of a pane whose device is away has no button for the transcript,
+/// so it says why.
+#[test]
+fn a_card_says_that_its_transcripts_device_cant_be_reached() {
+    let (mut app, card, session) = app_and_session();
+    app.fail_runtime(card, "It ended".into());
+    let says = |app: &Cagents| {
+        rendered_nodes(app, card)
+            .iter()
+            .any(|(_, label, ..)| label.starts_with("Can't reach "))
+    };
+    let operation = probing(&mut app, card, &session);
+    assert!(!says(&app), "nothing is known while it is still asked");
+    let found = |result| Action::Probed {
+        card,
+        operation,
+        result,
+    };
+    drop(app.update_terminal_failure(found(Err(
+        transcript_location::Unavailable::DeviceUnreachable,
+    ))));
+    assert!(says(&app));
+    assert!(rendered_button(&app, card, "Open transcript folder").is_none());
+    let operation = probing(&mut app, card, &session);
+    drop(app.update_terminal_failure(Action::Probed {
+        card,
+        operation,
+        result: Err(transcript_location::Unavailable::MetadataMissing),
+    }));
+    assert!(!says(&app), "it answered that there is none");
+}
+/// In a narrow pane the card's buttons go on beneath each other: none is
+/// squeezed or runs out of the card.
+#[test]
+fn a_narrow_card_keeps_every_button_whole() {
+    let (mut app, card, session) = app_and_session();
+    app.fail_runtime(card, "It ended".into());
+    let operation = probing(&mut app, card, &session);
+    drop(app.update_terminal_failure(Action::Probed {
+        card,
+        operation,
+        result: Ok(()),
+    }));
+    let sizes = |width| {
+        buttons_laid_out(&app, card, width)
+            .into_iter()
+            .map(|(label, bounds)| {
+                assert!(
+                    bounds.x0 >= 0.0 && bounds.x1 <= f64::from(width),
+                    "{label} at {bounds:?} in {width}"
+                );
+                (label, bounds.width().round(), bounds.height().round())
+            })
+            .collect::<Vec<_>>()
+    };
+    let wide = sizes(900.0);
+    for label in ["Copy details", "Open transcript folder", "Close"] {
+        assert!(
+            wide.iter().any(|(name, ..)| name.starts_with(label)),
+            "{wide:?}"
+        );
+    }
+    assert_eq!(sizes(220.0), wide);
+}
 #[test]
 fn what_a_retry_will_do_follows_the_recovery_plan_after_its_check() {
     let (_, _, mut session) = app_and_session();
@@ -878,6 +942,33 @@ fn rendered_nodes(
     bool,
     Option<String>,
 )> {
+    nodes_laid_out(app, card, 900.0, |node| {
+        Some((
+            node.role(),
+            node.label()?.to_owned(),
+            !node.is_disabled(),
+            node.description().map(str::to_owned),
+        ))
+    })
+}
+/// Every button of the pane at this width, with where it stands.
+fn buttons_laid_out(
+    app: &Cagents,
+    card: CardId,
+    width: f32,
+) -> Vec<(String, iced_accessibility::accesskit::Rect)> {
+    nodes_laid_out(app, card, width, |node| {
+        (node.role() == iced_accessibility::accesskit::Role::Button)
+            .then(|| Some((node.label()?.to_owned(), node.bounds()?)))
+            .flatten()
+    })
+}
+fn nodes_laid_out<T>(
+    app: &Cagents,
+    card: CardId,
+    width: f32,
+    read: impl Fn(&iced_accessibility::accesskit::Node) -> Option<T>,
+) -> Vec<T> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = crate::app::tests::headless_renderer();
@@ -886,7 +977,7 @@ fn rendered_nodes(
     let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(900.0, 900.0)),
+        &layout::Limits::new(Size::ZERO, Size::new(width, 900.0)),
     );
     let nodes =
         element
@@ -896,15 +987,7 @@ fn rendered_nodes(
         .root()
         .iter()
         .chain(nodes.children())
-        .filter_map(|entry| {
-            let node = entry.node();
-            Some((
-                node.role(),
-                node.label()?.to_owned(),
-                !node.is_disabled(),
-                node.description().map(str::to_owned),
-            ))
-        })
+        .filter_map(|entry| read(entry.node()))
         .collect()
 }
 /// The (enabled, description) of the failure pane's button whose name
