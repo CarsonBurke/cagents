@@ -13,6 +13,7 @@ use rusqlite::{
 use uuid::Uuid;
 
 use crate::{
+    host::model::PragmaOverride,
     model::TerminalId,
     notifications::{
         Event, Evidence, Notice, Target,
@@ -219,7 +220,20 @@ impl Journal {
         rollback::install(&tx).map_err(OpenError::retryable)?;
         prune_acknowledged(&tx, 0).map_err(OpenError::retryable)?;
         tx.commit().map_err(OpenError::retryable)?;
+        // What is committed from here on outlasts a crash of the daemon. See
+        // `flushed` for what has to outlast a power cut too.
+        connection
+            .execute_batch("PRAGMA synchronous=NORMAL;")
+            .map_err(OpenError::retryable)?;
         Ok(Self(connection, None, lineage))
+    }
+
+    /// The connection for what must not be lost or come back after a power cut:
+    /// what an agent has to say, and previews a person turned off. The disk has
+    /// what it commits, and all that was committed before. Without the rest,
+    /// some notices that were read or shown are unread or shown once more.
+    fn flushed(&mut self) -> rusqlite::Result<PragmaOverride<'_>> {
+        PragmaOverride::set(&mut self.0, "synchronous", "FULL")
     }
 
     /// The broker remains the sole writer. A reader can observe committed
@@ -754,7 +768,8 @@ impl Journal {
         let evidence =
             serde_json::to_string(&event.evidence.boundary()).map_err(|error| error.to_string())?;
         let serialized = serde_json::to_string(&event).map_err(|error| error.to_string())?;
-        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        let mut db = self.flushed().map_err(|error| error.to_string())?;
+        let tx = db.transaction().map_err(|error| error.to_string())?;
         if let Some((actor, sequence)) = &retained
             && tx
                 .query_row(
@@ -1246,7 +1261,8 @@ impl Journal {
         let format_error = |error: &dyn std::fmt::Display| {
             format!("Could not clear private notification previews: {error}")
         };
-        let tx = self.0.transaction().map_err(|error| format_error(&error))?;
+        let mut db = self.flushed().map_err(|error| format_error(&error))?;
+        let tx = db.transaction().map_err(|error| format_error(&error))?;
         let mut after = String::new();
         let select_sql = format!(
             "SELECT session, id FROM attention_notices \
@@ -1454,7 +1470,7 @@ impl Journal {
     ) -> Result<(), String> {
         let tx = self.0.transaction().map_err(|error| error.to_string())?;
         for session in sessions {
-            remember_owner(&tx, &session.to_string(), window).map_err(|error| error.to_string())?;
+            keep_owner(&tx, &session.to_string(), window).map_err(|error| error.to_string())?;
         }
         prune_owners(&tx).map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())
@@ -1735,10 +1751,10 @@ fn remember_owner(connection: &Connection, session: &str, window: &str) -> rusql
         .map(|_| ())
 }
 
-/// As [`remember_owner`], for an arrival that is told again in every pass of
-/// the courier while it waits. The row is written only for another window, or
-/// once enough others came after it that [`prune_owners`] could reach it before
-/// long. Otherwise each pass would be a commit, synced to disk.
+/// As [`remember_owner`], for what is told again and again: an arrival in every
+/// pass of the courier while it waits, the chat in focus whenever any window
+/// says what it shows. The row is written only for another window, or once
+/// enough others came after it that [`prune_owners`] could reach it before long.
 fn keep_owner(connection: &Connection, session: &str, window: &str) -> rusqlite::Result<()> {
     let kept: bool = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM owners WHERE session = ?1 AND window = ?2 \
