@@ -974,7 +974,10 @@ impl State {
             ("Milestone", names(read.milestone.as_slice())),
             (
                 "Closes when merged",
-                read.closes.iter().map(closes_view).collect(),
+                read.closes
+                    .iter()
+                    .map(|issue| closes_view(issue, format!("#{} {}", issue.number, issue.title)))
+                    .collect(),
             ),
         ])
     }
@@ -1125,7 +1128,7 @@ fn facts(read: Option<&PullRequestActivity>, body: &str) -> Element<'static, sup
             .closes
             .iter()
             .filter(|issue| !names_issue(body, issue.number));
-        facts.extend(unsaid.map(closes_view));
+        facts.extend(unsaid.map(|issue| closes_view(issue, format!("Closes #{}", issue.number))));
     }
     if facts.is_empty() {
         facts.push(quiet_caption(" "));
@@ -1151,9 +1154,11 @@ fn names_issue(body: &str, number: u64) -> bool {
         })
 }
 
-/// An issue that merging it closes, which opens it.
-fn closes_view(issue: &Issue) -> Element<'static, super::Action> {
-    let said = quiet_caption(format!("Closes #{}", issue.number));
+/// An issue that merging it closes, as `said`, which opens it.
+fn closes_view(issue: &Issue, said: String) -> Element<'static, super::Action> {
+    let said: Element<'static, super::Action> = crate::ui_controls::FadeText::caption(said)
+        .class(cosmic::theme::Text::Custom(design::muted_text))
+        .into();
     let shown: Element<'static, super::Action> = match Url::parse(&issue.url) {
         Ok(url) => widget::button::custom(said)
             .class(crate::sidebar::sidebar_button_style(false))

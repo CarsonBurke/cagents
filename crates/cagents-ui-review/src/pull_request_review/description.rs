@@ -287,12 +287,15 @@ impl State {
             return widget::Space::new().into();
         };
         let in_list = answering.list.is_some();
+        let details = (description.shown == Page::Conversation)
+            .then(|| self.details())
+            .flatten();
+        // The box is as wide as what it answers.
+        let room = page_header::room(width, details.is_some());
         let text = match description.shown {
-            Page::Conversation => {
-                page_header::with_details(width, self.details(), |width, beside| {
-                    self.conversation_page(description, width, beside, in_list)
-                })
-            }
+            Page::Conversation => page_header::with_details(width, details, |width, beside| {
+                self.conversation_page(description, width, beside, in_list)
+            }),
             Page::Checks => page_header::with_details(width, None, |_, _| self.checks_page()),
         };
         let answer = (in_list || description.shown == Page::Conversation)
@@ -301,7 +304,7 @@ impl State {
             .map(|answer| {
                 widget::container(answer)
                     .width(Length::Fill)
-                    .max_width(design::READABLE_MEASURE + activity::GUTTER + 2.0 * space::M)
+                    .max_width(room + 2.0 * space::M)
                     .padding([space::S, space::M])
             });
         let page = crate::interaction::overflow_fade_y(

@@ -3,8 +3,8 @@
 
 use super::{
     activity::{
-        GUTTER, Row, conversation_row, counted, label_views, listed, names, quiet_caption,
-        read_texts, rows, someone, tinted,
+        Row, conversation_row, counted, label_views, listed, names, quiet_caption, read_texts,
+        rows, someone, tinted,
     },
     discussion_ui::{SEND_KEYS, is_blank, sends},
     *,
@@ -18,6 +18,11 @@ use crate::{
 use cosmic::iced::widget::text_editor;
 use std::sync::{LazyLock, Mutex};
 use tokio::sync::watch;
+
+/// The least width of a list that has all its controls on one line.
+const CONTROLS_ON_ONE_LINE: f32 = 640.0;
+/// The least width that has its filter beside what switches lists.
+const FILTER_BESIDE_SWITCH: f32 = 340.0;
 
 /// What is known of issues by their address for as long as the application
 /// runs, whichever pane shows them: one that closes, or turns to another
@@ -956,7 +961,44 @@ impl State {
         ]))
     }
 
-    pub(super) fn issue_browser(&self, modal_open: bool) -> Element<'_, super::Action> {
+    /// `find` and `filter` over a list `width` wide, with what switches lists
+    /// and then what is said of the rows: on one line where there is room.
+    pub(super) fn list_controls<'a>(
+        &'a self,
+        width: f32,
+        find: Element<'a, super::Action>,
+        filter: Element<'a, super::Action>,
+        notes: Vec<String>,
+        modal_open: bool,
+    ) -> Element<'a, super::Action> {
+        let mut controls = widget::column::with_capacity(4)
+            .spacing(space::S)
+            .padding(space::M);
+        let line = || {
+            widget::row::with_capacity(3)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+        };
+        controls = match self.list_switch(modal_open) {
+            Some(switch) if width >= CONTROLS_ON_ONE_LINE => {
+                controls.push(line().push(switch).push(find).push(filter))
+            }
+            Some(switch) if width >= FILTER_BESIDE_SWITCH => controls
+                .push(
+                    line()
+                        .push(widget::container(switch).width(Length::Fill))
+                        .push(filter),
+                )
+                .push(find),
+            switch => controls.push_maybe(switch).push(find).push(filter),
+        };
+        if !notes.is_empty() {
+            controls = controls.push(quiet_caption(notes.join(" · ")));
+        }
+        controls.into()
+    }
+
+    pub(super) fn issue_browser(&self, width: f32, modal_open: bool) -> Element<'_, super::Action> {
         let issues = &self.issues;
         let find = field::clearable(
             field::search("Search title, @author", &issues.query)
@@ -964,17 +1006,12 @@ impl State {
             &issues.query,
             (!modal_open).then(|| super::Action::Issues(Action::Query(String::new()))),
         );
-        let controls = widget::column::with_capacity(3)
-            .push_maybe(self.list_switch(modal_open))
-            .push(find)
-            .push(
-                field::select(STATES, Some(usize::from(issues.closed)), |index| {
-                    super::Action::Issues(Action::Closed(index == 1))
-                })
-                .name("Filter issues"),
-            )
-            .spacing(space::S)
-            .padding(space::M);
+        let filter = field::select(STATES, Some(usize::from(issues.closed)), |index| {
+            super::Action::Issues(Action::Closed(index == 1))
+        })
+        .name("Filter issues");
+        let controls =
+            self.list_controls(width, find.into(), filter.into(), Vec::new(), modal_open);
         let listed = issues.rows.as_deref().unwrap_or_default();
         let note = |text: &'static str| {
             widget::container(quiet_caption(text)).padding([space::S, space::M])
@@ -1216,6 +1253,7 @@ impl State {
             ("Labels", label_views(&detail.labels).collect()),
             ("Milestone", names(detail.milestone.as_slice())),
         ]);
+        let room = page_header::room(width, details.is_some());
         let page = page_header::with_details(width, details, |width, beside| {
             let mut facts: Vec<Element<'_, super::Action>> = Vec::new();
             if !beside {
@@ -1288,17 +1326,18 @@ impl State {
                 .push(page)
                 .push_maybe(error)
                 .push(design::horizontal_rule())
-                .push(self.issue_answer(open, detail, modal_open))
+                .push(self.issue_answer(open, detail, room, modal_open))
                 .height(Length::Fill)
                 .into(),
         )
     }
 
-    /// The box to answer `open` in, and what closes or reopens it.
+    /// The box to answer `open` in, `room` wide, and what closes or reopens it.
     fn issue_answer<'a>(
         &'a self,
         open: &'a OpenIssue,
         detail: &'a IssueDetail,
+        room: f32,
         modal_open: bool,
     ) -> Element<'a, super::Action> {
         let idle = !modal_open && !open.is_busy();
@@ -1371,7 +1410,7 @@ impl State {
         }
         widget::container(answer.push(buttons))
             .width(Length::Fill)
-            .max_width(design::READABLE_MEASURE + GUTTER + 2.0 * space::M)
+            .max_width(room + 2.0 * space::M)
             .padding([space::S, space::M])
             .into()
     }

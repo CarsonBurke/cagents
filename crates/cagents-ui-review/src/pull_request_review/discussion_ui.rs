@@ -2720,7 +2720,10 @@ impl State {
         let element = crate::ui_controls::popover(
             anchor,
             popup,
-            widget::popover::Position::Point(iced::Point::new(0.0, REVIEW_POPUP_OFFSET)),
+            widget::popover::Position::BelowEnd {
+                gap: space::XS,
+                room: REVIEW_POPUP_ROOM,
+            },
             self.review_close(),
         );
         element.map(|action| self.review_action(action))
@@ -3694,8 +3697,8 @@ fn warning<'a>(why: impl Into<Cow<'a, str>>) -> Element<'a, Action> {
 /// Why a cached review's thread controls are disabled, in the words of its
 /// "read only until GitHub answers" notice.
 pub(crate) const READ_ONLY_UNTIL_ANSWERED: &str = "Read only until GitHub answers";
-/// Where the submission popover opens, below its anchor button.
-const REVIEW_POPUP_OFFSET: f32 = 30.0;
+/// The height below its button that the review popover is given.
+const REVIEW_POPUP_ROOM: f32 = 440.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;
 /// A few lines, for an answer in a sentence or two.
 const COMMENT_BOX_HEIGHT: f32 = 72.0;

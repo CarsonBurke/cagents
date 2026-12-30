@@ -60,7 +60,7 @@ impl Cagents {
             if let Some(page) = review.issue_page(width, modal_open) {
                 return page.map(in_review);
             }
-            return self.pull_request_list(pane).map(in_review);
+            return review.browser_across(width, modal_open).map(in_review);
         }
         let preparing = self.preparing_pr_checkouts.contains_key(&id);
         let over = widget::column::with_capacity(3)
@@ -89,44 +89,6 @@ impl Cagents {
         widget::column::with_capacity(2)
             .push(over)
             .push(widget::container(page).height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    }
-
-    /// The pull requests or issues to choose from, beneath the name of their
-    /// project.
-    fn pull_request_list<'a>(
-        &'a self,
-        pane: &'a PullRequestPane,
-    ) -> Element<'a, pull_request_review::Action> {
-        let heading = pane
-            .project(&self.sidebar_model)
-            .and_then(|id| self.sidebar_model.project(id))
-            .map_or_else(
-                || "Pull requests".to_owned(),
-                |project| project.name.clone(),
-            );
-        let heading = widget::row::with_capacity(2)
-            .push(
-                Icon::PullRequest
-                    .handle()
-                    .icon()
-                    .size(design::ROW_ICON_SIZE),
-            )
-            .push(crate::ui_controls::FadeText::heading(heading).width(Length::Fill))
-            .spacing(space::S)
-            .align_y(Alignment::Center);
-        widget::column::with_capacity(3)
-            .push(
-                widget::container(heading)
-                    .height(Length::Fixed(design::HEADER_CONTENT_HEIGHT))
-                    .padding([0.0, space::M])
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
-            )
-            .push(design::horizontal_rule())
-            .push(pane.review.browser(self.modal_is_open()))
             .width(Length::Fill)
             .height(Length::Fill)
             .into()

@@ -156,13 +156,14 @@ impl State {
         }
         let line =
             |text: String| design::caption(text).wrapping(iced::widget::text::Wrapping::Word);
-        // The row that leads to the checks says how they stand.
+        // The tab of the checks says how they stand, and the conversation who
+        // asked for changes, unless it couldn't be read.
         let paged = self.description.is_some();
-        let of_checks = |against: &Against| {
-            matches!(
-                against,
-                Against::FailedCheck(_) | Against::RunningCheck(_) | Against::Checks
-            )
+        let names_objectors = self.activity.read.is_some() || self.activity.failed.is_none();
+        let said_there = |against: &Against| match against {
+            Against::FailedCheck(_) | Against::RunningCheck(_) | Against::Checks => true,
+            Against::Objection(_) => names_objectors,
+            _ => false,
         };
         let failed = self.failed_checks().map_or_else(Vec::new, |standing| {
             let failed = |against: &&Against| matches!(against, Against::FailedCheck(_));
@@ -181,7 +182,7 @@ impl State {
             && !paged;
         self.standing()
             .map(|standing| {
-                let shown = |against: &&Against| !(paged && of_checks(against));
+                let shown = |against: &&Against| !(paged && said_there(against));
                 said(
                     &standing
                         .against

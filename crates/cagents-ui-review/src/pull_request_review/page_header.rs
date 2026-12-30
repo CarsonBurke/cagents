@@ -66,21 +66,34 @@ impl<'a> Masthead<'a> {
         for note in self.notes {
             under = under.push(note);
         }
-        under = under.push_maybe(
-            self.tabs
-                .map(|tabs| widget::container(tabs).padding(Padding::ZERO.top(space::XS))),
-        );
-        widget::column::with_capacity(2)
+        widget::column::with_capacity(3)
             .push(top)
             .push(
                 widget::container(under)
                     .padding(Padding::ZERO.left(design::SECONDARY_CONTROL_MIN_SIZE + space::S)),
+            )
+            // They start where the pages they lead to do.
+            .push_maybe(
+                self.tabs
+                    .map(|tabs| widget::container(tabs).padding(Padding::ZERO.top(space::S))),
             )
             .spacing(space::XS)
             .padding([space::M, space::M])
             .width(Length::Fill)
             .into()
     }
+}
+
+/// How wide a page is in `width`, by whether its details are `beside` it
+/// where there is the room.
+pub(super) fn room(width: f32, beside: bool) -> f32 {
+    let inner = width - 2.0 * space::M;
+    let left = if beside && width >= DETAILS_BESIDE_PAGE {
+        inner - DETAILS_WIDTH - space::XL
+    } else {
+        inner
+    };
+    left.clamp(0.0, design::READABLE_MEASURE + super::activity::GUTTER)
 }
 
 /// `page`, which is built for the width it gets, with `details` beside it
@@ -90,18 +103,11 @@ pub(super) fn with_details<'a>(
     details: Option<Element<'a, Action>>,
     page: impl FnOnce(f32, bool) -> Element<'a, Action>,
 ) -> Element<'a, Action> {
-    let inner = width - 2.0 * space::M;
-    let measure = design::READABLE_MEASURE + super::activity::GUTTER;
     let details = details.filter(|_| width >= DETAILS_BESIDE_PAGE);
     let beside = details.is_some();
-    let room = if beside {
-        inner - DETAILS_WIDTH - space::XL
-    } else {
-        inner
-    }
-    .min(measure);
+    let room = room(width, beside);
     widget::row::with_capacity(2)
-        .push(widget::container(page(room, beside)).width(Length::Fixed(room.max(0.0))))
+        .push(widget::container(page(room, beside)).width(Length::Fixed(room)))
         .push_maybe(
             details.map(|details| widget::container(details).width(Length::Fixed(DETAILS_WIDTH))),
         )

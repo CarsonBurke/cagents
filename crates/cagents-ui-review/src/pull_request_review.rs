@@ -5007,6 +5007,11 @@ impl State {
     }
 
     pub fn browser<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
+        self.browser_across(0.0, modal_open)
+    }
+
+    /// The [`Self::browser`] of a pane `width` wide.
+    pub fn browser_across<'a>(&'a self, width: f32, modal_open: bool) -> Element<'a, Action> {
         let Some(source) = &self.source else {
             let reason = design::caption(self.unavailable_reason.as_deref().unwrap_or(NO_SOURCE))
                 .wrapping(iced::widget::text::Wrapping::Word)
@@ -5024,7 +5029,7 @@ impl State {
                 .into();
         };
         if self.shows_issues() {
-            return self.issue_browser(modal_open);
+            return self.issue_browser(width, modal_open);
         }
         let host_limited = self
             .api
@@ -5192,11 +5197,8 @@ impl State {
                 ListState::Ready(loaded_rows) => {
                     let loaded = loaded_rows.len();
                     if self.browser_filter == BrowserFilter::All && count == loaded {
-                        if self.list_cursor.is_some() {
-                            Some(format!("{count} open · more on GitHub"))
-                        } else {
-                            Some(format!("{count} open"))
-                        }
+                        // All of them are there to see, or to load.
+                        None
                     } else {
                         Some(format!("{count} matching · {loaded} loaded"))
                     }
@@ -5207,22 +5209,18 @@ impl State {
                 ListState::Idle | ListState::Loading | ListState::Failed(_) => None,
             }
         };
-        let controls = widget::column::with_capacity(5)
-            .push_maybe(self.list_switch(modal_open))
-            .push(find)
-            .push(
-                crate::ui_controls::field::select(
-                    &BrowserFilter::ALL,
-                    Some(self.browser_filter as usize),
-                    Action::BrowserFilterIndex,
-                )
-                .name("Filter pull requests"),
-            )
-            .push_maybe(count_caption.map(design::caption))
-            .push_maybe(self.requests.status().map(design::caption))
-            .spacing(space::S)
-            .padding(space::M);
-        let mut column = widget::column::with_children(vec![controls.into()]);
+        let filter = crate::ui_controls::field::select(
+            &BrowserFilter::ALL,
+            Some(self.browser_filter as usize),
+            Action::BrowserFilterIndex,
+        )
+        .name("Filter pull requests");
+        let notes = count_caption
+            .into_iter()
+            .chain(self.requests.status().map(Into::into))
+            .collect();
+        let controls = self.list_controls(width, find.into(), filter.into(), notes, modal_open);
+        let mut column = widget::column::with_children(vec![controls]);
         if let Some(number) = number_in(&query) {
             column = column.push(opens_number(
                 number,

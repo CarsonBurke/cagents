@@ -1801,7 +1801,9 @@ fn request_only_rows_count_toward_the_matching_caption() {
     assert_eq!(state.request_only_rows().len(), 2);
     // The caption the reader sees counts the two request rows it shows.
     assert!(
-        browser_texts(&state).contains(&"2 matching · 1 loaded".to_owned()),
+        browser_texts(&state)
+            .iter()
+            .any(|text| text.starts_with("2 matching · 1 loaded")),
         "{:?}",
         browser_texts(&state)
     );
