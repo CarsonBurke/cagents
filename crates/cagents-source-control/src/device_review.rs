@@ -2,7 +2,7 @@
 //! asked of the device as a [`ReviewOperation`], which the device's daemon
 //! answers with its own gh and Git in the checkout.
 
-use super::{answer_repository, predates_request};
+use super::{ask_device, predates_request};
 use cagents::chat_pictures::{CommittedPicture, Unread};
 use cagents::github::{
     AddReviewThreadRequest, GitHubError, GitHubReviewApi, GitHubService, ListPullRequestsRequest,
@@ -30,9 +30,12 @@ macro_rules! answer {
     };
 }
 
-/// How a window reaches its device: one request, one answer.
-pub type Transport =
-    Arc<dyn Fn(RepositoryRequest) -> Result<RepositoryReply, String> + Send + Sync>;
+/// How a window reaches its device. Only a read can give up its connection.
+pub type Transport = Arc<
+    dyn Fn(RepositoryRequest, Option<&CancellationToken>) -> Result<RepositoryReply, String>
+        + Send
+        + Sync,
+>;
 
 /// What a window says when its device's daemon predates reviewing pull
 /// requests, for a device named `device`.
@@ -75,8 +78,8 @@ pub fn window_picture(
 }
 
 /// A review's [`GitHubReviewApi`] and [`PullRequestGit`] on a device, for
-/// one checkout there. A request it is waiting on runs to its end on the
-/// device; cancelling stops only one not yet sent.
+/// one checkout there. Cancelling a read lets the window stop waiting
+/// even if the device continues working. Changes keep their connection.
 #[derive(Clone)]
 pub struct DeviceReview {
     worktree: PathBuf,
@@ -100,7 +103,14 @@ impl DeviceReview {
         Self::with_transport(
             worktree,
             cagents::device::selected().map(|device| device.name.clone()),
-            Arc::new(|request| answer_repository(request, &CancellationToken::new())),
+            Arc::new(|request, cancel| {
+                ask_device(request, |operation| match cancel {
+                    Some(cancel) => {
+                        cagents::device_service::request_for_reader_unless(operation, cancel)
+                    }
+                    None => cagents::device_service::request_for_reader(operation),
+                })
+            }),
         )
     }
 
@@ -148,11 +158,35 @@ impl DeviceReview {
         {
             return Err(ReviewFailure::RateLimited(limit));
         }
+        // A speculative fetch fills private refs. Its answer, like the
+        // header's, can be abandoned if GitHub refuses the review. A
+        // submitted change must still learn whether it went through.
+        let cancel = matches!(
+            operation,
+            ReviewOperation::Remotes
+                | ReviewOperation::MatchRemote(_)
+                | ReviewOperation::FetchRange(_)
+                | ReviewOperation::RangeEntries { .. }
+                | ReviewOperation::Context(_)
+                | ReviewOperation::Refresh(_)
+                | ReviewOperation::MergeBase { .. }
+                | ReviewOperation::FilePage { .. }
+                | ReviewOperation::Files(_)
+                | ReviewOperation::Conversation(_)
+                | ReviewOperation::PullRequest(_)
+                | ReviewOperation::ListPullRequests(_)
+                | ReviewOperation::SearchPullRequests { .. }
+                | ReviewOperation::PullRequestPage { .. }
+                | ReviewOperation::ReviewRequestPage { .. }
+                | ReviewOperation::ReviewRequestHistoryPage { .. }
+                | ReviewOperation::Picture(_)
+        )
+        .then_some(cancellation);
         let request = RepositoryRequest::Review {
             worktree: worktree.to_path_buf(),
             operation,
         };
-        let answer = self.answer(request);
+        let answer = self.answer(request, cancel);
         if let Some((host, resource)) = &budget {
             if let Some(limit) = rate_limit(&answer) {
                 self.paced(|| polling::pause(host, limit.with_resource(resource)));
@@ -165,9 +199,16 @@ impl DeviceReview {
         answer
     }
 
-    fn answer(&self, request: RepositoryRequest) -> Result<ReviewAnswer, ReviewFailure> {
-        match (self.transport)(request).and_then(RepositoryReply::into_review) {
+    fn answer(
+        &self,
+        request: RepositoryRequest,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<ReviewAnswer, ReviewFailure> {
+        match (self.transport)(request, cancel).and_then(RepositoryReply::into_review) {
             Ok(answer) => answer,
+            // Hanging up is neither a device outage nor a reason to delay
+            // the next read. Keep any actual answer, including a rate limit.
+            Err(_) if cancel.is_some_and(CancellationToken::is_cancelled) => Err(cancelled_read()),
             // A device that couldn't read the request predates it, so it
             // never ran.
             Err(error) if predates_request(&error) => Err(ReviewFailure::Refused(review_outdated(
@@ -243,6 +284,15 @@ impl DeviceReview {
             .map_err(ReviewFailure::into_repository)?;
         pick(answer).ok_or_else(|| RepositoryError::Device(UNEXPECTED.into()))
     }
+}
+
+fn cancelled_read() -> ReviewFailure {
+    ReviewFailure::Process(cagents::process::process_failure(
+        &cagents::process::CommandSpec::new("cagents"),
+        cagents::process::ProcessFailureKind::Cancelled,
+        "device read cancelled",
+        true,
+    ))
 }
 
 const UNEXPECTED: &str = "The device answered the review with something else";
@@ -776,11 +826,17 @@ impl PullRequestGit for DeviceReview {
     fn diff(
         &self,
         request: &DiffRequest,
-        _cancellation: &CancellationToken,
+        cancellation: &CancellationToken,
     ) -> Result<DiffContent, RepositoryError> {
-        (self.transport)(RepositoryRequest::Diff(request.clone()))
+        (self.transport)(RepositoryRequest::Diff(request.clone()), Some(cancellation))
             .and_then(RepositoryReply::into_diff)
-            .map_err(RepositoryError::Device)
+            .map_err(|error| {
+                if cancellation.is_cancelled() {
+                    cancelled_read().into_repository()
+                } else {
+                    RepositoryError::Device(error)
+                }
+            })
     }
 
     fn prune_pull_request_refs(

@@ -1475,6 +1475,69 @@ fn texts_within(mut element: Element<'_, Action>, width: f32) -> Vec<(String, f3
     texts.0
 }
 
+/// The review is refused once both the header and the speculative fetch
+/// have been sent. Neither answers until the window hangs up.
+#[test]
+fn a_refused_device_review_gives_up_the_header_and_fetch() {
+    use crate::repository::{
+        RemoteRecord, RepositoryReply, RepositoryRequest, ReviewAnswer, ReviewFailure,
+        ReviewOperation,
+    };
+    use std::sync::{Mutex, mpsc};
+
+    let host = "refused-device-review.invalid";
+    let mut target = target(1);
+    target.repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+    Arc::make_mut(&mut target.pull_request).base_ref_oid = Some("b".repeat(40));
+    let (sent, waiting) = mpsc::channel();
+    let waiting = Mutex::new(waiting);
+    let device = cagents_source_control::DeviceReview::with_transport(
+        target.worktree.clone(),
+        Some("refused-review".into()),
+        Arc::new(move |request, cancel| {
+            let RepositoryRequest::Review { operation, .. } = request else {
+                panic!("expected a review request");
+            };
+            let wait = Duration::from_secs(10);
+            match operation {
+                ReviewOperation::Remotes => {
+                    Ok(RepositoryReply::Review(Ok(ReviewAnswer::Remotes(vec![
+                        RemoteRecord {
+                            name: "origin".into(),
+                            fetch_url: Some(format!("https://{host}/o/r.git")),
+                            push_url: None,
+                            gh_resolved: None,
+                        },
+                    ]))))
+                }
+                ReviewOperation::PullRequest(_) | ReviewOperation::FetchRange(_) => {
+                    let cancel = cancel.expect("the window can hang up a read");
+                    let (wake, woken) = mpsc::sync_channel(1);
+                    let _guard = cancel.register_signal(wake);
+                    sent.send(()).unwrap();
+                    woken.recv_timeout(wait).expect("the read was abandoned");
+                    Err("connection closed".into())
+                }
+                ReviewOperation::Refresh(_) => {
+                    let waiting = waiting.lock().unwrap();
+                    waiting.recv_timeout(wait).unwrap();
+                    waiting.recv_timeout(wait).unwrap();
+                    Ok(RepositoryReply::Review(Err(ReviewFailure::Refused(
+                        "Could not resolve to a PullRequest".into(),
+                    ))))
+                }
+                other => panic!("{other:?}"),
+            }
+        }),
+    );
+
+    let cancellation = CancellationToken::new();
+    let result = load_review(&device, &device, &target, None, &cancellation);
+    assert_eq!(result.err().as_deref(), Some(PULL_REQUEST_MISSING));
+    assert!(!cancellation.is_cancelled());
+    assert!(device.polling_ready(host, false));
+}
+
 /// A device too old to answer a review tells the pane so, in those
 /// words, rather than as a gh that isn't installed.
 #[test]
@@ -1485,7 +1548,7 @@ fn an_older_device_tells_the_pane_to_update_it() {
     let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
         "/srv/demo".into(),
         Some("studio".into()),
-        Arc::new(|_| {
+        Arc::new(|_, _| {
             Err(format!(
                 "{}: unknown variant `Review`",
                 cagents_source_control::UNREADABLE_REQUEST
@@ -1539,7 +1602,7 @@ fn an_older_device_tells_the_list_to_update_it() {
     let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
         "/srv/demo".into(),
         Some("studio".into()),
-        Arc::new(|_| {
+        Arc::new(|_, _| {
             Err(format!(
                 "{}: unknown variant `Review`",
                 cagents_source_control::UNREADABLE_REQUEST
@@ -1623,7 +1686,7 @@ fn a_devices_rate_limit_pauses_its_pull_requests() {
         Some("rate-limited-pane-studio".into()),
         Arc::new({
             let asked = asked.clone();
-            move |_| {
+            move |_, _| {
                 asked.fetch_add(1, Ordering::SeqCst);
                 Ok(crate::repository::RepositoryReply::Review(Err(
                     crate::repository::ReviewFailure::RateLimited(
@@ -1678,7 +1741,7 @@ fn a_devices_rate_limit_replaces_the_selected_review_load_error_on_retry() {
         Arc::new({
             let asked = asked.clone();
             let limit = limit.clone();
-            move |request| {
+            move |request, _| {
                 let RepositoryRequest::Review { operation, .. } = request else {
                     panic!("expected a review request");
                 };
