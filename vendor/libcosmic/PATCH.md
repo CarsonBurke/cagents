@@ -483,3 +483,24 @@ the window covered the control that opened it. The kit's multi-select uses it.
 
 `it_opens_under_the_value_at_its_right_and_above_where_there_is_no_room` in
 `crates/cagents-ui-kit/src/ui_controls/multi_select/tests.rs` covers it.
+
+# One small switch that shows on any accent
+
+`Toggler` drew 48 by 24 whatever its `size`, which it stored and never read, so
+that setter is gone. The track is now 30 by 16, centred in a layout node of the
+same 24 height: a press has as much room as before from top to bottom, and no
+row changes height.
+
+Upstream's dark handle on a pale accent, or grey on grey, read as a hole. The
+handle is now light in every theme. The accent is deepened, in its own hue, to
+where the handle shows on it by 3:1 (4.5:1 in high contrast) and the track
+shows on its surface. High contrast also draws the track's border, which the
+widget ignored.
+
+It is changed here rather than in a widget of the application's own because the
+input, focus, animation and accessibility stay as they are, and the toolkit's
+own settings rows get the same switch.
+
+`the_switch_shows_on_every_theme_and_accent` and
+`a_switch_is_small_and_keeps_its_rows_height` in
+`crates/cagents-ui-kit/src/ui_controls/field.rs` cover it.
