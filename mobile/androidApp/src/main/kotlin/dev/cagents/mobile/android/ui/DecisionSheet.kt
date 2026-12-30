@@ -49,6 +49,7 @@ import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material.icons.outlined.RadioButtonChecked
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -117,6 +118,8 @@ import dev.cagents.mobile.client.Material
 import dev.cagents.mobile.client.buttonRows
 import dev.cagents.mobile.client.choose
 import dev.cagents.mobile.client.initialAnswers
+import dev.cagents.mobile.client.ruleAction
+import dev.cagents.mobile.client.termsLabel
 import dev.cagents.mobile.client.type
 import dev.cagents.mobile.client.typedFor
 import dev.cagents.mobile.protocol.Choice
@@ -448,6 +451,9 @@ internal const val REQUEST_SHARE = 0.3f
 /** How much of a tall sheet a request too long for it keeps, with its answers scrolling in the rest where they want more. */
 private const val CROWDED_SHARE = 0.45f
 
+/** A long request needs a scrollable reading area, both in the sheet and when expanded. */
+internal fun readingRoom(height: Dp): Dp = maxOf(height * CROWDED_SHARE, REQUEST_IN_VIEW)
+
 /** The least of the request that stays in view, its headline, while a note is written. */
 internal val REQUEST_FLOOR = 56.dp
 
@@ -477,7 +483,7 @@ internal data class Room(val limit: Dp, val preferred: Dp, val fit: Fit, val ans
      */
     fun keep(noting: Boolean, crowded: Boolean = false): Dp = when {
         fit == Fit.Tight && !noting -> limit * ANSWERS_SHARE
-        fit == Fit.Stacked && crowded && !noting -> maxOf(limit * CROWDED_SHARE, REQUEST_IN_VIEW)
+        fit == Fit.Stacked && crowded && !noting -> readingRoom(limit)
         // Too short for the headline and a note, as with a phone's large
         // keyboard up on its side: the note being written takes it all.
         noting && limit < REQUEST_FLOOR + NOTE_ROOM -> 0.dp
@@ -670,6 +676,12 @@ private fun DecisionPanel(
     val header: @Composable (onClose: (() -> Unit)?) -> Unit = { onClose ->
         Header(decision, position, requests.size, enabled, onClose = onClose, onExpand = onExpand.takeIf { clipped }, onStep = step)
     }
+    val pinnedHeader: @Composable ((() -> Unit)?) -> Unit = { onClose ->
+        Column {
+            Column(Modifier.weight(1f, fill = false).verticalScroll(headScroll)) { header(onClose) }
+            MoreBelow(headScroll, held = 0, files = 0, style = MaterialTheme.typography.titleLarge)
+        }
+    }
     val noting = state.notingFor(request.id) != null
     val answersScroll = remember(request) { ScrollState(0) }
     val actions: @Composable (Modifier) -> Unit = { modifier ->
@@ -683,21 +695,34 @@ private fun DecisionPanel(
     }
 
     if (room == null) {
-        Column(Modifier.padding(top = 12.dp)) {
-            header({ state.expandedFor = null })
-            val list = remember(request) { LazyListState() }
-            LaunchedEffect(request, list) {
-                snapshotFlow { list.layoutInfo.visibleItemsInfo.isNotEmpty() && !list.canScrollForward }.first { it }
-                state.noteEnd(request)
-            }
-            WholeRequest(decision, literal, patch, list, Modifier.weight(1f, fill = false)) {
-                Fields(decision, answers, features, live, state, request, send, writing)
-            }
-            val more by remember(list) { derivedStateOf { list.canScrollForward } }
-            if (decision.readFirst) BelowLine(if (more) "Scroll to read the rest." else "")
-            HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            actions(Modifier)
+        val list = remember(request) { LazyListState() }
+        LaunchedEffect(request, list, headScroll) {
+            snapshotFlow {
+                list.layoutInfo.visibleItemsInfo.isNotEmpty() && !list.canScrollForward && atEnd(headScroll.value, headScroll.maxValue)
+            }.first { it }
+            state.noteEnd(request)
         }
+        // On its side the screen may be shorter than the answers alone.
+        // Keep the command or patch in reach as in the sheet.
+        RequestAndAnswers(
+            beside = false,
+            keep = { height -> if (noting) 0.dp else readingRoom(height) },
+            modifier = Modifier.padding(top = 12.dp),
+            header = { pinnedHeader { state.expandedFor = null } },
+            body = {
+                WholeRequest(decision, literal, patch, list, Modifier.fillMaxWidth()) {
+                    Fields(decision, answers, features, live, state, request, send, writing)
+                }
+            },
+            answers = {
+                Column {
+                    val more by remember(list) { derivedStateOf { list.canScrollForward } }
+                    if (decision.readFirst) BelowLine(if (more) "Scroll to read the rest." else "")
+                    HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    actions(Modifier)
+                }
+            },
+        )
         return
     }
 
@@ -711,7 +736,7 @@ private fun DecisionPanel(
     // request changes the fit, and a field composed anew would lose the focus.
     RequestAndAnswers(
         beside = beside,
-        keep = room.keep(noting, crowded),
+        keep = { room.keep(noting, crowded) },
         modifier = Modifier
             .heightIn(max = room.limit)
             .padding(top = if (refusing != null) 6.dp else 12.dp)
@@ -719,12 +744,7 @@ private fun DecisionPanel(
         // On a tall sheet the header stays put while the request scrolls
         // beneath it; on a short one it scrolls away with the request.
         header = {
-            if (fit == Fit.Stacked && refusing == null) {
-                Column {
-                    Column(Modifier.weight(1f, fill = false).verticalScroll(headScroll)) { header(null) }
-                    MoreBelow(headScroll, held = 0, files = 0, style = MaterialTheme.typography.titleLarge)
-                }
-            }
+            if (fit == Fit.Stacked && refusing == null) pinnedHeader(null)
         },
         body = {
             if (refusing != null) {
@@ -780,7 +800,7 @@ private fun DecisionPanel(
 @Composable
 private fun RequestAndAnswers(
     beside: Boolean,
-    keep: Dp,
+    keep: (Dp) -> Dp,
     modifier: Modifier,
     header: @Composable () -> Unit,
     body: @Composable () -> Unit,
@@ -810,7 +830,8 @@ private fun RequestAndAnswers(
         val most = constraints.maxHeight
         val top = headerPart.map { it.measure(loose.copy(maxHeight = headerRoom(most))) }
         val topHeight = top.sumOf { it.height }
-        val bottom = answersPart.map { it.measure(loose.copy(maxHeight = answersRoom(most, topHeight, keep.roundToPx()))) }
+        val answerHeight = answersRoom(most, topHeight, keep(most.toDp()).roundToPx())
+        val bottom = answersPart.map { it.measure(loose.copy(maxHeight = answerHeight)) }
         val bottomHeight = bottom.sumOf { it.height }
         val left = (most - topHeight - bottomHeight).let { if (it < SLIVER.roundToPx()) 0 else it }
         val middle = bodyPart.map { it.measure(loose.copy(maxHeight = left)) }
@@ -1487,7 +1508,7 @@ private fun Actions(
                         row.forEach { action ->
                             val takesNote = features.notes && action.note
                             SecondaryButton(
-                                label = action.label.ifBlank { action.id },
+                                action = action,
                                 enabled = live && !(revised && (action == primary || action in decision.alternatives)),
                                 sending = sending == action.id,
                                 modifier = Modifier.weight(1f).fillMaxRowHeight(),
@@ -1499,7 +1520,7 @@ private fun Actions(
                 }
                 decision.described.forEach { action ->
                     Text(
-                        "${action.label.ifBlank { action.id }}: ${action.description}",
+                        "${action.termsLabel}: ${action.description}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1560,10 +1581,28 @@ private fun PrimaryButton(label: String, enabled: Boolean, sending: Boolean, rec
 }
 
 @Composable
-private fun SecondaryButton(label: String, enabled: Boolean, sending: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    OutlinedButton(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 48.dp)) {
+private fun SecondaryButton(
+    action: Choice,
+    enabled: Boolean,
+    sending: Boolean,
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
+    val rule = action.ruleAction != null
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.heightIn(min = 48.dp),
+        // A pill would clip the first and last lines of a tall button.
+        shape = if (rule) MaterialTheme.shapes.large else ButtonDefaults.outlinedShape,
+    ) {
         Progress(sending)
-        Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+        val label = action.label.ifBlank { action.id }
+        if (rule) {
+            Text(label, textAlign = TextAlign.Center)
+        } else {
+            Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+        }
     }
 }
 

@@ -91,6 +91,17 @@ class DecisionSheetRoomTest {
     }
 
     @Test
+    fun expandingInLandscapeLeavesACommandToScrollAboveEvenVeryLongAnswers() {
+        val height = 340
+        val keep = readingRoom(height.dp).value.toInt()
+        for (header in listOf(48, headerRoom(height))) {
+            val answers = answersRoom(height, header, keep)
+            assertTrue(answers >= 100)
+            assertTrue(height - header - answers >= 100)
+        }
+    }
+
+    @Test
     fun aLongHeaderLeavesTheRequestAndItsAnswersTheirShare() {
         for (most in listOf(300, 640, 1000, 2000)) {
             val header = headerRoom(most)
