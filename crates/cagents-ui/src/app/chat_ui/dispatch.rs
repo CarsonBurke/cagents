@@ -1086,15 +1086,18 @@ impl Cagents {
                     // opened, and the arrows walk from it into the list.
                     runtime.picker_keyboard = true;
                     runtime.picker_focus = 0;
-                    return widget::text_input::focus(card_control_id(
+                    let focus = widget::text_input::focus(card_control_id(
                         target.card,
                         ACCOUNT_SEARCH_CONTROL,
                     ))
                     .map(cosmic::Action::App);
+                    return Task::batch([focus, self.refresh_forecasts()]);
                 }
+                let forecasts = self.refresh_forecasts();
                 if !crate::interaction::pointer_pressed_last() {
-                    return self.enter_chat_picker(target);
+                    return Task::batch([self.enter_chat_picker(target), forecasts]);
                 }
+                return forecasts;
             }
             Action::ScopePicker(target, kind, open) => {
                 return self.open_scope_picker(target, kind, open);
@@ -1345,9 +1348,11 @@ impl Cagents {
             }
             Action::ReopeningReady(target, ready) => {
                 let result = ready.0.lock().ok().and_then(|mut ready| ready.take());
-                return result.map_or_else(Task::none, |result| {
+                let task = result.map_or_else(Task::none, |result| {
                     self.finish_reopening_chat(target, result)
                 });
+                self.advance_start_line();
+                return task;
             }
             Action::Ready(target, ready) => {
                 let task = self.handle_chat_ready(target, ready);

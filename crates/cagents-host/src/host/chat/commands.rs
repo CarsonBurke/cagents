@@ -258,7 +258,7 @@ pub(super) fn begin_chat_command(
     // from what became of its delivery key before.
     let tried = std::cell::Cell::new(false);
     use super::super::agent_execution::{
-        admit_answer, admit_chat_input, admit_chat_question, admit_turn_input,
+        admit_answer, admit_chat_input, admit_chat_question, admit_turn_input, answer_widens,
     };
     // Send now hands over messages that wait, and begins a turn with them
     // where none runs.
@@ -267,12 +267,10 @@ pub(super) fn begin_chat_command(
         _ if only_asks => admit_chat_question,
         chat::Command::Answer {
             request_id, action, ..
-        } if chat::declines(action)
-            || chat::plan_approval_mode(action).is_none()
-                && handle
-                    .requests()
-                    .iter()
-                    .any(|request| request.id == *request_id && request.answers_alone(action)) =>
+        } if handle
+            .requests()
+            .iter()
+            .any(|request| request.id == *request_id && !answer_widens(request, action)) =>
         {
             admit_answer
         }
@@ -890,7 +888,8 @@ fn prepare_resume_source(
                     Err(()) => false,
                 }
         };
-    // No record says how its last process ended, so what still runs decides.
+    // No record ties an ended process to the conversation, so what still runs
+    // decides.
     let closed = closed
         || if retained_resume::uses_retained_resume(&source) {
             match unrecorded::left_of(host, &source).map_err(setup_error)? {
@@ -899,7 +898,7 @@ fn prepare_resume_source(
                         name: "chat_owner_gone_without_record",
                         chat = %source.id,
                         provider = ?source.launch.provider,
-                        "nothing is left of a chat's last agent, which had no record"
+                        "nothing is left of a chat's last agent, which no record ties to the conversation"
                     );
                     true
                 }

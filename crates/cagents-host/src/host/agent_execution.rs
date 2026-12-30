@@ -4966,9 +4966,14 @@ pub(super) fn submit_answer(
 /// Whether `action` allows more than `request` asks. An approved plan sets the
 /// mode its turn goes on in, and an answer that lasts covers later requests.
 /// Both wait for the mode chosen last, whoever gives them.
-fn answer_widens(request: &chat::Request, action: &str) -> bool {
-    !chat::declines(action)
-        && (chat::plan_approval_mode(action).is_some() || !request.answers_alone(action))
+pub(super) fn answer_widens(request: &chat::Request, action: &str) -> bool {
+    // An ACP agent can even give a lasting approval the ID "deny". Only
+    // the offered choice says whether this is a refusal.
+    let Some(choice) = request.actions.iter().find(|choice| choice.id == action) else {
+        return true;
+    };
+    request.declined_by(choice) != Some(true)
+        && (request.kind == chat::RequestKind::Plan || answer_lasts(request, choice))
 }
 
 /// What a caller's answer was checked against. An answer can wait for its

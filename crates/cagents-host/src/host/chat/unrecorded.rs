@@ -1,10 +1,17 @@
-//! Whether a chat's last agent has ended where nothing here recorded it.
+//! Whether a chat's last agent has ended where no record here settles it.
 //!
 //! An agent runs in a helper whose record is written before it takes any
 //! input, and collected once it ended and no pane here names it. So a chat can
 //! outlast its record: one closed in a window on another computer, whose saved
 //! chats this daemon doesn't see; one a daemon with another state folder, or an
 //! earlier copy of this registry, started. Its processes then tell.
+//!
+//! An agent whose start failed before its provider confirmed the conversation
+//! has a record, but only of its end: it says nothing of the conversation. Such
+//! a chat comes here too, once that record shows the agent ended. Its failed
+//! start can still be retried as it was, beside the resume prepared here. Both
+//! are only allocations: admission lets one process at a time on a
+//! conversation, whichever starts first.
 use super::*;
 use crate::daemon::{
     holder_registry::{self, Kind},
@@ -29,8 +36,8 @@ pub(super) enum Left {
 /// How long processes that can't be read, as they start or end, get to settle.
 const SETTLES: Duration = Duration::from_secs(2);
 
-/// Looks for what is left of the agent that last ran `source`, which has no
-/// record. Only processes of this user count: no other's can write to the
+/// Looks for what is left of the agent that last ran `source`, which no record
+/// ties to its conversation. Only processes of this user count: no other's can write to the
 /// conversation. One started elsewhere with the same account home, on another
 /// computer or in a container of its own, can't be seen from here.
 ///

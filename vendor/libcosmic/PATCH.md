@@ -86,6 +86,19 @@ says it is selected. `current_rows_say_they_are_selected` in
 `the_current_tab_says_it_is_selected` in
 `crates/cagents-ui-kit/src/ui_controls/tabs.rs` cover it.
 
+# A button can act as it is pressed
+
+A button acts when the mouse is let go over it, so that a press can be taken
+back by moving away. For one that only shows something else, such as a row of a
+list, that is a wait and little more: a click takes a hand about a tenth of a
+second, and a touchpad that taps to click says that the button is up 180 ms
+after the finger has lifted, since the tap could still become a drag.
+`Button::acts_on_press` has the mouse do what `on_press` gives as it goes down.
+A finger still acts as it lifts, as it may be about to scroll, and the keyboard
+and assistive technology press the button as before.
+`a_button_that_acts_on_press_acts_once_however_it_is_pressed` in
+`crates/cagents-ui-kit/src/ui_controls/button.rs` covers it.
+
 # The settings portal reconnects with a backoff
 
 `desktop_settings` reconnected to the desktop settings portal as soon as both
@@ -483,3 +496,25 @@ the window covered the control that opened it. The kit's multi-select uses it.
 
 `it_opens_under_the_value_at_its_right_and_above_where_there_is_no_room` in
 `crates/cagents-ui-kit/src/ui_controls/multi_select/tests.rs` covers it.
+
+# One small switch that shows on any accent
+
+`Toggler` drew 48 by 24 whatever its `size`, which it stored and never read, so
+that setter is gone. The track is now 30 by 16, centred in a layout node of the
+same 24 height: a press has as much room as before from top to bottom, and no
+row changes height. A switch with no label no longer leaves its `spacing` empty
+beside it.
+
+Upstream's dark handle on a pale accent, or grey on grey, read as a hole. The
+handle is now light in every theme. The accent is deepened, in its own hue, to
+where the handle shows on it by 3:1 (4.5:1 in high contrast) and the track
+shows on its surface. High contrast also draws the track's border, which the
+widget ignored.
+
+It is changed here rather than in a widget of the application's own because the
+input, focus, animation and accessibility stay as they are, and the toolkit's
+own settings rows get the same switch.
+
+`the_switch_shows_on_every_theme_and_accent` and
+`a_switch_is_small_and_keeps_its_rows_height` in
+`crates/cagents-ui-kit/src/ui_controls/field.rs` cover it.

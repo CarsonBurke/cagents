@@ -6,6 +6,10 @@ A fixture device records its links while its `link-recordings` directory exists
 apart and names every message from the recorded wire format, so a change can be
 compared by its requests, bytes and round trips. It prints message names, sizes
 and times, never contents.
+
+The totals of a direction are what crossed the link, first as it was given to
+SSH and then as SSH compresses it. A message's size is its own, whether the
+device packed it or not.
 """
 
 import argparse
@@ -19,7 +23,8 @@ import zlib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FORMATS = ROOT / "tests/fixtures/wire-formats"
 PIECE = struct.Struct(">dBI")
-HELLO, DATA = 1, 5
+FRAME = struct.Struct(">BII")
+HELLO, DATA, PACKED = 1, 5, 12
 CONTROL = {2: "stream open", 3: "stream opened", 4: "stream refused", 7: "stream eof", 8: "stream close"}
 GREETING = b"cagents-multiplex"
 
@@ -160,6 +165,46 @@ class Stream:
             self.began[direction] = at
 
 
+def whole(arrived):
+    """Takes the frames that are all there from `arrived`."""
+    while len(arrived) >= FRAME.size:
+        kind, stream, length = FRAME.unpack_from(arrived)
+        if len(arrived) < FRAME.size + length:
+            return
+        payload = bytes(arrived[FRAME.size : FRAME.size + length])
+        del arrived[: FRAME.size + length]
+        yield kind, stream, payload
+
+
+class Half:
+    """What one end sent."""
+
+    def __init__(self):
+        self.arrived, self.unpacked = bytearray(), bytearray()
+        self.stream = None
+
+    def frames(self):
+        for kind, stream, payload in whole(self.arrived):
+            if kind == PACKED:
+                self.unpack(payload)
+                yield from whole(self.unpacked)
+            else:
+                yield kind, stream, payload
+
+    def unpack(self, payload):
+        try:
+            from compression import zstd
+        except ImportError:
+            sys.exit("reading what a device packed takes Python 3.14 or newer")
+        while payload:
+            # A device whose cagents was replaced begins another stream.
+            self.stream = self.stream or zstd.ZstdDecompressor()
+            self.unpacked += self.stream.decompress(payload)
+            payload = b""
+            if self.stream.eof:
+                payload, self.stream = self.stream.unused_data, None
+
+
 def pieces(path):
     data = path.read_bytes()
     at = 0
@@ -173,34 +218,28 @@ def pieces(path):
 def messages(path, formats, wire):
     """Every message of one recorded link, in order, as (began, ended,
     direction, stream, name, request, size, digest of its body)."""
-    halves = (bytearray(), bytearray())
+    halves = (Half(), Half())
     multiplexed = None
     streams = {}
     for when, direction, data in pieces(path):
         wire.append((when, direction, data))
         half = halves[direction]
-        half += data
+        half.arrived += data
         if multiplexed is None:
-            if direction == 0 and len(half) < 9 + len(GREETING):
+            greeting = slice(FRAME.size, FRAME.size + len(GREETING))
+            if direction == 0 and len(half.arrived) < greeting.stop:
                 continue
-            multiplexed = half[0] == HELLO and half[9 : 9 + len(GREETING)] == GREETING
+            multiplexed = half.arrived[0] == HELLO and half.arrived[greeting] == GREETING
         if not multiplexed:
             continue
-        while len(half) >= 9:
-            kind = half[0]
-            stream = int.from_bytes(half[1:5], "big")
-            length = int.from_bytes(half[5:9], "big")
-            if len(half) < 9 + length:
-                break
-            payload = bytes(half[9 : 9 + length])
-            del half[: 9 + length]
+        for kind, stream, payload in half.frames():
             if kind == DATA:
                 for began, ended, message in streams.setdefault(stream, Stream()).feed(direction, payload, when):
                     side = "server" if direction else "client"
                     name, request, body = formats.message(side, message)
                     yield began, ended, direction, stream, name, request, len(message) + 4, zlib.crc32(body)
             elif kind in CONTROL:
-                yield when, when, direction, stream, CONTROL[kind], None, 9 + length, 0
+                yield when, when, direction, stream, CONTROL[kind], None, FRAME.size + len(payload), 0
 
 
 def main():

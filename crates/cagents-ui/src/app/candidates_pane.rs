@@ -195,10 +195,15 @@ impl Cagents {
             .unfinished_chats()
             .map(|(chat, fact)| (chat, Halt::Stopped(fact.clone())))
             .collect();
-        halts.extend(
-            self.waiting_facts()
-                .map(|(_, chat, fact)| (chat, Halt::OutOfUsage(fact.words))),
-        );
+        halts.extend(self.waiting_facts().map(|(_, chat, fact)| {
+            (
+                chat,
+                Halt::OutOfUsage {
+                    words: fact.words,
+                    goes_on: true,
+                },
+            )
+        }));
         // A turn its limit failed is over for want of usage.
         halts.extend(self.cards.values().filter_map(|runtime| {
             let CardRuntime::Chat(runtime) = runtime else {
@@ -206,7 +211,10 @@ impl Cagents {
             };
             Some((
                 runtime.session.id,
-                Halt::OutOfUsage(runtime.out_of_usage()?),
+                Halt::OutOfUsage {
+                    words: runtime.out_of_usage()?,
+                    goes_on: self.daemon_continues_after_limit(runtime.session.id),
+                },
             ))
         }));
         self.candidates_ui.set_halts(halts);
