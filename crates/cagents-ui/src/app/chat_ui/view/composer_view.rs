@@ -1898,8 +1898,9 @@ impl Runtime {
             };
             settings.push(crate::interaction::tooltip(
                 widget::container(
-                    crate::ui_controls::field::compact_toggle(enabled)
+                    crate::ui_controls::field::toggle(enabled)
                         .label(label.to_owned())
+                        .text_size(crate::design::text_description())
                         .width(Length::Fill)
                         .id(card_control_id(target.card, "chat-fast-mode"))
                         .on_toggle_maybe(available.then_some(move |enabled| {
