@@ -2061,7 +2061,9 @@ fn operation_rows(
 ) -> impl Iterator<Item = Element<'static, SidebarAction>> {
     let grid = RowGrid::child(false);
     project.operations.iter().map(move |operation| {
-        let label = crate::ui_controls::fade_text(operation.label.to_string())
+        let shown = NameShown::default();
+        let label = shown
+            .text(crate::ui_controls::fade_text(operation.label.to_string()))
             .class(theme::Text::Custom(design::muted_text))
             .width(Length::Fill)
             .into();
@@ -2083,7 +2085,13 @@ fn operation_rows(
                 .filter(|_| operation.reopenable),
             )
             .width(Length::Fill);
-        let control = crate::interaction::tooltip_beside(control, operation.detail.to_string());
+        let control = beyond_name(
+            control,
+            shown,
+            operation.label.to_string(),
+            format!("{}\n{}", operation.label, operation.detail),
+            operation.detail.to_string(),
+        );
         let retry = operation.reopenable.then(|| {
             icon_action(
                 Icon::Refresh,
@@ -2150,13 +2158,15 @@ fn request_rows(
     };
     requests.iter().map(move |request| {
         let glyph = child_glyph(Icon::Alarm, GlyphTone::Ink(RowInk::Full), compact);
+        let shown = NameShown::default();
         let content = if compact {
             grid.rail(glyph, rail::Badges::attention(waiting))
         } else {
             grid.content(
                 glyph,
                 Some(
-                    crate::ui_controls::fade_text(request.name.clone())
+                    shown
+                        .text(crate::ui_controls::fade_text(request.name.clone()))
                         .width(Length::Fill)
                         .into(),
                 ),
@@ -2182,7 +2192,13 @@ fn request_rows(
         grid.mount(if compact {
             crate::interaction::tooltip_beside(control, description)
         } else {
-            crate::interaction::tooltip_beside(control, request.origin.to_string())
+            beyond_name(
+                control,
+                shown,
+                request.name.to_string(),
+                format!("{}\n{}", request.name, request.origin),
+                request.origin.to_string(),
+            )
         })
     })
 }

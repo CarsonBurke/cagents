@@ -1271,13 +1271,17 @@ pub(super) fn bot_mode_list(
             let name = builtin::name(key).unwrap_or(key);
             let desc = builtin::description(key).unwrap_or("");
             let grid = RowGrid::child(false);
-            let label = search_label(
-                name,
-                &nav.bot_query,
-                child_row_text_size(),
-                RowInk::Idle.text_class(),
-                TitleWeight::Row,
-            );
+            let shown = NameShown::default();
+            let label = shown
+                .text(search_text(
+                    name,
+                    &nav.bot_query,
+                    child_row_text_size(),
+                    RowInk::Idle.text_class(),
+                    TitleWeight::Row,
+                ))
+                .width(Length::Fill)
+                .into();
             let content = grid.content(
                 Icon::Plus.handle().icon().size(CHILD_ROW_ICON_SIZE),
                 Some(label),
@@ -1294,7 +1298,13 @@ pub(super) fn bot_mode_list(
             rows.push((
                 Row::Builtin(key),
                 grid.mount(if list.takes_builtins {
-                    crate::interaction::tooltip_beside(control, desc)
+                    beyond_name(
+                        control,
+                        shown,
+                        name.to_owned(),
+                        format!("{name}\n{desc}"),
+                        desc.to_owned(),
+                    )
                 } else {
                     crate::interaction::disabled_tooltip(control, "Open a project for it to run in")
                 }),

@@ -4753,7 +4753,7 @@ fn any_press_beyond_a_click_away_surface_dismisses_it() {
 #[test]
 fn a_retained_row_words_its_tip_again_each_time_it_opens() {
     let builds = Cell::new(0);
-    let mut tips = Tips::new(tooltip_worded_on_open(
+    let mut tips = Tips::new(tooltip_beside_worded_on_open(
         cosmic::iced::widget::Space::new().width(80).height(20),
         || {
             builds.set(builds.get() + 1);
