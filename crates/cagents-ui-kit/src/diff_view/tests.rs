@@ -411,7 +411,7 @@ fn syntax_job_shares_892_real_parsers_and_releases_grammar_after_last_owner() {
     );
     let next_job = cache.acquire();
     assert_eq!(cache.loads.load(std::sync::atomic::Ordering::Relaxed), 2);
-    assert!(next_job.0.find_syntax_by_token("rust").is_some());
+    assert!(next_job.syntaxes().find_syntax_by_token("rust").is_some());
 }
 
 #[test]
@@ -469,11 +469,15 @@ fn messages_prepared_one_after_another_share_one_grammar_until_it_idles() {
         parser.line(line, &CancellationToken::new()).unwrap();
         parser
     };
-    let grammar = Arc::downgrade(&parse("fn first() {}\n").syntaxes.0);
+    let first = parse("fn first() {}\n");
+    let grammar = Arc::downgrade(&first.syntaxes.0);
+    let palettes = Arc::downgrade(&first.palettes);
+    drop(first);
     // The first message's parser has finished; the next one, moments
-    // later, finds the same compiled grammar.
+    // later, finds the same compiled grammar and the styles met so far.
     let parser = parse("fn second() {}\n");
     assert!(Arc::ptr_eq(&parser.syntaxes.0, &grammar.upgrade().unwrap()));
+    assert!(Arc::ptr_eq(&parser.palettes, &palettes.upgrade().unwrap()));
     // A parser that runs longer than the linger keeps it lingering from
     // when it finishes, not from when it started.
     std::thread::sleep(linger * 2);
@@ -482,9 +486,9 @@ fn messages_prepared_one_after_another_share_one_grammar_until_it_idles() {
     assert!(Arc::ptr_eq(&parser.syntaxes.0, &grammar.upgrade().unwrap()));
     drop(parser);
     assert_eq!(loads(), 1);
-    // Unused for longer than it lingers, it goes.
+    // Unused for longer than it lingers, it goes, and the styles with it.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while grammar.upgrade().is_some() {
+    while grammar.upgrade().is_some() || palettes.upgrade().is_some() {
         assert!(
             std::time::Instant::now() < deadline,
             "an idle grammar is released"
@@ -494,6 +498,37 @@ fn messages_prepared_one_after_another_share_one_grammar_until_it_idles() {
     assert!(!cache.retained().releasing);
     let _next = cache.acquire();
     assert_eq!(loads(), 2);
+}
+
+/// Code nested ever deeper makes new stacks of scopes without end.
+#[test]
+fn the_styles_parsers_share_are_bounded_and_stay_right() {
+    let scopes: Vec<_> = (0..70)
+        .map(|n| {
+            let kind = ["keyword", "string", "comment", "constant", "meta"][n % 5];
+            parsing::Scope::new(&format!("{kind}.shared-styles-{n}")).unwrap()
+        })
+        .collect();
+    assert!(scopes.len().pow(2) > Palettes::MOST_STYLES);
+    let palettes = Palettes::new(AUTO);
+    for outer in &scopes {
+        for inner in &scopes {
+            palettes.style(&[*outer, *inner]);
+        }
+    }
+    assert!(palettes.styles.read().unwrap().len() <= Palettes::MOST_STYLES);
+    let [light, dark] = [false, true]
+        .map(|dark| highlighting::Highlighter::new(crate::syntax_theme::syntect_theme(AUTO, dark)));
+    for inner in &scopes {
+        // Of the first of these nothing is kept any more, and of the last all.
+        for outer in [scopes[0], scopes[69]] {
+            let stack = [outer, *inner];
+            assert_eq!(
+                palettes.style(&stack),
+                [&light, &dark].map(|palette| palette.style_mod_for_stack(&stack)),
+            );
+        }
+    }
 }
 
 /// What keeping the grammar costs the process, and whether letting it go

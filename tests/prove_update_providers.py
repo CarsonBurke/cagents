@@ -860,24 +860,26 @@ class CodexTests(Conversations, Approvals, MailSideEffects, PrivateRoot):
 
     def test_a_turn_goes_on_without_a_client_and_the_next_one_sees_all_of_it(self):
         self.open()
-        self.prompt("Hold [torture-prompt: A steps=5 sleep=0.2]")
+        self.prompt("Hold [torture-prompt: A steps=5 sleep=0.1 approve=bash]")
         self.until(lambda: self.outputs(), lambda: "no step before the client left")
         self.client.close()
-        self.until(lambda: (self.root / "provider-work" / f"codex-{self.session}.json").exists())
-        time.sleep(0.5)
+        # The new client subscribes before it asks for history. Hold the turn
+        # at approval so no step can arrive both live and in that history.
+        self.await_event("approval_asked", "A")
         self.connect()
         turn, = self.resume()["initialTurnsPage"]["data"]
         self.assertEqual(turn["status"], "inProgress")
         before = [item["aggregatedOutput"].strip() for item in turn["items"]
                   if item["type"] == "commandExecution" and item["status"] == "completed"]
-        self.assertGreater(len(before), 1)
+        self.assertEqual(before, steps("A", 5))
+        self.answer(self.asked(), True)
         self.client.wait(lambda frame: frame.get("method") == "turn/completed")
-        self.assertEqual(before + self.outputs(), steps("A", 5))
-        self.assertEqual(self.events("A"), ["prompt_start", "prompt_done"])
+        self.assertEqual(self.outputs(), ["approved-A"])
+        self.check_approval("allow", ["prompt_done"])
         finished, = self.resume()["initialTurnsPage"]["data"]
         self.assertEqual(finished["status"], "completed")
         self.assertEqual([item["type"] for item in finished["items"]],
-                         ["userMessage", *["commandExecution"] * 5, "agentMessage"])
+                         ["userMessage", *["commandExecution"] * 6, "agentMessage"])
 
     def test_its_rollout_says_what_each_prompt_came_to(self):
         """As the service reads it: by the ID the prompt was sent with."""
