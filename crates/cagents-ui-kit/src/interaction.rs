@@ -1220,6 +1220,32 @@ pub fn tooltip_described<'a, Message: 'a>(
     )
 }
 
+/// [`tooltip_described`], whose tip is worded as it opens: one that says how
+/// long ago something was then needs no redraw as time passes.
+pub fn tooltip_worded_on_open<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Fn() -> TipBody<'static> + 'a,
+    description: impl Into<Cow<'a, str>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Tooltip,
+        tip: Some(Tip {
+            source: TipSource::Dynamic {
+                generation: Box::new(|| 0),
+                build: Box::new(label),
+                built: None,
+            },
+            placement: TipPlacement::Below,
+            explains_disabled: false,
+            spoken: Some(description.into()),
+            content: None,
+        }),
+        on_focused_key: None,
+    }
+    .into()
+}
+
 /// [`tooltip_described`], placed as [`tooltip_above`] is.
 pub(crate) fn tooltip_above_described<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -5453,6 +5479,17 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     }
                     if visible && !state.tip_open {
                         state.tip_open = true;
+                        // A retained row can outlive the time its tip described.
+                        // Cache dynamic wording only for this opening.
+                        if let Some(Tip {
+                            source: TipSource::Dynamic { built, .. },
+                            content,
+                            ..
+                        }) = &mut self.tip
+                        {
+                            *built = None;
+                            *content = None;
+                        }
                         // A tip focus opened sits beside the control, not
                         // wherever the pointer happens to be.
                         state.tip_pointer = cursor
