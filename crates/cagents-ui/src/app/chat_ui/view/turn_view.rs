@@ -2826,7 +2826,7 @@ impl Runtime {
         widget::container(message_actions(
             message,
             self.message_copy(item),
-            Alignment::End,
+            prompt_actions(long),
             self.row_copy_note_shown(item),
         ))
         .align_x(Alignment::End)
@@ -2867,7 +2867,7 @@ impl Runtime {
         widget::container(message_actions(
             chip,
             self.message_copy(item),
-            Alignment::End,
+            prompt_actions(false),
             self.row_copy_note_shown(item),
         ))
         .align_x(Alignment::End)

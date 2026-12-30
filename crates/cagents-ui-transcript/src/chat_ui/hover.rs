@@ -123,6 +123,15 @@ pub enum Place {
     /// Beside the last line of a `base` that leaves room for it in its row,
     /// and otherwise beneath its end. Neither covers the words read next.
     Beside,
+    /// Before a `base` at the end of its row, level with its last line, or
+    /// over its lower corner where the row has no room before it. Either way
+    /// it stays off what follows.
+    Before {
+        /// The blank `base` leaves beneath its last line.
+        foot: f32,
+        /// How much of the end of `base` it keeps off in the corner.
+        clear: f32,
+    },
 }
 
 impl From<iced::Alignment> for Place {
@@ -136,20 +145,26 @@ impl Place {
     /// reaches there.
     const APART: f32 = 4.0;
 
-    /// Whether `top`, `width` wide, goes beside `base` in a row `room` wide.
+    /// Whether `top`, `width` wide, goes beside `base`, on either side of it,
+    /// in a row `room` wide.
     fn beside(self, base: Size, width: f32, room: f32) -> bool {
-        self == Self::Beside && base.width + Self::APART + width <= room
+        matches!(self, Self::Beside | Self::Before { .. })
+            && base.width + Self::APART + width <= room
     }
 
     /// Where `top` goes from `base`'s top left corner, `gap` from it beneath.
     fn at(self, base: Size, top: Size, gap: f32, room: f32) -> Vector {
-        if self.beside(base, top.width, room) {
-            return Vector::new(
-                base.width + Self::APART,
-                base.height + Self::APART - top.height,
-            );
-        }
+        let beside = self.beside(base, top.width, room);
+        let level = base.height + Self::APART - top.height;
         let x = match self {
+            Self::Before { foot, .. } if beside => {
+                return Vector::new(-Self::APART - top.width, level - foot);
+            }
+            Self::Before { clear, .. } => {
+                let corner = Vector::new(base.width - top.width, base.height - top.height);
+                return corner - Vector::new(clear.max(Self::APART), Self::APART);
+            }
+            Self::Beside if beside => return Vector::new(base.width + Self::APART, level),
             Self::BeneathStart(inset) => -inset,
             Self::Beneath(iced::Alignment::Start) => 0.0,
             Self::Beneath(iced::Alignment::Center) => (base.width - top.width) / 2.0,
@@ -794,7 +809,7 @@ where
             } else {
                 let x = match self.place {
                     Place::BeneathStart(_) => self.anchor.x + self.anchor.width - size.width,
-                    Place::Beneath(_) | Place::Beside => raw.x,
+                    Place::Beneath(_) | Place::Beside | Place::Before { .. } => raw.x,
                 };
                 (x, (clip_bottom - size.height).max(self.anchor.y))
             };
@@ -843,7 +858,10 @@ where
             let bridge = if beside {
                 let top = self.anchor.y.min(bounds.y);
                 Rectangle {
-                    x: bounds.x - Place::APART,
+                    x: match self.place {
+                        Place::Before { .. } => bounds.x,
+                        _ => bounds.x - Place::APART,
+                    },
                     y: top,
                     width: bounds.width + Place::APART,
                     height: bounds.y + bounds.height - top,
@@ -1879,6 +1897,23 @@ mod tests {
         );
     }
 
+    /// Before a message at the end of its row, level with its last line, or
+    /// within its lower corner where there is no room: never on what follows.
+    #[test]
+    fn actions_stand_before_a_message_at_the_end_of_its_row() {
+        let actions = Size::new(100.0, 24.0);
+        let at = |width, height, clear| {
+            Place::Before { foot: 8.0, clear }.at(Size::new(width, height), actions, 2.0, 400.0)
+        };
+        assert_eq!(at(60.0, 36.0, 0.0), Vector::new(-104.0, 8.0));
+        assert_eq!(at(296.0, 90.0, 28.0), Vector::new(-104.0, 62.0));
+        assert_eq!(at(297.0, 90.0, 0.0), Vector::new(193.0, 62.0));
+        assert_eq!(at(400.0, 90.0, 28.0), Vector::new(272.0, 62.0));
+        for (width, height) in [(60.0, 36.0), (296.0, 90.0), (297.0, 36.0), (400.0, 90.0)] {
+            assert!(at(width, height, 0.0).y + actions.height <= height);
+        }
+    }
+
     /// A selection can come to a message only drawn since the button went
     /// down. Letting go over its actions still ends it.
     #[test]
@@ -2067,12 +2102,12 @@ mod tests {
 
         let renderer = headless_renderer();
         let viewport = iced::Rectangle::with_size(Size::new(400.0, 400.0));
-        let shown_after = |way: &[(f32, f32)]| {
+        let shown_after = |place: Place, width: f32, way: &[(f32, f32)]| {
             let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
-                Space::new().width(350.0).height(40.0),
+                Space::new().width(width).height(40.0),
                 Space::new().width(100.0).height(24.0),
                 false,
-                Place::Beside,
+                place,
                 4.0,
             );
             let mut tree = Tree::new(element.as_widget());
@@ -2081,6 +2116,11 @@ mod tests {
                 &renderer,
                 &Limits::new(Size::ZERO, viewport.size()),
             );
+            // A message at the end of its row leaves the row's start blank.
+            let node = match place {
+                Place::Before { .. } => node.move_to(Point::new(400.0 - width, 0.0)),
+                _ => node,
+            };
             let layout = Layout::new(&node);
             let mut shown = false;
             // Each place twice, as the frame drawn there is told of it too.
@@ -2123,6 +2163,20 @@ mod tests {
             }
             shown
         };
+        let before = Place::Before {
+            foot: 8.0,
+            clear: 0.0,
+        };
+        // Before it, they are from 196 to 296 across, and from 12 to 36 down.
+        let before_it = |way: &[(f32, f32)]| shown_after(before, 100.0, way);
+        assert!(before_it(&[(350.0, 20.0), (298.0, 22.0), (290.0, 24.0)]));
+        assert!(before_it(&[(302.0, 2.0), (297.0, 3.0), (280.0, 20.0)]));
+        assert!(!before_it(&[(350.0, 20.0), (340.0, 50.0)]));
+        assert!(!before_it(&[(350.0, 20.0), (290.0, 24.0), (150.0, 24.0)]));
+        // Within its corner, they show for as long as the pointer is on it.
+        assert!(shown_after(before, 350.0, &[(100.0, 5.0), (390.0, 30.0)]));
+
+        let shown_after = |way: &[(f32, f32)]| shown_after(Place::Beside, 350.0, way);
         // They are from 250 to 350 across, and from 44 to 68 down.
         assert!(shown_after(&[(20.0, 20.0), (200.0, 45.0), (300.0, 56.0)]));
         assert!(shown_after(&[(20.0, 39.0), (34.0, 41.0)]));

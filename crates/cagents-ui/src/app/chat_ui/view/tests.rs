@@ -2460,7 +2460,10 @@ fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
             .expect("the message's text is drawn");
             assert!(
                 if item.role == chat::Role::User {
-                    copy.y0 as f32 >= body.y + body.height && placed.x > width / 2.0
+                    // Before the bubble, level with its one line.
+                    placed.x + placed.width <= body.x
+                        && ((copy.y0 + copy.y1) as f32 / 2.0 - (body.y + body.height / 2.0)).abs()
+                            <= 2.0
                 } else {
                     // Beneath the last line, its icon where the words start.
                     copy.y0 as f32 >= body.y + body.height

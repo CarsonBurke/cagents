@@ -1507,6 +1507,23 @@ pub(super) fn message_actions<'a>(
     )
 }
 
+/// Where the actions of the reader's own message go: before its bubble, or
+/// over the bubble's lower corner, clear of the chevron of one that `folds`.
+/// A step may follow the bubble closely.
+fn prompt_actions(folds: bool) -> super::hover::Place {
+    super::hover::Place::Before {
+        foot: step::GAP_S,
+        clear: if folds {
+            step::GAP_M + ROW_CHEVRON_ROOM
+        } else {
+            0.0
+        },
+    }
+}
+
+/// What the chevron at the end of a row takes, with the space around it.
+const ROW_CHEVRON_ROOM: f32 = 2.0 * step::GAP_S + design::COMPACT_ICON_SIZE as f32;
+
 /// [`message_actions`] for a row of the timeline, which has no room beneath
 /// it: at the end of its first line, before the chevron of one that
 /// `discloses`.
@@ -1517,7 +1534,7 @@ fn row_actions<'a>(
     pinned: bool,
 ) -> Element<'a, Message> {
     let end = if discloses {
-        2.0 * step::GAP_S + design::COMPACT_ICON_SIZE as f32
+        ROW_CHEVRON_ROOM
     } else {
         step::GAP_S
     };
