@@ -1342,7 +1342,7 @@ class Proof(torture.TortureRun):
         """How long a switch may take before timing out."""
         return self.patience
 
-    def hold_turns(self, kill_index):
+    def hold_turns(self, kill_index, *, with_agents=False):
         """Give every chat a turn that is still going when the service changes."""
         extra = self.leg_hold_extra(kill_index)
         self.last_hold_extra = extra
@@ -1355,9 +1355,18 @@ class Proof(torture.TortureRun):
         self.others.hold(kill_index, steps, longest)
         # Of different lengths, so that some end while no service is there to see it.
         shortest = (hold + self.installer_hold + extra) / 2 / steps
-        self.held = self.send_all("hold", {
-            name: f"steps={steps} sleep={round(self.rng.uniform(shortest, longest), 2)}" for name in targets
-        }, kill_index)
+        prompts = {name: f"steps={steps} sleep={round(self.rng.uniform(shortest, longest), 2)}" for name in targets}
+        if with_agents:
+            named = next((name for name in targets if self.chats[name]["provider"] == "claude"), None)
+            if not named:
+                raise RuntimeError("no available Claude chat for background agents")
+            prompts[named] = f"steps={steps} sleep={round(longest, 2)} agents=yes"
+        self.held = self.send_all("hold", prompts, kill_index)
+        if with_agents:
+            if named not in self.held:
+                raise RuntimeError(f"{named} didn't accept the turn with background agents")
+            self.background_turn = BackgroundTurn(self, named, self.held[named])
+            self.background_turn.started()
         deadline = time.monotonic() + 45.0
         while time.monotonic() < deadline:
             started = {e.get("token") for e in self._read_ledger() if e.get("event") == "prompt_start"}
@@ -1991,6 +2000,67 @@ def manual_schedule():
     return f"0 0 1 {month} *"
 
 
+class BackgroundTurn:
+    """Two Claude tasks in one of the turns already spanning the update."""
+
+    def __init__(self, proof, name, token):
+        self.proof, self.name, self.token = proof, name, token
+        self.run = proof.accepted_prompts[token]["run_id"]
+        self.agent = proof.chats[name]["id"]
+        self.report = {}
+
+    def count(self):
+        # The read-only restart review counts every live subagent, even when
+        # its chat isn't visible. This fixture starts no others.
+        _, answer, _, _ = self.proof.cli("daemon", "restart", "--check")
+        count = answer["data"]["background_subagents"]
+        if type(count) is not int or count < 0:
+            raise RuntimeError("the service couldn't count its background agents")
+        return count
+
+    def state(self):
+        # The traffic around the switch queues later prompts in this same chat.
+        # Its latest run needn't be this one.
+        with closing(sqlite3.connect(f"{self.proof.workspace_db_path.as_uri()}?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT state FROM agent_runs WHERE id=? AND agent=?", (self.run, self.agent)).fetchone()
+            return row[0] if row else None
+
+    def started(self):
+        expected = len(torture.BACKGROUND_AGENTS)
+        if not comes_true(lambda: self.count() == expected, 8.0) or self.state() != "running":
+            raise RuntimeError(f"{self.name} didn't start a turn with {expected} background agents")
+        self.report["before"] = expected
+
+    def carried(self, leg, visible):
+        leg["background_agents"] = self.report
+        state = self.report["run_after"] = self.state()
+        events = self.proof.whole_ledger()
+        if self.token not in turns_in_hand(events, [self.token], leg["ended_at"]):
+            self.proof.record_failure("background_turn_missed", "harness",
+                                      f"{self.name}'s turn wasn't in progress when the service changed")
+            return
+        # Only what the person could see before pressing the button counts.
+        warned = any(re.search(rf"(?<![\w-]){re.escape(self.name)}(?![\w-])", line)
+                     and re.search(r"\bcurrent turn\b[^;]*\bstops?\b|stops this agent.s current turn", line, re.I)
+                     for line in visible)
+        self.report["stop_announced"] = warned
+        if state == "running":
+            return
+        if state == "succeeded" and outcome(events, self.token) == "finished":
+            return  # finished after handoff, while the window or service was coming back
+        if state == "interrupted" and warned:
+            return
+        self.proof.record_failure("background_turn_lost", "chats",
+                                  f"{self.name}'s original run is {state or 'missing'} after the switch"
+                                  + ("" if warned else " with no warning that the turn would stop"))
+
+    def settled(self):
+        remaining = self.report["remaining"] = self.count()
+        if remaining:
+            self.proof.record_failure("background_agents_stuck", "chats",
+                                      f"{remaining} background agents still running after all chats settled")
+
+
 class WaitingBot:
     """A headless bot left on while its run waits for a command to be approved."""
 
@@ -2125,6 +2195,7 @@ class InstalledProof(Proof):
     terminal_close_retried = False
     bot = None  # one that goes on in one chat, which the window shows
     waiting_bot = None
+    background_turn = None
     github = None  # what both versions take for github.com
 
     def __init__(self, options):
@@ -2528,7 +2599,9 @@ class InstalledProof(Proof):
         if self.bot and not self.waiting_bot:
             self.waiting_bot = WaitingBot(self)
             self.waiting_bot.seed()
-        super().hold_turns(kill_index)
+        # Older releases have no read-only count of the tasks the service owns.
+        with_agents = bool(self.bot and kill_index == 1 and (release_number(self.version) or ()) >= (0, 2, 20))
+        super().hold_turns(kill_index, with_agents=with_agents)
 
     def replace_service(self, kill_index, pinned_pid, pinned_fd):
         target = self.route[kill_index]
@@ -2663,6 +2736,8 @@ class InstalledProof(Proof):
             self.record_failure("window_unread", "harness", str(error), kill_index=kill_index)
 
     def verify_post_restart(self, kill_index, old_pid, new_pid):
+        if kill_index == 1 and self.background_turn:
+            self.background_turn.carried(self.legs[-1], self.button[1] if self.by_button() else ())
         super().verify_post_restart(kill_index, old_pid, new_pid)
         shown = self.shown
         if shown is not None:
@@ -2798,6 +2873,8 @@ class InstalledProof(Proof):
             except (KeyError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:
                 self.record_failure("bot_approval_lost", "schedules", str(error))
         super().settle_and_verify_end()
+        if self.background_turn:
+            self.background_turn.settled()
         self.verify_windows_end()
         self.verify_draft_unsent()
         if self.has_desktop:

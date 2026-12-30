@@ -1214,6 +1214,67 @@ class Installed(unittest.TestCase):
         self.assertIsInstance(windows.error, OSError)
 
 
+class BackgroundTurn(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.store = Path(folder.name) / "workspace.sqlite3"
+        with closing(sqlite3.connect(self.store)) as db, db:
+            db.execute("CREATE TABLE agent_runs(id, agent, state)")
+            db.execute("INSERT INTO agent_runs VALUES ('original','a','running'),('newer','a','running')")
+        self.events = [{"event": "prompt_start", "token": "held", "at": 1}]
+        self.count = 2
+        self.errors = []
+
+        def cli(*command):
+            self.assertEqual(command, ("daemon", "restart", "--check"))
+            return 0, {"data": {"background_subagents": self.count}}, "", ""
+
+        run = SimpleNamespace(workspace_db_path=self.store, cli=cli, whole_ledger=lambda: self.events,
+                              accepted_prompts={"held": {"run_id": "original"}}, chats={"chat-1": {"id": "a"}},
+                              record_failure=lambda kind, area, detail: self.errors.append((kind, area)))
+        self.turn = proof.BackgroundTurn(run, "chat-1", "held")
+        self.leg = {"ended_at": 3}
+
+    def state(self, state):
+        with closing(sqlite3.connect(self.store)) as db, db:
+            db.execute("UPDATE agent_runs SET state = ? WHERE id='original'", (state,))
+
+    def test_carries_the_original_run_and_does_not_leave_work_running(self):
+        self.turn.started()
+        self.turn.carried(self.leg, ())
+        self.count = 0
+        self.turn.settled()
+        self.assertEqual(self.errors, [])
+        self.assertEqual(self.leg["background_agents"], {"before": 2, "remaining": 0, "run_after": "running",
+                                                        "stop_announced": False})
+
+    def test_a_different_active_run_and_another_chats_warning_do_not_cover_the_loss(self):
+        self.state("interrupted")
+        self.turn.carried(self.leg, ["chat-10: its current turn stops"])
+        self.assertEqual(self.errors, [("background_turn_lost", "chats")])
+        self.errors.clear()
+        self.turn.carried(self.leg, ["chat-1: its current turn and both tasks stop"])
+        self.assertFalse(self.errors)
+        self.turn.settled()
+        self.assertEqual(self.errors, [("background_agents_stuck", "chats")])
+
+    def test_ending_before_the_handoff_is_a_missed_case_afterwards_is_allowed(self):
+        self.state("succeeded")
+        self.events.append({"event": "prompt_done", "token": "held", "at": 4})
+        self.turn.carried(self.leg, ())
+        self.assertFalse(self.errors)
+        self.events[-1]["at"] = 2
+        self.turn.carried(self.leg, ())
+        self.assertEqual(self.errors, [("background_turn_missed", "harness")])
+
+    def test_absent_or_unknown_before_the_update_is_not_a_success(self):
+        with patch.object(proof, "comes_true", lambda met, seconds: met()):
+            for self.count in (0, 1, None):
+                with self.subTest(count=self.count), self.assertRaises(RuntimeError):
+                    self.turn.started()
+
+
 class WaitingBot(unittest.TestCase):
     """The headless run that asks permission before the first switch."""
 
@@ -1293,6 +1354,7 @@ class WaitingBot(unittest.TestCase):
 
     def test_it_waits_at_the_first_switch_after_preparation_and_never_starts_a_second_run(self):
         run = self.bot.proof
+        run.version = "0.2.24"
         with patch.object(proof.Proof, "hold_turns"), patch.object(proof, "WaitingBot") as waiting:
             run.hold_turns(1)
             waiting.assert_not_called()
