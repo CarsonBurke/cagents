@@ -4631,6 +4631,11 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
 - `--steps` keeps how the old service let go and what each part of the new one's start
   took, by their own account. With `--install`, for releases from 0.2.20 on, it starts
   the installed service again, as only one that is started here writes `service.log`.
+  For switches that check command waits, `--steps` also records `commands_ms` on
+  each leg. Each pair is when the command began and ended, in milliseconds from
+  the press on Update. Negative times precede the press. The three lists are
+  terminal input (`type`), prompts (`send`) and agent listings (`look`). A command
+  exceeding the wait limit keeps these timings even without `--steps`.
 - With `--install` on Linux, both versions take `scripts/prove_update_github.py` for
   github.com. A published service from 0.2.20 on asks GitHub itself, whatever
   `CAGENTS_UPDATE_FEED` says, and the version it updates to asks once more whether it is
