@@ -3829,10 +3829,19 @@ impl<'a, Message: 'a> Tip<'a, Message> {
         }
     }
 
-    /// Whether the tip, as worded now, has anything to show.
+    /// Whether the tip, as worded now, has anything to open for.
     fn says_anything(&mut self) -> bool {
         if self.source.refresh() {
             self.content = None;
+        }
+        self.has_words()
+    }
+
+    /// Whether the tip has anything to show, as it was last worded: one that
+    /// is open is worded anew only as it is laid out.
+    fn has_words(&mut self) -> bool {
+        if matches!(self.source, TipSource::Dynamic { built: None, .. }) {
+            self.source.refresh();
         }
         !self.source.body().is_empty()
     }
@@ -5654,7 +5663,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         // A host's tips are shown on surfaces of their own.
         let tip_open = tree.state.downcast_ref::<State>().tip_open
             && !surface_tip::hosted()
-            && self.tip.as_mut().is_some_and(Tip::says_anything);
+            && self.tip.as_mut().is_some_and(Tip::has_words);
         if let Some(tip) = self.tip.as_mut().filter(|_| tip_open) {
             tip.ensure_initialized(&mut tree.children);
         }
