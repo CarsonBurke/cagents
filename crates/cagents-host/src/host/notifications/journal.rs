@@ -31,17 +31,24 @@ const HAS_PREVIEW: &str =
 /// event, but not on its content, which they might quote.
 fn unquoted(event: &str) -> serde_json::Result<Option<String>> {
     let mut event: serde_json::Value = serde_json::from_str(event)?;
-    let Some(content) = event.get_mut("content") else {
+    let Some(fields) = event.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(content) = fields.get_mut("content") else {
         return Ok(None);
     };
     let kept = serde_json::from_value::<Content>(content.clone())
         .ok()
         .and_then(Content::unquoted);
-    let kept = serde_json::to_value(kept)?;
-    if *content == kept {
-        return Ok(None);
+    if let Some(kept) = kept {
+        let kept = serde_json::to_value(kept)?;
+        if *content == kept {
+            return Ok(None);
+        }
+        *content = kept;
+    } else {
+        fields.remove("content");
     }
-    *content = kept;
     Ok(Some(event.to_string()))
 }
 
