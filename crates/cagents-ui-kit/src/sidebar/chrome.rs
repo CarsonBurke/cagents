@@ -1553,19 +1553,6 @@ pub(super) fn beyond_name(
     )
 }
 
-/// [`search_text`] filling its row.
-pub(super) fn search_label(
-    label: &str,
-    query: &str,
-    size: f32,
-    class: theme::Text,
-    weight: TitleWeight,
-) -> Element<'static, SidebarAction> {
-    search_text(label, query, size, class, weight)
-        .width(Length::Fill)
-        .into()
-}
-
 /// How strong a row's title is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TitleWeight {

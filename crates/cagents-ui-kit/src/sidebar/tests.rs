@@ -1461,13 +1461,15 @@ fn highlighted_labels_fade_within_their_slot_and_read_whole() {
     assert!(natural("feat") >= natural("") - 0.5);
     for width in [55.0, 105.0, 170.0] {
         let texts = drawn_texts(
-            search_label(
+            search_text(
                 label,
                 "feat",
                 child_row_text_size(),
                 theme::Text::Default,
                 TitleWeight::Row,
-            ),
+            )
+            .width(Length::Fill)
+            .into(),
             width,
         );
         assert_eq!(texts.len(), 1, "{texts:?}");
