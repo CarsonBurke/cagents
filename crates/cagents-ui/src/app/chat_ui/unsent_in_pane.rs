@@ -468,6 +468,7 @@ impl Runtime {
             .map(|queued| (queued.prompt.text().len(), queued.prompt.attachments.len()))
             .hash(mark);
         self.followups_stopped.hash(mark);
+        self.held_choices.is_empty().hash(mark);
         for followup in &self.followups {
             (
                 followup.id,

@@ -26866,6 +26866,35 @@ fn a_parked_chat_wakes_in_the_permission_mode_chosen_for_it() {
     assert_eq!(sent(&app, card).as_deref(), Some("Go on"));
 }
 
+/// The window closes before the agent is there to take the mode chosen for a
+/// message, which the next one doesn't know: the message waits for the reader
+/// rather than go in the mode the chat had.
+#[test]
+fn a_message_sent_under_a_chosen_mode_waits_for_the_reader_in_the_next_window() {
+    let (mut app, card, target) = parked_claude_chat();
+    let mark = |app: &Cagents| app.unsent_marks().find(|(marked, _)| *marked == card);
+    let before = mark(&app);
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "plan".into(), false)));
+    assert_ne!(mark(&app), before, "what waits here is saved otherwise");
+    write(&mut app, card, "Go on");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let saved = app.persistent_workspace();
+    assert_eq!(
+        waiting_for(&saved.chat_update_held[&card]),
+        [("Go on", HeldFor::Reader)]
+    );
+
+    let (mut next, card, target) = parked_claude_chat();
+    let held = saved.chat_update_held.values().next().unwrap().clone();
+    next.chat_ui.held_for_update.insert(card, held);
+    drop(next.dispatch_queued(target));
+    assert!(next.chat_ui.attempt(card).is_none(), "nothing starts");
+    let runtime = chat_runtime(&next, card);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.followups_wait_for_reader());
+    assert_eq!(runtime.followups[0].text, "Go on");
+}
+
 /// A choice the agent refuses leaves the message unsent, and says why there.
 #[test]
 fn a_refused_choice_keeps_the_message_it_was_made_for() {
