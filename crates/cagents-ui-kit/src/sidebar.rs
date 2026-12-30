@@ -321,9 +321,10 @@ pub struct SidebarBot {
     pub pinned: bool,
     pub enabled: bool,
     pub working: bool,
-    pub attention: bool,
-    pub unread: usize,
     pub warning: Option<BotWarning>,
+    /// What a notice says of it that nobody has looked at, as that it missed a
+    /// run.
+    pub notice: Option<String>,
     pub trigger_summary: String,
     /// Where it runs, how its last run went and what starts it, for its tip.
     pub facts: String,
@@ -403,8 +404,19 @@ pub enum BotsAction {
 }
 
 impl SidebarBot {
+    /// Whether it asks something, is held up or failed. As with a chat, mere
+    /// news isn't that.
     pub fn needs_attention(&self) -> bool {
-        self.warning.is_some() || self.attention || self.unread > 0
+        self.warning.is_some() || self.end == Some(crate::bot::End::WaitsForInput)
+    }
+
+    /// Whether what its notice says is what its row is marked for, which its
+    /// page tells more of.
+    pub fn marked_for_notice(&self) -> bool {
+        self.notice.is_some()
+            && !self.working
+            && self.end != Some(crate::bot::End::WaitsForInput)
+            && self.warning.as_ref().is_none_or(|warning| !warning.failed)
     }
 }
 

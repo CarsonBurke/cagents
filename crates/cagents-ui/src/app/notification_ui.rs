@@ -245,6 +245,9 @@ pub(super) struct State {
     heard_journal: bool,
     /// See [`AttentionUpdates::background_failures`].
     background_failures: BTreeMap<uuid::Uuid, RunId>,
+    /// What the newest notice nobody has looked at says, by the automation it
+    /// is about.
+    automation_notices: BTreeMap<uuid::Uuid, String>,
     shown_merged_worktrees: BTreeSet<uuid::Uuid>,
     /// Whether a test notification is waiting on the desktop's answer.
     pub testing: bool,
@@ -274,6 +277,11 @@ impl State {
     pub(super) fn bound_host(&self) -> Option<&DaemonRun> {
         self.host.as_ref()
     }
+
+    /// What there is to say of `automation` that nobody has looked at.
+    pub(super) fn automation_notice(&self, automation: uuid::Uuid) -> Option<&String> {
+        self.automation_notices.get(&automation)
+    }
 }
 
 impl Default for State {
@@ -298,6 +306,7 @@ impl Default for State {
             applied_reads: BTreeSet::new(),
             heard_journal: false,
             background_failures: BTreeMap::new(),
+            automation_notices: BTreeMap::new(),
             shown_merged_worktrees: BTreeSet::new(),
             testing: false,
             device_desktop: None,
@@ -969,25 +978,27 @@ impl Cagents {
     /// Counts on Automations what nobody has looked at and no channel or pane
     /// row can show: the automations the system paused until the user acts,
     /// that wait for a sign-in or that skipped a scheduled run, each once
-    /// however often it happened, and the runs that failed. The Automations
-    /// list marks the paused ones. The daemon retires the first once the
-    /// automation is edited, enabled or removed, and opening the automation in
-    /// the list acknowledges them; see [`Self::acknowledge_automation_pauses`].
-    /// It retires a failed run once a
+    /// however often it happened, and the runs that failed. The sidebar marks
+    /// the row of each of the former and says there what it is. The daemon
+    /// retires the first once the automation is edited, enabled or removed,
+    /// and opening the automation acknowledges them; see
+    /// [`Self::acknowledge_automation_pauses`]. It retires a failed run once a
     /// later one of the same work ends, and seeing the run listed or opening
     /// it acknowledges it; see [`Self::acknowledge_listed_failures`].
     fn refresh_automation_attention(&mut self) {
         let state = &self.notification_ui;
-        let unseen = state
-            .snapshot
-            .notices
-            .iter()
-            .filter(|notice| !notice.acknowledged && !state.acknowledged.contains(&notice.id))
-            .filter_map(|notice| match notice.event.target {
-                Target::Automation { id, .. } => Some(id),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
+        let mut unseen = BTreeMap::new();
+        for notice in &state.snapshot.notices {
+            if let Target::Automation { id, .. } = notice.event.target
+                && !notice.acknowledged
+                && !state.acknowledged.contains(&notice.id)
+            {
+                // The newest comes first.
+                unseen.entry(id).or_insert_with(|| {
+                    crate::notifications::presentation::message(&notice.event, true).body
+                });
+            }
+        }
         let failed = state
             .background_failures
             .keys()
@@ -995,7 +1006,10 @@ impl Cagents {
             .count();
         self.sidebar_state
             .set_automation_attention(unseen.len() + failed);
-        self.automation_ui.set_unseen_pauses(unseen);
+        if self.notification_ui.automation_notices != unseen {
+            self.notification_ui.automation_notices = unseen;
+            self.sync_sidebar_bots();
+        }
     }
 
     /// Mirrors unread daemon merged-worktree alerts into the in-app Notices

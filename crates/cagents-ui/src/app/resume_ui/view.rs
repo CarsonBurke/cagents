@@ -606,13 +606,13 @@ impl Cagents {
         if let Some(unsent) = &row.unsent {
             Some((unsent.label(), design::accent_text))
         } else if row.elsewhere {
-            Some(("Open elsewhere", design::warning_text))
+            Some(("Open elsewhere", design::muted_text))
         } else if row.open {
             Some(("Open", design::accent_text))
         } else if self.resume_ui.missing.contains(&row.directory) {
-            Some(("Folder missing", design::warning_text))
+            Some(("Folder missing", design::muted_text))
         } else if row.held {
-            Some(("In use", design::warning_text))
+            Some(("In use", design::muted_text))
         } else {
             None
         }

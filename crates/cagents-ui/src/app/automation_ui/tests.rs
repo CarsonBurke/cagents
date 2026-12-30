@@ -1146,6 +1146,11 @@ fn a_bot_whose_last_run_failed_says_so_in_its_row() {
     let paused = super::bot_warning(&row).unwrap();
     assert_eq!(paused.reason, "Its project was closed.");
     assert!(!paused.failed);
+    // One started by hand since then is what its row tells of.
+    use cagents_ui_kit::bot::End;
+    assert_eq!(End::of(&row), Some(End::Paused));
+    row.last_state = Some(FiringState::Waiting);
+    assert_eq!(End::of(&row), Some(End::WaitsForInput));
 }
 
 /// Usage, a slot, the model and the network come back by themselves.
@@ -1167,11 +1172,11 @@ fn a_bot_is_marked_only_for_a_wait_the_person_can_end() {
     ] {
         row.waiting = Some(waiting.into());
         assert_eq!(super::bot_warning(&row), None, "{waiting}");
-        assert_eq!(End::of(&row, false), Some(End::WaitsItsTurn), "{waiting}");
+        assert_eq!(End::of(&row), Some(End::WaitsItsTurn), "{waiting}");
     }
     row.waiting = Some(AWAITING_SIGN_IN.into());
     let warning = super::bot_warning(&row).unwrap();
     assert_eq!(warning.reason, AWAITING_SIGN_IN);
     assert!(!warning.failed);
-    assert_eq!(End::of(&row, false), None, "it is marked with the warning");
+    assert_eq!(End::of(&row), None, "it is marked with the warning");
 }

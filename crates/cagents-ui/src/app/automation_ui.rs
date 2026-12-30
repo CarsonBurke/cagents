@@ -336,7 +336,6 @@ impl Cagents {
     /// prunes deleted bots from the inspector cache.
     pub(super) fn sync_sidebar_bots(&mut self) {
         let focused_bot = self.focused_bot_id();
-        let unseen_pauses = self.automation_ui.unseen_pauses();
         let live_ids: std::collections::HashSet<uuid::Uuid> = self
             .automation_ui
             .summaries()
@@ -357,13 +356,6 @@ impl Cagents {
             .summaries()
             .iter()
             .map(|row| {
-                let warning = bot_warning(row);
-                let end = cagents_ui_kit::bot::End::of(row, unseen_pauses.contains(&row.id));
-                let waiting_for_user =
-                    row.last_state == Some(crate::automations::FiringState::Waiting);
-                let unseen_pause = !row.enabled && unseen_pauses.contains(&row.id);
-                let unread = usize::from(waiting_for_user || unseen_pause);
-                let attention = unread > 0 || warning.is_some();
                 let working = row.active_firing.is_some()
                     && row.waiting.is_none()
                     && row.last_state != Some(crate::automations::FiringState::Waiting);
@@ -374,12 +366,11 @@ impl Cagents {
                     pinned: row.pinned,
                     enabled: row.enabled,
                     working,
-                    unread,
-                    attention,
-                    warning,
+                    warning: bot_warning(row),
+                    notice: self.notification_ui.automation_notice(row.id).cloned(),
                     trigger_summary: cagents_ui_kit::bot::trigger_words(row),
-                    facts: cagents_ui_kit::bot::facts(row, end, &calendar),
-                    end,
+                    facts: cagents_ui_kit::bot::facts(row, &calendar),
+                    end: cagents_ui_kit::bot::End::of(row),
                     states: cagents_ui_kit::bot::states(row),
                     offers: cagents_ui_kit::bot::Offers::of(row),
                     builtin_key: row.builtin.as_ref().map(|r| r.key.clone()),

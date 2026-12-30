@@ -17,13 +17,23 @@ use cosmic::{
 
 const BOT_CHIP_EXPANDED: f32 = 18.0;
 const BOT_CHIP_RAIL: f32 = rail::PROJECT_CHIP;
+/// How many bots the section lists before they scroll.
+const LISTED_AT_ONCE: usize = 6;
 
-/// Accessible label for the Bots section heading with optional attention count.
-pub(super) fn bots_heading_label(attention: usize) -> String {
-    match attention {
-        0 => "Bots".to_owned(),
-        1 => "Bots, 1 needs a look".to_owned(),
-        count => format!("Bots, {count} need a look"),
+/// How many bots a mark stands for, for the tip and the name of what has it.
+fn need_a_look(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 needs a look".to_owned()),
+        count => Some(format!("{count} need a look")),
+    }
+}
+
+/// Accessible label for the Bots section heading, with how many need a look.
+fn bots_heading_label(attention: usize) -> String {
+    match need_a_look(attention) {
+        Some(look) => format!("Bots, {look}"),
+        None => "Bots".to_owned(),
     }
 }
 
@@ -90,43 +100,25 @@ fn bot_end(bot: &SidebarBot, modal_open: bool) -> Option<Element<'static, Sideba
                 ink: fn(&cosmic::Theme) -> cosmic::iced::widget::text::Style| {
         design::caption(text).class(theme::Text::Custom(ink)).into()
     };
-    match bot.end {
-        Some(End::UnseenPause) => {
-            return Some(
-                widget::row::with_children(vec![
-                    attention_mark(AttentionState::Unread, design::ROW_ICON_SIZE),
-                    paused(bot, modal_open),
-                ])
+    match (bot.end, bot_rail_badges(bot).news) {
+        (Some(End::WaitsForInput), _) => Some(says("Waiting", design::warning_text)),
+        (Some(End::Failed), _) => Some(says("Failed", design::destructive_text)),
+        (Some(End::Paused), None) => Some(paused(bot, modal_open)),
+        (Some(End::Paused), Some(news)) => Some(
+            widget::row::with_children(vec![news_mark(news), paused(bot, modal_open)])
                 .spacing(space::XXS)
                 .align_y(Alignment::Center)
                 .into(),
-            );
-        }
-        Some(End::Paused) => return Some(paused(bot, modal_open)),
-        Some(End::WaitsForInput) => return Some(says("Waiting", design::warning_text)),
-        Some(End::Failed) => return Some(says("Failed", design::destructive_text)),
-        // Its tip says for what. Nothing is asked of the person.
-        Some(End::WaitsItsTurn) => return Some(says("Waiting", design::muted_text)),
-        None => {}
-    }
-    if bot.warning.is_some() {
-        return Some(
-            widget::icon(Icon::Warning.handle())
-                .size(design::ROW_ICON_SIZE)
-                .class(theme::Svg::custom(|theme| {
-                    cosmic::iced::widget::svg::Style {
-                        color: Some(design::warning_color(theme)),
-                    }
-                }))
-                .into(),
-        );
-    }
-    bot.working.then(|| {
-        crate::ui_controls::activity_spinner(
+        ),
+        (_, None) if bot.working => Some(crate::ui_controls::activity_spinner(
             f32::from(design::ROW_ICON_SIZE),
             design::activity_color,
-        )
-    })
+        )),
+        (_, Some(news)) => Some(news_mark(news)),
+        // Its tip says for what. Nothing is asked of the person.
+        (Some(End::WaitsItsTurn), None) => Some(says("Waiting", design::muted_text)),
+        (None, None) => None,
+    }
 }
 
 /// Focus ID of a bot's row.
@@ -171,20 +163,84 @@ fn paused(bot: &SidebarBot, modal_open: bool) -> Element<'static, SidebarAction>
     ))
 }
 
+/// What marks a bot: that it waits for the person, went wrong or was paused
+/// by cagents, until that is seen to, or that something about it is new. One
+/// the person paused themselves has no mark for that.
 pub(super) fn bot_rail_badges(bot: &SidebarBot) -> rail::Badges {
-    let news = if let Some(warning) = &bot.warning {
-        Some(if warning.failed {
-            rail::News::Agent(AttentionState::Failed)
-        } else {
-            rail::News::Warning
-        })
-    } else if bot.unread > 0 || bot.attention {
-        Some(rail::News::Unread)
-    } else {
-        None
+    let news = match (bot.end, &bot.warning) {
+        (Some(End::WaitsForInput), _) => Some(rail::News::Agent(AttentionState::Waiting)),
+        (_, Some(warning)) if warning.failed => Some(rail::News::Agent(AttentionState::Failed)),
+        (_, Some(_)) => Some(rail::News::Warning),
+        // As in a chat's row, work under way comes before what is new.
+        _ => bot.marked_for_notice().then_some(rail::News::Unread),
     };
     let activity = bot.working.then_some(rail::Activity::Agent);
     rail::Badges { news, activity }
+}
+
+/// The one mark for all of `bots`: the most pressing of their own.
+fn most_pressing<'a>(bots: impl Iterator<Item = &'a SidebarBot>) -> Option<rail::News> {
+    bots.filter_map(|bot| bot_rail_badges(bot).news)
+        .max_by_key(|news| match news {
+            rail::News::Agent(AttentionState::Waiting) => 3,
+            rail::News::Warning => 2,
+            rail::News::Agent(_) => 1,
+            rail::News::Unread | rail::News::Count(_) => 0,
+        })
+}
+
+/// How many of `bots` have a mark of their own.
+fn marked<'a>(bots: impl Iterator<Item = &'a SidebarBot>) -> usize {
+    bots.filter(|bot| bot_rail_badges(bot).news.is_some())
+        .count()
+}
+
+/// How many of the `noticed` things nobody has looked at none of `bots` tells.
+/// A row tells what its notice says and that its last run failed.
+fn told_by_no_row(bots: &[SidebarBot], noticed: usize) -> usize {
+    let told = bots.iter().map(|bot| {
+        let failed = bot.warning.as_ref().is_some_and(|warning| warning.failed);
+        usize::from(bot.notice.is_some()) + usize::from(failed)
+    });
+    noticed.saturating_sub(told.sum())
+}
+
+/// What marks the section's heading: the most pressing mark of the rows that
+/// are `folded` away or, `listed` where they scroll, may be out of sight. Else
+/// each row says what it needs itself, and the heading only that none says some
+/// of what was `noticed`.
+pub(super) fn heading_news(
+    bots: &[SidebarBot],
+    listed: &[&SidebarBot],
+    folded: bool,
+    noticed: usize,
+) -> Option<rail::News> {
+    let news = if folded {
+        most_pressing(bots.iter())
+    } else if listed.len() > LISTED_AT_ONCE {
+        most_pressing(listed.iter().copied())
+    } else {
+        None
+    };
+    news.or_else(|| (told_by_no_row(bots, noticed) > 0).then_some(rail::News::Unread))
+}
+
+/// `news` as the expanded sidebar draws it.
+fn news_mark(news: rail::News) -> Element<'static, SidebarAction> {
+    match news {
+        rail::News::Warning => widget::icon(Icon::Warning.handle())
+            .size(design::ROW_ICON_SIZE)
+            .class(theme::Svg::custom(|theme| {
+                cosmic::iced::widget::svg::Style {
+                    color: Some(design::warning_color(theme)),
+                }
+            }))
+            .into(),
+        rail::News::Agent(state) => attention_mark(state, design::ROW_ICON_SIZE),
+        rail::News::Unread | rail::News::Count(_) => {
+            attention_mark(AttentionState::Unread, design::ROW_ICON_SIZE)
+        }
+    }
 }
 
 /// What a row is and how it stands, in one line for its tip and its name.
@@ -201,6 +257,9 @@ fn bot_tooltip(bot: &SidebarBot) -> String {
             // What it waits for is among the facts.
             .filter(|reason| !bot.facts.contains(reason)),
     );
+    // Beside a warning it says the same again, or what can wait until that is
+    // dealt with.
+    parts.extend(bot.notice.as_deref().filter(|_| bot.warning.is_none()));
     parts.join(" · ")
 }
 
@@ -293,17 +352,29 @@ fn bot_row(
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
-    let muted = !bot.enabled && bot.warning.is_none();
+    // Its page tells what it is marked for, and its chat opens only then. That
+    // takes a press of its own, not the second of a double click.
+    let mount = |control| {
+        crate::interaction::closes_whole(
+            entity_id(
+                "bot.open.press",
+                format!("{}.{}", bot.id, bot.marked_for_notice()),
+            ),
+            grid.mount(control),
+        )
+    };
+    let badges = bot_rail_badges(bot);
+    let muted = bot.end == Some(End::Paused) && badges.news.is_none();
     let tip = bot_tooltip(bot);
     if compact {
         let chip = bot_chip(&bot.name, BOT_CHIP_RAIL, muted);
         let control = grid
-            .control(grid.rail(chip, bot_rail_badges(bot)), bot.selected)
+            .control(grid.rail(chip, badges), bot.selected)
             .id(bot_row_focus_id(bot.id))
             .name(tip.clone())
             .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open));
         return with_bot_context_menu(
-            grid.mount(crate::interaction::tooltip(control, tip)),
+            mount(crate::interaction::tooltip(control, tip)),
             bot,
             modal_open,
         );
@@ -311,7 +382,7 @@ fn bot_row(
 
     let ink = if muted {
         RowInk::Muted
-    } else if bot.selected || bot.working || bot.unread > 0 {
+    } else if bot.selected || bot.working || badges.news.is_some() {
         RowInk::Full
     } else {
         RowInk::Idle
@@ -331,7 +402,7 @@ fn bot_row(
         .name(tip.clone())
         .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open));
     with_bot_context_menu(
-        grid.mount(crate::interaction::tooltip(control, tip)),
+        mount(crate::interaction::tooltip(control, tip)),
         bot,
         modal_open,
     )
@@ -373,16 +444,10 @@ pub(super) fn section(
         })
         .collect();
 
-    let unpinned_count = bots.iter().filter(|bot| !bot.pinned).count();
-    let unpinned_attention = bots
-        .iter()
-        .filter(|bot| !bot.pinned && bot.needs_attention())
-        .count();
-    let total_attention = automation_attention.max(
-        bots.iter()
-            .filter(|bot| bot.warning.is_some() || bot.attention)
-            .count(),
-    );
+    let unpinned = || bots.iter().filter(|bot| !bot.pinned);
+    let unpinned_count = unpinned().count();
+    let unpinned_news = most_pressing(unpinned());
+    let only_noticed = told_by_no_row(bots, automation_attention);
 
     // When filtering by Attention or searching with no matching bots, don't
     // occupy empty space above Projects.
@@ -396,24 +461,19 @@ pub(super) fn section(
             cells.push(bot_row(bot, "", true, modal_open));
         }
         if !attention_mode {
-            let label = if total_attention > 0 {
-                bots_heading_label(total_attention)
+            // The cells above say what the pinned ones need.
+            let attention = marked(unpinned()) + only_noticed;
+            let label = if attention > 0 {
+                bots_heading_label(attention)
             } else if unpinned_count > 0 {
                 format!("All bots ({unpinned_count} more)")
             } else {
                 "Bots".to_owned()
             };
-            let badges = if total_attention > 0 || unpinned_attention > 0 {
-                rail::Badges {
-                    news: Some(if unpinned_attention > 0 {
-                        rail::News::Warning
-                    } else {
-                        rail::News::Unread
-                    }),
-                    activity: None,
-                }
-            } else {
-                rail::Badges::default()
+            let badges = rail::Badges {
+                news: unpinned_news
+                    .or_else(|| heading_news(bots, &[], false, automation_attention)),
+                activity: None,
             };
             let grid = RowGrid::child(true);
             let more = grid
@@ -436,16 +496,11 @@ pub(super) fn section(
     }
 
     let collapsed = nav.bots_collapsed && !attention_mode && !searching;
-    let heading_name = bots_heading_label(total_attention);
+    let heading_name = bots_heading_label(marked(bots.iter()) + only_noticed);
     let mut heading_parts: Vec<Element<'static, SidebarAction>> =
         vec![design::heading("Bots").into()];
-    if total_attention > 0 {
-        heading_parts.push(crate::ui_controls::decorative(
-            crate::ui_controls::count_badge(
-                total_attention.to_string(),
-                crate::ui_controls::CountTone::Warning,
-            ),
-        ));
+    if let Some(news) = heading_news(bots, &listed, collapsed, automation_attention) {
+        heading_parts.push(crate::ui_controls::decorative(news_mark(news)));
     } else if collapsed && !listed.is_empty() {
         heading_parts.push(crate::ui_controls::decorative(
             crate::ui_controls::count_badge(listed.len().to_string(), Default::default()),
@@ -503,7 +558,7 @@ pub(super) fn section(
 
     let highlight_query = if searching { nav.query.as_str() } else { "" };
     if !collapsed {
-        let scrolls = listed.len() > 6;
+        let scrolls = listed.len() > LISTED_AT_ONCE;
         let rows = listed
             .into_iter()
             .map(|bot| (bot.id, bot_row(bot, highlight_query, false, modal_open)))
@@ -534,17 +589,6 @@ pub(super) fn section(
                 "All bots".to_owned()
             };
             let grid = RowGrid::child(false);
-            let status: Option<Element<'static, SidebarAction>> =
-                (unpinned_attention > 0).then(|| {
-                    widget::icon(Icon::Warning.handle())
-                        .size(design::ROW_ICON_SIZE)
-                        .class(theme::Svg::custom(|theme| {
-                            cosmic::iced::widget::svg::Style {
-                                color: Some(design::warning_color(theme)),
-                            }
-                        }))
-                        .into()
-                });
             let content = grid
                 .content(
                     Icon::More
@@ -561,7 +605,7 @@ pub(super) fn section(
                             .class(theme::Text::Custom(design::muted_text))
                             .into(),
                     ),
-                    status,
+                    unpinned_news.map(news_mark),
                 )
                 .push(
                     widget::container(
@@ -578,12 +622,20 @@ pub(super) fn section(
                     .center_x(Length::Fixed(ROW_ICON_WIDTH))
                     .center_y(Length::Fill),
                 );
+            let look = need_a_look(marked(unpinned()));
+            let name = match &look {
+                Some(look) => format!("{label_text}, {look}, switch sidebar to Bots"),
+                None => format!("{label_text}, switch sidebar to Bots"),
+            };
             let more = grid
                 .control(content, false)
                 .id(bots_more_focus_id())
-                .name(format!("{label_text}, switch sidebar to Bots"))
+                .name(name)
                 .on_press_maybe(gated(SidebarAction::EnterBotMode, modal_open));
-            col = col.push(grid.mount(more));
+            col = col.push(grid.mount(match look {
+                Some(look) => crate::interaction::tooltip(more, look),
+                None => more.into(),
+            }));
         }
     }
 
@@ -815,6 +867,7 @@ fn page_row(
         BotsPage::Commands => list.command_requests,
         BotsPage::History => 0,
     };
+    let asks = (waiting > 0).then_some(AttentionState::Approval);
     let name = if waiting > 0 {
         format!("{label}, {waiting} waiting for approval")
     } else {
@@ -825,7 +878,7 @@ fn page_row(
     let grid = RowGrid::child(compact);
     if compact {
         let badges = rail::Badges {
-            news: (waiting > 0).then_some(rail::News::Unread),
+            news: asks.map(rail::News::Agent),
             activity: None,
         };
         let glyph = icon.handle().icon().size(rail::CHILD_GLYPH);
@@ -836,23 +889,21 @@ fn page_row(
             .on_press_maybe(press);
         return grid.mount(crate::interaction::tooltip(control, name));
     }
-    let count = (waiting > 0).then(|| {
-        crate::ui_controls::decorative(crate::ui_controls::count_badge(
-            waiting.to_string(),
-            crate::ui_controls::CountTone::Warning,
-        ))
-    });
     let content = grid.content(
         icon.handle().icon().size(CHILD_ROW_ICON_SIZE),
         Some(design::body(label).into()),
-        count,
+        asks.map(|state| attention_mark(state, design::ROW_ICON_SIZE)),
     );
-    grid.mount(
-        grid.control(content, selected)
-            .id(stable_id(id))
-            .name(name)
-            .on_press_maybe(press),
-    )
+    let control = grid
+        .control(content, selected)
+        .id(stable_id(id))
+        .name(name.clone())
+        .on_press_maybe(press);
+    grid.mount(if asks.is_some() {
+        crate::interaction::tooltip(control, name)
+    } else {
+        control.into()
+    })
 }
 
 /// Why the list couldn't be read, with a way to read it again.

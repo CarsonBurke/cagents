@@ -2311,10 +2311,6 @@ pub struct State {
     turned_off: BTreeSet<Provider>,
     /// The main checkouts that their project's key doesn't name, by that key.
     main_checkouts: HashMap<std::path::PathBuf, std::path::PathBuf>,
-    /// The automations the system paused that the user hasn't looked at
-    /// since. Their rows in the sidebar carry the unread mark until one is
-    /// opened.
-    unseen_pauses: BTreeSet<Uuid>,
     /// The automation the user last opened, until the
     /// application takes it; see [`State::take_opened`].
     opened: Option<Uuid>,
@@ -2652,9 +2648,6 @@ impl State {
     /// everything it asked for.
     pub fn summaries(&self) -> &[Summary] {
         &self.rows
-    }
-    pub fn unseen_pauses(&self) -> &BTreeSet<Uuid> {
-        &self.unseen_pauses
     }
     pub fn selected_automation(&self) -> Option<&Automation> {
         self.selected.as_ref()
@@ -4037,13 +4030,6 @@ impl State {
     /// Shows what agents asked for, for [`Action::SelectProposal`].
     pub fn set_proposals(&mut self, proposals: &[crate::automations::ProposalSummary]) {
         self.proposals = proposals.to_vec();
-    }
-
-    /// The automations the system paused until the user acts, whose pause
-    /// nobody has looked at yet: each is marked in the sidebar until it is
-    /// opened.
-    pub fn set_unseen_pauses(&mut self, automations: BTreeSet<Uuid>) {
-        self.unseen_pauses = automations;
     }
 
     /// The automation the user opened since the last call, if any: one they

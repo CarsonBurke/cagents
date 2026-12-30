@@ -3903,7 +3903,6 @@ impl State {
         if let Some(viewer) = &self.cached_viewer {
             rows.push(
                 design::caption(format!("Cached for {viewer} · read only"))
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
                     .wrapping(iced::widget::text::Wrapping::Word)
                     .into(),
             );
@@ -5477,14 +5476,14 @@ fn browser_row<'a>(
     if let Some(review) = review
         && (requested.is_none() || review != crate::work::Review::Required)
     {
-        let tone: FactTone = match review {
-            crate::work::Review::Approved => design::success_text,
-            crate::work::Review::ChangesRequested => design::destructive_text,
-            crate::work::Review::Required => design::warning_text,
+        let tone: Option<FactTone> = match review {
+            crate::work::Review::Approved => Some(design::success_text),
+            crate::work::Review::ChangesRequested => Some(design::destructive_text),
+            crate::work::Review::Required => None,
         };
         facts.push((
             Cow::Borrowed(crate::ui_controls::review_label(review)),
-            Some(tone),
+            tone,
         ));
     }
     let checks: Option<(&'static str, Option<FactTone>)> = match checks {

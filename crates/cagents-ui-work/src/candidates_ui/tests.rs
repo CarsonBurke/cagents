@@ -5584,6 +5584,70 @@ fn a_row_says_that_commits_of_its_pull_request_were_not_pushed() {
     assert!(!name(&item).contains(said));
 }
 
+/// An agent at work may yet push its commits, as may one that goes on once there
+/// is usage again. Left behind, they are the person's to push, or merging leaves
+/// them out.
+#[test]
+fn commits_not_pushed_are_yellow_once_they_are_left_for_the_person() {
+    use crate::agent::standing::Standing as Doing;
+
+    let theme = cosmic::Theme::dark();
+    let yellow = design::warning_text(&theme).color;
+    let quiet = design::muted_text(&theme).color;
+    let claude = |state, standing| work::Session {
+        state,
+        standing,
+        ..agent(2, Some(Provider::Claude), None)
+    };
+    let mut terminal = claude(ActivityState::Working, None);
+    terminal.provider = None;
+    let limited = claude(ActivityState::Idle, Some(Doing::Limited));
+    for (there, draft, look) in [
+        (None, false, yellow),
+        // It isn't about to be merged.
+        (None, true, quiet),
+        (Some(claude(ActivityState::Idle, None)), false, yellow),
+        (Some(claude(ActivityState::Working, None)), false, quiet),
+        (Some(limited), false, quiet),
+        // Nobody knows what a terminal without an agent will do.
+        (Some(terminal), false, yellow),
+    ] {
+        let mut item = branch("atlas", "a", "wip", 1);
+        item.summary = Some("Labels stay upright.".to_owned());
+        item.pull_request = Some(work::PullRequest {
+            draft,
+            ..pull_request(48, "Keep labels upright")
+        });
+        item.head_comparison = Some(work::HeadComparison {
+            unpushed: Some(true),
+            unpulled: None,
+        });
+        item.sessions = there.iter().cloned().collect();
+        let mut state = viewing(board(&["atlas"], vec![item]), Vec::new());
+        // The row says beside the commits that an agent is out of usage.
+        let limited = there.as_ref().filter(|there| there.standing.is_some());
+        let out_of_usage = Halt::OutOfUsage("Out of usage until 17:00".into());
+        state.set_halts(
+            limited
+                .map(|there| (there.id, out_of_usage))
+                .into_iter()
+                .collect(),
+        );
+        let view = list::View {
+            state: &state,
+            work: &work_ui::State::default(),
+            folders: Folders::default(),
+            modal_open: false,
+            daemon_health: &crate::daemon_health::State::Responsive,
+        };
+        let calendar = crate::ui_controls::Calendar::at_unix_ms(NOW);
+        let said = view.hindered(&state.rows[0], &calendar, &theme);
+        let unpushed = "Has commits that aren’t pushed".to_owned();
+        let expected = look.map(|color| (unpushed, color));
+        assert_eq!(said, expected, "{there:?}, draft: {draft}");
+    }
+}
+
 /// Why the queue couldn't be changed is said on the page that asked, or by
 /// the window once that page is gone.
 #[test]

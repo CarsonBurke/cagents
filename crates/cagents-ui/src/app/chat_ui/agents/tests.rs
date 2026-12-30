@@ -649,7 +649,7 @@ fn a_held_row_keeps_its_side_of_the_fold() {
 // The section's badge, rows and controls.
 
 #[test]
-fn the_badge_counts_live_work_in_the_attention_tone_when_one_needs_the_reader() {
+fn the_badge_counts_live_work_and_says_when_one_needs_the_reader() {
     let count = |children| runtime_with(children).0.agents_count();
     assert_eq!(count(vec![]), None);
     assert_eq!(count(vec![child("done", Succeeded, false)]), None);
@@ -659,15 +659,15 @@ fn the_badge_counts_live_work_in_the_attention_tone_when_one_needs_the_reader() 
             child("b", Waiting, false),
             child("c", Succeeded, false),
         ]),
-        Some((2, false, "2 subagents running".to_owned()))
+        Some((2, "2 subagents running".to_owned()))
     );
     assert_eq!(
         count(vec![child("a", Running, false), child("b", Running, true)]),
-        Some((2, true, "2 subagents running, 1 needs attention".to_owned()))
+        Some((2, "2 subagents running, 1 needs attention".to_owned()))
     );
     assert_eq!(
         count(vec![child("a", Failed, false)]),
-        Some((1, true, "1 subagent needs attention".to_owned()))
+        Some((1, "1 subagent needs attention".to_owned()))
     );
 }
 
@@ -983,7 +983,7 @@ fn the_section_sorts_once_for_each_publication_not_each_frame() {
     assert_eq!(builds(&runtime), 2);
     runtime.agents_hold = None;
     assert_eq!(
-        runtime.agents_count().map(|(live, ..)| live),
+        runtime.agents_count().map(|(live, _)| live),
         Some(68),
         "the count follows the publication"
     );
@@ -1142,7 +1142,7 @@ fn started_agents_join_the_groups_and_open_their_own_panes() {
     assert_eq!(names, ["Asker", "Builder", "sub", "Done"]);
     assert_eq!(
         runtime.agents_count(),
-        Some((3, true, "3 agents running, 1 needs attention".to_owned()))
+        Some((3, "3 agents running, 1 needs attention".to_owned()))
     );
     let rows = row_names(&runtime);
     let builder = &runtime.activity.children[0];
@@ -1586,7 +1586,7 @@ fn a_new_listing_of_started_agents_is_read_once() {
     assert_eq!(builds(&runtime), before + 1);
     assert_eq!(
         runtime.agents_count(),
-        Some((1, true, "1 agent running, 1 needs attention".to_owned()))
+        Some((1, "1 agent running, 1 needs attention".to_owned()))
     );
 }
 

@@ -277,6 +277,41 @@ fn opening_a_paused_automation_acknowledges_its_pauses() {
     no_ack(&app, notice(1).id);
 }
 
+/// A notice marks its automation's row in the sidebar as soon as it comes, and
+/// until the automation is opened, without the list being read again. The row
+/// says what the newest one says.
+#[test]
+fn a_notice_marks_its_automations_row_until_it_is_opened() {
+    use crate::automation_ui::{Action as Page, test_support};
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.update_notifications(Action::HostBound(proof("automation-row").into())));
+    drop(app.update_notifications(Action::AutomationsChanged));
+    drop(app.update_automation_ui(Page::Tick));
+    let (sequence, _) = test_support::nothing(&app.automation_ui).expect("the list is read");
+    let mut row = test_support::automation().summary(None);
+    row.id = automation(0);
+    drop(app.update_automation_ui(Page::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(crate::automations::Response::Listed(vec![row]))),
+    }));
+    let says = |app: &Cagents| app.sidebar_model.bots[0].notice.clone();
+    assert_eq!(says(&app), None);
+
+    let mut missed = notice(2);
+    missed.event.target = notice(0).event.target;
+    missed.event.evidence.kind = crate::notifications::Kind::Failed;
+    drop(app.update_notifications(Action::Snapshot(Snapshot {
+        notices: vec![missed, notice(0), notice(1)],
+        diagnostic: None,
+    })));
+    assert_eq!(says(&app).as_deref(), Some("Scheduled run skipped"));
+
+    drop(app.update_automation_ui(Page::Select(automation(0))));
+    assert!(says(&app).is_some(), "it may yet fail to open");
+    show_automation(&mut app, automation(0));
+    assert_eq!(says(&app), None);
+}
+
 /// The pane goes on showing an automation in the window's next process, once
 /// it is in view. Nobody need be at the window then, so its pauses stay
 /// unseen.
