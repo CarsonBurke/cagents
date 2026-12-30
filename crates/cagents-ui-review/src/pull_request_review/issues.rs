@@ -3,10 +3,10 @@
 
 use super::{
     activity::{
-        Row, conversation_row, counted, label_views, listed, quiet_caption, read_texts, rows,
-        someone, tinted, when,
+        GUTTER, Row, conversation_row, counted, label_views, listed, names, quiet_caption,
+        read_texts, rows, someone, tinted,
     },
-    discussion_ui::{COMMENT_BOX_HEIGHT, SEND_KEYS, is_blank, sends},
+    discussion_ui::{SEND_KEYS, is_blank, sends},
     *,
 };
 use crate::{
@@ -1132,33 +1132,46 @@ impl State {
         .view((!modal_open).then_some(super::Action::Issues(Action::Open(issue.number))))
     }
 
-    /// What names the open issue over its page, with what leaves it where
-    /// `alone` says that the list isn't beside it.
-    pub fn issue_header(
-        &self,
-        alone: bool,
+    /// What stands over the open issue.
+    fn issue_header<'a>(
+        &'a self,
+        open: &'a OpenIssue,
+        width: f32,
         modal_open: bool,
-    ) -> Option<Element<'_, super::Action>> {
-        let open = self.issues.open.as_ref().filter(|_| self.shows_issues())?;
+    ) -> Element<'a, super::Action> {
         let back = match open.came_from {
-            Some(number) => Some(format!("Back to pull request #{number}")),
-            None => alone.then(|| "Back to issues".to_owned()),
+            Some(number) => format!("Back to pull request #{number}"),
+            None => "Back to issues".to_owned(),
         };
-        Some(
-            widget::row::with_capacity(3)
-                .push_maybe(back.map(|back| {
-                    icon_button(Icon::ChevronLeft, back).on_press_maybe(
-                        (!modal_open).then_some(super::Action::Issues(Action::Leave)),
-                    )
-                }))
-                .push(design::heading(format!("Issue #{}", open.number)).width(Length::Fill))
-                .push(icon_button(Icon::PopOut, "Open on GitHub").on_press_maybe(
-                    (!modal_open).then_some(super::Action::Issues(Action::OnGitHub)),
-                ))
-                .spacing(space::XS)
-                .align_y(Alignment::Center)
+        let detail = open.detail.as_ref();
+        let mut said = format!("#{}", open.number);
+        if let Some(detail) = detail {
+            said.push_str(&format!(" · {}", someone(detail.issue.author.as_ref())));
+            if let Ok(opened) = detail.opened_at.parse() {
+                let calendar = crate::ui_controls::Calendar::now();
+                said.push_str(&format!(" · {}", calendar.recent(opened).text));
+            }
+        }
+        page_header::Masthead {
+            back: icon_button(Icon::ChevronLeft, back)
+                .on_press_maybe((!modal_open).then_some(super::Action::Issues(Action::Leave)))
                 .into(),
-        )
+            title: detail.map_or_else(
+                || Cow::Owned(format!("Issue #{}", open.number)),
+                |detail| Cow::Borrowed(detail.issue.title.as_str()),
+            ),
+            state: detail.map(|detail| {
+                let state = ReferenceState::Issue(detail.issue.state);
+                (state.label(), design::Tone::Themed(state.tone()))
+            }),
+            said,
+            actions: icon_button(Icon::PopOut, "Open on GitHub")
+                .on_press_maybe((!modal_open).then_some(super::Action::Issues(Action::OnGitHub)))
+                .into(),
+            notes: Vec::new(),
+            tabs: None,
+        }
+        .view(width)
     }
 
     /// The open issue on a page `width` wide, with the box to answer it in at
@@ -1189,79 +1202,69 @@ impl State {
                     .into()
             });
             return Some(
-                widget::container(said)
+                widget::column::with_capacity(3)
+                    .push(self.issue_header(open, width, modal_open))
+                    .push(design::horizontal_rule())
+                    .push(said)
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
             );
         };
-        let inner = width - 2.0 * space::XS;
-        let state = ReferenceState::Issue(detail.issue.state);
-        let status = widget::row::with_capacity(2)
-            .push(tinted(
-                state.icon(),
-                design::COMPACT_ICON_SIZE,
-                state.tone(),
-            ))
-            .push(design::caption(state.label()).font(design::heading_font()))
-            .spacing(space::XS)
-            .align_y(Alignment::Center);
-        let opened = widget::row::with_capacity(2)
-            .push(quiet_caption(someone(detail.issue.author.as_ref())))
-            .push_maybe(
-                when(detail.opened_at.parse().ok())
-                    .map(|at| widget::row::with_children(vec![quiet_caption("· "), at])),
-            )
-            .spacing(space::XS)
-            .align_y(Alignment::Center);
-        let mut facts: Vec<Element<'_, super::Action>> = vec![status.into(), opened.into()];
-        facts.extend(label_views(&detail.labels));
-        if !detail.assignees.is_empty() {
-            let names: Vec<&str> = detail.assignees.iter().map(String::as_str).collect();
-            facts.push(quiet_caption(format!("Assigned to {}", listed(&names))));
-        }
-        if let Some(milestone) = &detail.milestone {
-            facts.push(quiet_caption(format!("Milestone {milestone}")));
-        }
-        let head = widget::column::with_capacity(2)
-            .push(
-                design::title(detail.issue.title.as_str())
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-            )
-            .push(
-                widget::row::with_children(facts)
-                    .spacing(space::M)
-                    .align_y(Alignment::Center)
-                    .wrap(),
-            )
-            .spacing(space::S)
-            .padding([0.0, space::S]);
-        let body: Element<'_, super::Action> = if detail.body.trim().is_empty() {
-            widget::container(quiet_caption("No description"))
+        let details = page_header::details(vec![
+            ("Assignees", names(&detail.assignees)),
+            ("Labels", label_views(&detail.labels).collect()),
+            ("Milestone", names(detail.milestone.as_slice())),
+        ]);
+        let page = page_header::with_details(width, details, |width, beside| {
+            let mut facts: Vec<Element<'_, super::Action>> = Vec::new();
+            if !beside {
+                facts.extend(label_views(&detail.labels));
+                if !detail.assignees.is_empty() {
+                    let names: Vec<&str> = detail.assignees.iter().map(String::as_str).collect();
+                    facts.push(quiet_caption(format!("Assigned to {}", listed(&names))));
+                }
+                if let Some(milestone) = &detail.milestone {
+                    facts.push(quiet_caption(format!("Milestone {milestone}")));
+                }
+            }
+            let facts = (!facts.is_empty()).then(|| {
+                widget::container(
+                    widget::row::with_children(facts)
+                        .spacing(space::M)
+                        .align_y(Alignment::Center)
+                        .wrap(),
+                )
                 .padding([0.0, space::S])
-                .into()
-        } else {
-            open.body
-                .view(inner)
-                .map(|action| super::Action::Issues(Action::Body(action)))
-        };
-        let mut said = widget::column::with_capacity(1 + open.rows.len()).spacing(space::S);
-        if detail.earlier {
-            said = said.push(
-                crate::ui_controls::button::quiet("Earlier activity on GitHub")
-                    .on_press(super::Action::Issues(Action::OnGitHub)),
-            );
-        }
-        for row in &open.rows {
-            said = said.push(conversation_row(row, &open.texts, inner, text_action));
-        }
-        let page = widget::column::with_capacity(3)
-            .push(head)
-            .push(body)
-            .push(said)
-            .spacing(space::M)
-            .padding([space::M, space::XS])
-            .max_width(design::READABLE_MEASURE + 2.0 * space::S);
+            });
+            let body: Element<'_, super::Action> = if detail.body.trim().is_empty() {
+                widget::container(quiet_caption("No description"))
+                    .padding([0.0, space::S])
+                    .into()
+            } else {
+                open.body
+                    .view(width)
+                    .map(|action| super::Action::Issues(Action::Body(action)))
+            };
+            let mut said = widget::column::with_capacity(1 + open.rows.len()).spacing(space::M);
+            if detail.earlier {
+                said = said.push(
+                    crate::ui_controls::button::quiet("Earlier activity on GitHub")
+                        .on_press(super::Action::Issues(Action::OnGitHub)),
+                );
+            }
+            for row in &open.rows {
+                said = said.push(conversation_row(row, &open.texts, width, text_action));
+            }
+            let mut page = widget::column::with_capacity(4)
+                .push_maybe(facts)
+                .push(body)
+                .spacing(space::L);
+            if detail.earlier || !open.rows.is_empty() {
+                page = page.push(design::horizontal_rule()).push(said);
+            }
+            page.into()
+        });
         let page = crate::ui_controls::keyboard_scroll::keyboard_page(
             crate::interaction::overflow_fade_y(
                 widget::scrollable(
@@ -1279,7 +1282,9 @@ impl State {
             "Issue",
         );
         Some(
-            widget::column::with_capacity(4)
+            widget::column::with_capacity(6)
+                .push(self.issue_header(open, width, modal_open))
+                .push(design::horizontal_rule())
                 .push(page)
                 .push_maybe(error)
                 .push(design::horizontal_rule())
@@ -1312,7 +1317,7 @@ impl State {
         let mut editor = sends(
             field::editor(name, &open.comment)
                 .placeholder(placeholder)
-                .height(COMMENT_BOX_HEIGHT),
+                .height(discussion_ui::comment_box_height(&open.comment)),
             asks.clone(),
             open.comment.selection_span().selection.is_some(),
         );
@@ -1366,8 +1371,8 @@ impl State {
         }
         widget::container(answer.push(buttons))
             .width(Length::Fill)
-            .max_width(design::READABLE_MEASURE + 2.0 * space::S)
-            .padding([space::S, space::S + space::XS])
+            .max_width(design::READABLE_MEASURE + GUTTER + 2.0 * space::M)
+            .padding([space::S, space::M])
             .into()
     }
 

@@ -377,7 +377,6 @@ impl Cagents {
         };
         let reviewing = pane.review.is_open();
         let described = pane.review.shows_description();
-        let on_issue = pane.review.open_issue();
         let asked = matches!(
             &action,
             pull_request_review::Action::ShowDescription(_)
@@ -464,11 +463,11 @@ impl Cagents {
         });
         pane.attended |= attends && !refused;
         let observed_reads = pane.review.take_observed_reads();
-        // A panel opened to go from the description to a file, or back, has
-        // served its purpose where it leaves no room to read either.
+        // Files listed beside one have served their purpose once it is left,
+        // where they leave no room to read it.
         let chosen = narrow
-            && ((pane.review.is_open() && (asked || described != pane.review.shows_description()))
-                || (on_issue != pane.review.open_issue() && pane.review.open_issue().is_some()))
+            && pane.review.is_open()
+            && (asked || described != pane.review.shows_description())
             && pane.file_panel_collapsed == Some(false);
         // Hiding a review's files says nothing of the pull requests the panel
         // goes back to when that review closes.
@@ -2000,26 +1999,23 @@ mod tests {
                 let action = Action::SelectFile(RepoPath::parse(file).unwrap());
                 drop(app.update(Message::PullRequestReview { card, action }));
             };
-            assert_eq!(shown(&app), !folds, "the description has the room");
+            assert!(!shown(&app), "the conversation has the whole card");
             let show = Message::ReviewFilePanelToggle {
                 card,
                 collapsed: false,
             };
-            drop(app.update(show.clone()));
-            assert!(shown(&app));
             choose(&mut app, "a.rs");
-            assert_eq!(shown(&app), !folds, "the file has it now");
+            assert_eq!(shown(&app), !folds, "the file has the room");
 
             // Beside a diff they were asked for on purpose.
             drop(app.update(show.clone()));
             choose(&mut app, "b.rs");
             assert!(shown(&app));
-            for _ in ["from a file", "from the description"] {
-                drop(app.update(show.clone()));
-                let action = Action::ShowDescription(7);
-                drop(app.update(Message::PullRequestReview { card, action }));
-                assert_eq!(shown(&app), !folds, "the description has it again");
-            }
+            let action = Action::ShowDescription(7);
+            drop(app.update(Message::PullRequestReview { card, action }));
+            assert!(!shown(&app), "the conversation has it again");
+            choose(&mut app, "a.rs");
+            assert_eq!(shown(&app), !folds, "as before they were asked for");
         }
     }
 

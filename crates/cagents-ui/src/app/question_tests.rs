@@ -1174,32 +1174,6 @@ fn an_existing_checkout_offer_leaves_a_control_the_person_moved_to() {
     );
 }
 
-/// The review popover hangs from the side panel's header, so Escape leaves
-/// it, and any question it asks, alone while the panel is hidden.
-#[test]
-fn escape_leaves_a_review_popover_hidden_with_its_panel() {
-    let Opened { mut app, _keep, .. } = open(Question::SubmitReview);
-    let card = app.workspace.focused().expect("the pull request pane");
-    let collapse = |app: &mut Cagents, collapsed| {
-        let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
-            panic!("a pull request pane");
-        };
-        pane.file_panel_collapsed = Some(collapsed);
-    };
-    collapse(&mut app, true);
-    let task = app.update(escape());
-    deliver(&mut app, task);
-    collapse(&mut app, false);
-    let Some((_, CardRuntime::PullRequests(pane))) = focused_card(&app) else {
-        panic!("a pull request pane");
-    };
-    assert_eq!(
-        pane.review.review_question(),
-        Some(Question::SubmitReview),
-        "the question is still asked when the panel shows again"
-    );
-}
-
 /// Answering the existing-checkout offer keeps the keyboard on the control
 /// that answered, which goes on to report the reconciliation, rather than
 /// dropping it as the question becomes its outcome.

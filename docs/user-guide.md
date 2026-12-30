@@ -688,9 +688,8 @@ Your own open pull requests are in [Candidates](#candidates). For all of a
 GitHub project's, including those with no local worktree, choose **Pull
 requests** in the project's menu in the sidebar, which says how many wait for
 your review, or **Pull requests in** the project in the command palette. The
-**pull request pane** shows open pull requests on the left, and the selected
-one's changed files with their GitHub **viewed** marks under a header that shows
-progress and links to GitHub. To open one that has merged or closed, search for
+**pull request pane** lists the open ones, and the one you choose takes the
+pane's whole width, with a button back to the list. To open one that has merged or closed, search for
 its number, such as `#123`, and choose **Open #123**. **Alt+PageDown** and
 **Alt+PageUp** open the next and the previous one in the list, as it is
 filtered, from anywhere in the pane. Going back to the list returns to the row
@@ -707,29 +706,32 @@ beneath the issue's address, for you to send. A link to an issue of a project yo
 too, such as one a pull request closes. A comment you haven't posted is kept
 until you close cagents.
 
-A pull request opens on its description. Its start is shown whole, and so are the
+A pull request's title, state and branches stay at the top, with **Merge** and
+**Review**, over three tabs: **Conversation**, **Checks** and **Files**.
+
+It opens on **Conversation**: its description, then the comments, reviews and
+commits, oldest first. Beside them, where the pane is wide enough, are its
+reviewers, who it is assigned to, its labels and the issues it closes. The
+description's start is shown whole, and so are the
 section that says what changes, under a heading such as **What changes** or
 **Summary**, and any of a few lines of text. A longer one is a single line, the
 heading and the first sentence, which opens in place when you press it. **Expand
-all sections**, above the description or, with the files hidden, in the **…**
-menu, opens them all, and descriptions you read later start the way you left it. Choosing a
-file shows its diff instead; **Description**, above the files, leads back.
-Pictures are links, and a description with parts written in HTML, which aren't
+all sections** opens them all, and descriptions you read later start the way you
+left it. Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
 
-Above the description are its labels, who it is assigned to, whose review it
-waits for and the issues it closes besides those the description names.
-**Checks**, above the files, says how many are failing or running, and lists them
-all, those first, with how long each took. Press one to open it on GitHub. A
-GitHub Actions check that failed opens in place instead, with the part of its log
-that says why; when it is the only one, it is open already. **Re-run failed jobs**,
-above them, has GitHub try them again, and **Ask an agent**, beneath them, takes
-along what failed, with the logs that are open. **Conversation** holds the comments,
-reviews and commits, oldest first, and opens at the latest; a comment you post
-leads there. With the files hidden, the three are tabs. Comments on lines of the
-code are beside those lines, in each file's diff.
+**Checks** says how many are failing or running, and lists them all, those first,
+with how long each took. Press one to open it on GitHub. A GitHub Actions check
+that failed opens in place instead, with the part of its log that says why; when
+it is the only one, it is open already. **Re-run failed jobs** has GitHub try
+them again, and **Ask an agent** takes along what failed, with the logs that are
+open.
 
-The box beneath takes a comment, or what an agent should do. Once
+**Files** goes to the first change you haven't viewed, with the changed files and
+their GitHub **viewed** marks beside it. Comments on lines of the code are beside
+those lines, in each file's diff.
+
+The box beneath the conversation takes a comment, or what an agent should do. Once
 the pull request has loaded, typing while the pane is focused goes into it, so
 nothing needs pressing first. **Ask an
 agent**, or `Ctrl+Enter` (`Cmd+Enter` on macOS), puts the text in a chat, where you send it, and
@@ -788,10 +790,6 @@ or submit a review until GitHub answers again.
 - Settings → Browser & links → **Open pull requests in** switches rows, links to
   issues and that menu back to plain links.
 
-The header names the pull request and holds its whole-PR controls; the title,
-author, and branches read in full beneath it, with the viewed progress beside
-the review control.
-
 ### Comment, approve or request changes
 
 Comment where the feedback belongs:
@@ -803,7 +801,7 @@ Comment where the feedback belongs:
   which the Menu key or **Shift+F10** opens.
 - **A file:** use the comment button in the file toolbar. The discussion opens
   above the file's first diff row.
-- **The pull request:** open **Review** under the title and write a comment
+- **The pull request:** open **Review** beside the title and write a comment
   there.
 
 **Comment** posts a line or file comment to GitHub at once, and so does

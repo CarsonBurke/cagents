@@ -687,7 +687,7 @@ mod tests {
         with_checks(&mut state, vec![check(8, "FAILURE"), check(9, "FAILURE")]);
         show(&mut state, Page::Checks);
         assert!(state.activity.logs.is_empty(), "neither is chosen for them");
-        show(&mut state, Page::Description);
+        show(&mut state, Page::Conversation);
         with_checks(
             &mut state,
             vec![check(8, "FAILURE"), check(9, "IN_PROGRESS")],
@@ -696,7 +696,7 @@ mod tests {
         show(&mut state, Page::Checks);
         assert!(state.activity.logs[&8].open);
         act(&mut state, Action::ShowLog(8));
-        show(&mut state, Page::Description);
+        show(&mut state, Page::Conversation);
         show(&mut state, Page::Checks);
         assert!(!state.activity.logs[&8].open);
     }

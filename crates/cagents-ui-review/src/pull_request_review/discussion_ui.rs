@@ -1822,7 +1822,10 @@ impl State {
                 if let Some(target) = &self.target
                     && let Some(standing) = self.failed_checks()
                 {
-                    let quote = quotation::failed_checks(standing, target);
+                    // Why they failed, where the page shows it.
+                    let quote = self
+                        .failure_shown()
+                        .unwrap_or_else(|| quotation::failed_checks(standing, target));
                     self.effects.push(Effect::AskAbout(quote));
                 }
             }
@@ -2539,17 +2542,13 @@ impl State {
             &self.discussion.comment
         };
         let selected = content.selection_span().selection.is_some();
-        let about_failure = self.shows_failure();
         let editor = crate::ui_controls::field::editor("Comment", content)
             .id(id)
             .placeholder(match answering.list {
                 Some(_) => "Say what its agent should change, or press Enter to go on",
-                None if about_failure => {
-                    "Write a comment, or what an agent should do about the failure"
-                }
                 None => "Write a comment, or what an agent should do",
             })
-            .height(COMMENT_BOX_HEIGHT);
+            .height(comment_box_height(content));
         let editor: Element<'_, Action> = match answering.list {
             // Nothing in going through a list waits for the pull request to
             // load: neither its keys nor what is typed.
@@ -2602,12 +2601,8 @@ impl State {
                 crate::ui_controls::button::secondary("Ask an agent")
                     .instead("Opening…", self.discussion.asking)
                     .on_press_maybe(ask),
-                crate::interaction::RichTip::new(if about_failure {
-                    "Puts this and what failed in a chat, where you send it"
-                } else {
-                    "Puts this in a chat, where you send it"
-                })
-                .shortcut(SEND_KEYS),
+                crate::interaction::RichTip::new("Puts this in a chat, where you send it")
+                    .shortcut(SEND_KEYS),
             );
             popup_actions(ask, post)
         };
@@ -3709,7 +3704,17 @@ pub(crate) const READ_ONLY_UNTIL_ANSWERED: &str = "Read only until GitHub answer
 const REVIEW_POPUP_OFFSET: f32 = 30.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;
 /// A few lines, for an answer in a sentence or two.
-pub(super) const COMMENT_BOX_HEIGHT: f32 = 72.0;
+const COMMENT_BOX_HEIGHT: f32 = 72.0;
+/// Empty, a comment box leaves the room to what it answers.
+const EMPTY_COMMENT_BOX_HEIGHT: f32 = 36.0;
+
+pub(super) fn comment_box_height(content: &text_editor::Content) -> f32 {
+    if is_blank(content) {
+        EMPTY_COMMENT_BOX_HEIGHT
+    } else {
+        COMMENT_BOX_HEIGHT
+    }
+}
 
 /// Why a comment can't be put on the latest changes.
 fn not_listed(path: &str) -> String {

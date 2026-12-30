@@ -10,7 +10,9 @@ use crate::{
         ReviewerAnswer, merging::Against,
     },
     github_markdown::{self, Article},
-    ui_controls::{ChecksSummary, ReferenceKind, ReferenceState, list_row},
+    ui_controls::{
+        ChecksSummary, MONOGRAM, ReferenceKind, ReferenceState, badge, list_row, monogram,
+    },
     work::{CheckState, IssueState},
 };
 use jiff::Timestamp;
@@ -101,8 +103,8 @@ pub(super) enum Row {
         id: String,
         by: String,
         at: Option<Timestamp>,
-        /// What the review answered.
-        answer: Option<&'static str>,
+        /// What the review answered, unless it is a plain comment.
+        answer: Option<Answer>,
         url: Option<Url>,
     },
     /// Anything else, in a line.
@@ -127,13 +129,48 @@ pub(super) fn counted(count: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// What a review answered, as a verb.
-fn answered(state: &str) -> &'static str {
-    match state {
-        "APPROVED" => "approved",
-        "CHANGES_REQUESTED" => "asked for changes",
-        "DISMISSED" => "gave a review since dismissed",
-        _ => "reviewed",
+/// The space beside what was said, where the face of who said it is.
+pub(super) const GUTTER: f32 = MONOGRAM + space::S;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Answer {
+    Approved,
+    Changes,
+    Dismissed,
+    Commented,
+}
+
+impl Answer {
+    fn of(state: &str) -> Self {
+        match state {
+            "APPROVED" => Self::Approved,
+            "CHANGES_REQUESTED" => Self::Changes,
+            "DISMISSED" => Self::Dismissed,
+            _ => Self::Commented,
+        }
+    }
+
+    /// As a verb.
+    const fn did(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Changes => "asked for changes",
+            Self::Dismissed => "gave a review since dismissed",
+            Self::Commented => "reviewed",
+        }
+    }
+
+    /// Beside who gave it. Only one that still counts has a colour.
+    fn view<'a>(self) -> Element<'a, super::Action> {
+        match self {
+            Self::Approved => badge("Approved", design::Tone::Themed(design::success_color)),
+            Self::Changes => badge(
+                "Asked for changes",
+                design::Tone::Themed(design::warning_color),
+            ),
+            Self::Dismissed => quiet_caption("review dismissed"),
+            Self::Commented => quiet_caption("reviewed"),
+        }
     }
 }
 
@@ -181,7 +218,7 @@ pub(super) fn rows(entries: &[ActivityEntry], of: ReferenceKind) -> Vec<Row> {
                     id: id.clone(),
                     by,
                     at,
-                    answer: Some(answered(&state.0)),
+                    answer: Some(Answer::of(&state.0)),
                     url: Url::parse(url).ok(),
                 });
                 continue;
@@ -213,9 +250,12 @@ pub(super) fn rows(entries: &[ActivityEntry], of: ReferenceKind) -> Vec<Row> {
                 };
                 let on_changes = counted(comments, "comment", "comments");
                 let did = match (state.0.as_str(), comments) {
-                    (state, 0) => answered(state).to_owned(),
+                    (state, 0) => Answer::of(state).did().to_owned(),
                     ("COMMENTED", _) => format!("left {on_changes} on the changes"),
-                    (state, _) => format!("{}, with {on_changes} on the changes", answered(state)),
+                    (state, _) => format!(
+                        "{}, with {on_changes} on the changes",
+                        Answer::of(state).did()
+                    ),
                 };
                 (icon, did)
             }
@@ -579,7 +619,8 @@ impl State {
     /// is read again.
     pub(super) fn follow_comment(&mut self) -> ActionTask {
         self.activity.follow = true;
-        self.show_page(Page::Conversation)
+        let page = self.show_page(Page::Conversation);
+        page.chain(self.show_latest())
     }
 
     pub(super) fn load_activity(&mut self) -> ActionTask {
@@ -815,17 +856,15 @@ impl State {
             .into()
     }
 
-    /// Every check, those most in need of attention first. The pull request may
-    /// be one of those `listed` to go through.
-    pub(super) fn checks_page(&self, listed: bool) -> Element<'_, super::Action> {
+    /// Every check, those most in need of attention first.
+    pub(super) fn checks_page(&self) -> Element<'_, super::Action> {
         let activity = &self.activity;
         let (Some(read), Some(summary)) = (&activity.read, &activity.summary) else {
             return self.unread(Icon::Check, "No checks");
         };
-        // The box beneath asks an agent, except while going through a list.
         let ask = self
             .failed_checks()
-            .filter(|_| listed && !self.no_check_fails())
+            .filter(|_| !self.no_check_fails())
             .map(|_| {
                 crate::interaction::tooltip(
                     crate::ui_controls::button::secondary("Ask an agent")
@@ -861,17 +900,16 @@ impl State {
                 .on_press(super::Action::OpenUrl(all)),
             );
         }
-        page.max_width(design::READABLE_MEASURE + 2.0 * space::S)
-            .into()
+        page.into()
     }
 
-    /// What was said and done, oldest first, on a page `width` wide.
-    pub(super) fn conversation_page(&self, width: f32) -> Element<'_, super::Action> {
+    /// What was said and done, oldest first, `width` wide.
+    pub(super) fn timeline(&self, width: f32) -> Element<'_, super::Action> {
         let activity = &self.activity;
         let Some(read) = activity.read.as_ref().filter(|_| !activity.rows.is_empty()) else {
             return self.unread(Icon::Comment, "No comments yet");
         };
-        let mut page = widget::column::with_capacity(activity.rows.len() + 1).spacing(space::S);
+        let mut page = widget::column::with_capacity(activity.rows.len() + 1).spacing(space::M);
         if read.earlier
             && let Some(target) = &self.target
         {
@@ -883,9 +921,66 @@ impl State {
         for row in &activity.rows {
             page = page.push(conversation_row(row, &activity.texts, width, text_action));
         }
-        page.max_width(design::READABLE_MEASURE + 2.0 * space::S)
-            .into()
+        page.into()
     }
+
+    /// Who is to look at it, and how it is filed, a group for each. While it
+    /// is read, an empty group keeps the page as wide as it will be.
+    pub(super) fn details(&self) -> Option<Element<'static, super::Action>> {
+        let Some(read) = self.activity.read.as_deref() else {
+            return (self.activity.failed.is_none()).then(|| widget::Space::new().into());
+        };
+        let reviewers = read.reviewers.iter().map(|reviewer| {
+            let (icon, tone, said): (_, fn(&cosmic::Theme) -> iced::Color, _) =
+                match reviewer.answer {
+                    ReviewerAnswer::Approved => {
+                        (Icon::ReviewApproved, design::success_color, "Approved")
+                    }
+                    ReviewerAnswer::ChangesRequested => (
+                        Icon::ReviewChanges,
+                        design::warning_color,
+                        "Asked for changes",
+                    ),
+                    ReviewerAnswer::Waiting => (
+                        Icon::ReviewRequired,
+                        design::muted_icon_color,
+                        "Hasn’t reviewed yet",
+                    ),
+                    _ => (Icon::Comment, design::muted_icon_color, "Reviewed"),
+                };
+            let name = reviewer.name.clone().unwrap_or_else(|| "A team".to_owned());
+            crate::interaction::tooltip(
+                widget::row::with_capacity(2)
+                    .push(tinted(icon, design::COMPACT_ICON_SIZE, tone))
+                    .push(crate::ui_controls::FadeText::caption(name).width(Length::Fill))
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
+                said,
+            )
+        });
+        page_header::details(vec![
+            ("Reviewers", reviewers.collect()),
+            ("Assignees", names(&read.assignees)),
+            ("Labels", label_views(&read.labels).collect()),
+            ("Milestone", names(read.milestone.as_slice())),
+            (
+                "Closes when merged",
+                read.closes.iter().map(closes_view).collect(),
+            ),
+        ])
+    }
+}
+
+/// `names`, a line each.
+pub(super) fn names(names: &[String]) -> Vec<Element<'static, super::Action>> {
+    names
+        .iter()
+        .map(|name| {
+            crate::ui_controls::FadeText::caption(name.clone())
+                .width(Length::Fill)
+                .into()
+        })
+        .collect()
 }
 
 /// `row`, with the text it says from `texts`, whose actions `did_in` carries.
@@ -914,12 +1009,12 @@ pub(super) fn conversation_row<'a>(
             let unseen =
                 unseen.map(|said| widget::container(quiet_caption(said)).padding([0.0, space::S]));
             let text = said.filter(|text| !text.is_blank()).map(|text| {
-                text.view(width - 2.0 * space::S)
+                text.view(width - GUTTER - 2.0 * space::XS)
                     .map(move |action| did_in(id.clone(), action))
             });
             let head = widget::row::with_capacity(4)
                 .push(design::heading(by.as_str()))
-                .push_maybe(answer.map(quiet_caption))
+                .push_maybe(answer.map(Answer::view))
                 .push(widget::Space::new().width(Length::Fill))
                 .push_maybe(when(*at).map(|at| {
                     match url {
@@ -936,7 +1031,7 @@ pub(super) fn conversation_row<'a>(
                 .spacing(space::S)
                 .align_y(Alignment::Center)
                 .padding([0.0, space::S]);
-            widget::container(
+            let card = widget::container(
                 widget::column::with_capacity(3)
                     .push(head)
                     .push_maybe(text)
@@ -944,14 +1039,18 @@ pub(super) fn conversation_row<'a>(
                     .spacing(space::XS)
                     .width(Length::Fill),
             )
-            .padding([space::S, 0.0])
+            .padding([space::S, space::XS])
             .width(Length::Fill)
             .class(design::surface(
                 Some(design::raised),
                 [design::RADIUS_M; 4],
                 false,
-            ))
-            .into()
+            ));
+            widget::row::with_capacity(2)
+                .push(widget::container(monogram(by)).padding(Padding::ZERO.top(space::XS)))
+                .push(card)
+                .spacing(space::S)
+                .into()
         }
         Row::Did {
             icon,
@@ -961,11 +1060,14 @@ pub(super) fn conversation_row<'a>(
             url,
         } => {
             let line = widget::row::with_capacity(3)
-                .push(tinted(
-                    *icon,
-                    design::COMPACT_ICON_SIZE,
-                    design::muted_icon_color,
-                ))
+                .push(
+                    widget::container(tinted(
+                        *icon,
+                        design::COMPACT_ICON_SIZE,
+                        design::muted_icon_color,
+                    ))
+                    .center_x(Length::Fixed(MONOGRAM)),
+                )
                 .push(
                     design::caption(format!("{by} {did}"))
                         .class(cosmic::theme::Text::Custom(design::muted_text))
@@ -979,12 +1081,12 @@ pub(super) fn conversation_row<'a>(
                 Some(url) => widget::button::custom(line)
                     .class(crate::sidebar::sidebar_button_style(false))
                     .name(format!("{by} {did}. Open on GitHub"))
-                    .padding([space::XXS, space::S])
+                    .padding(Padding::from([space::XXS, space::S + space::XS]).left(0.0))
                     .width(Length::Fill)
                     .on_press(super::Action::OpenUrl(url.clone()))
                     .into(),
                 None => widget::container(line)
-                    .padding([space::XXS, space::S])
+                    .padding(Padding::from([space::XXS, space::S + space::XS]).left(0.0))
                     .into(),
             }
         }
@@ -1149,7 +1251,9 @@ pub(super) mod tests {
         .into_iter()
         .map(|row| match row {
             Row::Did { by, did, .. } => format!("{by} {did}"),
-            Row::Said { by, answer, .. } => format!("{by}: {}", answer.unwrap_or_default()),
+            Row::Said { by, answer, .. } => {
+                format!("{by}: {}", answer.map_or("", Answer::did))
+            }
         })
         .collect::<Vec<_>>();
         assert_eq!(
@@ -1224,7 +1328,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_posted_comment_leads_to_the_conversation_and_another_pull_request_to_its_description() {
+    fn a_posted_comment_leads_to_the_conversation_as_does_another_pull_request() {
         let (state, _) = test_support::state();
         let mut state = state.with_descriptions(true);
         drop(state.update(super::super::Action::Open(test_support::target(1))));
@@ -1232,22 +1336,21 @@ pub(super) mod tests {
             entries: vec![did("ann", commit())],
             ..nothing_said()
         });
-        for page in [Page::Checks, Page::Conversation, Page::Description] {
-            drop(state.update(super::super::Action::ShowPage(2, page)));
-            assert_eq!(
-                state.shown_page(),
-                Page::Description,
-                "asked of another one"
-            );
-        }
+        drop(state.update(super::super::Action::ShowPage(2, Page::Checks)));
+        assert_eq!(
+            state.shown_page(),
+            Page::Conversation,
+            "asked of another one"
+        );
         drop(state.update(super::super::Action::ShowPage(1, Page::Checks)));
         assert_eq!(state.shown_page(), Page::Checks);
         assert!(state.sections_open().is_none(), "no description is shown");
 
         drop(state.follow_comment());
         assert_eq!(state.shown_page(), Page::Conversation);
+        drop(state.update(super::super::Action::ShowPage(1, Page::Checks)));
         drop(state.update(super::super::Action::Open(test_support::target(2))));
-        assert_eq!(state.shown_page(), Page::Description);
+        assert_eq!(state.shown_page(), Page::Conversation);
     }
 
     #[test]
@@ -1256,13 +1359,13 @@ pub(super) mod tests {
         let mut state = state.with_descriptions(true);
         state.target = Some(test_support::target(1));
         let texts = super::super::tests::element_texts;
-        assert_eq!(texts(state.checks_page(false)), ["Loading…"]);
+        assert_eq!(texts(state.checks_page()), ["Loading…"]);
         assert_eq!(state.checks_mark(), None);
         state.activity.failed = Some("offline".into());
-        assert!(texts(state.conversation_page(600.0)).contains(&"offline".to_owned()));
+        assert!(texts(state.timeline(600.0)).contains(&"offline".to_owned()));
         state.show_activity_now(nothing_said());
-        assert_eq!(texts(state.checks_page(false)), ["No checks"]);
-        assert_eq!(texts(state.conversation_page(600.0)), ["No comments yet"]);
+        assert_eq!(texts(state.checks_page()), ["No checks"]);
+        assert_eq!(texts(state.timeline(600.0)), ["No comments yet"]);
         assert_eq!(state.checks_mark(), Some((None, "none".to_owned())));
     }
 

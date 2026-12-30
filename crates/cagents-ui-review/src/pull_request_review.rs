@@ -126,6 +126,7 @@ pub mod file_pages;
 pub mod issues;
 mod merging;
 mod more_menu;
+mod page_header;
 mod quotation;
 pub mod request_ui;
 mod stewarding;
@@ -2469,7 +2470,7 @@ impl State {
                     closed
                 }
             }
-            Action::ShowDescription(number) => self.show_page_of(number, Page::Description),
+            Action::ShowDescription(number) => self.show_page_of(number, Page::Conversation),
             Action::ShowPage(number, page) => self.show_page_of(number, page),
             Action::ReviewChanges(number) => {
                 self.go_on_to(number, description::Landing::Changes);
@@ -3855,17 +3856,6 @@ impl State {
     /// request is being looked up, its number shows here, and it can be
     /// closed or opened on GitHub.
     pub fn header<'a>(&'a self, modal_open: bool, preparing_checkout: bool) -> Element<'a, Action> {
-        self.header_with(false, modal_open, preparing_checkout)
-    }
-
-    /// [`Self::header`], whose menu also has [`Self::description_control`]
-    /// where `with_sections`.
-    pub fn header_with<'a>(
-        &'a self,
-        with_sections: bool,
-        modal_open: bool,
-        preparing_checkout: bool,
-    ) -> Element<'a, Action> {
         let Some((repository, number)) = self.subject() else {
             return widget::Space::new().into();
         };
@@ -3909,42 +3899,61 @@ impl State {
             .width(Length::Fill),
             tip,
         );
-        // The review reads itself again on its own, so there is no control
-        // for it, only this spinner while a read runs. It has a permanent
-        // slot: mounting it only while busy would move the named controls
-        // after it by an index, and iced reconciles named children by the
-        // index their name held last frame.
-        let activity: Element<'_, Action> = widget::container(if self.is_reading() {
+        widget::row::with_children(vec![
+            self.back_control(modal_open),
+            identity,
+            self.reading_slot(),
+            self.header_controls(false, modal_open, preparing_checkout),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .padding(Padding::from([0.0, space::M]))
+        .height(design::HEADER_CONTENT_HEIGHT)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn back_control(&self, modal_open: bool) -> Element<'_, Action> {
+        icon_button(Icon::ChevronLeft, "Back to pull requests")
+            .on_press_maybe((!modal_open).then_some(Action::Close))
+            .into()
+    }
+
+    /// Turns while the review is read. It reads itself again on its own, so
+    /// there is no control for it. The slot is permanent: mounting it only
+    /// while busy would move the named controls after it by an index, and iced
+    /// reconciles named children by the index their name held last frame.
+    fn reading_slot(&self) -> Element<'_, Action> {
+        widget::container(if self.is_reading() {
             crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
         } else {
             widget::Space::new().into()
         })
         .center(Length::Fixed(ROW_ICON_WIDTH))
-        .into();
-        let back = icon_button(Icon::ChevronLeft, "Back to pull requests")
-            .on_press_maybe((!modal_open).then_some(Action::Close))
-            .into();
-        let controls = crate::ui_controls::toolbar_actions(vec![
+        .into()
+    }
+
+    /// The menu of what else can be done with the pull request, which also has
+    /// [`Self::description_control`] where `with_sections`, and its page on
+    /// GitHub.
+    fn header_controls(
+        &self,
+        with_sections: bool,
+        modal_open: bool,
+        preparing_checkout: bool,
+    ) -> Element<'_, Action> {
+        let page = match &self.target {
+            Some(target) => Some(target.pull_request.url.clone()),
+            None => self.subject().and_then(|(repository, number)| {
+                Url::parse(&repository.pull_request_url(number)).ok()
+            }),
+        };
+        crate::ui_controls::toolbar_actions(vec![
             self.more_control(with_sections, modal_open, preparing_checkout),
             icon_button(Icon::PopOut, "Open on GitHub")
-                .on_press_maybe(
-                    pull_request
-                        .map_or_else(
-                            || Url::parse(&repository.pull_request_url(number)).ok(),
-                            |found| Some(found.url.clone()),
-                        )
-                        .filter(|_| !modal_open)
-                        .map(Action::OpenUrl),
-                )
+                .on_press_maybe(page.filter(|_| !modal_open).map(Action::OpenUrl))
                 .into(),
-        ]);
-        widget::row::with_children(vec![back, identity, activity, controls])
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .padding(Padding::from([0.0, space::M]))
-            .height(design::HEADER_CONTENT_HEIGHT)
-            .width(Length::Fill)
-            .into()
+        ])
     }
 
     /// Whether the pull request is being looked up or read.
@@ -3985,19 +3994,8 @@ impl State {
                 detail,
             ),
         ];
-        if let Some(viewer) = &self.cached_viewer {
-            rows.push(
-                design::caption(format!("Cached for {viewer} · read only"))
-                    .wrapping(iced::widget::text::Wrapping::Word)
-                    .into(),
-            );
-        }
-        // Nothing can be counted or reviewed of one that never loaded.
-        let unread = matches!(self.load, LoadState::Failed(_))
-            && self.files.is_empty()
-            && !self.has_discussion_authority()
-            && self.pending_count() == 0;
-        if !unread {
+        rows.extend(self.cached_note());
+        if !self.never_loaded() {
             rows.push(
                 widget::row::with_capacity(3)
                     .push(
@@ -4025,6 +4023,24 @@ impl State {
             .padding(Padding::from([space::M, space::M]))
             .width(Length::Fill)
             .into()
+    }
+
+    /// Says that what shows is a kept copy, and whose.
+    fn cached_note(&self) -> Option<Element<'_, Action>> {
+        self.cached_viewer.as_ref().map(|viewer| {
+            design::caption(format!("Cached for {viewer} · read only"))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .into()
+        })
+    }
+
+    /// Whether nothing of it can be counted, merged or reviewed, as it never
+    /// loaded.
+    fn never_loaded(&self) -> bool {
+        matches!(self.load, LoadState::Failed(_))
+            && self.files.is_empty()
+            && !self.has_discussion_authority()
+            && self.pending_count() == 0
     }
 
     /// Viewed files over all files.
@@ -4075,37 +4091,14 @@ impl State {
             .into()
     }
 
-    /// What the pane's main area says of a pull request that is still being
-    /// looked up, or that couldn't be. The side panel says why a lookup
-    /// failed, so this does only while the panel is hidden. `None` when there
-    /// is nothing to say.
-    pub fn opening_page(
-        &self,
-        panel_hidden: bool,
-        modal_open: bool,
-    ) -> Option<Element<'_, Action>> {
-        let page = |title: String| crate::ui_controls::placeholder(title).icon(Icon::PullRequest);
-        if let Some(number) = self.opening {
-            return Some(page(format!("Loading #{number}")).into());
-        }
-        let (number, reason) = self.open_error.as_ref().filter(|_| panel_hidden)?;
-        let ready = |action: Action| (!modal_open).then_some(action);
-        let ways_out = widget::row::with_capacity(2)
-            .spacing(space::S)
-            .push(
-                crate::ui_controls::button::secondary("Try again")
-                    .on_press_maybe(ready(self.open_again(*number))),
-            )
-            .push_maybe(self.page_of(*number).map(|url| {
-                crate::ui_controls::button::quiet("Open on GitHub")
-                    .on_press_maybe(ready(Action::OpenUrl(url)))
-            }));
-        Some(
-            page(format!("Couldn’t open #{number}"))
-                .detail(reason.clone())
-                .action(ways_out)
-                .into(),
-        )
+    /// What the pane says beneath the header of a pull request that is still
+    /// being looked up. The list says why a lookup failed.
+    pub fn opening_page(&self) -> Option<Element<'_, Action>> {
+        self.opening.map(|number| {
+            crate::ui_controls::placeholder(format!("Loading #{number}"))
+                .icon(Icon::PullRequest)
+                .into()
+        })
     }
 
     /// Whether a rate limit holds every read of the open pull request until
@@ -4329,7 +4322,6 @@ impl State {
             );
         }
         widget::column::with_capacity(5)
-            .push_maybe(self.page_rows(modal_open))
             .push(toolbar)
             .push(widget::container(widget::column::with_children(status)).padding([0.0, space::M]))
             .push(list)
