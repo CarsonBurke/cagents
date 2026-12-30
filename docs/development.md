@@ -4697,8 +4697,11 @@ scripts/prove-network --install RELEASE_DIR --feed FEED [SCENARIO ...]
 scripts/prove-network --install RELEASE_DIR --published VERSION [SCENARIO ...]
 ```
 
-The second line updates one published release to the one GitHub offers everybody, with
-its real signatures. Every computer then downloads what changed, some 100 MB.
+With `--feed` each computer has a private HTTPS proxy that answers requests to GitHub
+from the feed, as in `scripts/prove-update`. The report's `github_bytes` lists how much
+each computer fetched that way. Rehearsal builds can also read the feed directly.
+With `--published` every computer contacts GitHub and downloads what changed in
+the release offered to everybody, some 100 MB.
 
 ## Troubleshooting
 

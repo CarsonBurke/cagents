@@ -577,7 +577,8 @@ JOBS = (
               sources=("scripts/release-rehearsal", "scripts/native_slots.py", "scripts/script_loader.py")),
         Suite("update proof computers", "tests/computers_ssh.py", sources=("tests/fixtures/computers-ssh.py",)),
         Suite("update proof network", "tests/prove_network.py",
-              sources=("scripts/prove-network", "scripts/script_loader.py", "tests/fixtures/computers-ssh.py")),
+              sources=("scripts/prove-network", "scripts/prove_update_github.py", "scripts/rehearse-update",
+                       "scripts/script_loader.py", "tests/fixtures/computers-ssh.py")),
     )),
 )
 

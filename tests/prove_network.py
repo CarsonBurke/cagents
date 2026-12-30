@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -57,17 +58,47 @@ class Versions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 proof.Network(options)
 
-    def test_a_computer_asks_its_feed_or_github(self):
-        for feed, named in ((None, "--github"), ("/var/tmp/feed", "/var/tmp/feed")):
-            computer = proof.Computer("desk")
-            self.addCleanup(shutil.rmtree, computer.root)
-            (computer.root / "bin").mkdir()
-            asked = []
-            computer.rehearse = lambda *arguments, **_: asked.append(arguments)
+    def computer(self):
+        computer = proof.Computer("desk")
+        self.addCleanup(shutil.rmtree, computer.root)
+        (computer.root / "bin").mkdir()
+        asked = []
+        computer.rehearse = lambda *arguments, **_: asked.append(arguments)
+        return computer, asked
+
+    def test_a_published_update_asks_github_directly(self):
+        computer, asked = self.computer()
+        computer.install("/var/tmp/release", "0.2.20", None)
+        self.assertEqual(asked[:2], [("init",), ("feed", "--github")])
+        self.assertIsNone(computer.github)
+
+    def test_the_service_gets_the_private_feed_before_it_starts(self):
+        computer, asked = self.computer()
+        feed = computer.root / "feed-dir"
+        (feed / "latest/download").mkdir(parents=True)
+        (feed / "latest/download/release-metadata.json").write_text('{"version": "0.2.21"}')
+        with patch.object(proof.github, "GitHub") as github:
             computer.install("/var/tmp/release", "0.2.20", feed)
-            # Before the installer starts a service, which reads it once.
-            self.assertEqual(asked[:2], [("init",), ("feed", named)])
-            self.assertEqual(asked[2][0], "install")
+        directory, newest, certificates = github.call_args.args
+        self.assertEqual((directory, newest(), certificates), (feed, "0.2.21", computer.root / "github"))
+        web = github.return_value
+        self.assertEqual(asked[:2], [("init",), ("feed", feed, web.proxy, web.authority)])
+        self.assertEqual(asked[2][0], "install")
+        web.close.assert_not_called()
+        computer.end(keep=True)
+        self.assertEqual(asked[-1], ("stop",))
+        web.close.assert_called_once_with()
+
+    def test_a_private_server_closes_even_when_cleanup_times_out(self):
+        computer, _ = self.computer()
+        with patch.object(proof.github, "GitHub") as github:
+            computer.install("/var/tmp/release", "0.2.20", "/var/tmp/feed")
+        timeout = subprocess.TimeoutExpired("cleanup", 300)
+        with patch.object(computer, "rehearse", side_effect=timeout) as rehearse, \
+                self.assertRaises(subprocess.TimeoutExpired):
+            computer.end(keep=False)
+        rehearse.assert_called_once_with("cleanup", check=False)
+        github.return_value.close.assert_called_once_with()
 
     def test_a_version_runs_once_it_serves_and_starts(self):
         there = {"running": "0.2.21", "selected": "0.2.21", "serving": True}
