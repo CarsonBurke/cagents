@@ -3449,7 +3449,7 @@ fn usage_history_shows_by_default_until_hidden() {
     );
     for forecast in forecasts.providers.values_mut() {
         forecast.chart = None;
-        forecast.latest_reading = Some(unix_seconds(now) as u64 - 5 * 86_400);
+        forecast.charts_further_back = true;
     }
     app.account_ui.forecasts = Arc::new(forecasts);
     let shows = |app: &Cagents, provider| {
