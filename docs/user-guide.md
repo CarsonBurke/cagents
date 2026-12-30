@@ -2038,8 +2038,10 @@ shows a trigger of each kind to write in the file. This works for the bots that 
 with cagents too, and an update of cagents leaves the triggers you gave them alone.
 
 Changing one leaves the others as they are: each keeps its ID, is due when it was
-due, and still waits for what it waited for. The bot is then off until you turn
-it on. A run under way goes on; one that hasn't begun is called off. A bot's only trigger
+due, and still waits for what it waited for. Editing triggers in a terminal turns the bot
+off. On the bot’s page, a bot that is on stays on, so a command you add there can
+run right away, outside the agent’s permissions. A run under way goes on; one that
+hasn't begun is called off. A bot's only trigger
 can't be removed: edit it, or pause the bot.
 
 Each run is told only what the trigger that started it found, and `cagents bot run`

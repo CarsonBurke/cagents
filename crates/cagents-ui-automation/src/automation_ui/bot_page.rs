@@ -428,7 +428,7 @@ impl State {
             .as_ref()
             .filter(|form| form.bot == selected.id);
         let last = match form {
-            Some(form) => Some(form.view(busy, selected.revision)),
+            Some(form) => Some(form.view(busy, selected)),
             None => (definition.bot.extra_triggers.len() < crate::automations::MAX_EXTRA_TRIGGERS)
                 .then(|| {
                     crate::ui_controls::button::quiet("Add trigger")

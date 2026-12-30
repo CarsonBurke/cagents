@@ -117,9 +117,9 @@ impl TriggerForm {
         }
     }
 
-    /// `revision` is that of the automation it is drawn beside.
-    pub(super) fn view(&self, busy: bool, revision: u64) -> Element<'_, Action> {
-        let mut form = widget::column::with_capacity(5)
+    pub(super) fn view(&self, busy: bool, selected: &Automation) -> Element<'_, Action> {
+        let revision = selected.revision;
+        let mut form = widget::column::with_capacity(6)
             .spacing(space::S)
             .width(Length::Fill)
             .push(
@@ -139,7 +139,7 @@ impl TriggerForm {
             let mut typed = inputs::text(placeholder, value.to_owned())
                 .name(name)
                 .id(id)
-                .on_input(move |value| Action::TriggerForm(edit(value)));
+                .on_input_maybe((!busy).then_some(move |value| Action::TriggerForm(edit(value))));
             if !busy {
                 typed = typed.on_submit(move |_| Action::AddTrigger { revision });
             }
@@ -150,6 +150,11 @@ impl TriggerForm {
         };
         match self.kind {
             SHELL_COMMAND_TRIGGER => {
+                if selected.enabled {
+                    form = form.push(crate::design::caption(
+                        "This bot is on. Adding this command lets it run as you, outside the agent’s permissions.",
+                    ));
+                }
                 form = form
                     .push(typed(
                         "Command",
@@ -207,7 +212,7 @@ impl TriggerForm {
                     .on_press_maybe((!busy).then_some(Action::AddTrigger { revision }))
                     .into(),
                 button::secondary("Cancel")
-                    .on_press(Action::CloseTriggerForm)
+                    .on_press_maybe((!busy).then_some(Action::CloseTriggerForm))
                     .into(),
             ])
             .spacing(space::XS),

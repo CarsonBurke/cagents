@@ -10395,6 +10395,7 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
         let mut state = open();
         let press = if adds {
             state.update(Action::OpenTriggerForm);
+            assert_eq!(said(&state, "outside the agent’s permissions"), 1);
             state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
             Action::AddTrigger {
                 revision: bot.revision,
@@ -10403,6 +10404,18 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
             remove()
         };
         assert_eq!(sent(state.update(press)), Some(look.clone()));
+        if adds {
+            state.update(Action::TriggerForm(TriggerEdit::Command("false".into())));
+            state.update(Action::CloseTriggerForm);
+            assert_eq!(
+                state.trigger_form.as_ref().unwrap().when().unwrap(),
+                When::ShellCommand {
+                    command: "true".into(),
+                    interval_seconds: 60,
+                    timeout_seconds: 30,
+                },
+            );
+        }
         let Some(Request::Edit {
             revision,
             definition,
@@ -10439,9 +10452,18 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
     let mut state = open();
     state.update(remove());
     let refusal = StartProblem::FolderDifferent.why_paused().to_owned();
-    assert!(answer(&mut state, Err(refusal)).is_none());
+    assert!(answer(&mut state, Err(refusal.clone())).is_none());
     assert!(state.other_triggers.is_none());
     assert_eq!(state.selected.as_ref().unwrap().revision, bot.revision);
+    assert_eq!(said(&state, "Use this folder"), 1);
+
+    // The Add form keeps the command and offers the same way to recover.
+    let mut state = open();
+    state.update(Action::OpenTriggerForm);
+    state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
+    state.update(Action::AddTrigger { revision: bot.revision });
+    answer(&mut state, Err(refusal));
+    assert!(state.trigger_form.is_some());
     assert_eq!(said(&state, "Use this folder"), 1);
 
     // It says so where it couldn't be turned on again.

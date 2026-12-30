@@ -4690,8 +4690,14 @@ impl State {
         if let Action::DismissMenu(opener) = action {
             return Some(Effect::ReturnFocus(opener));
         }
-        // Writing a trigger waits for nothing, and reads go on beneath it.
+        // Reads go on beneath the form. Once submitted, the command stays
+        // as it was sent until the daemon answers.
         match action {
+            Action::OpenTriggerForm | Action::TriggerForm(_) | Action::CloseTriggerForm
+                if self.pending.is_some_and(|(_, pending)| pending.adds_trigger()) =>
+            {
+                return None;
+            }
             Action::OpenTriggerForm => {
                 let selected = self.selected.as_ref()?;
                 self.trigger_form = Some(TriggerForm::new(selected.id));
@@ -5034,7 +5040,7 @@ impl State {
                     };
                     match &mut self.trigger_form {
                         // Beside what was written, which stays.
-                        Some(form) if pending.adds_trigger() => {
+                        Some(form) if pending.adds_trigger() && StartProblem::folder_doubt(&error).is_none() => {
                             form.error = Some(error);
                         }
                         _ => self.set_error(error, pending.command() || opening),
