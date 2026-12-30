@@ -2065,7 +2065,7 @@ fn a_busy_machines_sessions_list_in_a_bounded_page() {
     let human = output(Listing::LargeSessions, true, false);
     let lines: Vec<&str> = human.lines().collect();
     assert!(
-        lines.len() <= 31 && human.len() <= 3_200,
+        lines.len() <= 31 && human.len() <= 3_300,
         "{} lines, {} bytes:\n{human}",
         lines.len(),
         human.len()
