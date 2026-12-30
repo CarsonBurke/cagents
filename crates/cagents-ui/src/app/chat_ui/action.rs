@@ -966,7 +966,9 @@ pub enum Action {
     /// A collapsed page can fit at both edges; geometry cannot choose its next page.
     Scrolled(Target, Option<String>, view::Scroll, Option<view::Page>),
     HistoryViewportChanged(Target),
-    RetryEarlierHistory(Target),
+    /// The page for space on screen has had its time to arrive.
+    HistorySpaceDue(Target, u64),
+    RetryHistory(Target),
     /// Opens or closes the model search.
     ModelPicker(Target, bool),
     PermissionPicker(Target, bool),
@@ -1041,6 +1043,7 @@ impl Action {
             | Self::Files(target, ..)
             | Self::Scrolled(target, ..)
             | Self::HistoryViewportChanged(target)
+            | Self::HistorySpaceDue(target, _)
             | Self::CompletionMove(target, ..)
             | Self::DropHover(target, ..)
             | Self::ClearCopied(target, ..)
@@ -1458,7 +1461,8 @@ impl Action {
             Self::DismissParkedStop(..) => "DismissParkedStop",
             Self::Scrolled(..) => "Scrolled",
             Self::HistoryViewportChanged(..) => "HistoryViewportChanged",
-            Self::RetryEarlierHistory(..) => "RetryEarlierHistory",
+            Self::HistorySpaceDue(..) => "HistorySpaceDue",
+            Self::RetryHistory(..) => "RetryHistory",
             Self::ModelPicker(..) => "ModelPicker",
             Self::PermissionPicker(..) => "PermissionPicker",
             Self::ResolvePermissions(..) => "ResolvePermissions",
@@ -1701,7 +1705,7 @@ impl Action {
             | Self::DismissCloseFailure(..)
             | Self::KeepRunningParkedStop(..)
             | Self::DismissParkedStop(..)
-            | Self::RetryEarlierHistory(..)
+            | Self::RetryHistory(..)
             | Self::ModelPicker(..)
             | Self::PermissionPicker(..)
             | Self::ResolvePermissions(..)
@@ -1878,6 +1882,7 @@ impl Action {
             | Self::CloseHoldersEnded(..)
             | Self::RetryParkedStop(..)
             | Self::HistoryViewportChanged(..)
+            | Self::HistorySpaceDue(..)
             // The person pressed the edit earlier; this is its wait ending.
             | Self::OpenHeldEdit
             // Closing what is open is never refused.
@@ -1933,7 +1938,7 @@ impl Action {
                     | Self::CloseDenialNote(..)
                     | Self::AskForChangesWithDraft(..)
                     | Self::Scrolled(..)
-                    | Self::RetryEarlierHistory(..)
+                    | Self::RetryHistory(..)
                     | Self::ToggleQueue(..)
                     | Self::ModelPicker(..)
                     | Self::ModelQuery(..)
@@ -1977,7 +1982,7 @@ impl Action {
             | Self::DiscardClosedDraft(target, _)
             | Self::AppendProviderDraft(target)
             | Self::Command(target, _)
-            | Self::RetryEarlierHistory(target)
+            | Self::RetryHistory(target)
             | Self::Interrupt(target)
             | Self::ChangeLimitWait(target, _)
             | Self::ContinueOn(target, _)
@@ -2031,7 +2036,7 @@ impl Action {
     /// its saved page does.
     pub(super) fn reads_page(&self) -> bool {
         match self {
-            Self::Scrolled(..) | Self::RetryEarlierHistory(_) => true,
+            Self::Scrolled(..) | Self::RetryHistory(_) => true,
             Self::Command(_, command) => saved_view::reads_history(command),
             _ => false,
         }

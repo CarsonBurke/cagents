@@ -218,6 +218,7 @@ use revised::Revised;
 mod held_choice;
 mod held_first_send;
 mod history_resume;
+mod history_space;
 mod literal_content;
 mod logical_prose;
 mod make_default;
@@ -5379,9 +5380,7 @@ pub(super) struct Runtime {
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,
-    /// Why a page of unfetched history didn't come. Pauses automatic
-    /// navigation into it until an explicit retry.
-    earlier_page_failed: Option<String>,
+    history_space: history_space::Asked,
     unseen_activity: bool,
     /// The loaded transcript's height when a page of history was last asked
     /// for from that end, and `None` while the reader is not at that end.

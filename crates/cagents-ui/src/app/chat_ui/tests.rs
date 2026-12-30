@@ -6892,6 +6892,8 @@ fn a_seek_supersedes_a_deferred_hold() {
             .commands
             .repeats(&Command::Seek { index: 0 })
     );
+    // The space on screen asks for it once more.
+    settle(&mut app, card, Err("history unavailable".into()));
     settle(&mut app, card, Err("history unavailable".into()));
     assert!(chat_runtime(&app, card).commands.is_idle());
 }
@@ -7155,7 +7157,7 @@ fn earlier_page_arrives(app: &mut Cagents, card: CardId, handle: &ClientHandle, 
 }
 
 /// A seek to the cached start that fails lets the reader go from it, and is
-/// sent again once they move there again.
+/// sent again once they retry it.
 #[test]
 fn a_failed_seek_to_the_start_lets_the_reader_go() {
     let (mut app, card, target, handle) = history_app();
@@ -7173,13 +7175,17 @@ fn a_failed_seek_to_the_start_lets_the_reader_go() {
     scrolled(&mut app, target, top, None);
     assert_eq!(chat_runtime(&app, card).sought, Some(0));
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+    // They look at the space for it, which asks once more.
+    settle(&mut app, card, Err("history unavailable".into()));
+    assert!(chat_runtime(&app, card).commands.in_flight().is_some());
     settle(&mut app, card, Err("history unavailable".into()));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.sought, None);
     assert_eq!(runtime.scroll_memory.edge(None), None);
     assert!(runtime.commands.in_flight().is_none());
     scrolled(&mut app, target, top, None);
-    assert_eq!(chat_runtime(&app, card).sought, Some(0));
+    assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+    drop(app.handle_chat_ui(Action::RetryHistory(target)));
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
 }
 
@@ -7394,7 +7400,7 @@ fn history_a_paused_chat_lacks_says_why_instead_of_offering_a_retry() {
         snapshot.provider_parked = false;
     });
     let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.failed_history_seek(), Some(view::Sought::Start));
+    assert_eq!(runtime.failed_history_seek(), None);
     assert_eq!(runtime.history_kept_back(), None);
 }
 
@@ -7418,7 +7424,7 @@ fn a_failed_page_pauses_a_history_seek_until_the_reader_retries() {
     scrolled(&mut app, target, scroll, Some(view::Page::Earlier));
     assert!(chat_runtime(&app, card).commands.is_idle());
 
-    drop(app.handle_chat_ui(Action::RetryEarlierHistory(target)));
+    drop(app.handle_chat_ui(Action::RetryHistory(target)));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.failed_history_seek(), None);
     assert_eq!(runtime.deferred_page, Some(HistoryNavigation::ContinueSeek));
@@ -7456,13 +7462,13 @@ fn a_failed_provider_page_offers_retry_only_where_the_reader_is_waiting() {
     );
 
     drag(&mut app, 21_000.0);
-    drop(app.handle_chat_ui(Action::RetryEarlierHistory(target)));
+    drop(app.handle_chat_ui(Action::RetryHistory(target)));
     assert_eq!(chat_runtime(&app, card).failed_history_seek(), None);
     assert!(chat_runtime(&app, card).commands.is_idle());
 
     drag(&mut app, 10_000.0);
     assert!(chat_runtime(&app, card).commands.is_idle());
-    drop(app.handle_chat_ui(Action::RetryEarlierHistory(target)));
+    drop(app.handle_chat_ui(Action::RetryHistory(target)));
     assert_eq!(
         chat_runtime(&app, card).commands.in_flight().unwrap().page,
         Some(view::Page::Earlier)
@@ -24729,7 +24735,7 @@ fn resuming_or_sending_to_a_saved_chat_preempts_earlier_history_loading() {
         Err("Chat is closing".into()),
     )));
     let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.earlier_page_failed, None);
+    assert!(runtime.page_failure().is_none());
     assert_eq!(runtime.error, None);
     assert!(runtime.failures.is_empty());
 

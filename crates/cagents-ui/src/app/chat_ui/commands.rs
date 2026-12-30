@@ -108,6 +108,8 @@ pub(super) struct PendingCommand {
     /// page request at all. The transcript says so at the edge the rows will
     /// appear at, so it has to know which edge is waiting.
     pub(super) page: Option<view::Page>,
+    /// Whether this moves the loaded window, and so is awaited there.
+    pub(super) moves_window: bool,
     /// The step of a queued first message this command takes, if it is one.
     pub(super) queued: Option<QueuedStep>,
     /// The reader's message this command carries out of the composer.
@@ -190,6 +192,7 @@ impl PendingCommand {
                 Command::LoadLater => Some(view::Page::Newer),
                 _ => None,
             },
+            moves_window: false,
             queued: None,
             outgoing: None,
             carried: None,
