@@ -723,11 +723,11 @@ impl Cagents {
             if scope.reach == Reach::Unsent {
                 return "Nothing is unsent.".to_owned();
             }
-            let here = scope.label(scope.reach);
+            let here = scope.place(scope.reach);
             if looking {
-                format!("Looking for chats in {here}…")
+                format!("Looking for chats {here}…")
             } else {
-                format!("No chats in {here} yet.")
+                format!("No chats {here} yet.")
             }
         } else {
             "No chats yet.".to_owned()
@@ -1473,11 +1473,12 @@ pub(super) fn resume_reaches<'a>(
                     .into()
                 };
                 // The sidebar's icons: its worktree glyph for a worktree, a
-                // folder for a project.
+                // folder for a project. The device menu's for a computer.
                 let icon = match reach {
                     Reach::Worktree => Some(crate::ui_controls::Icon::Worktree),
                     Reach::Project => Some(crate::ui_controls::Icon::Folder),
-                    Reach::Everywhere | Reach::Unsent => None,
+                    Reach::Everywhere => Some(crate::ui_controls::Icon::Display),
+                    Reach::Unsent => None,
                 };
                 let mut contents: Vec<Element<'_, Message>> = Vec::new();
                 if let Some(icon) = icon {
@@ -1498,7 +1499,7 @@ pub(super) fn resume_reaches<'a>(
                 )
                 .name(match reach {
                     Reach::Unsent => "Show chats with something unsent".to_owned(),
-                    reach => format!("Show chats from {}", scope.label(reach)),
+                    reach => format!("Show chats {}", scope.place(reach)),
                 })
                 .selected(selected)
                 .padding([space::XXS + 1.0, space::S + space::XXS])
