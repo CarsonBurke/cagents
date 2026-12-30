@@ -488,6 +488,19 @@ impl Reach {
     fn index(self) -> usize {
         self as usize
     }
+
+    /// The sidebar's icons: its worktree glyph for a worktree, a folder for a
+    /// project. The device menu's for a computer.
+    fn icon(self) -> Option<crate::ui_controls::Icon> {
+        use crate::ui_controls::Icon;
+        match self {
+            Self::Worktree => Some(Icon::Worktree),
+            Self::Project => Some(Icon::Folder),
+            Self::Everywhere if crate::device::is_remote() => Some(Icon::Server),
+            Self::Everywhere => Some(Icon::Display),
+            Self::Unsent => None,
+        }
+    }
 }
 
 /// Where the picker was opened from: a project, and the worktree in it.
