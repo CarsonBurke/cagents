@@ -6,7 +6,7 @@
 //! edit in one worktree runs one `git status`.
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -29,7 +29,7 @@ use crate::{
 use super::{
     census::{Census, Divergence, RefTip},
     own::{self, OwnCommits},
-    since_boot,
+    steady_now, store,
 };
 
 /// Dirty paths whose modification time is read per scan. A worktree with more
@@ -61,8 +61,8 @@ pub(super) struct Worktree {
     /// worktrees that are due.
     pub status_read_at: Option<Instant>,
     /// When its status was last asked for, whether or not Git could say, by
-    /// the time [since boot](since_boot): what it says gets older while the
-    /// computer sleeps too.
+    /// the [steady clock](steady_now): what it says gets older while the
+    /// computer sleeps or is off too.
     pub status_asked_at: Duration,
 }
 
@@ -166,6 +166,79 @@ impl Local {
         refname.strip_prefix("refs/heads/").or_else(|| {
             let (_, branch) = refname.strip_prefix("refs/remotes/")?.split_once('/')?;
             Some(branch)
+        })
+    }
+
+    /// Whether a worktree without uncommitted changes `before` has some now.
+    pub fn edited_since(&self, before: &Self) -> bool {
+        let edited = |worktree: &Worktree| worktree.dirty.as_ref().map(|dirty| dirty.paths > 0);
+        let clean = before
+            .worktrees
+            .iter()
+            .filter(|worktree| edited(worktree) == Some(false))
+            .map(|worktree| worktree.id)
+            .collect::<HashSet<_>>();
+        self.worktrees
+            .iter()
+            .any(|worktree| edited(worktree) == Some(true) && clean.contains(&worktree.id))
+    }
+
+    /// What a first scan can go by instead of asking Git for the status of
+    /// every worktree: `statuses`, as an earlier daemon read them. The scan has
+    /// to compare each with its checkout, as a rescan does, and knows nothing
+    /// else of the project yet.
+    pub fn kept(statuses: Vec<store::Status>) -> Self {
+        let now = steady_now();
+        let mut kept = Self::default();
+        for status in statuses {
+            let id = crate::repository::stable_worktree_id(&status.worktree);
+            let asked_at = Duration::from_millis(status.asked_at_unix_ms);
+            kept.status_reads
+                .insert(id, git_watch::StatusRead::kept(status.evidence));
+            kept.worktrees.push(Worktree {
+                id,
+                path: status.worktree,
+                primary: false,
+                locked: false,
+                created_at_unix_ms: None,
+                branch: status.branch,
+                head: status.head.map(|oid| Head {
+                    oid,
+                    committed_at_unix_ms: None,
+                }),
+                comparison: None,
+                dirty: Some(status.dirty),
+                link: None,
+                error: None,
+                status_read_at: Some(Instant::now()),
+                // A time to come was told by a clock that has been set back
+                // since. How old the status is isn't known then.
+                status_asked_at: if asked_at <= now {
+                    asked_at
+                } else {
+                    Duration::ZERO
+                },
+            });
+        }
+        kept
+    }
+
+    /// The status of `worktree`, one of these, as a later daemon can go by it.
+    /// `None` where Git couldn't say, or nothing would tell whether it still
+    /// holds then.
+    pub fn status(&self, worktree: &Worktree) -> Option<store::Status> {
+        let dirty = worktree
+            .dirty
+            .clone()
+            .filter(|_| worktree.error.is_none())?;
+        let evidence = self.status_reads.get(&worktree.id)?.digest()?;
+        Some(store::Status {
+            worktree: worktree.path.clone(),
+            asked_at_unix_ms: u64::try_from(worktree.status_asked_at.as_millis()).ok()?,
+            evidence,
+            branch: worktree.branch.clone(),
+            head: worktree.head.as_ref().map(|head| head.oid.clone()),
+            dirty,
         })
     }
 }
@@ -405,7 +478,7 @@ fn scan_with<E: ProcessExecutor>(
             status_read_at: None,
             status_asked_at: match old {
                 Some(old) if !reread => old.status_asked_at,
-                _ => since_boot(),
+                _ => steady_now(),
             },
         };
         if !listed && let Some(old) = old {
@@ -2355,6 +2428,115 @@ mod tests {
                 .iter()
                 .any(|worktree| worktree.path == fixture.linked)
         );
+    }
+
+    /// A first scan has what an earlier daemon wrote down to go by, and what
+    /// Git's files say of the time since.
+    #[test]
+    fn a_first_scan_reads_only_statuses_that_moved_since_an_earlier_daemon() {
+        let fixture = fixture();
+        let add = |branch: &str| {
+            let path = fixture.linked.with_file_name(branch);
+            let checkout = path.to_str().unwrap();
+            git(
+                &fixture.root,
+                &["worktree", "add", "-q", "-b", branch, checkout],
+            );
+            path
+        };
+        let (switched, alike) = (add("switched"), add("alike"));
+        std::fs::write(alike.join("README"), "edited\n").unwrap();
+        let first = || run(&fixture, None, &git_watch::Change::default());
+        let earlier = first();
+        let kept = earlier
+            .worktrees
+            .iter()
+            .filter_map(|worktree| earlier.status(worktree))
+            .collect::<Vec<_>>();
+        if kept.is_empty() {
+            // Nothing holds where the versions of a file can't be told apart.
+            assert!(
+                earlier
+                    .status_reads
+                    .values()
+                    .all(|read| read.digest().is_none())
+            );
+            return;
+        }
+        assert_eq!(kept.len(), 4);
+
+        std::fs::write(fixture.linked.join("README"), "staged\n").unwrap();
+        git(&fixture.linked, &["add", "README"]);
+        // Another branch at the same commit, which leaves the index alone.
+        git(&fixture.root, &["branch", "same-tip", "switched"]);
+        git(&switched, &["symbolic-ref", "HEAD", "refs/heads/same-tip"]);
+        let made = add("made");
+        let issue = crate::linear::context::link_at(&alike, "WORK-1", None).unwrap();
+
+        let later = run(
+            &fixture,
+            Some(&Local::kept(kept.clone())),
+            &git_watch::Change {
+                rescan: true,
+                ..super::super::full_change()
+            },
+        );
+        // All but when Git was asked is as if it had been asked of each.
+        let shown = |local: &Local| {
+            local
+                .worktrees
+                .iter()
+                .map(|worktree| {
+                    let untimed = Worktree {
+                        status_read_at: None,
+                        status_asked_at: Duration::ZERO,
+                        ..worktree.clone()
+                    };
+                    (worktree.path.clone(), format!("{untimed:?}"))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(shown(&later), shown(&first()));
+        let read_again = later
+            .worktrees
+            .iter()
+            .filter(|worktree| {
+                !kept.iter().any(|kept| {
+                    kept.worktree == worktree.path
+                        && Duration::from_millis(kept.asked_at_unix_ms) == worktree.status_asked_at
+                })
+            })
+            .map(|worktree| worktree.path.as_path())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            read_again,
+            BTreeSet::from([&*fixture.linked, &*switched, &*made])
+        );
+        let alike = later
+            .worktrees
+            .iter()
+            .find(|row| row.path == alike)
+            .unwrap();
+        assert_eq!(alike.dirty.as_ref().unwrap().paths, 1);
+        assert_eq!(alike.link.as_ref(), Some(&issue));
+    }
+
+    #[test]
+    fn a_status_from_a_time_to_come_counts_as_long_unread() {
+        let status = |asked_at_unix_ms| store::Status {
+            worktree: "/repo".into(),
+            asked_at_unix_ms,
+            evidence: 7,
+            branch: None,
+            head: None,
+            dirty: Dirty::default(),
+        };
+        let hour = 60 * 60 * 1000;
+        let now = u64::try_from(steady_now().as_millis()).unwrap();
+        let asked_at = |at| Local::kept(vec![status(at)]).worktrees[0].status_asked_at;
+        assert_eq!(asked_at(now - hour), Duration::from_millis(now - hour));
+        // The clock has been set back since.
+        assert_eq!(asked_at(now + hour), Duration::ZERO);
     }
 
     #[test]

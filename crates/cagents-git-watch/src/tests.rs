@@ -294,6 +294,62 @@ fn a_rescan_rereads_a_checkout_only_for_settings_that_bear_on_it() {
     assert!(checkout.needs_rescan(&read));
 }
 
+/// Another process has only the digest to go by, and must find the same.
+#[test]
+fn a_kept_status_holds_until_something_that_bears_on_it_moves() {
+    let checkout = Configured::new(CONFIGURED);
+    let read = checkout.read(|| {});
+    assert_eq!(read.digest().is_some(), checkout.keeps_reads());
+    let Some(digest) = read.digest() else {
+        return;
+    };
+    let kept = StatusRead::kept(digest);
+    assert!(!checkout.needs_rescan(&kept));
+    assert_eq!(kept.digest(), Some(digest), "it can be kept once more");
+
+    let other = with_another_branch(CONFIGURED);
+    checkout.write("config", &other);
+    assert!(!checkout.needs_rescan(&kept));
+    for (what, config) in [
+        ("own", other.replacen("origin", "fork", 1)),
+        ("shared", other.replace("true", "false")),
+        (
+            "another file's",
+            format!("{other}[include]\n\tpath = extra\n"),
+        ),
+    ] {
+        checkout.write("config", &config);
+        assert!(checkout.needs_rescan(&kept), "{what}");
+    }
+    checkout.write("config", CONFIGURED);
+    assert!(!checkout.needs_rescan(&kept));
+
+    checkout.write("config.worktree", "[core]\n\tfileMode = false\n");
+    assert!(checkout.needs_rescan(&kept));
+    std::fs::remove_file(checkout.root.path().join(".git/config.worktree")).unwrap();
+    checkout.write("HEAD", "ref: refs/heads/other\n");
+    assert!(checkout.needs_rescan(&kept));
+    checkout.write("HEAD", "ref: refs/heads/main\n");
+    assert!(!checkout.needs_rescan(&kept));
+    checkout.write("index", "staged");
+    assert!(checkout.needs_rescan(&kept));
+}
+
+/// Settings that can't be told are the same only in the same file.
+#[test]
+fn a_kept_status_whose_settings_cannot_be_told_goes_by_the_configuration_file() {
+    let config = format!("[include]\n\tpath = extra\n{CONFIGURED}");
+    let checkout = Configured::new(&config);
+    let Some(digest) = checkout.read(|| {}).digest() else {
+        assert!(!checkout.keeps_reads());
+        return;
+    };
+    let kept = StatusRead::kept(digest);
+    assert!(!checkout.needs_rescan(&kept));
+    checkout.write("config", &config);
+    assert!(checkout.needs_rescan(&kept));
+}
+
 #[test]
 fn a_rescan_rereads_a_checkout_whose_settings_it_cannot_tell() {
     use std::os::unix::fs::PermissionsExt;

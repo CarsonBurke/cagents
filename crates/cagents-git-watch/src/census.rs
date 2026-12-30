@@ -1,5 +1,7 @@
 //! Compact tracked-path sets, index census snapshots, status-read evidence, and worktree metadata.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use super::*;
 
 /// Paths relative to a worktree root, sorted and kept in one allocation. A
@@ -162,6 +164,22 @@ impl StatusFile {
             Err(_) => None,
         }
     }
+
+    /// Adds what tells this version of the file from others to `hasher`, all
+    /// but the number of its device: that may be another one each time the
+    /// computer starts.
+    fn digest(&self, hasher: &mut impl Hasher) {
+        match self {
+            Self::Present(FileIdentity {
+                device: _,
+                inode,
+                size,
+                modified,
+                changed,
+            }) => (true, inode, size, modified, changed).hash(hasher),
+            Self::Missing { device: _, inode } => (false, inode).hash(hasher),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -186,7 +204,7 @@ impl StatusMetadata {
 
 /// The settings a checkout's status depends on, in the configuration file all
 /// worktrees share.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct CheckoutSettings {
     /// Empty when the head is detached.
     branch: Vec<u8>,
@@ -224,11 +242,44 @@ impl CheckoutSettings {
 /// Git so that a write during the read still invalidates it.
 #[derive(Debug, Clone)]
 pub struct StatusRead {
-    pub(super) metadata: Option<Arc<StatusMetadata>>,
-    /// What to go by once the configuration file is another one. `None` where
-    /// Git may have read something else, or it could not be told.
-    settings: Option<Arc<CheckoutSettings>>,
+    evidence: Evidence,
     pub completed_at: Instant,
+}
+
+/// What tells whether Git would read the same again.
+#[derive(Debug, Clone)]
+enum Evidence {
+    Read {
+        /// `None` where the files' versions can't be told apart.
+        metadata: Option<Arc<StatusMetadata>>,
+        /// What to go by once the configuration file is another one. `None`
+        /// where Git may have read something else, or it could not be told.
+        settings: Option<Arc<CheckoutSettings>>,
+    },
+    /// The [`digest`] of what another process read.
+    Kept(u64),
+}
+
+/// A hash of the versions of the files that a status was read from. It counts
+/// the settings, where they are known, in place of the file that holds them,
+/// which Git replaces for each branch it creates. Another release of Rust may
+/// hash otherwise, which only has each status read again.
+fn digest(metadata: &StatusMetadata, settings: Option<&CheckoutSettings>) -> u64 {
+    let StatusMetadata {
+        directories: GitDirectories { private, common },
+        index,
+        config,
+        worktree_config,
+    } = metadata;
+    let mut hasher = DefaultHasher::new();
+    (private, common).hash(&mut hasher);
+    index.digest(&mut hasher);
+    worktree_config.digest(&mut hasher);
+    settings.hash(&mut hasher);
+    if settings.is_none() {
+        config.digest(&mut hasher);
+    }
+    hasher.finish()
 }
 
 impl StatusRead {
@@ -249,11 +300,32 @@ impl StatusRead {
         Ok((
             status,
             Self {
-                metadata,
-                settings,
+                evidence: Evidence::Read { metadata, settings },
                 completed_at,
             },
         ))
+    }
+
+    /// What to write down with the status that was read, for another process to
+    /// go by with [`Self::kept`]. `None` where no later look at the files could
+    /// tell that the status still holds.
+    pub fn digest(&self) -> Option<u64> {
+        match &self.evidence {
+            Evidence::Read { metadata, settings } => {
+                Some(digest(metadata.as_deref()?, settings.as_deref()))
+            }
+            Evidence::Kept(digest) => Some(*digest),
+        }
+    }
+
+    /// The evidence for a status that another process read, from its
+    /// [`digest`](Self::digest), for a caller that compares it with the files
+    /// now.
+    pub fn kept(digest: u64) -> Self {
+        Self {
+            evidence: Evidence::Kept(digest),
+            completed_at: Instant::now(),
+        }
     }
 
     /// Whether the index, or a setting that bears on this checkout, may have
@@ -264,16 +336,25 @@ impl StatusRead {
     /// with an upstream, so another file there is compared by its settings.
     /// Anything they don't settle counts as a change.
     pub fn metadata_changed(&self, worktree: &Path) -> bool {
-        let (Some(before), Some(now)) = (self.metadata.as_deref(), StatusMetadata::of(worktree))
-        else {
+        let Some(now) = StatusMetadata::of(worktree) else {
             return true;
+        };
+        let (before, known) = match &self.evidence {
+            Evidence::Read {
+                metadata: Some(metadata),
+                settings,
+            } => (metadata.as_ref(), settings.as_deref()),
+            Evidence::Read { metadata: None, .. } => return true,
+            Evidence::Kept(before) => {
+                return *before != digest(&now, CheckoutSettings::of(&now).as_ref());
+            }
         };
         if *before == now {
             return false;
         }
         let settings = CheckoutSettings::of(&now);
         settings.is_none()
-            || settings.as_ref() != self.settings.as_deref()
+            || settings.as_ref() != known
             || *before
                 != StatusMetadata {
                     config: before.config,

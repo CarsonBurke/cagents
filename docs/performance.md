@@ -1322,15 +1322,27 @@ view or regains focus. A status is stale when it is older than a twentieth of
 the time since anything last happened in the worktree, but never before 2
 minutes and always after 12 hours. One scan reads up to 32 stale worktrees, the
 last ones something happened in first, so what changes meanwhile shows between
-two of them. A request for a fresh board re-reads every worktree. A project whose
-bookkeeping cannot be watched is polled: each worktree comes due on its own,
-every 15 s while live and every 120 s otherwise, with the refs at each poll
-and the worktree list every 120 s. A watched directory that goes away, as when a
-worktree is removed, a rebase ends or a tracked folder is deleted, leaves its
-project unwatched until the watches are registered again, usually within
-seconds. What Git wrote until then was seen, so the 120 s count from the loss.
-The loss also has every worktree read again whose files the board wants watched,
-whether or not the budget reaches it.
+two of them. A request for a fresh board re-reads every worktree.
+
+Once a minute the daemon writes down the statuses it has read since, each with
+the commit checked out and a digest of the worktree's index and configuration.
+A daemon that starts goes by those where all of that is still so, and reads the
+rest before its first board. Once its watches are registered it reads the
+worktrees whose files it means to watch, those with uncommitted changes among
+them, where an edit may have been missed. An edit made elsewhere while no daemon
+ran shows as one made while a daemon runs does: once the status is stale, by an
+age that went on meanwhile, and someone comes to look. The first edit in a clean
+worktree is written down as soon as it is read, for an update can end the daemon
+before the minute is over.
+
+A project whose bookkeeping cannot be watched is polled: each worktree comes due
+on its own, every 15 s while live and every 120 s otherwise, with the refs at
+each poll and the worktree list every 120 s. A watched directory that goes away,
+as when a worktree is removed, a rebase ends or a tracked folder is deleted,
+leaves its project unwatched until the watches are registered again, usually
+within seconds. What Git wrote until then was seen, so the 120 s count from the
+loss. The loss also has every worktree read again whose files the board wants
+watched, whether or not the budget reaches it.
 
 GitHub is read with `gh`. While a board is being read, each repository is asked
 every 30 seconds, otherwise every 10 minutes, enough to keep merges and pins
