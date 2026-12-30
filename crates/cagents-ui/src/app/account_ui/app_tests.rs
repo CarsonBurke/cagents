@@ -4481,7 +4481,10 @@ fn an_open_account_choice_is_forecast() {
     )));
     assert!(app.account_ui.forecasting);
 
-    let resets_at = now_ms() / 1_000 + 4 * 3_600;
+    let snapshot = app.account_ui.snapshot_for_test(&id).unwrap();
+    let session = &snapshot.windows[0];
+    let observed_at = snapshot.window_observed_at(session) / 1_000;
+    let resets_at = session.resets_at.unwrap() as u64;
     let mut forecasts = forecast::Forecasts::default();
     forecasts.accounts.insert(
         id.clone(),
@@ -4489,14 +4492,14 @@ fn an_open_account_choice_is_forecast() {
             weekly: None,
             session: Some(WindowForecast {
                 kind: WindowKind::Session,
-                left: 0.6,
-                observed_at: now_ms() / 1_000,
+                left: f64::from(session.left()),
+                observed_at,
                 resets_at: Some(resets_at),
                 period: 5 * 3_600,
                 pace: cagents_ui_accounts::forecast::Pace::Rough(0.2),
                 verdict: cagents_ui_accounts::forecast::Verdict::RunsOut {
-                    at: resets_at - 2 * 3_600,
-                    earliest: resets_at - 2 * 3_600,
+                    at: observed_at + 1_800,
+                    earliest: observed_at + 1_800,
                     latest: None,
                     resets_at: Some(resets_at),
                 },
@@ -4517,6 +4520,37 @@ fn an_open_account_choice_is_forecast() {
     assert_eq!(choice(&unread).usage_fraction, None);
     assert!(choice(&unread).unread.is_some());
     assert_eq!(choice(&unread).outlook(), None);
+    let selected = app
+        .chat_accounts(Provider::Claude, &recipe_on(&app, &unread))
+        .unwrap();
+    assert_eq!(selected.choices.current_unread(), choice(&unread).unread);
+    assert_eq!(choices.current_unread(), None);
+
+    // A weekly figure leads, but the session can run out long before it.
+    let usage = app.account_ui.account_mut(&id).unwrap().usage_for_test();
+    let reading = usage.snapshot.as_mut().unwrap();
+    reading.windows.push(UsageWindow {
+        key: "weekly".into(),
+        kind: WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.1,
+        resets_at: Some((observed_at + 5 * 86_400) as i64),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    });
+    let accounts = app.chat_accounts(Provider::Claude, &recipe).unwrap();
+    let row = accounts.choices.iter().find(|row| row.id == &id).unwrap();
+    assert!(row.detail.contains("Weekly"));
+    assert_eq!(row.shorter.unwrap().figure(), "5-hour: 60% left");
+    assert!(row.outlook().unwrap().shorter);
+
+    // Never put the previous forecast beside a new figure, even when two
+    // readings arrived in the same second.
+    let usage = app.account_ui.account_mut(&id).unwrap().usage_for_test();
+    usage.snapshot.as_mut().unwrap().windows[0].used = 0.05;
+    let accounts = app.chat_accounts(Provider::Claude, &recipe).unwrap();
+    let row = accounts.choices.iter().find(|row| row.id == &id).unwrap();
+    assert_eq!(row.outlook(), None);
 }
 
 fn claude_report(used: f64) -> LiveReport {

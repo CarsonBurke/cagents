@@ -41,7 +41,7 @@ use crate::account::login::{login_arguments, sign_in_provider};
 use crate::account::routing::{Hold, Reach};
 use crate::account::{
     self, Account, AccountHome, AccountId, Identity, LiveReport, UsageSnapshot, UsageStatus,
-    UsageWindow, WindowKind,
+    UsageWindow,
     cache::{Cache, Catalog, CatalogObservation, Entry},
     home::Homes,
     omp::{self, History},
@@ -3073,11 +3073,20 @@ pub(super) struct ShorterSummary {
     /// e.g. `"5-hour: 80% left"`, `"5-hour: 6% left · 55m"`, or
     /// `"5-hour: out until 11:56"`.
     pub text: String,
+    /// Where the figure ends, before a possible reset countdown.
+    figure_end: usize,
     /// Quiet muted ink (`Stale`) when calm or stale, warning (`Low`) past
     /// `BUDGET_CRITICAL`, and destructive (`Exhausted`) when used up.
     pub tone: ChipTone,
     /// Current and next to its end (`> BUDGET_CRITICAL`) or used up.
     pub warns: bool,
+}
+
+impl ShorterSummary {
+    /// The limit and its figure, when a forecast takes the countdown's place.
+    pub(super) fn figure(&self) -> &str {
+        &self.text[..self.figure_end]
+    }
 }
 
 fn shorter_summary(
@@ -3100,7 +3109,8 @@ fn shorter_summary_from(
     let stale = account.usage().failure.is_some() || window_is_stale(snapshot, shorter, now);
     let name = account::window_name(shorter);
     let now_seconds = unix_seconds(now);
-    let (text, tone, warns) = match state {
+    let mut countdown = None;
+    let (mut text, tone, warns) = match state {
         account::ShorterState::Out if !stale => {
             let text = match shorter.resets_at.filter(|at| *at > now_seconds) {
                 Some(at) => format!(
@@ -3113,13 +3123,9 @@ fn shorter_summary_from(
         }
         account::ShorterState::Critical if !stale => {
             let figure = usage_figure(shorter.used, mode);
-            let text = match reset_countdown(shorter, now)
-                .filter(|_| shorter.resets_at.is_some_and(|at| at > now_seconds))
-            {
-                Some(countdown) => format!("{name}: {} · {countdown}", figure.text),
-                None => format!("{name}: {}", figure.text),
-            };
-            (text, ChipTone::Low, true)
+            countdown = reset_countdown(shorter, now)
+                .filter(|_| shorter.resets_at.is_some_and(|at| at > now_seconds));
+            (format!("{name}: {}", figure.text), ChipTone::Low, true)
         }
         _ => (
             format!("{name}: {}", usage_figure(shorter.used, mode).text),
@@ -3127,9 +3133,15 @@ fn shorter_summary_from(
             false,
         ),
     };
+    let figure_end = text.len();
+    if let Some(countdown) = countdown {
+        text.push_str(" · ");
+        text.push_str(&countdown);
+    }
     Some(ShorterSummary {
         preview_key: preview_window_key(account.account.provider, shorter),
         text,
+        figure_end,
         tone,
         warns,
     })
@@ -4361,9 +4373,9 @@ struct Choice {
     /// when already.
     resets_in: Option<ResetCountdown>,
     usage_fraction: Option<f32>,
-    /// Which forecast is of the leading window. None for one that is only of
-    /// some models.
-    leads: Option<WindowKind>,
+    /// The readings on the row, leading window first, so an older forecast
+    /// isn't shown beside a new figure.
+    readings: [Option<forecast::Reading>; 2],
     /// Why there is no `usage_fraction`.
     unread: Option<String>,
     tone: ChipTone,
@@ -4459,6 +4471,17 @@ impl ProviderChoices {
                         text: if age.is_some() { sentence } else { left },
                     })
                 });
+            let readings = match (snapshot, summary) {
+                (Some(snapshot), Some(summary))
+                    if !limited
+                        && out.is_none()
+                        && !matches!(summary.shorter, Some((_, account::ShorterState::Out))) =>
+                {
+                    [window, summary.shorter.map(|(window, _)| window)]
+                        .map(|window| forecast::Reading::of(snapshot, window?))
+                }
+                _ => [None; 2],
+            };
             match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
                     detail.push("No usage available".into())
@@ -4499,9 +4522,7 @@ impl ProviderChoices {
                 shorter,
                 resets_in,
                 usage_fraction,
-                leads: window
-                    .filter(|window| account::model_pool(window).is_none())
-                    .map(|window| window.kind),
+                readings,
                 unread: usage_fraction
                     .is_none()
                     .then(|| unread_usage(account, state.now_ms)),
@@ -4546,15 +4567,15 @@ pub(super) struct ChatAccount<'a> {
     pub usage_fraction: Option<f32>,
     /// Why there is no `usage_fraction`.
     pub unread: Option<&'a str>,
-    /// Where the leading window is heading, once forecast.
-    pub forecast: Option<&'a WindowForecast>,
+    /// The leading and shorter limits, once forecast.
+    forecasts: [Option<&'a WindowForecast>; 2],
     pub tone: ChipTone,
 }
 
 impl ChatAccount<'_> {
-    /// Where its leading window is heading, if it is known to.
+    /// When the first limit will run out at the current pace.
     pub(super) fn outlook(&self) -> Option<forecast::Outlook> {
-        forecast::outlook(self.forecast?, now_ms() / 1_000)
+        forecast::outlook(self.forecasts, now_ms() / 1_000)
     }
 }
 
@@ -4570,6 +4591,11 @@ pub(super) struct AccountChoices<'a> {
 }
 
 impl<'a> AccountChoices<'a> {
+    /// Why the current account has no usage, unless its home isn't known.
+    pub(super) fn current_unread(self) -> Option<&'a str> {
+        self.accounts.get(self.current?)?.unread.as_deref()
+    }
+
     pub(super) fn iter(self) -> AccountChoicesIter<'a> {
         AccountChoicesIter {
             accounts: self.accounts.iter().enumerate(),
@@ -4617,12 +4643,10 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
                 selected: current == Some(index),
                 usage_fraction: choice.usage_fraction,
                 unread: choice.unread.as_deref(),
-                forecast: forecasts
+                forecasts: forecasts
                     .and_then(|forecasts| forecasts.accounts.get(&choice.id))
-                    .and_then(|forecast| match choice.leads? {
-                        WindowKind::Session => forecast.session.as_ref(),
-                        WindowKind::Weekly => forecast.weekly.as_ref(),
-                        _ => None,
+                    .map_or([None; 2], |forecast| {
+                        choice.readings.map(|reading| reading?.forecast(forecast))
                     }),
                 tone: choice.tone,
             })
