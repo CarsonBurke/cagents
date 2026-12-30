@@ -361,7 +361,7 @@ pub(super) fn connect_handshake(
 ) -> Result<(DaemonRun, Capabilities), HandshakeError> {
     use ipc::capabilities::{Capability, Hello};
     use ipc::named::{
-        ChatBranchBefore, ChatFind, ChatResumesAfterStop, ChatStop, ChatTaskStop,
+        ChatBranchBefore, ChatFind, ChatReattach, ChatResumesAfterStop, ChatStop, ChatTaskStop,
         ResolveExistingChat,
     };
 
@@ -386,7 +386,8 @@ pub(super) fn connect_handshake(
         .with(ChatResumesAfterStop::CAPABILITY)
         .with(Capability::ChatClaudeSettings)
         .with(Capability::DaemonLeaving)
-        .with(ChatBranchBefore::CAPABILITY);
+        .with(ChatBranchBefore::CAPABILITY)
+        .with(ChatReattach::CAPABILITY);
     if remote.is_some() || local.is_some() {
         capabilities = capabilities.with(Capability::DeviceIdentity);
     }

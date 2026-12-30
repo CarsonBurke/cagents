@@ -159,6 +159,7 @@ pub enum Capability {
     WorktreeCleanup,
     DaemonSettings,
     RenameProject,
+    ChatReattach,
 }
 
 impl Capability {
@@ -283,6 +284,7 @@ impl Capability {
         Self::WorktreeCleanup,
         Self::DaemonSettings,
         Self::RenameProject,
+        Self::ChatReattach,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -411,6 +413,7 @@ impl Capability {
             Self::WorktreeCleanup => "worktree.cleanup.v1",
             Self::DaemonSettings => "settings.daemon.v1",
             Self::RenameProject => "workspace.project.rename.v1",
+            Self::ChatReattach => "chat.reattach.v1",
         }
     }
 

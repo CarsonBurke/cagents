@@ -11129,7 +11129,7 @@ fn starting_a_chat_connects_to_the_daemon_once() {
 fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
     use crate::device::{DeviceEndpoint, DeviceId};
     use ipc::capabilities::{Capabilities, Capability, read_hello};
-    use ipc::named::{ChatFind, ChatStop, ChatTaskStop, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatReattach, ChatStop, ChatTaskStop, ResolveExistingChat};
 
     const CHILD: &str = "CAGENTS_TEST_LOCAL_CHAT_IDENTITY";
     if std::env::var_os(CHILD).is_none() {
@@ -11197,7 +11197,8 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
         .with(Capability::ChatClaudeSettings)
         .with(Capability::ChatResumesAfterStop)
         .with(Capability::DaemonLeaving)
-        .with(Capability::ChatBranchBefore);
+        .with(Capability::ChatBranchBefore)
+        .with(ChatReattach::CAPABILITY);
 
     assert_eq!(handshake(&socket), (today, None));
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);

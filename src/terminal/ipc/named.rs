@@ -1923,6 +1923,32 @@ impl Operation for ChatOpenHistory {
     }
 }
 
+/// Attaches to a conversation as [`ChatAttach`](super::ClientRequest::ChatAttach)
+/// does, for a client that still has messages of it. After the reply comes the
+/// answer to a plain attachment, under the same request ID and without those
+/// messages. A daemon without this capability is asked plainly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReattach {
+    pub session: crate::chat::Session,
+    #[serde(with = "automation_reply_json")]
+    pub held: crate::chat::held::Held,
+}
+
+/// Where the client's own messages belong in the conversation that follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReattachReply(
+    #[serde(with = "automation_reply_json")] pub crate::chat::held::Places,
+);
+
+impl Operation for ChatReattach {
+    const CAPABILITY: Capability = Capability::ChatReattach;
+    type Reply = ChatReattachReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
+}
+
 /// Resolves an authenticated conversation across daemon proofs without
 /// starting a provider. Its result can be attached on the same connection.
 #[derive(Serialize, Deserialize)]
@@ -3527,6 +3553,26 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_reattach_frames_match_the_recording() {
+        let held = serde_json::json!({
+            "items": {"each": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"},
+            "subagents": {"agent": {"whole": "ICEiIyQlJicoKSorLC0uLw"}},
+        });
+        let places = serde_json::json!({
+            "items": [{"held": {"first": 0, "count": 2}}, {"sent": 1}],
+            "subagents": {"agent": [{"held": {"first": 0, "count": 3}}]},
+        });
+        exchange_matches_its_recording(
+            337,
+            &ChatReattach {
+                session: saved_history_session().1,
+                held: serde_json::from_value(held).unwrap(),
+            },
+            &ChatReattachReply(serde_json::from_value(places).unwrap()),
+        );
     }
 
     #[test]

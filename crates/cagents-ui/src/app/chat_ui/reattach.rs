@@ -1598,7 +1598,7 @@ const FAILED_NEXT: &str = "Each one says why in its pane.";
 pub(super) mod tests {
     use super::super::tests::{
         answer_start, chat_runtime, chat_runtime_mut, fixture_handle, live_chat,
-        live_chat_for_provider, settle, submit, visible_text, write,
+        live_chat_for_provider, presentation_text, settle, submit, visible_text, write,
     };
     use super::*;
     use crate::daemon_health::State as Health;
@@ -2489,6 +2489,38 @@ pub(super) mod tests {
         crate::app::device_keys::place_card_on(&mut app, card, device);
         lose_quietly(&mut app, card, Instant::now());
         assert!(chat_runtime(&app, card).reconnects_quietly());
+    }
+
+    /// So the next connection brings only what has changed meanwhile. They are
+    /// with the lost connection, unless it had let go of them before the page
+    /// did.
+    #[test]
+    fn a_lost_chat_still_has_its_messages() {
+        for on_the_page_alone in [false, true] {
+            let mut app = test_app();
+            app.workspace.resize_viewport(1280.0);
+            let card = live_chat(&mut app, Some("thread"));
+            let snapshot = chat::Snapshot {
+                ready: true,
+                items: vec![presentation_text("answer", "The shed is tidy.")],
+                ..Default::default()
+            };
+            show_chat_snapshot_for_test(&mut app, card, snapshot);
+            if on_the_page_alone {
+                let handle = chat_runtime(&app, card).handle().unwrap();
+                handle.set_interest(false, false).unwrap();
+                assert!(handle.snapshot().items.is_empty());
+            }
+            lose(&mut app, card, Instant::now());
+            assert_eq!(chat_runtime(&app, card).kept_snapshot().items.len(), 1);
+
+            app.set_workspace_surfaces_visible(false);
+            let runtime = chat_runtime(&app, card);
+            if !on_the_page_alone {
+                assert!(runtime.snapshot.items.is_empty());
+            }
+            assert_eq!(runtime.kept_snapshot().items.len(), 1);
+        }
     }
 
     /// Between attempts and during one, nobody can say what the agent does, so
