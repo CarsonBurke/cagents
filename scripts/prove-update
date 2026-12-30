@@ -1947,6 +1947,12 @@ class Proof(torture.TortureRun):
         return report
 
 
+def manual_schedule():
+    """Only run-now should start these bots, even across New Year's midnight."""
+    month = (time.gmtime().tm_mon + 1) % 12 + 1
+    return f"0 0 1 {month} *"
+
+
 class WaitingBot:
     """A headless bot left on while its run waits for a command to be approved."""
 
@@ -1978,7 +1984,7 @@ class WaitingBot:
 
     def seed(self):
         rc, made, _, err = self.proof.create_automation(
-            "Review the build", f"Check tests [torture-sched: {self.token} approve=bash]", cron="0 0 1 1 *",
+            "Review the build", f"Check tests [torture-sched: {self.token} approve=bash]", cron=manual_schedule(),
             permission_mode=None)
         if rc:
             raise RuntimeError(f"the waiting bot wasn't made: {err.strip()}")
@@ -2011,7 +2017,7 @@ class WaitingBot:
                                                        for key, value in before.items())
             return before == after
         bot = self.read()
-        if not bot["enabled"] or not kept(self.before["definition"], bot["definition"]):
+        if bot["id"] != self.bot or not bot["enabled"] or not kept(self.before["definition"], bot["definition"]):
             raise RuntimeError("the update turned the waiting bot off or changed its settings")
 
     def finish(self):
@@ -2032,11 +2038,12 @@ class WaitingBot:
         if request:
             if run["agent"] != self.agent:
                 raise RuntimeError("the approval moved to a different agent")
-            self.proof.pending_approvals[self.agent] = {
-                "request_id": request["id"], "kind": request["kind"], "token": self.token,
-            }
-            self.proof._answer_surviving_approvals(kill_index=None)
-            self.answered = True
+            pending = {"kind": request["kind"], "token": self.token}
+            self.answered = self.proof._answer_once(self.agent, request, pending, kill_index=None)
+            if not self.answered:
+                raise RuntimeError("could not approve the bot's command")
+        elif run["state"] == "succeeded":
+            raise RuntimeError("the bot succeeded without approval")
 
         def settled():
             run = self.run()
@@ -2044,13 +2051,16 @@ class WaitingBot:
 
         if not (run := comes_true(settled, 60.0)):
             raise RuntimeError("the bot's run did not settle")
+        if self.answered and run.get("agent") != self.agent:
+            raise RuntimeError("the approved run changed agent")
         self.result = run["state"]
         if self.answered and self.result != "succeeded":
             raise RuntimeError(f"the bot's run {self.result} after approval")
 
     def verify(self):
         self.check_settings()
-        if self.run()["state"] != self.result:
+        run = self.run()
+        if run["state"] != self.result or run.get("release_pending"):
             raise RuntimeError("the bot's settled run changed")
         events = Counter(row["event"] for row in self.proof.whole_ledger() if row.get("token") == self.token)
         if events["sched_start"] != 1 or events["approval_asked"] != 1 or events["approval_answered"] != self.answered \
@@ -2264,7 +2274,7 @@ class InstalledProof(Proof):
         """A bot that goes on in one chat, run once and shown in the window."""
         token = self.next_token("bot")
         rc, made, _, err = self.create_automation(f"Work of {BOT}", f"[torture-sched: {token} steps=1 sleep=0.2]",
-                                                  cron="0 0 1 1 *", session_mode="reuse", visibility="headfull")
+                                                  cron=manual_schedule(), session_mode="reuse", visibility="headfull")
         if rc != 0:
             raise RuntimeError(f"the bot wasn't made: {err.strip()}")
         made = made["data"]["automation"]

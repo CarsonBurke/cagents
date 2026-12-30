@@ -3887,37 +3887,41 @@ class TortureRun:
                 continue
             matched_req = matching[0]
             if matched_req.get("id") != req_id:
-                req_id = matched_req["id"]
                 self.renamed_approvals.append(cname)
-            allow_action = resolve_allow_action(matched_req)
-            ans_args = ["agent", "answer", cname, req_id, allow_action]
-            if pending.get("kind") == "Question" and pending.get("field_id") and pending.get("choice_label"):
-                ans_args.extend(["--field", f"{pending['field_id']}={pending['choice_label']}"])
-            rc_a, ans_out, _, err_a = self.cli(*ans_args, check=False, timeout=30.0)
-            if rc_a != 0 or not ans_out or not ans_out.get("ok"):
-                self.record_failure(
-                    "approval_answer_after_restart_failed",
-                    "approvals",
-                    f"{cname} answer {req_id} failed: rc={rc_a} err={err_a.strip()}",
-                    kill_index=kill_index,
-                )
-                continue
-            self.answered_approvals.append({
-                "agent": cname,
-                "request_id": req_id,
-                "kind": pending.get("kind"),
-                "token": pending.get("token"),
-            })
-            # Verify answering the same request a second time is rejected (answered once).
-            rc_2, _, _, err_2 = self.cli(*ans_args, check=False, timeout=20.0)
-            gone_ok, gone_reason = is_prompt_gone_error(rc_2, err_2)
-            if not gone_ok:
-                self.record_failure(
-                    "approval_double_answer_not_rejected",
-                    "approvals",
-                    f"{cname} 2nd answer to {req_id} unexpected: {gone_reason}",
-                    kill_index=kill_index,
-                )
+            self._answer_once(cname, matched_req, pending, kill_index=kill_index)
+
+    def _answer_once(self, cname, matched_req, pending, *, kill_index):
+        req_id = matched_req["id"]
+        allow_action = resolve_allow_action(matched_req)
+        ans_args = ["agent", "answer", cname, req_id, allow_action]
+        if pending.get("kind") == "Question" and pending.get("field_id") and pending.get("choice_label"):
+            ans_args.extend(["--field", f"{pending['field_id']}={pending['choice_label']}"])
+        rc_a, ans_out, _, err_a = self.cli(*ans_args, check=False, timeout=30.0)
+        if rc_a != 0 or not ans_out or not ans_out.get("ok"):
+            self.record_failure(
+                "approval_answer_after_restart_failed",
+                "approvals",
+                f"{cname} answer {req_id} failed: rc={rc_a} err={err_a.strip()}",
+                kill_index=kill_index,
+            )
+            return False
+        self.answered_approvals.append({
+            "agent": cname,
+            "request_id": req_id,
+            "kind": pending.get("kind"),
+            "token": pending.get("token"),
+        })
+        # Verify answering the same request a second time is rejected (answered once).
+        rc_2, _, _, err_2 = self.cli(*ans_args, check=False, timeout=20.0)
+        gone_ok, gone_reason = is_prompt_gone_error(rc_2, err_2)
+        if not gone_ok:
+            self.record_failure(
+                "approval_double_answer_not_rejected",
+                "approvals",
+                f"{cname} 2nd answer to {req_id} unexpected: {gone_reason}",
+                kill_index=kill_index,
+            )
+        return True
 
     def _verify_full_features_post_restart(self, kill_index):
         # 1. Verify pending approvals survived SIGKILL, answer them, and verify 2nd answer fails.

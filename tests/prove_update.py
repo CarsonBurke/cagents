@@ -1168,6 +1168,111 @@ class Installed(unittest.TestCase):
         self.assertIsInstance(windows.error, OSError)
 
 
+class WaitingBot(unittest.TestCase):
+    """The headless run that asks permission before the first switch."""
+
+    def setUp(self):
+        proof_run = object.__new__(proof.InstalledProof)
+        proof_run.launches_besides = 0
+        proof_run.next_token = lambda _: "T"
+        proof_run.answered_approvals = []
+        proof_run.pending_approvals = {"other": {"kind": "Question"}}
+        proof_run.record_failure = lambda *args, **kw: self.fail(str(args))
+        self.enabled = True
+        self.definition = {"agent": {"permission_mode": None}, "prompt": "Check tests"}
+        self.run_row = {"id": "run", "state": "waiting", "agent": "owner"}
+        self.events = ["sched_start", "approval_asked"]
+        self.answers = []
+        self.firings = [self.run_row]
+
+        def create(name, prompt, **options):
+            self.assertIsNone(options["permission_mode"])
+            self.assertIn("[torture-sched: T approve=bash]", prompt)
+            return 0, {"data": {"automation": {"id": "bot", "revision": 3}}}, "", ""
+
+        def cli(command, action, target, *args, **kw):
+            if command == "agent":
+                self.assertEqual(target, "owner")
+                if action == "answer":
+                    self.assertEqual(args, ("opaque", "one-time"))
+                    self.answers.append(args)
+                    if len(self.answers) == 2:
+                        error = {"kind": "protocol", "message": "No pending request opaque",
+                                 "details": {"code": "invalid_request", "retryable": False}}
+                        return 1, None, "", json.dumps({"ok": False, "error": error})
+                    self.events.extend(["approval_answered", "sched_done"])
+                    self.run_row.update(state="succeeded")
+                    return 0, {"ok": True}, "", ""
+                self.assertEqual(action, "requests")
+                data = {"requests": [{"id": "other", "kind": "Command"},
+                                     {"id": "opaque", "kind": "Command", "subject": {"allows": "one-time"},
+                                      "command": "echo T"}]}
+            else:
+                self.assertEqual((command, target), ("automation", "bot"))
+                data = {"show": {"automation": {"id": "bot", "enabled": self.enabled,
+                                                "definition": self.definition, "execution_revision": 7}},
+                        "enable": {}, "history": {"history": {"firings": self.firings}},
+                        "run-now": {"firing": {"id": "run"}}}[action]
+            return 0, {"data": data}, "", ""
+
+        proof_run.create_automation = create
+        proof_run.cli = cli
+        proof_run.whole_ledger = lambda: [{"event": event, "token": "T"} for event in self.events]
+        self.bot = proof.WaitingBot(proof_run)
+        polling = patch.object(proof, "comes_true", lambda met, seconds: met() or met())
+        polling.start()
+        self.addCleanup(polling.stop)
+        self.bot.seed()
+
+    def test_same_run_once_even_with_new_settings_and_opaque_request_id(self):
+        self.definition = {**self.definition, "new_field": "default"}
+        self.bot.finish()
+        self.bot.verify()
+        self.assertEqual(self.bot.proof.launches_besides, 1)
+        self.assertEqual(len(self.answers), 2)  # the second must be refused
+        self.assertEqual(len(self.bot.proof.answered_approvals), 1)
+        self.assertIn("other", self.bot.proof.pending_approvals)
+        self.events.append("sched_done")
+        with self.assertRaisesRegex(RuntimeError, "provider"):
+            self.bot.verify()
+
+    def test_an_ended_run_is_acceptable_only_if_the_bot_stays_on(self):
+        self.run_row.update(state="interrupted")
+        self.bot.finish()
+        self.bot.verify()
+        self.assertFalse(self.answers)
+        self.enabled = False
+        with self.assertRaisesRegex(RuntimeError, "turned.*off"):
+            self.bot.verify()
+
+    def test_an_unanswered_command_cannot_succeed(self):
+        self.run_row.update(state="succeeded")
+        with self.assertRaisesRegex(RuntimeError, "without approval"):
+            self.bot.finish()
+
+    def test_a_changed_rule_or_a_second_run_fails(self):
+        old = self.definition
+        self.definition = {"agent": {"permission_mode": "bypassPermissions"}, "prompt": "Check tests"}
+        with self.assertRaisesRegex(RuntimeError, "settings"):
+            self.bot.finish()
+        self.definition = old
+        self.firings.append({"id": "extra"})
+        with self.assertRaisesRegex(RuntimeError, "original run"):
+            self.bot.finish()
+
+    def test_no_scheduled_runs_around_the_end_of_the_year(self):
+        for month in range(1, 13):
+            with patch.object(proof.time, "gmtime", return_value=SimpleNamespace(tm_mon=month)):
+                scheduled = int(proof.manual_schedule().split()[3])
+            self.assertIn(scheduled, range(1, 13))
+            self.assertNotIn(scheduled, (month, month % 12 + 1))
+
+    def test_cannot_leave_a_release_pending(self):
+        self.run_row.update(state="interrupted", release_pending=True)
+        with self.assertRaisesRegex(RuntimeError, "did not settle"):
+            self.bot.finish()
+
+
 class Bot(unittest.TestCase):
     """One that goes on in one chat, which the window shows."""
 

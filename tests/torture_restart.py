@@ -422,6 +422,22 @@ class TortureProviderHookTests(unittest.TestCase):
             cframes = [json.loads(l) for l in cron_step.stdout.splitlines() if l.strip()]
             self.assertEqual(cframes[0]["message"]["content"][0]["name"], "mcp__cagents__CronCreate")
 
+            # A scheduled run uses the same hook but must stay out of the chat's prompt counts.
+            prompt = "Check [torture-sched: T-1 approve=bash]"
+            work = [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_work", str(cfg / "bot.jsonl"), "1"]
+            asked = subprocess.run([*work, "1"], input=prompt, env=base_env, text=True, timeout=15,
+                                   capture_output=True, check=True)
+            frames = [json.loads(line) for line in asked.stdout.splitlines()]
+            request, = [f for f in frames if f.get("type") == "control_request"]
+            self.assertEqual(request["request"]["tool_name"], "Bash")
+            approval = json.loads(answer)
+            approval["response"]["request_id"] = request["request_id"]
+            subprocess.run([*work, "2"], input=prompt, env={**base_env, "FIXTURE_ANSWER": json.dumps(approval)},
+                           capture_output=True, text=True, timeout=15, check=True)
+            entries = (json.loads(line) for line in (root / "ledger.jsonl").read_text().splitlines())
+            self.assertEqual([e["event"] for e in entries if e["token"] == "T-1"],
+                             ["sched_start", "approval_asked", "approval_answered", "sched_done"])
+
     def test_steer_hook_refuses_unmarked_claude_config_dir(self):
         with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as tmp:
             cfg = Path(tmp) / "unmarked"
