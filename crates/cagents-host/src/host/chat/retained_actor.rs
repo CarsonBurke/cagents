@@ -3910,13 +3910,13 @@ fn close_with_target_inner(
             }
             // Cleanup attached without a worker for a view proved closed; the
             // helper's pair is rechecked below before anything is ended.
-            // An already-completed outdated actor retired as a stop may also
+            // An already-completed outdated actor retired for a start may also
             // carry stale terminal-origin metadata with no live worker; the
             // check below still requires close proof if a paired holder exists.
             (Some(terminal), None)
                 if !state.terminals.contains_key(&terminal.id)
                     && (record.handle().is_close_only()
-                        || (ending == Ending::Stopped
+                        || (matches!(ending, Ending::Stopped | Ending::Reopening)
                             && record.handle().is_completed()
                             && super::capacity::is_outdated_actor(record))) =>
             {
@@ -4013,7 +4013,7 @@ fn close_with_target_inner(
         scope.as_ref().map_err(String::as_str),
     )?;
     let stale_terminal_origin = pair_holder.is_none()
-        && ending == Ending::Stopped
+        && matches!(ending, Ending::Stopped | Ending::Reopening)
         && handle.is_completed()
         && super::capacity::is_outdated_identity(source.id, &identity)
         && source.terminal.as_ref().is_some_and(|terminal| {
