@@ -2,13 +2,17 @@ use super::*;
 
 /// What pressing the button labelled `label` in `login`'s row sends.
 fn pressed_in_row(login: &Login, label: &str) -> Vec<Message> {
+    pressed_in(login_row(login, false), label)
+}
+
+fn pressed_in(row: Element<'_, Message>, label: &str) -> Vec<Message> {
     use iced::advanced::{clipboard, mouse};
     use iced::runtime::{UserInterface, user_interface::Cache};
 
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
-        login_row(login),
-        iced::Size::new(1_100.0, 100.0),
+        row,
+        iced::Size::new(1_100.0, 600.0),
         Cache::new(),
         &mut renderer,
     );
@@ -65,9 +69,27 @@ fn room(width: f32) -> f32 {
 fn a_blocked_login_row_sends_use_code_for_its_own_login() {
     let login = codex_login(LoginPhase::CallbackBlocked);
     assert!(matches!(
-        pressed_in_row(&login, "Use code").as_slice(),
+        pressed_in_row(&login, "Use a code instead").as_slice(),
         [Message::AccountUi(Action::UseCodeForBlockedLogin(key))] if *key == login.key
     ));
+}
+
+/// Only a sign-in that still waits on this computer's browser can go on with
+/// a code instead.
+#[test]
+fn a_waiting_browser_sign_in_offers_a_code() {
+    let login = codex_login(LoginPhase::Waiting);
+    assert!(matches!(
+        pressed_in(login_row(&login, true), "Use a code instead").as_slice(),
+        [Message::AccountUi(Action::UseCodeInstead(key))] if *key == login.key
+    ));
+    let offers = |login: &Login, by_browser| {
+        rendered_texts(login_row(login, by_browser), 1_100.0)
+            .iter()
+            .any(|text| text == "Use a code instead")
+    };
+    assert!(!offers(&login, false), "it has a code already");
+    assert!(!offers(&codex_login(LoginPhase::Verifying), true));
 }
 
 #[test]
@@ -314,40 +336,70 @@ fn a_long_name_leaves_a_provider_without_figures_its_remedy() {
     );
 }
 
-/// The form an existing home is typed into holds one at a time, so the menu
-/// offers no other while that one is being added, and says why.
+/// Each agent is one line that signs in, or that installs what is missing,
+/// and the folder waits while another one is being added.
 #[test]
-fn a_home_being_added_leaves_the_menus_other_homes_waiting() {
+fn the_add_menu_is_one_line_for_each_way_to_add() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let size = iced::Size::new(420.0, 900.0);
-    let unavailable = |app: &Cagents| {
-        accessible(add_menu(&app.account_ui, false), size)
-            .into_iter()
-            .filter(|(_, _, enabled)| !enabled)
-            .map(|(label, ..)| label)
-            .collect::<Vec<_>>()
-    };
-    let waiting = |app: &Cagents| {
-        rendered_texts(add_menu(&app.account_ui, false), size.width)
-            .iter()
-            .filter(|text| *text == "Another home is still being added")
-            .count()
-    };
-    let homes = [
-        "Existing Claude home",
-        "Existing Codex home",
-        "Existing Antigravity home",
-    ];
-    for home in homes {
-        assert!(!unavailable(&app).iter().any(|label| label == home));
-    }
-    assert_eq!(waiting(&app), 0);
-
+    let texts = |app: &Cagents| rendered_texts(add_menu(&app.account_ui), ADD_MENU_WIDTH);
+    assert_eq!(
+        texts(&app),
+        ["Claude", "Codex", "Antigravity", "From a folder…"]
+    );
+    app.account_ui.installed.insert(Provider::Codex, false);
+    app.account_ui.installed_provisional = false;
+    assert_eq!(
+        texts(&app),
+        [
+            "Claude",
+            "Codex",
+            "Install",
+            "Antigravity",
+            "From a folder…"
+        ]
+    );
+    assert!(matches!(
+        pressed_in(add_menu(&app.account_ui), "Codex").as_slice(),
+        [Message::AccountUi(Action::Install(Provider::Codex))]
+    ));
+    assert!(matches!(
+        pressed_in(add_menu(&app.account_ui), "Claude").as_slice(),
+        [Message::AccountUi(Action::Add {
+            provider: Provider::Claude,
+            device: false
+        })]
+    ));
     app.account_ui.table.linking = true;
-    for home in homes {
-        assert!(unavailable(&app).iter().any(|label| label == home));
-    }
-    assert_eq!(waiting(&app), homes.len());
+    let waiting: Vec<_> = accessible(add_menu(&app.account_ui), iced::Size::new(420.0, 900.0))
+        .into_iter()
+        .filter(|(_, _, enabled)| !enabled)
+        .map(|(label, ..)| label)
+        .collect();
+    assert!(waiting.iter().any(|label| label == "From a folder…"));
+}
+
+/// The form lists the folders that were found, and asks for the agent only
+/// where one can't tell whose it is.
+#[test]
+fn the_folder_form_asks_for_the_agent_only_when_the_files_do_not_tell() {
+    let app = crate::app::tests::context_inspector_test_app(false);
+    let mut link = Link {
+        found: vec![(Provider::Claude, "/fixture/.claude-work".into())],
+        ..Link::default()
+    };
+    let question = "Which agent is this folder for?".to_owned();
+    let texts = rendered_texts(link_form(&app.account_ui, &link), 700.0);
+    assert!(texts.contains(&"/fixture/.claude-work".to_owned()));
+    assert!(!texts.contains(&question));
+    assert!(matches!(
+        pressed_in(link_form(&app.account_ui, &link), "/fixture/.claude-work").as_slice(),
+        [Message::AccountUi(Action::LinkFound(Provider::Claude, path))]
+            if path == Path::new("/fixture/.claude-work")
+    ));
+    link.ask = true;
+    let texts = rendered_texts(link_form(&app.account_ui, &link), 700.0);
+    assert!(texts.contains(&question));
+    assert!(texts.contains(&"Antigravity".to_owned()));
 }
 
 #[test]
@@ -1099,7 +1151,7 @@ fn a_sign_in_says_the_steps_it_goes_through() {
             )
         };
         assert_eq!(
-            listener.hears(login_row(&login), Duration::from_millis(millis)),
+            listener.hears(login_row(&login, false), Duration::from_millis(millis)),
             heard,
             "{step}"
         );

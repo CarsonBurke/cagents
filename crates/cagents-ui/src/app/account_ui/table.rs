@@ -43,6 +43,18 @@ pub(in crate::app) enum SavedChats {
     Unavailable(String),
 }
 
+/// A folder with a login in it, on its way to becoming an account.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::app) struct Link {
+    pub(in crate::app) path: String,
+    /// The agent whose folder it is: told by its files, or by the reader.
+    pub(in crate::app) provider: Option<Provider>,
+    /// Its files name no one agent, so the reader is asked which it is.
+    pub(in crate::app) ask: bool,
+    /// Folders with a login that no account uses yet.
+    pub(in crate::app) found: Vec<(Provider, PathBuf)>,
+}
+
 /// The pane's own interface state.
 #[derive(Debug, Default)]
 pub(in crate::app) struct Table {
@@ -63,11 +75,10 @@ pub(in crate::app) struct Table {
     /// as that one's goes.
     pub(in crate::app) neighbour: Option<AccountId>,
     pub(in crate::app) add_menu: bool,
-    pub(in crate::app) own_codex_config: bool,
     /// The row being renamed, and the name typed so far.
     pub(in crate::app) rename: Option<(AccountId, String)>,
-    /// A provider home to link, and the path entered so far.
-    pub(in crate::app) link: Option<(Provider, String)>,
+    /// The folder being added as an account, while its form is open.
+    pub(in crate::app) link: Option<Link>,
     pub(in crate::app) linking: bool,
     /// The providers whose accounts are folded away under their heading.
     pub(in crate::app) collapsed: BTreeSet<Provider>,
@@ -140,6 +151,11 @@ pub(in crate::app) fn link_id() -> widget::Id {
     widget::Id::new("accounts.link-home")
 }
 
+/// An agent offered for a folder whose files don't tell whose it is.
+pub(in crate::app) fn link_agent_id(provider: Provider) -> widget::Id {
+    widget::Id::new(format!("accounts.link-agent.{}", provider.executable()))
+}
+
 pub(super) fn scroll_id() -> widget::Id {
     widget::Id::new("accounts.scroll")
 }
@@ -162,6 +178,7 @@ const ACCOUNT_MIN_WIDTH: f32 = 160.0;
 const ACTIONS_WIDTH: f32 = design::COMPACT_CONTROL_SIZE;
 /// A provider heading's controls: its history and menu.
 const HEADING_ACTIONS_WIDTH: f32 = design::COMPACT_CONTROL_SIZE * 2.0 + design::GRID_UNIT;
+const ADD_MENU_WIDTH: f32 = 220.0;
 const METER_WIDTH: f32 = 176.0;
 const NARROW_METER_WIDTH: f32 = 128.0;
 /// The widest the list grows, which has room for every column.
@@ -539,10 +556,9 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     let state = &app.account_ui;
     let (providers, layout) = table_layout(state, width);
     let project = app.accounts_project();
-    let mut sections: Vec<Element<'_, Message>> =
-        vec![toolbar(state, &layout, app.codex_browser_busy())];
-    if let Some((provider, path)) = &state.table.link {
-        sections.push(link_form(state, *provider, path));
+    let mut sections: Vec<Element<'_, Message>> = vec![toolbar(state, &layout)];
+    if let Some(link) = &state.table.link {
+        sections.push(link_form(state, link));
     }
     let (grouped, unreported): (Vec<Provider>, Vec<Provider>) =
         providers.into_iter().partition(|provider| {
@@ -585,7 +601,7 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
 }
 
 /// The pane's title with its sort order and Add account.
-fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element<'a, Message> {
+fn toolbar<'a>(state: &'a State, layout: &Layout) -> Element<'a, Message> {
     let action = |action| Message::AccountUi(action);
     let sort = crate::interaction::tooltip(
         crate::ui_controls::field::select(
@@ -604,7 +620,7 @@ fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element
     let add = state.can_add_account().then(|| {
         crate::ui_controls::popover(
             add_button,
-            state.table.add_menu.then(|| add_menu(state, browser_busy)),
+            state.table.add_menu.then(|| add_menu(state)),
             widget::popover::Position::Bottom,
             crate::ui_controls::Close::new(action(Action::AddMenu(false)), add_id(), |opener| {
                 action(Action::Escape(opener))
@@ -764,245 +780,180 @@ fn install_button<'a>(state: &State, provider: Provider) -> Element<'a, Message>
     }
 }
 
-/// The ways to add an account, for each provider in use that accounts can
-/// be added to.
-fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
-    let action = |action| Message::AccountUi(action);
-    let missing = |provider| state.cli_missing(provider);
-    let device = crate::device::selected();
-    let existing_home = |provider: Provider| -> Cow<'static, str> {
-        match device {
-            Some(device) => format!(
-                "Use a {} login and history already on {}",
-                provider.label(),
-                device.name
-            )
-            .into(),
-            None => format!(
-                "Use a {} login and history already on this computer",
-                provider.label()
-            )
-            .into(),
-        }
-    };
-    let claude = state.uses(Provider::Claude);
-    let codex = state.uses(Provider::Codex);
-    let antigravity = state.uses(Provider::Antigravity);
-    let mut items: Vec<Element<'a, Message>> = Vec::new();
-    if claude {
-        items.push(
-            crate::ui_controls::popover_item(
-                crate::ui_controls::provider_icon(Provider::Claude),
-                if missing(Provider::Claude) {
-                    "Install Claude"
-                } else {
-                    "Claude"
-                },
-                if missing(Provider::Claude) {
-                    state.provider_settings_status(Provider::Claude)
-                } else {
-                    "Sign in with a Claude subscription".into()
-                },
-                action(if missing(Provider::Claude) {
-                    Action::Install(Provider::Claude)
-                } else {
-                    Action::Add {
-                        provider: Provider::Claude,
-                        device: false,
-                    }
-                }),
-            )
-            .into(),
-        );
+/// The agent's name where there is room for one word.
+fn short_name(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "Claude",
+        provider => provider.label(),
     }
-    if codex {
-        items.push(
-            crate::ui_controls::popover_item(
-                crate::ui_controls::provider_icon(Provider::Codex),
-                if missing(Provider::Codex) {
-                    "Install Codex"
-                } else {
-                    "ChatGPT (Codex)"
-                },
-                if missing(Provider::Codex) {
-                    state.provider_settings_status(Provider::Codex)
-                } else if device.is_some() {
-                    "Sign in on another device with a one-time code".into()
-                } else if browser_busy {
-                    "A browser sign-in is pending; finish it or use a code".into()
-                } else {
-                    "Sign in through your browser".into()
-                },
-                action(Action::Add {
-                    provider: Provider::Codex,
-                    device: false,
-                }),
-            )
-            .on_press_maybe((!browser_busy || missing(Provider::Codex)).then(|| {
-                action(if missing(Provider::Codex) {
-                    Action::Install(Provider::Codex)
-                } else {
-                    Action::Add {
-                        provider: Provider::Codex,
-                        device: false,
-                    }
-                })
-            }))
-            .into(),
-        );
-        // A device always signs in with a code, which the item above does.
-        if device.is_none() && !missing(Provider::Codex) {
-            items.push(
+}
+
+/// The agents in use that accounts can be added to, one line each, and a
+/// folder that has a login already.
+fn add_menu(state: &State) -> Element<'_, Message> {
+    let action = |action| Message::AccountUi(action);
+    let mut items: Vec<Element<'_, Message>> = Account::PROVIDERS
+        .into_iter()
+        .filter(|provider| state.uses(*provider))
+        .map(|provider| {
+            let icon = crate::ui_controls::provider_icon(provider);
+            let name = short_name(provider);
+            if state.cli_missing(provider) {
+                crate::ui_controls::popover_item_noted(
+                    icon,
+                    name,
+                    if state.installing(provider) {
+                        "Installing…"
+                    } else {
+                        "Install"
+                    },
+                    action(Action::Install(provider)),
+                )
+                .into()
+            } else {
                 crate::ui_controls::popover_item(
-                    crate::ui_controls::provider_icon(Provider::Codex),
-                    "ChatGPT (Codex) with a code",
-                    "Sign in on another device with a one-time code",
+                    icon,
+                    name,
+                    "",
                     action(Action::Add {
-                        provider: Provider::Codex,
-                        device: true,
+                        provider,
+                        device: false,
                     }),
                 )
-                .into(),
-            );
-        }
-    }
-    if antigravity {
-        items.push(
-            crate::ui_controls::popover_item(
-                crate::ui_controls::provider_icon(Provider::Antigravity),
-                if missing(Provider::Antigravity) {
-                    "Install Antigravity"
-                } else {
-                    "Antigravity"
-                },
-                if missing(Provider::Antigravity) {
-                    state.provider_settings_status(Provider::Antigravity)
-                } else {
-                    "Sign in with a Google account".into()
-                },
-                action(if missing(Provider::Antigravity) {
-                    Action::Install(Provider::Antigravity)
-                } else {
-                    Action::Add {
-                        provider: Provider::Antigravity,
-                        device: false,
-                    }
-                }),
-            )
-            .into(),
-        );
-    }
-    // The form these open holds one home until it is added or refused.
-    let linking = state.table.linking;
-    for (used, provider, title) in [
-        (claude, Provider::Claude, "Existing Claude home"),
-        (codex, Provider::Codex, "Existing Codex home"),
-        (
-            antigravity,
-            Provider::Antigravity,
-            "Existing Antigravity home",
-        ),
-    ] {
-        if used {
-            let start = action(Action::LinkStart(provider));
-            items.push(
-                crate::ui_controls::popover_item(
-                    crate::ui_controls::provider_icon(provider),
-                    title,
-                    if linking {
-                        Cow::Borrowed("Another home is still being added")
-                    } else {
-                        existing_home(provider)
-                    },
-                    start.clone(),
-                )
-                .on_press_maybe((!linking).then_some(start))
-                .into(),
-            );
-        }
-    }
-    // What follows the rows isn't one of them: the pointer rings none of it.
-    let mut items = vec![
-        crate::ui_controls::pointer_moves_focus(
-            widget::column::with_children(items).spacing(space::XXS),
-        ),
-        design::horizontal_rule(),
-    ];
-    if codex {
-        items.push(
-            crate::ui_controls::field::checkbox(state.table.own_codex_config)
-                .label("Keep a separate Codex configuration")
-                .on_toggle(|own| Message::AccountUi(Action::OwnCodexConfig(own)))
-                .into(),
-        );
-    }
+                .into()
+            }
+        })
+        .collect();
     items.push(
-        design::caption(add_menu_note(claude, codex, antigravity))
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+        widget::container(widget::divider::horizontal::light())
+            .padding([space::XS, space::S])
             .into(),
     );
-    widget::container(widget::column::with_children(items).spacing(space::XXS))
-        .id(open_menu_id())
-        .width(300)
-        .into()
-}
-
-/// What the add menu says about how new accounts relate to each other and to
-/// the system login, for the providers it offers.
-fn add_menu_note(claude: bool, codex: bool, antigravity: bool) -> String {
-    let mut note = String::from("Logins stay separate.");
-    match (claude, codex) {
-        (true, true) => note.push_str(
-            " Codex accounts can share preferences; new Claude accounts start with a copy of your preferences.",
-        ),
-        (true, false) => {
-            note.push_str(" New Claude accounts start with a copy of your preferences.")
-        }
-        (false, true) => note.push_str(" Codex accounts can share preferences."),
-        (false, false) => {}
-    }
-    if antigravity {
-        note.push_str(" Each Antigravity account keeps its own chats.");
-    }
-    note
-}
-
-fn link_form<'a>(state: &'a State, provider: Provider, path: &'a str) -> Element<'a, Message> {
-    let name = provider.label();
-    let title = match crate::device::selected() {
-        Some(device) => format!("Use an existing {name} home on {}", device.name),
-        None => format!("Use an existing {name} home"),
-    };
-    widget::container(
-        widget::column::with_children(vec![
-            design::heading(title).into(),
-            design::caption(format!("Choose the folder {name} keeps its chats and settings in. They stay where they are, and removing the account from cagents leaves them there."))
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                .into(),
-            crate::ui_controls::field::text("Full path to the folder", path)
-                .secure(state.address_display.path(path) != path)
-                .id(link_id())
-                .on_input(|value| Message::AccountUi(Action::LinkInput(value)))
-                .on_submit(|_| Message::AccountUi(Action::LinkCommit))
-                .width(Length::Fill)
-                .into(),
-            widget::row::with_children(vec![
-                crate::ui_controls::button::secondary("Cancel")
-                    .on_press_maybe((!state.table.linking).then_some(Message::AccountUi(Action::LinkCancel)))
-                    .into(),
-                crate::ui_controls::button::primary("Use home")
-                    .instead("Adding…", state.table.linking)
-                    .on_press_maybe((!state.table.linking && !path.trim().is_empty()).then_some(Message::AccountUi(Action::LinkCommit)))
-                    .into(),
-            ])
-            .spacing(space::S)
-            .into(),
-        ])
-        .spacing(space::S),
-    )
-    .padding(space::M)
-    .class(design::surface(Some(design::raised), [design::RADIUS_M; 4], true))
+    items.push(
+        crate::ui_controls::popover_item(
+            Icon::Folder,
+            "From a folder…",
+            "",
+            action(Action::LinkStart),
+        )
+        // The form holds one folder until it is added or refused.
+        .on_press_maybe((!state.table.linking).then(|| action(Action::LinkStart)))
+        .into(),
+    );
+    widget::container(crate::ui_controls::pointer_moves_focus(
+        widget::column::with_children(items).spacing(space::XXS),
+    ))
+    .id(open_menu_id())
+    .width(ADD_MENU_WIDTH)
     .into()
+}
+
+/// Adds a folder that has a login already: one that was found, or any other
+/// by its path. The agent is asked for only where the files don't tell it.
+fn link_form<'a>(state: &'a State, link: &'a Link) -> Element<'a, Message> {
+    let action = |action| Message::AccountUi(action);
+    let linking = state.table.linking;
+    let device = crate::device::selected();
+    let mut parts: Vec<Element<'a, Message>> = vec![
+        widget::row::with_children(vec![
+            design::heading(match device {
+                Some(device) => format!("Add a folder on {}", device.name),
+                None => "Add a folder".to_owned(),
+            })
+            .width(Length::Fill)
+            .into(),
+            crate::ui_controls::icon_button(Icon::Close, "Cancel")
+                .compact()
+                .on_press_maybe((!linking).then(|| action(Action::LinkCancel)))
+                .into(),
+        ])
+        .align_y(Alignment::Center)
+        .into(),
+    ];
+    let rows = |rows: Vec<Element<'a, Message>>| -> Element<'a, Message> {
+        crate::ui_controls::pointer_moves_focus(
+            widget::column::with_children(rows).spacing(space::XXS),
+        )
+    };
+    if !link.found.is_empty() && !link.ask {
+        parts.push(rows(
+            link.found
+                .iter()
+                .map(|(provider, path)| {
+                    let shown = crate::ui_controls::display_path(path);
+                    let press = action(Action::LinkFound(*provider, path.clone()));
+                    crate::ui_controls::popover_item(
+                        crate::ui_controls::provider_icon(*provider),
+                        state.address_display.path(&shown).into_owned(),
+                        "",
+                        press.clone(),
+                    )
+                    .on_press_maybe((!linking).then_some(press))
+                    .into()
+                })
+                .collect(),
+        ));
+    }
+    let path = link.path.as_str();
+    let ready = !linking && !path.trim().is_empty() && !link.ask;
+    let mut entry: Vec<Element<'a, Message>> = vec![
+        crate::ui_controls::field::text("Path to the folder", path)
+            .secure(state.address_display.path(path) != path)
+            .id(link_id())
+            .on_input(|value| Message::AccountUi(Action::LinkInput(value)))
+            .on_submit(|_| Message::AccountUi(Action::LinkCommit))
+            .width(Length::Fill)
+            .into(),
+    ];
+    // The picker shows this computer's folders.
+    if device.is_none() {
+        entry.push(
+            crate::ui_controls::icon_button(Icon::Folder, "Choose a folder")
+                .on_press_maybe((!linking).then(|| action(Action::LinkBrowse)))
+                .into(),
+        );
+    }
+    entry.push(
+        crate::ui_controls::button::primary("Add")
+            .instead("Adding…", linking)
+            .on_press_maybe(ready.then(|| action(Action::LinkCommit)))
+            .into(),
+    );
+    parts.push(
+        widget::row::with_children(entry)
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into(),
+    );
+    if link.ask {
+        parts.push(design::body("Which agent is this folder for?").into());
+        parts.push(rows(
+            Account::PROVIDERS
+                .into_iter()
+                .filter(|provider| state.uses(*provider))
+                .map(|provider| {
+                    let press = action(Action::LinkAgent(provider));
+                    crate::ui_controls::popover_item(
+                        crate::ui_controls::provider_icon(provider),
+                        short_name(provider),
+                        "",
+                        press.clone(),
+                    )
+                    .id(link_agent_id(provider))
+                    .on_press_maybe((!linking).then_some(press))
+                    .into()
+                })
+                .collect(),
+        ));
+    }
+    widget::container(widget::column::with_children(parts).spacing(space::S))
+        .padding(space::M)
+        .class(design::surface(
+            Some(design::raised),
+            [design::RADIUS_M; 4],
+            true,
+        ))
+        .into()
 }
 
 /// A provider's heading: its glyph where the rows beneath have their choice,
@@ -1246,7 +1197,7 @@ fn group<'a>(
         ));
     }
     for login in logins {
-        lines.push(login_row(login));
+        lines.push(login_row(login, app.signs_in_by_browser(login)));
     }
     // A missing CLI stops every account of the provider, so the group says
     // so once, with its remedy, rather than each row reporting a failed check.

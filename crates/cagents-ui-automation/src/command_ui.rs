@@ -1495,7 +1495,6 @@ impl State {
                 crate::interaction::reveal_focus(body),
                 crate::design::base,
             )
-            .into()
         });
         // Why something was refused is told where scrolling can't hide it.
         let told = self.told().map(|told| {
@@ -1606,11 +1605,7 @@ impl State {
     fn nothing(&self) -> Option<Element<'_, Action>> {
         use crate::ui_controls::{Icon, button, placeholder};
 
-        if self.is_open()
-            || self.draft.is_some()
-            || !self.rows.is_empty()
-            || !self.proposals.is_empty()
-        {
+        if self.is_open() || !self.rows.is_empty() || !self.proposals.is_empty() {
             return None;
         }
         Some(match &self.catalog {
