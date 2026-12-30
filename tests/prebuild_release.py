@@ -118,6 +118,9 @@ class Prebuild(unittest.TestCase):
             "CAGENTS_BUILD_LOCK": str(self.lock), "PATH": f"{bin_directory}:{os.environ['PATH']}"})
         environment.start()
         self.addCleanup(environment.stop)
+        # The caller's own build admission, which every build here would record.
+        for name in ("CAGENTS_BUILD_IDLE", "CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS"):
+            os.environ.pop(name, None)
         hand_over_patch = patch.object(prebuild, "hand_over", lambda *_: None)
         hand_over_patch.start()
         self.addCleanup(hand_over_patch.stop)
