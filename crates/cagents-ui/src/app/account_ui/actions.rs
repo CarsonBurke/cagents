@@ -2097,7 +2097,8 @@ impl Cagents {
                 Task::none()
             }
             Action::OpenAddMenu => {
-                let open = self.update_account_ui(Action::OpenPane);
+                // Keep the Quick Chat draft, but uncover the Accounts toolbar.
+                let open = self.leave_quick_chat_for(Self::open_accounts_at_top);
                 if self.account_ui.can_add_account() && self.accounts_pane_on_screen() {
                     return Task::batch([open, self.update_account_ui(Action::AddMenu(true))]);
                 }
@@ -2251,15 +2252,7 @@ impl Cagents {
                 self.account_ui.table.close_popups();
                 self.account_ui.table.link = Some((Provider::Antigravity, path));
                 // Set up the form first so opening Accounts focuses its input.
-                let open = self.update_account_ui(Action::OpenPane);
-                Task::batch([
-                    open,
-                    iced::widget::operation::snap_to(
-                        table::scroll_id(),
-                        iced::widget::scrollable::RelativeOffset::START,
-                    )
-                    .map(cosmic::Action::App),
-                ])
+                self.open_accounts_at_top()
             }
             Action::LinkInput(path) => {
                 if !self.account_ui.table.linking
@@ -2930,6 +2923,18 @@ impl Cagents {
                 Task::batch([self.save_settings_task(false), self.refresh_forecasts()])
             }
         }
+    }
+
+    fn open_accounts_at_top(&mut self) -> Task<Message> {
+        let open = self.update_account_ui(Action::OpenPane);
+        Task::batch([
+            open,
+            iced::widget::operation::snap_to(
+                table::scroll_id(),
+                iced::widget::scrollable::RelativeOffset::START,
+            )
+            .map(cosmic::Action::App),
+        ])
     }
 
     /// Puts the keyboard in the pane's open menu, when one was opened with it.

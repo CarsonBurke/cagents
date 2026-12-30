@@ -1233,6 +1233,26 @@ fn tab_walks_keyboard_and_click_opened_pickers_inside_the_box() {
     }
 }
 
+#[test]
+fn adding_a_provider_uncovers_accounts_and_keeps_the_quick_chat_draft() {
+    let (mut app, _, _) = in_a_chat_with(Provider::Claude);
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut window = Window::new(&mut app);
+    press(&mut window, [shortcut()]);
+    write(&mut window, "keep this draft");
+    let card = shown(window.app).target.card;
+    window.focus(&card_control_id(card, MODEL_PICKER_CONTROL));
+    press(&mut window, [named(Named::Enter)]);
+    window.focus(&card_control_id(card, "chat-add-provider"));
+    press(&mut window, [named(Named::Enter)]);
+    assert!(!window.app.quick_chat.is_shown());
+    assert!(window.app.accounts_pane_on_screen());
+    assert_eq!(
+        chat_runtime(window.app, card).composer.text().trim_end(),
+        "keep this draft"
+    );
+}
+
 /// With the Model Picker or `+` Actions Menu open inside the box, Tab and
 /// Shift+Tab walk the open overlay controls and wrap cleanly inside the box
 /// without dual focus and without ever leaking to Settings or panes behind it.

@@ -1285,6 +1285,7 @@ fn closing_the_accounts_popover_by_its_control_keeps_the_keyboard_there() {
 #[test]
 fn adding_a_provider_from_chat_opens_the_accounts_add_menu() {
     let mut app = context_inspector_test_app(false);
+    drop(app.workspace.resize_viewport(1600.0));
     let _ = app.update(Message::AccountUi(Action::OpenAddMenu));
     assert!(app.accounts_pane_on_screen());
     assert!(app.account_ui.table.add_menu);
