@@ -1699,7 +1699,7 @@ fn every_answer_carries_a_mark_and_stays_one_control() {
 }
 
 #[test]
-fn pending_request_title_is_live_in_the_conversation_only() {
+fn pending_request_title_is_live() {
     use iced::Size;
     use iced::advanced::{Layout, mouse};
 
@@ -1719,9 +1719,9 @@ fn pending_request_title_is_live_in_the_conversation_only() {
     };
     let renderer = crate::app::tests::headless_renderer();
     let answer_context = AnswerContext::fixture(TerminalId::new());
-    for (surface, live) in [
-        (RequestSurface::Transcript, Live::Polite),
-        (RequestSurface::Permissions, Live::Off),
+    for surface in [
+        RequestSurface::Transcript,
+        RequestSurface::TranscriptOverSubagent,
     ] {
         let mut view = RequestCard {
             available: false,
@@ -1736,7 +1736,7 @@ fn pending_request_title_is_live_in_the_conversation_only() {
         let title = a11y_nodes(&nodes)
             .find(|node| node.node().label() == Some(request.title.as_str()))
             .expect("the request title is exposed");
-        assert_eq!(title.node().live(), Some(live));
+        assert_eq!(title.node().live(), Some(Live::Polite));
     }
 }
 
@@ -9169,7 +9169,7 @@ fn a_permission_mode_for_the_next_turn_says_so_in_the_footer() {
         );
     }
 
-    // One that allows more can't be taken for more than the turn has.
+    // One that the turn goes on as if it had reads as in force.
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     let modes = &mut snapshot.capabilities.permission_modes;
     modes.push("bypassPermissions".into());
@@ -9182,6 +9182,13 @@ fn a_permission_mode_for_the_next_turn_says_so_in_the_footer() {
     );
     let names = laid.footer_names.join(" | ");
     assert!(names.contains("next turn YOLO"), "{names}");
+
+    // A turn that never asks goes on without it.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.permission_mode = Some("dontAsk".into());
+    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
+    let text = laid.footer_text.join(" | ");
+    assert!(text.contains("Next turn: YOLO"), "{text}");
 
     // With no turn left to wait for, it is the one that counts.
     Arc::make_mut(&mut runtime.snapshot).next_permission_mode = Some("default".into());
@@ -15544,7 +15551,10 @@ fn what_an_approval_would_remember_is_named_and_written_out() {
     );
     let answers = Answers::new();
     let answer_context = AnswerContext::fixture(TerminalId::new());
-    for surface in [RequestSurface::Transcript, RequestSurface::Permissions] {
+    for surface in [
+        RequestSurface::Transcript,
+        RequestSurface::TranscriptOverSubagent,
+    ] {
         let mut element = RequestCard {
             surface,
             ..RequestCard::new(

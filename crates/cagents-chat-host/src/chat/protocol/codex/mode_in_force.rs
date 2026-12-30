@@ -450,7 +450,7 @@ impl Codex {
             .mode_on_the_way()
             .or_else(|| self.settling.as_ref()?.reported.as_deref())
             .or(self.permission_mode.as_deref())
-            .filter(|mode| self.mode_of_turn() != Some(*mode))
+            .filter(|mode| self.mode_shown() != Some(*mode))
             .map(str::to_owned);
         if next != self.next_mode_told {
             self.next_mode_told.clone_from(&next);

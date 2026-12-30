@@ -28,7 +28,6 @@ pub(in crate::app::chat_ui) enum RequestSurface {
     /// Shown above the subagent bar while a subagent's transcript is open, so
     /// the card makes clear that the request belongs to the main conversation.
     TranscriptOverSubagent,
-    Permissions,
 }
 
 /// The keys a card says it takes, which are only ever the ones that work.
@@ -215,18 +214,14 @@ impl<'a> RequestCard<'a> {
     /// The card, where keys answer it: in the conversation, and unless it is
     /// a question, which is a form of its own.
     fn card_with_keys(&self) -> Option<&'a Card> {
-        self.card.filter(|_| {
-            self.surface != RequestSurface::Permissions
-                && self.request.kind != chat::RequestKind::Question
-        })
+        self.card
+            .filter(|_| self.request.kind != chat::RequestKind::Question)
     }
 
     /// Whether this is a question in the conversation, whose fields the
     /// keyboard comes to from the message box and goes back from.
     fn asks_with_keys(&self) -> bool {
-        self.card.is_some()
-            && self.surface != RequestSurface::Permissions
-            && self.request.kind == chat::RequestKind::Question
+        self.card.is_some() && self.request.kind == chat::RequestKind::Question
     }
 
     /// `card`, a question, where Escape on any of its controls goes back to
@@ -252,13 +247,6 @@ impl<'a> RequestCard<'a> {
     }
 
     fn heading(&self) -> Vec<Element<'a, Message>> {
-        // Announce pending requests where they arrive, even if the controls
-        // are temporarily disabled. Opening the permissions view shows them
-        // again.
-        let live = match self.surface {
-            RequestSurface::Transcript | RequestSurface::TranscriptOverSubagent => Live::Polite,
-            RequestSurface::Permissions => Live::Off,
-        };
         let raw_title = self
             .card
             .and_then(|card| card.subject.as_ref())
@@ -291,7 +279,12 @@ impl<'a> RequestCard<'a> {
                         .expect("a request is a wait"),
                     design::ROW_ICON_SIZE,
                 ),
-                design::heading(title).live(live).width(Length::Fill).into(),
+                // Announced where it arrives, even while its controls are
+                // disabled.
+                design::heading(title)
+                    .live(Live::Polite)
+                    .width(Length::Fill)
+                    .into(),
             ])
             .spacing(step::GAP_S)
             .align_y(Alignment::Center)
@@ -904,21 +897,11 @@ impl<'a> RequestCard<'a> {
                 if is_submit && requires_answers && self.answerable() {
                     control = control.disabled_reason(incomplete_answer_reason(request));
                 }
-                // Custom IDs retain state globally in iced. The transcript
-                // and popup render the same answers simultaneously, so each
-                // names its own.
-                let control: Element<'a, Message> = match self.surface {
-                    RequestSurface::Permissions => control
-                        .id(answer_control_id(self.target, self.card, choice))
+                let control: Element<'a, Message> = match with_keys {
+                    Some(card) => control
+                        .id(card_answer_id(self.target, card.serial, &choice.id))
                         .into(),
-                    RequestSurface::Transcript | RequestSurface::TranscriptOverSubagent => {
-                        match with_keys {
-                            Some(card) => control
-                                .id(card_answer_id(self.target, card.serial, &choice.id))
-                                .into(),
-                            None => control.into(),
-                        }
-                    }
+                    None => control.into(),
                 };
                 if choice.description.is_empty() || lists_terms(request, choice) {
                     control
@@ -927,13 +910,7 @@ impl<'a> RequestCard<'a> {
                 }
             })
             .collect();
-        // The permissions popover has keys of its own for moving between
-        // answers, so a note is written here, in the conversation, which
-        // stays in view beneath it.
-        if !self.noting
-            && self.surface != RequestSurface::Permissions
-            && noted_refusal(request).is_some()
-        {
+        if !self.noting && noted_refusal(request).is_some() {
             // Escape puts a note away with what was written in it.
             let opener =
                 crate::ui_controls::button::quiet(if denial_noted(request, self.answers) {

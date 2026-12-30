@@ -4622,14 +4622,9 @@ impl Runtime {
         // aligns above the control that opened it, matching the model picker.
         // When both toggles (or neither) are present, fall back to the footer
         // row so either toggle closes cleanly while presses elsewhere dismiss.
-        let mut permissions_popup = self.permission_picker.then(|| {
-            self.permissions_view(
-                available,
-                content_width - 32.0,
-                prompt_answering.clone(),
-                permission_footer,
-            )
-        });
+        let mut permissions_popup = self
+            .permission_picker
+            .then(|| self.permissions_view(available, content_width - 32.0, permission_footer));
         let permissions_close = |toggles: &[&str]| {
             self.picker_close(
                 super::super::PERMISSION_PICKER_CONTROL,

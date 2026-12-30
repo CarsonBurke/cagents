@@ -11062,6 +11062,74 @@ fn a_wider_mode_is_saved_only_once_the_process_has_it() {
     assert_eq!(handle.permission_mode(), Some(mode));
 }
 
+/// Codex takes a mode only for the turns that follow, and the one it is chosen
+/// in can outlast any patience. A mode chosen after it ends the wait for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mode_chosen_in_a_long_turn_counts_once_that_ends() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_in_a_long_turn_counts_once_that_ends").is_some() {
+        return;
+    }
+    let mut chat = Limited::codex_launched(
+        &["--ask-for-approval", "on-request", "--sandbox", "read-only"],
+        r#"{"approvalPolicy":"on-request","sandbox":{"type":"readOnly"}}"#,
+    );
+    // It looks at the chat as well.
+    chat.courier = None;
+    let home = chat.accounts.default.resolved_home().unwrap();
+    let answers = std::fs::read_to_string(home.join("fixture-turn.json")).unwrap();
+    let mut works: serde_json::Value = serde_json::from_str(&answers).unwrap();
+    works["running"] = serde_json::json!({"items": [], "seconds": 3600});
+    std::fs::write(home.join("fixture-turn.json"), works.to_string()).unwrap();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("the provider becoming ready", || handle.is_ready());
+    chat.prompt(id, "Build it");
+    eventually("the turn beginning", || {
+        handle.turn_state().running && handle.permission_mode().is_some()
+    });
+    let conversation = chat.named(id);
+    let confirmed = || chat.host.services().owed_modes().confirmed(&conversation);
+    let waiting = || {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| Some(task.ok()?.path()))
+            .filter(|task| {
+                std::fs::read_to_string(task.join("comm"))
+                    .is_ok_and(|name| name.trim() == "chat-mode")
+            })
+            .collect::<Vec<_>>()
+    };
+    eventually("nothing being given at the start", || waiting().is_empty());
+    let choose = |mode: &str, patience| {
+        let choosing = choosing_mode(&chat.host, id, mode).unwrap();
+        handle
+            .choose_mode(mode.into())
+            .map_err(String::from)
+            .unwrap();
+        drop(choosing);
+        eventually("the mode following the turn", || {
+            handle.permission_modes() == (Some("readOnly".into()), Some(mode.into()))
+        });
+        mode_chosen_within(&chat.host, id, &handle, mode.into(), patience);
+    };
+    choose("workspaceWrite", MODE_ARRIVES);
+    eventually("the choice being waited for", || waiting().len() == 1);
+    let earlier = waiting();
+    choose("yolo", Duration::ZERO);
+    eventually("only the later choice being waited for", || {
+        let waiting = waiting();
+        waiting.len() == 1 && waiting != earlier
+    });
+    assert_eq!(confirmed(), None);
+    chat.command(id, Command::Interrupt);
+    eventually("the mode counting", || {
+        confirmed().as_deref() == Some("yolo")
+    });
+    assert_eq!(handle.permission_modes(), (Some("yolo".into()), None));
+    eventually("nothing being waited for", || waiting().is_empty());
+}
+
 /// The turn a mode is chosen in goes on while the provider takes it up. Nothing
 /// begins another one there without it, whatever would.
 #[test]

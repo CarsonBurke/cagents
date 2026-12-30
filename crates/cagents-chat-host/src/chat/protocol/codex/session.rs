@@ -2033,7 +2033,7 @@ impl Codex {
             self.mode_unreported = None;
         }
         // A turn under way can have less than the thread has by now.
-        let shown = self.mode_of_turn().map(str::to_owned);
+        let shown = self.mode_shown().map(str::to_owned);
         step.events.push(Event::PermissionMode(shown));
         self.tell_let_go(step);
         let offers = self.capabilities();

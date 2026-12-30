@@ -6646,7 +6646,9 @@ fn give_mode_within(host: &SharedHost, chat: TerminalId, patience: Duration) {
     {
         return;
     }
-    follow_mode(host, chat, &handle, patience, move |host, handle| {
+    // What isn't given in time stays owed, and is given before anything begins.
+    let waits = |_: &runtime::Handle| false;
+    follow_mode(host, chat, &handle, patience, waits, move |host, handle| {
         if owed_mode(host, chat, handle).is_none() {
             return true;
         }
@@ -6655,14 +6657,16 @@ fn give_mode_within(host: &SharedHost, chat: TerminalId, patience: Duration) {
     });
 }
 
-/// Looks at the process of `chat` until what `arrived` waits for has, for at
-/// most `patience`, and then has the mail go out that waited for it, which
-/// nothing else tells the courier.
+/// Looks at the process of `chat` until what `arrived` waits for has, and then
+/// has the mail go out that waited for it, which nothing else tells the courier.
+/// It gives up after `patience`, though never while the process `waits` for its
+/// turn to end, nor before it had time to take the mode once that did.
 fn follow_mode(
     host: &SharedHost,
     chat: TerminalId,
     handle: &runtime::Handle,
     patience: Duration,
+    waits: impl Fn(&runtime::Handle) -> bool + Send + 'static,
     arrived: impl Fn(&SharedHost, &runtime::Handle) -> bool + Send + 'static,
 ) {
     let (host, handle) = (Arc::downgrade(host), handle.clone());
@@ -6670,10 +6674,8 @@ fn follow_mode(
         .name("chat-mode".into())
         .spawn(move || {
             let begun = Instant::now();
-            // One that waits for the turn to end has all the time that takes.
-            while (begun.elapsed() < patience || handle.permission_modes().1.is_some())
-                && !handle.is_completed()
-            {
+            let mut until = begun + patience;
+            while !handle.is_completed() {
                 let Some(host) = host.upgrade() else {
                     return;
                 };
@@ -6682,6 +6684,13 @@ fn follow_mode(
                     return;
                 }
                 drop(host);
+                let now = Instant::now();
+                if waits(&handle) {
+                    until = until.max(now + CONFIRM);
+                }
+                if now >= until {
+                    return;
+                }
                 std::thread::sleep(if begun.elapsed() < CONFIRM {
                     POLL
                 } else {
@@ -6704,11 +6713,26 @@ pub(in crate::host) fn mode_chosen(
     handle: &runtime::Handle,
     mode: String,
 ) {
+    mode_chosen_within(host, chat, handle, mode, MODE_ARRIVES);
+}
+
+fn mode_chosen_within(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &runtime::Handle,
+    mode: String,
+    patience: Duration,
+) {
     // By the time the process has it, the conversation can have stopped at a
     // limit. The choice was not for when it goes on then.
     let later = with_registry(host, |registry| registry.limit_wait_of(chat))
         .is_ok_and(|wait| wait.is_some());
-    follow_mode(host, chat, handle, MODE_ARRIVES, move |host, handle| {
+    let waits = |handle: &runtime::Handle| handle.permission_modes().1.is_some();
+    follow_mode(host, chat, handle, patience, waits, move |host, handle| {
+        // Whoever noted the later choice waits for that one.
+        if waits::chose_another(host, chat, &mode) {
+            return true;
+        }
         let arrived = waits::mode_arrived(host, chat, handle, &mode, later);
         if arrived {
             settle_earlier_mode(host, chat);

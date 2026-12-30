@@ -2181,9 +2181,8 @@ couldn't decide this: …" when its runs failed or its answer couldn't be given,
 decided nothing, such as failed ones, are under **Unfinished runs**; **Run history** has
 them all. **Run now** has it answer what is waiting, including prompts it left for you
 or that waited before you turned it on. A waiting prompt says whether an automation will
-decide it or has left it for you, and offers **Turn off for this chat** (both in the
-chat and on that pending approval inside the chat's permissions menu), which also holds
-when you resume it; when no prompt is waiting, use
+decide it or has left it for you, and offers **Turn off for this chat**, which also
+holds when you resume it; when no prompt is waiting, use
 `cagents automation session SESSION_ID off` (or `on`). Only you can change these
 settings.
 
@@ -3314,10 +3313,12 @@ allows more:
   files that a link leads to.
 
 A subagent's requests are answered the same way if it runs in the mode of the
-turn that started it. Choosing another mode or stopping the turn ends this at
-once, and so does a restart of the daemon; requests are then shown again. A mode
-that allows less counts from the next turn, which the chat says beside the
-message box, with **Stop this turn** in the menu.
+turn that started it and you haven't stopped it. Choosing another mode or
+stopping the turn ends this at once, and so does a restart of the daemon;
+requests are then shown again. Network or further access that the turn was
+already given stays until the turn ends. Where the turn still differs from the
+mode you chose, the control beside the message box says **Next turn**, and the
+permissions menu says what differs and offers **Stop this turn**.
 A goal stopped by a usage limit goes on when its chat carries on by itself on
 the same account.
 A goal belongs to the account it was set on: after moving the chat to another

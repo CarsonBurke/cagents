@@ -141,6 +141,11 @@ fn modes(step: &Step) -> (Option<Option<&str>>, Option<Option<&str>>) {
     modes
 }
 
+/// The mode the chat says the turn has, and the one it says follows.
+fn told(codex: &Codex) -> (Option<&str>, Option<&str>) {
+    (codex.mode_shown(), codex.next_mode_told.as_deref())
+}
+
 #[test]
 fn a_turn_keeps_its_mode_until_it_ends_and_the_next_has_the_one_picked() {
     let mut codex = asking();
@@ -216,6 +221,32 @@ fn full_access_gives_no_answer_that_outlasts_the_turn() {
         Path::new("/project/new"),
         json!({"grantRoot":"/project"}),
     ));
+}
+
+/// Codex can't take it back from a turn, so the chat doesn't say that the turn
+/// has the mode it began in.
+#[test]
+fn access_given_to_the_turn_stays_until_it_ends() {
+    let mut codex = asking();
+    pick(&mut codex, "yolo");
+    let access = || json!({"permissions":{"network":{"enabled":true}}});
+    let method = "item/permissions/requestApproval";
+    let given = ask(&mut codex, method, access());
+    assert_eq!(modes(&given), (Some(None), None));
+    let again = ask(&mut codex, method, access());
+    assert_eq!(modes(&again), (None, None), "it is told once");
+    pick(&mut codex, "readOnly");
+    assert_eq!(told(&codex), (None, Some("readOnly")));
+    shown(&command(&mut codex, json!({})));
+    let ended = boundary(&mut codex, "turn/completed", TURN);
+    assert_eq!(modes(&ended), (Some(Some("readOnly")), Some(None)));
+
+    // Where none was given, nothing differs from the mode picked.
+    let mut codex = asking();
+    pick(&mut codex, "yolo");
+    allowed(&command(&mut codex, json!({})));
+    pick(&mut codex, "readOnly");
+    assert_eq!(told(&codex), (Some("readOnly"), None));
 }
 
 #[test]
@@ -348,6 +379,36 @@ fn a_new_connection_starts_without_it() {
     assert!(codex.ahead.is_none());
 }
 
+/// Working in `mode` for the thread.
+fn subagent(codex: &mut Codex, mode: Option<&str>) {
+    let mut child = adapter();
+    child.thread = Some("child".into());
+    child.is_child = true;
+    child.permission_mode = mode.map(str::to_owned);
+    codex.children.insert("child".into(), Box::new(child));
+    codex
+        .receive(json!({"method":"turn/started","params":{"threadId":"child",
+            "turn":{"id":"child-turn","status":"inProgress","items":[]}}}))
+        .unwrap();
+}
+
+#[test]
+fn a_subagent_being_stopped_is_allowed_nothing() {
+    let mut codex = asking();
+    subagent(&mut codex, Some("readOnly"));
+    pick(&mut codex, "yolo");
+    let asked = || json!({"threadId":"child","turnId":"child-turn"});
+    let step = command(&mut codex, asked());
+    assert!(answered(&step).is_some());
+    codex
+        .command(Command::StopSubagent { id: "child".into() })
+        .unwrap();
+    let step = command(&mut codex, asked());
+    assert_eq!(answered(&step), None);
+    // The others go on.
+    allowed(&command(&mut codex, json!({})));
+}
+
 #[test]
 fn a_subagent_is_answered_for_only_in_the_mode_of_the_turn() {
     for (mode, answers) in [
@@ -357,15 +418,7 @@ fn a_subagent_is_answered_for_only_in_the_mode_of_the_turn() {
         (None, false),
     ] {
         let mut codex = asking();
-        let mut child = adapter();
-        child.thread = Some("child".into());
-        child.is_child = true;
-        child.permission_mode = mode.map(str::to_owned);
-        codex.children.insert("child".into(), Box::new(child));
-        codex
-            .receive(json!({"method":"turn/started","params":{"threadId":"child",
-                "turn":{"id":"child-turn","status":"inProgress","items":[]}}}))
-            .unwrap();
+        subagent(&mut codex, mode);
         pick(&mut codex, "yolo");
         let step = command(
             &mut codex,

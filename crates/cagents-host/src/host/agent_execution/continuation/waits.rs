@@ -2430,6 +2430,13 @@ impl ChoosingMode {
     }
 }
 
+/// Whether the person chose another mode for `chat` since `mode`.
+pub(super) fn chose_another(host: &SharedHost, chat: TerminalId, mode: &str) -> bool {
+    let modes = host.services().owed_modes();
+    super::place(host, chat)
+        .is_some_and(|place| modes.chose_another(&place.name, |chosen| place.same(chosen, mode)))
+}
+
 /// Whether the process of `chat` has the `mode` the person chose for it, which
 /// then counts wherever the conversation goes on. False too while something
 /// else decides its mode. It was chosen for `later` where the conversation

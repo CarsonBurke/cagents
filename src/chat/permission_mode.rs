@@ -2,7 +2,7 @@
 //! every client says it: the desktop's pickers and the phone's.
 
 use crate::agent::Provider;
-use crate::agent_execution::permission::{allows_no_more, codex_launch};
+use crate::agent_execution::permission::codex_launch;
 
 /// The mode that has the agent explore and plan before it changes anything.
 pub const PLAN: &str = "plan";
@@ -170,24 +170,31 @@ pub const UNTIL_TURN_ENDS: &str = "In force until this turn ends";
 /// Says that the turn under way goes on in `now` after `next` was chosen, where
 /// the person would notice. A turn that asks is answered as YOLO would have it
 /// from the moment that is chosen, so it goes on as if it had that.
+///
+/// Codex's read-only turn that asks has its file changes in the folder allowed
+/// from the moment workspace write is chosen, but not its commands. A turn that
+/// no mode stands for can have been given access that it keeps.
 pub fn turn_keeps(provider: Provider, now: Option<&str>, next: &str) -> Option<String> {
-    let as_chosen = skips_approvals(next) && !now.is_some_and(|now| never_asks(provider, now));
-    (!as_chosen).then(|| {
-        let now = now.map_or_else(
-            || own(provider).into(),
-            |now| std::borrow::Cow::Borrowed(label(provider, now)),
-        );
-        format!("This turn keeps {now}.")
-    })
-}
-
-/// Whether `next`, chosen while a turn goes on in `now`, is known to allow what
-/// that does and more. One that allows less must not read as in force yet.
-pub fn goes_beyond(provider: Provider, now: Option<&str>, next: &str) -> bool {
-    match now {
-        Some(now) => !same_mode(provider, now, next) && allows_no_more(provider, next, now),
-        None => skips_approvals(next),
+    let asks = !now.is_some_and(|now| never_asks(provider, now));
+    if asks && skips_approvals(next) {
+        return None;
     }
+    let Some(now) = now else {
+        return Some("This turn keeps the access it was given.".into());
+    };
+    let writes = provider == Provider::Codex
+        && matches!(
+            codex_launch(spec_mode(provider, next)),
+            (
+                "on-request" | "on-failure" | "never",
+                Some("workspace-write")
+            )
+        );
+    Some(if asks && writes && codex_reads_only(now) {
+        "Commands still ask until this turn ends.".into()
+    } else {
+        format!("This turn keeps {}.", label(provider, now))
+    })
 }
 
 /// The name of `provider`'s permission mode `mode`, which cagents knows by
@@ -555,7 +562,23 @@ mod tests {
         );
         assert_eq!(
             keeps(Some("readOnly"), "workspaceWrite").as_deref(),
+            Some("Commands still ask until this turn ends.")
+        );
+        assert_eq!(
+            keeps(Some("readOnly"), "never/workspace-write").as_deref(),
+            Some("Commands still ask until this turn ends.")
+        );
+        assert_eq!(
+            keeps(Some("readOnly"), "untrusted/workspace-write").as_deref(),
             Some("This turn keeps Read only.")
+        );
+        assert_eq!(
+            keeps(Some("never/read-only"), "workspaceWrite").as_deref(),
+            Some("This turn keeps Read only, never ask.")
+        );
+        assert_eq!(
+            keeps(None, "readOnly").as_deref(),
+            Some("This turn keeps the access it was given.")
         );
         assert_eq!(
             keeps(Some("yolo"), "readOnly").as_deref(),

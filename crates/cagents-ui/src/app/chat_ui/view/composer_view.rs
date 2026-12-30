@@ -1241,19 +1241,20 @@ impl Runtime {
                     known.unwrap_or(Cow::Borrowed("Choose permissions")),
                     "Choose permissions".to_owned(),
                 )
-            } else if let Some(next) = next {
+            } else if next.is_some() {
                 let label = known.unwrap_or(Cow::Borrowed("Permissions"));
-                let now = snapshot.permission_mode.as_deref().map_or_else(
-                    || chat::permission_mode::own(provider).into(),
-                    |now| Cow::Borrowed(chat::permission_mode::label(provider, now)),
-                );
-                let name = format!("Choose permissions, now {now}, next turn {label}");
-                let now = snapshot.permission_mode.as_deref();
-                if chat::permission_mode::goes_beyond(provider, now, next) {
+                let name = match snapshot.permission_mode.as_deref() {
+                    Some(now) => {
+                        let now = chat::permission_mode::label(provider, now);
+                        format!("Choose permissions, now {now}, next turn {label}")
+                    }
+                    // No mode stands for what the turn has.
+                    None => format!("Choose permissions, next turn {label}"),
+                };
+                if self.turn_keeps_mode().is_none() {
                     (label, name)
                 } else {
-                    // The turn can do more than this says. What a narrow
-                    // footer cuts off is the name's end.
+                    // What a narrow footer cuts off is the name's end.
                     (format!("Next turn: {label}").into(), name)
                 }
             } else {

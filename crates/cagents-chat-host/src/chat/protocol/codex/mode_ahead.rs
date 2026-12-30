@@ -19,10 +19,15 @@
 //! [Workspace write](Codex::workspace_allows) lets files in the chat's folder be
 //! changed. Whether a command stays in there can't be told from its text.
 //!
+//! Network or write access that Codex asked for is the turn's until it ends,
+//! whatever is chosen after it. No mode stands for a turn that has some, so the
+//! chat names none.
+//!
 //! None of this is saved. A turn that a new connection finds under way is one
 //! nobody pressed in, and it is asked about like any other.
 use super::{
-    Adapter, Codex, Event, HeldStop, PendingRequest, RequestKind, Step, permission_settings, terms,
+    Adapter, Codex, Event, HeldStop, Pending, PendingRequest, RequestKind, Step,
+    permission_settings, terms,
 };
 use crate::agent::Provider;
 use crate::agent_execution::permission::allows_no_more;
@@ -40,6 +45,8 @@ pub(super) struct Ahead {
     answers: Option<String>,
     /// Codex has reported that mode.
     taken: bool,
+    /// The turn was given access beyond its mode, which it keeps.
+    given: bool,
 }
 
 /// What Codex keeps from being changed in a folder that it may write in.
@@ -52,6 +59,13 @@ impl Codex {
             Some(ahead) => ahead.of_turn.as_deref(),
             None => self.permission_mode.as_deref(),
         }
+    }
+
+    /// The mode the chat says the turn under way has. None where it was given
+    /// more than that since.
+    pub(super) fn mode_shown(&self) -> Option<&str> {
+        self.mode_of_turn()
+            .filter(|_| !self.ahead.as_ref().is_some_and(|ahead| ahead.given))
     }
 
     /// The modes a chat shows and offers beside the named ones.
@@ -81,6 +95,7 @@ impl Codex {
             turn: None,
             answers: None,
             taken: false,
+            given: false,
         });
         ahead.answers = Some(mode.to_owned());
         ahead.taken = false;
@@ -161,9 +176,19 @@ impl Codex {
             ahead.taken = true;
         }
         for (id, action) in allowed {
+            let gives = self
+                .requests
+                .get(&id)
+                .is_some_and(|request| matches!(request.kind, RequestKind::Permissions));
             if let Err(error) = self.answer(id.clone(), action, Vec::new(), step) {
                 tracing::warn!(%error, "a request the chosen mode allows stays for the person");
                 continue;
+            }
+            if gives
+                && let Some(ahead) = &mut self.ahead
+                && !std::mem::replace(&mut ahead.given, true)
+            {
+                step.events.push(Event::PermissionMode(None));
             }
             // Nobody was asked, so nothing is to appear and go again.
             let asked = step
@@ -181,7 +206,7 @@ impl Codex {
     }
 
     /// Whether the turn the person pressed in asks this, or a subagent that is
-    /// known to run in the same mode.
+    /// known to run in the same mode and isn't being stopped.
     fn asked_in_turn(&self, request: &PendingRequest, ahead: &Ahead) -> bool {
         let params = &request.frame["params"];
         let (Some(thread), Some(turn)) = (params["threadId"].as_str(), params["turnId"].as_str())
@@ -195,6 +220,10 @@ impl Codex {
             child.permission_mode.is_some()
                 && child.permission_mode == ahead.of_turn
                 && child.turn() == Some(turn)
+                && !self
+                    .pending
+                    .values()
+                    .any(|pending| matches!(pending, Pending::StopChild(id) if id == thread))
         })
     }
 
