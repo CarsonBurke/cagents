@@ -2,19 +2,19 @@
   {
     "tag": "v0.2.25",
     "date": "2026-12-30",
-    "headline": "Bots work like channels, permission reviewers answer in plain words, and chats and the sidebar open faster.",
+    "headline": "Bots have their own place, Candidates is the one list of your work, and chats and channels open faster.",
     "new": [
-      "A bot is a place of its own: pressing it shows its chat and nothing of the channel you came from. Bot chats you had open in a channel move to their bot at the first start.",
-      "Permission reviewers answer in plain words, in an ordinary chat, and no longer get questions, forms or plans: those always come to you. The built-in one now runs with full access; edit its permission mode to change that.",
-      "See what a bot is set to do beside its chat, and turn it on or run it there. A bot can have several triggers, answer the prompts of linked computers you choose, and be exported, imported or duplicated.",
-      "Start a new chat with the agent's commands and skills, on your phone too.",
-      "Another computer's chats show sooner and use far less of the connection."
+      "Press a bot in the sidebar to see its chats, apart from your channels. Most bot chats that were in a channel are now under their bot.",
+      "Permission reviewers answer in plain words in an ordinary chat, and leave questions, forms and plans to you. Unless you edited it, the built-in Permission reviewer can now change files and run commands without asking (YOLO); to limit it, choose Edit and change Permissions.",
+      "See what a bot does beside its chat, and turn it on or run it there. A bot can have several triggers, and you can export, import or duplicate it.",
+      "Candidates replaces the Work board and the Worktrees pane: one list of your open pull requests and unfinished branches. The old shortcuts open it.",
+      "Chats on a linked computer open sooner and use far less data, once both computers have this update."
     ],
     "fixed": [
-      "A chat whose agent has ended just takes your next message, without Reopen or Resume first.",
-      "Every account uses your own instructions and skills, also the ones you added earlier.",
-      "Any permission mode can be picked while Codex works; the message box says when it applies from the next turn.",
-      "Clicking a pane that is already in view no longer moves the others."
+      "Write to a chat whose agent has ended and it continues; no need to press Reopen or Resume first.",
+      "Your own instructions and skills for Claude, Codex and Antigravity now reach every account, also accounts you added earlier.",
+      "You can change permissions while Codex works. If the change has to wait, the button says Next turn.",
+      "Some JavaScript in a chat no longer leaves every chat stuck at Loading chat…"
     ],
     "install": [
       "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
