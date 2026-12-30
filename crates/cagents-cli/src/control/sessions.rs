@@ -1654,7 +1654,8 @@ pub(super) struct Listed {
     pub accounts_left_out: bool,
 }
 
-/// Session rows, each on one line of at most `bounds.width` columns, then
+/// Session rows, each on one line of at most `bounds.width` columns unless
+/// what a row never cuts takes more (see [`essential_width`]), then
 /// each account they run on that needs attention and what is left of it,
 /// once however many rows share it. A row names its account where that is
 /// short of its allowance, or is not the one most of its provider's rows
@@ -1936,7 +1937,7 @@ const READABLE_TITLE_WIDTH: usize = 32;
 const MIN_TITLE_WIDTH: usize = 16;
 
 /// The fewest columns why a session stopped or waits is cut to, enough for
-/// when it can go on, or how long it has waited.
+/// how long it has waited, and the most that when it can go on takes.
 const MIN_REASON_WIDTH: usize = 28;
 
 /// A token count in a few characters, such as `120k` or `1.2M`.
@@ -2113,8 +2114,12 @@ fn context_parts(
     }
     if let Some(limit) = row.limit {
         // Its state says that a limit stopped it; when it can go on is what
-        // a row cut short must still say.
-        context.extend(reset_phrase(limit, now).map(Part::Essential));
+        // a row cut short must still say. A date fits; a provider's own
+        // wording may not.
+        context.extend(
+            reset_phrase(limit, now)
+                .map(|reset| Part::Essential(super::format::clip(&reset, MIN_REASON_WIDTH))),
+        );
         context.push(Part::Reason(limit.summary.clone()));
     }
     if let Some(needs) = needs(row.member) {

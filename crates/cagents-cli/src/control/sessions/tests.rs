@@ -27,9 +27,14 @@ const WIDE: Bounds = Bounds {
 };
 
 /// Whether `line` keeps to `width`, or exceeds it only by what a row never
-/// cuts.
+/// cuts: with a cold cache, by no more than a whole ID takes.
 fn fits(line: &str, width: usize) -> bool {
-    line.width() <= width || line.contains("; cache cold (")
+    let most = if line.contains("; cache cold (") {
+        width + uuid::fmt::Hyphenated::LENGTH
+    } else {
+        width
+    };
+    line.width() <= most
 }
 
 /// [`list_human`]'s text for `rows`, uncut.
@@ -831,11 +836,54 @@ fn a_session_with_a_cold_cache_says_so_only_where_it_matters() {
             "basis": "guessed",
         })
     );
+    // A turn that worked long before it asked for something made its latest
+    // request then, not when it started.
+    let mut asking = untold.clone();
+    asking.session.state = ActivityState::Approval;
+    asking.request = Some(
+        serde_json::from_value(json!({
+            "kind": "Approval",
+            "summary": "Run cargo test?",
+            "asked_at_ms": 3 * HOUR,
+        }))
+        .unwrap(),
+    );
+    quiet(&asking, 4 * HOUR - 1);
+    assert!(row(&asking, 4 * HOUR).contains("; cache cold (131k tokens); "));
+    // Nor does one asked before its latest activity count from the request.
+    asking.active_at = Some(4 * HOUR);
+    quiet(&asking, 5 * HOUR - 1);
+    // Nothing tells when one that waits on its subagents handed over to them.
+    let mut handed_over = untold.clone();
+    handed_over.session.state = ActivityState::Background;
+    quiet(&handed_over, 9 * HOUR);
+    // What its provider did tell still counts.
+    handed_over.cache = member.cache;
+    assert!(row(&handed_over, 9 * HOUR).contains("cache cold (120k tokens)"));
     // Selected, it is reported whatever it says.
     assert_eq!(
         session_row(&member, None, Detail::Complete, HOUR / 2)["cache"]["cold"],
         false
     );
+}
+
+/// A provider's own words for when a limit resets are never left out of a
+/// row, so they are cut to what a date would take.
+#[test]
+fn a_providers_long_reset_wording_is_cut() {
+    let mut member = live(entry());
+    member.limit = Some(UsageLimit {
+        summary: "Claude usage limit reached".into(),
+        reset: Some("Nov 15, 8am (America/Vancouver)".into()),
+        resets_at: None,
+    });
+    let shown = context(&Row::from(&member), 8, false, None, 0);
+    let reset = shown
+        .split("; ")
+        .find(|part| part.starts_with("resets "))
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert!(reset.starts_with("resets Nov 15, 8am"), "{shown}");
+    assert!(reset.width() <= 28 && reset.ends_with('…'), "{shown}");
 }
 
 /// What an agent left running is said in every form of a listing, and

@@ -404,11 +404,21 @@ impl Member {
     /// The daemon's estimate of the conversation's prompt cache, or a guess
     /// from when it was last active where the daemon has none: several
     /// providers say neither when they were asked nor how long they keep a
-    /// cache. None where its context is unknown too, as in a terminal.
+    /// cache. A turn counts as activity only when it starts and ends, so one
+    /// held up by a request was active when it asked, and of one held open by
+    /// what it started, such as subagents, nothing tells. None there, and
+    /// where its context is unknown, as in a terminal.
     pub fn prompt_cache(&self) -> Option<PromptCache> {
         self.cache.or_else(|| {
+            if self.session.state == ActivityState::Background {
+                return None;
+            }
+            let asked_at = self
+                .request
+                .as_ref()
+                .and_then(|request| request.asked_at_ms);
             Some(PromptCache {
-                requested_at: self.active_at?,
+                requested_at: self.active_at.max(asked_at)?,
                 ttl_ms: GUESSED_TTL_MS,
                 basis: TtlBasis::Guessed,
                 context_tokens: self.context?.tokens,
