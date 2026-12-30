@@ -381,11 +381,7 @@ impl Acp {
                 label: option_label(name, kind)
                     .map(str::to_owned)
                     .unwrap_or_else(|| {
-                        if name.is_empty() {
-                            option.clone()
-                        } else {
-                            name.clone()
-                        }
+                        option_line(if name.trim().is_empty() { option } else { name })
                     }),
                 description: match kind.as_str() {
                     "allow_once" => chat::ACP_ALLOW_ONCE_DESCRIPTION.into(),
@@ -1291,11 +1287,25 @@ fn narrowest(options: &[(String, String, String)], kind: &str) -> Option<String>
         None => of_kind.next().filter(|_| of_kind.next().is_none())?,
     };
     let (id, name, _) = one;
-    let otherwise = !name.trim().is_empty()
+    // Joining lines may reveal a contrary name, but must never promote
+    // an option over another of the same kind.
+    let name = option_line(name);
+    let otherwise = !name.is_empty()
         && KINDS
             .iter()
-            .any(|other| *other != kind && option_label(name, other).is_some());
+            .any(|other| *other != kind && option_label(&name, other).is_some());
     (!otherwise).then(|| id.clone())
+}
+
+/// Let the card wrap an agent's label to the space it has. Keep spaces
+/// inside a line, which can be part of a quoted command. The original name
+/// and ID still decide whether two offers are the same and which is plain.
+fn option_line(name: &str) -> String {
+    name.split(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What an option is called when its own name says no more than its kind
@@ -1377,6 +1387,14 @@ mod option_tests {
         assert_eq!(option_label("Allow", "unknown"), None);
     }
 
+    #[test]
+    fn the_end_of_an_agents_option_stays_on_its_label() {
+        assert_eq!(
+            option_line("Always\r\n  allow\n\n “git  status”\u{2028}except\u{2029}here"),
+            "Always allow “git  status” except here"
+        );
+    }
+
     /// The narrowest yes is what the card leads with, so it is never one
     /// whose name says no, or says that it lasts.
     #[test]
@@ -1390,13 +1408,16 @@ mod option_tests {
         };
         assert_eq!(of(&[("a", "Allow", "allow_once")]).as_deref(), Some("a"));
         assert_eq!(of(&[("a", "Run it", "allow_once")]).as_deref(), Some("a"));
-        for contrary in ["Reject", "Always allow", "Never"] {
+        for contrary in ["Reject", "Always allow", "Never", "Always\nallow"] {
             assert_eq!(of(&[("a", contrary, "allow_once")]), None, "{contrary}");
         }
+        let no = [("refuse".into(), "Allow\nonce".into(), "reject_once".into())];
+        assert_eq!(narrowest(&no, "reject_once"), None);
         // Of several, the plainly named one; of several others, none.
         let wide = ("wide", "Yes, and allow all edits", "allow_once");
         let plain = ("plain", "Yes", "allow_once");
         assert_eq!(of(&[wide, plain]).as_deref(), Some("plain"));
+        assert_eq!(of(&[wide, ("b", "Allow\nonce", "allow_once")]), None);
         assert_eq!(of(&[wide, ("b", "Yes, in /tmp", "allow_once")]), None);
     }
 }

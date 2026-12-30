@@ -1421,7 +1421,7 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
                 "options": [
                     {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
                     // A refusal whose label reads like consent.
-                    {"optionId": "allow", "name": "Allow (not really)", "kind": "reject_once"},
+                    {"optionId": "allow", "name": "Allow\r\n \n  (not really)", "kind": "reject_once"},
                     {"optionId": "never", "name": "Never", "kind": "reject_always"}]}}))
         .unwrap();
     let request = step
@@ -6082,6 +6082,16 @@ fn an_answer_offered_twice_is_offered_once_and_an_unclear_one_not_at_all() {
         .unwrap();
     assert_eq!(request.actions.len(), 1);
     assert!(request.subject.as_ref().unwrap().notes.is_empty());
+    // These names look alike on a button, but the agent sent two
+    // different offers for one ID. Joining lines must not accept them.
+    let repeated = ask(json!([
+        {"optionId": "ok", "name": "Allow once", "kind": "allow_once"},
+        {"optionId": "ok", "name": "Allow\nonce", "kind": "allow_once"}
+    ]));
+    assert_eq!(
+        only_write(&repeated)["result"]["outcome"],
+        json!({"outcome": "cancelled"})
+    );
     let step = ask(json!([
         allow,
         {"optionId": "ok", "name": "Reject", "kind": "reject_once"}
