@@ -645,14 +645,15 @@ pub fn input(session: TerminalId, prompt: &PromptContext) -> String {
         };
         let _ = writeln!(body, "- Also names: {also}");
     }
-    // The main checkout, where the command names it and nothing above did.
-    let told: Vec<&std::path::Path> = [Some(&prompt.directory), also.as_ref()]
+    // The main checkout, where the command names it and nothing above did. The
+    // session's own folder is told only where the command runs in no other.
+    let shown = match &runs_in {
+        Some(RunsIn::Folder(path)) => path,
+        _ => &prompt.directory,
+    };
+    let told: Vec<&std::path::Path> = [Some(shown), also.as_ref()]
         .into_iter()
         .flatten()
-        .chain(match &runs_in {
-            Some(RunsIn::Folder(path)) => Some(path),
-            _ => None,
-        })
         .map(std::path::PathBuf::as_path)
         .collect();
     if let Some(main) = &prompt.main_checkout

@@ -494,6 +494,25 @@ fn a_command_says_whose_folder_it_runs_in() {
             "{literal}"
         );
     }
+    // A session in the main checkout is told of it once the command goes to
+    // another folder.
+    for (literal, named) in [
+        ("cd /work/tree && rm -rf /work/src", true),
+        ("cd /work/tree && rm -rf /work/tree/../src", true),
+        ("cd /work/tree && rm -rf /work/tree/build", false),
+    ] {
+        let marks = PromptContext {
+            directory: "/work".into(),
+            ..there(Some(true))
+        };
+        let main = format!("\n- Also names: /work{MAIN}");
+        let main = if named { main.as_str() } else { "" };
+        assert_eq!(
+            claude(literal, &[], marks),
+            format!("{own}{main}"),
+            "{literal}"
+        );
+    }
     // Not commands, though a tool's input can read like one.
     let tool = chat::Subject {
         literal: "cd .. && git reset --hard".into(),
