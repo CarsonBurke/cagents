@@ -1795,6 +1795,7 @@ fn start_publishing_inner(
             )
         } else {
             let handle = Handle::start_owned(
+                &host.services().chat_workers(),
                 spec,
                 adapter,
                 initial,
@@ -1837,13 +1838,9 @@ fn start_publishing_inner(
                     .map_or(Ok(()), |parked| parked.validate_successor(&handle))
             });
             if let Err(failure) = confirmed {
-                if reconnect.parked.is_some() {
-                    handle.close().map_err(|cleanup| {
-                        retryable_unavailable(format!(
-                            "{failure}. Provider cleanup failed: {cleanup}"
-                        ))
-                    })?;
-                }
+                handle.close().map_err(|cleanup| {
+                    retryable_unavailable(format!("{failure}. Provider cleanup failed: {cleanup}"))
+                })?;
                 return Err(retryable_unavailable(failure));
             }
         }
@@ -2243,13 +2240,9 @@ fn start_publishing_inner(
             if let Err(failure) = reconnect.bind(store, &mut state, session, execution_instance) {
                 drop(state);
                 drop(publication_store);
-                if reconnect.parked.is_some() {
-                    record.handle().close().map_err(|cleanup| {
-                        retryable_unavailable(format!(
-                            "{failure}. Provider cleanup failed: {cleanup}"
-                        ))
-                    })?;
-                }
+                record.handle().close().map_err(|cleanup| {
+                    retryable_unavailable(format!("{failure}. Provider cleanup failed: {cleanup}"))
+                })?;
                 return Err(retryable_unavailable(failure));
             }
         }

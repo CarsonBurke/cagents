@@ -39,6 +39,7 @@ struct Inner {
     mobile_relay: Option<super::super::notifications::mobile_relay::Handle>,
     prompt_cache: Arc<super::super::agent_execution::prompt_cache::Calibration>,
     owed_modes: Arc<super::super::agent_execution::owed_modes::OwedModes>,
+    chat_workers: crate::chat::runtime::LocalWorkers,
     chat_deliveries: Option<Arc<crate::chat::runtime::Deliveries>>,
     background_chat_closes: Option<Arc<super::super::chat::background_close::Journal>>,
     delivered_frames: Option<Arc<super::super::model::DeliveredFrames>>,
@@ -80,6 +81,7 @@ impl Default for Inner {
                 super::super::agent_execution::prompt_cache::Calibration::in_memory(),
             ),
             owed_modes: Default::default(),
+            chat_workers: Default::default(),
             chat_deliveries: None,
             background_chat_closes: None,
             delivered_frames: None,
@@ -104,6 +106,14 @@ impl Default for Inner {
 }
 
 impl ServiceHandles {
+    pub(in crate::host) fn chat_workers(&self) -> crate::chat::runtime::LocalWorkers {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .chat_workers
+            .clone()
+    }
+
     /// What this daemon says to its supervisor.
     pub(in crate::host) fn supervisor(&self) -> Arc<crate::supervisor::Line> {
         Arc::clone(

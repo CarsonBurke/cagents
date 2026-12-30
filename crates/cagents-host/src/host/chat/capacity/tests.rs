@@ -691,12 +691,15 @@ fn history_reader(host: &SharedHost, close: bool) -> (tempfile::TempDir, Session
     ));
     let mut initial = adapter.initialize().unwrap();
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-    let handle = Handle::start(
+    let handle = Handle::start_owned(
+        &host.services().chat_workers(),
         spec,
         adapter,
         initial,
         store,
-        source.launch.session_id.clone(),
+        source.clone(),
+        Default::default(),
+        None,
         |_| {},
     )
     .unwrap();
@@ -731,6 +734,68 @@ fn history_reader(host: &SharedHost, close: bool) -> (tempfile::TempDir, Session
         }
     });
     (directory, source, handle)
+}
+
+/// The checkpoint omits saved history. A resident reader still has a
+/// worker and a removed one can still have a handle outside HostState.
+#[test]
+fn upgrade_joins_readers_outside_the_checkpoint_before_publishing_ready() {
+    use crate::upgrade::handoff::{Phase, Store};
+    if !crate::host::state::tests::upgrade_fixture_in_fresh_process() {
+        return;
+    }
+    for removed in [false, true] {
+        let host = host();
+        let (directory, source, reader) = history_reader(&host, false);
+        if removed {
+            let record = host.lock().unwrap().remove_chat(source.id).unwrap();
+            drop(record);
+        }
+        let capability = host
+            .lock()
+            .unwrap()
+            .shutdown_preflight(Instant::now())
+            .unwrap()
+            .capability;
+        let checkpoint = directory.path().join("checkpoint");
+        crate::host::state::prepare_upgrade_with(&host, capability, || Store::open(&checkpoint))
+            .unwrap();
+        let store = Store::open(&checkpoint).unwrap();
+        assert!(store.load().unwrap().unwrap().chats.is_empty());
+        // A still-held, removed reader cannot settle before this deadline.
+        // Its late drop must not let this attempt publish Ready.
+        let result = crate::host::finish_chat_shutdown_until(&host, Instant::now());
+        let phase = store.load().unwrap().unwrap().phase;
+        if removed {
+            assert!(result.unwrap_err().contains("still shutting down"));
+            assert_eq!(phase, Phase::Prepared);
+            drop(reader);
+            host.services()
+                .chat_workers()
+                .wait_until(Instant::now() + Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(store.load().unwrap().unwrap().phase, Phase::Prepared);
+        } else {
+            result.unwrap();
+            assert!(reader.is_completed());
+            assert_eq!(phase, Phase::Ready);
+        }
+    }
+}
+
+/// Ordinary exit can retry after a timeout. Removing the inventory record
+/// is not itself proof that the worker or its last update finished.
+#[test]
+fn shutdown_keeps_a_removed_reader_until_its_last_handle_is_joined() {
+    let host = host();
+    let (_directory, source, reader) = history_reader(&host, false);
+    let record = host.lock().unwrap().remove_chat(source.id).unwrap();
+    drop(record);
+    assert!(crate::host::finish_chat_shutdown_until(&host, Instant::now()).is_err());
+    assert_eq!(host.services().chat_workers().pending(), 1);
+    drop(reader);
+    crate::host::finish_chat_shutdown(&host).unwrap();
+    assert_eq!(host.services().chat_workers().pending(), 0);
 }
 
 #[test]
