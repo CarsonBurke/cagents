@@ -34,7 +34,7 @@ VENDOR_SOURCE_HOOKS = (
     "vendor/accesskit-atspi-common", "vendor/harfrust", "vendor/cosmic-text",
     "vendor/smithay-clipboard",
     "vendor/iced-graphics", "vendor/cryoglyph", "vendor/iced-futures",
-    "vendor/cosmic-config",
+    "vendor/cosmic-config", "vendor/syntect",
 )
 ENV_WATCH = f'println!("cargo:rerun-if-env-changed={IDENTITY}");'
 
