@@ -49,6 +49,14 @@ impl ChartRange {
         }
     }
 
+    /// The range that reaches furthest.
+    pub fn longest() -> Self {
+        Self::ALL
+            .into_iter()
+            .max_by_key(|range| range.days())
+            .unwrap_or_default()
+    }
+
     /// The range that reaches `days`, or the default where none does.
     pub fn from_days(days: u32) -> Self {
         Self::ALL
@@ -136,14 +144,14 @@ pub struct ProviderForecast {
     /// The pooled weekly chart, where any account has history.
     pub chart: Option<Arc<UsageChartData>>,
     /// Unix seconds of the latest reading any pooled account's history
-    /// holds, however old, so a card without a chart can tell no history
-    /// from none lately.
+    /// holds that some range would chart, so the chart's place can tell
+    /// nothing to chart from nothing in the range chosen.
     pub latest_reading: Option<u64>,
 }
 
 impl ProviderForecast {
-    /// Whether there is any usage history, though maybe none within the
-    /// range the chart covers.
+    /// Whether there is anything to chart, though maybe only over a longer
+    /// range than the one chosen.
     pub fn has_history(&self) -> bool {
         self.chart.is_some() || self.latest_reading.is_some()
     }
@@ -458,6 +466,7 @@ fn forecast(
             let latest_reading = chart_members
                 .iter()
                 .filter_map(|member| Some(member.history?.points.last()?.until))
+                .filter(|until| until.saturating_add(ChartRange::longest().seconds()) >= now_secs)
                 .max();
             let plot = chart::plot(&chart_members, now_secs, range.seconds(), range.seconds());
             let run_out = match pool.verdict {
