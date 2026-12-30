@@ -524,18 +524,13 @@ pub fn says_more(label: &str, terms: &str) -> bool {
     if terms == label {
         return false;
     }
-    // Only the adapter's plain one-time labels say enough. A longer name
-    // can contradict the kind, as in “Deny forever” for a one-time refusal.
-    if terms == plain(super::ACP_ALLOW_ONCE_DESCRIPTION) {
-        return label != "allowonce";
+    // Only the adapter's plain one-time labels say enough. An agent can
+    // call a lasting permission “Allow once, never remember”.
+    match label.as_str() {
+        "allowonce" => terms != plain(super::ACP_ALLOW_ONCE_DESCRIPTION),
+        "deny" => terms != plain(super::ACP_REJECT_ONCE_DESCRIPTION),
+        _ => true,
     }
-    if terms == plain(super::ACP_REJECT_ONCE_DESCRIPTION) {
-        return label != "deny";
-    }
-    terms != plain(super::ACP_LASTING_DESCRIPTION)
-        || !["always", "never", "session"]
-            .iter()
-            .any(|word| label.contains(word))
 }
 
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
@@ -683,6 +678,17 @@ mod tests {
         assert!(!says_more("Deny!", refuses));
         assert!(says_more("Always deny", refuses));
         assert!(says_more("Deny forever", refuses));
+        let lasting = crate::chat::ACP_LASTING_DESCRIPTION;
+        for label in [
+            "Allow once, never remember",
+            "Don't always allow",
+            "Just this session",
+            "Allow once",
+            "Deny",
+        ] {
+            assert!(says_more(label, lasting), "{label}");
+        }
+        assert!(!says_more(lasting, lasting));
         assert!(says_more("Always allow", "Allows cargo test in this chat."));
     }
 
