@@ -47,6 +47,10 @@ mod option_mark;
 pub use option_mark::option_mark;
 pub mod option_row;
 mod owned;
+mod page;
+pub use page::{
+    COMPACT_PAGE_WIDTH, PAGE_WIDTH, TABLE_PAGE_WIDTH, page_column, page_gutter, page_top,
+};
 mod pane_toolbar;
 mod placeholder;
 mod pointed;

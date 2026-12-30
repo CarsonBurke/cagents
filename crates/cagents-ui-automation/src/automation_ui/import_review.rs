@@ -364,11 +364,7 @@ impl ImportReview {
     }
 
     fn view_in(&self, width: f32) -> Element<'_, Message> {
-        let top = if width < COMPACT_HEADER_WIDTH {
-            space::M
-        } else {
-            space::XL
-        };
+        let top = crate::ui_controls::page_top(width);
         let mut content = widget::column::with_capacity(2).spacing(space::L);
         let choosable = self.choosable();
         if choosable.len() > 1 {

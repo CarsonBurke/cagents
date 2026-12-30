@@ -56,6 +56,11 @@ fn codex_login(phase: LoginPhase) -> Login {
     }
 }
 
+/// The room a pane `width` wide leaves its rows.
+fn room(width: f32) -> f32 {
+    (width - 2.0 * crate::ui_controls::page_gutter(width)).min(MAX_WIDTH)
+}
+
 #[test]
 fn a_blocked_login_row_sends_use_code_for_its_own_login() {
     let login = codex_login(LoginPhase::CallbackBlocked);
@@ -148,7 +153,7 @@ fn a_narrowing_list_drops_the_least_useful_columns_then_stacks() {
                 + layout.meters_width()
                 + 3.0 * COLUMN_SPACING;
             assert!(
-                width - 2.0 * GUTTER - fixed >= ACCOUNT_MIN_WIDTH - 0.01,
+                room(width) - fixed >= ACCOUNT_MIN_WIDTH - 0.01,
                 "{width}: {layout:?}"
             );
         }
@@ -416,8 +421,8 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
     assert_eq!(account.usage_tone(week, 1_000), ChipTone::Current);
 
     // Without a forecast, a non-lead shorter limit does not get a "Running
-    // low" badge or accessible label even at 5% left; it only colours its own
-    // countdown words. A leading window (such as the week when low, or a
+    // low" badge or accessible label even at 5% left; it only has its own
+    // countdown in ordinary ink. A leading window (such as the week when low, or a
     // session-only account) carries "Running low" and its reset beside a glyph.
     let window_meter = |acc: &AccountState, window: &UsageWindow, narrow: bool| {
         meter(
@@ -616,7 +621,7 @@ fn a_heading_titles_only_figures_and_adds_no_account() {
         assert!(!layout.stacked);
         rendered_texts(
             group(app, Provider::Claude, &layout, None),
-            width - 2.0 * GUTTER,
+            room(width),
         )
     };
     app.account_ui.set_session_usage_fixture(&id, Some(0.4));
@@ -1132,7 +1137,7 @@ fn a_failed_check_keeps_usage_and_explains_it_in_wide_and_narrow_rows() {
             None,
         );
         let mut tree = Tree::new(element.as_widget());
-        let available = width.min(MAX_WIDTH) - 2.0 * GUTTER;
+        let available = room(width);
         let node = element.as_widget_mut().layout(
             &mut tree,
             &renderer,
@@ -1382,7 +1387,7 @@ fn row_texts(app: &Cagents, id: &AccountId, width: f32) -> Vec<String> {
     let layout = layout_of(width, &shown_columns(state, &[account.account.provider]));
     rendered_texts(
         row(app, account, &layout, None, None, None),
-        width.min(MAX_WIDTH) - 2.0 * GUTTER,
+        room(width),
     )
 }
 
@@ -1397,7 +1402,7 @@ fn the_header_is_a_title_and_a_project_s_account_says_so_in_its_row() {
     );
     let state = &app.account_ui;
     let (_, layout) = table_layout(state, 900.0);
-    let texts = rendered_texts(toolbar(state, &layout, false), 900.0 - 2.0 * GUTTER);
+    let texts = rendered_texts(toolbar(state, &layout), room(900.0));
     assert_eq!(
         texts.first().map(String::as_str),
         Some("Accounts"),
@@ -1421,7 +1426,7 @@ fn the_header_is_a_title_and_a_project_s_account_says_so_in_its_row() {
                 None,
                 None,
             ),
-            900.0 - 2.0 * GUTTER,
+            room(900.0),
         )
     };
     assert!(!row_texts(&app).contains(&"Fixture".to_owned()));
@@ -2710,7 +2715,7 @@ fn a_chosen_account_running_out_suggests_the_one_with_more_to_spare() {
         .account_ui
         .display_name(app.account_ui.account(&other).unwrap());
     let (_, layout) = table_layout(&app.account_ui, 1_200.0);
-    let size = iced::Size::new(1_200.0 - 2.0 * GUTTER, 900.0);
+    let size = iced::Size::new(room(1_200.0), 900.0);
     let shown = rendered_texts(group(&app, Provider::Claude, &layout, None), size.width);
     assert!(
         shown.contains(&format!("{name} has more to spare")),
@@ -2754,7 +2759,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         app.account_ui
             .display_name(app.account_ui.account(id).unwrap())
     };
-    let size = iced::Size::new(1_200.0 - 2.0 * GUTTER, 900.0);
+    let size = iced::Size::new(room(1_200.0), 900.0);
     let labels = |app: &Cagents| {
         let (_, layout) = table_layout(&app.account_ui, 1_200.0);
         accessible(group(app, Provider::Claude, &layout, None), size)
@@ -3129,7 +3134,7 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
             .display_name(app.account_ui.account(id).unwrap())
             .to_owned()
     };
-    let size = iced::Size::new(1_200.0 - 2.0 * GUTTER, 900.0);
+    let size = iced::Size::new(room(1_200.0), 900.0);
     let (_, layout) = table_layout(&app.account_ui, 1_200.0);
     let pressed = press(
         group(&app, provider, &layout, None),
@@ -3256,11 +3261,12 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         now,
         forecast::ChartRange::ThreeDays,
     ));
+    let toggle = format!("{} usage history", Provider::Claude.label());
     let texts = |app: &Cagents, width: f32| {
         let (_, layout) = table_layout(&app.account_ui, width);
         rendered_texts(
             group(app, Provider::Claude, &layout, None),
-            width - 2.0 * GUTTER,
+            room(width),
         )
     };
     let account_name = |app: &Cagents| {
@@ -3282,9 +3288,13 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     app.settings
         .set_usage_history_shown(Provider::Claude, Some(true));
     assert!(!app.shows_usage_history(Provider::Claude));
+    let forecasts = Arc::get_mut(&mut app.account_ui.forecasts).unwrap();
+    for forecast in forecasts.providers.values_mut() {
+        forecast.charts_further_back = true;
+    }
     // The heading's controls, its history toggle among them, all fit in
     // the heading, apart.
-    let size = iced::Size::new(1_400.0 - 2.0 * GUTTER, 2_000.0);
+    let size = iced::Size::new(room(1_400.0), 2_000.0);
     let (_, layout) = table_layout(&app.account_ui, 1_400.0);
     let controls = accessible(group(&app, Provider::Claude, &layout, None), size);
     let bounds = |label: String| {
@@ -3294,7 +3304,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
             .map(|(_, bounds, _)| *bounds)
             .unwrap_or_else(|| panic!("a control named {label:?}: {controls:?}"))
     };
-    let history = bounds(format!("{} usage history", Provider::Claude.label()));
+    let history = bounds(toggle);
     let menu = bounds(format!("{} actions", Provider::Claude.label()));
     let account = app.account_ui.account(&id).unwrap();
     let account_actions = bounds(format!(
@@ -3322,10 +3332,10 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     assert!(texts(&app, 1_400.0).contains(&account_name(&app)));
 }
 
-/// A summary of several accounts leads with what they have left together. One
-/// account's row already says that, so its summary doesn't.
+/// Several accounts have a figure for what they have left together. One
+/// account's row already says it.
 #[test]
-fn a_summary_of_one_account_leaves_its_figure_to_the_row() {
+fn accounts_have_a_figure_together_only_where_there_are_several() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let now = 1_790_000_000_000;
     app.account_ui.now_ms = now;
@@ -3363,14 +3373,82 @@ fn a_summary_of_one_account_leaves_its_figure_to_the_row() {
             now,
             forecast::ChartRange::ThreeDays,
         ));
-        let summary = pool_summary(&app, Provider::Claude).expect("a measured account");
-        let texts = rendered_texts(summary, 1_000.0);
+        let left = pool_left(&app, Provider::Claude);
         assert_eq!(
-            texts.iter().any(|text| text == "60% left"),
+            left.as_ref().map(|left| left.text.as_str()),
+            leads.then_some("60% left"),
+            "{count}"
+        );
+        // Where cagents picks the account, its row has the figure and says
+        // whose it is.
+        let row = automatic_row(Provider::Claude, true, &layout(1_400.0), left);
+        assert_eq!(
+            accessible(row, iced::Size::new(room(1_400.0), 100.0))
+                .iter()
+                .any(|(name, _, _)| name == "Week: 60% left across all accounts"),
             leads,
-            "{count}: {texts:?}"
+            "{count}"
         );
     }
+}
+
+/// What runs out first is in the accounts' own rows, so a heading says it
+/// only while they are folded away.
+#[test]
+fn only_a_folded_heading_says_what_runs_out_first() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Claude, 7105);
+    let now = 1_790_000_000_000;
+    app.account_ui.now_ms = now;
+    let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+    snapshot.windows = vec![UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 1.0,
+        resets_at: Some(unix_seconds(now) + 3 * 86_400),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    }];
+    let account = app.account_ui.account(&id).unwrap().account.clone();
+    let mut forecasts = forecast::compute_from_remote_result(
+        vec![forecast::Input {
+            id: id.clone(),
+            name: "claude".into(),
+            cache_key: None,
+            account,
+            snapshot: Some(snapshot),
+            listed: true,
+            enabled: true,
+            signed_in: true,
+        }],
+        Ok(None),
+        &forecast::Forecasts::default(),
+        now,
+        forecast::ChartRange::ThreeDays,
+    );
+    let forecast = forecasts.providers.get_mut(&Provider::Claude).unwrap();
+    forecast.pool.verdict = cagents_ui_accounts::forecast::PoolVerdict::NextSpent {
+        account: 0,
+        until: None,
+    };
+    app.account_ui.forecasts = Arc::new(forecasts);
+    let spent = format!(
+        "{} is spent",
+        app.account_ui
+            .name(app.account_ui.account(&id).unwrap(), false)
+    );
+    let says = |app: &Cagents| {
+        let (_, layout) = table_layout(&app.account_ui, 1_200.0);
+        rendered_texts(
+            group(app, Provider::Claude, &layout, None),
+            room(1_200.0),
+        )
+        .contains(&spent)
+    };
+    assert!(!says(&app));
+    drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
+    assert!(says(&app));
 }
 
 /// The range picked for the usage charts is the one the app starts with.
@@ -3454,7 +3532,7 @@ fn usage_history_shows_by_default_until_hidden() {
     app.account_ui.forecasts = Arc::new(forecasts);
     let shows = |app: &Cagents, provider| {
         let (_, layout) = table_layout(&app.account_ui, 1_400.0);
-        let texts = rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER);
+        let texts = rendered_texts(group(app, provider, &layout, None), room(1_400.0));
         // What the chart waits for is said in its place, and nowhere else.
         assert!(
             !texts.iter().any(|text| text.contains("No pace yet")),
@@ -3471,7 +3549,7 @@ fn usage_history_shows_by_default_until_hidden() {
         let (_, layout) = table_layout(&app.account_ui, 1_400.0);
         accessible(
             group(app, Provider::Claude, &layout, None),
-            iced::Size::new(1_400.0 - 2.0 * GUTTER, 2_000.0),
+            iced::Size::new(room(1_400.0), 2_000.0),
         )
         .iter()
         .any(|(name, _, _)| *name == format!("{} usage history", Provider::Claude.label()))

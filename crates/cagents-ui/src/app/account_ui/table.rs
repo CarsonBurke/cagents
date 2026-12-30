@@ -29,7 +29,7 @@ impl Sort {
     const ALL: [Self; 3] = [Self::Headroom, Self::Reset, Self::Name];
     /// What the sort picker says for each order in [`Self::ALL`]: the order
     /// itself, so the closed picker reads as the order the rows are in.
-    const LABELS: [&'static str; 3] = ["Most left first", "Soonest reset first", "By name"];
+    const LABELS: [&'static str; 3] = ["Most usage left", "Soonest reset first", "By name"];
 }
 
 /// What is known of the saved chats of an account being removed.
@@ -154,20 +154,18 @@ enum Column {
     Credits,
 }
 
-const GUTTER: f32 = space::L;
 const COLUMN_SPACING: f32 = space::L;
 /// The choice of account, before each row's name.
 const LEADING_WIDTH: f32 = crate::ui_controls::CHOICE_RADIO_WIDTH;
-const ACCOUNT_MIN_WIDTH: f32 = 180.0;
+const ACCOUNT_MIN_WIDTH: f32 = 160.0;
 /// A row's one control, its menu.
 const ACTIONS_WIDTH: f32 = design::COMPACT_CONTROL_SIZE;
 /// A provider heading's controls: its history and menu.
 const HEADING_ACTIONS_WIDTH: f32 = design::COMPACT_CONTROL_SIZE * 2.0 + design::GRID_UNIT;
 const METER_WIDTH: f32 = 176.0;
 const NARROW_METER_WIDTH: f32 = 128.0;
-/// The widest the list grows: past this a row is a long way to read
-/// across, and there is nothing more to show.
-const MAX_WIDTH: f32 = 1_200.0;
+/// The widest the list grows, which has room for every column.
+const MAX_WIDTH: f32 = crate::ui_controls::TABLE_PAGE_WIDTH;
 
 impl Column {
     /// Every optional column, in the order the list drops them as it
@@ -255,7 +253,7 @@ fn layout(width: f32) -> Layout {
 
 /// [`Layout`] for a list of the `shown` columns, `width` wide.
 fn layout_of(width: f32, shown: &[Column]) -> Layout {
-    let available = width.min(MAX_WIDTH) - 2.0 * GUTTER;
+    let available = (width - 2.0 * crate::ui_controls::page_gutter(width)).min(MAX_WIDTH);
     let needed = |columns: &[Column], meter: f32| {
         2.0 * ROW_INSET
             + LEADING_WIDTH
@@ -567,16 +565,18 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     // Rows go as accounts are archived or removed and sign-ins end, some
     // time after the press that asked for it.
     let sections = crate::interaction::region_focus_fallback(
-        widget::column::with_children(sections)
-            .spacing(space::XL)
-            .max_width(MAX_WIDTH),
+        widget::column::with_children(sections).spacing(space::XL),
         crate::interaction::Watch::Leaving,
         leaving_focus(state),
     );
     widget::scrollable(
-        widget::container(sections)
-            .padding(Padding::from([space::L, GUTTER]))
-            .center_x(Length::Fill),
+        crate::ui_controls::page_column(
+            sections,
+            width,
+            MAX_WIDTH,
+            crate::ui_controls::page_top(width),
+            space::XL,
+        ),
     )
     .id(scroll_id())
     .direction(iced::widget::scrollable::Direction::Vertical(
@@ -586,8 +586,7 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     .into()
 }
 
-/// The pane's title with its sort order and Add account, both drawn as
-/// the same family of controls.
+/// The pane's title with its sort order and Add account.
 fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element<'a, Message> {
     let action = |action| Message::AccountUi(action);
     let sort = crate::interaction::tooltip(
@@ -599,8 +598,7 @@ fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element
         .name("Sort accounts"),
         "Sort accounts",
     );
-    let add_button = crate::ui_controls::button::secondary("Add account")
-        .icon(Icon::Plus)
+    let add_button = crate::ui_controls::icon_button(Icon::Plus, "Add account")
         .id(add_id())
         .on_press(action(Action::AddMenu(!state.table.add_menu)));
     // With every provider accounts can be added to turned off there is
@@ -1009,8 +1007,8 @@ fn link_form<'a>(state: &'a State, provider: Provider, path: &'a str) -> Element
     .into()
 }
 
-/// A provider's heading: its fold, glyph and name, the titles of the
-/// meter columns beneath, and its controls.
+/// A provider's heading: its glyph where the rows beneath have their choice,
+/// its name and fold, the titles of the meter columns, and its controls.
 fn heading<'a>(
     app: &'a Cagents,
     provider: Provider,
@@ -1022,33 +1020,34 @@ fn heading<'a>(
     let action = |action| Message::AccountUi(action);
     let collapsed = state.table.collapsed.contains(&provider);
     let missing = state.cli_missing(provider);
-    let leading: Element<'a, Message> = if notice.is_some() {
-        iced::widget::Space::new().into()
-    } else {
-        crate::ui_controls::icon_button(
-            if collapsed {
-                Icon::ChevronRight
-            } else {
-                Icon::ChevronDown
-            },
-            format!(
-                "{} {} accounts",
-                if collapsed { "Show" } else { "Hide" },
-                provider.label()
-            ),
-        )
-        .compact()
-        .on_press(action(Action::Collapse(provider)))
-        .into()
-    };
     let mut name: Vec<Element<'a, Message>> = vec![
-        widget::icon(crate::ui_controls::provider_icon(provider))
-            .size(design::ROW_ICON_SIZE)
-            .into(),
         design::heading(provider.label())
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .into(),
     ];
+    if notice.is_none() {
+        name.push(
+            crate::ui_controls::icon_button(
+                if collapsed {
+                    Icon::ChevronRight
+                } else {
+                    Icon::ChevronDown
+                },
+                format!(
+                    "{} {} accounts",
+                    if collapsed { "Show" } else { "Hide" },
+                    provider.label()
+                ),
+            )
+            .compact()
+            .on_press(action(Action::Collapse(provider)))
+            .into(),
+        );
+    }
+    // Folded, the rows that say what runs out are out of sight.
+    if collapsed && let Some(first) = runs_out_first(state, provider) {
+        name.push(first);
+    }
     // A heading with nothing under it says why, with the remedy beside it;
     // a card under it says so itself.
     if let Some(notice) = notice {
@@ -1062,7 +1061,7 @@ fn heading<'a>(
         .align_y(Alignment::Center);
     let mut controls: Vec<Element<'a, Message>> = Vec::new();
     // Folded, there is no history in view for the control to show or hide.
-    if !missing && !collapsed && state.forecasts.providers.contains_key(&provider) {
+    if !missing && !collapsed {
         let shown = app.shows_usage_history(provider);
         let empty = !app.has_usage_history(provider);
         controls.push(
@@ -1111,7 +1110,9 @@ fn heading<'a>(
         }
     }
     line(
-        leading,
+        widget::icon(crate::ui_controls::provider_icon(provider))
+            .size(design::ROW_ICON_SIZE)
+            .into(),
         name.into(),
         cells,
         widget::container(controls)
@@ -1199,17 +1200,27 @@ fn group<'a>(
     }
 
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
+    // The choice of the account new chats start on, where there is one. What
+    // the accounts have left together stands in its row, in their columns.
+    let choosing = state.starts_new_work(provider, state.now_ms);
+    let together = pool_left(app, provider);
+    let in_auto_row =
+        choosing.is_some() && !layout.stacked && layout.columns.contains(&Column::Weekly);
     // A missing CLI leaves the heading without the control that hides it.
     if !missing
         && app.shows_usage_history(provider)
-        && let Some(summary) = pool_summary(app, provider)
+        && let Some(summary) =
+            pool_summary(app, provider, together.clone().filter(|_| !in_auto_row))
     {
         lines.push(summary);
     }
-    // The choice of the account new chats start on, where there is one.
-    let choosing = state.starts_new_work(provider, state.now_ms);
     if let Some(starts) = &choosing {
-        lines.push(automatic_row(provider, starts.default.is_none()));
+        lines.push(automatic_row(
+            provider,
+            starts.default.is_none(),
+            layout,
+            together.filter(|_| in_auto_row),
+        ));
     }
     // Where the pane's project has an account of its own, cagents' pick
     // outside it is not where its new chats start, so no row is marked
