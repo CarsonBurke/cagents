@@ -641,6 +641,10 @@ fn frame(frame: cosmic::iced::runtime::frame::Frame) {
         }
         timeline.take_if(|_| OPENING.get().is_none())
     });
+    if opened.is_some() {
+        static SHOWN: std::sync::Once = std::sync::Once::new();
+        SHOWN.call_once(|| startup("first view shown"));
+    }
     for line in opened.into_iter().flat_map(Timeline::lines) {
         write_line(line);
     }

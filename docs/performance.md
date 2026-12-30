@@ -322,18 +322,23 @@ the frame. Such a key waits one more display refresh. Frames on any surface
 count, so with a popup or a second window open this is an upper bound.
 `ui-trace startup STEP MS` gives how long the process had been running at each
 step of a launch: the window lease, the daemon's answer, the saved workspace,
-the application's start, its window and its first frame, and once for every
-conversation that connects. The first launch of a native evidence session also
-counts the harness's wait before the executable replaces it, so compare later
-launches. `ui-trace latency first conversations shown MS`, `channel shown MS`
-and `comparison shown MS` run from asking for a view to the first frame where
+the application's start, its window, its first frame and the first in which
+nothing in view is still loading, and once for every conversation that
+connects. The first launch of a native evidence session also counts the
+harness's wait before the executable replaces it, so compare later launches.
+`ui-trace latency first conversations shown MS`, `channel shown MS` and
+`comparison shown MS` run from asking for a view to the first frame where
 nothing in the visible panes is still loading; opening another view first
-starts the time over. Beneath each of the three, `ui-trace   +MS STEP ...` lines
-list what the UI thread did meanwhile, in the order it began: the updates with
-the projection each ran, the tree diffs, layouts and other phases, and a `frame`
-line, with its work, for every frame presented. Calls of one name in a row share
-a line. Read it for what a view waited for, which the five-second totals can't
-tell. `palette shown MS` runs to the palette's first frame.
+starts the time over. A chat has loaded once its messages can be read, even if
+they come from its saved history and its agent is still connecting. A launch
+also waits for the panes themselves, which a window on another device has to
+ask for. Beneath each of the three, `ui-trace   +MS STEP ...` lines list what
+the UI thread did meanwhile, in the order it began: the updates with the
+projection each ran, the tree diffs, layouts and other phases, and a `frame`
+line, with its work, for every frame presented. Calls of one name in a row
+share a line. Read it for what a view waited for, which the five-second totals
+can't tell.
+`palette shown MS` runs to the palette's first frame.
 `changes shown MS` runs from choosing a worktree whose Changes the window
 doesn't hold to the first frame that lists them, and `file shown MS` from
 choosing a file in a panel to the first frame with its text. Neither starts

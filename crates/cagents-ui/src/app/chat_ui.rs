@@ -1556,9 +1556,8 @@ impl State {
         state
     }
 
-    /// Whether `card` is still connecting to its conversation, for the UI
-    /// trace.
-    pub(super) fn connecting(&self, card: CardId) -> bool {
+    /// Whether `card` is still connecting to its conversation.
+    fn connecting(&self, card: CardId) -> bool {
         matches!(self.phases.get(&card), Some(Phase::Starting(_)))
     }
 

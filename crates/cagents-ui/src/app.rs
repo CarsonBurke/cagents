@@ -765,16 +765,24 @@ impl Cagents {
     /// Whether a pane in view is still to show what it was opened for, for
     /// the UI trace.
     fn visible_panes_opening(&self) -> bool {
-        self.workspace.order().any(|id| {
-            self.workspace.visibility(id) == Some(VisibilityClass::Visible)
-                && match self.cards.get(&id) {
-                    Some(CardRuntime::Loading) => true,
-                    Some(CardRuntime::Chat(runtime)) => {
-                        self.chat_ui.connecting(id) || runtime.content_opening()
-                    }
-                    Some(CardRuntime::Repository(runtime)) => runtime.comparison_opening(),
-                    _ => false,
-                }
+        let mut visible = self
+            .workspace
+            .shown()
+            .filter(|id| self.workspace.visibility(*id) == Some(VisibilityClass::Visible))
+            .peekable();
+        if visible.peek().is_none() {
+            // The window has yet to learn its size, or which panes it shows.
+            return self.workspace.shown().next().is_some()
+                || self.shared_views_startup_hold().is_some();
+        }
+        visible.any(|id| match self.cards.get(&id) {
+            None | Some(CardRuntime::Loading) => true,
+            Some(CardRuntime::Chat(_)) if self.chat_awaiting_admission(id) => {
+                self.chat_opens_by_itself(id)
+            }
+            Some(CardRuntime::Chat(runtime)) => runtime.content_opening(),
+            Some(CardRuntime::Repository(runtime)) => runtime.comparison_opening(),
+            Some(_) => false,
         })
     }
 

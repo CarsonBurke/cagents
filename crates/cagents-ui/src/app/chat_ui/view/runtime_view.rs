@@ -2569,10 +2569,12 @@ impl Runtime {
     const CONTENT_WIDTH: f32 = 500.0;
 
     /// Whether a reader who opened this conversation still waits to see it,
-    /// for the UI trace.
+    /// for the UI trace. One that can be read while its agent connects has
+    /// opened.
     pub(in crate::app) fn content_opening(&self) -> bool {
         self.presentation_evicted
             || self.snapshot.history_loading
+            || (self.nothing_said() && self.page_is_on_its_way())
             || self.opening_pending(None, Self::CONTENT_WIDTH)
     }
 
