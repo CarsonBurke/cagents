@@ -136,7 +136,7 @@ fn change(
     let after = automation(reply)?;
     let mut said = format!("Trigger {trigger} {done}.");
     if before.enabled && !after.enabled {
-        said.push_str(" The bot is paused until you enable it.");
+        said.push_str(" The bot is paused until you turn it on.");
     }
     if after.held().next().is_some() {
         said.push_str(" Its run under way goes on.");

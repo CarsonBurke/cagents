@@ -8,7 +8,8 @@ use super::context_sections;
 use super::*;
 use crate::agent_execution::Origin;
 use crate::automation_ui::BotAction;
-use crate::automations::{Automation, Request, Response, Summary};
+use crate::automations::prompts::devices::Devices;
+use crate::automations::{AgreedBot, Automation, Request, Response, Summary};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
@@ -88,14 +89,26 @@ enum Started {
 
 /// Turns on bot `id` if it does what the person last `agreed` to in this window,
 /// or, where nothing is remembered of it, if they saw it at `revision` and by the
-/// daemon's record turned on just that before.
+/// daemon's record turned on just that before. `devices` reads those whose
+/// prompts it answers.
 fn enable_agreed(
     mut send: impl FnMut(Request) -> Result<Response, String>,
+    devices: impl FnOnce() -> Result<Devices, String>,
     id: Uuid,
     revision: u64,
-    agreed: Option<&str>,
+    agreed: Option<&AgreedBot>,
 ) -> Result<Started, String> {
     let automation = shown_bot(id, send(Request::Show { id })?)?;
+    let mut does = agreed.map(|agreed| agreed.does.as_str());
+    if let Some(agreed) = agreed
+        && crate::automation_ui::answers_every_project(&automation)
+        && crate::automation_ui::enables_as_agreed(&automation, does)
+        && !devices().is_ok_and(|devices| agreed.covers(&devices))
+    {
+        // With other devices it does something else.
+        does = Some("");
+    }
+    let agreed = does;
     if !crate::automation_ui::enables_as_agreed(&automation, agreed) {
         let events = match send(Request::Audit {
             id,
@@ -436,14 +449,15 @@ impl Cagents {
         self.bot_inspector.errors.remove(&id);
         self.bot_inspector.turning.insert(id, true);
         let context = transport::Context::capture();
-        let agreed = self.automation_ui.agreed_to(id).map(str::to_owned);
+        let agreed = self.automation_ui.agreed_bot(id).cloned();
         iced::Task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 enable_agreed(
                     |request| context.clone().request(request),
+                    || context.clone().answered_devices(id),
                     id,
                     revision,
-                    agreed.as_deref(),
+                    agreed.as_ref(),
                 )
             })
             .await
@@ -618,6 +632,7 @@ impl Cagents {
             }
             Action::ReviewBeforeRunning { id, seen } => {
                 self.bot_inspector.mutating.remove(&id);
+                self.no_bot_chat_comes(id);
                 // What it runs with is reviewed where every run by hand is.
                 let open = self.read_automation(id);
                 self.automation_ui.do_once_read(id, BotAction::Run, seen);
@@ -684,6 +699,8 @@ impl Cagents {
             Action::RunStarted { id, result } => {
                 if result.is_ok() {
                     self.automation_ui.manual_request_answered(id);
+                } else {
+                    self.no_bot_chat_comes(id);
                 }
                 let result = result.as_ref().clone().map(Some);
                 self.handle_bot_inspector(Action::MutationFinished {
@@ -1386,6 +1403,10 @@ mod tests {
                    record: Option<LifecycleEvent>,
                    turned: Result<(), &str>| {
             let mut asked = Vec::new();
+            let agreed = agreed.map(|does| AgreedBot {
+                does: does.into(),
+                devices: None,
+            });
             let result = enable_agreed(
                 |request| {
                     let answer = match &request {
@@ -1410,9 +1431,10 @@ mod tests {
                     asked.push(request);
                     answer
                 },
+                || panic!("it answers no devices"),
                 bot.id,
                 saw,
-                agreed,
+                agreed.as_ref(),
             );
             (asked, result)
         };
@@ -1582,13 +1604,71 @@ mod tests {
                     }
                     other => panic!("{other:?}"),
                 },
+                || panic!("it answers no devices"),
                 bot.id,
                 bot.revision,
-                app.automation_ui.agreed_to(bot.id),
+                app.automation_ui.agreed_bot(bot.id),
             );
             assert_eq!(matches!(on, Ok(Started::Done(_))), turns_on);
             assert_eq!(commands, if turns_on { vec![Some(7)] } else { vec![] });
         }
+    }
+
+    /// Which devices a bot answers can be changed outside this window, and what
+    /// the person chose here is remembered once it is read.
+    #[test]
+    fn a_bot_for_other_devices_than_agreed_to_is_read_first() {
+        use crate::automations::prompts::devices::{Device, Standing};
+        let mut bot = crate::automation_ui::test_support::automation();
+        bot.enabled = false;
+        bot.definition.when = crate::automations::When::PermissionPrompt {
+            scope: crate::automations::PromptScope::Everywhere,
+        };
+        let devices = |names: &[&str]| Devices {
+            every: false,
+            devices: names
+                .iter()
+                .map(|name| Device {
+                    device: (*name).into(),
+                    standing: Standing::Allowed,
+                    connection: None,
+                })
+                .collect(),
+        };
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.automation_ui.agree_to(&bot);
+        let turns_on = |app: &Cagents, now: Result<Devices, String>| {
+            let on = enable_agreed(
+                |request| match request {
+                    Request::Show { .. } | Request::SetEnabled { .. } => {
+                        Ok(Response::Automation(Box::new(bot.clone())))
+                    }
+                    Request::Audit { .. } => Err("The record can't be read".into()),
+                    other => panic!("{other:?}"),
+                },
+                || now,
+                bot.id,
+                bot.revision,
+                app.automation_ui.agreed_bot(bot.id),
+            );
+            matches!(on, Ok(Started::Done(_)))
+        };
+        // Its devices are read once more for it, also while it is on.
+        let mut on = bot.clone();
+        on.enabled = true;
+        assert!(app.automation_ui.answers_to_read(&on));
+        drop(app.update(Message::AutomationUi(
+            crate::automation_ui::Action::AnswersRead {
+                automation: bot.id,
+                result: Arc::new(Ok(devices(&["laptop"]))),
+            },
+        )));
+        on.revision += 1;
+        assert!(!app.automation_ui.answers_to_read(&on), "they are known");
+        assert!(turns_on(&app, Ok(devices(&["laptop"]))));
+        assert!(turns_on(&app, Ok(devices(&[]))), "it answers fewer");
+        assert!(!turns_on(&app, Ok(devices(&["laptop", "office"]))));
+        assert!(!turns_on(&app, Err("The connection closed".into())));
     }
 
     /// It says what starts the bot, where, and what went wrong; while it is

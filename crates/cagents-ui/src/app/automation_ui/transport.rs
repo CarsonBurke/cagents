@@ -204,6 +204,21 @@ impl Context {
             .map_err(|error| super::super::request_failure::message(error, activity, scoped))
     }
 
+    /// The linked devices whose prompts `automation` answers: none on a daemon
+    /// that predates them.
+    pub(in crate::app) fn answered_devices(
+        self,
+        automation: uuid::Uuid,
+    ) -> Result<crate::automations::prompts::devices::Devices, String> {
+        use crate::automations::prompts::devices::Request;
+        let activity = Activity::ReadBotDevices;
+        let scoped = self.is_scoped();
+        self.connect(activity)?
+            .prompt_devices(Request::Read { automation })
+            .map(Option::unwrap_or_default)
+            .map_err(|error| super::super::request_failure::message(error, activity, scoped))
+    }
+
     pub(in crate::app) fn is_scoped(&self) -> bool {
         self.authority.token().is_some()
     }

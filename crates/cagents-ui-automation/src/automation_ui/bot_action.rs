@@ -69,7 +69,22 @@ pub(super) struct Asked {
     pub(super) seen: Option<u64>,
 }
 
+/// Whether `automation` answers permission prompts of every project, and so may
+/// answer those on linked devices.
+pub fn answers_every_project(automation: &Automation) -> bool {
+    let mut triggers = automation.definition.all_triggers();
+    triggers.any(When::answers_every_project)
+}
+
 impl Asked {
+    /// Whether it starts `automation`, which is off, for devices that may not
+    /// be those agreed to.
+    pub(super) fn starts_devices(self, automation: &Automation) -> bool {
+        matches!(self.action, BotAction::Run | BotAction::Enable)
+            && !automation.enabled
+            && answers_every_project(automation)
+    }
+
     /// `agreed` is what the automation did as the person last agreed to it here.
     /// Without a `seen` revision, its page was asked for to be read.
     pub(super) fn agreement(self, automation: &Automation, agreed: Option<&str>) -> Agreement {
@@ -282,8 +297,59 @@ impl State {
     /// The person saved `automation` or turned it on, as it is here. Until it
     /// does something else, turning it on again takes one press anywhere.
     pub fn agree_to(&mut self, automation: &Automation) {
-        self.agreed
-            .insert(automation.id, automation.definition.what_it_does());
+        let id = automation.id;
+        let does = automation.definition.what_it_does();
+        self.agreed.insert(
+            id,
+            crate::automations::AgreedBot {
+                does,
+                devices: None,
+            },
+        );
+        if answers_every_project(automation) {
+            self.agree_to_devices(id);
+        }
+    }
+
+    /// The devices that the automation `id` answers now are agreed to with it,
+    /// once they are read.
+    pub(super) fn agree_to_devices(&mut self, id: Uuid) {
+        self.forget_answers(id);
+        if self.agreed.contains_key(&id) {
+            self.agreed_devices_due.insert(id);
+        }
+    }
+
+    /// Does `action` with the open automation `id` if the devices it answers
+    /// are `covered` by what the person agreed to. Otherwise its page has been
+    /// opened for them to be read.
+    pub(super) fn act_as_covered(
+        &mut self,
+        id: Uuid,
+        action: BotAction,
+        covered: bool,
+    ) -> Option<Effect> {
+        let read = self
+            .selected
+            .as_ref()
+            .filter(|read| read.id == id)
+            .filter(|_| self.pending.is_none() && self.draft.is_none() && self.run.is_none())?;
+        if covered {
+            let asked = action.on_page(read)?;
+            return self.apply(asked);
+        }
+        // It is agreed to again only once it is read.
+        if let Some(agreed) = self.agreed.get_mut(&id) {
+            agreed.does.clear();
+        }
+        self.request(
+            Pending::Agreed { id, action },
+            Request::Audit {
+                id,
+                before: None,
+                limit: PAUSE_CAUSE_EVENTS,
+            },
+        )
     }
 
     /// Has the page of the automation `id` say why it opened instead of doing
@@ -298,14 +364,19 @@ impl State {
 
     /// What the automation `id` did as the person last agreed to it here.
     pub fn agreed_to(&self, id: Uuid) -> Option<&str> {
-        self.agreed.get(&id).map(String::as_str)
+        self.agreed.get(&id).map(|agreed| agreed.does.as_str())
     }
 
-    pub fn agreed_bots(&self) -> &BTreeMap<Uuid, String> {
+    /// The same with the devices it answered.
+    pub fn agreed_bot(&self, id: Uuid) -> Option<&crate::automations::AgreedBot> {
+        self.agreed.get(&id)
+    }
+
+    pub fn agreed_bots(&self) -> &BTreeMap<Uuid, crate::automations::AgreedBot> {
         &self.agreed
     }
 
-    pub fn restore_agreed(&mut self, agreed: BTreeMap<Uuid, String>) {
+    pub fn restore_agreed(&mut self, agreed: BTreeMap<Uuid, crate::automations::AgreedBot>) {
         self.agreed = agreed;
     }
 

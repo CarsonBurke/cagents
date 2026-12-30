@@ -462,6 +462,7 @@ impl StartProblem {
     }
 
     /// Why it paused the automation, or refuses to start it, and what to do.
+    /// Earlier versions know [`Self::Folder`] by its words.
     pub fn why_paused(self) -> &'static str {
         match self {
             Self::Folder => {
@@ -474,22 +475,22 @@ impl StartProblem {
                 "A different folder is now where its folder was. If it's the right folder, confirm it to let the automation run."
             }
             Self::Account => {
-                "cagents couldn't use its account. Check the account under Edit, then enable the automation again."
+                "cagents couldn't use its account. Check the account under Edit, then turn the automation on again."
             }
             Self::Permission => {
-                "Its agent doesn't have the chosen permission mode. Choose another under Edit, then enable the automation again."
+                "Its agent doesn't have the chosen permission mode. Choose another under Edit, then turn the automation on again."
             }
             Self::Schedule => {
-                "cagents couldn't work out when it runs next. Check its schedule under Edit, then enable the automation again."
+                "cagents couldn't work out when it runs next. Check its schedule under Edit, then turn the automation on again."
             }
             Self::Request => {
-                "cagents couldn't send its instructions. Its last run says why. Change them under Edit, then enable the automation again."
+                "cagents couldn't send its instructions. Its last run says why. Change them under Edit, then turn the automation on again."
             }
             Self::Command => {
-                "Its saved command was removed, or now needs something this automation doesn't give it. Its last run says which. Change the command under Edit, then enable the automation again."
+                "Its saved command was removed, or now needs something this automation doesn't give it. Its last run says which. Change the command under Edit, then turn the automation on again."
             }
             Self::Other => {
-                "Its last run couldn't start. Open that run to see why, then enable the automation again."
+                "Its last run couldn't start. Open that run to see why, then turn the automation on again."
             }
         }
     }
@@ -568,10 +569,10 @@ impl LifecycleCause {
                 "cagents can't tell whether its first command has ended. Restart the computer it runs on, then enable the automation again."
             }
             Self::PrecheckPaused => {
-                "The computer it runs on restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
+                "The computer it runs on restarted before the result of its first command was saved. Check what the command did, then turn the automation on again."
             }
             Self::RunInterrupted => {
-                "Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again."
+                "Its last run was cut off. Check what its chat got done, end that chat, then turn the automation on again."
             }
             Self::ReleaseBlocked => {
                 "Its last run is over, but its chat is still open. End that chat, then enable the automation again."
@@ -600,8 +601,8 @@ impl LifecycleCause {
         match self {
             Self::Created => "Created",
             Self::Edited => "Edited",
-            Self::Enabled => "Enabled",
-            Self::Disabled => "Disabled",
+            Self::Enabled => "Turned on",
+            Self::Disabled => "Turned off",
             Self::Removed => "Removed",
             Self::ProjectClosed => "Project closed",
             Self::StartPaused => "Paused before launch",
@@ -1250,6 +1251,26 @@ pub struct UnsentDevices {
     pub by_hand: Vec<String>,
 }
 
+/// What a bot did as a person last agreed to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgreedBot {
+    /// By its [`Definition::what_it_does`].
+    pub does: String,
+    /// The devices it answered then, once they were read. Only one that answers
+    /// every project has any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<prompts::devices::Answered>,
+}
+
+impl AgreedBot {
+    /// Whether answering `devices` was agreed to.
+    pub fn covers(&self, devices: &prompts::devices::Devices) -> bool {
+        self.devices
+            .as_ref()
+            .is_some_and(|agreed| agreed.covers(devices))
+    }
+}
+
 fn readable_definition<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Box<Definition>>, D::Error> {
@@ -1625,7 +1646,8 @@ impl Definition {
 
     /// Names what its runs do and may do, for telling whether that changed since
     /// a person agreed to it: not what it is called, how it looks, or which model
-    /// it asks, and not whether its account was chosen by hand. The instructions
+    /// it asks, and not whether its account was chosen by hand. Which linked
+    /// devices it answers isn't in it: [`AgreedBot`] has those beside it. The instructions
     /// of a saved command are those that [`Self::prompt`] holds, so this is to be
     /// of an automation as it is shown.
     pub fn what_it_does(&self) -> String {
@@ -1645,6 +1667,8 @@ impl Definition {
             agent.permission_mode,
             agent.target.repository,
             agent.target.directory,
+            // The project's own folder instead of a worktree, say.
+            agent.target.placement,
             self.bot.project_agnostic,
             self.when,
             self.bot.extra_triggers,
@@ -2741,6 +2765,11 @@ mod tests {
             |it| it.agent.permission_mode = Some("another".into())
         ));
         assert!(changes(|it| it.agent.target.directory = "/other".into()));
+        assert!(changes(|it| {
+            it.agent.target.placement = Some(agent_execution::Placement::Channel(
+                crate::model::ChannelId::new(),
+            ));
+        }));
         assert!(changes(|it| {
             it.when = When::PermissionPrompt {
                 scope: PromptScope::Project,

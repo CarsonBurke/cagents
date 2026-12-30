@@ -1802,7 +1802,7 @@ Closing the tab while the run waits only puts the tab away; **End chat** ends it
 
 ### When runs start, wait or are skipped
 
-Enabled automations run with every window closed, but only while the computer is
+Automations that are on run with every window closed, but only while the computer is
 on and cagents' background service is running: see
 [Starting at boot](daemon.md#starting-at-boot). When it starts, it makes up for a
 run it missed in the last 15 minutes and skips older ones. An automation has one
@@ -1865,7 +1865,7 @@ long, fails and pauses the automation.
 
 If the automation's folder or account is gone, the run fails without a new agent or
 channel, and the automation pauses until you fix it. After a folder was moved or
-deleted, choose where it runs under **Edit** and save it before you enable it.
+deleted, choose where it runs under **Edit** and save it before you turn it on.
 
 An automation runs only in the folder it was saved with. If a different folder is at
 that path, or a restart leaves cagents unable to tell that it is the same one, the
@@ -1889,11 +1889,11 @@ resuming the automation doesn't bring it back. A run that is working goes on, bu
 something stops it before it is done, it ends there instead of waiting, even if you
 have resumed the automation by then. A run you start with
 **Run now** while the automation is paused still goes on after its wait,
-also when you enable the automation meanwhile.
+also when you turn the automation on meanwhile.
 
 If the waiting run was cut off in the middle of its work, such as by a restart, it
 may have left something half done. Pausing the automation then ends that run with an
-uncertain outcome, and the automation can't be enabled again until you have ended
+uncertain outcome, and the automation can't be turned on again until you have ended
 the run's agent. One that answers permission prompts, or works through the steward
 queue, can.
 
@@ -1937,8 +1937,8 @@ A fork of the chat is always yours, and the automation goes on in the original.
 If the chat's agent crashes in the middle of a run, that run fails, its prompt
 isn't sent again, and the automation stays on. The next run opens the same chat
 again in the same way. After two such runs in a row the automation pauses, since
-the chat itself may be what makes its agent crash. End that chat, then enable the
-automation again: its next run starts a new chat.
+the chat itself may be what makes its agent crash. End that chat, then turn the
+automation on again: its next run starts a new chat.
 
 Subagents that a run with a chat of its own leaves at work when it ends may go on for
 up to six hours. Until they are done, the run says that its subagents are still at
@@ -2038,8 +2038,8 @@ shows a trigger of each kind to write in the file. This works for the bots that 
 with cagents too, and an update of cagents leaves the triggers you gave them alone.
 
 Changing one leaves the others as they are: each keeps its ID, is due when it was
-due, and still waits for what it waited for. The bot is then paused until you enable
-it. A run under way goes on; one that hasn't begun is called off. A bot's only trigger
+due, and still waits for what it waited for. The bot is then off until you turn
+it on. A run under way goes on; one that hasn't begun is called off. A bot's only trigger
 can't be removed: edit it, or pause the bot.
 
 Each run is told only what the trigger that started it found, and `cagents bot run`
@@ -2066,7 +2066,7 @@ someone. If one can't be exported, the others are, and `export` says which it wa
 and exits 4.
 
 `import` adds every automation in the file, paused, and shows all that each would
-run. Read that before you enable one, above all if someone else wrote the file.
+run. Read that before you turn one on, above all if someone else wrote the file.
 Each automation works in the open project that has its Git remote, or else in the
 only open project of its name. If there is none, nothing is imported, and
 `--project FOLDER` chooses a folder. With it, only a Git remote decides that an
@@ -2224,7 +2224,7 @@ Each merge starts an automation once, and only one from after you turned it on
 counts. A merge that arrives while its last run is still going waits for that run to
 finish. With no window open, a run may start up to about ten minutes after the
 merge. If the automation stops by itself, for example because its account was
-removed, it catches up once you enable it again. The merge it stopped at is tried
+removed, it catches up once you turn it on again. The merge it stopped at is tried
 again only if nothing had been sent for it and its first command wasn't cut off. If
 you pause the automation yourself, or move one that counts only its own project's
 merges to another project, merges meanwhile don't count. A merge whose run couldn't

@@ -11,7 +11,7 @@ use super::{
 use crate::{
     automations::{
         UnsentDevices,
-        prompts::devices::{Device, Devices, Request, Standing, seen_from},
+        prompts::devices::{Answered, Device, Devices, Request, Standing, seen_from},
     },
     device_trust::RelayState,
     hidden_text::shown_line,
@@ -247,7 +247,7 @@ impl DevicesRow {
     /// Whether every device takes in `device` by itself, without the person
     /// ticking that one.
     fn covers(&self, device: &Device) -> bool {
-        answered(device) || self.covered.contains(&device.device)
+        device.is_answered() || self.covered.contains(&device.device)
     }
 
     /// What is to be saved: `None` while it is as it was read.
@@ -255,7 +255,7 @@ impl DevicesRow {
         let every = self.chosen == Chosen::All;
         let devices = || self.devices.devices.iter();
         let differs = every != self.devices.every
-            || devices().any(|device| self.answers(device) != answered(device));
+            || devices().any(|device| self.answers(device) != device.is_answered());
         // One unlinked meanwhile is left out.
         let names = |chosen: &dyn Fn(&Device) -> bool| {
             let chosen = devices().filter(|device| chosen(device));
@@ -396,17 +396,12 @@ fn footer(host: Option<&str>) -> String {
     }
 }
 
-/// Whether the bot answers `device` as it stands.
-fn answered(device: &Device) -> bool {
-    matches!(device.standing, Standing::Telling | Standing::Allowed)
-}
-
 /// What is chosen as `devices` stand.
 fn chosen(devices: &Devices) -> Chosen<Place> {
     if devices.every {
         return Chosen::All;
     }
-    let answered = devices.devices.iter().filter(|device| answered(device));
+    let answered = devices.devices.iter().filter(|device| device.is_answered());
     these(answered.map(|device| device.device.clone()))
 }
 
@@ -529,11 +524,13 @@ impl Draft {
 
 impl State {
     /// Whether the devices whose prompts `automation` answers are to be read, to
-    /// say so before it is turned on. The answer is an
-    /// [`Action::AnswersRead`](super::Action::AnswersRead).
+    /// say so before it is turned on, or to remember them as agreed to. The
+    /// answer is an [`Action::AnswersRead`](super::Action::AnswersRead).
     pub fn answers_to_read(&mut self, automation: &Automation) -> bool {
-        let mut triggers = automation.definition.all_triggers();
-        if automation.enabled || !triggers.any(When::answers_every_project) {
+        let wanted = !automation.enabled || self.agreed_devices_due.contains(&automation.id);
+        // The person's own choice of them is still being saved.
+        let changing = matches!(self.pending, Some((_, Pending::ChooseDevices)));
+        if !wanted || changing || !answers_every_project(automation) {
             return false;
         }
         let read = self.answers.get(&automation.id);
@@ -547,7 +544,31 @@ impl State {
         true
     }
 
-    pub(super) fn answers_read(&mut self, automation: Uuid, result: Result<Devices, String>) {
+    pub(super) fn answers_read(
+        &mut self,
+        automation: Uuid,
+        result: Result<Devices, String>,
+    ) -> Option<Effect> {
+        if let Ok(devices) = &result
+            && self.agreed_devices_due.remove(&automation)
+            && let Some(agreed) = self.agreed.get_mut(&automation)
+        {
+            agreed.devices = Some(Answered::of(devices));
+        }
+        let covered = result.as_ref().is_ok_and(|devices| {
+            self.agreed
+                .get(&automation)
+                .is_some_and(|agreed| agreed.covers(devices))
+        });
+        self.name_answers(automation, result);
+        let (_, action) = self
+            .once_answers_read
+            .take_if(|(waiting, _)| *waiting == automation)?;
+        self.act_as_covered(automation, action, covered)
+    }
+
+    /// Keeps the computers whose prompts `automation` answers, to be named.
+    fn name_answers(&mut self, automation: Uuid, result: Result<Devices, String>) {
         let Some((_, on)) = self.answers.get_mut(&automation) else {
             return;
         };
@@ -558,7 +579,7 @@ impl State {
                 devices
                     .devices
                     .iter()
-                    .filter(|device| answered(device))
+                    .filter(|device| device.is_answered())
                     .map(|device| device.device.as_str()),
             ),
             Err(_) => {
@@ -748,7 +769,7 @@ impl State {
         }
         let form = self.draft.take();
         if let Some(id) = self.selected.as_ref().map(|saved| saved.id) {
-            self.forget_answers(id);
+            self.agree_to_devices(id);
         }
         self.saved(form).or_else(|| {
             let id = self.selected.as_ref()?.id;

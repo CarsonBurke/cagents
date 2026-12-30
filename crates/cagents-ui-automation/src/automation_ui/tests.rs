@@ -2467,7 +2467,7 @@ fn a_paused_page_prefers_what_says_more_and_speaks_for_an_older_daemon() {
     let fixed = LifecycleCause::ReleaseBlocked.why_paused(None);
     automation.paused_because = fixed.map(str::to_owned);
     assert_eq!(paused_reason(&automation, None), fixed);
-    let particular = "You took over this chat. End it, then enable the automation again.";
+    let particular = "You took over this chat. End it, then turn the automation on again.";
     automation.blocked = Some(particular.into());
     assert_eq!(paused_reason(&automation, None), Some(particular));
     // Any other pause says the same everywhere.
@@ -10904,6 +10904,73 @@ fn what_the_person_made_of_a_bot_is_turned_on_by_one_press() {
     assert!(!enables_as_agreed(&bot, state.agreed_to(bot.id)));
     state.forget_unsent(|_| true);
     assert!(state.agreed_bots().is_empty());
+}
+
+/// Which devices a bot answers can be changed elsewhere, so a bot that is off
+/// starts from its row only for those agreed to here.
+#[test]
+fn a_bot_for_every_project_starts_unread_only_for_the_devices_agreed_to() {
+    use crate::automations::prompts::devices::{Device, Devices, Standing};
+    let mut bot = paused_bot();
+    bot.definition.bot.extra_triggers = vec![When::PermissionPrompt {
+        scope: PromptScope::Everywhere,
+    }];
+    let answered = |names: &[&str]| Devices {
+        every: false,
+        devices: names
+            .iter()
+            .map(|name| Device {
+                device: (*name).into(),
+                standing: Standing::Allowed,
+                connection: None,
+            })
+            .collect(),
+    };
+    let read = |state: &mut State, names: &[&str]| {
+        let effect = state.update(Action::AnswersRead {
+            automation: bot.id,
+            result: std::sync::Arc::new(Ok(answered(names))),
+        });
+        match effect {
+            Some(Effect::Request { request, .. }) => Some(request),
+            None => None,
+            Some(_) => panic!("it asks the daemon"),
+        }
+    };
+    let mut agreed = State::default();
+    agreed.agree_to(&bot);
+    assert!(agreed.answers_to_read(&bot));
+    assert_eq!(read(&mut agreed, &["laptop"]), None);
+
+    for (now, runs) in [(&["laptop"][..], true), (&["laptop", "office"], false)] {
+        let mut state = State {
+            rows: vec![bot.summary(None)].into(),
+            list_status: ListStatus::Loaded,
+            agreed: agreed.agreed_bots().clone(),
+            ..State::default()
+        };
+        sent(state.update(Action::Bot {
+            id: bot.id,
+            revision: bot.revision,
+            action: BotAction::Run,
+        }));
+        let next = answer(&mut state, Ok(Response::Automation(Box::new(bot.clone()))));
+        assert_eq!(next, None, "its devices are read first");
+        assert!(state.answers_to_read(&bot));
+        let next = read(&mut state, now);
+        assert_eq!(starts(next.as_ref()), runs);
+        if !runs {
+            let record = recorded(&bot, &[crate::automations::LifecycleCause::Enabled]);
+            let next = answer(&mut state, Ok(record));
+            assert!(!starts(next.as_ref()));
+            assert_eq!(state.take_focus(), BotAction::Run.button_id());
+            assert_ne!(
+                state.agreed_to(bot.id),
+                Some(bot.definition.what_it_does().as_str()),
+                "until it is agreed to again"
+            );
+        }
+    }
 }
 
 /// One that is on already runs unattended as it is.

@@ -2183,7 +2183,16 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             "https://github.com/o/r/pull/9".into(),
             vec!["cagents-pull-request-comment:9".into()],
         )]),
-        agreed_bots: BTreeMap::from([(uuid::Uuid::from_u128(11), "ab12".into())]),
+        agreed_bots: BTreeMap::from([(
+            uuid::Uuid::from_u128(11),
+            cagents::automations::AgreedBot {
+                does: "ab12".into(),
+                devices: Some(cagents::automations::prompts::devices::Answered {
+                    every: false,
+                    devices: ["laptop".to_owned()].into(),
+                }),
+            },
+        )]),
         runs: BTreeMap::from([(
             command,
             UnsentRun {

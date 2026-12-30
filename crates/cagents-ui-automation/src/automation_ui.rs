@@ -49,8 +49,8 @@ mod triggers;
 mod unsent;
 use bot_action::CHANGED_MEANWHILE;
 pub use bot_action::{
-    AGREEMENT_EVENTS, Seen, changed_since_on, enables_as_agreed, enables_unread, run_by_hand,
-    runs_as_agreed,
+    AGREEMENT_EVENTS, Seen, answers_every_project, changed_since_on, enables_as_agreed,
+    enables_unread, run_by_hand, runs_as_agreed,
 };
 use bot_action::{Agreement, Asked, OnPage, ReadFirst};
 pub use cagents_ui_kit::bot::BotAction;
@@ -2296,7 +2296,12 @@ pub struct State {
     unsent: Vec<crate::automations::UnsentAutomation>,
     /// What each automation did as the person last saved it or turned it on
     /// here; see [`State::agree_to`].
-    agreed: BTreeMap<Uuid, String>,
+    agreed: BTreeMap<Uuid, crate::automations::AgreedBot>,
+    /// Those of them whose devices are to be read, to be remembered with it.
+    agreed_devices_due: BTreeSet<Uuid>,
+    /// What to do with the open automation once the devices it answers are
+    /// read, if they are those agreed to.
+    once_answers_read: Option<(Uuid, BotAction)>,
     read_first: Option<ReadFirst>,
     /// The open automation with other triggers, which is saved once the folder
     /// of one that is on was looked at.
@@ -4665,8 +4670,7 @@ impl State {
             return None;
         }
         if let Action::AnswersRead { automation, result } = action {
-            self.answers_read(automation, std::sync::Arc::unwrap_or_clone(result));
-            return None;
+            return self.answers_read(automation, std::sync::Arc::unwrap_or_clone(result));
         }
         if let Action::DevicesChosen { sequence, result } = action {
             return self.devices_chosen(sequence, std::sync::Arc::unwrap_or_clone(result));
@@ -5227,6 +5231,12 @@ impl State {
                         && let Some(asked) = asks.action.on_page(read)
                     {
                         match asks.agreement(read, self.agreed_to(id)) {
+                            Agreement::Given if asks.starts_devices(read) => {
+                                self.changed = true;
+                                self.once_answers_read = Some((id, asks.action));
+                                self.forget_answers(id);
+                                return None;
+                            }
                             Agreement::Given => {
                                 // Its runs are read after that.
                                 self.changed = true;
