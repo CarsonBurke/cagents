@@ -1219,6 +1219,11 @@ impl Action {
                 ..
             } if shortfall.refused > 0 => (number, shortfall.summary(*total)),
             Self::Issues(action) => return action.refused(),
+            Self::Activity(action) => {
+                return action
+                    .refused()
+                    .map(|(number, said)| refused_in(number, &said));
+            }
             _ => return None,
         };
         Some(refused_in(*number, &said))
@@ -1226,7 +1231,7 @@ impl Action {
 }
 
 /// `said` of pull request `number`, where that isn't the one on show.
-fn refused_in(number: u64, said: &str) -> String {
+pub(super) fn refused_in(number: u64, said: &str) -> String {
     format!("Pull request #{number}: {said}")
 }
 

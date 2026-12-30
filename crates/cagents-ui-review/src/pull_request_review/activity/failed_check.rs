@@ -46,6 +46,14 @@ pub enum NotAsked {
     Unsure(String),
 }
 
+impl NotAsked {
+    pub(super) fn said(&self) -> &str {
+        match self {
+            Self::Refused(why) | Self::Unsure(why) => why,
+        }
+    }
+}
+
 impl Rerun {
     fn is_under_way(&self) -> bool {
         match &self.state {
@@ -384,6 +392,7 @@ impl State {
             },
         );
         let generation = self.generation;
+        let number = target.pull_request.number;
         let repository = target.repository.clone();
         let api = Arc::clone(&self.api);
         // Leaving the page doesn't take back what was asked for.
@@ -414,6 +423,7 @@ impl State {
                 .unwrap_or_else(|error| Err(unsure(error.to_string())));
                 super::super::Action::Activity(Action::RerunAnswered {
                     generation,
+                    number,
                     run,
                     result,
                 })
@@ -425,10 +435,16 @@ impl State {
     pub(super) fn rerun_answered(
         &mut self,
         generation: u64,
+        number: u64,
         run: u64,
         result: Result<(), NotAsked>,
     ) -> ActionTask {
         if generation != self.generation {
+            if let Err(why) = result {
+                self.effects.push(super::super::Effect::Refused(
+                    super::super::viewed::refused_in(number, why.said()),
+                ));
+            }
             return ActionTask::none();
         }
         let Some(rerun) = self.activity.reruns.get_mut(&run) else {
@@ -460,22 +476,24 @@ impl State {
     pub(in crate::pull_request_review) fn logs_shown(&self) -> Option<String> {
         let target = self.target.as_ref()?;
         let quotes: Vec<String> = self
-            .activity
-            .checks
-            .iter()
-            .filter_map(|check| {
-                let (_, job) = check.failed_job()?;
-                let log = self.activity.logs.get(&job).filter(|log| log.open)?;
-                let steps = log.steps.as_ref().filter(|steps| !steps.is_empty())?;
-                Some(quotation::failed_log(
-                    &check.name,
-                    &check.link,
-                    steps,
-                    target,
-                ))
-            })
+            .open_logs()
+            .map(|(check, steps)| quotation::failed_log(&check.name, &check.link, steps, target))
             .collect();
         (!quotes.is_empty()).then(|| quotes.join("\n"))
+    }
+
+    /// Whether [`Self::logs_shown`] has any.
+    pub(in crate::pull_request_review) fn shows_logs(&self) -> bool {
+        self.open_logs().next().is_some()
+    }
+
+    fn open_logs(&self) -> impl Iterator<Item = (&Check, &Vec<FailedStep>)> {
+        self.activity.checks.iter().filter_map(|check| {
+            let (_, job) = check.failed_job()?;
+            let log = self.activity.logs.get(&job).filter(|log| log.open)?;
+            let steps = log.steps.as_ref().filter(|steps| !steps.is_empty())?;
+            Some((check, steps))
+        })
     }
 
     /// `check`, and beneath one that failed why it did, once that is open.
@@ -625,6 +643,7 @@ mod tests {
             &mut state,
             Action::RerunAnswered {
                 generation,
+                number: 7,
                 run: 5,
                 result: Err(NotAsked::Refused(
                     "This workflow run cannot be rerun".into(),
@@ -637,6 +656,7 @@ mod tests {
             &mut state,
             Action::RerunAnswered {
                 generation,
+                number: 7,
                 run: 5,
                 result: Err(NotAsked::Unsure("unexpected EOF".into())),
             },
@@ -666,11 +686,30 @@ mod tests {
             &mut state,
             Action::RerunAnswered {
                 generation,
+                number: 7,
                 run: 5,
                 result: Ok(()),
             },
         );
         assert!(state.activity.is_due(Instant::now()));
+
+        // Left since, the pull request is named with what went wrong.
+        drop(state.take_effects());
+        act(
+            &mut state,
+            Action::RerunAnswered {
+                generation: generation.wrapping_sub(1),
+                number: 7,
+                run: 5,
+                result: Err(NotAsked::Refused("Not allowed".into())),
+            },
+        );
+        assert_eq!(
+            state.take_effects(),
+            [super::super::super::Effect::Refused(
+                "Pull request #7: Not allowed".into()
+            )]
+        );
 
         // The job GitHub runs in its place has another number.
         with_checks(&mut state, vec![check(9, "IN_PROGRESS")]);

@@ -155,14 +155,15 @@ impl State {
         }
         let line =
             |text: String| design::caption(text).wrapping(iced::widget::text::Wrapping::Word);
-        // The tab of the checks says how they stand, and the conversation who
-        // asked for changes, unless it couldn't be read.
+        // The page of the checks names them, unless they couldn't be read.
         let paged = self.description.is_some();
-        let names_objectors = self.activity.read.is_some() || self.activity.failed.is_none();
-        let said_there = |against: &Against| match against {
-            Against::FailedCheck(_) | Against::RunningCheck(_) | Against::Checks => true,
-            Against::Objection(_) => names_objectors,
-            _ => false,
+        let checks_named =
+            paged && (self.activity.read.is_some() || self.activity.failed.is_none());
+        let of_checks = |against: &Against| {
+            matches!(
+                against,
+                Against::FailedCheck(_) | Against::RunningCheck(_) | Against::Checks
+            )
         };
         let without_checks = self
             .standing()
@@ -170,7 +171,7 @@ impl State {
             && !paged;
         self.standing()
             .map(|standing| {
-                let shown = |against: &&Against| !(paged && said_there(against));
+                let shown = |against: &&Against| !(checks_named && of_checks(against));
                 said(
                     &standing
                         .against
@@ -241,13 +242,22 @@ mod tests {
         assert_eq!(state.merge_notes().len(), 1);
         assert!(!state.merging_leads(), "reviewing comes first");
 
-        // The conversation says who, unless it can't be read.
+        // Over the tabs too: the conversation doesn't always say who.
         let mut paged = state.with_descriptions(false);
-        assert!(paged.merge_notes().is_empty());
-        paged.activity.failed = Some("offline".into());
         assert_eq!(paged.merge_notes().len(), 1);
         paged.show_activity_now(super::super::activity::tests::nothing_said());
-        assert!(paged.merge_notes().is_empty());
+        assert_eq!(paged.merge_notes().len(), 1);
+    }
+
+    #[test]
+    fn checks_are_named_over_the_tabs_only_while_their_page_cannot() {
+        let failing = standing(vec![Against::FailedCheck("test".into())], None);
+        let mut state = reviewing(Some(failing)).with_descriptions(false);
+        assert!(state.merge_notes().is_empty());
+        state.activity.failed = Some("offline".into());
+        assert_eq!(state.merge_notes().len(), 1);
+        state.show_activity_now(super::super::activity::tests::nothing_said());
+        assert!(state.merge_notes().is_empty());
     }
 
     /// An agent is told of the checks that failed, as they stand by now.

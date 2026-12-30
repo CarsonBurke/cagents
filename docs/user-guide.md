@@ -704,7 +704,7 @@ conversation, where you can comment on it, close it as completed or as not
 planned, or reopen it. **Ask an agent** puts what you wrote in a chat instead,
 beneath the issue's address, for you to send. A link to an issue of a project you have open leads here
 too, such as one a pull request closes. A comment you haven't posted is kept
-until you close cagents.
+while cagents runs, and closing or updating it waits until you post or clear it.
 
 A pull request's title, state and branches stay at the top, with **Merge** and
 **Review**, over three tabs: **Conversation**, **Checks** and **Files**.
@@ -845,8 +845,8 @@ ceditor's Pull requests panel.
 
 Press **Merge** on an open pull request's page, or choose **Merge pull request** in
 its Work row's menu in the inspector. What stands against merging is on the page:
-a reviewer who asked for changes, under **Conversation**, and checks that failed or
-are still running, under **Checks**. When GitHub hasn't said whether it can be
+beneath the title, a reviewer who asked for changes and whether commits came
+since, and under **Checks**, those that failed or are still running. When GitHub hasn't said whether it can be
 merged, the page says that.
 
 Merging asks first. The question names the branch, the commit and everything

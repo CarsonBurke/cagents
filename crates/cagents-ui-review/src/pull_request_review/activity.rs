@@ -47,6 +47,8 @@ pub enum Action {
     Rerun,
     RerunAnswered {
         generation: u64,
+        /// The pull request it was asked for, which may have been left.
+        number: u64,
         run: u64,
         result: Result<(), failed_check::NotAsked>,
     },
@@ -59,6 +61,19 @@ impl Action {
             Self::Loaded { .. } | Self::LogRead { .. } | Self::RerunAnswered { .. } => true,
             Self::Text(_, action) => action.is_completion(),
             Self::Retry | Self::ShowLog(_) | Self::ReadLogAgain(_) | Self::Rerun => false,
+        }
+    }
+
+    /// What to say of the jobs this answer didn't have run again, and of which
+    /// pull request, away from it.
+    pub(super) fn refused(&self) -> Option<(u64, String)> {
+        match self {
+            Self::RerunAnswered {
+                number,
+                result: Err(why),
+                ..
+            } => Some((*number, why.said().to_owned())),
+            _ => None,
         }
     }
 }
@@ -712,9 +727,10 @@ impl State {
             Action::Rerun => self.rerun_failed(),
             Action::RerunAnswered {
                 generation,
+                number,
                 run,
                 result,
-            } => self.rerun_answered(generation, run, result),
+            } => self.rerun_answered(generation, number, run, result),
             Action::Text(id, action) => {
                 if let Some(link) = self
                     .activity
@@ -862,25 +878,32 @@ impl State {
     /// Every check, those most in need of attention first.
     pub(super) fn checks_page(&self) -> Element<'_, super::Action> {
         let activity = &self.activity;
-        let Some(read) = activity
-            .read
-            .as_ref()
-            .filter(|read| !activity.checks.is_empty() || read.unlisted_checks > 0)
-        else {
-            return self.unread(Icon::Check, "No checks");
-        };
-        // None of those listed says how it stands.
-        let summary = activity
-            .summary
-            .as_ref()
-            .map_or("", |summary| summary.label.as_str());
-        let ask = self.failure_to_ask_about().is_some().then(|| {
+        let ask = self.can_ask_about_failure().then(|| {
             crate::interaction::tooltip(
                 crate::ui_controls::button::secondary("Ask an agent")
                     .on_press(self.review_action(discussion_ui::Action::AskAboutChecks)),
                 "Puts the failed checks in a chat, where you send it",
             )
         });
+        let Some(read) = activity
+            .read
+            .as_ref()
+            .filter(|read| !activity.checks.is_empty() || read.unlisted_checks > 0)
+        else {
+            let unread = self.unread(Icon::Check, "No checks");
+            // The review itself may know what failed.
+            let ask = ask.filter(|_| activity.failed.is_some());
+            return widget::column::with_capacity(2)
+                .push(unread)
+                .push_maybe(ask)
+                .align_x(Alignment::Center)
+                .into();
+        };
+        // None of those listed says how it stands.
+        let summary = activity
+            .summary
+            .as_ref()
+            .map_or("", |summary| summary.label.as_str());
         let head = widget::row::with_capacity(3)
             .push(widget::container(quiet_caption(summary)).width(Length::Fill))
             .push_maybe(self.rerun_control())

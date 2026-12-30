@@ -345,7 +345,9 @@ const UNREAD: &str =
 const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are at the top of the pull request's page.";
 const SAVING: &str = "Your review draft is still being saved. Try again in a moment.";
 const EARLY: &str = "What you wrote on a pull request before it loaded isn't saved. Open that pull request again, then send it or clear it.";
-const CHECKING_OUT: &str = "This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files. If they're hidden, press Show review files first.";
+const CHECKING_OUT: &str = "This pull request is still being checked out. Try again once it's done, or press Cancel checkout at the top of its page.";
+/// [`CHECKING_OUT`] where the review is in a panel, over its files.
+const CHECKING_OUT_IN_PANEL: &str = "This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files. If they're hidden, press Show review files first.";
 
 /// The discussion of a review that is opening, asked for beside the review
 /// itself, which says who reads it and which lines it is on.
@@ -982,7 +984,15 @@ impl State {
 
     pub(super) fn block_discussion_navigation(&mut self) -> bool {
         if self.existing_checkout.busy() {
-            self.notice = Some(CHECKING_OUT.into());
+            let paged = self.description.is_some();
+            self.notice = Some(
+                if paged {
+                    CHECKING_OUT
+                } else {
+                    CHECKING_OUT_IN_PANEL
+                }
+                .into(),
+            );
             return true;
         }
         let message = if self.discussion.busy {
@@ -2616,17 +2626,27 @@ impl State {
     /// What failed, quoted for an agent: the logs open on the page of the
     /// checks, or else which checks they are.
     pub(super) fn failure_to_ask_about(&self) -> Option<String> {
-        let on_checks = self.shows_description() && self.shown_page() == super::Page::Checks;
-        if on_checks && self.no_check_fails() {
+        if !self.can_ask_about_failure() {
             return None;
         }
-        let logs = (self.agents && on_checks)
+        let logs = (self.agents && self.is_on_checks())
             .then(|| self.logs_shown())
             .flatten();
         logs.or_else(|| {
             let target = self.target.as_ref()?;
             Some(quotation::failed_checks(self.failed_checks()?, target))
         })
+    }
+
+    /// Whether [`Self::failure_to_ask_about`] has any, without quoting it.
+    pub(super) fn can_ask_about_failure(&self) -> bool {
+        let on_checks = self.is_on_checks();
+        !(on_checks && self.no_check_fails())
+            && (self.failed_checks().is_some() || (self.agents && on_checks && self.shows_logs()))
+    }
+
+    fn is_on_checks(&self) -> bool {
+        self.shows_description() && self.shown_page() == super::Page::Checks
     }
 
     /// GitHub accepts no new comment into a pending review of an older head.
@@ -3002,7 +3022,8 @@ impl State {
             Some(question) => crate::question::inline_question(question, rows),
             None => rows.into(),
         };
-        widget::container(rows)
+        // A low window has less room than it takes.
+        widget::container(widget::scrollable(rows))
             .id(self.question_ids.review_popup.clone())
             .padding(space::S)
             .width(Length::Fixed(REVIEW_POPUP_WIDTH))

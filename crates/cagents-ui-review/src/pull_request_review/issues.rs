@@ -50,6 +50,22 @@ fn with_kept<T>(with: impl FnOnce(&mut Kept) -> T) -> T {
     )
 }
 
+/// Why the application can't go yet for what was written on issues or asked of
+/// them, whichever pane it was in: none of it is saved on this computer.
+pub fn restart_blocker() -> Option<&'static str> {
+    with_kept(|kept| {
+        if !kept.changing.is_empty() {
+            Some("An issue is still being changed on GitHub. Try again once it's done.")
+        } else if !kept.drafts.is_empty() {
+            Some(
+                "A comment you wrote on an issue isn't posted. Open the issue again, then post it or clear it.",
+            )
+        } else {
+            None
+        }
+    })
+}
+
 /// A change on its way to GitHub. Dropped, it is no longer, whatever became
 /// of it.
 struct UnderWay {
@@ -1652,6 +1668,7 @@ mod tests {
         *api.issues.lock().unwrap() = vec![detail(9), detail(8)];
         act(&mut state, Action::Open(9));
         write(&mut state, "On it.");
+        assert!(restart_blocker().is_some(), "an update would lose it");
         act(&mut state, Action::Open(8));
         assert_eq!(written(&state), "");
         act(&mut state, Action::Open(9));
