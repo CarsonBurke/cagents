@@ -167,7 +167,7 @@ impl State {
 
     /// What there is to know of `automation`, but its triggers, its
     /// instructions and its runs.
-    fn facts(&self, automation: &Automation) -> Vec<Fact> {
+    pub(super) fn facts(&self, automation: &Automation) -> Vec<Fact> {
         let definition = &automation.definition;
         let mut facts = Vec::with_capacity(8);
         facts.extend(self.place_fact(definition));
