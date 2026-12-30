@@ -2533,14 +2533,47 @@ impl Runtime {
         false
     }
 
+    /// Whether the message at `id` is to be shown and still being prepared.
+    fn awaits_message(&self, id: &str) -> bool {
+        // One that failed to load doesn't come by itself.
+        self.preparation.error().is_none()
+            && self.active_item(id).is_some()
+            && self
+                .presentation_cache()
+                .get(id)
+                .is_none_or(|cached| cached.placeholder)
+    }
+
+    /// Whether messages the reader sees first as this comes into view are still
+    /// being prepared: the newest, or those they were reading.
+    pub(in crate::app::chat_ui) fn first_rows_pending(&self) -> bool {
+        if !self.is_visible() || self.presentation_evicted {
+            return false;
+        }
+        let context = self.selected_subagent.as_deref();
+        match self.scroll_memory.edge(context) {
+            Some(scroll::Edge::Start) => false,
+            None if !self.scroll_memory.unread(context) => {
+                self.scroll_memory
+                    .restoration_pending(context, false, |id| self.awaits_message(id))
+            }
+            _ => {
+                let selected = context
+                    .and_then(|id| self.snapshot.subagents.iter().find(|agent| agent.id == id));
+                self.opening_pending(selected, Self::CONTENT_WIDTH)
+            }
+        }
+    }
+
+    /// About a third of a wide window, for estimates made outside a view.
+    const CONTENT_WIDTH: f32 = 500.0;
+
     /// Whether a reader who opened this conversation still waits to see it,
     /// for the UI trace.
     pub(in crate::app) fn content_opening(&self) -> bool {
-        // About a third of a wide window; only estimates depend on it.
-        const CONTENT_WIDTH: f32 = 500.0;
         self.presentation_evicted
             || self.snapshot.history_loading
-            || self.opening_pending(None, CONTENT_WIDTH)
+            || self.opening_pending(None, Self::CONTENT_WIDTH)
     }
 
     pub(super) fn child_find_revision(&self) -> Option<(u64, u64)> {
@@ -3064,20 +3097,10 @@ impl Runtime {
                 {
                     self.opening_pending(selected, content_width)
                 } else {
-                    // A message that failed to load doesn't come by itself,
-                    // and must not hide the ones beside it.
-                    let failed = self.preparation.error().is_some();
                     self.scroll_memory.restoration_pending(
                         self.selected_subagent.as_deref(),
                         self.presentation_evicted,
-                        |id| {
-                            !failed
-                                && self.active_item(id).is_some()
-                                && self
-                                    .presentation_cache()
-                                    .get(id)
-                                    .is_none_or(|cached| cached.placeholder)
-                        },
+                        |id| self.awaits_message(id),
                     )
                 };
             says_opening |= restoration_pending

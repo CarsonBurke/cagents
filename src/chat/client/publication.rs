@@ -182,6 +182,9 @@ pub(super) struct PublicationPayload {
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) clock: Option<SourceClock>,
     pub(super) resident: bool,
+    // Also counted before installation, for whoever keeps hidden bodies
+    // within a budget.
+    pub(super) body_bytes: usize,
     pub(super) lineage: append::Lineage,
     // Ready before installation: hide performs no body/metadata derivation.
     // Metadata nodes have no pair and own no body or append authority.
@@ -260,12 +263,18 @@ impl Publication {
         // Direct test constructors use the same fallible process initialization.
         let retirement = ClientRetirement::shared()
             .expect("client retirement must prestart before body admission");
+        let body_bytes = if resident {
+            snapshot.transcript_bytes()
+        } else {
+            0
+        };
         Arc::new(Self {
             owned: Some(Box::new(RetiredPublication {
                 payload: PublicationPayload {
                     snapshot: Arc::new(snapshot),
                     clock,
                     resident,
+                    body_bytes,
                     lineage,
                     hidden,
                     #[cfg(any(test, feature = "test-support"))]

@@ -232,6 +232,12 @@ impl Cagents {
     }
 
     pub(super) fn handle_chat_wake(&mut self, target: Target, wake: Wake) -> Task<Message> {
+        // The wake is for the whole window, even if its sender has gone.
+        if matches!(wake, Wake::HiddenBodyGrew) {
+            warm::mark_dirty();
+            self.trim_warm_chats();
+            return Task::none();
+        }
         if let Some(task) = self.saved_view_woke(target, &wake) {
             return task;
         }
@@ -371,6 +377,11 @@ impl Cagents {
         match wake {
             Wake::ExitedQueue(..) | Wake::CompletedQueue { .. } => Task::none(),
             Wake::Changed => {
+                // A hidden chat with a pending send follows the conversation
+                // and gets ordinary changes instead of HiddenBodyGrew.
+                if runtime.held().is_some() {
+                    warm::mark_dirty();
+                }
                 let before = Arc::clone(&runtime.snapshot);
                 let previous_limit = runtime.failure_ui.limit_occurrence;
                 let rehydrating = runtime.presentation_evicted;
@@ -396,7 +407,11 @@ impl Cagents {
                 }
                 let settle_part =
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake settle");
-                runtime.settle_streaming_answer();
+                if rehydrating {
+                    runtime.settle_opening();
+                } else {
+                    runtime.settle_streaming_answer();
+                }
                 drop(settle_part);
                 // First hydration can load historical provider errors
                 // never classified in this window. Current Snapshot/
@@ -437,7 +452,7 @@ impl Cagents {
                 };
                 let (state, background) = handle.take_activity();
                 let activity = runtime.observed_activity(state);
-                runtime.follow_snapshot(activity.state);
+                runtime.follow_activity(activity.state);
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                 let limit_changed = previous != runtime.usage_limit;
                 let reported_limit = limit_changed && runtime.usage_limit.is_some();
@@ -579,7 +594,7 @@ impl Cagents {
             Wake::Activity => {
                 let (state, background) = handle.take_activity();
                 let activity = runtime.observed_activity(state);
-                runtime.follow_waiting(activity.state);
+                runtime.follow_activity(activity.state);
                 let session = runtime.session.clone();
                 let session_id = session.id;
                 self.decision_inbox.clear_disconnected(session_id);
@@ -634,7 +649,7 @@ impl Cagents {
                 };
                 Task::batch([rejoin, given_up])
             }
-            Wake::SideAnswer(_) => Task::none(),
+            Wake::SideAnswer(_) | Wake::HiddenBodyGrew => Task::none(),
         }
     }
 
@@ -1043,9 +1058,9 @@ impl Cagents {
             runtime.deferred_hold = false;
             // Nothing follows a parked conversation back.
             runtime.set_rejoin(reattach::Rejoin::Left);
-            // The person answers it in the terminal from here.
-            runtime.stop_waiting();
             runtime.show(false);
+            // The person reads it in the terminal from here.
+            runtime.stop_holding();
             runtime.parked_queue = snapshot
                 .queued_messages
                 .iter()

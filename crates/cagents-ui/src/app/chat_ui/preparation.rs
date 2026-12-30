@@ -9,8 +9,8 @@ const QUEUED_ITEMS: usize = 128;
 /// The largest source, other than the growing answer's, that the update
 /// staging it waits to parse; see [`State::settle_staged`]. A message this
 /// size parses well within the budget, while a larger one, such as a long
-/// finished message the chat hydrates, would hold the update for the whole
-/// budget and still arrive later.
+/// finished message, would hold the update for the whole budget and still
+/// arrive later.
 const SETTLED_BYTES: usize = 16 * 1024;
 /// How much source one chat's finished parses may hold while they wait for
 /// the window; see [`Finished::add_in_turn`].
@@ -924,6 +924,13 @@ impl State {
         let owner: Arc<dyn std::any::Any> = self.entries.get(id)?.shared.clone();
         Some(Arc::downgrade(&owner))
     }
+    /// Whether a parser has `id`, given to it by the update that staged it.
+    #[cfg(test)]
+    pub(super) fn handed_over_for_test(&self, id: &str) -> bool {
+        self.entries
+            .get(id)
+            .is_some_and(|entry| entry.running && entry.claim.get() == Claim::HandedOver)
+    }
     #[cfg(test)]
     pub(super) fn growing_canonical_for_test(&self, item: &Arc<chat::Item>) -> Option<usize> {
         let entry = self.entries.get(&item.id)?;
@@ -1200,6 +1207,18 @@ impl State {
     ///
     /// Returns what has finished, for the caller to install.
     pub(super) fn settle_staged(&mut self, budget: Duration) -> Vec<Output> {
+        self.settle(budget, SETTLED_BYTES)
+    }
+
+    /// The same for the messages a chat comes into view with, whatever their
+    /// size: there is nothing to show without them.
+    pub(super) fn settle_opening(&mut self, budget: Duration) -> Vec<Output> {
+        self.settle(budget, SOURCE_BYTES)
+    }
+
+    /// Takes finished sources of up to `largest` bytes; see
+    /// [`Self::settle_staged`].
+    fn settle(&mut self, budget: Duration, largest: usize) -> Vec<Output> {
         // Outside the application's executor (as in most tests) the
         // subscriptions parse them.
         let Ok(executor) = tokio::runtime::Handle::try_current() else {
@@ -1216,7 +1235,7 @@ impl State {
                     && match entry.shared.priority.load(Ordering::Relaxed) {
                         UNRANKED => false,
                         TAIL => true,
-                        _ => entry.shared.lease.bytes() <= SETTLED_BYTES,
+                        _ => entry.shared.lease.bytes() <= largest,
                     }
             })
             .map(|(id, entry)| (entry.shared.priority.load(Ordering::Relaxed), id, entry))

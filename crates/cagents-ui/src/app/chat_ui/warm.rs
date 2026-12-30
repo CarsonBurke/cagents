@@ -3,7 +3,7 @@ pub(super) use cagents_ui_transcript::chat_ui::warm::*;
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use super::{CHAT_BYTES, CHATS, WAITING};
+    use super::{CHAT_BYTES, CHATS};
     use crate::agent::ActivityState;
 
     fn answer(id: &str, text: String) -> Arc<chat::Item> {
@@ -41,6 +41,15 @@ mod tests {
 
     /// A visible runtime and its client, before its workers prepare anything.
     fn attached(items: Vec<Arc<chat::Item>>) -> (Runtime, Arc<ClientHandle>) {
+        connected(items, true)
+    }
+
+    /// The same for a chat that was out of sight when it was attached.
+    fn attached_hidden(items: Vec<Arc<chat::Item>>) -> (Runtime, Arc<ClientHandle>) {
+        connected(items, false)
+    }
+
+    fn connected(items: Vec<Arc<chat::Item>>, visible: bool) -> (Runtime, Arc<ClientHandle>) {
         let account = Account::system(Provider::Claude);
         let session = fresh_chat_session(
             Provider::Claude,
@@ -65,7 +74,7 @@ mod tests {
             target,
             session,
             Connection::Live(handle.clone()),
-            true,
+            visible,
             crate::settings::SyntaxTheme::default(),
         );
         (runtime, handle)
@@ -359,17 +368,33 @@ mod tests {
     }
 
     #[test]
-    fn cooling_releases_the_presentation_and_the_clients_body() {
+    fn a_cold_chat_shows_its_messages_again_without_a_read() {
         let (mut runtime, handle) = shown(items());
         runtime.set_visible(false).unwrap();
         runtime.cool();
         assert!(runtime.warm_stamp().is_none());
         assert!(runtime.cache.is_empty());
         assert!(runtime.snapshot.items.is_empty());
+        assert!(handle.resident_snapshot_with_clock().is_some());
+
+        runtime.set_visible(true).unwrap();
+        assert_eq!(runtime.snapshot.items.len(), items().len());
+        preparation::drain_fixture(&mut runtime);
+        assert!(runtime.cache.values().all(|cached| !cached.placeholder));
+    }
+
+    #[test]
+    fn a_chat_that_holds_nothing_waits_for_the_daemon_as_it_opens() {
+        let (mut runtime, handle) = shown(items());
+        runtime.set_visible(false).unwrap();
+        runtime.cool();
+        runtime.stop_holding();
         assert!(handle.resident_snapshot_with_clock().is_none());
-        // Showing it again waits for the daemon's hydration, as before.
         runtime.set_visible(true).unwrap();
         assert!(runtime.cache.is_empty());
+        // Left again, it holds what it has by then.
+        runtime.set_visible(false).unwrap();
+        assert!(runtime.held().is_some());
     }
 
     /// With many agents at work, most updates are to chats nobody sees.
@@ -390,7 +415,7 @@ mod tests {
                 items: items(),
                 ..Snapshot::default()
             });
-            let published = handle.snapshot();
+            let (published, _) = handle.hidden_snapshot_with_clock().unwrap();
             runtime.refresh();
             assert_eq!(runtime.snapshot.generation, generation);
             assert!(runtime.snapshot.items.is_empty());
@@ -409,7 +434,8 @@ mod tests {
         runtime.set_visible(false).unwrap();
         assert!(runtime.warm_stamp().is_none());
         assert!(runtime.cache.is_empty());
-        assert!(handle.resident_snapshot_with_clock().is_none());
+        // Only what was prepared of it is too large.
+        assert!(handle.resident_snapshot_with_clock().is_some());
     }
 
     #[test]
@@ -451,7 +477,7 @@ mod tests {
         let (mut runtime, handle) = shown(items());
         runtime.set_visible(false).unwrap();
         let before = revisions(&runtime);
-        runtime.follow_waiting(ActivityState::Approval);
+        runtime.follow_activity(ActivityState::Approval);
 
         handle.deliver_snapshot_for_test(asking(&handle));
         runtime.refresh();
@@ -464,60 +490,109 @@ mod tests {
     }
 
     #[test]
-    fn a_cold_chat_waiting_on_the_person_opens_without_a_read() {
-        let (mut runtime, handle) = shown(items());
-        runtime.set_visible(false).unwrap();
-        runtime.cool();
-        assert!(handle.resident_snapshot_with_clock().is_none());
-
-        runtime.follow_waiting(ActivityState::Approval);
-        handle.deliver_snapshot_for_test(asking(&handle));
-        runtime.refresh();
+    fn a_chat_attached_out_of_sight_opens_without_a_read() {
+        let (mut runtime, handle) = attached_hidden(items());
+        runtime.show_attached(false, ActivityState::Idle);
         assert!(runtime.cache.is_empty(), "nothing is prepared hidden");
-        assert!(handle.resident_snapshot_with_clock().is_some());
+        assert!(runtime.snapshot.items.is_empty());
+        assert_eq!(runtime.held().unwrap().1, handle.body_bytes());
+        assert!(handle.body_bytes() > 0);
+        assert!(!handle.reads_ahead_for_test(), "it holds all there is");
 
         runtime.set_visible(true).unwrap();
-        assert_eq!(runtime.snapshot.requests.len(), 1);
         assert_eq!(runtime.snapshot.items.len(), items().len());
 
-        // Answered from elsewhere while hidden, it is an ordinary cold chat.
-        runtime.set_visible(false).unwrap();
-        runtime.cool();
-        assert!(handle.resident_snapshot_with_clock().is_some());
-        runtime.follow_waiting(ActivityState::Working);
-        assert!(handle.resident_snapshot_with_clock().is_none());
+        // Its agent may have gone on while it was being attached.
+        let (mut runtime, handle) = attached_hidden(items());
+        handle.observe_activity_for_test(ActivityState::Approval);
+        runtime.show_attached(false, handle.activity());
+        assert!(handle.reads_ahead_for_test());
+    }
+
+    /// It is likely to be opened next, so what it said last is read ahead,
+    /// once.
+    #[test]
+    fn a_hidden_chat_is_read_once_as_its_agent_comes_to_rest() {
+        for rest in [
+            ActivityState::Idle,
+            ActivityState::Background,
+            ActivityState::Approval,
+        ] {
+            let (mut runtime, handle) = shown(items());
+            runtime.follow_activity(ActivityState::Working);
+            runtime.set_visible(false).unwrap();
+            runtime.cool();
+            runtime.stop_holding();
+            runtime.follow_activity(ActivityState::Working);
+            assert!(!handle.reads_ahead_for_test(), "it has yet to finish");
+
+            runtime.follow_activity(rest);
+            assert!(handle.reads_ahead_for_test());
+            handle.deliver_snapshot_for_test(asking(&handle));
+            runtime.refresh();
+            assert!(runtime.cache.is_empty(), "nothing is prepared hidden");
+            // Let go for others, it isn't held again for the same report.
+            runtime.stop_holding();
+            runtime.follow_activity(rest);
+            assert!(runtime.held().is_none());
+            assert!(handle.resident_snapshot_with_clock().is_none());
+
+            runtime.follow_activity(ActivityState::Working);
+            runtime.follow_activity(rest);
+            handle.deliver_snapshot_for_test(asking(&handle));
+            runtime.set_visible(true).unwrap();
+            assert_eq!(runtime.snapshot.requests.len(), 1);
+            assert_eq!(runtime.snapshot.items.len(), items().len());
+        }
     }
 
     #[test]
-    fn only_the_chats_waiting_least_long_are_held_for_their_answer() {
+    fn the_chats_left_last_hold_their_messages() {
+        // One text that all of them share, so that this takes no memory.
+        let long = vec![answer("long", "word ".repeat(CHAT_BYTES / 5))];
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let mut chats = Vec::new();
-        for _ in 0..WAITING + 2 {
-            let (mut runtime, handle) = shown(items());
-            runtime.set_visible(false).unwrap();
-            runtime.cool();
-            runtime.follow_waiting(ActivityState::Question);
-            handle.deliver_snapshot_for_test(asking(&handle));
+        for _ in 0..4 {
+            let (mut runtime, handle) = attached_hidden(long.clone());
+            runtime.show_attached(false, ActivityState::Idle);
             let card = runtime.target.card;
             app.cards.insert(card, CardRuntime::Chat(Box::new(runtime)));
-            chats.push(handle);
+            chats.push((card, handle));
             app.trim_warm_chats();
         }
-        let held: Vec<_> = chats
-            .iter()
-            .map(|handle| handle.resident_snapshot_with_clock().is_some())
-            .collect();
-        assert_eq!(held[..2], [false, false]);
-        assert!(held[2..].iter().all(|held| *held));
+        let held = |chats: &[(CardId, Arc<ClientHandle>)]| -> Vec<bool> {
+            chats
+                .iter()
+                .map(|(_, handle)| handle.resident_snapshot_with_clock().is_some())
+                .collect()
+        };
+        assert_eq!(held(&chats), [false, false, true, true]);
 
-        // Whatever else one of those let go publishes, it stays let go.
-        let released = app.cards.values_mut().find_map(|card| match card {
-            CardRuntime::Chat(runtime) if runtime.waiting_stamp().is_none() => Some(runtime),
-            _ => None,
-        });
-        let released = released.unwrap();
-        released.follow_snapshot(ActivityState::Question);
-        assert!(released.waiting_stamp().is_none());
+        // The activity wake trims before the reply arrives. Two reads can
+        // both be outstanding and neither chat has any bytes to count yet.
+        let mut finishing = Vec::new();
+        for (card, handle) in &chats[..2] {
+            let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(card) else {
+                panic!("a chat");
+            };
+            runtime.follow_activity(ActivityState::Working);
+            runtime.follow_activity(ActivityState::Idle);
+            assert!(handle.reads_ahead_for_test());
+            finishing.push(runtime.target);
+            app.trim_warm_chats();
+        }
+        assert_eq!(held(&chats), [false, false, true, true]);
+        for (_, handle) in &chats[..2] {
+            handle.deliver_snapshot_for_test(Snapshot {
+                ready: true,
+                generation: 2,
+                items: long.clone(),
+                ..Snapshot::default()
+            });
+        }
+        assert_eq!(held(&chats), [true; 4]);
+        drop(app.handle_chat_ui(Action::Wake(finishing[0], Wake::HiddenBodyGrew)));
+        assert_eq!(held(&chats), [true, true, false, false]);
     }
 
     #[test]

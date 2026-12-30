@@ -2507,6 +2507,7 @@ fn hidden_diagnostic_metadata_releases_exact_source_and_restores_disclosure_on_r
     drop(original);
     runtime.set_visible(false).unwrap();
     runtime.cool();
+    runtime.stop_holding();
     preparation::retirement_barrier();
     assert!(runtime.failure_ui.incidents.is_empty());
     assert!(runtime.failure_preview(&key).is_none());
