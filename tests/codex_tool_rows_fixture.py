@@ -1177,6 +1177,83 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual([item["clientId"] for item in completed["items"]
                               if item["type"] == "userMessage"], ["client-1"])
 
+    def test_turn_access_outlives_the_mode_change_only_in_the_turn_that_asked(self):
+        for target in ("turn", "child"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+                Path(home, "fixture-turn-access").write_text(target)
+                Path(home, "fixture-user-items").touch()
+                scenario = PEER["Scenario"]()
+
+                def ask(method, **params):
+                    return self.publish(scenario, scenario.request({
+                        "id": 1, "method": method, "params": {"threadId": scenario.thread, **params}}, home))
+
+                self.assertEqual(ask("thread/start")[0]["result"]["sandbox"], {"type": "readOnly"})
+                self.assertEqual(ask("thread/list")[0]["result"]["data"], [])
+                frames = ask("turn/start", input=[{"type": "text", "text": "Check the release notes."}])
+                request = frames[-1]
+                self.assertEqual(request["method"], "item/permissions/requestApproval")
+                thread = scenario.child if target == "child" else scenario.thread
+                turn = scenario._latest(thread)["id"]
+                self.assertEqual(request["params"]["threadId"], thread)
+                self.assertEqual(request["params"]["turnId"], turn)
+                self.assertEqual(request["params"]["permissions"], {"network": {"enabled": True}})
+                if target == "child":
+                    self.assertEqual([frame["method"] for frame in frames[1:-1]], [
+                        "turn/started", "item/completed", "item/completed", "thread/settings/updated", "turn/started"])
+                    self.assertEqual(frames[-3]["params"]["threadSettings"]["sandboxPolicy"], {"type": "readOnly"})
+                    self.assertEqual(ask("thread/resume", threadId=thread)[0]["result"][
+                        "initialTurnsPage"]["data"][0]["id"], turn)
+
+                # The app answers the waiting request once the person chooses YOLO.
+                ask("thread/settings/update", approvalPolicy="never", sandboxPolicy={"type": "dangerFullAccess"})
+                answer = {"permissions": request["params"]["permissions"], "scope": "turn"}
+                self.assertEqual(scenario.request({"id": "other", "result": answer}, home), [])
+                self.publish(scenario, scenario.request({"id": request["id"], "result": answer}, home))
+                self.assertEqual(scenario.request({"id": request["id"], "result": answer}, home), [])
+                ask("thread/settings/update", approvalPolicy="on-request", sandboxPolicy={"type": "workspaceWrite"})
+                self.assertEqual(scenario._latest(thread)["id"], turn)
+                self.assertEqual(scenario._latest(thread)["status"], "inProgress")
+                if target == "child":
+                    self.assertEqual(scenario.latest["status"], "completed")
+                    self.assertEqual(ask("thread/list")[0]["result"]["data"][0]["status"]["type"], "active")
+                    later = ask("turn/start", input=[{"type": "text", "text": "Review the local changes too."}])
+                    self.assertEqual([frame["method"] for frame in later[1:]], ["turn/started", "item/completed"])
+                    self.assertEqual(scenario.latest["status"], "inProgress")
+                    ask("turn/interrupt", turnId=scenario.latest["id"])
+                    self.assertEqual(scenario.latest["status"], "interrupted")
+                    self.assertEqual(scenario.child_latest["id"], turn)
+                    self.assertEqual(scenario.child_latest["status"], "inProgress")
+                ask("turn/interrupt", threadId=thread, turnId=turn)
+                self.assertEqual(scenario.metadata(thread)["status"]["type"], "idle")
+
+    def test_only_an_answer_for_the_turn_keeps_the_access_scene_open(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, "fixture-turn-access").write_text("turn")
+            scenario = PEER["Scenario"]()
+
+            def start():
+                return self.publish(scenario, scenario.request({"id": 1, "method": "turn/start",
+                                    "params": {"threadId": scenario.thread}}, home))[-1]
+
+            request = start()
+            self.publish(scenario, scenario.request({"id": request["id"], "result": {
+                "scope": "turn", "permissions": {}}}, home))
+            self.assertEqual(scenario.latest["status"], "completed")
+            request = start()
+            self.publish(scenario, scenario.request({"id": request["id"], "result": {
+                "scope": "session", "permissions": request["params"]["permissions"]}}, home))
+            self.assertEqual(scenario.latest["status"], "completed")
+            self.assertIn("whole chat", scenario.latest["items"][-1]["text"])
+            request = start()
+            stopped = self.publish(scenario, scenario.request({"id": 2, "method": "turn/interrupt",
+                                   "params": {"threadId": scenario.thread, "turnId": scenario.latest["id"]}}, home))
+            self.assertEqual(stopped[1], {"method": "serverRequest/resolved", "params": {
+                "threadId": scenario.thread, "requestId": request["id"]}})
+            self.assertEqual(scenario.request({"id": request["id"], "result": {
+                "scope": "turn", "permissions": request["params"]["permissions"]}}, home), [])
+            self.assertEqual(scenario.latest["status"], "interrupted")
+
     def test_parent_and_child_complete_after_the_pause_without_phantom_work(self):
         scenario = PEER["Scenario"]()
         replies = scenario.request({"id": 1, "method": "turn/start", "params": {

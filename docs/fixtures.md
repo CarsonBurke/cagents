@@ -1327,6 +1327,27 @@ started, so a chat opened before the prompt lists none. Create the marker
 before the prompt, as with `evidence env touch
 '{fixture}/home/.codex/fixture-multi-agent-v2'` in a steps file.
 
+To see access that outlasts a permission change, start a native session with
+`--codex tool-rows`. Before opening a fresh chat, set up its private home.
+
+```sh
+evidence env touch '{fixture}/home/.codex/fixture-user-items'
+evidence env sh -c 'echo turn >"$HOME/.codex/fixture-turn-access"'
+```
+
+Start in **Read only** and send “Check the release notes for breaking API
+changes.” While the network request waits, choose **YOLO** in the permission
+menu. Leave the approval card to the app, which answers for that turn once
+Codex confirms the mode. When the chat says it is checking the release notes,
+choose **Workspace write** and reopen the menu. The original turn keeps its
+network access until you stop it. The peer makes no network calls.
+
+Repeat in a new **Read only** chat after changing `echo turn` to `echo child`.
+This time Quinn asks. The parent finishes once the app answers. Choose
+**Workspace write** and inspect the menu while only Quinn runs. Send “Check
+our local changes too.” The new turn asks for nothing and you can stop it
+without ending Quinn’s work. Stop Quinn separately to end the grant.
+
 With `home/.codex/fixture-elicitation.json` present, each prompt to the
 `tool-rows` peer instead asks the app an MCP form, as Codex relays an MCP
 server's elicitation: the file's `"message"` and `"requestedSchema"`. The turn
