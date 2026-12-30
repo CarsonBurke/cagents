@@ -6527,11 +6527,7 @@ impl State {
         )
         .max_height(size.height * REFUSAL_SHARE)
         .width(Length::Fill);
-        let top = if width < COMPACT_HEADER_WIDTH {
-            space::M
-        } else {
-            space::XL
-        };
+        let top = crate::ui_controls::page_top(width);
         widget::column::with_children(vec![
             page::column(heading, width, top, 0.0).into(),
             refusal.into(),
