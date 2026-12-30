@@ -1467,7 +1467,7 @@ impl State {
         let limit_told = runtime.limit_wait_shown();
         // The pane's controls above the composer say when it isn't connected
         // or its agent CLI isn't installed, and disclose why.
-        let unconnected = runtime.connection_offer_stands();
+        let unconnected = runtime.pane_speaks_for_connection();
         let missing_cli = runtime.missing_cli_failed();
         for incident in &mut state.incidents {
             // Drawn where the latest attempt failed.

@@ -1382,6 +1382,12 @@ pub trait Adapter: Send {
         false
     }
     fn command(&mut self, command: Command) -> Result<Step, String>;
+    /// The person themselves chose `mode` for this conversation, which nothing
+    /// that acts for an agent may claim. Where a turn under way can't have it
+    /// yet, that is also their answer to what the turn asks and `mode` allows.
+    fn mode_chosen_by_person(&mut self, mode: String) -> Result<Step, String> {
+        self.command(Command::SetPermissionMode { mode })
+    }
     /// Stops the one task [`super::Snapshot::left_running`] lists as `item`,
     /// and nothing else that runs. The step's acknowledgement is
     /// [`PromptAcknowledgement::Pending`] until the provider says how it went.

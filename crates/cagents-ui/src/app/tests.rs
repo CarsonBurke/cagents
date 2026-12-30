@@ -10790,7 +10790,7 @@ fn workspace_switcher_names_the_selected_workspace_to_assistive_technologies() {
         assert_eq!(lists.len(), 1);
         let list = lists[0].node();
         assert!(list.is_modal());
-        assert_eq!(list.label(), Some("Channels and worktrees"));
+        assert_eq!(list.label(), Some("Bots, channels and worktrees"));
         let options = accessible
             .iter()
             .filter(|node| node.node().role() == Role::ListBoxOption)
@@ -14998,7 +14998,7 @@ mod repository_clone_navigation {
 }
 
 #[path = "window_restore_tests.rs"]
-mod window_restore;
+pub(in crate::app) mod window_restore;
 
 #[path = "home_admission_tests.rs"]
 mod home_admission;
@@ -19995,6 +19995,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
 
     Cagents {
         bot_chat_sought: None,
+        bot_places: bot_place::State::default(),
         startup_gate: startup_gate::State::default(),
         decision_inbox: decision_inbox::State::default(),
         workspace,

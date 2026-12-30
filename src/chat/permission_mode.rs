@@ -2,7 +2,7 @@
 //! every client says it: the desktop's pickers and the phone's.
 
 use crate::agent::Provider;
-use crate::agent_execution::permission::{allows_no_more, codex_launch};
+use crate::agent_execution::permission::codex_launch;
 
 /// The mode that has the agent explore and plan before it changes anything.
 pub const PLAN: &str = "plan";
@@ -137,76 +137,65 @@ pub fn changes_between_turns(provider: Provider) -> bool {
     provider == Provider::Codex
 }
 
-/// Why `mode` can't be chosen during the turn `snapshot` shows. A provider that
-/// [`changes_between_turns`] takes one for the next turn only where that allows
-/// less, and none while it compacts.
-pub fn turn_refusal(provider: Provider, mode: &str, snapshot: &super::Snapshot) -> Option<String> {
-    if !changes_between_turns(provider) {
-        return None;
+/// Puts Codex's `modes` in the order of what they allow, the least first: by
+/// the sandbox, then by how rarely Codex asks. Other providers list their own
+/// in the order they mean them to have.
+pub fn in_order(provider: Provider, mut modes: Vec<String>) -> Vec<String> {
+    if provider == Provider::Codex {
+        let place = |known: &[&str], part: Option<&str>| {
+            part.and_then(|part| known.iter().position(|known| *known == part))
+                .unwrap_or(known.len())
+        };
+        // One that names no such pair keeps its place at the end.
+        modes.sort_by_key(|mode| {
+            let (approval, sandbox) = codex_launch(spec_mode(provider, mode));
+            (
+                place(
+                    &["read-only", "workspace-write", "danger-full-access"],
+                    sandbox,
+                ),
+                place(
+                    &["untrusted", "on-request", "on-failure", "never"],
+                    Some(approval),
+                ),
+            )
+        });
     }
-    let now = snapshot.permission_mode.as_deref();
-    let Some(now) = now.filter(|_| !snapshot.compacting) else {
-        return Some(between_turns(provider));
-    };
-    let label = label(provider, mode);
-    if mode == now {
-        // It can be chosen again in place of the one that was to follow.
-        return snapshot
-            .next_permission_mode
-            .is_none()
-            .then(|| format!("This turn already has {label}."));
-    }
-    allows_no_more(provider, mode, now).then(|| {
-        format!(
-            "{label} allows more than this turn does. Choose it once the turn ends, or stop the turn first."
-        )
-    })
-}
-
-/// What the modes that `snapshot`'s turn doesn't take have in common, where
-/// there are any among those offered.
-pub fn turn_limits(provider: Provider, snapshot: &super::Snapshot) -> Option<String> {
-    let now = snapshot.permission_mode.as_deref();
-    let mut refused = snapshot
-        .capabilities
-        .permission_modes
-        .iter()
-        .filter(|mode| Some(mode.as_str()) != now)
-        .filter_map(|mode| turn_refusal(provider, mode, snapshot));
-    let refused = refused.next()?;
-    Some(if now.is_none() || snapshot.compacting {
-        refused
-    } else {
-        "Permissions that allow more can be chosen once this turn ends.".into()
-    })
-}
-
-fn between_turns(provider: Provider) -> String {
-    format!(
-        "{} takes a permission change between turns. Choose it once this turn ends, or stop the turn first.",
-        provider.label()
-    )
+    modes
 }
 
 /// What a list of modes says of the one a turn keeps while another follows.
 pub const UNTIL_TURN_ENDS: &str = "In force until this turn ends";
 
-/// Says that the turn under way goes on in `now`.
-pub fn this_turn_keeps(provider: Provider, now: Option<&str>) -> String {
-    let now = now.map_or_else(
-        || own(provider).into(),
-        |now| std::borrow::Cow::Borrowed(label(provider, now)),
-    );
-    format!("This turn keeps {now}.")
-}
-
-/// Says that `next` counts only once the turn that runs in `now` is over.
-pub fn from_the_next_turn(provider: Provider, now: Option<&str>, next: &str) -> String {
-    format!(
-        "{} {} starts with the next one.",
-        this_turn_keeps(provider, now),
-        label(provider, next)
-    )
+/// Says that the turn under way goes on in `now` after `next` was chosen, where
+/// the person would notice. A turn that asks is answered as YOLO would have it
+/// from the moment that is chosen, so it goes on as if it had that.
+///
+/// Codex's read-only turn that asks has its file changes in the folder allowed
+/// from the moment workspace write is chosen, but not its commands. Where no
+/// mode stands for what runs, it or a subagent can have been given access that it
+/// keeps.
+pub fn turn_keeps(provider: Provider, now: Option<&str>, next: &str) -> Option<String> {
+    let asks = !now.is_some_and(|now| never_asks(provider, now));
+    if asks && skips_approvals(next) {
+        return None;
+    }
+    let Some(now) = now else {
+        return Some("Work already given access keeps it until it ends.".into());
+    };
+    let writes = provider == Provider::Codex
+        && matches!(
+            codex_launch(spec_mode(provider, next)),
+            (
+                "on-request" | "on-failure" | "never",
+                Some("workspace-write")
+            )
+        );
+    Some(if asks && writes && codex_reads_only(now) {
+        "Files can change now. Commands still ask until this turn ends.".into()
+    } else {
+        format!("This turn keeps {}.", label(provider, now))
+    })
 }
 
 /// The name of `provider`'s permission mode `mode`, which cagents knows by
@@ -366,7 +355,7 @@ pub fn codex_only_adds_edits(mode: &str, editing: &str) -> bool {
 fn codex_pair(mode: &str) -> Option<(&'static str, &'static str)> {
     Some(match mode {
         "untrusted/read-only" => (
-            "Read only, ask before unknown commands",
+            "Read only, ask first",
             "Read files; ask before any command not known to be safe",
         ),
         "on-request/read-only" => ("Read only", "Read files without changing them"),
@@ -379,7 +368,7 @@ fn codex_pair(mode: &str) -> Option<(&'static str, &'static str)> {
             "Read files; refuse anything else without asking",
         ),
         "untrusted/workspace-write" => (
-            "Workspace write, ask before unknown commands",
+            "Workspace write, ask first",
             "Allow changes inside the chat's folder; ask before any command not known to be safe",
         ),
         "on-request/workspace-write" => {
@@ -394,7 +383,7 @@ fn codex_pair(mode: &str) -> Option<(&'static str, &'static str)> {
             "Allow changes inside the chat's folder; refuse anything outside it without asking",
         ),
         "untrusted/danger-full-access" => (
-            "Full access, ask before unknown commands",
+            "Full access, ask first",
             "No sandbox; ask before any command not known to be safe",
         ),
         "on-request/danger-full-access" => (
@@ -510,6 +499,92 @@ mod tests {
                 description(Provider::Codex, &mode)
             );
         }
+    }
+
+    /// The composer's button shows the name, so it says what sets a mode apart
+    /// and leaves the rest to the description beneath it in the menu.
+    #[test]
+    fn every_codex_pair_has_a_short_name_of_its_own() {
+        let mut names = std::collections::BTreeSet::new();
+        for approval in ["untrusted", "on-request", "on-failure", "never"] {
+            for sandbox in ["read-only", "workspace-write", "danger-full-access"] {
+                let pair = format!("{approval}/{sandbox}");
+                let name = label(Provider::Codex, &pair).to_owned();
+                assert!(name.chars().count() <= 31, "{name}");
+                assert!(names.insert(name), "{pair}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_modes_go_from_the_one_that_allows_least() {
+        let ordered = |modes: &[&str]| {
+            in_order(
+                Provider::Codex,
+                modes.iter().map(|mode| (*mode).to_owned()).collect(),
+            )
+        };
+        assert_eq!(
+            ordered(&["readOnly", "workspaceWrite", "yolo", "untrusted/read-only"]),
+            ["untrusted/read-only", "readOnly", "workspaceWrite", "yolo"]
+        );
+        assert_eq!(
+            ordered(&[
+                "yolo",
+                "on-request/danger-full-access",
+                "never/workspace-write",
+                "workspaceWrite",
+                "never/read-only",
+                "readOnly",
+            ]),
+            [
+                "readOnly",
+                "never/read-only",
+                "workspaceWrite",
+                "never/workspace-write",
+                "on-request/danger-full-access",
+                "yolo",
+            ]
+        );
+        let claude = draft_modes(Provider::Claude);
+        assert_eq!(in_order(Provider::Claude, claude.clone()), claude);
+    }
+
+    /// Only a turn that never asks, or a mode that would still ask, leaves
+    /// something to say.
+    #[test]
+    fn a_turn_that_asks_goes_on_as_yolo_once_that_is_chosen() {
+        let keeps = |now, next| turn_keeps(Provider::Codex, now, next);
+        assert_eq!(keeps(Some("untrusted/read-only"), "yolo"), None);
+        assert_eq!(keeps(None, "yolo"), None);
+        assert_eq!(
+            keeps(Some("never/read-only"), "yolo").as_deref(),
+            Some("This turn keeps Read only, never ask.")
+        );
+        assert_eq!(
+            keeps(Some("readOnly"), "workspaceWrite").as_deref(),
+            Some("Files can change now. Commands still ask until this turn ends.")
+        );
+        assert_eq!(
+            keeps(Some("readOnly"), "never/workspace-write").as_deref(),
+            Some("Files can change now. Commands still ask until this turn ends.")
+        );
+        assert_eq!(
+            keeps(Some("readOnly"), "untrusted/workspace-write").as_deref(),
+            Some("This turn keeps Read only.")
+        );
+        assert_eq!(
+            keeps(Some("never/read-only"), "workspaceWrite").as_deref(),
+            Some("This turn keeps Read only, never ask.")
+        );
+        assert_eq!(
+            keeps(None, "readOnly").as_deref(),
+            Some("Work already given access keeps it until it ends.")
+        );
+        assert_eq!(
+            keeps(Some("yolo"), "readOnly").as_deref(),
+            Some("This turn keeps YOLO.")
+        );
     }
 
     /// Claude Code's read-only mode reads as Codex's does, and never asks.

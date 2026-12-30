@@ -501,6 +501,7 @@ impl Listing {
                         trigger_label: None,
                         trigger_count: 0,
                         other_triggers: Vec::new(),
+                        own_channel: false,
                         runs_by_hand: None,
                         channel: None,
                         reuse_agent: None,

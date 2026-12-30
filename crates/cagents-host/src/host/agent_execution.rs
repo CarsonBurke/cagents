@@ -7705,7 +7705,12 @@ fn operate_console(
                     handle.try_command(command)
                 })
             } else {
-                handle.try_command(command)
+                match command {
+                    Command::SetPermissionMode { mode } if operator == Operator::Person => {
+                        handle.choose_mode(mode)
+                    }
+                    command => handle.try_command(command),
+                }
             };
             if let Err(error) = told {
                 if let (Rejection::Refused(_), Some(choosing)) = (&error, choosing) {

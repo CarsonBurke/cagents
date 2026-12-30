@@ -752,6 +752,7 @@ impl Runtime {
         }
         gallery.opener = opener;
         self.image_viewer = Some(gallery);
+        self.read_pictures = true;
         // The transcript it covers isn't redrawn until it closes.
         self.figures.covered();
     }
@@ -1037,6 +1038,7 @@ pub(super) fn complete(
     attempt: u64,
     loaded: impl Into<Viewed>,
 ) -> Option<usize> {
+    runtime.read_pictures = true;
     let (loaded, unreadable, passing) = match loaded.into() {
         Viewed::Loaded(loaded) => (loaded, false, false),
         Viewed::Unreadable(unreadable) => (

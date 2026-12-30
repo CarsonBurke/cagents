@@ -158,6 +158,12 @@ where
             .map(|child| child.as_overlay().index())
             .unwrap_or(1.0)
     }
+
+    fn is_passing(&self) -> bool {
+        self.children
+            .iter()
+            .all(|child| child.as_overlay().is_passing())
+    }
 }
 
 impl<'a, Message, Theme, Renderer> From<Group<'a, Message, Theme, Renderer>>

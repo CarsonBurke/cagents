@@ -12,6 +12,18 @@ use uuid::Uuid;
 /// The newest runs looked through for one whose chat can still be opened.
 const RUNS: usize = 10;
 
+/// What a bot's latest chat is looked for over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sought {
+    /// The bot was chosen, and its place shows nothing else.
+    Bot,
+    /// A chat was asked for on the bot's page, which nothing there shows
+    /// otherwise.
+    Page,
+    /// The bot's place came back with the chat of an earlier run.
+    Arrival,
+}
+
 /// What came of looking for a bot's latest chat.
 #[derive(Debug, Clone)]
 pub struct Found {
@@ -20,10 +32,22 @@ pub struct Found {
     generation: u64,
     /// What they had the keyboard in then.
     focused: Option<CardId>,
-    /// They asked for a chat on the bot's page, which nothing there shows
-    /// otherwise.
-    from_page: bool,
+    over: Sought,
     result: Result<Option<OpenedRun>, String>,
+}
+
+#[cfg(test)]
+impl Found {
+    /// What a place that came back to `bot` finds, with the person still in it.
+    pub(super) fn on_arrival(app: &Cagents, bot: Uuid, opened: OpenedRun) -> Self {
+        Self {
+            bot,
+            generation: app.workspace_view_generation,
+            focused: app.workspace.focused(),
+            over: Sought::Arrival,
+            result: Ok(Some(opened)),
+        }
+    }
 }
 
 /// The runs that had a chat of their own, newest first and each chat once.
@@ -68,35 +92,94 @@ fn latest_chat(
 }
 
 impl Cagents {
-    /// Opens a bot chosen in the sidebar: its latest chat, or else its page.
-    /// While its row is marked for what a notice says, such as that a run was
-    /// skipped, the page comes first: it tells of that, and no chat does.
+    /// Goes to the place of a bot chosen in the sidebar, which is found as it
+    /// was left. It starts with the bot's latest chat, or else its page, and
+    /// choosing the bot again there goes to that chat. That is also looking at
+    /// what its row was marked for: a run that never began, of which no chat
+    /// tells, is said in passing, with the way to the page.
     pub(super) fn open_bot(&mut self, id: Uuid) -> Task<Message> {
-        // One still looked for is no longer what they want.
-        self.bot_chat_sought = None;
         if self.workspace.pending_close().is_some() {
+            self.bot_chat_sought = None;
             return Task::none();
         }
+        let missed = self
+            .bot_row(id)
+            .and_then(|row| self.missed_run_line(id, &crate::hidden_text::shown_line(&row.name)));
+        let open = self.go_to_bot(id);
+        self.acknowledge_automation_pauses(id);
+        // Its page, where it has no chat, says all of it.
+        let on_page = self.bot_chat_sought.is_none()
+            && self
+                .utility_card(&CardKind::Automations)
+                .is_some_and(|page| self.workspace.focused() == Some(page));
+        if let Some(missed) = missed.filter(|_| !on_page) {
+            self.status = Some(
+                TransientNotice::new(Raised::Asked, NoticeSeverity::News, missed)
+                    .with_key(NoticeKey::BotRunMissed(id)),
+            );
+        }
+        open
+    }
+
+    fn go_to_bot(&mut self, id: Uuid) -> Task<Message> {
+        // One still looked for is no longer what they want.
+        self.bot_chat_sought = None;
         let load_inspector = self.ensure_bot_loaded(id);
-        let marked_for_notice = self
-            .sidebar_model
-            .bots
-            .iter()
-            .any(|bot| bot.id == id && bot.marked_for_notice());
-        let open = if marked_for_notice {
-            Some(self.open_automation(id))
-        } else if self.bot_chats_are_known(id) {
+        let place = bot_place::BotPlace::Bot(id);
+        let was_here = self.slots_shown() || self.shown_bot_place() == Some(place);
+        if !was_here && !self.bot_has_run(id) && !self.bot_place_holds_panes(id) {
+            let open = match self.open_known_bot_chat(id) {
+                Some(open) => {
+                    self.expect_bot_chat(id);
+                    self.expect_next_run_in_its_place(id);
+                    open
+                }
+                None => self.open_automation(id),
+            };
+            return Task::batch([open, load_inspector]);
+        }
+        let chosen = self
+            .chosen_channel(id)
+            .filter(|_| !self.slots_shown() && self.bot_has_run(id));
+        let shown = match chosen {
+            // Its chats are among the others there.
+            Some(channel) => self.navigate_to_channel(channel),
+            None => self.show_bot_place(place),
+        };
+        if chosen.is_none()
+            && !was_here
+            && (self.shown_bot_place() != Some(place) || self.shows_beside_page())
+        {
+            // One that nobody chose may be of an earlier run by now.
+            let latest = if self.shown_bot_place() == Some(place)
+                && !self.bot_chats_are_known(id)
+                && self.may_show_an_earlier_run(id)
+            {
+                self.find_bot_chat(id, Sought::Arrival)
+            } else {
+                Task::none()
+            };
+            return Task::batch([shown, latest, load_inspector]);
+        }
+        let empty = !self.shows_beside_page();
+        let open = if self.bot_chats_are_known(id) {
             self.open_known_bot_chat(id)
         } else {
             None
         };
         let open = match open {
-            Some(open) => open,
-            None if self.bot_has_run(id) => self.find_bot_chat(id, false),
+            Some(open) => {
+                self.expect_bot_chat(id);
+                open
+            }
+            None if self.bot_has_run(id) => self.find_bot_chat(id, Sought::Bot),
             None => self.open_automation(id),
         };
+        if empty {
+            self.expect_next_run_in_its_place(id);
+        }
         self.sync_sidebar_bots();
-        Task::batch([open, load_inspector])
+        Task::batch([shown, open, load_inspector])
     }
 
     /// Whether the newest chat this window knows of is the bot's latest: it
@@ -122,7 +205,7 @@ impl Cagents {
     }
 
     /// Looks through the bot's newest runs for a chat to open.
-    pub(super) fn find_bot_chat(&mut self, bot: Uuid, from_page: bool) -> Task<Message> {
+    pub(super) fn find_bot_chat(&mut self, bot: Uuid, over: Sought) -> Task<Message> {
         self.bot_chat_sought = Some(bot);
         let generation = self.workspace_view_generation;
         let focused = self.workspace.focused();
@@ -151,7 +234,7 @@ impl Cagents {
                 bot,
                 generation,
                 focused,
-                from_page,
+                over,
                 result,
             })))
         })
@@ -163,7 +246,7 @@ impl Cagents {
             bot,
             generation,
             focused,
-            from_page,
+            over,
             result,
         } = found;
         if self.bot_chat_sought != Some(bot) {
@@ -178,6 +261,7 @@ impl Cagents {
         {
             return Task::none();
         }
+        let empty = !self.shows_beside_page();
         let open = match result {
             Ok(Some(opened)) => {
                 let card = match &opened {
@@ -185,29 +269,52 @@ impl Cagents {
                     OpenedRun::Run { agent, .. } => Some(CardId::from_uuid(agent.id.as_uuid())),
                     OpenedRun::Unavailable(_) => None,
                 };
+                if let Some(card) = card {
+                    self.bot_places.runs.insert(card, bot);
+                    // What is here stays as it was left, but for the chat of
+                    // a run that wasn't the last. One closed here stays so.
+                    if over == Sought::Arrival
+                        && (self.workspace.order().any(|shown| shown == card)
+                            || self.shared_views.closed.contains(&card)
+                            || self.closed_pane(card).is_some())
+                    {
+                        return Task::none();
+                    }
+                }
+                self.expect_bot_chat(bot);
                 // One that is open here is gone to, wherever it is.
-                card.and_then(|card| self.reveal_bot_card(bot, card))
-                    .unwrap_or_else(|| self.show_opened_run(opened))
+                let open = card
+                    .and_then(|card| self.reveal_bot_card(card))
+                    .unwrap_or_else(|| self.show_opened_run(opened));
+                if over == Sought::Arrival
+                    && let Some(card) = card
+                {
+                    self.show_latest_run(bot, card);
+                }
+                open
             }
+            _ if over == Sought::Arrival => Task::none(),
             missing => match self.open_known_bot_chat(bot) {
                 Some(open) => open,
-                None if from_page => {
+                None if over == Sought::Page => {
                     self.status = Some(match missing {
                         Err(error) => TransientNotice::warning(
                             Raised::Asked,
                             "Couldn’t look for this bot’s latest chat.",
                         )
                         .with_details(design::failure_cause(&error)),
-                        Ok(_) => TransientNotice::warning(
-                            Raised::Asked,
-                            "None of this bot’s chats can be opened any more.",
-                        ),
+                        Ok(_) => {
+                            TransientNotice::warning(Raised::Asked, "This bot’s chats are gone.")
+                        }
                     });
                     Task::none()
                 }
                 None => self.open_automation(bot),
             },
         };
+        if empty {
+            self.expect_next_run_in_its_place(bot);
+        }
         self.sync_sidebar_bots();
         open
     }
@@ -251,7 +358,7 @@ mod tests {
             bot,
             generation: app.workspace_view_generation,
             focused: app.workspace.focused(),
-            from_page: false,
+            over: Sought::Bot,
             result: Ok(None),
         };
         let another_view = Found {
@@ -263,7 +370,7 @@ mod tests {
             ..gone(&app)
         };
         for stale in [another_view, another_pane] {
-            drop(app.find_bot_chat(bot, false));
+            drop(app.find_bot_chat(bot, Sought::Bot));
             drop(app.bot_chat_found(stale));
             assert!(app.utility_card(&CardKind::Automations).is_none());
         }
@@ -272,7 +379,7 @@ mod tests {
         drop(app.bot_chat_found(unasked));
         assert!(app.utility_card(&CardKind::Automations).is_none());
 
-        drop(app.find_bot_chat(bot, false));
+        drop(app.find_bot_chat(bot, Sought::Bot));
         let found = gone(&app);
         drop(app.bot_chat_found(found));
         assert!(app.utility_card(&CardKind::Automations).is_some());
@@ -284,58 +391,11 @@ mod tests {
     #[test]
     fn choosing_another_bot_gives_up_the_chat_still_looked_for() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        drop(app.find_bot_chat(Uuid::new_v4(), false));
+        drop(app.find_bot_chat(Uuid::new_v4(), Sought::Bot));
         assert!(app.bot_chat_sought.is_some());
         drop(app.open_bot(Uuid::new_v4()));
         assert_eq!(app.bot_chat_sought, None);
     }
-
-    /// The page tells more of what a notice says, as why a run was skipped.
-    /// What is more pressing than that is in the chat.
-    #[test]
-    fn a_bot_marked_for_its_notice_opens_its_page() {
-        use crate::sidebar::{BotWarning, SidebarBot};
-        use cagents_ui_kit::bot::End;
-        let missed = Some("Scheduled run skipped");
-        for (notice, end, failed, working, opens_page) in [
-            (missed, None, None, false, true),
-            (
-                Some("Automation paused"),
-                Some(End::Paused),
-                Some(false),
-                false,
-                true,
-            ),
-            (missed, None, None, true, false),
-            (missed, Some(End::WaitsForInput), None, false, false),
-            (missed, Some(End::Failed), Some(true), false, false),
-            // It has been looked at.
-            (None, Some(End::Paused), Some(false), false, false),
-        ] {
-            let (mut app, model, pane, _) =
-                crate::app::workspace_model_sync::tests::mounted_automation_chat();
-            let crate::agent_execution::Origin::Automation { id } = model.agents[0].origin else {
-                unreachable!("an automation started it");
-            };
-            app.sidebar_model.set_bots(vec![SidebarBot {
-                id,
-                notice: notice.map(str::to_owned),
-                end,
-                warning: failed.map(|failed| BotWarning {
-                    reason: "Why".into(),
-                    failed,
-                }),
-                working,
-                ..SidebarBot::default()
-            }]);
-            drop(app.open_bot(id));
-            let page = app.utility_card(&CardKind::Automations);
-            assert_eq!(page.is_some(), opens_page, "{notice:?} {end:?} {working}");
-            let shown = page.unwrap_or(pane.id);
-            assert_eq!(app.workspace.focused(), Some(shown), "{notice:?} {end:?}");
-        }
-    }
-
     #[test]
     fn a_bot_at_work_in_a_new_chat_has_its_latest_looked_for() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -369,7 +429,7 @@ mod tests {
     #[test]
     fn open_chat_on_a_page_says_when_none_can_be_opened() {
         for (result, said) in [
-            (Ok(None), "None of this bot’s chats can be opened any more."),
+            (Ok(None), "This bot’s chats are gone."),
             (
                 Err("No daemon".to_owned()),
                 "Couldn’t look for this bot’s latest chat.",
@@ -377,12 +437,12 @@ mod tests {
         ] {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let bot = Uuid::new_v4();
-            drop(app.find_bot_chat(bot, true));
+            drop(app.find_bot_chat(bot, Sought::Page));
             let found = Found {
                 bot,
                 generation: app.workspace_view_generation,
                 focused: app.workspace.focused(),
-                from_page: true,
+                over: Sought::Page,
                 result,
             };
             drop(app.bot_chat_found(found));

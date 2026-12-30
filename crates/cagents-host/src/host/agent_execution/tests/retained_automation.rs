@@ -450,18 +450,18 @@ fn a_replaced_fresh_automation_releases_its_handle_and_reopens_from_history() {
         assert_eq!(pane.scope, current.placement);
         assert_eq!(pane.panes.len(), 1);
     }
-    let response = crate::host::chat::process(
-        &host,
-        17,
-        ClientRequest::ChatAttach {
-            session: source.clone(),
-        },
-    )
-    .unwrap();
+    // A window that opened this pane offscreen, before the provider named the
+    // conversation, still describes it without that name.
+    let mut unnamed = source.clone();
+    unnamed.launch.session_id = None;
+    let response =
+        crate::host::chat::process(&host, 17, ClientRequest::ChatAttach { session: unnamed })
+            .unwrap();
     let ServerResponse::ChatAttached { session, snapshot } = response else {
         panic!("the finished conversation did not attach");
     };
     assert_eq!(session.id, source.id);
+    assert_eq!(session.launch.session_id, source.launch.session_id);
     assert!(snapshot.exited);
     assert!(!snapshot.items.is_empty());
 

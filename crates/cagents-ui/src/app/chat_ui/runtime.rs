@@ -2537,6 +2537,8 @@ impl Runtime {
             kept_children: VecDeque::new(),
             presentation_revision: 0,
             presentation_evicted: false,
+            read_pictures: false,
+            evictions: 0,
             last_presented_tail: None,
             last_presented_start: None,
             preview_request: None,
@@ -3247,13 +3249,13 @@ impl Runtime {
         self.resumes_in_place()
             && !self.disconnected
             && !self.closed_elsewhere
-            && self.start_blocked.is_none()
             && !self.capacity_refused()
             && !self.missing_cli_failed()
             && self.auth_error().is_none()
             && !self.terminal_handoff_stopped
             && !self.has_connected_saved_history(&self.snapshot)
-            && !self.offers_fresh_conversation()
+            && (self.agent_may_still_run()
+                || (self.start_blocked.is_none() && !self.offers_fresh_conversation()))
             && self.snapshot.read_only_reason.is_none()
     }
 
@@ -3894,14 +3896,6 @@ impl Runtime {
                 .permission_modes
                 .iter()
                 .any(|mode| mode == EDITING_MODE)
-    }
-
-    /// Why the turn under way keeps `mode` from being chosen.
-    pub(in crate::app) fn permission_mode_refusal(&self, mode: &str) -> Option<String> {
-        let provider = self.session.launch.provider;
-        self.turn_under_way()
-            .then(|| chat::permission_mode::turn_refusal(provider, mode, &self.snapshot))
-            .flatten()
     }
 
     pub(in crate::app) fn draft_start_refusal(&self) -> Option<(SendRefusal, &'static str)> {

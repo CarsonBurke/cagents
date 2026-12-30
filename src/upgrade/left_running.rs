@@ -299,7 +299,7 @@ fn is_chat<'a>(environment: impl Iterator<Item = &'a [u8]>) -> bool {
 /// program can call itself that, so this is a reason to ask about a process
 /// but no proof of what it runs, which [`provider_running`] is.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn titled_agent<'a>(executable: &Path, title: Option<&'a [u8]>) -> Option<&'a str> {
+pub(super) fn titled_agent<'a>(executable: &Path, title: Option<&'a [u8]>) -> Option<&'a str> {
     let interpreter = executable.file_name()?.to_str()?;
     let interpreter = interpreter
         .strip_suffix(" (deleted)")

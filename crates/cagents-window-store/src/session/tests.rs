@@ -284,6 +284,8 @@ fn workspace() -> WorkspaceState {
         deferred_pane_removals: Default::default(),
         agent_updates: BTreeMap::new(),
         workspace_history: Vec::new(),
+        bot_pages: Default::default(),
+        bot_runs: Default::default(),
         repository_navigation: HashMap::new(),
         workspace_model_identity: None,
         local_only_cards: HashSet::new(),

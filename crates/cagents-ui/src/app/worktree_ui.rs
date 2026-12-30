@@ -1312,9 +1312,15 @@ pub(super) fn belongs_to_scope(
     card.existence.is_open()
         && owners.get(&card.id).map_or_else(
             || {
-                card_directory(card).is_none_or(|directory| {
-                    worktree_root(directory, roots.iter().copied()).unwrap_or(directory) == scope
-                })
+                match card_directory(card) {
+                    Some(directory) => {
+                        worktree_root(directory, roots.iter().copied()).unwrap_or(directory)
+                            == scope
+                    }
+                    // What was open in every folder isn't part of a bot's
+                    // place.
+                    None => bot_place::BotPlace::at(scope).is_none(),
+                }
             },
             |owner| owner == scope,
         )
@@ -1442,6 +1448,8 @@ fn scope_descriptor(
         deferred_pane_removals: Default::default(),
         agent_updates: Default::default(),
         workspace_history: Vec::new(),
+        bot_pages: Default::default(),
+        bot_runs: Default::default(),
         repository_navigation: HashMap::new(),
         // A projection carries no channels, so it has nothing to say about what
         // was shared with which registry.
@@ -1724,6 +1732,8 @@ impl Cagents {
         };
         let directory = match &state.kind {
             CardKind::Browser(_) => None,
+            // A bot's place keeps what is opened there, as a channel does.
+            kind if kind.is_utility() && bot_place::BotPlace::at(&view).is_some() => None,
             kind if kind.is_utility() => return,
             _ => match card_directory(state) {
                 Some(directory) => Some(directory.to_path_buf()),
@@ -1747,7 +1757,9 @@ impl Cagents {
                 resolved,
             )
         });
-        if owner.as_ref() != Some(&view) {
+        // A bot's folder is no project's, so what opens in its place is told by
+        // what is recorded alone, though the folder is the place's own path.
+        if owner.as_ref() != Some(&view) || bot_place::BotPlace::at(&view).is_some() {
             Arc::make_mut(&mut self.durable)
                 .card_scopes
                 .insert(card, view.clone());
@@ -1973,15 +1985,15 @@ impl Cagents {
                 .map(|project| project.repository.as_path()),
         );
         self.known_worktree_roots
-            .extend_from_paths(
-                self.durable
-                    .cards
-                    .iter()
-                    .filter_map(|card| match &card.kind {
-                        CardKind::Repository(view) => Some(view.worktree.as_path()),
-                        _ => None,
-                    }),
-            );
+            .extend_from_paths(self.durable.cards.iter().filter_map(|card| {
+                match &card.kind {
+                    CardKind::Repository(view) => Some(view.worktree.as_path()),
+                    // A project that holds the folders of bots doesn't
+                    // hold their chats.
+                    _ => card_directory(card)
+                        .filter(|folder| crate::automations::folder_bot(folder).is_some()),
+                }
+            }));
         self.refresh_worktree_paths();
     }
 
@@ -3060,6 +3072,9 @@ impl Cagents {
         create_if_empty: bool,
         change: DurableChange,
     ) -> (bool, Task<Message>) {
+        if let Some(place) = bot_place::BotPlace::at(&path) {
+            return (true, self.show_bot_strip(place, change));
+        }
         let path = self
             .refresh_worktree_owners(Some(&path))
             .expect("selected scope");
@@ -3130,7 +3145,7 @@ impl Cagents {
         )
     }
 
-    fn show_worktree_strip(
+    pub(super) fn show_worktree_strip(
         &mut self,
         path: PathBuf,
         create_if_empty: bool,
@@ -3407,6 +3422,13 @@ impl Cagents {
         } else {
             self.durable.active_channel
         };
+        if let Some(place) = self.shown_bot_place() {
+            return self.bot_place_directory().or_else(|| {
+                (place != bot_place::BotPlace::Shared)
+                    .then(|| channel.and_then(|channel| self.channel_directory(channel)))
+                    .flatten()
+            });
+        }
         if let Some(path) = channel
             .and_then(|channel| self.channel_directory(channel))
             .or_else(|| self.active_workspace.clone().filter(|_| !slots))
@@ -3486,10 +3508,15 @@ impl Cagents {
         scope_project: Option<ProjectId>,
     ) -> Task<Message> {
         Arc::make_mut(&mut self.durable).normalize_channels();
+        self.settle_bot_panes();
         // At startup these roots come from every catalog record, including
         // retired ones. Check that evidence before directory-bearing panes add
         // inferred roots: a live unregistered launch directory remains valid.
         let removed_scope = self.durable.active_worktree.clone().filter(|scope| {
+            // A bot's strip needs no folder.
+            if bot_place::BotPlace::at(scope).is_some() {
+                return false;
+            }
             let catalogued = self.known_worktree_roots.contains(scope);
             (!worktree_directory_available(scope) && (has_saved_view || catalogued))
                 // A Git directory whose checkout was found gives way to it.

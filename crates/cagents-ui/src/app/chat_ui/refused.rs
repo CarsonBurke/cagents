@@ -218,13 +218,7 @@ impl Runtime {
     /// `error`, which leaves the chat set as it was.
     pub(super) fn choice_refused(&self, choice: &commands::Choice, error: &str) -> String {
         let what = match choice {
-            commands::Choice::PermissionMode(mode) => {
-                // Refused as a turn had begun meanwhile.
-                if let Some(refusal) = self.permission_mode_refusal(mode) {
-                    return refusal;
-                }
-                "the permissions"
-            }
+            commands::Choice::PermissionMode(_) => "the permissions",
             commands::Choice::Model { .. } => "the model",
         };
         self.setting_refused(what, error)

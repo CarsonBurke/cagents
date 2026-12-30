@@ -15956,7 +15956,7 @@ fn permission_navigation_messages(
     let card = app.workspace.focused().unwrap();
     let renderer = crate::app::tests::headless_renderer();
     let runtime = chat_runtime(app, card);
-    let mut element = runtime.permissions_view(enabled, 520.0, None, app.default_footer(runtime));
+    let mut element = runtime.permissions_view(enabled, 520.0, app.default_footer(runtime));
     let mut tree = Tree::new(element.as_widget());
     let viewport = Rectangle::with_size(Size::new(520.0, 1600.0));
     let node = element.as_widget_mut().layout(
@@ -16001,71 +16001,61 @@ fn permission_navigation_messages(
     messages
 }
 
+/// What the agent asks for is answered on its card alone, so the menu opens on
+/// the modes.
 #[test]
-fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
-    use cosmic::iced::advanced::{Layout, layout, mouse, renderer, widget::Tree};
-    use cosmic::iced::{Rectangle, Size};
-    let (mut app, card, _) = live_app(Some("permissions"));
-    let runtime = chat_runtime_mut(&mut app, card);
-    runtime.session.launch.provider = Provider::Claude;
-    Arc::make_mut(&mut runtime.snapshot).requests = vec![chat::Request {
+fn the_permission_menu_leaves_a_request_to_its_card() {
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some("permissions"));
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.capabilities.permission_modes = vec!["default".into(), "plan".into()];
+    let shown = |app: &Cagents| {
+        super::test_support::texts(
+            &mut chat_runtime(app, card).permissions_view(true, 520.0, None),
+            iced::Size::new(520.0, 1600.0),
+        )
+    };
+    let before = shown(&app);
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.requests = vec![chat::Request {
         kind: crate::chat::RequestKind::Approval,
         id: "approval".into(),
         title: "Allow Bash?".into(),
         description: String::new(),
         fields: vec![],
-        actions: ["deny", "allow", "allowForSession"]
-            .map(|id| chat::Choice {
-                id: id.into(),
-                label: id.into(),
-                description: String::new(),
-            })
-            .to_vec(),
+        actions: vec![chat::Choice {
+            id: "allow".into(),
+            label: "Allow".into(),
+            description: String::new(),
+        }],
         subject: None,
     }];
+    assert_eq!(shown(&app), before);
+}
+
+/// A turn that was given more than its mode allows says so once a stricter
+/// one is picked, where it can be stopped.
+#[test]
+fn a_codex_turn_that_keeps_access_says_so_beside_stop() {
+    let (mut app, card, target) = codex_in_a_turn("readOnly");
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.permission_mode = None;
+    snapshot.next_permission_mode = Some("yolo".into());
+    let stop = card_control_id(card, permissions::STOP_TURN_CONTROL);
     let runtime = chat_runtime(&app, card);
-    let render = || -> Element<'_, Message> {
-        let answer_context = runtime.answer_context();
-        widget::column::with_children(vec![
-            view::RequestCard::new(
-                runtime.target,
-                answer_context,
-                &runtime.snapshot.requests[0],
-                &runtime.answers,
-            )
-            .view(),
-            runtime.permissions_view(true, 520.0, None, None),
-        ])
-        .into()
-    };
-    let mut renderer = crate::app::tests::headless_renderer();
-    let mut tree = Tree::new(render().as_widget());
-    let viewport = Rectangle::with_size(Size::new(520.0, 1600.0));
-    // Native UI extracts named states globally between frames. Duplicate
-    // transcript/popup answer IDs previously left one copy stateless and
-    // crashed its next button draw despite a correct initial tree.
-    for _ in 0..3 {
-        cosmic::iced::advanced::widget::tree::NAMED.with(|named| {
-            *named.borrow_mut() = tree.take_all_named();
-        });
-        let mut element = render();
-        tree.diff(element.as_widget_mut());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, viewport.size()),
+    assert_eq!(runtime.turn_keeps_mode(), None);
+    assert!(!runtime.permission_controls(true).contains(&stop));
+    for mode in ["readOnly", "workspaceWrite"] {
+        let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+        snapshot.next_permission_mode = Some(mode.into());
+        let runtime = chat_runtime(&app, card);
+        let shown = super::test_support::texts(
+            &mut runtime.permissions_view(true, 520.0, None),
+            iced::Size::new(520.0, 1600.0),
         );
-        element.as_widget().draw(
-            &tree,
-            &mut renderer,
-            &cosmic::theme::Theme::default(),
-            &renderer::Style::default(),
-            Layout::new(&node),
-            mouse::Cursor::Unavailable,
-            &viewport,
-        );
+        let keeps = "Work already given access keeps it until it ends.";
+        assert!(shown.iter().any(|text| text == keeps), "{shown:?}");
+        assert!(runtime.permission_controls(true).contains(&stop));
     }
-    cosmic::iced::advanced::widget::tree::NAMED.with(|named| named.borrow_mut().clear());
 }
 
 /// The settings pages' add buttons say why they are greyed out: an empty
@@ -16080,7 +16070,7 @@ fn permission_settings_add_buttons_say_why_they_are_disabled() {
     Arc::make_mut(&mut runtime.snapshot).permissions = Some(chat::PermissionSettings::default());
     let described = |app: &Cagents, enabled: bool, name: &str| {
         let renderer = crate::app::tests::headless_renderer();
-        let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None, None);
+        let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None);
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -16165,7 +16155,7 @@ fn a_subagent_block_names_its_agent_not_its_id() {
 }
 
 #[test]
-fn permission_keyboard_traverses_visible_approvals_pages_retry_and_close_both_ways() {
+fn permission_keyboard_traverses_pages_blocks_modes_and_close_both_ways() {
     use crate::workspace_widget::GlobalShortcut;
     let (mut app, card, target) = live_app_for(Provider::Claude, Some("permissions"));
     let runtime = app.chat_runtime_mut(target).unwrap();
@@ -16214,9 +16204,6 @@ fn permission_keyboard_traverses_visible_approvals_pages_retry_and_close_both_wa
         match messages.into_iter().next().unwrap() {
             Message::ChatUi(Action::DismissPicker(..)) => "close".into(),
             Message::ChatUi(Action::PermissionPage(_, page)) => format!("page:{page:?}"),
-            Message::ChatUi(Action::Answer(submission)) => {
-                format!("answer:{}:{}", submission.request.id, submission.action)
-            }
             Message::ChatUi(Action::PermissionRetry(_, id)) => format!("retry:{id}"),
             Message::ChatUi(Action::PermissionDismiss(_, id)) => format!("dismiss:{id}"),
             Message::ChatUi(Action::PermissionMode(_, mode, _)) => format!("mode:{mode}"),
@@ -16229,9 +16216,6 @@ fn permission_keyboard_traverses_visible_approvals_pages_retry_and_close_both_wa
         "page:Blocked",
         "page:Rules",
         "page:Environment",
-        "answer:approval:allow",
-        "answer:approval:deny",
-        "answer:approval:allowForSession",
         "retry:exact",
         "dismiss:exact",
         "dismiss:unknown",
@@ -16350,7 +16334,7 @@ fn permission_picker_keyboard_navigation_selects_a_mode_on_enter() {
         .clone();
     let mut messages = Vec::new();
     {
-        let mut element = runtime.permissions_view(true, 320.0, None, None);
+        let mut element = runtime.permissions_view(true, 320.0, None);
         let mut tree = Tree::new(element.as_widget());
         let viewport = Rectangle::with_size(Size::new(320.0, 600.0));
         let node = element.as_widget_mut().layout(
@@ -27261,7 +27245,7 @@ fn a_parked_chat_loads_its_permission_settings_when_asked() {
     use cosmic::iced::keyboard::key::Named;
     let shown = |app: &Cagents, card: CardId, enabled: bool| {
         texts(
-            chat_runtime(app, card).permissions_view(enabled, 520.0, None, None),
+            chat_runtime(app, card).permissions_view(enabled, 520.0, None),
             iced::Size::new(520.0, 900.0),
         )
     };
@@ -38640,14 +38624,11 @@ fn nonretryable_start_refusal_keeps_the_saved_card_until_explicit_recovery() {
     assert!(!app.chat_retry_blocked(card));
 }
 
-/// A refusal a restart lifts reaches both blocked surfaces, the failed
-/// card of a restore and the stopped runtime of a resume, as that kind.
+/// A refusal a restart lifts reads the same at the message box of a chat
+/// being restored and of one being resumed.
 #[test]
-fn a_refusal_a_restart_lifts_says_so_on_the_failed_and_stopped_card() {
-    let reason = format!(
-        "The saved conversation could not be reopened yet, so nothing was restarted or resent. {}",
-        chat::UNPROVEN_OWNER_REFUSAL
-    );
+fn a_refusal_a_restart_lifts_says_so_at_the_message_box() {
+    let reason = chat::unproven_owner_refusal(Provider::Codex, chat::Unproven::Unread);
     for intent in [chat::Intent::Restore, chat::Intent::Resume] {
         let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
         let source = chat_runtime(&app, card).session.clone();
@@ -38667,29 +38648,28 @@ fn a_refusal_a_restart_lifts_says_so_on_the_failed_and_stopped_card() {
         );
         assert!(app.chat_retry_blocked(card), "{intent:?}");
         assert!(!app.chat_start_pending(card), "{intent:?}");
-        let mut labels = capacity_recovery_labels(&app, card);
-        if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) {
-            // A runtime puts the headline on its failure incident.
-            runtime.refresh_failure_ui();
-            let incident = runtime.failure_ui.incidents.last().unwrap();
-            labels.extend(recovery_labels(runtime.failure_view(incident)));
-        }
+        let provider = source.launch.provider;
+        let labels = capacity_recovery_labels(&app, card);
         assert!(
             labels
                 .iter()
-                .any(|label| *label == blocked_recovery::unproven_headline(source.launch.provider)),
+                .any(|label| *label == blocked_recovery::unproven_headline(provider, false)),
             "{intent:?}: {labels:?}"
         );
         assert!(
-            labels.iter().any(|label| {
-                *label == blocked_recovery::unproven_guidance(true, "this computer")
+            ["Retry", "Send again"].iter().any(|again| {
+                labels.contains(&blocked_recovery::unproven_guidance(
+                    again,
+                    true,
+                    "this computer",
+                ))
             }),
             "{intent:?}: {labels:?}"
         );
         assert!(
             labels
                 .iter()
-                .all(|label| !label.contains("Retry") && !label.contains("Resume chat")),
+                .all(|label| label != "Retry" && !label.contains("Resume chat")),
             "{intent:?}: {labels:?}"
         );
         drop(app.update(Message::RetryCard(card)));
@@ -50588,111 +50568,126 @@ fn a_settings_choice_racing_first_start_explains_the_wait_for_the_current_pane()
     assert!(runtime.commands.is_idle());
 }
 
-#[test]
-fn a_permission_choice_racing_a_codex_turn_explains_the_wait() {
-    let (mut app, card, target) = live_app_for(Provider::Codex, Some("choices"));
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    let snapshot = Arc::make_mut(&mut runtime.snapshot);
-    snapshot.ready = true;
-    snapshot.busy = true;
-    snapshot.capabilities.permission_modes =
-        vec!["yolo".into(), "workspaceWrite".into(), "readOnly".into()];
-    snapshot.permission_mode = Some("workspaceWrite".into());
-    runtime.permission_picker = true;
-
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "yolo".into(), true)));
-    let runtime = chat_runtime(&app, card);
-    assert_eq!(
-        runtime.composer_note(),
-        Some(
-            "YOLO allows more than this turn does. Choose it once the turn ends, or stop the turn first."
-        )
-    );
-    assert!(runtime.commands.is_idle());
-    assert!(!runtime.permission_picker);
-    assert_eq!(runtime.chosen_permission_mode(), Some("workspaceWrite"));
-
-    // One that allows less is taken, for the next turn.
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into(), true)));
-    let runtime = chat_runtime(&app, card);
-    assert!(!runtime.commands.is_idle());
-    assert_eq!(runtime.permission_mode_from_next_turn(), Some("readOnly"));
-}
-
-/// During a Codex turn the picker offers what allows less, and says of the
-/// others when they can be chosen. One already chosen can be taken back.
-#[test]
-fn a_codex_turn_opens_the_permission_picker_with_the_modes_it_takes() {
+/// A Codex chat in the middle of a turn that runs in `mode`.
+fn codex_in_a_turn(mode: &str) -> (Cagents, CardId, Target) {
     let (mut app, card, target) = live_app_for(Provider::Codex, Some("choices"));
     let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
     snapshot.ready = true;
     snapshot.busy = true;
     snapshot.capabilities.permission_modes =
-        vec!["yolo".into(), "workspaceWrite".into(), "readOnly".into()];
-    snapshot.permission_mode = Some("workspaceWrite".into());
-    let limits = |app: &Cagents| {
-        let snapshot = &chat_runtime(app, card).snapshot;
-        chat::permission_mode::turn_limits(Provider::Codex, snapshot)
-    };
+        vec!["readOnly".into(), "workspaceWrite".into(), "yolo".into()];
+    snapshot.permission_mode = Some(mode.into());
+    (app, card, target)
+}
+
+#[test]
+fn any_permission_mode_is_taken_in_one_press_during_a_codex_turn() {
+    for (mode, keeps) in [
+        ("yolo", None),
+        (
+            "workspaceWrite",
+            Some("Files can change now. Commands still ask until this turn ends."),
+        ),
+    ] {
+        let (mut app, card, target) = codex_in_a_turn("readOnly");
+        app.chat_runtime_mut(target).unwrap().permission_picker = true;
+        drop(app.handle_chat_ui(Action::PermissionMode(target, mode.into(), true)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer_note(), None);
+        assert!(!runtime.commands.is_idle(), "it is sent at once");
+        assert_eq!(runtime.chosen_permission_mode(), Some(mode));
+        assert_eq!(runtime.turn_keeps_mode().as_deref(), keeps);
+    }
+}
+
+/// A mode for the next turn is with the agent, which keeps it, and not held
+/// here: a message that waits for that turn still goes by itself, also from the
+/// next window.
+#[test]
+fn a_message_waiting_with_a_mode_for_the_next_turn_goes_by_itself() {
+    let (mut app, card, target) = codex_in_a_turn("readOnly");
+    drop(app.handle_chat_ui(Action::PermissionMode(
+        target,
+        "workspaceWrite".into(),
+        true,
+    )));
+    assert!(chat_runtime(&app, card).held_choices.is_empty());
+    settle(&mut app, card, Ok(()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.permission_mode = Some("readOnly".into());
+    snapshot.next_permission_mode = Some("workspaceWrite".into());
+    runtime.followups.push(followup(0, "Go on", &[]));
+    assert!(runtime.turn_keeps_mode().is_some());
+    assert_eq!(
+        waiting_for(&runtime.update_held_prompts(false)),
+        [("Go on", HeldFor::Turn)]
+    );
+}
+
+/// A subagent can keep what it was given after the turn, when there is no turn
+/// to stop.
+#[test]
+fn a_subagent_with_more_access_than_the_mode_is_told_of_after_the_turn() {
+    let (mut app, card, target) = codex_in_a_turn("readOnly");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.permission_picker = true;
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = false;
+    snapshot.permission_mode = None;
+    snapshot.next_permission_mode = Some("readOnly".into());
+    snapshot.subagents = vec![subagent("child", chat::ToolStatus::Running, Vec::new())];
+    let stop = card_control_id(card, permissions::STOP_TURN_CONTROL);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.turn_keeps_mode().as_deref(),
+        Some("Work already given access keeps it until it ends.")
+    );
+    assert!(!runtime.permission_controls(true).contains(&stop));
+
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.subagents[0].status = chat::ToolStatus::Succeeded;
+    assert_eq!(chat_runtime(&app, card).turn_keeps_mode(), None);
+}
+
+/// During a Codex turn the picker offers every mode, and says what still
+/// differs until the turn ends only where something does.
+#[test]
+fn a_codex_turn_opens_the_permission_picker_with_every_mode() {
+    let (mut app, card, target) = codex_in_a_turn("workspaceWrite");
     let mode = |mode: &str| card_control_id(card, &format!("chat-permission-mode-{mode}"));
+    let close = card_control_id(card, "chat-permission-close");
+    let modes = [mode("readOnly"), mode("workspaceWrite"), mode("yolo")];
 
     drop(app.open_chat_control(crate::workspace_widget::GlobalShortcut::ChatPermissions));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.permission_picker);
     assert_eq!(runtime.composer_note(), None);
-    assert_eq!(
-        runtime.permission_controls(true),
-        [
-            card_control_id(card, "chat-permission-close"),
-            mode("readOnly")
-        ]
-    );
-    assert_eq!(
-        limits(&app).as_deref(),
-        Some("Permissions that allow more can be chosen once this turn ends.")
-    );
+    let mut offered = vec![close.clone()];
+    offered.extend(modes.clone());
+    assert_eq!(runtime.permission_controls(true), offered);
+
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.next_permission_mode = Some("yolo".into());
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.permission_controls(true), offered);
 
     let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
     snapshot.next_permission_mode = Some("readOnly".into());
     let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.permission_mode_from_next_turn(), Some("readOnly"));
     assert_eq!(
-        runtime.permission_controls(true),
-        [
-            card_control_id(card, "chat-permission-close"),
-            card_control_id(card, permissions::STOP_TURN_CONTROL),
-            mode("workspaceWrite"),
-            mode("readOnly")
-        ]
+        runtime.turn_keeps_mode().as_deref(),
+        Some("This turn keeps Workspace write.")
     );
+    offered.insert(1, card_control_id(card, permissions::STOP_TURN_CONTROL));
+    assert_eq!(runtime.permission_controls(true), offered);
     // Enter keeps the choice, rather than taking it back.
     drop(app.enter_chat_picker(target));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
         runtime.permission_controls(true)[runtime.picker_focus],
         mode("readOnly")
-    );
-    assert_eq!(
-        chat::permission_mode::from_the_next_turn(
-            Provider::Codex,
-            Some("workspaceWrite"),
-            "readOnly"
-        ),
-        "This turn keeps Workspace write. Read only starts with the next one."
-    );
-
-    // Nothing allows more than this.
-    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
-    snapshot.permission_mode = Some("yolo".into());
-    assert_eq!(limits(&app), None);
-
-    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
-    snapshot.next_permission_mode = None;
-    snapshot.busy = false;
-    assert_eq!(
-        chat_runtime(&app, card).permission_controls(true).len(),
-        4,
-        "every mode is offered once the turn ends"
     );
 }
 

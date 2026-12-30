@@ -15005,6 +15005,61 @@ fn a_stopped_chat_keeps_the_goal_that_the_next_one_is_told_of() {
     assert_eq!(handle.unfinished_goal().as_deref(), Some("Fix the build"));
 }
 
+/// What an agent or the daemon asks for never arrives as the person's choice.
+#[test]
+fn only_a_mode_the_person_chose_arrives_as_theirs() {
+    struct Modes;
+    impl Modes {
+        fn step(says: &str) -> Step {
+            Step {
+                events: vec![Event::PermissionMode(Some(says.into()))],
+                ..Step::default()
+            }
+        }
+    }
+    impl Adapter for Modes {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            match command {
+                Command::SetPermissionMode { mode } => Ok(Self::step(&mode)),
+                _ => Err("unsupported fixture command".into()),
+            }
+        }
+        fn mode_chosen_by_person(&mut self, mode: String) -> Result<Step, String> {
+            Ok(Self::step(&format!("the person's {mode}")))
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = Handle::start(spec, Box::new(Modes), initial, store, None, |_| {}).unwrap();
+    let mode = || "yolo".to_owned();
+    handle.choose_mode(mode()).map_err(String::from).unwrap();
+    let shown = || handle.snapshot(None).unwrap().permission_mode;
+    assert_eq!(shown().as_deref(), Some("the person's yolo"));
+    handle
+        .command(Command::SetPermissionMode { mode: mode() })
+        .unwrap();
+    assert_eq!(shown().as_deref(), Some("yolo"));
+    handle.close().unwrap();
+}
+
 /// A provider that has yet to answer a stop can have begun another turn, which
 /// ends with the stop and takes what joined it along.
 #[test]

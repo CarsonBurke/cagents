@@ -3826,6 +3826,28 @@ impl Registry {
             .transpose()
     }
 
+    /// The session that each authority still registered was given to.
+    pub(in crate::host) fn authorities_given(
+        &self,
+    ) -> Result<std::collections::HashMap<String, TerminalId>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT token, session_id FROM agent_authorities")
+            .map_err(|error| error.to_string())?;
+        let given = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))
+            .map_err(|error| error.to_string())?;
+        given
+            .map(|row| {
+                let (token, session) = row.map_err(|error| error.to_string())?;
+                let session = session
+                    .parse()
+                    .map_err(|_| "Stored agent session identity is invalid".to_owned())?;
+                Ok((token, session))
+            })
+            .collect()
+    }
+
     /// The provider that an earlier daemon ran `session` in has ended. It is
     /// kept here because the next start replaces what told, even one that
     /// fails, and the session then still names that daemon.

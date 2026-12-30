@@ -301,7 +301,7 @@ impl Runtime {
         if self.reconnects_quietly() {
             return true;
         }
-        if fresh_available {
+        if fresh_available || self.agent_may_still_run() {
             return false;
         }
         if self.disconnected {
@@ -363,12 +363,16 @@ impl Runtime {
         let saved_history = self.has_connected_saved_history(snapshot);
         let enabled = self.offer_enabled(transitioning);
         if let Some(reopen) = self.start_blocked {
-            let guidance = reopen.guidance(
-                unresumable,
-                self.is_draft(),
-                self.update_wait,
-                &self.computer(),
-            );
+            let guidance = if self.agent_may_still_run() {
+                blocked_recovery::unproven_guidance("Send again", unresumable, &self.computer())
+            } else {
+                reopen.guidance(
+                    unresumable,
+                    self.is_draft(),
+                    self.update_wait,
+                    &self.computer(),
+                )
+            };
             if reopen == blocked_recovery::Reopen::UpdateRecovery {
                 // The pane reopens, or gets its Send back, by itself once the
                 // daemon says its recovery finished. Until it says so, trying
@@ -384,6 +388,17 @@ impl Runtime {
                     guidance,
                     primary: retry,
                     secondary: Some(("Close", Press::Close, !transitioning)),
+                };
+            }
+            if self.agent_may_still_run() {
+                return Stopped {
+                    guidance,
+                    primary: unresumable.then_some((
+                        "Start a new chat",
+                        Press::StartFresh,
+                        enabled,
+                    )),
+                    secondary: None,
                 };
             }
             if reopen.reopens() && !self.is_draft() {
@@ -635,7 +650,7 @@ impl Runtime {
                     .into(),
             ));
         }
-        if fresh_available && self.disconnected {
+        if fresh_available && self.disconnected && !self.agent_may_still_run() {
             return Some((
                 SendRefusal::ConversationUnavailable,
                 if self.snapshot.items.is_empty() {
@@ -758,6 +773,29 @@ impl Runtime {
             .is_some_and(|reopen| !reopen.reopens_on_send())
     }
 
+    /// Whether this chat wasn't started again because its last agent may still
+    /// run, which its card at the message box says. Sending looks again.
+    pub(super) fn agent_may_still_run(&self) -> bool {
+        self.start_blocked == Some(blocked_recovery::Reopen::AfterRestart) && !self.is_draft()
+    }
+
+    /// What an empty message box says stands in a message's way, where this
+    /// chat wasn't started and sending wouldn't start it.
+    pub(super) fn blocked_until(
+        &self,
+        fresh_available: bool,
+    ) -> Option<blocked_recovery::Unsendable> {
+        self.start_blocked
+            .filter(|_| !self.comes_back_on_send(fresh_available) && !self.agent_may_still_run())
+            .map(|reopen| reopen.unsendable(fresh_available))
+    }
+
+    /// Whether the pane's own controls at the message box say why this chat
+    /// isn't connected.
+    pub(super) fn pane_speaks_for_connection(&self) -> bool {
+        self.connection_offer_stands() || self.agent_may_still_run()
+    }
+
     /// Whether this chat isn't connected and the way back is the reader's.
     /// Its pane speaks for the reason, or a message answers it, so the
     /// transcript doesn't repeat it.
@@ -791,12 +829,13 @@ impl Runtime {
     /// conversation's error (connection loss or missing CLI), so the
     /// transcript leaves it out.
     pub(super) fn pane_discloses_error(&self) -> bool {
-        self.own_error().is_some() && (self.connection_offer_stands() || self.missing_cli_failed())
+        self.own_error().is_some()
+            && (self.pane_speaks_for_connection() || self.missing_cli_failed())
     }
 
     /// Why this chat isn't connected, where the pane's line speaks for it.
     pub(super) fn connection_failure(&self) -> Option<&failure::Incident> {
-        self.connection_offer_stands()
+        self.pane_speaks_for_connection()
             .then(|| {
                 self.failure_ui
                     .incidents
@@ -895,6 +934,9 @@ impl Runtime {
                 stopped
             }
         };
+        if self.agent_may_still_run() {
+            return self.still_running_card(shown(stopped));
+        }
         if self.disconnected && self.shows_failed_connection() {
             return self.connection_failed_card(shown(stopped));
         }
@@ -926,12 +968,45 @@ impl Runtime {
                 .on_press_maybe(enabled.then(|| pressed.message(self.target)))
                 .into()
         });
+        self.connection_card(
+            format!("{} didn't connect", self.session.launch.provider.label()),
+            body,
+            again,
+        )
+    }
+
+    /// The card for a chat whose last agent may still run, which nothing was
+    /// started beside.
+    fn still_running_card(&self, stopped: Stopped) -> Element<'static, Message> {
+        let fresh = stopped.primary.map(|(label, pressed, enabled)| {
+            crate::ui_controls::button::primary(label)
+                .on_press_maybe(enabled.then(|| pressed.message(self.target)))
+                .into()
+        });
+        self.connection_card(
+            blocked_recovery::unproven_headline(
+                self.session.launch.provider,
+                self.unsent_by_start.is_some() && self.composer_has_draft(),
+            ),
+            Some(failure::card_text(stopped.guidance)),
+            fresh,
+        )
+    }
+
+    /// A card at the message box that says why this chat isn't connected, with
+    /// the Details of it.
+    fn connection_card(
+        &self,
+        heading: String,
+        body: Option<Element<'static, Message>>,
+        control: Option<Element<'static, Message>>,
+    ) -> Element<'static, Message> {
         let failure = self.connection_failure();
         let card = self.failure_card(
             crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
-            format!("{} didn't connect", self.session.launch.provider.label()),
+            heading,
             body.into_iter().collect(),
-            again.into_iter().collect(),
+            control.into_iter().collect(),
             failure,
         );
         match failure {

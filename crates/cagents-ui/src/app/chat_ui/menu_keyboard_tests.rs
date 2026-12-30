@@ -52,8 +52,7 @@ fn a_footer_picker_opened_with_enter_takes_the_keyboard_and_gives_it_back() {
 
 /// The permission menu keeps the arrows and Tab to itself, so they reach its
 /// Make default too, between the last mode and Close, and Enter presses it.
-/// During a turn, which only takes a mode that allows less, the menu opens on
-/// that one.
+/// It is the same during a turn.
 #[test]
 fn the_arrows_reach_make_default_in_the_permission_menu() {
     for busy in [false, true] {
@@ -71,8 +70,7 @@ fn the_arrows_reach_make_default_in_the_permission_menu() {
         let mut keyboard = Keyboard::new(&mut app);
         keyboard.focus(&card_control_id(card, PERMISSION_PICKER_CONTROL));
         keyboard.press(Named::Enter);
-        let entered =
-            permissions::mode_control_id(card, if busy { "readOnly" } else { "workspaceWrite" });
+        let entered = permissions::mode_control_id(card, "workspaceWrite");
         assert_eq!(keyboard.focused(), Some(entered), "busy: {busy}");
         keyboard.press(Named::ArrowDown);
         assert_eq!(keyboard.focused(), Some(make_default.clone()));
@@ -933,23 +931,12 @@ fn opening_permissions_skips_close_across_tabs_approvals_unlisted_modes_and_clic
         );
     }
 
-    // 3. During a Codex turn when modes wait for the turn to end, a pending
-    // approval still takes initial focus ahead of Close.
+    // 3. A pending approval stays on its card: the keyboard lands on a mode,
+    // also where none is known to be the current one.
     {
         let mut app = context_inspector_test_app(false);
         let card = live_chat_for_provider(&mut app, Provider::Codex, Some("session"));
         drop(app.workspace.resize_viewport(1600.0));
-        let target = chat_runtime(&app, card).target;
-        let allow = chat::Choice {
-            id: "allow".into(),
-            label: "Allow".into(),
-            description: String::new(),
-        };
-        let deny = chat::Choice {
-            id: "deny".into(),
-            label: "Deny".into(),
-            description: String::new(),
-        };
         {
             let snapshot =
                 Arc::make_mut(&mut super::tests::chat_runtime_mut(&mut app, card).snapshot);
@@ -957,25 +944,29 @@ fn opening_permissions_skips_close_across_tabs_approvals_unlisted_modes_and_clic
             snapshot.busy = true;
             snapshot.capabilities.permission_modes =
                 vec!["readOnly".into(), "workspaceWrite".into()];
-            snapshot.permission_mode = Some("workspaceWrite".into());
+            snapshot.permission_mode = None;
             snapshot.requests = vec![chat::Request {
                 kind: chat::RequestKind::Approval,
                 id: "approval".into(),
                 title: "Allow Bash?".into(),
                 description: String::new(),
                 fields: vec![],
-                actions: vec![allow.clone(), deny],
+                actions: vec![chat::Choice {
+                    id: "allow".into(),
+                    label: "Allow".into(),
+                    description: String::new(),
+                }],
                 subject: None,
             }];
         }
 
         let composer = card_control_id(card, "chat-composer");
         let close = card_control_id(card, "chat-permission-close");
-        let first_answer = view::answer_control_id(target, None, &allow);
+        let first_mode = permissions::mode_control_id(card, "readOnly");
         let mut window = Keyboard::new(&mut app);
         window.focus(&composer);
         window.update(Message::RunCommand(GlobalShortcut::ChatPermissions));
-        assert_eq!(window.focused(), Some(first_answer));
+        assert_eq!(window.focused(), Some(first_mode));
         window.press(Named::ArrowUp);
         assert_eq!(window.focused(), Some(close));
         window.press(Named::Escape);
@@ -1006,24 +997,11 @@ fn opening_permissions_skips_close_across_tabs_approvals_unlisted_modes_and_clic
         assert_eq!(window.focused(), Some(composer));
     }
 
-    // 5. Between turns, with modes choosable and an approval pending above
-    // them, Home goes to the top of the list (the approval), not down to the
-    // first mode.
+    // 5. With an approval pending, Home still goes to the first mode.
     {
         let mut app = context_inspector_test_app(false);
         let card = live_chat_for_provider(&mut app, Provider::Codex, Some("session"));
         drop(app.workspace.resize_viewport(1600.0));
-        let target = chat_runtime(&app, card).target;
-        let allow = chat::Choice {
-            id: "allow".into(),
-            label: "Allow".into(),
-            description: String::new(),
-        };
-        let deny = chat::Choice {
-            id: "deny".into(),
-            label: "Deny".into(),
-            description: String::new(),
-        };
         {
             let snapshot =
                 Arc::make_mut(&mut super::tests::chat_runtime_mut(&mut app, card).snapshot);
@@ -1038,20 +1016,24 @@ fn opening_permissions_skips_close_across_tabs_approvals_unlisted_modes_and_clic
                 title: "Allow Bash?".into(),
                 description: String::new(),
                 fields: vec![],
-                actions: vec![allow.clone(), deny],
+                actions: vec![chat::Choice {
+                    id: "allow".into(),
+                    label: "Allow".into(),
+                    description: String::new(),
+                }],
                 subject: None,
             }];
         }
 
         let composer = card_control_id(card, "chat-composer");
         let workspace_write = permissions::mode_control_id(card, "workspaceWrite");
-        let first_answer = view::answer_control_id(target, None, &allow);
+        let first_mode = permissions::mode_control_id(card, "readOnly");
         let mut window = Keyboard::new(&mut app);
         window.focus(&composer);
         window.update(Message::RunCommand(GlobalShortcut::ChatPermissions));
         assert_eq!(window.focused(), Some(workspace_write));
         window.press(Named::Home);
-        assert_eq!(window.focused(), Some(first_answer));
+        assert_eq!(window.focused(), Some(first_mode));
         window.press(Named::Escape);
         assert!(!chat_runtime(window.app, card).permission_picker);
         assert_eq!(window.focused(), Some(composer));

@@ -352,6 +352,12 @@ pub enum Action {
     OpenSession,
     /// Opens this automation's latest chat. The application handles it.
     OpenChat(Uuid),
+    /// Lists this automation among the pinned ones, or no longer. The
+    /// application handles it.
+    Pin {
+        id: Uuid,
+        pinned: bool,
+    },
     /// Shows the pane's Commands view, which the application draws.
     ShowCommands,
     Received {
@@ -2485,6 +2491,65 @@ impl State {
         }
     }
 
+    /// The bot whose page, or a run opened from it, the pane shows or is
+    /// opening. `None` while it shows what concerns every bot.
+    pub fn page_bot(&self) -> Option<Uuid> {
+        if self.shows_commands() || self.reviews_import() {
+            return None;
+        }
+        if self.draft.is_some() {
+            return self.draft_bot();
+        }
+        if self.is_all_history() {
+            return None;
+        }
+        // One chosen while another is being changed opens once that is done.
+        self.open_after_command
+            .or_else(|| self.opening())
+            .or_else(|| self.selected.as_ref().map(|bot| bot.id))
+            // One opened from a notification.
+            .or_else(|| self.run.as_ref().map(|run| run.firing.automation))
+    }
+
+    /// The bot whose form is open; one being made is none yet.
+    pub fn draft_bot(&self) -> Option<Uuid> {
+        self.draft.as_ref()?.base.map(|(id, _)| id)
+    }
+
+    /// Whether the pane holds what going on to anything else would lose, or
+    /// has to wait for: that is asked about, or awaited, where it is.
+    pub fn holds_unsaved(&self) -> bool {
+        self.draft_dirty()
+            || self.save_blocker().is_some()
+            || self.importing()
+            || self
+                .import
+                .as_ref()
+                .is_some_and(import_review::ImportReview::touched)
+    }
+
+    /// Whether `action` leaves the open form or file of bots, for nothing else.
+    pub fn gives_up(&self, action: &Action) -> bool {
+        let leaves = |action: &Action| {
+            matches!(
+                action,
+                Action::CancelEdit | Action::Import(import_review::Message::Close)
+            )
+        };
+        match action {
+            Action::DiscardDraft(generation) => self
+                .discard_draft
+                .as_ref()
+                .is_some_and(|held| held.generation == *generation && leaves(&held.action)),
+            action => leaves(action),
+        }
+    }
+
+    /// Takes what came of the last thing done, to be said elsewhere.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
     /// What the pane is called for what it shows.
     pub fn title(&self) -> &str {
         if self.shows_commands() {
@@ -2727,9 +2792,9 @@ impl State {
     }
     /// Selects `automation` and opens its edit form immediately without racing
     /// an asynchronous `Show` request. Returns `false` (leaving the existing
-    /// draft untouched) if an unsaved draft is already open.
+    /// draft untouched) if one with unsaved changes is already open.
     pub fn edit_automation(&mut self, automation: Automation) -> bool {
-        if self.draft.is_some() {
+        if self.draft_close_blocker().is_some() {
             return false;
         }
         self.leave_commands();
@@ -2877,6 +2942,14 @@ impl State {
     pub fn draft_dialog(&self) -> Option<Element<'_, Action>> {
         let held = self.discard_draft.as_ref()?;
         let generation = held.generation;
+        // It may be another bot than the one just chosen.
+        let changed = match self.draft.as_ref().and_then(|draft| draft.saved.as_ref()) {
+            Some(bot) => format!(
+                "Discard your changes to “{}”?",
+                crate::hidden_text::shown_line(&bot.name)
+            ),
+            None => "Discard this new bot?".to_owned(),
+        };
         let (title, lost, keep, discard) = match (held.loses, &self.import) {
             (Loses::Import, Some(import)) => (
                 "Leave this import?",
@@ -2885,7 +2958,7 @@ impl State {
                 "Leave",
             ),
             _ => (
-                "Discard your changes to this bot?",
+                changed.as_str(),
                 "Your unsaved changes will be lost.".into(),
                 "Keep editing",
                 "Discard changes",
@@ -2894,7 +2967,7 @@ impl State {
         Some(crate::question::confirmation_surface(
             crate::question::Question::DiscardAutomationDraft,
             widget::column::with_children(vec![
-                crate::design::title(title).into(),
+                crate::design::title(title.to_owned()).into(),
                 crate::design::body(lost).into(),
             ])
             .spacing(space::M),
@@ -5217,9 +5290,11 @@ impl State {
             }
             return None;
         }
-        // What is written in the form goes with none of the list's reads.
+        // What is written in the form goes with none of the list's reads, and
+        // opening or leaving one with none of what is read beneath it.
         if let Some((_, pending)) = self.pending
             && !(pending.reads_list() && action.edits_form())
+            && !(matches!(action, Action::AddBuiltin(_) | Action::CancelEdit) && !pending.command())
         {
             // Opening a run's chat changes nothing, so it gives way as well.
             let chooses_another = match &action {
@@ -5227,6 +5302,7 @@ impl State {
                     matches!(pending, Pending::OpenRun)
                         || (self.fills_page() && self.current_row() != Some(*id))
                 }
+                Action::AllHistory => self.fills_page(),
                 // What the page offers doesn't wait for its runs.
                 Action::Edit
                 | Action::Duplicate

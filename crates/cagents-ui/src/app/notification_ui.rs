@@ -1080,8 +1080,31 @@ impl Cagents {
         }
     }
 
+    /// What a notice nobody has looked at says of a scheduled run of the bot
+    /// called `name` that never began, in one line; its page has the reason.
+    pub(super) fn missed_run_line(&self, automation: uuid::Uuid, name: &str) -> Option<String> {
+        let state = &self.notification_ui;
+        let notice = state.snapshot.notices.iter().find(|notice| {
+            matches!(notice.event.target, Target::Automation { id, .. } if id == automation)
+                && notice.event.evidence.kind == crate::notifications::Kind::Failed
+                && !notice.acknowledged
+                && !state.acknowledged.contains(&notice.id)
+        })?;
+        let failed = notice
+            .event
+            .evidence
+            .key
+            .ends_with(crate::notifications::FAILED_RUN);
+        Some(if failed {
+            format!("A scheduled run of {name} failed before it began.")
+        } else {
+            format!("A scheduled run of {name} was skipped.")
+        })
+    }
+
     /// The user opened `automation`, where its paused status and the
-    /// control to enable it are shown, so its pauses are seen: they stop
+    /// control to enable it are shown, or went to it from the sidebar, whose
+    /// row says what holds it up, so its pauses are seen: they stop
     /// counting, here and in every window, whether or not the user then
     /// enables it. Someone who leaves it paused on purpose has nothing left
     /// to clear.
@@ -1710,7 +1733,7 @@ impl Cagents {
                     ));
                     return self.activate_main_window(None);
                 }
-                let open = self.open_utility_card(CardKind::Automations);
+                let open = self.open_bots_page(bot_place::BotPlace::Shared);
                 let read = self.update_automation_ui(crate::automation_ui::Action::InspectRun(run));
                 Task::batch([open, read, self.activate_main_window(None)])
             }
@@ -1858,6 +1881,7 @@ impl Cagents {
             && let Some(scope) = self.workspace_model.agent_view_scope(agent)
             && let Placement::Worktree { path, .. } = scope
             && self.worktree_view_scope(path).as_ref() != Some(scope)
+            && self.agent_bot_strip(agent).is_none()
         {
             return WORKTREE_NOT_LOADED;
         }
@@ -2280,7 +2304,9 @@ impl Cagents {
                 &shared.repository
             }
             Placement::Worktree { repository, path } => {
-                if self.worktree_view_scope(path).as_ref() != Some(&display.scope) {
+                if self.worktree_view_scope(path).as_ref() != Some(&display.scope)
+                    && self.agent_bot_strip(agent).is_none()
+                {
                     return None;
                 }
                 repository

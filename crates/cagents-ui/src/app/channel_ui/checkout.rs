@@ -76,6 +76,7 @@ impl Cagents {
                     && channel.checkout.as_deref() == checkout
                     && !self.channel_ui.is_deleting(id)
                     && !self.channel_retiring(id)
+                    && self.channel_bot(id).is_none()
             })
         };
         let recent = || {
@@ -83,7 +84,9 @@ impl Cagents {
                 self.workspace_history.recent().iter().filter_map(
                     |destination| match destination {
                         WorkspaceDestination::Channel(id) => Some(*id),
-                        WorkspaceDestination::Folder(_) | WorkspaceDestination::Worktree(_) => None,
+                        WorkspaceDestination::Folder(_)
+                        | WorkspaceDestination::Worktree(_)
+                        | WorkspaceDestination::Bot(_) => None,
                     },
                 ),
             )
@@ -654,7 +657,7 @@ impl Cagents {
         project_id: ProjectId,
     ) -> Option<ChannelId> {
         // An automation's own channel is no place for the person's panes.
-        let internal = self.internal_channels();
+        let internal = self.unlisted_channels();
         self.durable
             .channels
             .iter()

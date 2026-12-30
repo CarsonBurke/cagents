@@ -61,6 +61,8 @@ const ACTIVE_RECHECK: Duration = Duration::from_secs(1);
 /// How often it looks while an automation is on with nothing in flight, in
 /// case a prompt arrived without a wake.
 const IDLE_RECHECK: Duration = Duration::from_secs(15);
+/// How soon to check again when a prompt's folders weren't read yet.
+const FOLDERS_RECHECK: Duration = Duration::from_millis(50);
 /// How long a session's actor has to take up an answer before refusing it.
 const ANSWER_DELIVERY_MS: u64 = 5_000;
 /// A run whose conversation hasn't changed for this long has hung. Codex
@@ -495,7 +497,7 @@ impl Handle {
         {
             return Ok(Some(retry));
         }
-        let tick = self.tick(host)?;
+        let tick = self.check(host)?;
         if let Tick::End(registry, stalled) = tick {
             // Under the control admission its close needs.
             for stalled in stalled {
@@ -528,12 +530,13 @@ impl Handle {
         self.0.folders.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// What was read for a prompt. One that came up since isn't waited for.
-    fn folders_of(&self, session: TerminalId, request: &chat::Request) -> Folders {
+    /// What was read for a prompt. `None` for one that came up since, or before
+    /// any automation answered prompts.
+    fn folders_of(&self, session: TerminalId, request: &chat::Request) -> Option<Folders> {
         self.folders()
             .iter()
             .find(|(of, read, _)| *of == session && read == request)
-            .map_or_else(Folders::unread, |(_, _, folders)| folders.clone())
+            .map(|(_, _, folders)| folders.clone())
     }
 
     /// Reads the folders of the prompts that wait and weren't read yet, and
@@ -561,7 +564,14 @@ impl Handle {
         *self.folders() = waiting;
     }
 
+    /// A check with no thread of its own.
+    #[cfg(test)]
     fn tick(&self, host: &SharedHost) -> Result<Tick, String> {
+        self.read_folders(host);
+        self.check(host)
+    }
+
+    fn check(&self, host: &SharedHost) -> Result<Tick, String> {
         let registry = agent_execution::registry(host)?;
         let now = now()?;
         // First, as one added on may answer this look's prompts.
@@ -781,6 +791,7 @@ impl Handle {
                 return Ok(Tick::End(registry, stalled));
             }
         }
+        let mut next = None;
         if let Some(broker) = broker.as_ref().filter(|_| !held) {
             for (owner, due) in work.ledger.due(now) {
                 let Some(answerer) = answerers.iter().find(|answerer| answerer.id == owner) else {
@@ -790,6 +801,12 @@ impl Handle {
                 if answerer.busy {
                     continue;
                 }
+                // Its folders aren't read here, under `work`, but ahead of the
+                // next check.
+                let Some(folders) = self.folders_of(due.0.0, &due.1) else {
+                    next = Some(FOLDERS_RECHECK);
+                    continue;
+                };
                 match self.begin(
                     host,
                     &registry,
@@ -797,6 +814,7 @@ impl Handle {
                     &mut work,
                     answerer,
                     due.clone(),
+                    folders,
                     now,
                 ) {
                     Ok(Some(turn)) => work.ledger.begin(owner, turn, now),
@@ -825,11 +843,13 @@ impl Handle {
                 }
             }
         }
-        Ok(Tick::Wait(Some(if work.ledger.is_active() {
-            ACTIVE_RECHECK
-        } else {
-            IDLE_RECHECK
-        })))
+        Ok(Tick::Wait(Some(next.unwrap_or(
+            if work.ledger.is_active() {
+                ACTIVE_RECHECK
+            } else {
+                IDLE_RECHECK
+            },
+        ))))
     }
 
     /// Follows a turn's run: takes its answers once it ends, and stops it
@@ -949,6 +969,7 @@ impl Handle {
         work: &mut Work,
         answerer: &Answerer,
         due: (Key, chat::Request),
+        folders: Folders,
         now: u64,
     ) -> Result<Option<Turn>, String> {
         let (key, request) = due;
@@ -958,7 +979,6 @@ impl Handle {
             .written()
             .sending(registry, key.0, &request, now)?;
         // One whose session closed since it was looked at is not taken up again.
-        let folders = self.folders_of(key.0, &request);
         let Some(context) = context(host, key.0, &request, folders) else {
             if work.ledger.settle(&key, &request, now) {
                 warn_keep_settled(registry, &[(key, request)], now);
@@ -2076,14 +2096,22 @@ mod tests {
         waiting(&host, agent);
 
         let answering = answering(&host);
+        let runs = || {
+            let history =
+                registry
+                    .lock()
+                    .unwrap()
+                    .automation_history(Some(PERMISSION_REVIEWER_ID), None, 10);
+            history.unwrap().firings.len()
+        };
+        // Its folders weren't read before this check, so it waits for the next.
+        let super::Tick::Wait(Some(next)) = answering.check(&host).unwrap() else {
+            panic!("it had something to deliver");
+        };
+        assert_eq!((runs(), next), (0, super::FOLDERS_RECHECK));
         answering.tick(&host).unwrap();
         assert!(answering.work().undecided.is_empty());
-        let history = registry
-            .lock()
-            .unwrap()
-            .automation_history(Some(PERMISSION_REVIEWER_ID), None, 10)
-            .unwrap();
-        assert_eq!(history.firings.len(), 1, "a run was started");
+        assert_eq!(runs(), 1, "a run was started");
     }
 
     /// Answers prompts for `host` with no thread of its own.
@@ -2387,11 +2415,10 @@ mod tests {
             let owner = self.answerer.id;
             let due = self.answering.work().ledger.due(0).remove(&owner).unwrap();
             let (key, request) = due;
-            assert!(self.answering.folders_of(key.0, &request).unread);
             self.answering.read_folders(&self.host);
-            let folders = self.answering.folders_of(key.0, &request);
-            assert!(!folders.unread);
+            let folders = self.answering.folders_of(key.0, &request).unwrap();
             let described = context(&self.host, key.0, &request, folders).unwrap();
+            assert!(!described.unread && !described.named_unread);
             let written = self.host.services().written();
             let written = written.sending(&self.registry, key.0, &request, 0);
             let turn = Turn {

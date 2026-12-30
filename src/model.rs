@@ -1603,6 +1603,10 @@ pub enum WorkspaceDestination {
     Folder(ProjectId),
     Worktree(WorktreeId),
     Channel(ChannelId),
+    /// A bot's place. Released versions read a stored history whole or not at
+    /// all, so one is never stored.
+    #[serde(skip)]
+    Bot(uuid::Uuid),
 }
 
 /// Editor navigation belongs to a window, independently of a shared pane's recipe.
@@ -2600,6 +2604,14 @@ pub struct WorkspaceState {
     /// identities are pruned when navigation opens; this grants no ownership.
     #[serde(default)]
     pub workspace_history: Vec<WorkspaceDestination>,
+    /// The bots whose page was open beside their chat when this window left
+    /// them. One page serves them all, so it comes back with its bot.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub bot_pages: BTreeSet<uuid::Uuid>,
+    /// The chats that bots' places show because a run began, rather than
+    /// because somebody opened them. The next run's takes their place.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub bot_runs: BTreeSet<CardId>,
     /// Current file, caret and viewport for each editor in this window.
     #[serde(default)]
     pub repository_navigation: HashMap<CardId, RepositoryNavigation>,
@@ -2697,6 +2709,8 @@ impl Default for WorkspaceState {
             deferred_pane_removals: HashMap::new(),
             agent_updates: BTreeMap::new(),
             workspace_history: Vec::new(),
+            bot_pages: BTreeSet::new(),
+            bot_runs: BTreeSet::new(),
             repository_navigation: HashMap::new(),
             workspace_model_identity: None,
             local_only_cards: HashSet::new(),

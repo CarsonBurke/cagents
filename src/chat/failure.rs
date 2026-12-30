@@ -396,6 +396,10 @@ pub fn omp_prompt_returned(reason: &str) -> bool {
     reason.starts_with(OMP_PROMPT_REFUSED) || reason == OMP_PROMPT_STOPPED
 }
 
+/// The daemon's answer about a chat that it no longer holds, as once a bot's
+/// run ended. A connection attached to that chat gets nothing else.
+pub const NOT_HOSTED: &str = "Exact native chat is not hosted; explicit recovery is required";
+
 /// Daemon refusals for cache reads when the requester's chat view changes.
 pub mod cache_read {
     pub const HIDDEN: &str = "Make the chat visible before reading its cached content";

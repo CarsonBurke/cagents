@@ -4979,7 +4979,7 @@ pub(super) struct Runtime {
     mode_to_remember: Option<String>,
     held_choices: held_choice::HeldChoices,
     /// The composer revision whose message a start that failed was made for,
-    /// so that Retry sends it again.
+    /// so that Retry sends it again. `None` once that message has left the box.
     unsent_by_start: Option<u64>,
     branch_picker: bool,
     /// How a Send now whose messages read as being sent stands, and since
@@ -5033,6 +5033,13 @@ pub(super) struct Runtime {
     kept_children: VecDeque<KeptChild>,
     presentation_revision: u64,
     presentation_evicted: bool,
+    /// Whether any picture was read since this chat came into view. Hiding it
+    /// gives back the pixels, which its widgets would hold on to.
+    read_pictures: bool,
+    /// How many times the presentation was evicted. Widgets made before that
+    /// would not bring the reader back to their place once the rows return, so
+    /// the transcript gets new ones.
+    evictions: u64,
     /// Small tail identity survives body eviction so rehydrating an unchanged
     /// publication does not invent an unread message while scrolled back.
     last_presented_tail: Option<(String, ChangeToken)>,

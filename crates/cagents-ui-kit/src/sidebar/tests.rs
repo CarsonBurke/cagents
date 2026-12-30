@@ -2954,6 +2954,10 @@ fn a_hidden_checkout_stays_hidden_when_current_and_its_pane_or_project_says_so()
         header_selection(entry, &state, state.drawn_selection()),
         Some(SidebarSelection::Project(project))
     );
+    // Among the bots, one of their rows does.
+    state.set_among_bots(true);
+    assert_eq!(state.drawn_selection(), None);
+    state.set_among_bots(false);
     state.follow_card(Some(unread));
     assert!(
         entry
@@ -14993,6 +14997,40 @@ fn rows_that_fold_say_whether_they_are_open() {
     assert_eq!(files(&state), Some(true));
 }
 
+/// What concerns every bot has no row, so the heading says where one is, as it
+/// does for a bot whose row is folded away.
+#[test]
+fn the_bots_heading_marks_a_place_that_has_no_row() {
+    let marked = |bots: Vec<SidebarBot>, folded: bool, among: bool, mode: SidebarMode| {
+        let mut model = SidebarModel::ready(mode, vec![project()]);
+        model.set_bots(bots);
+        let mut state = SidebarState::default();
+        state.nav.bots_collapsed = folded;
+        state.set_among_bots(among);
+        accessible_buttons(view(&model, &state, mode, DEFAULT_EXPANDED_WIDTH, false))
+            .iter()
+            .filter(|node| node.is_selected() == Some(true))
+            .filter_map(|node| node.label().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let bot = |selected| SidebarBot {
+        id: uuid::Uuid::from_u128(20),
+        name: "WhatsApp".into(),
+        pinned: true,
+        enabled: true,
+        selected,
+        ..Default::default()
+    };
+    for mode in [SidebarMode::Expanded, SidebarMode::Compact] {
+        assert_eq!(marked(vec![bot(false)], false, true, mode), ["Bots"]);
+        assert!(marked(vec![bot(false)], false, false, mode).is_empty());
+        let row = marked(vec![bot(true)], false, true, mode);
+        assert!(row.len() == 1 && row[0] != "Bots", "{row:?}");
+    }
+    let folded = marked(vec![bot(true)], true, true, SidebarMode::Expanded);
+    assert_eq!(folded, ["Bots"]);
+}
+
 /// The row on screen is drawn as selected, and says that it is.
 #[test]
 fn current_rows_say_they_are_selected() {
@@ -25879,6 +25917,53 @@ fn a_paused_bot_is_marked_only_for_what_there_is_to_see() {
     assert_eq!(news(&bot), Some(News::Agent(AttentionState::Waiting)));
 }
 
+/// A chat in a bot's place marks its row as a chat's own is marked: work under
+/// way comes before what is new, and its name says either.
+#[test]
+fn a_bots_row_marks_a_chat_nobody_has_read() {
+    use crate::bot::End;
+    use rail::News;
+    let mut bot = SidebarBot {
+        id: uuid::Uuid::from_u128(32),
+        name: "Triage".into(),
+        pinned: true,
+        enabled: true,
+        facts: "~/project · Finished".into(),
+        unread: true,
+        ..SidebarBot::default()
+    };
+    let row = |bot: &SidebarBot| {
+        let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+        model.set_bots(vec![bot.clone()]);
+        let names = accessible_names(
+            &headless_renderer(),
+            view(
+                &model,
+                &SidebarState::default(),
+                SidebarMode::Expanded,
+                DEFAULT_EXPANDED_WIDTH,
+                false,
+            ),
+        );
+        let name = names.into_iter().find(|name| name.starts_with("Triage"));
+        (bots::bot_rail_badges(bot).news, name.unwrap())
+    };
+    let named = |rest: &str| format!("Triage · ~/project · Finished{rest}");
+    assert_eq!(row(&bot), (Some(News::Unread), named(" · Unread")));
+    assert!(!bot.needs_attention());
+    bot.working = true;
+    assert_eq!(row(&bot), (None, named(" · Running")));
+    bot.end = Some(End::WaitsForInput);
+    bot.working = false;
+    assert_eq!(
+        row(&bot),
+        (
+            Some(News::Agent(AttentionState::Waiting)),
+            named(" · Waiting for input")
+        )
+    );
+}
+
 /// Each row says what its bot needs, so the heading does only while they are
 /// folded away or may be scrolled out of sight, with the most pressing one's
 /// own mark, or where a notice tells of more.
@@ -26277,6 +26362,20 @@ fn a_failed_read_is_said_beside_the_bots_loaded_before() {
         matches!(sent.as_slice(), [SidebarAction::Bots(BotsAction::More)]),
         "{sent:?}"
     );
+
+    // One Retry is for both.
+    let (model, state) = bot_mode(
+        vec![paused_bot()],
+        BotList {
+            failure: Some("No daemon".into()),
+            more: true,
+            more_failure: Some("No daemon".into()),
+            ..list()
+        },
+    );
+    let texts = bot_mode_texts(&model, &state);
+    assert_eq!(texts.iter().filter(|text| *text == "Retry").count(), 1);
+    assert!(!texts.iter().any(|text| text == "Load more"), "{texts:?}");
 }
 
 #[test]
@@ -26441,6 +26540,38 @@ fn enter_in_the_bot_filter_adds_only_a_built_in_that_is_offered() {
         let adds = matches!(sent.as_slice(), [SidebarAction::AddBuiltinBot(_)]);
         assert_eq!(adds, !more && takes_builtins, "{sent:?}");
     }
+}
+
+#[test]
+fn enter_in_the_bot_filter_opens_the_first_one_listed() {
+    use cosmic::iced::keyboard::key::Named::Enter;
+    let request = BotRequest {
+        id: uuid::Uuid::new_v4(),
+        name: "Weekly summary".into(),
+        place: "project".into(),
+    };
+    let id = request.id;
+    let (model, mut state) = bot_mode(
+        vec![paused_bot()],
+        BotList {
+            loaded: true,
+            requests: vec![request],
+            ..BotList::default()
+        },
+    );
+    state.apply(&SidebarAction::Bots(BotsAction::ToggleSearch));
+    state.apply(&SidebarAction::BotSearchChanged("weekly".into()));
+    let sent = bot_filter_key(&model, &state, false, Enter);
+    assert!(
+        matches!(sent.as_slice(), [SidebarAction::Bots(BotsAction::Review(first))] if *first == id),
+        "{sent:?}"
+    );
+    state.apply(&SidebarAction::BotSearchChanged("digest".into()));
+    let sent = bot_filter_key(&model, &state, false, Enter);
+    assert!(
+        matches!(sent.as_slice(), [SidebarAction::OpenBot(_)]),
+        "{sent:?}"
+    );
 }
 
 #[test]
