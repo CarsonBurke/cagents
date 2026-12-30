@@ -566,7 +566,8 @@ To see a transfer's progress, slow the link: a positive whole number in
 the device from the next connection on, so `400000` takes about eight seconds
 over a 3 MiB image. `download-bytes-per-second` paces what the device sends
 this computer the same way, so `2000000` takes about five seconds over a
-10 MiB file a device window opens here. A connection idle for a while
+10 MiB file a device window opens here. What is sent counts as SSH would
+compress it, when it was asked to. A connection idle for a while
 banks at most a second of its rate, so a transfer that starts late is still
 paced. Remove the files for full speed.
 

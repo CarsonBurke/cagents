@@ -608,6 +608,13 @@ class FixtureDevice(Home):
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "1000"), result.stderr)
         self.assertGreaterEqual(time.monotonic() - started, 0.4)
 
+    def test_a_slow_link_carries_what_ssh_compresses_as_fast_as_ssh_would(self):
+        (self.device / "link-bytes-per-second").write_text("2000")
+        sent = "x" * 200_000
+        result = self.run_command([*self.matched_caller(), str(self.ssh), "-o", "Compression=yes",
+                                   "--", "fixture-device", "wc -c"], input=sent)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "200000"), result.stderr)
+
     def test_link_delay_applies_in_both_directions_and_preserves_eof(self):
         (self.device / "link-delay-ms").write_text("250\n")
         started = time.monotonic()

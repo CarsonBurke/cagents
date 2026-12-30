@@ -14,12 +14,14 @@ require_fixture_home HOME
 
 control=
 forward=
+compressed=
 while [ "$#" -gt 0 ]; do
     case $1 in
         --) shift; break ;;
         -O) control=$2; shift 2 ;;
         -W) forward=$2; shift 2 ;;
-        -o | -p | -l | -i | -F | -E) shift 2 ;;
+        -o) [ "$2" != Compression=yes ] || compressed=1; shift 2 ;;
+        -p | -l | -i | -F | -E) shift 2 ;;
         -*) shift ;;
         *) break ;;
     esac
@@ -147,8 +149,8 @@ exec env CAGENTS_FIXTURE_DEVICE_OF="$fixture" /usr/bin/python3 -I -c '
 import runpy, sys
 
 relay_command = runpy.run_path(sys.argv[1])["relay_command"]
-sys.exit(relay_command(sys.argv[2], sys.argv[3], sys.argv[4:]))
-' "$fixture/bin/lib/fixture-link.py" "$device" "$host" env -i \
+sys.exit(relay_command(sys.argv[2], sys.argv[3], sys.argv[5:], bool(sys.argv[4])))
+' "$fixture/bin/lib/fixture-link.py" "$device" "$host" "$compressed" env -i \
     HOME="$home" \
     USER="${USER:-fixture}" LOGNAME="${LOGNAME:-fixture}" \
     SHELL=/bin/sh \
