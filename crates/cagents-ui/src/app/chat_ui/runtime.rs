@@ -2537,6 +2537,8 @@ impl Runtime {
             kept_children: VecDeque::new(),
             presentation_revision: 0,
             presentation_evicted: false,
+            read_pictures: false,
+            evictions: 0,
             last_presented_tail: None,
             last_presented_start: None,
             preview_request: None,

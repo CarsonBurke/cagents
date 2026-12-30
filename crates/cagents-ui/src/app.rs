@@ -845,6 +845,12 @@ impl Cagents {
             || self.hover_focused(id)
     }
 
+    /// Whether the widget state of a pane stays while the strip doesn't show
+    /// it.
+    fn keeps_pane(&self, id: CardId) -> bool {
+        matches!(self.cards.get(&id), Some(CardRuntime::Chat(chat)) if chat.keeps_pane())
+    }
+
     /// Scrolling a pane's content is reading it: its news is read, and the
     /// pane the pointer had only rested on becomes the one chosen. A pane
     /// scrolled without holding the focus is read where it stands, even in
@@ -2466,6 +2472,7 @@ impl Application for Cagents {
                     reads_on_scroll: |id| self.reads_on_scroll(id),
                     rests_on: self.rest_wanted(),
                     withheld: self.withheld_shortcuts(),
+                    keeps: |id| self.keeps_pane(id),
                 },
             )
         };

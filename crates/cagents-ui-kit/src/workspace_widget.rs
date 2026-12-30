@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     mem,
     rc::Rc,
@@ -10,7 +10,7 @@ use std::{
 
 use cosmic::iced::advanced::Renderer as _;
 use cosmic::iced::advanced::{
-    Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
+    Clipboard, Layout, Shell, Widget, clipboard, input_method, layout, overlay, renderer,
     widget::{Operation, Tree, tree},
 };
 use cosmic::iced::clipboard::dnd::DndDestinationRectangle;
@@ -2151,8 +2151,9 @@ pub fn shortcut_event_matches_unmodified(
     shortcut_matches(binding, key, *physical_key, *modifiers)
 }
 
-/// The application's constructors for the events the strip reports.
-pub struct Events<ViewportMessage, ReadsOnScroll> {
+/// The application's constructors for the events the strip reports, and what
+/// the strip asks it about a pane.
+pub struct Events<ViewportMessage, ReadsOnScroll, Keeps> {
     /// Scroll offsets and width changes, which the owner applies to the
     /// workspace so the next frame's projection matches what was drawn.
     pub viewport: ViewportMessage,
@@ -2169,6 +2170,11 @@ pub struct Events<ViewportMessage, ReadsOnScroll> {
     /// experiment's while it is off, whose chords reach the panes as if
     /// unbound.
     pub withheld: ShortcutSet,
+    /// Whether a pane's widget state is worth its memory while another strip
+    /// is shown. A strip that shows such a pane again finds its content laid
+    /// out and its text shaped. Asked again after every update, so a pane is
+    /// let go as soon as the owner lets go of what it shows.
+    pub keeps: Keeps,
 }
 
 /// What a card's view produces for [`VirtualStrip`].
@@ -2250,7 +2256,7 @@ impl<'a, Message> From<Element<'a, Message>> for CardElement<'a, Message> {
 ///
 /// `input` is the trace the owner's [`crate::input_trace::observe`] keeps for
 /// the whole window, which hover activation reads.
-pub fn view<'a, Message, BuildCard, ContainerId, ViewportMessage, ReadsOnScroll>(
+pub fn view<'a, Message, BuildCard, ContainerId, ViewportMessage, ReadsOnScroll, Keeps>(
     workspace: &'a Workspace,
     shortcuts: &'a KeyboardShortcuts,
     focused_pane: FocusedPane,
@@ -2260,7 +2266,7 @@ pub fn view<'a, Message, BuildCard, ContainerId, ViewportMessage, ReadsOnScroll>
     scroll_id: widget::Id,
     build_card: BuildCard,
     container_id: ContainerId,
-    events: Events<ViewportMessage, ReadsOnScroll>,
+    events: Events<ViewportMessage, ReadsOnScroll, Keeps>,
 ) -> Element<'a, Message>
 where
     Message: Clone + 'static,
@@ -2268,13 +2274,16 @@ where
     ContainerId: Fn(CardId) -> widget::Id + 'a,
     ViewportMessage: Fn(WorkspaceViewportEvent) -> Message + Clone + 'a,
     ReadsOnScroll: Fn(CardId) -> bool,
+    Keeps: Fn(CardId) -> bool + 'a,
 {
     let Events {
         viewport: on_viewport,
         reads_on_scroll,
         rests_on,
         withheld,
+        keeps,
     } = events;
+    let shelf = Rc::new(RefCell::new(Shelf::default()));
     let projection = workspace.projection(viewport_width);
     let strip =
         VirtualStrip::new(
@@ -2331,7 +2340,8 @@ where
                     })
                 })
                 .collect(),
-        );
+        )
+        .with_shelf(&shelf);
     let on_viewport_for_scroll = on_viewport.clone();
     let scroll_input = Rc::new(Cell::new(false));
     let input_for_scroll = Rc::clone(&scroll_input);
@@ -2372,7 +2382,64 @@ where
     .with_scroll_input(scroll_input)
     .with_initial_scroll(scroll_id, workspace.camera().offset())
     .with_withheld(withheld)
+    .with_shelf(shelf, keeps)
     .into()
+}
+
+/// The widget state of panes whose strip is not shown.
+///
+/// Every strip has a widget tree of its own, which goes when another strip
+/// takes its place. Before it does, [`WorkspaceSurface`] puts its panes here,
+/// where the next strip finds those it shows as well, and keeps the ones the
+/// owner wants kept until a strip shows them again.
+#[derive(Default)]
+struct Shelf {
+    /// Panes of the strip being replaced, which have missed nothing.
+    leaving: HashMap<CardId, Tree>,
+    /// Panes that have been out of sight.
+    kept: HashMap<CardId, Tree>,
+}
+
+impl Shelf {
+    /// Takes the panes out of `strip`, the content of a [`WorkspaceSurface`].
+    fn clear_out(&mut self, strip: &mut Tree) {
+        // Iced has the states of named widgets, the strip's own among them.
+        reclaim_named_states(strip);
+        let mut tree = strip;
+        while tree.tag != tree::Tag::of::<VirtualStripState>() {
+            let Some(child) = tree.children.first_mut() else {
+                return;
+            };
+            tree = child;
+        }
+        let state = tree.state.downcast_mut::<VirtualStripState>();
+        let mounted = state.mounted.drain(..).zip(tree.children.drain(..));
+        // What is open over a pane belongs to where the pane was.
+        self.leaving.extend(
+            mounted.filter(|(_, pane)| {
+                Engagement::of(pane).is_none_or(|engagement| !engagement.covered)
+            }),
+        );
+        self.keep(state.detached.drain());
+    }
+
+    /// Keeps those of `panes` in which nothing is going on, since they won't
+    /// hear how it ends.
+    fn keep(&mut self, panes: impl Iterator<Item = (CardId, Tree)>) {
+        self.kept.extend(
+            panes.filter(|(_, pane)| Engagement::of(pane).is_none_or(Engagement::has_ended)),
+        );
+    }
+
+    /// Whether `card` is here and has been out of sight.
+    fn returns(&self, card: CardId) -> bool {
+        !self.leaving.contains_key(&card) && self.kept.contains_key(&card)
+    }
+
+    fn take(&mut self, card: CardId) -> Option<Tree> {
+        let kept = self.kept.remove(&card);
+        self.leaving.remove(&card).or(kept)
+    }
 }
 
 struct CardSurface<'a, Message> {
@@ -2482,6 +2549,48 @@ struct CardPointerState {
     selecting: Option<Press>,
 }
 
+/// What a [`CardSurface`] remembers.
+#[derive(Default)]
+struct CardState {
+    pointer: CardPointerState,
+    engagement: Engagement,
+}
+
+/// What somebody is in the middle of in a pane, which ends with an event that
+/// the pane has to hear: a button or a finger on it, or a menu open over it.
+#[derive(Default)]
+struct Engagement {
+    /// The presses begun in the pane, some of which may have ended.
+    presses: Vec<Press>,
+    /// Whether something was [open](overlay::Overlay::is_passing) over the
+    /// pane when the window last asked, which it does with every event.
+    covered: bool,
+    /// Whether the pane was taken out of the strip in the middle of either, so
+    /// that it may have missed the end.
+    interrupted: bool,
+}
+
+impl Engagement {
+    /// That of `pane`, the tree of a strip's card. Tests have cards that are no
+    /// [`CardSurface`].
+    fn of(pane: &Tree) -> Option<&Self> {
+        (pane.tag == tree::Tag::of::<CardState>())
+            .then(|| &pane.state.downcast_ref::<CardState>().engagement)
+    }
+
+    fn has_ended(&self) -> bool {
+        !self.interrupted && !self.covered && self.presses.iter().all(Press::has_ended)
+    }
+
+    /// Notes that `pane` hears nothing from now on.
+    fn interrupt(pane: &mut Tree) {
+        if Self::of(pane).is_some_and(|engagement| !engagement.has_ended()) {
+            let state = pane.state.downcast_mut::<CardState>();
+            state.engagement.interrupted = true;
+        }
+    }
+}
+
 /// How long the pointer stays over a pane it crossed into before it counts
 /// as resting there. Long enough that crossing panes on the way to the
 /// sidebar or a menu never does; short enough that stopping to read does.
@@ -2544,11 +2653,11 @@ fn should_forward_to_raw_children(event_captured: bool) -> bool {
 
 impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Message> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<CardPointerState>()
+        tree::Tag::of::<CardState>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(CardPointerState::default())
+        tree::State::new(CardState::default())
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -2606,7 +2715,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Messag
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let pointer = tree.state.downcast_mut::<CardPointerState>();
+        let CardState {
+            pointer,
+            engagement,
+        } = tree.state.downcast_mut::<CardState>();
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(button)) => {
                 if *button == mouse::Button::Left {
@@ -2720,6 +2832,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Messag
             }
             None => return,
         };
+        if let Some(press) = Press::begun_by(event)
+            && cursor.is_over(clipped)
+        {
+            engagement.presses.retain(|press| !press.has_ended());
+            engagement.presses.push(press);
+        }
         // Observe before the child can capture the press, but do not capture it
         // ourselves: text selection, caret placement and controls still get it.
         // One on a resize handle only resizes. The pane it is in may not be
@@ -2827,13 +2945,20 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Messag
         // the visible rect, which is every card past the second one however far
         // the camera had scrolled it into view.
         let clipped = clipped_viewport(layout.bounds() + translation, viewport)?;
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
+        let Tree {
+            state, children, ..
+        } = tree;
+        let overlay = self.content.as_widget_mut().overlay(
+            &mut children[0],
             Self::child_layout(layout),
             renderer,
             &clipped,
             translation,
-        )
+        );
+        state.downcast_mut::<CardState>().engagement.covered = overlay
+            .as_ref()
+            .is_some_and(|overlay| !overlay.as_overlay().is_passing());
+        overlay
     }
 
     fn a11y_nodes(
@@ -2932,6 +3057,66 @@ impl<Message> VirtualCard<'_, Message> {
             .unwrap_or(Rectangle::new(slot.position(), Size::ZERO))
     }
 
+    /// Lays out a pane, one that `returns` after it was kept without having
+    /// been part of the window.
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+        returns: bool,
+    ) -> layout::Node {
+        let place = |content: &mut Element<'_, Message>, tree: &mut Tree| {
+            content
+                .as_widget_mut()
+                .layout(tree, renderer, limits)
+                .move_to(Point::new(self.x, 0.0))
+        };
+        let node = place(&mut self.content, tree);
+        if !returns {
+            return node;
+        }
+        let content = self.content.as_widget_mut();
+        let layout = Layout::new(&node);
+        // No focus operation reached it.
+        content.operate(tree, layout, renderer, &mut unfocus());
+        // Nor did any event. What it heard last may be a key or a button that
+        // is up again or a pointer that is elsewhere, so it hears what ends
+        // each. The owner has nothing to learn from that: it knew that the
+        // pane was gone.
+        let mut layout_changed = false;
+        for missed in [
+            Event::Mouse(mouse::Event::CursorLeft),
+            Event::Window(window::Event::Unfocused),
+            Event::Window(window::Event::Focused),
+            Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::empty(),
+            )),
+            Event::InputMethod(input_method::Event::Closed),
+            // A scrollbar follows the pointer until it hears this.
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            let mut unheard = Vec::new();
+            let mut shell = Shell::new(&mut unheard);
+            content.update(
+                tree,
+                &missed,
+                layout,
+                mouse::Cursor::Unavailable,
+                renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &node.bounds(),
+            );
+            layout_changed |= shell.is_layout_invalid();
+        }
+        if layout_changed {
+            place(&mut self.content, tree)
+        } else {
+            node
+        }
+    }
+
     /// The pointer as this card may see it. Widgets test the pointer against
     /// their own bounds, which for an opening card reach under its neighbour.
     fn cursor(&self, viewport: &Rectangle, cursor: mouse::Cursor) -> mouse::Cursor {
@@ -2949,6 +3134,7 @@ struct VirtualStrip<'a, Message> {
     retained: Arc<HashMap<CardId, usize>>,
     focused: Option<CardId>,
     cards: Vec<VirtualCard<'a, Message>>,
+    shelf: Rc<RefCell<Shelf>>,
 }
 
 impl<'a, Message> VirtualStrip<'a, Message> {
@@ -2968,7 +3154,14 @@ impl<'a, Message> VirtualStrip<'a, Message> {
             retained,
             focused,
             cards,
+            shelf: Rc::default(),
         }
+    }
+
+    /// Where the strip finds the state of panes that others showed before it.
+    fn with_shelf(mut self, shelf: &Rc<RefCell<Shelf>>) -> Self {
+        self.shelf = Rc::clone(shelf);
+        self
     }
 
     /// The part of the strip the camera shows, in strip coordinates.
@@ -3020,7 +3213,14 @@ struct VirtualStripState {
     mounted: Vec<CardId>,
     detached: HashMap<CardId, Tree>,
     unfocus_on_layout: std::collections::HashSet<CardId>,
+    /// Mounted panes that were kept while another strip was shown, until they
+    /// are laid out.
+    returning: HashSet<CardId>,
     retained: Arc<HashMap<CardId, usize>>,
+}
+
+fn unfocus() -> impl Operation {
+    cosmic::iced::advanced::widget::operation::focusable::unfocus::<()>()
 }
 
 // Iced extracts named states before diffing. A departing virtual card must
@@ -3051,18 +3251,26 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualStrip<'_, Message> {
     }
 
     fn state(&self) -> tree::State {
+        let shelf = self.shelf.borrow();
+        let mounted = self.cards.iter().map(|card| card.id);
         tree::State::new(VirtualStripState {
-            mounted: self.cards.iter().map(|card| card.id).collect(),
+            mounted: mounted.clone().collect(),
             detached: HashMap::new(),
             unfocus_on_layout: Default::default(),
+            returning: mounted.filter(|id| shelf.returns(*id)).collect(),
             retained: Arc::clone(&self.retained),
         })
     }
 
     fn children(&self) -> Vec<Tree> {
+        let mut shelf = self.shelf.borrow_mut();
         self.cards
             .iter()
-            .map(|card| Tree::new(&card.content))
+            .map(|card| {
+                shelf
+                    .take(card.id)
+                    .unwrap_or_else(|| Tree::new(&card.content))
+            })
             .collect()
     }
 
@@ -3087,6 +3295,7 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualStrip<'_, Message> {
                 reclaim_named_states(&mut child);
                 if !self.cards.iter().any(|card| card.id == id) {
                     crate::retained_subtree::release_parked(&mut child);
+                    Engagement::interrupt(&mut child);
                 }
                 state.detached.insert(id, child);
             }
@@ -3100,7 +3309,13 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualStrip<'_, Message> {
                     // an inactive pane must not revive its old input focus.
                     state.unfocus_on_layout.insert(card.id);
                 }
-                let mut child = parked.unwrap_or_else(|| Tree::new(&card.content));
+                let mut child = parked
+                    .or_else(|| {
+                        let kept = self.shelf.borrow_mut().take(card.id)?;
+                        state.returning.insert(card.id);
+                        Some(kept)
+                    })
+                    .unwrap_or_else(|| Tree::new(&card.content));
                 child.diff(&mut card.content);
                 children.push(child);
                 state.mounted.push(card.id);
@@ -3135,10 +3350,11 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualStrip<'_, Message> {
             Length::Fill,
             Size::new(self.total_width, 0.0),
         );
-        let pending = &mut tree
-            .state
-            .downcast_mut::<VirtualStripState>()
-            .unfocus_on_layout;
+        let VirtualStripState {
+            unfocus_on_layout: pending,
+            returning,
+            ..
+        } = tree.state.downcast_mut::<VirtualStripState>();
         let children = self
             .cards
             .iter_mut()
@@ -3146,17 +3362,14 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualStrip<'_, Message> {
             .map(|(card, state)| {
                 let child_size = Size::new(card.content_width, size.height);
                 let child_limits = layout::Limits::new(child_size, child_size);
-                let node = card
-                    .content
-                    .as_widget_mut()
-                    .layout(state, renderer, &child_limits)
-                    .move_to(Point::new(card.x, 0.0));
+                let returns = returning.remove(&card.id);
+                let node = card.layout(state, renderer, &child_limits, returns);
                 if pending.remove(&card.id) {
                     card.content.as_widget_mut().operate(
                         state,
                         Layout::new(&node),
                         renderer,
-                        &mut cosmic::iced::advanced::widget::operation::focusable::unfocus::<()>(),
+                        &mut unfocus(),
                     );
                 }
                 node
@@ -3415,12 +3628,17 @@ struct WorkspaceSurface<'a, Message> {
     on_resize: Box<dyn Fn(f32) -> Message + 'a>,
     initial_scroll: Option<(widget::Id, f32)>,
     scroll_input: Option<Rc<Cell<bool>>>,
+    /// Shared with the strip in `content`, and which panes stay on it.
+    shelf: Rc<RefCell<Shelf>>,
+    keeps: Box<dyn Fn(CardId) -> bool + 'a>,
 }
 
 #[derive(Default)]
 struct WorkspaceSurfaceState {
     initialized_scroll: Option<widget::Id>,
     reserved_keys: ReservedKeys,
+    /// Panes kept while their strip is not shown.
+    kept: HashMap<CardId, Tree>,
 }
 
 /// Keep releases and repeats with the surface that took the press,
@@ -3516,6 +3734,8 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
             on_resize: Box::new(on_resize),
             initial_scroll: None,
             scroll_input: None,
+            shelf: Rc::default(),
+            keeps: Box::new(|_| false),
         }
     }
 
@@ -3538,6 +3758,18 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
 
     fn with_scroll_input(mut self, input: Rc<Cell<bool>>) -> Self {
         self.scroll_input = Some(input);
+        self
+    }
+
+    /// Lets the strip find panes on `shelf`, where those the owner `keeps`
+    /// stay while another strip is shown.
+    fn with_shelf(
+        mut self,
+        shelf: Rc<RefCell<Shelf>>,
+        keeps: impl Fn(CardId) -> bool + 'a,
+    ) -> Self {
+        self.shelf = shelf;
+        self.keeps = Box::new(keeps);
         self
     }
 
@@ -3564,7 +3796,22 @@ impl<Message> Widget<Message, Theme, Renderer> for WorkspaceSurface<'_, Message>
     }
 
     fn diff(&mut self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<WorkspaceSurfaceState>();
+        let mut shelf = Shelf {
+            kept: mem::take(&mut state.kept),
+            leaving: HashMap::new(),
+        };
+        let strip = &mut tree.children[0];
+        if strip.id != self.content.as_widget().id() {
+            shelf.clear_out(strip);
+        }
+        *self.shelf.borrow_mut() = shelf;
         tree.diff_children(std::slice::from_mut(&mut self.content));
+        let mut shelf = self.shelf.take();
+        let leaving = mem::take(&mut shelf.leaving);
+        shelf.keep(leaving.into_iter());
+        shelf.kept.retain(|id, _| (self.keeps)(*id));
+        tree.state.downcast_mut::<WorkspaceSurfaceState>().kept = shelf.kept;
     }
 
     fn size(&self) -> Size<Length> {
@@ -3851,6 +4098,8 @@ impl<'a, Message: 'a> From<WorkspaceSurface<'a, Message>> for Element<'a, Messag
     }
 }
 
+#[cfg(test)]
+mod shelf_tests;
 #[cfg(test)]
 mod tests;
 

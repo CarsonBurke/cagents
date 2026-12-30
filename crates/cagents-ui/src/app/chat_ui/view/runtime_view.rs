@@ -3198,6 +3198,7 @@ impl Runtime {
                     let stamp = built.stamp;
                     let shell = std::rc::Rc::new(MainTranscriptShell {
                         target,
+                        evictions: self.evictions,
                         padding,
                         follow_end,
                         aliases,
@@ -3291,7 +3292,7 @@ impl Runtime {
                     };
                     cagents_ui_kit::retained_subtree::live::<TranscriptSubtreeKey, Message>(
                         crate::ui_memory::gate(crate::context_tree::keep(
-                            (target, self.selected_subagent.clone()),
+                            (target, self.evictions, self.selected_subagent.clone()),
                             selection::with_menu(
                                 selection::transcript_virtualized(
                                     scroll::transcript_observed_with_aliases(

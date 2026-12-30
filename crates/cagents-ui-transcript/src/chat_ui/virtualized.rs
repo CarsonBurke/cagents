@@ -25,6 +25,8 @@ use std::{
 const OVERSCAN: f32 = 600.0;
 #[cfg(any(test, feature = "test-support"))]
 thread_local! { static CONSTRUCTED: Cell<usize> = const { Cell::new(0) }; }
+/// How many rows this thread has built, without the gaps between them, which
+/// every layout makes anew.
 #[cfg(any(test, feature = "test-support"))]
 pub fn constructed_rows() -> usize {
     CONSTRUCTED.with(Cell::get)
@@ -1560,8 +1562,6 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                         let hits_before = retained::layout_cache_hits();
                         let node = if desc.space {
                             if built_this_layout.insert(key) {
-                                #[cfg(any(test, feature = "test-support"))]
-                                CONSTRUCTED.with(|count| count.set(count.get() + 1));
                                 let mut space: Element<'static, Message> =
                                     widget::Space::new().height(estimate).into();
                                 child.diff(space.as_widget_mut());
@@ -1657,8 +1657,6 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                                 );
                                 (child, elem, node)
                             } else {
-                                #[cfg(any(test, feature = "test-support"))]
-                                CONSTRUCTED.with(|count| count.set(count.get() + 1));
                                 let mut space: Element<'static, Message> =
                                     widget::Space::new().height(estimate).into();
                                 let mut child = existing_child.unwrap_or_else(|| Tree::new(&space));
