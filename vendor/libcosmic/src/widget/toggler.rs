@@ -179,7 +179,12 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
 
         let res = next_to_each_other(
             &limits,
-            self.spacing,
+            // A switch with no label has nothing to stand apart from.
+            if self.label.is_some() {
+                self.spacing
+            } else {
+                0.0
+            },
             |limits| {
                 if let Some(label) = self.label.as_deref() {
                     let state = tree.state.downcast_mut::<State>();

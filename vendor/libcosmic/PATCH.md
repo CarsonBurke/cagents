@@ -484,7 +484,8 @@ the window covered the control that opened it. The kit's multi-select uses it.
 `Toggler` drew 48 by 24 whatever its `size`, which it stored and never read, so
 that setter is gone. The track is now 30 by 16, centred in a layout node of the
 same 24 height: a press has as much room as before from top to bottom, and no
-row changes height.
+row changes height. A switch with no label no longer leaves its `spacing` empty
+beside it.
 
 Upstream's dark handle on a pale accent, or grey on grey, read as a hole. The
 handle is now light in every theme. The accent is deepened, in its own hue, to
