@@ -33,7 +33,11 @@ impl Adoptions {
             }
             if terminal(old.step) == terminal(next.step) {
                 next.provider = next.provider.or(old.provider);
-                if specificity(old.problem) > specificity(next.problem) {
+                // A successful inspection or admission supersedes its own
+                // earlier failures. A failed retry can be less informative.
+                let advancing = next.problem == Problem::NotFinished
+                    && !matches!(next.step, Step::InspectTerminal | Step::InspectChat);
+                if !advancing && specificity(old.problem) > specificity(next.problem) {
                     next.problem = old.problem;
                     next.step = old.step;
                 }
@@ -50,24 +54,20 @@ impl Adoptions {
     }
 
     fn missing(&self, sessions: &[Uuid]) -> Vec<AdoptionFailure> {
-        // The trial has already decided which sessions mattered. A
-        // successful retry or helper that ended is not among them.
-        sessions
+        // Prefer known failures even when earlier IDs never reached inspection.
+        let known: std::collections::BTreeMap<_, _> =
+            self.0.iter().map(|item| (item.session, *item)).collect();
+        let observed = sessions.iter().filter_map(|id| known.get(id).copied());
+        let unknown = sessions
             .iter()
-            .take(Self::LIMIT)
-            .map(|&session| {
-                self.0
-                    .iter()
-                    .find(|item| item.session == session)
-                    .copied()
-                    .unwrap_or(AdoptionFailure {
-                        session,
-                        provider: None,
-                        step: Step::TakeOver,
-                        problem: Problem::NotFinished,
-                    })
-            })
-            .collect()
+            .filter(|id| !known.contains_key(*id))
+            .map(|&session| AdoptionFailure {
+                session,
+                provider: None,
+                step: Step::TakeOver,
+                problem: Problem::NotFinished,
+            });
+        observed.chain(unknown).take(Self::LIMIT).collect()
     }
 }
 
@@ -256,6 +256,35 @@ mod tests {
         let bytes = serde_json::to_string(&failures).unwrap();
         assert!(!bytes.contains("private"));
         assert!(!bytes.contains(&key.to_string()));
+    }
+
+    #[test]
+    fn known_failures_and_new_progress_take_precedence() {
+        let taking = TakingUp::default();
+        let mut ids: Vec<_> = (0..Adoptions::LIMIT).map(|_| Uuid::new_v4()).collect();
+        let last = TerminalId::new();
+        ids.push(last.as_uuid());
+        taking.note_adoption(
+            last,
+            Some(Provider::Claude),
+            Step::RestoreChat,
+            Problem::ChatCapacity,
+        );
+        let recorded = taking.missing_adoptions(&ids);
+        assert_eq!(recorded.len(), Adoptions::LIMIT);
+        assert_eq!(recorded[0].session, last.as_uuid());
+        assert_eq!(recorded[0].problem, Problem::ChatCapacity);
+        taking.note_adoption(
+            last,
+            Some(Provider::Claude),
+            Step::ConfirmChat,
+            Problem::NotFinished,
+        );
+        let updated = taking.missing_adoptions(&ids);
+        assert_eq!(updated[0].problem, Problem::NotFinished);
+        assert_eq!(updated[0].step, Step::ConfirmChat);
+        taking.became(Kind::Native, last, None);
+        assert!(taking.lock().adoptions.0.is_empty());
     }
 
     #[test]

@@ -27,8 +27,8 @@ succeeded.
 
 The daemon keeps only fixed error categories. Provider messages, account
 identifiers and conversation contents stay out of the record. It makes a
-bounded attempt to save these records before returning to the previous
-version. They have their own `update-adoption` directory under diagnostics,
+bounded attempt to save up to 128 missing sessions per trial, giving
+priority to the sessions it knows more about. They have their own `update-adoption` directory under diagnostics,
 so older versions can still read their own logs. Use a version that supports
 these records to inspect them after a rollback.
 

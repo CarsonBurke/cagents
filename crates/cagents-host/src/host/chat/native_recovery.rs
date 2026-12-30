@@ -824,14 +824,17 @@ fn restore_authenticated(
     .map_err(SetupError::Unavailable)?;
     // Installation is still reversible: close drops only this new connection
     // until the exact server confirms the retained thread and the host owns it.
-    let confirmation = |problem| {
-        host.lifecycle().taking_up().note_adoption(
-            source.id,
-            Some(source.launch.provider),
-            Step::ConfirmChat,
-            problem,
-        )
+    let progress = |step, problem| {
+        if client == 0 {
+            host.lifecycle().taking_up().note_adoption(
+                source.id,
+                Some(source.launch.provider),
+                step,
+                problem,
+            );
+        }
     };
+    let confirmation = |problem| progress(Step::ConfirmChat, problem);
     confirmation(Problem::NotFinished);
     let confirmed = (|| {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -890,6 +893,7 @@ fn restore_authenticated(
             SetupError::Refused(error) => SetupError::Refused(ProtocolError { message, ..error }),
         });
     }
+    progress(Step::RestoreChat, Problem::NotFinished);
     let paired = (|| {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down() {
@@ -1587,6 +1591,15 @@ fn inspect_orphan(
             },
         )
     }
+    .inspect(|orphan| {
+        // Admission can defer even a helper that has already answered.
+        taking_up.note_adoption(
+            record.terminal,
+            Some(orphan.source.launch.provider),
+            Step::RestoreChat,
+            Problem::NotFinished,
+        );
+    })
     .map_err(retryable_unavailable)
 }
 

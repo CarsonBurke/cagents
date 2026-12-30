@@ -83,7 +83,7 @@ impl AdoptionFailure {
                 "the provider confirmed a different conversation"
             }
             AdoptionProblem::ProviderExited => "provider disconnected",
-            AdoptionProblem::ProviderFailed => "provider reported an error",
+            AdoptionProblem::ProviderFailed => "the chat connection failed",
             AdoptionProblem::StoppedForUpdate => "stopped by an earlier update",
             AdoptionProblem::ProviderNotReady => {
                 "provider did not confirm the conversation in time"

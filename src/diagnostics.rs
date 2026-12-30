@@ -579,6 +579,13 @@ fn directory(path: &Path, create: bool) -> io::Result<File> {
         return Err(unsafe_path());
     }
     let mut parent = File::open("/")?;
+    // The application directory remains private even when opening a
+    // separate stream one level below the ordinary diagnostics log.
+    let private_levels = if path.parent().is_some_and(|p| p.ends_with("diagnostics")) {
+        3
+    } else {
+        2
+    };
     let parts: Vec<_> = path.components().collect();
     for (index, part) in parts.iter().enumerate().skip(1) {
         let Component::Normal(name) = part else {
@@ -620,7 +627,7 @@ fn directory(path: &Path, create: bool) -> io::Result<File> {
         {
             return Err(unsafe_path());
         }
-        if index + 2 >= parts.len() && (m.uid() != uid || m.mode() & 0o777 != 0o700) {
+        if index + private_levels >= parts.len() && (m.uid() != uid || m.mode() & 0o777 != 0o700) {
             return Err(unsafe_path());
         }
         parent = child;
@@ -2286,6 +2293,17 @@ mod tests {
         let daemon = &report.products[1];
         assert_eq!(daemon.records.len(), 2);
         assert_eq!(daemon.last_observed.as_ref().unwrap().version, "0.9.0");
+
+        let application = path.parent().unwrap();
+        std::fs::set_permissions(application, PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(
+            inspect_at(path.clone())
+                .unwrap()
+                .update_adoption_records
+                .is_none()
+        );
+        assert!(Recorder::open(&separate, Product::Daemon).is_err());
+        std::fs::set_permissions(application, PermissionsExt::from_mode(0o700)).unwrap();
 
         // A corrupt supplemental record leaves ordinary diagnostics readable.
         std::fs::write(separate.join(Product::Daemon.filename(0)), b"bad record\n").unwrap();
