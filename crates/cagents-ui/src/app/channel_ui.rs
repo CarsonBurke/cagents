@@ -1657,11 +1657,9 @@ impl Cagents {
             })
             .map(|channel| channel.project_id)
             .or_else(|| {
-                self.active_workspace.as_deref().and_then(|path| {
-                    self.sidebar_model
-                        .worktree_at(path)
-                        .map(|key| key.project_id)
-                })
+                self.active_workspace
+                    .as_deref()
+                    .and_then(|path| self.worktree_at(path).map(|key| key.project_id))
             })
             .or_else(|| {
                 sidebar::selected_project(&self.sidebar_model, &self.sidebar_state)

@@ -26,8 +26,9 @@ impl Cagents {
         terminal_output_tests::record_source_control_rebind();
         // Work chosen in the inspector binds the panel without moving the
         // list's selection, which stays with the focused card.
-        self.sidebar_state
-            .pin_panel_worktree(self.inspector_panel_pin());
+        let pinned = self.inspector_panel_pin();
+        let pinned = pinned.and_then(|path| self.worktree_at(&path));
+        self.sidebar_state.pin_panel_worktree(pinned);
         // The Attention list draws the focused pane's row as current.
         self.sidebar_state.follow_card(self.workspace.focused());
         // Rows offer opening in a new slot while the workspace shows.
@@ -40,9 +41,10 @@ impl Cagents {
         let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
         self.sidebar_state.follow_list(&self.sidebar_model, compact);
         let focus = self.sidebar_focus();
+        let named = focus.path().and_then(|path| self.worktree_at(path));
         let changed = self
             .sidebar_state
-            .sync_active_worktree(&self.sidebar_model, &focus);
+            .sync_named_worktree(&self.sidebar_model, &focus, named);
         if !changed {
             let secondary = self.sync_inspector_sources();
             let history = self.load_pending_history();
@@ -1062,7 +1064,7 @@ impl Cagents {
         let key = self
             .source_control_for_worktree(worktree)
             .map(|source| source.key.clone())
-            .or_else(|| self.sidebar_model.worktree_at(worktree));
+            .or_else(|| self.worktree_at(worktree));
         if key.is_none() {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
@@ -1080,7 +1082,6 @@ impl Cagents {
                 matches!(runtime, CardRuntime::Repository(runtime)
                     if runtime.descriptor.worktree == key.canonical_path
                         || self
-                            .sidebar_model
                             .worktree_at(&runtime.descriptor.worktree)
                             .as_ref()
                             == Some(key))

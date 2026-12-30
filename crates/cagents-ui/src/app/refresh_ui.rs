@@ -846,7 +846,6 @@ impl Cagents {
         for (&card, runtime) in &self.cards {
             if let CardRuntime::Repository(runtime) = runtime
                 && self
-                    .sidebar_model
                     .worktree_at(&runtime.descriptor.worktree)
                     .is_some_and(|key| changed(&key))
             {

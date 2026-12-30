@@ -1059,7 +1059,7 @@ impl Cagents {
             && self.pane_worktree_key(card, scope)
                 == self
                     .quick_action_directory(card)
-                    .and_then(|directory| self.sidebar_model.worktree_at(directory))
+                    .and_then(|directory| self.worktree_at(directory))
     }
 
     /// Which sections `card`'s inspector shows, in order.
@@ -1936,16 +1936,14 @@ impl Cagents {
         scope: &pull_request_ui::WorkScope,
     ) -> Option<ActiveWorktreeKey> {
         match scope {
-            pull_request_ui::WorkScope::Worktree { path, .. } => {
-                self.sidebar_model.worktree_at(path)
-            }
+            pull_request_ui::WorkScope::Worktree { path, .. } => self.worktree_at(path),
             pull_request_ui::WorkScope::Focus => {
                 let state = self.card_state(card);
                 match state.map(|card| &card.kind) {
                     Some(CardKind::Browser(_)) => self.sidebar_state.active_worktree().cloned(),
                     _ => self
                         .inspected_directory(card)
-                        .and_then(|path| self.sidebar_model.worktree_at(path))
+                        .and_then(|path| self.worktree_at(path))
                         .or_else(|| self.sidebar_state.active_worktree().cloned()),
                 }
             }
@@ -2254,7 +2252,7 @@ impl Cagents {
                 .card_state(card)
                 .and_then(super::worktree_ui::card_directory),
         };
-        path.and_then(|path| self.sidebar_model.worktree_at(path))
+        path.and_then(|path| self.worktree_at(path))
             .and_then(|key| {
                 self.sidebar_model
                     .project(key.project_id)?

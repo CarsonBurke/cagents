@@ -67,6 +67,8 @@ const BUDGETS: &[Budget] = &[
     Budget::of("open the resume picker on 2,000 chats", 320.0, 48.5),
     Budget::of("type a key in the resume picker", 58.1, 21.9),
     Budget::of("type a key in a new chat", 4.5, 4.2),
+    Budget::of("a frame beside an open inspector", 2.5, 2.5),
+    Budget::of("a hidden chat works beside an open inspector", 44.2, 13.7),
 ];
 
 /// How far over its budget a scene may run: hash seeds and allocation differ
@@ -922,6 +924,29 @@ fn the_window_stays_within_its_budget() {
         "type a key in a new chat",
         |_, _| {},
         |window, _| key_in(window, new_chat),
+    ));
+
+    // An inspector asks what Projects lists where its pane works.
+    window.open(channels[1]);
+    let inspected = chats[SIDE_BY_SIDE].target.card;
+    assert!(chat_ui::shown_for_test(&window.app, inspected));
+    window.app.open_pane_inspector_now(inspected);
+    window.settle();
+    assert!(
+        window.app.pane_inspector_layout(inspected).is_some(),
+        "the chat's inspector is open beside it"
+    );
+    results.push(window.scene(
+        "a frame beside an open inspector",
+        |_, _| {},
+        |window, _| drop(window.frame(&[])),
+    ));
+    let hidden = &chats[SIDE_BY_SIDE + 1];
+    assert!(!chat_ui::shown_for_test(&window.app, hidden.target.card));
+    results.push(window.scene(
+        "a hidden chat works beside an open inspector",
+        |_, _| {},
+        |window, _| hidden.take_turn(window),
     ));
 
     verdict(&results);

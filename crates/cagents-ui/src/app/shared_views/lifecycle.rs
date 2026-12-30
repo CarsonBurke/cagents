@@ -729,8 +729,7 @@ impl Cagents {
                 if let Some(project) = local
                     .or_else(|| self.project_for_repository(&repository.repository))
                     .or_else(|| {
-                        self.sidebar_model
-                            .worktree_at(&repository.worktree)
+                        self.worktree_at(&repository.worktree)
                             .map(|key| key.project_id)
                     })
                     && project != repository.project

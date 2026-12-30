@@ -449,9 +449,6 @@ pub struct Cagents {
     terminal_ui: terminal_ui::State,
     card_chrome: HashMap<CardId, CardChrome>,
     card_indices: card_index::CardIndex,
-    /// Where each folder Projects lists sits, for the inspectors' activity
-    /// blocks to name a pane's place without scanning every project.
-    place_index: inspector_place::PlaceIndex,
     palette: palette_ui::State,
     quick_chat: chat_ui::composer_box::State,
     recently_closed: Vec<(CardState, Option<WorkspaceDestination>)>,
@@ -1727,7 +1724,6 @@ impl Application for Cagents {
             terminal_ui: terminal_ui::State::default(),
             card_chrome: HashMap::new(),
             card_indices: card_index::CardIndex::default(),
-            place_index: inspector_place::PlaceIndex::default(),
             palette: palette_ui::State::default(),
             quick_chat: Default::default(),
             recently_closed: Vec::new(),

@@ -20095,7 +20095,7 @@ fn a_pinned_panel_worktree_binds_the_panel_without_moving_the_list() {
     let selected = state.nav.selection;
     let drawn = state.drawn_selection();
 
-    state.pin_panel_worktree(Some(fix_key().canonical_path));
+    state.pin_panel_worktree(Some(fix_key()));
     assert!(state.sync_active_worktree(&model, &focus_on(&main_key())));
     assert_eq!(state.active_worktree(), Some(&fix_key()));
     // The list still draws, and acts on, what focus names.
@@ -20123,7 +20123,10 @@ fn a_pinned_panel_worktree_binds_the_panel_without_moving_the_list() {
 
     // A pin to a worktree no project lists falls back to focus, not to
     // the worktree bound before.
-    state.pin_panel_worktree(Some(PathBuf::from("/nowhere")));
+    state.pin_panel_worktree(Some(ActiveWorktreeKey {
+        canonical_path: PathBuf::from("/nowhere"),
+        ..fix_key()
+    }));
     assert!(!state.sync_active_worktree(&model, &focus_on(&main_key())));
     assert_eq!(state.active_worktree(), Some(&main_key()));
 }

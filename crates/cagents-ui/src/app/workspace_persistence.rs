@@ -631,7 +631,7 @@ impl Cagents {
         if !matches!(state.kind, CardKind::Terminal(_) | CardKind::Chat(_)) {
             return None;
         }
-        self.sidebar_model.worktree_at(self.card_worktree(state)?)
+        self.worktree_at(self.card_worktree(state)?)
     }
 
     /// Whether `project` holds the scope the workspace shows: the active

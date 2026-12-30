@@ -2103,12 +2103,12 @@ impl SidebarState {
         self.active_worktree.as_ref()
     }
 
-    /// Binds the source-control and file panels to the worktree at `path`
-    /// rather than the one focus names, or follows focus again with `None`.
-    /// The list's selection keeps following focus either way. Takes effect at
-    /// the next [`Self::sync_active_worktree`].
-    pub fn pin_panel_worktree(&mut self, path: Option<PathBuf>) {
-        self.panel_pin = path;
+    /// Binds the source-control and file panels to `worktree` rather than the
+    /// one focus names, or follows focus again with `None`. The list's
+    /// selection keeps following focus either way. Takes effect at the next
+    /// [`Self::sync_active_worktree`].
+    pub fn pin_panel_worktree(&mut self, worktree: Option<ActiveWorktreeKey>) {
+        self.panel_pin = worktree;
     }
 
     /// The row the list draws as current: the worktree focus names,
@@ -2560,7 +2560,19 @@ impl SidebarState {
     /// list's selection and disclosure follow focus regardless, so choosing a
     /// worktree for the panel never moves the list.
     pub fn sync_active_worktree(&mut self, model: &SidebarModel, focus: &SidebarFocus) -> bool {
-        let followed = match focus.path().and_then(|path| model.worktree_at(path)) {
+        let named = focus.path().and_then(|path| model.worktree_at(path));
+        self.sync_named_worktree(model, focus, named)
+    }
+
+    /// [`Self::sync_active_worktree`] for a caller that has looked up `named`,
+    /// the worktree at the path `focus` names.
+    pub fn sync_named_worktree(
+        &mut self,
+        model: &SidebarModel,
+        focus: &SidebarFocus,
+        named: Option<ActiveWorktreeKey>,
+    ) -> bool {
+        let followed = match named {
             Some(key) => Some(key),
             None if *focus == SidebarFocus::Removed => None,
             None => self
@@ -2592,10 +2604,8 @@ impl SidebarState {
                     })
                 })
             });
-        let pinned = self
-            .panel_pin
-            .as_deref()
-            .and_then(|path| model.worktree_at(path));
+        let pinned = self.panel_pin.clone();
+        let pinned = pinned.filter(|key| model.contains_worktree(key));
         let next = pinned.or_else(|| followed.clone());
         if self.nav.selection != next_selection
             || self.nav.followed_worktree != followed

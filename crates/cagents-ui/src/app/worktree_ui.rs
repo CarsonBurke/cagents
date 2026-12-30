@@ -1002,6 +1002,45 @@ impl WorktreePathIndex {
         self.rows.get(path).map_or(&[], Vec::as_slice)
     }
 
+    /// The worktree that `row` of the `projects` the maps describe names, and
+    /// its project.
+    fn worktree<'a>(
+        &self,
+        projects: &'a [SidebarProject],
+        row: (ProjectId, WorktreeId),
+    ) -> Option<(&'a SidebarProject, &'a SidebarWorktree)> {
+        let project = projects.iter().find(|project| project.id == row.0)?;
+        let worktree = project.worktrees.get(*self.places.get(&row)?)?;
+        Some((project, worktree))
+    }
+
+    /// The worktrees at `path`, in Projects' order.
+    fn worktrees_at<'a>(
+        &self,
+        projects: &'a [SidebarProject],
+        path: &Path,
+    ) -> impl DoubleEndedIterator<Item = (&'a SidebarProject, &'a SidebarWorktree)> {
+        self.rows(path)
+            .iter()
+            .filter_map(move |row| self.worktree(projects, *row))
+            // A relocated project's main checkout is also filed under the
+            // project's key, where no worktree is.
+            .filter(move |(_, worktree)| worktree.path == path)
+    }
+
+    /// What [`SidebarModel::worktree_at`] finds in the `projects` the maps
+    /// describe, looked up.
+    fn worktree_at(&self, projects: &[SidebarProject], path: &Path) -> Option<ActiveWorktreeKey> {
+        let row = self.first_row(path)?;
+        match self.worktree(projects, row) {
+            Some((project, worktree)) => Some(project.key_of(worktree)),
+            None => projects
+                .iter()
+                .find(|project| project.id == row.0)?
+                .folder_key(),
+        }
+    }
+
     /// What [`scan_worktrees_holding`] finds in the `projects` the maps
     /// describe, looked up.
     fn worktree_holding<'a>(
@@ -1011,15 +1050,9 @@ impl WorktreePathIndex {
         directory: &Path,
     ) -> Option<(&'a SidebarProject, &'a SidebarWorktree)> {
         nearest_root(directory, |ancestor| {
-            let rows = self.rows(ancestor).iter().rev();
-            rows.filter(|(project, _)| within.is_none_or(|within| within == *project))
-                .find_map(|row| {
-                    let project = projects.iter().find(|project| project.id == row.0)?;
-                    let worktree = project.worktrees.get(*self.places.get(row)?)?;
-                    // A relocated project's main checkout is also filed under
-                    // the project's key, where no worktree is.
-                    (worktree.path == ancestor).then_some((project, worktree))
-                })
+            self.worktrees_at(projects, ancestor)
+                .rev()
+                .find(|(project, _)| within.is_none_or(|within| within == project.id))
         })
     }
 
@@ -2778,6 +2811,50 @@ impl Cagents {
         found
     }
 
+    /// The worktree or folder project listed at exactly `path`, as
+    /// [`SidebarModel::worktree_at`] says it. Every inspector on screen asks
+    /// several times on each frame.
+    pub(super) fn worktree_at(&self, path: &Path) -> Option<ActiveWorktreeKey> {
+        let projects = &self.sidebar_model.projects;
+        let index = &self.worktree_paths;
+        if !index.describes(&self.known_worktree_roots, projects) {
+            return self.sidebar_model.worktree_at(path);
+        }
+        let found = index.worktree_at(projects, path);
+        #[cfg(all(test, debug_assertions))]
+        assert_eq!(found, self.sidebar_model.worktree_at(path), "{path:?}");
+        found
+    }
+
+    /// The first worktree at exactly `path` in Projects' order, and its
+    /// project.
+    pub(super) fn first_worktree_at(
+        &self,
+        path: &Path,
+    ) -> Option<(&SidebarProject, &SidebarWorktree)> {
+        let projects = &self.sidebar_model.projects;
+        let index = &self.worktree_paths;
+        let scan = || {
+            projects.iter().find_map(|project| {
+                let mut worktrees = project.worktrees.iter();
+                let worktree = worktrees.find(|worktree| worktree.path == path)?;
+                Some((project, worktree))
+            })
+        };
+        if !index.describes(&self.known_worktree_roots, projects) {
+            return scan();
+        }
+        let found = index.worktrees_at(projects, path).next();
+        #[cfg(all(test, debug_assertions))]
+        {
+            let ids = |found: Option<(&SidebarProject, &SidebarWorktree)>| {
+                found.map(|(project, worktree)| (project.id, worktree.id))
+            };
+            assert_eq!(ids(found), ids(scan()), "{path:?}");
+        }
+        found
+    }
+
     /// The first of `project`'s worktrees at `checkout` or at a path known to
     /// lead there. The channels' rows ask on every projection, one after
     /// another, so while the rows differ from those last indexed the caller's
@@ -3413,7 +3490,6 @@ impl Cagents {
                 // A Git directory whose checkout was found gives way to it.
                 || (catalogued
                     && self
-                        .sidebar_model
                         .worktree_at(scope)
                         .is_none_or(|key| key.canonical_path != *scope))
         });

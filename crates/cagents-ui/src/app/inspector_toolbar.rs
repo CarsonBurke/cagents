@@ -460,7 +460,6 @@ impl Cagents {
                     press: changes.as_ref().ok_or(Cow::Borrowed(NO_FOLDER)).and_then(
                         |(directory, _)| {
                             let worktree = self
-                                .sidebar_model
                                 .worktree_at(directory)
                                 .ok_or(Cow::Borrowed(NOT_LISTED))?;
                             if self.folder_scope(&worktree) {

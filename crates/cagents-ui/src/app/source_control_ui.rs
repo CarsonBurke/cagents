@@ -871,7 +871,7 @@ impl Cagents {
             .filter(|(card, _)| self.workspace.stays_visible(*card) && !self.pane_elsewhere(*card))
             .filter_map(|(card, _)| match self.cards.get(&card) {
                 Some(CardRuntime::Repository(runtime)) if runtime.shows_diff() => {
-                    self.sidebar_model.worktree_at(&runtime.descriptor.worktree)
+                    self.worktree_at(&runtime.descriptor.worktree)
                 }
                 _ => None,
             })

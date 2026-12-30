@@ -2297,6 +2297,40 @@ fn a_directory_is_placed_as_comparing_every_worktree_places_it() {
                 "{directory:?}"
             );
         }
+        // Listed at the very path: the first project that has it as its folder
+        // or as a worktree, and the first with a worktree there. The key of a
+        // project whose main checkout is elsewhere stands for that checkout.
+        for (path, listed, worktree) in [
+            ("/repo", "/repo/.git", "/repo/.git"),
+            ("/repo/src", "", ""),
+            ("/repo/.git", "", ""),
+            ("/repo/docs", "/repo/docs", ""),
+            ("/shared", "/repo/.git", "/repo/.git"),
+            ("/moved/git-dir", "/moved/git-dir", ""),
+            ("/main/feature", "/moved/git-dir", "/moved/git-dir"),
+            ("/notes", "/notes", ""),
+        ] {
+            let some = |path: &'static str| (!path.is_empty()).then(|| Path::new(path));
+            let repository = |key: &ActiveWorktreeKey| {
+                app.sidebar_model
+                    .project(key.project_id)
+                    .map(|project| project.repository.as_path())
+            };
+            let key = app.worktree_at(Path::new(path));
+            assert_eq!(key.as_ref().and_then(repository), some(listed), "{path}");
+            let place = if path == "/moved/git-dir" {
+                "/main"
+            } else {
+                path
+            };
+            assert!(key.is_none_or(|key| key.canonical_path == Path::new(place)));
+            assert_eq!(
+                app.first_worktree_at(Path::new(path))
+                    .map(|(project, _)| project.repository.as_path()),
+                some(worktree),
+                "{path}"
+            );
+        }
         // One project's own worktrees, though another's is nearer.
         let first = app
             .sidebar_model
