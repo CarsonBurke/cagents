@@ -830,48 +830,56 @@ impl Registry {
     }
 
     /// A saved reader may open only the exact, stopped automation
-    /// conversation whose canonical pane is still present.
+    /// conversation whose canonical pane is still present. A window that
+    /// attached before the provider named the conversation still describes it
+    /// without that name, so this returns `source` with it.
     pub(crate) fn stopped_automation_history(
         &self,
         source: &crate::chat::Session,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<crate::chat::Session>, String> {
         use crate::agent_execution::{HostedSession, Origin};
         use crate::model::CardKind;
 
         let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
         let Some(agent) = super::execution::agent_for_session_in(&tx, source.id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(HostedSession::Chat(bound)) = &agent.session else {
-            return Ok(false);
+            return Ok(None);
         };
         let Origin::Automation { id: automation_id } = agent.origin else {
-            return Ok(false);
+            return Ok(None);
         };
         if !source
             .proof
             .as_ref()
             .is_some_and(crate::model::HostSessionProof::is_complete)
-            || (source.launch.provider.keeps_history_by_session_id()
-                && source.launch.session_id.is_none())
             || !super::execution::process_ended(&tx, agent.id)?
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let matches = if is_project_agnostic(&tx, automation_id)? {
-            bound == source || source.is_saved_history_projection_of(bound)
+        let named_by = |saved: &crate::chat::Session| {
+            let mut named = source.clone();
+            if named.launch.session_id.is_none() {
+                named.launch.session_id.clone_from(&saved.launch.session_id);
+            }
+            let readable = named.launch.session_id.is_some()
+                || !named.launch.provider.keeps_history_by_session_id();
+            (readable && (named == *saved || named.is_saved_history_projection_of(saved)))
+                .then_some(named)
+        };
+        let named = if is_project_agnostic(&tx, automation_id)? {
+            named_by(bound)
         } else {
-            super::views::exact_agent_pane(&tx, &agent)?.is_some_and(|pane| {
-                let CardKind::Chat(current) = pane.kind else {
-                    return false;
+            super::views::exact_agent_pane(&tx, &agent)?.and_then(|pane| {
+                let CardKind::Chat(current) = &pane.kind else {
+                    return None;
                 };
-                [bound, &current]
-                    .into_iter()
-                    .any(|saved| saved == source || source.is_saved_history_projection_of(saved))
+                named_by(bound).or_else(|| named_by(current))
             })
         };
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(matches)
+        Ok(named)
     }
 
     /// The conversation a finished run's agent still holds, when `reader` is

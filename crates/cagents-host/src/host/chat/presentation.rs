@@ -917,9 +917,9 @@ impl SharedChatPresentation {
         chat_id: TerminalId,
         reads_cache: bool,
     ) -> Result<(Handle, Provider), ProtocolError> {
-        let stream = self.stream(chat_id).ok_or_else(|| {
-            unavailable("Exact native chat is not hosted; explicit recovery is required")
-        })?;
+        let stream = self
+            .stream(chat_id)
+            .ok_or_else(|| unavailable(crate::chat::failure::NOT_HOSTED))?;
         let guard = stream.lock();
         guard.require_attached(client)?;
         if reads_cache && !guard.is_visible_to(client) {
@@ -935,9 +935,9 @@ impl SharedChatPresentation {
         handle: &Handle,
         changed: &str,
     ) -> Result<(), ProtocolError> {
-        let stream = self.stream(chat_id).ok_or_else(|| {
-            unavailable("Exact native chat is not hosted; explicit recovery is required")
-        })?;
+        let stream = self
+            .stream(chat_id)
+            .ok_or_else(|| unavailable(crate::chat::failure::NOT_HOSTED))?;
         let guard = stream.lock();
         guard.require_attached(client)?;
         if !guard.handle.same_attachment(handle) || !guard.is_visible_to(client) {

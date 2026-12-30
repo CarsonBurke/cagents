@@ -29,18 +29,18 @@ pub(in crate::host) fn resolve_upgrade(
         // The window may know the original canonical source or a previous
         // daemon's read-only projection. Prove either against the same saved
         // pane before resolving the current reader.
-        let mut projected = source.clone();
-        projected.proof = session.proof.clone();
-        projected.native_continuity = chat::NativeContinuity::ReconnectOnly;
-        if projected == session
-            && let Ok(registry) = super::super::agent_execution::registry(host)
-            && registry
+        if let Ok(registry) = super::super::agent_execution::registry(host)
+            && let Some(mut projected) = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .stopped_automation_history(source)
                 .map_err(retryable_unavailable)?
         {
-            return Ok(session);
+            projected.proof = session.proof.clone();
+            projected.native_continuity = chat::NativeContinuity::ReconnectOnly;
+            if projected == session {
+                return Ok(session);
+            }
         }
     }
     if sources.as_ref().is_some_and(|sources| {
