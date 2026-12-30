@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{TransactionBehavior, params, params_from_iter};
 
 use super::{Store, bytes, failed, millis, path, placeholders, stored};
-use crate::work::Dirty;
+use crate::{host::model::PragmaOverride, work::Dirty};
 
 /// Its rows hold for as long as nothing changes in their worktrees, whichever
 /// version of cagents wrote them. Give the table another name when a status
@@ -69,17 +69,21 @@ impl Store {
 
     /// Keeps `read` for `repository`, in place of what is kept for those
     /// worktrees, and forgets those `gone`. With `all`, nothing else is kept
-    /// for it.
+    /// for it. One that was `edited` is still kept as clean until this is on
+    /// the disk, so then this waits for that.
     pub(in crate::host::work) fn keep_statuses(
         &mut self,
         repository: &Path,
         read: &[Status],
         gone: &[PathBuf],
         all: bool,
+        edited: bool,
     ) -> Result<(), String> {
         let repository = bytes(repository);
-        let tx = self
-            .0
+        let synchronous = if edited { "FULL" } else { "NORMAL" };
+        let mut db =
+            PragmaOverride::set(&mut self.0, "synchronous", synchronous).map_err(failed)?;
+        let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
         if all {
@@ -176,10 +180,16 @@ mod tests {
             ..status(b"/one/\xff", 5)
         };
         store
-            .keep_statuses(one, &[status(b"/one", 1), detached.clone()], &[], true)
+            .keep_statuses(
+                one,
+                &[status(b"/one", 1), detached.clone()],
+                &[],
+                true,
+                false,
+            )
             .unwrap();
         store
-            .keep_statuses(two, &[status(b"/two", 2)], &[], true)
+            .keep_statuses(two, &[status(b"/two", 2)], &[], true, false)
             .unwrap();
         drop(store);
 
@@ -192,14 +202,14 @@ mod tests {
         // One read again, one that came, and one that went.
         let read = [status(b"/one", 7), status(b"/one/new", 8)];
         store
-            .keep_statuses(one, &read, &[detached.worktree], false)
+            .keep_statuses(one, &read, &[detached.worktree], false, true)
             .unwrap();
         assert_eq!(kept(&mut store, "/one/.git"), read);
 
         // A daemon's first look at a project drops what an earlier one had of
         // worktrees that are gone.
         store
-            .keep_statuses(one, &[status(b"/one", 9)], &[], true)
+            .keep_statuses(one, &[status(b"/one", 9)], &[], true, false)
             .unwrap();
         assert_eq!(kept(&mut store, "/one/.git"), [status(b"/one", 9)]);
         assert_eq!(kept(&mut store, "/two/.git"), [status(b"/two", 2)]);
