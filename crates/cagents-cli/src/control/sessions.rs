@@ -16,6 +16,7 @@ use cagents::workspace_model::primary_checkout;
 
 mod elsewhere;
 use elsewhere::{Elsewhere, Remote};
+use unicode_width::UnicodeWidthStr;
 
 /// Who is calling, and which other sessions share its channel or checkout.
 pub(super) fn whoami(arguments: FieldsArgs) -> Result<CommandOutput, AppError> {
@@ -1656,7 +1657,9 @@ pub(super) struct Listed {
 
 /// Session rows, each on one line of at most `bounds.width` columns, then
 /// each account they run on that needs attention and what is left of it,
-/// once however many rows share it. Session and agent IDs are the shortest
+/// once however many rows share it. A row names its account where that is
+/// short of its allowance, or is not the one most of its provider's rows
+/// use, which is named once after them. Session and agent IDs are the shortest
 /// prefixes that tell them apart; a plain shell's is whole, since only
 /// `terminal` commands take it and they need all of it. A project every
 /// row shares is named once, with where it is, rather than on each row, and
@@ -1713,6 +1716,11 @@ pub(super) fn list_human<'a>(
         }
     }
     let mut names = AccountNames::of(&accounts);
+    let usual = usual_accounts(&rows);
+    let names_account = |row: &Row<'_>| {
+        row.account
+            .is_some_and(|account| !usual.contains(&&account.id))
+    };
     // Named only where there is more than one to tell apart.
     let here = if rows.iter().any(|row| row.remote.is_some()) {
         "local"
@@ -1736,6 +1744,7 @@ pub(super) fn list_human<'a>(
                     .unwrap_or("-")
                     .into(),
                 row.account
+                    .filter(|_| names_account(row))
                     .map(|account| names.name(&account.id))
                     .unwrap_or_default(),
                 String::new(),
@@ -1754,6 +1763,10 @@ pub(super) fn list_human<'a>(
     for (cells, parts) in cells.iter_mut().zip(&parts) {
         cells[5] = joined(parts, TITLE_WIDTH);
     }
+    let needed = parts
+        .iter()
+        .map(|parts| essential_width(parts))
+        .fold(MIN_CONTEXT_WIDTH, usize::max);
     let kept = super::format::columns_in_use(&cells);
     let width_before = |cells: &[[String; 6]]| -> usize {
         (0..5)
@@ -1773,14 +1786,14 @@ pub(super) fn list_human<'a>(
     // Where the columns before it leave the context too little room, the
     // accounts are named in fewer columns to make it, the same in the
     // account table, still told apart.
-    let short = (before + MIN_CONTEXT_WIDTH).saturating_sub(bounds.width);
+    let short = (before + needed).saturating_sub(bounds.width);
     if kept[4] && short > 0 {
         names = AccountNames::within(
             &accounts,
             LABEL_WIDTH.saturating_sub(short).max(MIN_ACCOUNT_WIDTH),
         );
         for (cells, row) in cells.iter_mut().zip(&rows) {
-            if let Some(account) = row.account {
+            if let Some(account) = row.account.filter(|_| names_account(row)) {
                 cells[4] = names.name(&account.id);
             }
         }
@@ -1802,9 +1815,29 @@ pub(super) fn list_human<'a>(
             super::format::location(primary_checkout(project), None)
         )
     });
+    // Rows on linked devices don't tell their accounts.
+    let on = if here.is_empty() { "on" } else { "here on" };
+    let usual = usual.iter().filter_map(|id| {
+        let (provider, _) = id.as_str().split_once('/')?;
+        let others = rows.iter().filter_map(|row| row.account).any(|account| {
+            account.id != **id
+                && account
+                    .id
+                    .as_str()
+                    .split_once('/')
+                    .is_some_and(|(other, _)| other == provider)
+        });
+        let unless = if others {
+            " unless a row names another"
+        } else {
+            ""
+        };
+        Some(format!("{provider} {on} {}{unless}", names.name(id)))
+    });
     let shares: Vec<String> = project
         .into_iter()
         .chain(scope.map(str::to_owned))
+        .chain(usual)
         .collect();
     if !shares.is_empty() {
         human.push_str(&format!("\n({})", shares.join("; ")));
@@ -1857,6 +1890,36 @@ fn pressing(account: &SessionAccount, rows: &[Row<'_>]) -> bool {
             && account.summary(AllowanceFocus::Main).needs_attention)
 }
 
+/// The accounts rows leave out: for each provider the one that most of its
+/// rows use, unless that needs attention. None for a provider with a row
+/// here whose account is unknown, which would read as being on it.
+fn usual_accounts<'a>(rows: &[Row<'a>]) -> Vec<&'a cagents::account::AccountId> {
+    let mut used: BTreeMap<&str, BTreeMap<&str, (usize, Option<&'a SessionAccount>)>> =
+        BTreeMap::new();
+    for row in rows
+        .iter()
+        .filter(|row| row.remote.is_none() && !row.is_shell())
+    {
+        let id = row.account.map_or("", |account| account.id.as_str());
+        let provider = id
+            .split_once('/')
+            .map_or(row.provider(), |(provider, _)| provider);
+        let accounts = used.entry(provider).or_default();
+        let (count, account) = accounts.entry(id).or_default();
+        *count += 1;
+        *account = row.account;
+    }
+    used.values()
+        .filter(|accounts| !accounts.contains_key(""))
+        .filter_map(|accounts| {
+            let all: usize = accounts.values().map(|(count, _)| count).sum();
+            let (_, account) = accounts.values().find(|(count, _)| count * 2 > all)?;
+            account.filter(|account| !pressing(account, rows))
+        })
+        .map(|account| &account.id)
+        .collect()
+}
+
 /// The fewest columns a row's context is cut to, however wide the columns
 /// before it, so that a narrow terminal still shows what a row is.
 const MIN_CONTEXT_WIDTH: usize = 40;
@@ -1871,6 +1934,10 @@ const READABLE_TITLE_WIDTH: usize = 32;
 
 /// The fewest columns a title is ever cut to.
 const MIN_TITLE_WIDTH: usize = 16;
+
+/// The fewest columns why a session stopped or waits is cut to, enough for
+/// when it can go on, or how long it has waited.
+const MIN_REASON_WIDTH: usize = 28;
 
 /// A token count in a few characters, such as `120k` or `1.2M`.
 pub(super) fn token_count(tokens: u64) -> String {
@@ -1898,6 +1965,12 @@ enum Part {
     Kept(String),
     /// The row's title, which is cut before anything gives way.
     Title(String),
+    /// Whole however narrow the row, which exceeds its room rather than cut
+    /// one. These come first, after the title.
+    Essential(String),
+    /// Why the session stopped, waits or goes on, cut before a title no
+    /// longer reads.
+    Reason(String),
     /// Left out where there is no room for it, the lowest rank first. Each
     /// of these is in `--json`.
     Optional(Rank, String),
@@ -1908,7 +1981,6 @@ enum Part {
 enum Rank {
     Directory,
     View,
-    Active,
     Project,
 }
 
@@ -1917,25 +1989,44 @@ fn joined(parts: &[Part], title_width: usize) -> String {
     parts
         .iter()
         .map(|part| match part {
-            Part::Kept(text) | Part::Optional(_, text) => text.clone(),
+            Part::Kept(text)
+            | Part::Essential(text)
+            | Part::Reason(text)
+            | Part::Optional(_, text) => text.clone(),
             Part::Title(title) => format!("\"{}\"", super::format::clip(title, title_width)),
         })
         .collect::<Vec<_>>()
         .join("; ")
 }
 
-/// `parts` in at most `room` columns: the title cut first, down to
-/// [`READABLE_TITLE_WIDTH`], then optional facts left out by rank, then the
-/// title cut down to [`MIN_TITLE_WIDTH`], then the project left out, and what
-/// still does not fit cut.
+/// The columns `parts` take of a row however narrow: its title at its
+/// shortest and what is never cut.
+fn essential_width(parts: &[Part]) -> usize {
+    let widths = parts.iter().filter_map(|part| match part {
+        Part::Title(title) => {
+            Some(super::format::clip(title, MIN_TITLE_WIDTH).width() + "\"\"".len())
+        }
+        Part::Essential(text) => Some(text.width()),
+        Part::Kept(_) | Part::Reason(_) | Part::Optional(..) => None,
+    });
+    widths
+        .reduce(|sum, width| sum + "; ".len() + width)
+        .unwrap_or(0)
+}
+
+/// `parts` in at most `room` columns, or as many as [`essential_width`] says:
+/// the title cut first, down to [`READABLE_TITLE_WIDTH`], then where it runs
+/// left out, then reasons cut down to [`MIN_REASON_WIDTH`], then the project
+/// left out, then the title cut down to [`MIN_TITLE_WIDTH`], and what still
+/// does not fit cut.
 fn fitted(mut parts: Vec<Part>, room: usize) -> String {
-    let width = |text: &str| unicode_width::UnicodeWidthStr::width(text);
+    let room = room.max(essential_width(&parts));
     let over =
-        |parts: &[Part], title_width| width(&joined(parts, title_width)).saturating_sub(room);
+        |parts: &[Part], title_width| joined(parts, title_width).width().saturating_sub(room);
     let title = parts
         .iter()
         .find_map(|part| match part {
-            Part::Title(title) => Some(width(title).min(TITLE_WIDTH)),
+            Part::Title(title) => Some(title.width().min(TITLE_WIDTH)),
             _ => None,
         })
         .unwrap_or(0);
@@ -1953,18 +2044,37 @@ fn fitted(mut parts: Vec<Part>, room: usize) -> String {
     };
     // Facts give way before a title is cut below a readable width.
     let readable = title.min(READABLE_TITLE_WIDTH);
-    // A row's project gives way last, and only once its title is as short
-    // as it may be: across projects it says where the row is.
-    let give_way = |parts: &mut Vec<Part>, rank: Rank, title_width: usize| {
-        if over(parts, title_width) > 0 {
+    let give_way = |parts: &mut Vec<Part>, rank: Rank| {
+        if over(parts, readable) > 0 {
             parts.retain(|part| !matches!(part, Part::Optional(given, _) if *given == rank));
         }
     };
-    for rank in [Rank::Directory, Rank::View, Rank::Active] {
-        give_way(&mut parts, rank, readable);
+    give_way(&mut parts, Rank::Directory);
+    give_way(&mut parts, Rank::View);
+    // The longest reason first, column by column.
+    while over(&parts, readable) > 0
+        && let Some(reason) = parts
+            .iter_mut()
+            .filter_map(|part| match part {
+                Part::Reason(reason) if reason.width() > MIN_REASON_WIDTH => Some(reason),
+                _ => None,
+            })
+            .max_by_key(|reason| reason.width())
+    {
+        *reason = super::format::clip(reason, reason.width() - 1);
     }
-    give_way(&mut parts, Rank::Project, MIN_TITLE_WIDTH);
-    super::format::clip(&joined(&parts, title_width(&parts)), room)
+    // Across projects it says where the row is, so it gives way last.
+    give_way(&mut parts, Rank::Project);
+    let title_width = title_width(&parts);
+    let leading = parts
+        .iter()
+        .take_while(|part| matches!(part, Part::Title(_) | Part::Essential(_)))
+        .count();
+    let essential = joined(&parts[..leading], title_width);
+    if essential.width() >= room {
+        return essential;
+    }
+    super::format::clip(&joined(&parts, title_width), room)
 }
 
 /// The facts a row's context joins. `projects` says whether rows span projects,
@@ -1985,20 +2095,28 @@ fn context_parts(
         (Some(path) != checkout).then(|| super::format::location(path, root))
     };
     let mut context = Vec::new();
-    // First, so that not even the narrowest row cuts it: whoever messages the
-    // session learns the cost nowhere else beforehand.
+    if let Some(title) = entry.title.as_deref().filter(|title| !title.is_empty()) {
+        context.push(Part::Title(super::format::plain(title)));
+    }
+    if let Some(at) = row.active_at {
+        context.push(Part::Essential(format!(
+            "active {}",
+            super::format::relative_time(at, now)
+        )));
+    }
+    // Whoever messages the session learns the cost nowhere else beforehand.
     if let Some(tokens) = row.member.cold_context(now) {
-        context.push(Part::Kept(format!(
+        context.push(Part::Essential(format!(
             "cache cold ({} tokens)",
             token_count(tokens)
         )));
     }
     if let Some(limit) = row.limit {
-        context.push(Part::Kept(stopped_phrase(limit, now)));
+        context.push(Part::Reason(stopped_phrase(limit, now)));
     }
     if let Some(needs) = needs(row.member) {
         let summary = super::format::clip(&super::format::plain(needs), TITLE_WIDTH);
-        context.push(Part::Kept(needs_phrase(
+        context.push(Part::Reason(needs_phrase(
             &summary,
             asked_at_ms(row.member),
             now,
@@ -2007,7 +2125,14 @@ fn context_parts(
     if row.limit.is_none()
         && let Some(going) = left_going(row.member, now)
     {
-        context.push(Part::Kept(going));
+        context.push(Part::Reason(going));
+    }
+    // A limit already says what failed.
+    if let Some(failure) = row.failure.filter(|_| row.limit.is_none()) {
+        context.push(Part::Reason(format!(
+            "failed: {}",
+            super::format::plain(failure)
+        )));
     }
     if projects && let Some(project) = &entry.project_name {
         context.push(Part::Optional(
@@ -2017,9 +2142,6 @@ fn context_parts(
     }
     if let Some(directory) = entry.directory.as_deref().and_then(shown) {
         context.push(Part::Optional(Rank::Directory, directory));
-    }
-    if let Some(title) = entry.title.as_deref().filter(|title| !title.is_empty()) {
-        context.push(Part::Title(super::format::plain(title)));
     }
     if let Some(cagents::agent_execution::Placement::Worktree { path, .. }) = &entry.view_scope
         && entry.directory.as_ref() != Some(path)
@@ -2076,19 +2198,6 @@ fn context_parts(
         (Relation::Peer, _) => attention.map(|run| format!("agent {run}")),
     };
     context.extend(relation.map(Part::Kept));
-    if let Some(at) = row.active_at {
-        context.push(Part::Optional(
-            Rank::Active,
-            format!("active {}", super::format::relative_time(at, now)),
-        ));
-    }
-    // A limit already says what failed.
-    if let Some(failure) = row.failure.filter(|_| row.limit.is_none()) {
-        context.push(Part::Kept(format!(
-            "failed: {}",
-            super::format::plain(failure)
-        )));
-    }
     context
 }
 
