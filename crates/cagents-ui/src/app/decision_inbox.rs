@@ -692,10 +692,7 @@ impl Cagents {
         let mut unconfirmed = Vec::new();
         let mut unread = Vec::new();
         for &(card, summary) in &attention {
-            if summary.limited != 0
-                && (summary.unread != 0 || !self.card_goes_on_after_limit(card))
-                && claim(card)
-            {
+            if summary.limited > summary.usage_wait && claim(card) {
                 limited.push(card.id);
             }
         }
@@ -731,19 +728,6 @@ impl Cagents {
     /// The conversation the pane `card` shows.
     fn shown_in(&self, card: CardId) -> Option<TerminalId> {
         self.card_state(card).and_then(conversation)
-    }
-
-    /// Whether the daemon will continue `card`'s conversation by itself once
-    /// usage returns, so reading its limit leaves nothing for the person to do.
-    fn card_goes_on_after_limit(&self, card: &CardState) -> bool {
-        if matches!(
-            self.cards.get(&card.id),
-            Some(CardRuntime::Chat(runtime)) if runtime.goes_on_after_limit()
-        ) {
-            return true;
-        }
-        self.card_device(card.id) == crate::device::DeviceKey::Primary
-            && conversation(card).is_some_and(|session| self.daemon_continues_after_limit(session))
     }
 
     fn project_decision_entry(
@@ -2648,8 +2632,8 @@ mod tests {
         assert!(app.notices.is_empty());
 
         // A read daemon usage wait that continues by itself is skipped, so it
-        // does not sit ahead of unread chats for hours; once unread it is
-        // visited and clears when read.
+        // does not sit ahead of unread chats for hours. Its unread news is
+        // looked at as any other chat's, and clears when read.
         let (usage_wait, _, usage_wait_session) = add_live_chat(&mut app, "usage-wait");
         app.limit_waits_told(vec![LimitWaitView {
             chat: usage_wait_session,
@@ -2661,30 +2645,61 @@ mod tests {
         }]);
         let wait_attention = app.sidebar_state.card_attention(usage_wait);
         assert_eq!(wait_attention.unread, 0);
-        assert_eq!(wait_attention.limited, 1);
+        assert_eq!(
+            wait_attention.state(),
+            Some(crate::sidebar::AttentionState::UsageWait)
+        );
+        assert!(!wait_attention.needs_attention());
         assert_eq!(app.agents_to_look_at().limited, [limited]);
         assert_eq!(app.agents_to_look_at().stop_count(), 1);
 
-        // A read pane whose runtime says it goes on by itself is skipped too.
-        let (pane_wait, _, _) = add_live_chat(&mut app, "pane-wait");
+        // So is one whose provider still reports the limit.
+        let (pane_wait, _, pane_wait_session) = add_live_chat(&mut app, "pane-wait");
         app.sidebar_state.set_card_activity(
             pane_wait,
             crate::agent::Activity::new(Provider::Claude, ActivityState::Idle),
         );
         app.sidebar_state.set_card_limited(pane_wait, true);
-        if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&pane_wait) {
-            runtime.wait_for_usage_for_test(super::super::chat_ui::limit_wait::SaidOut::Own);
-        }
+        let wait_as = |app: &mut Cagents, state| {
+            app.limit_wait_told(
+                pane_wait_session,
+                Some(LimitWaitView {
+                    chat: pane_wait_session,
+                    state,
+                    until_ms: None,
+                    back: false,
+                    own: true,
+                    account: None,
+                }),
+            );
+        };
+        wait_as(&mut app, LimitWaitState::Waiting);
+        assert_eq!(app.agents_to_look_at().limited, [limited]);
+        // Turned off and on again while it waits, its mark follows.
+        wait_as(&mut app, LimitWaitState::Ended);
+        assert_eq!(app.agents_to_look_at().limited, [limited, pane_wait]);
+        assert!(
+            app.sidebar_state
+                .card_attention(pane_wait)
+                .needs_attention()
+        );
+        wait_as(&mut app, LimitWaitState::Waiting);
+        assert!(
+            !app.sidebar_state
+                .card_attention(pane_wait)
+                .needs_attention()
+        );
         assert_eq!(app.agents_to_look_at().limited, [limited]);
         assert_eq!(app.agents_to_look_at().stop_count(), 1);
 
         // An unread daemon-waiting chat is visited until read.
         app.sidebar_state.observe_card_update(usage_wait);
-        assert_eq!(app.agents_to_look_at().limited, [limited, usage_wait]);
+        assert_eq!(app.agents_to_look_at().limited, [limited]);
+        assert_eq!(app.agents_to_look_at().unread, [usage_wait]);
         drop(app.focus_workspace_card(idle));
         assert_eq!(walk(&mut app, Way::Next), limited);
         assert_eq!(walk(&mut app, Way::Next), usage_wait);
-        assert_eq!(app.agents_to_look_at().limited, [limited]);
+        assert_eq!(app.agents_to_look_at().stop_count(), 1);
 
         // A read chat whose limit wait ended or is unsure needs the person to
         // act, so it stays in the walk.

@@ -724,7 +724,10 @@ fn a_turn_cut_short_by_a_limit_only_stopped_while_the_chat_goes_on_by_itself() {
     drop(app.ask_limit_wait(target));
     let waiting = view(&app, target);
     answer(&mut app, target, Ok(vec![waiting.clone()]));
-    assert_eq!(says(&app), ("Stopped", "Out of usage".to_owned(), false));
+    assert_eq!(
+        says(&app),
+        ("Stopped", "Waiting for usage".to_owned(), false)
+    );
 
     drop(app.ask_limit_wait(target));
     let ended = LimitWaitView {
