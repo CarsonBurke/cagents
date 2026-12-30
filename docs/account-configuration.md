@@ -621,6 +621,15 @@ Provider references checked against the installed CLI versions:
 - [Claude prompt cache lifetimes](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself)
 - [Codex 0.157.1 keyring storage implementation](https://github.com/openai/codex/blob/rust-v0.157.1/codex-rs/login/src/auth/storage.rs)
 
+#### Own settings for a Codex account
+
+The **⋯** menu of a Codex account that cagents made has **Own settings**. Turning
+it on replaces the link with a copy of the shared file, so nothing changes until
+you edit one of them. Turning it off goes back to the shared file. cagents asks
+first if the account's own settings differ, because going back deletes them. It
+keeps the account's own settings where the shared file would send its work
+elsewhere, as described above.
+
 ## Variables cagents removes
 
 An added Claude or Codex account uses its home's stored login. Cagents removes

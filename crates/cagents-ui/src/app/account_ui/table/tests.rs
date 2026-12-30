@@ -1647,9 +1647,13 @@ pub(in crate::app) fn linked_home(app: &mut Cagents) -> (AccountId, tempfile::Te
     (Account::linked(Provider::Codex, key, home).id(), directory)
 }
 
-/// The menu of the account asked about forgetting, while one is.
+/// The menu of the account a question is asked about, while one is.
 pub(in crate::app) fn asking_menu(app: &Cagents) -> Option<Element<'_, Message>> {
-    let id = app.account_ui.table.confirm_remove.as_ref()?;
+    let table = &app.account_ui.table;
+    let id = table
+        .confirm_remove
+        .as_ref()
+        .or(table.confirm_shared.as_ref())?;
     Some(menu(app, app.account_ui.account(id)?, None, None))
 }
 
@@ -1752,9 +1756,12 @@ fn one_escape_in_an_account_menu_answers_only_the_innermost_thing() {
     let (account, _home) = linked_home(&mut app);
     drop(app.update(Message::AccountUi(Action::Menu(Some(account.clone())))));
     drop(app.update(Message::AccountUi(Action::Remove(account.clone()))));
-    assert!(app.account_forget_asked());
+    assert!(app.account_menu_asks().is_some());
     escape_through_the_menu(&mut app, &account, Some(forget_cancel_id(&account)));
-    assert!(!app.account_forget_asked(), "the question is withdrawn");
+    assert!(
+        app.account_menu_asks().is_none(),
+        "the question is withdrawn"
+    );
     assert_eq!(
         app.account_ui.table.menu.as_ref(),
         Some(&account),
@@ -3520,4 +3527,88 @@ fn usage_history_shows_by_default_until_hidden() {
 
     drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
     assert!(shows(&app, Provider::Claude));
+}
+
+/// A managed Codex account whose own settings differ from the shared ones,
+/// its menu open and the person having asked for the shared ones.
+pub(in crate::app) fn own_settings_kept(app: &mut Cagents) -> (AccountId, Task<Message>) {
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    app.account_ui.table.menu = Some(account.clone());
+    let task = app.update(Message::AccountUi(Action::OwnSettingsChanged {
+        id: account.clone(),
+        own: false,
+        result: Ok(Some(crate::account::home::OwnSettings {
+            own: true,
+            differs: true,
+        })),
+    }));
+    (account, task)
+}
+
+#[test]
+fn only_a_codex_account_that_cagents_made_has_its_own_settings_to_choose() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let codex = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    let claude = app.account_ui.add_managed_fixture(Provider::Claude, 72);
+    let (linked, _home) = linked_home(&mut app);
+    let offered =
+        |id: &AccountId| own_settings_key(&app.account_ui.account(id).unwrap().account).is_some();
+    assert!(offered(&codex));
+    assert!(!offered(&claude));
+    assert!(!offered(&linked));
+    assert!(!offered(&Account::system(Provider::Codex).id()));
+}
+
+#[test]
+fn an_answer_about_own_settings_after_the_menu_closed_asks_nothing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    let kept = crate::account::home::OwnSettings {
+        own: true,
+        differs: true,
+    };
+    drop(app.update(Message::AccountUi(Action::OwnSettingsRead {
+        id: account.clone(),
+        result: Ok(Some(kept)),
+    })));
+    drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+        id: account.clone(),
+        own: false,
+        result: Ok(Some(kept)),
+    })));
+    assert_eq!(app.account_ui.table.own_settings, None);
+    assert_eq!(app.account_ui.table.confirm_shared, None);
+
+    let (account, _) = own_settings_kept(&mut app);
+    assert_eq!(app.account_ui.table.confirm_shared, Some(account.clone()));
+    drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+        id: account,
+        own: false,
+        result: Ok(Some(crate::account::home::OwnSettings {
+            own: false,
+            differs: false,
+        })),
+    })));
+    assert_eq!(app.account_ui.table.confirm_shared, None, "answered");
+}
+
+#[test]
+fn a_device_that_cannot_say_whether_settings_are_its_own_is_not_offered_them() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    app.account_ui.table.menu = Some(account.clone());
+    let offered = |app: &Cagents| {
+        accessible(open_menu(app).unwrap(), iced::Size::new(400.0, 600.0))
+            .iter()
+            .any(|(name, _, _)| name == "Own settings")
+    };
+    assert!(
+        offered(&app),
+        "it has its place while the answer is on its way"
+    );
+    drop(app.update(Message::AccountUi(Action::OwnSettingsRead {
+        id: account.clone(),
+        result: Ok(None),
+    })));
+    assert!(!offered(&app));
 }
