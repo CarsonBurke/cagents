@@ -5160,6 +5160,7 @@ impl State {
                         .selected
                         .replace(*automation)
                         .filter(|before| before.id == id && before.enabled);
+                    self.show_read_first();
                     if matches!(pending, Pending::Show { .. }) && !self.is_returning() {
                         self.opened = Some(id);
                     }
@@ -5562,6 +5563,13 @@ impl State {
                 {
                     self.history_status = HistoryStatus::Unrequested;
                     self.changed = true;
+                    true
+                }
+                // Nor is a press that starts or stops it lost to another read.
+                Action::Enable(_) | Action::RunNow(_) | Action::Pause(_)
+                    if self.selected.is_some() && !pending.command() =>
+                {
+                    self.set_aside_read();
                     true
                 }
                 _ => false,

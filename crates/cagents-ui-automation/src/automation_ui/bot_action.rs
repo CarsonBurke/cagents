@@ -121,9 +121,11 @@ pub(super) fn answer_waiting(automation: &Automation) -> Option<Result<(), &'sta
 
 /// Why a bot's page opened where a press away from it was to start the bot: the
 /// person is to read it first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReadFirst {
     automation: Uuid,
+    /// What it did as the page said so, once the page shows it.
+    does: Option<String>,
     action: BotAction,
     /// It changed since they last turned it on.
     changed: bool,
@@ -131,11 +133,11 @@ pub(super) struct ReadFirst {
 
 impl ReadFirst {
     /// Whether it is still so of `shown`.
-    pub(super) fn of(self, shown: &Automation) -> bool {
+    pub(super) fn of(&self, shown: &Automation) -> bool {
         self.automation == shown.id && (self.action == BotAction::Run || !shown.enabled)
     }
 
-    pub(super) fn says(self) -> &'static str {
+    pub(super) fn says(&self) -> &'static str {
         match (self.changed, self.action) {
             (true, BotAction::Run) => {
                 "This bot changed since you last turned it on. Read it, then run it."
@@ -315,9 +317,32 @@ impl State {
     pub fn say_read_first(&mut self, id: Uuid, action: BotAction, changed: bool) {
         self.read_first = Some(ReadFirst {
             automation: id,
+            does: None,
             action,
             changed,
         });
+        self.show_read_first();
+    }
+
+    /// What the page shows beneath why it opened is what the person reads.
+    pub(super) fn show_read_first(&mut self) {
+        if let Some(read) = &mut self.read_first
+            && read.does.is_none()
+            && let Some(shown) = &self.selected
+            && shown.id == read.automation
+        {
+            read.does = Some(shown.what_it_does());
+        }
+    }
+
+    /// What the automation `id` did as its page last had the person read it,
+    /// or else as they last agreed to it here. Another press agrees to that.
+    pub fn read_or_agreed(&self, id: Uuid) -> Option<&str> {
+        self.read_first
+            .as_ref()
+            .filter(|read| read.automation == id)
+            .and_then(|read| read.does.as_deref())
+            .or_else(|| self.agreed_to(id))
     }
 
     /// What the automation `id` did as the person last agreed to it here.
@@ -339,17 +364,13 @@ impl State {
     /// the person agreed to is read again first, until its page has said so.
     pub(super) fn act_on(&mut self, id: Uuid, revision: u64, action: BotAction) -> Option<Effect> {
         let starts = matches!(action, BotAction::Run | BotAction::Enable);
-        let agreed = self.agreed_to(id);
+        let agreed = self.read_or_agreed(id);
         let open = self
             .selected
             .as_ref()
             .filter(|open| open.id == id)
             .filter(|open| {
-                !starts
-                    || open.enabled
-                    || agreed.is_none()
-                    || does_as_agreed(open, agreed)
-                    || self.read_first.is_some_and(|read| read.of(open))
+                !starts || open.enabled || agreed.is_none() || does_as_agreed(open, agreed)
             })
             .filter(|_| self.draft.is_none() && self.run.is_none() && !self.selected_unconfirmed());
         let Some(open) = open else {

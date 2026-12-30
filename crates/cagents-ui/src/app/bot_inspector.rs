@@ -436,7 +436,7 @@ impl Cagents {
         self.bot_inspector.errors.remove(&id);
         self.bot_inspector.turning.insert(id, true);
         let context = transport::Context::capture();
-        let agreed = self.automation_ui.agreed_to(id).map(str::to_owned);
+        let agreed = self.automation_ui.read_or_agreed(id).map(str::to_owned);
         iced::Task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 enable_agreed(
@@ -1592,6 +1592,48 @@ mod tests {
             assert_eq!(matches!(on, Ok(Started::Done(_))), turns_on);
             assert_eq!(commands, if turns_on { vec![Some(7)] } else { vec![] });
         }
+    }
+
+    /// Once its page has said that it changed, its switch elsewhere turns it on
+    /// as it is there, but not as it was changed since.
+    #[test]
+    fn a_switch_turns_on_what_the_page_had_the_person_read() {
+        use crate::automation_ui::test_support;
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let mut changed = test_support::automation();
+        changed.enabled = false;
+        let does = |prompt: &str| {
+            let mut other = changed.clone();
+            other.definition.prompt = prompt.into();
+            other
+        };
+        app.automation_ui.agree_to(&does("What it did before"));
+        let again = does("What it does since");
+        let press = |app: &Cagents, now: &Automation| {
+            enable_agreed(
+                |request| match request {
+                    Request::Show { .. } | Request::SetEnabled { .. } => {
+                        Ok(Response::Automation(Box::new(now.clone())))
+                    }
+                    Request::Audit { .. } => Err("The record can't be read".into()),
+                    other => panic!("{other:?}"),
+                },
+                now.id,
+                now.revision,
+                app.automation_ui.read_or_agreed(now.id),
+            )
+        };
+        let first = Ok(Started::ReadFirst { changed: false });
+        assert_eq!(press(&app, &changed), first);
+        drop(app.handle_bot_inspector(Action::ReviewBeforeEnabling {
+            id: changed.id,
+            changed: true,
+        }));
+        assert_eq!(press(&app, &changed), first, "its page isn't there yet");
+        let shown = test_support::shown(&app.automation_ui, changed.id);
+        app.automation_ui.update(shown);
+        assert!(matches!(press(&app, &changed), Ok(Started::Done(_))));
+        assert_eq!(press(&app, &again), first);
     }
 
     /// It says what starts the bot, where, and what went wrong; while it is

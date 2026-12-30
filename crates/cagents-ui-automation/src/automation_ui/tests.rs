@@ -10610,6 +10610,19 @@ fn a_row_checks_the_folder_even_when_its_page_is_open() {
         assert!(!starts(next.as_ref()));
         assert_eq!(state.take_focus(), action.button_id());
         assert_eq!(said(&state, "This bot changed since you last"), 1);
+        // Changed again, it isn't what the page spoke of.
+        let mut again = other.clone();
+        again.revision += 1;
+        again.definition.prompt = "Do yet something else".into();
+        let before = std::mem::replace(&mut state.selected, Some(again.clone()));
+        let read = sent(state.update(Action::Bot {
+            id: bot.id,
+            revision: again.revision,
+            action,
+        }));
+        assert_eq!(read, Some(Request::Show { id: bot.id }));
+        state.selected = before;
+        state.say_read_first(bot.id, action, true);
         assert!(starts(sent(state.update(press)).as_ref()), "{action:?}");
     }
 
@@ -10633,6 +10646,15 @@ fn a_row_can_start_its_bot_while_the_open_page_is_loading() {
     for (pending, unconfirmed) in [
         (Pending::History { append: false }, None),
         (Pending::Reload, Some(bot.id)),
+        (Pending::Reload, None),
+        (Pending::History { append: true }, None),
+        (
+            Pending::Lifecycle {
+                id: bot.id,
+                append: false,
+            },
+            None,
+        ),
     ] {
         for action in [BotAction::Enable, BotAction::Run] {
             let mut state = State {

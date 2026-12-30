@@ -448,6 +448,7 @@ impl State {
         let mut said: Vec<Element<'_, Action>> = Vec::with_capacity(6);
         said.extend(
             self.read_first
+                .as_ref()
                 .filter(|asks| asks.of(selected))
                 .map(|asks| crate::design::body(asks.says()).into()),
         );
