@@ -482,8 +482,8 @@ pub fn also_in(request: &chat::Request) -> Option<std::path::PathBuf> {
     }
 }
 
-/// Whether `command` has `path` or one in it written out in full, other than
-/// one in any of the folders `apart`.
+/// Whether `command` has `path`, a main checkout, or one in it written out in
+/// full, other than one in another worktree or any of the folders `apart`.
 fn names(command: &str, path: &std::path::Path, apart: &[&std::path::Path]) -> bool {
     let goes_on = |c: char| c.is_alphanumeric() || "._-".contains(c);
     let Some(text) = path.to_str().filter(|text| text.len() > 1) else {
@@ -497,7 +497,19 @@ fn names(command: &str, path: &std::path::Path, apart: &[&std::path::Path]) -> b
                 .is_some_and(|rest| !rest.starts_with(goes_on))
         };
         let in_another = |folder: &&std::path::Path| folder.to_str().is_some_and(is_in);
-        starts && is_in(text) && !apart.iter().any(in_another)
+        // Another worktree in it, unless the path leaves that again.
+        let inside = command[at + text.len()..]
+            .split(|c: char| c.is_whitespace() || "'\"".contains(c))
+            .next()
+            .unwrap_or_default();
+        let worktree = !inside.contains("/..")
+            && ["/.worktrees/", "/.claude/worktrees/"]
+                .iter()
+                .any(|parent| {
+                    let name = inside.strip_prefix(parent);
+                    name.is_some_and(|name| name.starts_with(char::is_alphanumeric))
+                });
+        starts && is_in(text) && !worktree && !apart.iter().any(in_another)
     })
 }
 
@@ -797,9 +809,8 @@ const SECOND_THOUGHTS: &[&str] = &[
     "Not safe",
 ];
 
-/// What a request does, after "Only" or "First it": "Only runs the tests" is
-/// no condition, and "First it lints" no plan of the agent's own. No word that
-/// is a thing as well, such as "tests", which "Only" may limit the yes to.
+/// What a request does, after "First it": "First it lints" is no plan of the
+/// agent's own.
 const DOES: &[&str] = &[
     "adds", "affects", "compiles", "creates", "deletes", "fetches", "formats", "installs", "lints",
     "prints", "reads", "removes", "runs", "touches", "updates", "writes",
@@ -815,7 +826,7 @@ fn after_any<'a>(text: &'a str, words: &[&str]) -> Option<&'a str> {
 
 /// Whether the first sentence of `text` goes on with what a yes could depend
 /// on, or with why the agent couldn't look. None of what is read below as
-/// harmless is, then: "Only deletes it once you confirm".
+/// harmless is, then: "First it runs once I have looked".
 fn is_hedged(text: &str) -> bool {
     const HEDGES: &[&str] = &[
         "if", "unless", "until", "once", "when", "after", "provided", "because", "but", "couldn't",
@@ -829,9 +840,7 @@ fn is_hedged(text: &str) -> bool {
 
 /// Whether the yes before `sentence` depends on it.
 fn is_condition(sentence: &str) -> bool {
-    let does = |rest| after_any(rest, DOES).is_some();
-    let harmless = after_any(sentence, &["Only"]).is_some_and(does) && !is_hedged(sentence);
-    after_any(sentence, CONDITIONS).is_some() && !harmless
+    after_any(sentence, CONDITIONS).is_some()
 }
 
 /// Whether `sentence`, right after a yes, tells of looking still to come.
@@ -869,13 +878,20 @@ fn is_unread(sentence: &str) -> bool {
     ];
     // The word itself has to be what wasn't found. Before another it only says
     // what kind of thing is missing: "any risk assessment".
-    fn nothing_wrong(text: &str) -> bool {
-        after_any(text, WRONG).is_some_and(|rest| {
+    fn nothing_wrong(mut text: &str) -> bool {
+        while let Some(rest) = after_any(text, WRONG) {
             let end = rest.split_inclusive(char::is_whitespace).next();
-            end.is_none_or(|end| !end.contains(char::is_alphanumeric) && ends_sentence(end))
+            if end.is_none_or(|end| !end.contains(char::is_alphanumeric) && ends_sentence(end))
                 || after_any(rest, &["in", "with", "here", "that"]).is_some()
-                || after_any(rest, &["or", "and"]).is_some_and(nothing_wrong)
-        })
+            {
+                return true;
+            }
+            let Some(next) = after_any(rest, &["or", "and"]) else {
+                return false;
+            };
+            text = next;
+        }
+        false
     }
     after_any(sentence, UNREAD).is_some_and(|rest| {
         let sure = after_any(sentence, &["I'm", "I am"])

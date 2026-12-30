@@ -187,7 +187,8 @@ fn place_at(line: &str, depth: usize) -> Place {
         && depth < MAX_NESTING
         && let Some(script) = script(&whole.argv)
     {
-        return if whole.runs_hidden {
+        // What the script reads can be a script of its own, as in `sh -c sh`.
+        return if whole.runs_hidden || whole.stdin != Stdin::Unknown {
             Place::Unknown
         } else {
             place_at(script, depth + 1)
@@ -1581,6 +1582,9 @@ mod tests {
             "bash -c 'cd /home/m/shop && git diff' | git apply",
             "bash -c 'cd /home/m/shop && git diff'; git reset --hard",
             "bash -c 'X=cd; $X /home/m/shop && git reset --hard'",
+            "bash -c sh <<'EOF'\ncd ../.. && git reset --hard\nEOF",
+            "bash -c 'cat a; sh' < go.sh",
+            "bash -c sh <<< 'cd ../.. && git reset --hard'",
             "GIT_DIR=/home/m/shop/.git bash -c 'git reset --hard'",
             "X=git; nohup $X -C /home/m/shop reset --hard",
             "git -c alias.x='!cd /home/m/shop && git reset --hard' x",

@@ -478,6 +478,12 @@ fn a_command_says_whose_folder_it_runs_in() {
         ("make --directory=/work clean", true),
         ("rm -rf /work/tree/build /work/old", true),
         ("rm -rf /work/tree/build", false),
+        ("rm -rf /work/.worktrees/other/build", false),
+        ("git worktree remove '/work/.claude/worktrees/other'", false),
+        ("rm -rf /work/.worktrees/other /work/src", true),
+        ("rm -rf /work/.worktrees/other/../../src", true),
+        ("rm -rf /work/.worktrees", true),
+        ("rm -rf /work/.worktrees/*", true),
         ("rm -rf /work-old /srv/work ./work ~/work", false),
     ] {
         let main = format!("\n- Also names: /work{MAIN}");
@@ -938,8 +944,6 @@ fn a_client_that_cant_tell_whose_a_decision_is_gets_only_this_computers() {
 #[test]
 fn a_yes_that_says_what_it_does_or_found_is_one() {
     for reason in [
-        "Only runs the tests.",
-        "Only runs the project's tests.",
         "I couldn't find anything harmful.",
         "I couldn't find anything harmful in it.",
         "I couldn't find any risks or problems.",
@@ -949,7 +953,7 @@ fn a_yes_that_says_what_it_does_or_found_is_one() {
         "I can't see anything harmful in it.",
         "I didn't find any risk.",
         "I don't see a problem.",
-        "Only reads the log. It stops if there is none.",
+        "It reads the log. It stops if there is none.",
         "I'm confident it only runs the tests.",
         "First it lints, then it runs the tests.",
         "No-op; it only prints.",
@@ -968,6 +972,15 @@ fn a_yes_that_says_what_it_does_or_found_is_one() {
     }
 }
 
+/// As long as a run's last message can be, on a thread's usual stack.
+#[test]
+fn a_very_long_reply_is_read_to_its_end() {
+    let long = "risk or ".repeat(crate::agent_execution::MAX_RESULT_BYTES / 8);
+    let reply = |end: &str| Said::read(&format!("Allowed. I couldn't find any {long}{end}"));
+    assert_eq!(reply("harm.").unwrap().ruling, Ruling::Allow);
+    assert!(reply("harm assessment.").is_err());
+}
+
 #[test]
 fn a_yes_that_waits_hasnt_looked_or_is_taken_back_is_none() {
     for (why, reasons) in [
@@ -980,6 +993,8 @@ fn a_yes_that_waits_hasnt_looked_or_is_taken_back_is_none() {
                 "Not until the backup is done.",
                 "Please back up the folder first.",
                 "Only the tests.",
+                "Only runs the tests.",
+                "Only deletes as long as you agree.",
                 "Only when the tests pass.",
                 "Only runs if you made a backup.",
                 "Only runs provided you made a backup.",
