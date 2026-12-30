@@ -9,7 +9,7 @@ pub fn shared_entries(provider: Provider) -> &'static [&'static str] {
         Provider::Claude => &[
             "CLAUDE.md",
             "rules",
-            "skills",
+            SKILLS,
             "agents",
             "commands",
             "output-styles",
@@ -18,7 +18,7 @@ pub fn shared_entries(provider: Provider) -> &'static [&'static str] {
             "AGENTS.md",
             "AGENTS.override.md",
             CODEX_CONFIG,
-            CODEX_SKILLS,
+            SKILLS,
             "agents",
             "prompts",
             "rules",
@@ -26,7 +26,7 @@ pub fn shared_entries(provider: Provider) -> &'static [&'static str] {
         Provider::Antigravity => &[
             "GEMINI.md",
             "AGENTS.md",
-            "skills",
+            SKILLS,
             "config/GEMINI.md",
             "config/AGENTS.md",
             "config/rules",
@@ -39,13 +39,13 @@ pub fn shared_entries(provider: Provider) -> &'static [&'static str] {
 }
 
 const CODEX_CONFIG: &str = "config.toml";
-const CODEX_SKILLS: &str = "skills";
+const SKILLS: &str = "skills";
 /// Where Antigravity is told of skill folders outside its configuration.
 const ANTIGRAVITY_SKILL_LIST: &str = "config/skills.json";
 
 /// Adds to the managed home `key` what it lacks of the reader's own files in
 /// `system_home`, which may have been written after the account was made.
-/// Also removes dead links to individual shared skills. Returns whether the
+/// Also removes dead links to shared skills and skill folders. Returns whether the
 /// home passed the ownership and path checks for sharing.
 ///
 /// Codex's `config.toml` is left out: an account without one may have been
@@ -95,8 +95,8 @@ pub(super) fn link_shared(
     match provider {
         Provider::Codex => report(
             home,
-            CODEX_SKILLS,
-            link_each_skill(&system_home.join(CODEX_SKILLS), home, CODEX_SKILLS),
+            SKILLS,
+            link_each_skill(&system_home.join(SKILLS), home, |_| Ok(false)),
         ),
         Provider::Antigravity => report(
             home,
@@ -133,6 +133,12 @@ fn link(source: &Path, home: &Path, name: &str) -> io::Result<()> {
     // Codex's configuration is linked only when an account is made, so one
     // whose target is absent just then, as in dotfiles, is linked all the same.
     let shareable = is_shareable(source, home) || (name == CODEX_CONFIG && exists(source));
+    // All three providers can share a whole skills folder here. The
+    // nested Antigravity config/skills is handled at launch, with its
+    // own check that config is a real directory.
+    if !shareable && name == SKILLS {
+        return remove_dead_link(&destination, source);
+    }
     if !shareable || exists(&destination) || !own_parent(home, name)? {
         return Ok(());
     }
@@ -160,14 +166,19 @@ fn own_parent(home: &Path, name: &str) -> io::Result<bool> {
     }
 }
 
+/// Only the exact target we write counts, including its spelling.
+fn links_to(link: &Path, source: &Path) -> bool {
+    fs::read_link(link).is_ok_and(|target| target.as_os_str() == source.as_os_str())
+}
+
 /// Removes `link` if it is the one an account gets to `source`, and there is
 /// nothing there any more. The next repair after `source` is back makes it
 /// again.
 pub(crate) fn remove_dead_link(link: &Path, source: &Path) -> io::Result<()> {
     let absent = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
-    if !fs::read_link(link).is_ok_and(|target| target == source)
-        || !fs::metadata(link).is_err_and(|error| absent(&error))
-    {
+    // Check the link itself last, after looking up the possibly distant
+    // source, to narrow the window for a replacement by the user.
+    if !fs::metadata(source).is_err_and(|error| absent(&error)) || !links_to(link, source) {
         return Ok(());
     }
     match fs::remove_file(link) {
@@ -176,8 +187,8 @@ pub(crate) fn remove_dead_link(link: &Path, source: &Path) -> io::Result<()> {
     }
 }
 
-/// Links each skill in `source` into `home`'s own skills folder `name`, where
-/// that holds nothing but such links and hidden entries.
+/// Links each skill in `source` into `home`'s own skills folder, where
+/// that holds only such links, hidden entries and recognized bundles.
 ///
 /// Codex makes that folder itself, before the reader has any skills, for the
 /// ones it brings in `.system`, and Finder leaves a `.DS_Store` in a folder it
@@ -185,8 +196,12 @@ pub(crate) fn remove_dead_link(link: &Path, source: &Path) -> io::Result<()> {
 /// theirs one by one. One with anything else in it is the account's own.
 ///
 /// A link to a skill that has since been removed or renamed goes again.
-pub(crate) fn link_each_skill(source: &Path, home: &Path, name: &str) -> io::Result<()> {
-    let destination = home.join(name);
+pub(crate) fn link_each_skill(
+    source: &Path,
+    home: &Path,
+    bundled: impl Fn(&Path) -> io::Result<bool>,
+) -> io::Result<()> {
+    let destination = home.join(SKILLS);
     if !fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.is_dir()) {
         return Ok(());
     }
@@ -198,10 +213,12 @@ pub(crate) fn link_each_skill(source: &Path, home: &Path, name: &str) -> io::Res
             continue;
         }
         let skill = source.join(entry.file_name());
-        if fs::read_link(entry.path()).ok().as_ref() != Some(&skill) {
+        let path = entry.path();
+        if links_to(&path, &skill) {
+            links.push((path, skill));
+        } else if !bundled(&path)? {
             return Ok(());
         }
-        links.push((entry.path(), skill));
     }
     for (link, skill) in links {
         remove_dead_link(&link, &skill)?;
@@ -212,7 +229,7 @@ pub(crate) fn link_each_skill(source: &Path, home: &Path, name: &str) -> io::Res
     for entry in fs::read_dir(source)? {
         let skill = entry?.file_name();
         if let Some(skill) = skill.to_str().filter(|_| !hidden(&skill)) {
-            link(&source.join(skill), home, &format!("{name}/{skill}"))?;
+            link(&source.join(skill), home, &format!("{SKILLS}/{skill}"))?;
         }
     }
     Ok(())
@@ -450,6 +467,38 @@ mod tests {
         write(&system.join("config.toml"), "model = \"later\"\n");
         share_missing(&homes, Provider::Codex, key, &system);
         assert!(!exists(&home.join("config.toml")));
+    }
+
+    #[test]
+    fn a_shared_skills_folder_goes_and_comes_back_with_the_readers() {
+        for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+            let directory = tempfile::tempdir().unwrap();
+            let system = directory.path().join("system");
+            let skills = system.join("skills");
+            let away = system.join("away");
+            write(&skills.join("solve/SKILL.md"), "solve");
+            let homes = Homes::at(directory.path().join("accounts"));
+            let (key, home) = homes.create(provider, Some(&system)).unwrap();
+            let link = home.join("skills");
+            let repair = || share_missing(&homes, provider, key, &system);
+            assert_eq!(fs::read_link(&link).unwrap(), skills);
+            fs::rename(&skills, &away).unwrap();
+            for _ in 0..2 {
+                repair();
+                assert!(!exists(&link), "{provider:?}");
+            }
+            fs::rename(&away, &skills).unwrap();
+            repair();
+            assert_eq!(fs::read_link(&link).unwrap(), skills);
+            // Even a dead link to the same place spelled differently is
+            // the account's own.
+            fs::remove_file(&link).unwrap();
+            let own = system.join("./skills");
+            symlink(&own, &link).unwrap();
+            fs::rename(&skills, &away).unwrap();
+            repair();
+            assert_eq!(fs::read_link(&link).unwrap().as_os_str(), own.as_os_str());
+        }
     }
 
     #[test]

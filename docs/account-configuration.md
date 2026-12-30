@@ -793,15 +793,20 @@ so something you write later reaches older accounts too. That includes Claude's
 `agents` and Codex's `rules`, which decide what commands may run. A chat that is
 already running gets it when it next starts.
 
-Cagents never replaces a file or folder an account has of its own: to give one
-account different instructions, replace the link in its home with your own file, or
-with an empty file or folder to have none. A link you only delete comes back, and
-an empty `skills` folder is filled again; one skill of the account's own in it
-keeps yours out. To share yours again, remove what you put there. An account with a
-skill of its own in its skills folder doesn't get those of the same folder in the
-first account; for Antigravity that is `config/skills`, and the other skill folders
-still reach it. Accounts on another computer use the files on that computer, and a
-home you linked yourself is left as it is.
+To give one account different instructions, replace the link in its home with
+your own file, or an empty file for no instructions. Delete that file to share
+the first account's again. A link you only delete comes back.
+
+An empty `skills` folder fills up again. To keep a different set of skills in an
+account, give it a folder with a skill of its own. Cagents then leaves the other
+links in that folder alone, so remove any you don't want. For Antigravity this
+applies to `config/skills`. Skills in the other folders still reach it.
+
+When a shared skill or folder goes away, cagents removes its broken link. If
+that leaves Claude or Antigravity without the cagents skill, the next launch
+installs a copy. Sharing resumes when the folder returns. Accounts on another
+computer use the files on that computer. A home you linked yourself is left as
+it is.
 
 Antigravity's hooks, plugins, MCP servers, settings and permissions stay separate
 in each account, because they can run commands, hold secrets or allow more. So do
