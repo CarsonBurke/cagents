@@ -1784,7 +1784,8 @@ fn a_transcript_check_gives_up_on_a_device_that_never_answers() {
         result: Err(silent),
     }));
     let props = app.terminal_diagnostics_props(card);
-    assert!(props.unanswered && !props.unreachable && !props.probe_pending);
+    assert!(props.unanswered);
+    assert!(!app.terminal_failure.probes[&card].checking());
     assert!(props.transcript.is_some(), "the folder can still be opened");
 
     // Asking again on its own doesn't take the button away.
@@ -1792,12 +1793,13 @@ fn a_transcript_check_gives_up_on_a_device_that_never_answers() {
     drop(app.terminal_transcript_probes());
     assert!(app.terminal_failure.probes[&card].pending);
     let props = app.terminal_diagnostics_props(card);
-    assert!(props.unanswered && !props.probe_pending);
+    assert!(props.unanswered);
+    assert!(!app.terminal_failure.probes[&card].checking());
     let try_again = props.transcript.expect("the folder can still be opened");
 
     // Pressed, it asks again, and says the same where the person looks.
     drop(app.update_terminal_failure(Action::Reveal(Box::new(try_again))));
-    assert!(app.terminal_diagnostics_props(card).probe_pending);
+    assert!(app.terminal_failure.probes[&card].checking());
     let operation = app.terminal_failure.probes[&card].operation;
     drop(app.update_terminal_failure(Action::Prepared {
         card,

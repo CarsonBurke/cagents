@@ -1019,9 +1019,6 @@ fn fresh_transcript(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TerminalDiagnosticsProps {
     pub(super) diagnostic: Option<DiagnosticIntent>,
-    pub(super) no_transcript: bool,
-    pub(super) probe_pending: bool,
-    pub(super) unreachable: bool,
     pub(super) unanswered: bool,
     pub(super) transcript: Option<TranscriptIntent>,
 }
@@ -1030,46 +1027,55 @@ pub(super) struct TerminalDiagnosticsProps {
 /// whether it has the transcript.
 const TRY_UNANSWERED: &str = "No answer in time. Try again";
 
-/// What stands in the transcript folder's place while its device is away.
-fn unreachable_device() -> String {
-    let name = crate::device::selected().map_or("the device", |device| device.name.as_str());
-    format!("Can't reach {name}")
+/// Opens the folder of `card`'s transcript. A pane without one to open draws
+/// no button for it.
+fn transcript_folder(
+    card: CardId,
+    intent: Option<Box<TranscriptIntent>>,
+    unanswered: bool,
+    message: impl FnOnce(Box<TranscriptIntent>) -> Message,
+) -> Option<Element<'static, Message>> {
+    let intent = intent?;
+    let label = if unanswered {
+        TRY_UNANSWERED
+    } else {
+        "Open transcript folder"
+    };
+    Some(crate::ui_controls::owned(
+        intent.clone(),
+        crate::ui_controls::icon_button(Icon::Folder, label)
+            .id(card_control_id(card, "failure.folder"))
+            .on_press(message(intent)),
+    ))
 }
 
+/// What a pane offers about how its terminal ended, as the end of its row of
+/// actions. The folder comes first: the row is held at its other end, so
+/// finding a transcript moves nothing.
 pub(super) fn terminal_diagnostic_controls_view(
     card: CardId,
     props: &TerminalDiagnosticsProps,
 ) -> Element<'static, Message> {
     let intent = props.diagnostic.clone().map(Box::new);
-    let copy = crate::ui_controls::button::secondary("Copy details")
+    let copy = crate::ui_controls::icon_button(Icon::Copy, "Copy details")
         .id(card_control_id(card, "failure.copy"))
         .on_press_maybe(
             intent
                 .clone()
                 .map(|intent| Message::TerminalFailure(Action::Copy(intent))),
         );
-    let transcript = props.transcript.clone().map(Box::new);
-    let available = transcript.is_some();
-    let folder = crate::ui_controls::button::secondary("Open transcript folder")
-        .instead("No transcript created", props.no_transcript)
-        .instead("Checking transcript…", props.probe_pending)
-        .instead(unreachable_device(), props.unreachable && !available)
-        .instead(TRY_UNANSWERED, props.unanswered)
-        .instead("Transcript unavailable", !available)
-        .id(card_control_id(card, "failure.folder"));
-    let transcript_control = crate::ui_controls::owned(
-        transcript.clone(),
-        folder.on_press_maybe(
-            transcript.map(|intent| Message::TerminalFailure(Action::Reveal(intent))),
-        ),
+    let folder = transcript_folder(
+        card,
+        props.transcript.clone().map(Box::new),
+        props.unanswered,
+        |intent| Message::TerminalFailure(Action::Reveal(intent)),
     );
-    widget::row::with_children(vec![
-        crate::ui_controls::owned(intent, copy),
-        transcript_control,
-    ])
-    .spacing(space::S)
-    .wrap()
-    .into()
+    widget::row::with_capacity(2)
+        .push_maybe(folder)
+        .push(crate::ui_controls::owned(intent, copy))
+        .spacing(space::XXS)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 impl Cagents {
@@ -1395,30 +1401,14 @@ impl Cagents {
         .into()
     }
     pub(super) fn terminal_diagnostics_props(&self, card: CardId) -> TerminalDiagnosticsProps {
-        let no_transcript = self.terminal_creation_without_transcript(card);
-        let probe_pending = self
-            .terminal_failure
-            .probes
-            .get(&card)
-            .is_some_and(Probe::checking);
-        let transcript = (!no_transcript)
-            .then(|| self.transcript_intent(card))
-            .flatten();
         TerminalDiagnosticsProps {
             diagnostic: self.diagnostic_intent(card),
-            no_transcript,
-            probe_pending,
-            unreachable: self
-                .terminal_failure
-                .probes
-                .get(&card)
-                .is_some_and(|probe| probe.unreachable),
             unanswered: self
                 .terminal_failure
                 .probes
                 .get(&card)
                 .is_some_and(|probe| probe.unanswered),
-            transcript,
+            transcript: self.located_transcript(card),
         }
     }
 
@@ -1456,29 +1446,27 @@ impl Cagents {
         terminal_diagnostic_controls_view(card, &self.terminal_diagnostics_props(card))
     }
 
+    /// The transcript `card` can open, unless its terminal never ran.
+    fn located_transcript(&self, card: CardId) -> Option<TranscriptIntent> {
+        (!self.terminal_creation_without_transcript(card))
+            .then(|| self.transcript_intent(card))
+            .flatten()
+    }
+
     pub(super) fn terminal_transcript_control(
         &self,
         card: CardId,
         message: impl FnOnce(Box<TranscriptIntent>) -> Message,
-    ) -> Element<'static, Message> {
-        let probe = self.terminal_failure.probes.get(&card);
-        let no_transcript = self.terminal_creation_without_transcript(card);
-        let intent = (!no_transcript)
-            .then(|| self.transcript_intent(card))
-            .flatten()
-            .map(Box::new);
-        let available = intent.is_some();
-        let folder = crate::ui_controls::button::secondary("Open transcript folder")
-            .instead("No transcript created", no_transcript)
-            .instead("Checking transcript…", probe.is_some_and(Probe::checking))
-            .instead(
-                unreachable_device(),
-                !available && probe.is_some_and(|probe| probe.unreachable),
-            )
-            .instead(TRY_UNANSWERED, probe.is_some_and(|probe| probe.unanswered))
-            .instead("Transcript unavailable", !available)
-            .id(card_control_id(card, "failure.folder"));
-        crate::ui_controls::owned(intent.clone(), folder.on_press_maybe(intent.map(message)))
+    ) -> Option<Element<'static, Message>> {
+        transcript_folder(
+            card,
+            self.located_transcript(card).map(Box::new),
+            self.terminal_failure
+                .probes
+                .get(&card)
+                .is_some_and(|probe| probe.unanswered),
+            message,
+        )
     }
 
     pub(super) fn terminal_runtime_claims(&self, terminal: TerminalId) -> bool {
@@ -1597,7 +1585,6 @@ impl Cagents {
         ];
         // Copy details leaves the reason out, so Tab stops on it.
         rows.extend(reason.map(|reason| wrapped(format!("Why it disconnected: {reason}"), true)));
-        rows.push(self.terminal_diagnostic_controls(card));
         let takes_press = self.close_control_enabled(card);
         rows.push(
             widget::row::with_children(vec![
@@ -1614,17 +1601,18 @@ impl Cagents {
                     .id(card_control_id(card, "failed.close"))
                     .on_press_maybe(takes_press.then_some(Message::CloseCard(card)))
                     .into(),
+                iced::widget::Space::new().width(Length::Fill).into(),
+                self.terminal_diagnostic_controls(card),
             ])
             .spacing(space::S)
+            .align_y(Alignment::Center)
             .into(),
         );
         Some(
-            widget::container(
-                widget::container(widget::column::with_children(rows).spacing(space::L))
-                    .class(cosmic::theme::Container::Secondary)
-                    .max_width(520)
-                    .padding(space::XL),
-            )
+            widget::container(super::notices::pane_card(
+                widget::column::with_children(rows).spacing(space::L),
+                super::notices::FAILED_SURFACE_MAX_WIDTH,
+            ))
             .center(Length::Fill)
             .into(),
         )

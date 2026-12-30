@@ -1211,19 +1211,18 @@ impl Cagents {
                 )
                 .into(),
         ]);
-        let diagnostics = widget::flex_row(vec![
-            crate::ui_controls::owned(
+        let diagnostics = widget::row::with_capacity(2)
+            .push(crate::ui_controls::owned(
                 (card, entry.request),
-                crate::ui_controls::button::secondary("Copy details")
+                crate::ui_controls::icon_button(Icon::Copy, "Copy details")
                     .id(control_id("copy"))
                     .name("Copy saved terminal details")
                     .on_press(action(Command::CopyDetails)),
-            ),
-            self.terminal_transcript_control(card, |intent| {
+            ))
+            .push_maybe(self.terminal_transcript_control(card, |intent| {
                 Message::SavedTerminal(Action::Reveal(intent))
-            }),
-        ])
-        .spacing(space::S as u16);
+            }))
+            .spacing(space::XXS);
         let directory_notice = match entry.directory {
             Directory::Missing => {
                 "The saved directory is missing. Restore it before restarting, or choose another folder for a separate terminal."
