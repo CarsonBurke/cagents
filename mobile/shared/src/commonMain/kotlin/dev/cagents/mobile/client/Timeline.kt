@@ -10,6 +10,7 @@ import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.NEWER_ITEMS
 import dev.cagents.mobile.protocol.Role
+import dev.cagents.mobile.protocol.STARTED_BY
 import dev.cagents.mobile.protocol.StepTally
 import dev.cagents.mobile.protocol.Subagent
 import dev.cagents.mobile.protocol.ToolStatus
@@ -344,6 +345,38 @@ private val TimelineRow.endedAt: Long?
  * before. Someone reading further up keeps their place.
  */
 fun ConversationState.leavesBehind(leftOut: Boolean, following: Boolean) = hasLater && !leftOut && following
+
+/**
+ * The chat's first message, once it is held. Null as well where the
+ * provider's own words come first: it may have left earlier messages out,
+ * and says so there. As `first_message` in chat_ui/beginning.rs.
+ */
+val Conversation.firstMessage: Item?
+    get() = items.firstOrNull()?.takeIf { loaded && !state.hasEarlier && !state.loadingEarlier && it.asks }
+
+/** Whether [this] is something asked of the agent, by the person or another chat. */
+private val Item.asks: Boolean
+    get() = role == Role.User && body !is ItemBody.Delivery || (body as? ItemBody.Delivery)?.delivery == DeliveryKind.Message
+
+/** The task another chat started this one with, where that is its first message. One with words of its own to head it, such as a question, is not a task. */
+val Conversation.startingTask: Item?
+    get() = firstMessage?.takeIf { first ->
+        val body = first.body as? ItemBody.Delivery ?: return@takeIf false
+        body.sender.isNotEmpty() && (body.summary.isEmpty() || body.summary.trim() == body.body.trim())
+    }
+
+/** Whether to say that the chat begins above its first message. One question and its answer needs nothing there. */
+val Conversation.showsBeginning: Boolean
+    get() = firstMessage != null && (startingTask != null || items.count { it.asks } > 1)
+
+/** [heading], that of a [Conversation.startingTask], with room left on its line for the task. */
+fun shortStarter(heading: String): String {
+    val starter = heading.removePrefix(STARTED_BY).trim()
+    return "$STARTED_BY " + if (starter.length <= STARTER_CHARS) starter else starter.take(STARTER_CHARS - 1).trimEnd() + "…"
+}
+
+/** How much of the name of the chat that started this one its row shows. */
+private const val STARTER_CHARS = 20
 
 /** How the computer marks where a turn stopped: the notices `is_stopped_notice` in src/chat.rs knows, but
  * for a reply cut short for the next message, which goes on rather than ends there. */

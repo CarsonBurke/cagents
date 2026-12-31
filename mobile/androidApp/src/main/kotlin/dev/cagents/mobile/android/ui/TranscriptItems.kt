@@ -124,7 +124,7 @@ internal fun TranscriptItem(item: Item, context: TimelineContext) {
                 ImageRow(item.id, body, onDetail, hint)
             }
         }
-        is ItemBody.Delivery -> item.stopNotice?.let { StopRow(it) } ?: DeliveryRow(item, body, context.agents)
+        is ItemBody.Delivery -> item.stopNotice?.let { StopRow(it) } ?: DeliveryRow(item, body, context.agents, started = item.id == context.startingTask)
         is ItemBody.Unknown -> SystemLine("Something this app can't show yet (${body.kind.ifBlank { "unknown" }})")
     }
 }

@@ -4430,6 +4430,7 @@ impl Cagents {
                         .filter(|_| !in_use)
                         .map(|state| self.card_display_title(state).to_owned()),
                 );
+                runtime.started_by_bot.replace(self.starting_bot(runtime));
                 runtime.unalerted.set(self.unalerted_ends(card));
                 runtime.left_unfinished(
                     self.left_unfinished(&runtime.session),

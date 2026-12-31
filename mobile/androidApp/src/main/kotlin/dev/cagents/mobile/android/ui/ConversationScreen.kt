@@ -68,6 +68,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -90,6 +91,8 @@ import dev.cagents.mobile.client.pictureHint
 import dev.cagents.mobile.client.queueTitle
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
+import dev.cagents.mobile.client.showsBeginning
+import dev.cagents.mobile.client.startingTask
 import dev.cagents.mobile.client.transcriptRows
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.Feature
@@ -477,10 +480,11 @@ private fun Transcript(
         }
     }
     val agents = remember(conversation.state.subagents) { conversation.state.subagents.associate { it.id to it.description } }
-    val rowContext = remember(details, updateOn, conversation.streamingTextId, toNewest, onWorked, pictures, noPictures, agents) {
+    val startingTask = conversation.startingTask?.id
+    val rowContext = remember(details, updateOn, conversation.streamingTextId, toNewest, onWorked, pictures, noPictures, agents, startingTask) {
         TimelineContext(
             if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId, toNewest, onWorked,
-            pictures.takeIf { noPictures == null }, noPictures, agents,
+            pictures.takeIf { noPictures == null }, noPictures, agents, startingTask,
         )
     }
 
@@ -536,6 +540,17 @@ private fun Transcript(
                             TextButton(onClick = { vm.loadEarlier(session) }) { Text("Load earlier messages") }
                         }
                     }
+                }
+            }
+            if (conversation.showsBeginning) {
+                item(key = "beginning") {
+                    Text(
+                        "Beginning of chat",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    )
                 }
             }
             if (conversation.items.isEmpty() && !state.hasEarlier && sending.isEmpty()) {

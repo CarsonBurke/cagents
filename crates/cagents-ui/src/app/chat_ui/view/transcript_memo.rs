@@ -82,6 +82,12 @@ pub(super) enum RowBuild {
         paging_earlier: bool,
         disabled: bool,
     },
+    /// Earlier history that couldn't be loaded, where none is known to come
+    /// before the window but the provider says there is some.
+    EarlierFailed {
+        notice: HistoryNotice,
+    },
+    Beginning(String),
     EmptyState {
         page: super::saved_view::EmptyPage,
     },
@@ -138,6 +144,8 @@ struct GlobalKey {
     reset_controls_hash: Option<u64>,
     notice_context_hash: u64,
     schedule_stops_hash: u64,
+    /// Whether the chat's first message heads the window, which its row says.
+    starts_here: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -147,6 +155,7 @@ struct PrefixKey {
     paging_earlier: bool,
     paging_disabled: bool,
     history_notice: Option<HistoryNotice>,
+    beginning: Option<String>,
     empty_state: Option<super::saved_view::EmptyPage>,
     /// `(incident_index, key_hash, revision, card)` for unanchored notices.
     unanchored: Vec<(usize, u64, u64, bool)>,
@@ -816,6 +825,19 @@ impl Runtime {
                 unloaded.before,
                 history_notice.clone(),
             ));
+        } else if let Some(notice) = (history_notice.clone())
+            .filter(|notice| !matches!(notice, HistoryNotice::Taken { .. }))
+            .filter(|_| self.snapshot.has_earlier && !paging_earlier)
+        {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: hash_value(&notice),
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::EarlierFailed { notice },
+            });
         } else if self.snapshot.has_earlier {
             specs.push(LogicalRowSpec {
                 key: 0,
@@ -828,6 +850,18 @@ impl Runtime {
                     paging_earlier,
                     disabled: paging_disabled,
                 },
+            });
+        }
+        let beginning = self.beginning();
+        if let Some(says) = &beginning {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: hash_value(says),
+                estimate: 32.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::Beginning(says.clone()),
             });
         }
         let empty_state = self.nothing_said().then(|| {
@@ -873,6 +907,7 @@ impl Runtime {
             paging_earlier,
             paging_disabled,
             history_notice,
+            beginning,
             empty_state,
             unanchored: unanchored_key,
         };
@@ -1287,6 +1322,7 @@ impl Runtime {
             reset_controls_hash,
             notice_context_hash,
             schedule_stops_hash,
+            starts_here: self.first_message().is_some(),
         };
 
         let (prefix_key, prefix_specs) = self.build_prefix_specs(unloaded, reset_controls);
@@ -2047,6 +2083,14 @@ impl Runtime {
                 paging_earlier,
                 disabled,
             } => earlier_history_view(self.target, *paging_earlier, *disabled),
+            RowBuild::EarlierFailed { notice } => self.history_notice(notice.clone()),
+            RowBuild::Beginning(says) => widget::container(
+                crate::ui_controls::fade_text(says.clone())
+                    .class(cosmic::theme::Text::Custom(design::muted_text)),
+            )
+            .center_x(Length::Fill)
+            .padding(step::GAP_S)
+            .into(),
             RowBuild::EmptyState { page } => widget::container(
                 design::transcript(page.says())
                     .class(cosmic::theme::Text::Custom(design::muted_text)),

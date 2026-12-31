@@ -367,7 +367,7 @@ impl Runtime {
     pub(super) fn space_left_by(&self, pending: &commands::PendingCommand) -> Option<view::Page> {
         let scroll = self.parent_scroll();
         let provider_page = pending.page == Some(view::Page::Earlier)
-            && self.snapshot.history.unfetched.unwrap_or(0) > 0;
+            && (self.snapshot.history.unfetched.unwrap_or(0) > 0 || self.offers_earlier());
         let provider_seek =
             pending.seeks() && self.deferred_page == Some(HistoryNavigation::ContinueSeek);
         if provider_page || provider_seek {

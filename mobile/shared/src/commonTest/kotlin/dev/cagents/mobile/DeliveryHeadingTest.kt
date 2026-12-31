@@ -1,10 +1,19 @@
 package dev.cagents.mobile
 
+import dev.cagents.mobile.client.Conversation
+import dev.cagents.mobile.client.firstMessage
+import dev.cagents.mobile.client.shortStarter
+import dev.cagents.mobile.client.showsBeginning
+import dev.cagents.mobile.client.startingTask
+import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.DeliveryKind
+import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.Role
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** The headings the desktop's rows give (`Runtime::delivery_heading`), so phone and desktop agree. */
@@ -69,6 +78,39 @@ class DeliveryHeadingTest {
         assertFalse(fails("Agent \"Review\" failed", DeliveryKind.Report, from = "Teammate"))
         assertFalse(fails("Run the tests · failed", DeliveryKind.Report))
         assertFalse(fails("Monitor event: the tests · failed"))
+    }
+
+    private val task = ItemBody.Delivery(DeliveryKind.Message, from = "Tidy the release notes and links", sender = "a3d7ff73", body = "Check every link.")
+
+    private fun chat(vararg bodies: ItemBody, state: ConversationState = ConversationState()) = Conversation(
+        "s", state,
+        bodies.mapIndexed { at, body -> Item("$at", if (at % 2 == 0) Role.User else Role.Assistant, body) },
+        loaded = true,
+    )
+
+    /** #12222: the start of a chat another chat started was taken for history that failed to load. */
+    @Test
+    fun theTaskThatStartedAChatSaysSo() {
+        val chat = chat(task, ItemBody.Text("All fine."), task)
+        assertEquals("0", chat.startingTask?.id)
+        assertTrue(chat.showsBeginning)
+        val heading = task.heading(started = true)
+        assertEquals("Started by Tidy the release notes and links", heading)
+        assertEquals("Started by Tidy the release no…", shortStarter(heading))
+        assertEquals("Started by tester", shortStarter("Started by tester"))
+        val question = chat(task.copy(summary = "Which links?"))
+        assertNull(question.startingTask)
+        assertFalse(question.showsBeginning)
+    }
+
+    @Test
+    fun aChatBeginsOnlyWhereNothingComesBefore() {
+        assertNull(chat(task, state = ConversationState(hasEarlier = true)).firstMessage)
+        assertNull(chat(task, state = ConversationState(loadingEarlier = true)).firstMessage)
+        assertFalse(chat(ItemBody.Delivery(DeliveryKind.Notice, summary = "Earlier messages are not shown"), task, task).showsBeginning)
+        val asked = ItemBody.Text("Look here")
+        assertFalse(chat(asked, ItemBody.Text("Done")).showsBeginning)
+        assertTrue(chat(asked, ItemBody.Text("Done"), asked).showsBeginning)
     }
 
     @Test

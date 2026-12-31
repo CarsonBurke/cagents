@@ -2435,7 +2435,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                if runtime.failed_history_seek().is_none() || !runtime.can_retry_history_seek() {
+                if !(runtime.failed_history_seek().is_some() || runtime.earlier_failed())
+                    || !runtime.can_retry_history_seek()
+                {
                     return Task::none();
                 }
                 return self.retry_history(target);
@@ -3567,8 +3569,10 @@ impl Cagents {
                         }
                         // It is asked for once more, or the space left for it
                         // says that it failed.
-                        let said_in_space =
-                            missed.is_some_and(|page| runtime.parent_scroll().shows_space(page));
+                        let said_in_space = missed.is_some_and(|page| {
+                            runtime.parent_scroll().shows_space(page)
+                                || page == view::Page::Earlier && runtime.offers_earlier()
+                        });
                         let reading = pending.page.is_some() || pending.seeks();
                         // Whether they asked for one place, such as either
                         // end, rather than scrolled there.
@@ -3625,7 +3629,8 @@ impl Cagents {
                         // it can; scrolling on over it says nothing more.
                         } else if reading && chat::failure::history_not_kept(&error) {
                             let said_in_place = runtime.history_kept_back().is_some()
-                                && runtime.failed_history_seek().is_some();
+                                && (runtime.failed_history_seek().is_some()
+                                    || runtime.earlier_failed());
                             if asked && !unasked && !said_in_place && !starting {
                                 runtime.note_attempt(error);
                             }

@@ -1357,14 +1357,15 @@ sealed interface ItemBody {
          * `Agent "Review" finished`, or else as another agent. A summary that
          * repeats the body says nothing. [agents] names those the conversation
          * lists by their IDs, for a sender that gives no name but its address.
+         * Where the message [started] the chat, its heading says that instead.
          */
-        fun heading(agents: Map<String, String> = emptyMap()): String {
+        fun heading(agents: Map<String, String> = emptyMap(), started: Boolean = false): String {
             val summary = summary.takeUnless { body.isNotBlank() && it.trim() == body.trim() }.orEmpty()
             val named = agents[sender]?.takeIf { it.isNotEmpty() && summary.isEmpty() && (from.isEmpty() || from == sender) }
             val from = named ?: from
             val verb = when (delivery) {
                 DeliveryKind.Report -> "Report from"
-                DeliveryKind.Message -> "Message from"
+                DeliveryKind.Message -> if (started) STARTED_BY else "Message from"
                 DeliveryKind.Notice, DeliveryKind.Unknown -> ""
             }
             return when {
@@ -1379,6 +1380,9 @@ sealed interface ItemBody {
     /** A kind this app doesn't know, from a newer server; shown as a placeholder. */
     data class Unknown(val kind: String) : ItemBody
 }
+
+/** How the message that started a chat is headed, before the name of the chat it came from. */
+const val STARTED_BY = "Started by"
 
 /** How the computer heads the end of an agent's or a workflow's work, and of a background command, that failed. */
 private val AGENT_FAILED = Regex("""(Agent|Workflow) (.* )?failed""")
