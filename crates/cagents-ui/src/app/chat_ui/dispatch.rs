@@ -1600,6 +1600,7 @@ impl Cagents {
                 return self.reopen_stopped(target.card);
             }
             Action::Reconnect(target) => {
+                crate::terminal::allow_restore_start();
                 if self.chat_start_pending(target.card)
                     || self.chat_retry_blocked(target.card)
                     || self.antigravity_account_recovery_required(target.card)
@@ -1670,6 +1671,7 @@ impl Cagents {
                 return self.start_chat(target.card, session, intent, None, false);
             }
             Action::ResumeSaved(target) => {
+                crate::terminal::allow_restore_start();
                 if self.chat_start_pending(target.card)
                     || self.chat_retry_blocked(target.card)
                     || self.antigravity_account_recovery_required(target.card)

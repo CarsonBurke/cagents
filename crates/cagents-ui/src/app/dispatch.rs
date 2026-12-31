@@ -2580,7 +2580,10 @@ impl Cagents {
             Message::BrowserView(card, action) => self.update_browser_view(card, action),
             #[cfg(target_os = "linux")]
             Message::BrowserDialog(card, action) => self.update_browser_dialog(card, action),
-            Message::RetryCard(card) => self.retry_card(card),
+            Message::RetryCard(card) => {
+                crate::terminal::allow_restore_start();
+                self.retry_card(card)
+            }
             Message::RelaunchFromEndedScreen(card) => self.relaunch_from_ended_screen(card),
             #[cfg(target_os = "linux")]
             Message::BrowserAddressChanged { card, value } => {
@@ -4235,6 +4238,10 @@ impl Cagents {
         let activation = self.retry_notification_activation();
         let visibility = projection_stage!("visible_attention", self.sync_visible_attention());
         projection_stage!("notification_presence", self.sync_notification_presence());
+        let reattaching = projection_stage!(
+            "chat_shown_reattach",
+            self.reattach_shown_chats(Instant::now())
+        );
         // Ahead of the keyboard, which a page's message box can take.
         let restoring = projection_stage!("chat_restoring_pages", self.show_restoring_pages());
         let keyboard = Task::batch([
@@ -4276,6 +4283,7 @@ impl Cagents {
             task,
             activation,
             visibility,
+            reattaching,
             restoring,
             keyboard,
             preview,

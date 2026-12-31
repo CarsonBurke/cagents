@@ -214,7 +214,7 @@ fn failing_to_attach_never_retires_the_other_windows_conversation() {
     assert!(peer.app.chat_ui.retiring.is_empty());
     assert!(matches!(
         peer.app.cards.get(&peer.card),
-        Some(CardRuntime::Failed(_))
+        Some(CardRuntime::Chat(runtime)) if runtime.never_attached()
     ));
     assert!(peer.app.card_state(peer.card).unwrap().existence.is_open());
 }
@@ -1365,7 +1365,7 @@ fn a_start_given_up_elsewhere_replaces_a_failed_attachment_with_the_draft() {
     )));
     assert!(matches!(
         peer.app.cards.get(&peer.card),
-        Some(CardRuntime::Failed(_))
+        Some(CardRuntime::Chat(runtime)) if runtime.never_attached()
     ));
 
     drop(project(
