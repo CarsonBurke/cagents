@@ -1064,7 +1064,7 @@ struct LocalActor {
     failure: Arc<Mutex<Option<String>>>,
     worker: Mutex<LocalWorker>,
     store: Arc<Mutex<Store>>,
-    cache_reader: store::CacheReader,
+    cache: store::SharedCache,
     notify: Arc<dyn Fn(Update) + Send + Sync>,
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
     recovery_environment: BTreeMap<String, String>,

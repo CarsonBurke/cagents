@@ -575,13 +575,23 @@ keeps its Store and lease through a daemon update, and the new daemon reads
 through the helper. The actor journal and spawn settings stay in its runtime
 directory.
 
-SQLite batches streaming deltas, writes in WAL mode with
-`synchronous=OFF`, and still truncates the WAL when a turn settles. No
-process reopens a dead Store's database. An abrupt exit can leave private
-files on disk across logout or reboot until the next startup sweep. The
-runtime sweep continues to clean up old tmpfs databases after their leases
-end, subject to the existing journal retention. Live helpers from an older
-version keep their existing files until they exit.
+The Store writes in WAL mode with `synchronous=OFF`. A commit in WAL mode
+writes each page it changed whole, and most changes of a working chat touch the
+same few pages, so the Store gathers its changes in one open transaction. Each
+change has a savepoint of its own and takes only itself back when it fails. The
+Store commits when a turn settles, once the WAL passes 1 MiB, before and after a
+page of history, and before it hands out a reader with its own connection. When
+a turn settles it also truncates the WAL. Once the provider is gone, each change
+is committed by itself.
+
+If SQLite gives up the open transaction, as it does when the disk is full, the
+chat ends with an error, and opening it again reads it back from the provider's
+history. No process reopens a dead Store's database.
+
+An abrupt exit can leave private files on disk across logout or reboot until
+the next startup sweep. The runtime sweep continues to clean up old tmpfs
+databases after their leases end, subject to the existing journal retention.
+Live helpers from an older version keep their existing files until they exit.
 
 On Linux, final retained transcripts use private files in a boot-scoped cache
 beside the live transcript cache. If that cache is unavailable, helpers can
