@@ -27390,12 +27390,10 @@ fn what_a_rows_commands_stand_on_can_not_be_told_from_the_row() {
             channel.selected = selected;
             for picked in [false, true] {
                 let mut state = SidebarState::default();
-                for row in [picked_channel, picked_worktree] {
-                    if picked {
-                        state.apply(&SidebarAction::SelectRows {
-                            row,
-                            intent: SelectionIntent::Toggle,
-                        });
+                let visible = [picked_channel, picked_worktree];
+                if picked {
+                    for row in visible {
+                        state.select_rows(row, SelectionIntent::Toggle, &visible);
                     }
                 }
                 assert_eq!(state.nav.channel_offers(channel.id).picked, picked);
