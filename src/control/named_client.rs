@@ -464,6 +464,22 @@ impl ControlClient {
         )
     }
 
+    /// Allows the daemon to start an ended agent for the exact conversation
+    /// the person is looking at. Older daemons are sent nothing.
+    pub fn restart_hosted_chat(
+        &mut self,
+        chat: crate::model::TerminalId,
+        conversation: &str,
+    ) -> Result<Option<crate::terminal_ipc::named::RestartHostedChatReply>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::RestartHostedChat {
+                chat,
+                conversation: conversation.to_owned(),
+            },
+            Instant::now() + RESUME_CHAT_TIMEOUT,
+        )
+    }
+
     /// Changes the model, reasoning effort or fast mode of an agent the
     /// caller owns; see [`crate::terminal_ipc::named::AgentSettings`].
     /// `Ok(None)` from a daemon that predates the change, which a caller

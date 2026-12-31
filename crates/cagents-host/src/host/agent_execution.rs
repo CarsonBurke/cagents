@@ -5058,11 +5058,11 @@ impl<'a> RestartAttachment<'a> {
     pub(super) fn follow(self, host: &SharedHost) -> bool {
         match adopt_resumed(host, &self) {
             Ok(changed) => {
-                if let Err(error) = retire_superseded_parked_predecessors(host, &self) {
+                if let Err(error) = retire_superseded_predecessors(host, &self) {
                     tracing::warn!(
                         chat = %self.session.id,
                         %error,
-                        "could not retire superseded parked predecessor chat"
+                        "could not retire superseded predecessor chat"
                     );
                 }
                 changed
@@ -5079,12 +5079,29 @@ impl<'a> RestartAttachment<'a> {
     }
 }
 
-/// Remove parked predecessor records of `restart` that no open agent still
-/// owns. `Ending::ReopeningParked` keeps a parked retained actor in
+/// A retained actor awaiting its successor may still name the exact terminal
+/// worker that was closed with it. Leave any replacement worker untouched.
+fn remove_superseded_chat(state: &mut HostState, id: TerminalId) -> Option<super::chat::Record> {
+    let record = state.chats.get(&id)?;
+    if let Some(worker) = &record.paired_terminal
+        && worker.is_completed()
+        && let Some(terminal) = &record.session().terminal
+        && state
+            .terminals
+            .get(&terminal.id)
+            .is_some_and(|current| current.handle.same_worker(worker))
+    {
+        state.retire_terminal(terminal.id);
+    }
+    state.remove_chat(id)
+}
+
+/// Remove predecessor records of `restart` that no open agent still
+/// owns. `Ending::Reopening` keeps a parked or watched chat in
 /// `HostState::chats` until its prepared successor starts; managed agents
 /// remove it in [`adopt_successor`], while ordinary panes follow through here
 /// once the successor is live so no older pane-less half stays behind.
-fn retire_superseded_parked_predecessors(
+fn retire_superseded_predecessors(
     host: &SharedHost,
     restart: &RestartAttachment<'_>,
 ) -> Result<(), String> {
@@ -5112,35 +5129,37 @@ fn retire_superseded_parked_predecessors(
     if candidates.is_empty() {
         return Ok(());
     }
-    let removed: Vec<(TerminalId, super::chat::Record)> =
-        {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if !restart.is_current(&state) {
-                return Ok(());
+    let removed: Vec<(TerminalId, super::chat::Record)> = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !restart.is_current(&state) {
+            return Ok(());
+        }
+        let mut removed = Vec::new();
+        for predecessor in candidates {
+            if state.chat_spawning.contains_key(&predecessor) {
+                continue;
             }
-            let mut removed = Vec::new();
-            for predecessor in candidates {
-                if state.chat_spawning.contains_key(&predecessor) {
-                    continue;
-                }
-                let superseded =
-                    state.chat_availability(predecessor) == super::chat::Availability::Parked
-                        && state.chats.get(&predecessor).is_some_and(|record| {
-                            let previous = record.current_session();
-                            previous.launch.provider == successor.launch.provider
-                                && previous.launch.session_id.as_ref().is_none_or(|id| {
-                                    Some(id) == successor.launch.session_id.as_ref()
-                                })
-                        });
-                if superseded && let Some(record) = state.remove_chat(predecessor) {
-                    removed.push((predecessor, record));
-                }
+            let superseded = state.chat_availability(predecessor)
+                != super::chat::Availability::Retiring
+                && state.chats.get(&predecessor).is_some_and(|record| {
+                    let previous = record.current_session();
+                    record.awaits_successor()
+                        && previous.launch.provider == successor.launch.provider
+                        && previous
+                            .launch
+                            .session_id
+                            .as_ref()
+                            .is_none_or(|id| Some(id) == successor.launch.session_id.as_ref())
+                });
+            if superseded && let Some(record) = remove_superseded_chat(&mut state, predecessor) {
+                removed.push((predecessor, record));
             }
-            if !removed.is_empty() {
-                state.inventory_changed();
-            }
-            removed
-        };
+        }
+        if !removed.is_empty() {
+            state.inventory_changed();
+        }
+        removed
+    };
     for (predecessor, record) in removed {
         drop(record);
         super::state::retire_unattached_upgrade_chat(host, predecessor);
@@ -5306,11 +5325,11 @@ fn adopt_successor(
             if predecessor.id != successor.id
                 && !state.chat_spawning.contains_key(&predecessor.id)
                 && state.chats.get(&predecessor.id).is_some_and(|record| {
-                    record.handle().provider_parked()
+                    record.awaits_successor()
                         && crate::agent_execution::same_chat_process(&record.session(), predecessor)
                 })
             {
-                parked = state.remove_chat(predecessor.id);
+                parked = remove_superseded_chat(&mut state, predecessor.id);
                 state.inventory_changed();
             }
             if can_reattach
@@ -6029,6 +6048,72 @@ pub(in crate::host) fn session_listing(
     answerers: bool,
 ) -> Result<crate::agent_execution::directory::ListingWithAnswerers, String> {
     directory::listing_with_answerers(host, authority, listed, answerers)
+}
+
+/// The sessions a phone lists: those that run, and the chats a pane shows whose
+/// agent a message starts again.
+pub(in crate::host) fn sessions_for_phone(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<Vec<crate::agent_execution::directory::Member>, String> {
+    directory::for_phone(host, authority)
+}
+
+/// Whether a phone can go on with chat `id`, whose agent ended: a message
+/// starts it again, and a pane shows it.
+pub(in crate::host) fn goes_on_from_phone(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Result<bool, String> {
+    Ok(host.chat_presentation().resumes_ended(id)
+        && !registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chat_placement(id)?
+            .panes
+            .is_empty())
+}
+
+/// The running chat that took the place of `id`, which this daemon no longer
+/// hosts.
+pub(in crate::host) fn resumed_as(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Result<Option<TerminalId>, String> {
+    use super::chat::Availability;
+
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chats
+        .contains_key(&id)
+    {
+        return Ok(None);
+    }
+    let registry = registry(host)?;
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut candidates =
+        store.lineage_succession(store.session_lineage(id)?.unwrap_or(Lineage(id)))?;
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        candidates.retain(|session| state.chat_availability(*session) == Availability::Running);
+    }
+    for session in candidates {
+        if store.session_predecessors(session)?.contains(&id) {
+            return Ok(Some(session));
+        }
+    }
+    Ok(None)
+}
+
+/// Restarts only the exact conversation the phone is following. The caller
+/// holds control admission.
+pub(in crate::host) fn resume_ended(
+    host: &SharedHost,
+    id: TerminalId,
+    conversation: &str,
+) -> Result<crate::agent_execution::resume::Resumed, String> {
+    resume::resume_for_phone(host, id, conversation)
 }
 
 /// What every agent is doing that is hosted or was stopped by something; see

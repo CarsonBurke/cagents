@@ -140,6 +140,18 @@ impl From<Allowed> for Scope {
     }
 }
 
+/// Why a phone that may not do `what` here is refused.
+fn not_allowed(what: &str) -> api::Error {
+    api::Error {
+        open_url: None,
+        code: api::ErrorCode::NotAllowed,
+        message: format!(
+            "This phone isn't allowed to {what} on this computer. Allow it from the phone \
+             menu in cagents there."
+        ),
+    }
+}
+
 impl Scope {
     /// Refuses a call the person hasn't allowed this phone. Every call passes here
     /// before anything is asked of the daemon.
@@ -153,14 +165,7 @@ impl Scope {
         if allowed {
             return Ok(());
         }
-        Err(api::Error {
-            open_url: None,
-            code: api::ErrorCode::NotAllowed,
-            message: format!(
-                "This phone isn't allowed to {what} on this computer. Allow it from the phone \
-                 menu in cagents there."
-            ),
-        })
+        Err(not_allowed(what))
     }
 
     /// The features this bridge knows that this pairing doesn't allow.
@@ -1547,6 +1552,7 @@ impl Bridge {
             conversation::Start {
                 place: self.places.of(session),
                 returning,
+                starts_work: self.scope.start_work,
             },
             move |chat_id, unfollowable| {
                 // Forget the watch, unless the phone has already replaced or

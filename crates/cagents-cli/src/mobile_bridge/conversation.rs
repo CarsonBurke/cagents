@@ -124,6 +124,8 @@ pub struct Start {
     /// Whether the person is returning to the conversation they had open,
     /// where the app says so.
     pub returning: Option<bool>,
+    /// Whether the phone may start an agent that ended.
+    pub starts_work: bool,
 }
 
 /// A running watch. Dropping it ends the watch, and nothing about the
@@ -185,12 +187,21 @@ impl Current {
     }
 }
 
-/// Connects to the daemon and finds the conversation, resumed first where the
-/// flag says so.
-type Open = dyn FnMut(TerminalId, bool) -> Result<Opening, Failure> + Send;
+/// Only a phone allowed to start work can ask for an ended agent to restart.
+/// Waking an idle provider is a separate request, even when the phone's last
+/// view of that provider is out of date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenFor<'a> {
+    Read,
+    ResumeParked,
+    Restart(&'a str),
+}
+
+type Open = dyn FnMut(TerminalId, OpenFor<'_>) -> Result<Opening, Failure> + Send;
 
 struct Opening {
     session: chat::Session,
+    resume_note: Option<String>,
     notice: Option<uuid::Uuid>,
     stream: UnixStream,
     /// The protocol the daemon speaks on it.
@@ -220,7 +231,7 @@ impl Watch {
             outbox,
             detail,
             from,
-            move |stop, chat_id, resume| {
+            move |stop, chat_id, purpose| {
                 let mut control = ControlClient::connect_observing_socket(&socket, |stream| {
                     stop.register(stream)
                 })
@@ -230,10 +241,18 @@ impl Watch {
                         "The computer's cagents background service was replaced.".into(),
                     ));
                 }
-                let session = if resume {
-                    control.hosted_chat(chat_id, true).map_err(daemon_lost)?
-                } else {
-                    hosted(&mut control, chat_id).map_err(daemon_lost)?
+                let (session, resume_note) = match purpose {
+                    OpenFor::Read => hosted(&mut control, chat_id)
+                        .map_err(daemon_lost)?
+                        .map(|session| (session, None)),
+                    OpenFor::ResumeParked => control
+                        .hosted_chat(chat_id, true)
+                        .map_err(daemon_lost)?
+                        .map(|session| (session, None)),
+                    OpenFor::Restart(conversation) => control
+                        .restart_hosted_chat(chat_id, conversation)
+                        .map_err(daemon_lost)?
+                        .map(|reply| (reply.session, reply.note)),
                 }
                 .ok_or_else(|| {
                     Failure::Refused(api_error(
@@ -253,6 +272,7 @@ impl Watch {
                 let (stream, proof, next_request_id) = control.into_unsubscribed_stream();
                 Ok(Opening {
                     session,
+                    resume_note,
                     notice,
                     stream,
                     protocol,
@@ -271,7 +291,7 @@ impl Watch {
         outbox: Outbox,
         detail: Arc<details::Shared>,
         from: Start,
-        mut open: impl FnMut(&WatchSocket, TerminalId, bool) -> Result<Opening, Failure>
+        mut open: impl FnMut(&WatchSocket, TerminalId, OpenFor<'_>) -> Result<Opening, Failure>
         + Send
         + 'static,
         ended: impl FnOnce(TerminalId, Option<String>) + Send + 'static,
@@ -290,13 +310,14 @@ impl Watch {
                     Box::new(move |chat_id, resume| open(&opening, chat_id, resume));
                 let Opening {
                     session,
+                    resume_note: _,
                     notice,
                     stream,
                     protocol,
                     proof,
                     next_request_id,
                     own_window,
-                } = match open(chat_id, false) {
+                } = match open(chat_id, OpenFor::Read) {
                     Ok(opening) => opening,
                     Err(failure) => {
                         let failure = if speaking.active() {
@@ -339,6 +360,7 @@ impl Watch {
                     loading: None,
                     early: None,
                     place: from.place,
+                    starts_work: from.starts_work,
                 };
                 let end = connection.run(id, session, notice, from.returning);
                 worker_stop.stop();
@@ -519,6 +541,8 @@ struct Connection {
     early: Option<Arrived>,
     /// Where the phone is, for when it comes back to the conversation.
     place: Place,
+    /// Whether the phone may start an agent that ended.
+    starts_work: bool,
 }
 
 /// What a watch holds of its conversation between daemon messages.
@@ -767,12 +791,41 @@ impl Connection {
     ///
     /// What the previous connection was asked is left for [`Self::ask_again`].
     fn reopen(&mut self, followed: &mut Followed, resume: bool) -> Result<(), api::Error> {
-        let attached = (self.open)(self.chat_id, resume)
+        let purpose = if !resume {
+            OpenFor::Read
+        } else if self.starts_work
+            && followed.snapshot.exited
+            && !followed.snapshot.provider_parked
+            && let Some(conversation) = followed.snapshot.session_id.as_deref()
+        {
+            OpenFor::Restart(conversation)
+        } else {
+            OpenFor::ResumeParked
+        };
+        let restarting = matches!(purpose, OpenFor::Restart(_));
+        let attached = (self.open)(self.chat_id, purpose)
             .map_err(|failure| match failure {
                 Failure::Refused(error) => error,
                 Failure::DaemonLost(message) => api_error(api::ErrorCode::Unavailable, &message),
             })
             .and_then(|opening| {
+                // What took its place can run another conversation, which
+                // what is written here isn't meant for.
+                let held = followed.snapshot.session_id.as_ref();
+                let moved = opening.session.id != self.chat_id;
+                let wrong_conversation = || {
+                    api_error(
+                        api::ErrorCode::NotWatchable,
+                        "This chat's agent now runs another conversation.",
+                    )
+                };
+                if opening.session.launch.provider != followed.mirror.provider
+                    || ((moved || restarting)
+                        && held.is_some()
+                        && held != opening.session.launch.session_id.as_ref())
+                {
+                    return Err(wrong_conversation());
+                }
                 let previous = (
                     std::mem::replace(&mut self.stream, opening.stream),
                     std::mem::replace(&mut self.chat_id, opening.session.id),
@@ -782,12 +835,19 @@ impl Connection {
                 let attached = self
                     .attach(opening.session, Some(&followed.snapshot))
                     .and_then(|snapshot| {
+                        if held.is_some()
+                            && (moved || restarting || snapshot.session_id.is_some())
+                            && held != snapshot.session_id.as_ref()
+                        {
+                            return Err(wrong_conversation());
+                        }
                         self.read_frames().map_err(|error| unavailable(&error))?;
                         Ok(snapshot)
                     });
                 match attached {
                     Ok(snapshot) => {
                         let _ = previous.0.shutdown(Shutdown::Both);
+                        followed.mirror.resumed(opening.resume_note);
                         Ok(snapshot)
                     }
                     Err(error) => {
@@ -806,6 +866,12 @@ impl Connection {
                 Ok(())
             }
             Err(error) => {
+                if restarting && error.code != api::ErrorCode::NotWatchable {
+                    // The app also shows the refusal briefly. Keep it beside
+                    // the conversation and draft until the next start.
+                    followed.mirror.resume_failure = Some(error.message.clone());
+                    self.publish(followed, None);
+                }
                 // Stopped meanwhile, which only reached the other connection.
                 if self.socket.register(&self.stream).is_err() {
                     let _ = self.stream.shutdown(Shutdown::Both);
@@ -813,6 +879,19 @@ impl Connection {
                 Err(error)
             }
         }
+    }
+
+    /// Whether a message still starts the chat, whose provider ended, again.
+    /// What is read of it doesn't say whether a pane shows it. Asked at each
+    /// read, as the first can come before the daemon has noted the end. One
+    /// that can't be asked about stays as it is: a message to it asks again.
+    fn goes_on(&mut self) -> bool {
+        let found = (self.open)(self.chat_id, OpenFor::Read);
+        // The connection just opened took the place of the one in use.
+        if self.socket.register(&self.stream).is_err() {
+            let _ = self.stream.shutdown(Shutdown::Both);
+        }
+        !matches!(found, Err(Failure::Refused(error)) if error.code == api::ErrorCode::NotWatchable)
     }
 
     /// Settle what the connection before this one was asked and can't answer
@@ -1042,8 +1121,12 @@ impl Connection {
             return Ok(());
         }
         let admitted = admissible(&followed.snapshot, command).and_then(|command| {
-            let resumed = translate::parked(&followed.snapshot) && command.resumes_parked();
+            let resumed = translate::resumable(&followed.snapshot) && command.resumes_parked();
             if resumed {
+                // Going on with what was only paused starts nothing new.
+                if !followed.snapshot.provider_parked && !self.starts_work {
+                    return Err(super::not_allowed("start work"));
+                }
                 self.reopen(followed, true)?;
             }
             Ok((command, resumed))
@@ -1240,7 +1323,8 @@ impl Connection {
                 } if chat_id == self.chat_id => {
                     // A paused conversation may have been resumed elsewhere
                     // under the same identity.
-                    if translate::parked(&followed.snapshot) && self.reopen(followed, false).is_ok()
+                    if translate::resumable(&followed.snapshot)
+                        && self.reopen(followed, false).is_ok()
                     {
                         return self.ask_again(followed, None);
                     }
@@ -1379,11 +1463,18 @@ impl Connection {
                         ));
                     }
                 }
+                let over = !followed.snapshot.provider_parked
+                    && translate::resumable(&followed.snapshot)
+                    && !self.goes_on();
+                if over {
+                    // Nothing resumes it, so it is shown as ended.
+                    followed.snapshot.session_id = None;
+                }
                 self.publish(followed, refresh);
                 if wanted > 0 {
                     self.shown(followed, wanted, first.as_deref(), failed)?;
                 }
-                if final_read && !followed.changed {
+                if over || (final_read && !followed.changed) {
                     return Err(End::Conversation("The chat ended.".into()));
                 }
             }
@@ -1573,7 +1664,7 @@ impl Connection {
             (window.ended() && followed.snapshot.has_later).then(|| {
                 api_error(
                     api::ErrorCode::NotAllowed,
-                    if translate::parked(&followed.snapshot) {
+                    if translate::resumable(&followed.snapshot) {
                         "Send a message to resume this chat at its newest messages."
                     } else if followed.snapshot.exited {
                         "This chat ended while its newest messages weren't shown."
@@ -1774,20 +1865,18 @@ impl Connection {
     }
 }
 
-/// The conversation as the daemon hosts it, also one whose idle provider it
-/// let go, or `None` once it ended.
+/// Ask about this conversation alone. The general inventory omits parked
+/// chats and can include a failed chat that no pane shows. Only an older
+/// daemon that lacks the dedicated lookup needs that fallback.
 fn hosted(
     control: &mut ControlClient,
     chat_id: TerminalId,
 ) -> Result<Option<chat::Session>, ControlError> {
-    let running = control
-        .list_chats()?
-        .into_iter()
-        .find(|session| session.id == chat_id);
-    if running.is_some() {
-        return Ok(running);
-    }
     match control.hosted_chat(chat_id, false) {
+        Ok(None) => Ok(control
+            .list_chats()?
+            .into_iter()
+            .find(|session| session.id == chat_id)),
         Err(ControlError::Remote {
             code: ProtocolErrorCode::TerminalNotFound,
             ..
@@ -1861,7 +1950,7 @@ fn nothing_earlier(window: &OwnWindow, snapshot: &chat::Snapshot) -> Option<api:
             "The earlier messages are still loading. They show here if they come.",
         ),
         None if window.ended() && snapshot.has_earlier => {
-            if snapshot.exited || translate::parked(snapshot) {
+            if snapshot.exited || translate::resumable(snapshot) {
                 return Some(earlier_withheld(snapshot));
             } else {
                 // It is moving to another process, such as for an update.
@@ -1905,7 +1994,7 @@ pub(super) fn admissible(
             | Command::Compact
     );
     if settles
-        && ((snapshot.exited && !translate::parked(snapshot))
+        && ((snapshot.exited && !translate::resumable(snapshot))
             || snapshot.read_only_reason.is_some())
     {
         return refuse("This chat is read-only.");
@@ -2134,7 +2223,7 @@ const RESUME_FOR_EARLIER: &str = "Send a message to resume this chat, then load 
 /// Why the messages before those of `snapshot`, whose provider is gone, can't
 /// be loaded.
 fn earlier_withheld(snapshot: &chat::Snapshot) -> api::Error {
-    let message = if snapshot.exited && !translate::parked(snapshot) {
+    let message = if snapshot.exited && !translate::resumable(snapshot) {
         "This chat ended. Its earlier messages can't be loaded here."
     } else {
         RESUME_FOR_EARLIER

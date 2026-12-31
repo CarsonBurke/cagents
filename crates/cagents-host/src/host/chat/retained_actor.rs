@@ -2481,6 +2481,23 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
     host: &SharedHost,
     source: &Session,
 ) -> Result<bool, chat::protocol::SetupError> {
+    finish_exited_attachment(host, source, false)
+}
+
+/// While a phone follows the chat, a failed resume must leave the watch and
+/// the unsent message in place. An explicit close still removes the record.
+pub(super) fn finish_exited_attachment_for_resume(
+    host: &SharedHost,
+    source: &Session,
+) -> Result<bool, chat::protocol::SetupError> {
+    finish_exited_attachment(host, source, host.watchers().mobile_follows(source.id))
+}
+
+fn finish_exited_attachment(
+    host: &SharedHost,
+    source: &Session,
+    followed: bool,
+) -> Result<bool, chat::protocol::SetupError> {
     let (target, ending) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let Some(record) = state.chats.get(&source.id) else {
@@ -2504,8 +2521,10 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
             super::CloseTarget::from_record(record),
             if record.handle().lost_helper() {
                 Ending::Lost
-            } else if record.handle().provider_parked() {
-                Ending::ReopeningParked
+            } else if record.handle().provider_parked()
+                || (followed && super::resumes_ended(&record.handle()))
+            {
+                Ending::Reopening
             } else {
                 Ending::Stopped
             },
@@ -3526,16 +3545,15 @@ enum Ending {
     /// Its helper died and nothing it ran is left. As [`Self::Stopped`], but
     /// nobody asked for it, so what its agent was doing goes on.
     Lost,
-    /// The already parked resident remains the conversation's logical
-    /// attachment until a successor commits its adoption.
-    ReopeningParked,
+    /// Keep a parked or watched chat attached until a successor takes over.
+    Reopening,
 }
 
 impl Ending {
     fn preflight(self, host: &SharedHost, source: &Session) -> Result<(), String> {
         match self {
             Self::Closed => super::super::agent_execution::preflight_retirement(host, source),
-            Self::Stopped | Self::Lost | Self::ReopeningParked => Ok(()),
+            Self::Stopped | Self::Lost | Self::Reopening => Ok(()),
         }
     }
 
@@ -3543,9 +3561,7 @@ impl Ending {
         match self {
             Self::Closed => super::super::agent_execution::retired(host, source),
             Self::Lost => super::super::agent_execution::lost(host, source),
-            Self::Stopped | Self::ReopeningParked => {
-                super::super::agent_execution::stopped(host, source)
-            }
+            Self::Stopped | Self::Reopening => super::super::agent_execution::stopped(host, source),
         }
     }
 }
@@ -3894,13 +3910,13 @@ fn close_with_target_inner(
             }
             // Cleanup attached without a worker for a view proved closed; the
             // helper's pair is rechecked below before anything is ended.
-            // An already-completed outdated actor retired as a stop may also
+            // An already-completed outdated actor retired for a start may also
             // carry stale terminal-origin metadata with no live worker; the
             // check below still requires close proof if a paired holder exists.
             (Some(terminal), None)
                 if !state.terminals.contains_key(&terminal.id)
                     && (record.handle().is_close_only()
-                        || (ending == Ending::Stopped
+                        || (matches!(ending, Ending::Stopped | Ending::Reopening)
                             && record.handle().is_completed()
                             && super::capacity::is_outdated_actor(record))) =>
             {
@@ -3997,7 +4013,7 @@ fn close_with_target_inner(
         scope.as_ref().map_err(String::as_str),
     )?;
     let stale_terminal_origin = pair_holder.is_none()
-        && ending == Ending::Stopped
+        && matches!(ending, Ending::Stopped | Ending::Reopening)
         && handle.is_completed()
         && super::capacity::is_outdated_identity(source.id, &identity)
         && source.terminal.as_ref().is_some_and(|terminal| {
@@ -4249,7 +4265,10 @@ fn remove_closed_resident(
                     .into(),
             );
         }
-        if ending == Ending::ReopeningParked {
+        if ending == Ending::Reopening {
+            // Keep the exact pair together for a retry. Its worker is closed
+            // with a receipt above and retired with this record on adoption.
+            state.chats[&source.id].stream().retired_for_resume = true;
             return Ok(());
         }
         if let Some((terminal, _)) = paired {
@@ -4289,7 +4308,7 @@ fn remove_closed_resident(
         if let Some(notifications) = state.services.notifications() {
             match ending {
                 Ending::Closed => notifications.retire(source.id),
-                Ending::Stopped | Ending::Lost | Ending::ReopeningParked => {
+                Ending::Stopped | Ending::Lost | Ending::Reopening => {
                     notifications.clear_session_waiting(source.id)
                 }
             }
@@ -4519,7 +4538,7 @@ fn close_verified_unattached(
         if let Some(notifications) = state.services.notifications() {
             match ending {
                 Ending::Closed => notifications.retire(requested.id),
-                Ending::Stopped | Ending::Lost | Ending::ReopeningParked => {
+                Ending::Stopped | Ending::Lost | Ending::Reopening => {
                     notifications.clear_session_waiting(requested.id)
                 }
             }
