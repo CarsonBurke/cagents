@@ -2,9 +2,6 @@ package dev.cagents.mobile
 
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.firstMessage
-import dev.cagents.mobile.client.shortStarter
-import dev.cagents.mobile.client.showsBeginning
-import dev.cagents.mobile.client.startingTask
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.Item
@@ -88,31 +85,15 @@ class DeliveryHeadingTest {
         loaded = true,
     )
 
-    /** #12222: the start of a chat another chat started was taken for history that failed to load. */
-    @Test
-    fun theTaskThatStartedAChatSaysSo() {
-        val chat = chat(task, ItemBody.Text("All fine."), task)
-        assertEquals("0", chat.startingTask?.id)
-        assertTrue(chat.showsBeginning)
-        // Alone, its row says it already.
-        assertFalse(chat(task, ItemBody.Text("All fine.")).showsBeginning)
-        val heading = task.heading(started = true)
-        assertEquals("Started by Tidy the release notes and links", heading)
-        assertEquals("Started by Tidy the release no…", shortStarter(heading))
-        assertEquals("Started by tester", shortStarter("Started by tester"))
-        val question = chat(task.copy(summary = "Which links?"))
-        assertNull(question.startingTask)
-        assertFalse(question.showsBeginning)
-    }
-
     @Test
     fun aChatBeginsOnlyWhereNothingComesBefore() {
+        val asked = ItemBody.Text("Look here")
+        assertEquals("0", chat(asked, ItemBody.Text("Done")).firstMessage?.id)
+        assertEquals("0", chat(task, ItemBody.Text("Done")).firstMessage?.id)
         assertNull(chat(task, state = ConversationState(hasEarlier = true)).firstMessage)
         assertNull(chat(task, state = ConversationState(loadingEarlier = true)).firstMessage)
-        assertFalse(chat(ItemBody.Delivery(DeliveryKind.Notice, summary = "Earlier messages are not shown"), task, task).showsBeginning)
-        val asked = ItemBody.Text("Look here")
-        assertFalse(chat(asked, ItemBody.Text("Done")).showsBeginning)
-        assertTrue(chat(asked, ItemBody.Text("Done"), asked).showsBeginning)
+        // The computer says itself that it left some out.
+        assertNull(chat(ItemBody.Delivery(DeliveryKind.Notice, summary = "Earlier messages are not shown"), task).firstMessage)
     }
 
     @Test

@@ -3575,6 +3575,11 @@ impl Cagents {
                         let missed = runtime.space_left_by(&pending).filter(|_| !starting);
                         if let Some(page) = missed {
                             runtime.page_missed(page, Some(error.clone()));
+                            // The chat reports the same refusal as its error.
+                            if page == view::Page::Earlier && runtime.page_failure().is_some() {
+                                runtime.said_above(error.clone());
+                                runtime.refresh_failure_ui();
+                            }
                         }
                         // It is asked for once more, or the space left for it
                         // says that it failed.

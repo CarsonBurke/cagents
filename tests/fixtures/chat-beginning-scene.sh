@@ -6,6 +6,7 @@
 #
 #   agent   a chat another one started, from its first message on.
 #   open    the same, with that message open.
+#   top     the same once it is longer than the view, scrolled back to its top.
 #   bot     a chat that is a run of an automation.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
@@ -70,6 +71,16 @@ shot agent
 "$ne" drive click 'Show delivery details' >/dev/null
 sleep 1
 shot open
+"$ne" drive click 'Hide delivery details' >/dev/null
+links=$("$ne" cli --json agent list | jq -er '[.data.agents[] | select(.name == "links")][0].id')
+in_config fixture-reply.md "$(for page in $(seq 1 30); do
+    printf '%s\n\n' "Page $page: every link on it opens the page it names."
+done)"
+"$ne" cli agent send "$links" 'List every page you looked at.' >/dev/null
+sleep 6
+"$ne" drive scroll --at "$((260 + (width - 270) / 2)),400" v -- -80 >/dev/null
+sleep 2
+shot top
 
 jq -n --arg project "$project" '{
     name: "Morning review",

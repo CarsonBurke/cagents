@@ -2,11 +2,28 @@
 //! doesn't take it for history that failed to load.
 
 use super::*;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// How much of the name of the chat that started this one its row draws. The
 /// rest of the line is for the task.
 const STARTER_CHARS: usize = 32;
 const STARTED_BY: &str = "Started by";
+/// How far above the view the chat's start is before a row is put there. The
+/// first message has then left the view, or its upper edge has, so the row
+/// comes in unseen.
+const OUT_OF_SIGHT: f32 = 24.0;
+
+/// Who started a chat, as its start says it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum Starter {
+    /// The person, which needs no saying, or nobody the app knows of.
+    #[default]
+    Person,
+    /// Another chat, whose task its first message is.
+    Chat,
+    /// The bot of this name.
+    Bot(String),
+}
 
 /// `heading`, a message's, as it reads where the message started the chat.
 pub(super) fn opening_heading(heading: String) -> String {
@@ -19,10 +36,11 @@ pub(super) fn opening_heading(heading: String) -> String {
 /// [`opening_heading`] as the row draws it before the start of the task.
 pub(super) fn short_opening(heading: &str) -> String {
     let starter = heading.strip_prefix(STARTED_BY).unwrap_or(heading).trim();
-    format!(
-        "{STARTED_BY} {}",
-        Runtime::short_description(starter, STARTER_CHARS)
-    )
+    // By what reads as one character, so that no emoji is cut in two.
+    match starter.grapheme_indices(true).nth(STARTER_CHARS) {
+        Some((end, _)) => format!("{STARTED_BY} {}…", starter[..end].trim_end()),
+        None => format!("{STARTED_BY} {starter}"),
+    }
 }
 
 impl Runtime {
@@ -60,21 +78,46 @@ impl Runtime {
         else {
             return false;
         };
-        !sender.is_empty()
+        *self.starter.borrow() == Starter::Chat
+            && !sender.is_empty()
             && (summary.is_empty() || summary.trim() == body.trim())
             && self
                 .first_message()
                 .is_some_and(|first| first.id == item.id)
     }
 
-    /// What stands above the chat's first message. A chat that is only one
-    /// message and the answer to it needs nothing there.
+    /// Whether the row of the chat's first message can say who started it.
+    pub(super) fn starts_with_task(&self) -> bool {
+        *self.starter.borrow() == Starter::Chat && self.first_message().is_some()
+    }
+
+    /// Notes that the chat's start has scrolled out of view, from when on
+    /// [`Self::beginning`] marks it. In a chat that fits the view, whoever
+    /// reads it sees that there is no more, and the mark would push every
+    /// message down.
+    pub(super) fn watch_beginning(&self) {
+        let Some(first) = self.first_message() else {
+            return;
+        };
+        if self.start_passed.borrow().as_ref() == Some(&first.id)
+            || self.parent_scroll().offset_from_top() < OUT_OF_SIGHT
+        {
+            return;
+        }
+        // One laid out for other messages says nothing about these.
+        if self.settled_history_scroll().is_some() {
+            self.start_passed.replace(Some(first.id.clone()));
+        }
+    }
+
+    /// What stands above the chat's first message.
     pub(super) fn beginning(&self) -> Option<String> {
-        self.first_message()?;
-        if let Some(bot) = self.started_by_bot.borrow().as_deref() {
+        let first = self.first_message()?;
+        if let Starter::Bot(bot) = &*self.starter.borrow() {
             return Some(format!("{STARTED_BY} {bot}"));
         }
-        (self.turns.len() > 1).then(|| "Beginning of chat".to_owned())
+        (self.start_passed.borrow().as_ref() == Some(&first.id))
+            .then(|| "Beginning of chat".to_owned())
     }
 
     /// Whether the row above the first message offers the earlier ones, whose
@@ -93,15 +136,23 @@ impl Runtime {
 }
 
 impl Cagents {
-    /// The bot whose run `runtime`'s chat is, by name, where its start shows.
-    pub(super) fn starting_bot(&self, runtime: &Runtime) -> Option<String> {
-        runtime.first_message()?;
+    /// Who started `runtime`'s chat, where its start shows.
+    pub(super) fn starter(&self, runtime: &Runtime) -> Starter {
+        if runtime.first_message().is_none() {
+            return Starter::Person;
+        }
         let id = runtime.target.card.as_uuid();
-        let agent = (self.workspace_model.agents.iter()).find(|agent| agent.id.as_uuid() == id)?;
-        let crate::agent_execution::Origin::Automation { id } = agent.origin else {
-            return None;
-        };
-        self.bot_summary(id).map(|bot| bot.name.clone())
+        let mut agents = self.workspace_model.agents.iter();
+        match agents
+            .find(|agent| agent.id.as_uuid() == id)
+            .map(|agent| &agent.origin)
+        {
+            Some(crate::agent_execution::Origin::Child { .. }) => Starter::Chat,
+            Some(crate::agent_execution::Origin::Automation { id }) => self
+                .bot_summary(*id)
+                .map_or(Starter::Person, |bot| Starter::Bot(bot.name.clone())),
+            _ => Starter::Person,
+        }
     }
 }
 

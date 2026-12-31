@@ -766,7 +766,7 @@ impl Runtime {
                 .hash(&mut hasher);
         }
         turn.key.hash(&mut hasher);
-        (turn.prompt.first() == Some(&0) && self.first_message().is_some()).hash(&mut hasher);
+        (turn.prompt.first() == Some(&0) && self.starts_with_task()).hash(&mut hasher);
         self.find
             .as_ref()
             .filter(|_| self.find_turn_matches(&turn.key))

@@ -1841,7 +1841,7 @@ impl Runtime {
         self.own_error()
             .filter(|_| !self.pane_speaks_for_connection())
             .into_iter()
-            .chain(self.snapshot.error.as_deref())
+            .chain(self.provider_error())
             .filter(|message| !chat::failure::is_notice(message))
     }
 

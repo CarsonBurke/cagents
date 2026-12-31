@@ -86,13 +86,12 @@ import dev.cagents.mobile.client.TimelineMemo
 import dev.cagents.mobile.client.WorkShown
 import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.allowPicturesHint
+import dev.cagents.mobile.client.firstMessage
 import dev.cagents.mobile.client.leavesBehind
 import dev.cagents.mobile.client.pictureHint
 import dev.cagents.mobile.client.queueTitle
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
-import dev.cagents.mobile.client.showsBeginning
-import dev.cagents.mobile.client.startingTask
 import dev.cagents.mobile.client.transcriptRows
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.Feature
@@ -103,6 +102,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** How far from the newest item still counts as at the end. */
@@ -480,11 +480,10 @@ private fun Transcript(
         }
     }
     val agents = remember(conversation.state.subagents) { conversation.state.subagents.associate { it.id to it.description } }
-    val startingTask = conversation.startingTask?.id
-    val rowContext = remember(details, updateOn, conversation.streamingTextId, toNewest, onWorked, pictures, noPictures, agents, startingTask) {
+    val rowContext = remember(details, updateOn, conversation.streamingTextId, toNewest, onWorked, pictures, noPictures, agents) {
         TimelineContext(
             if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId, toNewest, onWorked,
-            pictures.takeIf { noPictures == null }, noPictures, agents, startingTask,
+            pictures.takeIf { noPictures == null }, noPictures, agents,
         )
     }
 
@@ -512,6 +511,19 @@ private fun Transcript(
             .drop(1)
             .filter { !it }
             .collect { onFollow(atEnd) }
+    }
+
+    // Marked once the chat's start is out of view: one that fits the view shows that there is no more, and the
+    // mark would push its messages down.
+    val start = conversation.firstMessage?.id
+    var startPassed by rememberSaveable(session, start) { mutableStateOf(false) }
+    LaunchedEffect(listState, start) {
+        if (start != null) {
+            // The list still has the layout of whatever it held before.
+            withFrameNanos { }
+            snapshotFlow { listState.canScrollForward }.first { it }
+            startPassed = true
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -542,7 +554,7 @@ private fun Transcript(
                     }
                 }
             }
-            if (conversation.showsBeginning) {
+            if (start != null && startPassed) {
                 item(key = "beginning") {
                     Text(
                         "Beginning of chat",

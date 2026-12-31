@@ -7563,13 +7563,12 @@ fn history_failure_can_retry_at_the_same_edge() {
         } else {
             settle(&mut app, card, Err("temporary history failure".into()));
         }
-        // Where the page itself failed, its row says so and asks again.
-        assert_eq!(chat_runtime(&app, card).earlier_failed(), !provider_failure);
-        if provider_failure {
-            scrolled(&mut app, target, scroll, Some(view::Page::Earlier));
-        } else {
-            drop(app.handle_chat_ui(Action::RetryHistory(target)));
-        }
+        // Its row says so and asks again.
+        assert!(
+            chat_runtime(&app, card).earlier_failed(),
+            "provider failure: {provider_failure}"
+        );
+        drop(app.handle_chat_ui(Action::RetryHistory(target)));
         assert_eq!(
             chat_runtime(&app, card).commands.in_flight().unwrap().page,
             Some(view::Page::Earlier),

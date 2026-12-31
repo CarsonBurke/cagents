@@ -1,6 +1,6 @@
 use super::super::tests::{chat_runtime, publish, settle, visible_text};
 use super::*;
-use crate::agent_execution::{Agent, Origin};
+use crate::agent_execution::{Agent, Lineage, Origin};
 
 const LONG: &str = "Tidy the release notes and check that every link in them works";
 
@@ -25,8 +25,25 @@ fn answered(id: &str, text: &str) -> chat::Item {
     test_support::said(id, chat::Role::Assistant, text)
 }
 
-fn shown(items: &[chat::Item]) -> Vec<String> {
+/// Lists the chat's agent as one that `origin` started.
+fn started_by(app: &mut Cagents, target: Target, origin: Origin) {
+    let mut agent = Agent::fixture_placed_in(crate::model::ChannelId::new());
+    agent.id = crate::model::AgentId::from_uuid(target.card.as_uuid());
+    agent.origin = origin;
+    app.workspace_model.agents.push(agent);
+}
+
+fn another_chat() -> Origin {
+    Origin::Child {
+        parent: Lineage(crate::model::TerminalId::new()),
+    }
+}
+
+/// The chat's lines once its message `first` was scrolled out of view.
+fn shown_after(first: &str, items: &[chat::Item]) -> Vec<String> {
     let (app, target, _handle) = test_support::mounted_chat(items);
+    let runtime = chat_runtime(&app, target.card);
+    runtime.start_passed.replace(Some(first.into()));
     visible_text(&app, target.card)
 }
 
@@ -38,12 +55,19 @@ fn says(lines: &[String], text: &str) -> bool {
 /// of one, and was taken for the place where history stopped loading.
 #[test]
 fn the_task_that_started_a_chat_heads_it_as_such() {
-    let lines = shown(&[
+    let items = [
         sent("task", LONG, "Read the changelog first."),
         answered("answer", "Done."),
         sent("later", LONG, "Now the footer."),
-    ]);
-    assert!(says(&lines, "Beginning of chat"), "{lines:?}");
+    ];
+    let (mut app, target, _handle) = test_support::mounted_chat(&items);
+    // The person started this one, and had cleared it or not yet written.
+    started_by(&mut app, target, Origin::User);
+    let lines = visible_text(&app, target.card);
+    assert!(!says(&lines, "Started by"), "{lines:?}");
+    app.workspace_model.agents.clear();
+    started_by(&mut app, target, another_chat());
+    let lines = visible_text(&app, target.card);
     let opening = (lines.iter())
         .find(|line| line.starts_with("Started by"))
         .unwrap_or_else(|| panic!("no opening row in {lines:?}"));
@@ -74,6 +98,20 @@ fn a_short_name_is_kept_whole() {
 }
 
 #[test]
+fn a_long_name_is_cut_between_characters_as_they_read() {
+    let family = "👨\u{200d}👩\u{200d}👧";
+    let before = "a".repeat(STARTER_CHARS - 1);
+    assert_eq!(
+        short_opening(&format!("Started by {before}{family}")),
+        format!("Started by {before}{family}")
+    );
+    assert_eq!(
+        short_opening(&format!("Started by {before}{family}{family}")),
+        format!("Started by {before}{family}…")
+    );
+}
+
+#[test]
 fn a_chat_begins_only_where_nothing_comes_before() {
     let items = [
         asked("first", "Look here"),
@@ -81,9 +119,9 @@ fn a_chat_begins_only_where_nothing_comes_before() {
         asked("second", "And here"),
         answered("two", "Done too."),
     ];
-    assert!(says(&shown(&items), "Beginning of chat"));
-    // One question and its answer show all there is.
-    assert!(!says(&shown(&items[..2]), "Beginning of chat"));
+    assert!(says(&shown_after("first", &items), "Beginning of chat"));
+    // Another chat had this place before, or this one before it was cleared.
+    assert!(!says(&shown_after("gone", &items), "Beginning of chat"));
     // The provider says itself that it left some out.
     let mut notice = test_support::said(
         "notice",
@@ -94,9 +132,11 @@ fn a_chat_begins_only_where_nothing_comes_before() {
     let cut: Vec<_> = std::iter::once(notice)
         .chain(items.iter().cloned())
         .collect();
-    assert!(!says(&shown(&cut), "Beginning of chat"));
+    assert!(!says(&shown_after("notice", &cut), "Beginning of chat"));
 
     let (mut app, target, handle) = test_support::mounted_chat(&items);
+    let runtime = chat_runtime(&app, target.card);
+    runtime.start_passed.replace(Some("first".into()));
     publish(&mut app, target, &handle, |snapshot| {
         snapshot.has_earlier = true
     });
@@ -122,6 +162,7 @@ fn a_chat_begins_only_where_nothing_comes_before() {
 fn the_first_row_changes_once_it_is_known_to_be_the_first() {
     let (mut app, target, handle) =
         test_support::mounted_chat(&[sent("task", "tester", "Check it."), answered("a", "Done.")]);
+    started_by(&mut app, target, another_chat());
     publish(&mut app, target, &handle, |snapshot| {
         snapshot.has_earlier = true
     });
@@ -134,8 +175,6 @@ fn the_first_row_changes_once_it_is_known_to_be_the_first() {
     });
     let lines = visible_text(&app, target.card);
     assert!(says(&lines, "Started by tester: Check it."), "{lines:?}");
-    // That row says it: the chat has nothing else to tell apart.
-    assert!(!says(&lines, "Beginning of chat"), "{lines:?}");
 }
 
 /// Codex says only that there are earlier messages, so no space stands for
@@ -167,16 +206,85 @@ fn earlier_messages_that_could_not_be_read_say_so_and_can_be_asked_for_again() {
     assert!(!says(&visible_text(&app, card), "couldn’t be read"));
 }
 
+/// Codex and Oh My Pi take the request and refuse it only later, as an error
+/// of the chat.
+#[test]
+fn earlier_messages_the_provider_refuses_are_missed_where_they_would_stand() {
+    const REFUSED: &str = "history page unavailable";
+    let (mut app, target, handle) =
+        test_support::mounted_chat(&[asked("second", "And here"), answered("two", "Done too.")]);
+    let card = target.card;
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = true
+    });
+    drop(app.handle_chat_ui(Action::Command(target, Command::LoadEarlier)));
+    // Refused after the request was answered, again with the same words, and
+    // then before it was.
+    for late in [true, true, false] {
+        if late {
+            settle(&mut app, card, Ok(()));
+        }
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.error = Some(REFUSED.into())
+        });
+        if !late {
+            settle(&mut app, card, Ok(()));
+        }
+        let lines = visible_text(&app, card);
+        assert!(
+            says(&lines, "Earlier messages couldn’t be read."),
+            "{lines:?}"
+        );
+        assert!(!says(&lines, REFUSED), "said once, above: {lines:?}");
+        assert!(chat_runtime(&app, card).reported_errors().next().is_none());
+        if late {
+            // The last round hears of it anew.
+            drop(app.handle_chat_ui(Action::RetryHistory(target)));
+        }
+        assert_eq!(
+            chat_runtime(&app, card).commands.in_flight().is_some(),
+            late
+        );
+    }
+    // A turn that fails says so at the end as ever.
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.error = Some("the model is overloaded".into())
+    });
+    let lines = visible_text(&app, card);
+    assert!(says(&lines, "overloaded"), "{lines:?}");
+}
+
+/// Reported before the request was answered, it has already been put at the
+/// end, which is no longer where it is said.
+#[test]
+fn a_refusal_reported_first_leaves_the_end_of_the_chat() {
+    let (mut app, target, handle) =
+        test_support::mounted_chat(&[asked("second", "And here"), answered("two", "Done too.")]);
+    let card = target.card;
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = true
+    });
+    for answer in [Ok(()), Err("refused".to_owned())] {
+        publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+        drop(app.handle_chat_ui(Action::Command(target, Command::LoadEarlier)));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.error = Some("refused".into())
+        });
+        settle(&mut app, card, answer);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.earlier_failed());
+        assert!(runtime.failures.is_empty());
+        assert!(runtime.reported_errors().next().is_none());
+    }
+}
+
 #[test]
 fn a_bots_run_begins_with_the_bots_name() {
     let (mut app, target, _handle) =
         test_support::mounted_chat(&[asked("task", "Look at the feed"), answered("a", "Done.")]);
     let mut bot = crate::automation_ui::test_support::automation();
     bot.definition.name = "Feed watch".into();
-    let mut agent = Agent::fixture_placed_in(crate::model::ChannelId::new());
-    agent.id = crate::model::AgentId::from_uuid(target.card.as_uuid());
-    agent.origin = Origin::Automation { id: bot.id };
-    app.workspace_model.agents.push(agent);
+    started_by(&mut app, target, Origin::Automation { id: bot.id });
     let Some(crate::automation_ui::Effect::Request { sequence, .. }) =
         (app.automation_ui).update(crate::automation_ui::Action::ReadList)
     else {

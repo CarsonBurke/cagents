@@ -81,7 +81,6 @@ import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.ago
 import dev.cagents.mobile.client.elapsed
 import dev.cagents.mobile.client.failure
-import dev.cagents.mobile.client.shortStarter
 import dev.cagents.mobile.client.stepLine
 import dev.cagents.mobile.client.stepStatus
 import dev.cagents.mobile.client.tallyOf
@@ -119,8 +118,6 @@ internal class TimelineContext(
     val noPictures: String? = null,
     /** The names of the agents this conversation lists, by their IDs. */
     val agents: Map<String, String> = emptyMap(),
-    /** The item another chat started this one with, by its ID. */
-    val startingTask: String? = null,
 )
 
 /** One row of the timeline: prose in full, work as lines that open on a tap. */
@@ -389,15 +386,14 @@ internal fun workedLine(row: TimelineRow.Worked): String =
 /**
  * What another agent or a background task sent: one line that says who sent
  * it and how it starts, as the desktop's does. A tap opens the whole of it.
- * What [started] the chat says so.
  */
 @Composable
-internal fun DeliveryRow(item: Item, body: ItemBody.Delivery, agents: Map<String, String>, started: Boolean = false) {
+internal fun DeliveryRow(item: Item, body: ItemBody.Delivery, agents: Map<String, String>) {
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
     // A heading alone opens too, but only where the line cuts it.
     var cut by remember(item.id) { mutableStateOf(false) }
     val hasBody = body.body.isNotBlank()
-    val heading = remember(body, agents, started) { body.heading(agents, started) }
+    val heading = remember(body, agents) { body.heading(agents) }
     val start = remember(body, heading) {
         if (hasBody) openingWords(body.body, after = body.summary.takeIf(heading::endsWith).orEmpty()) else ""
     }
@@ -407,7 +403,7 @@ internal fun DeliveryRow(item: Item, body: ItemBody.Delivery, agents: Map<String
                 DeliveryKind.Message, DeliveryKind.Report -> Icons.AutoMirrored.Outlined.Chat
                 DeliveryKind.Notice, DeliveryKind.Unknown -> Icons.Outlined.NotificationsNone
             },
-            text = AnnotatedString(if (open || start.isEmpty()) heading else "${if (started) shortStarter(heading) else heading}: $start"),
+            text = AnnotatedString(if (open || start.isEmpty()) heading else "$heading: $start"),
             glyph = if (item.failure != null || body.reportsFailure) StepGlyph.Failed else StepGlyph.None,
             time = null,
             open = open,

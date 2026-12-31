@@ -144,8 +144,9 @@ struct GlobalKey {
     reset_controls_hash: Option<u64>,
     notice_context_hash: u64,
     schedule_stops_hash: u64,
-    /// Whether the chat's first message heads the window, which its row says.
-    starts_here: bool,
+    /// Whether the window begins with the task another chat started this one
+    /// with, which its row says.
+    starts_with_task: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1322,7 +1323,7 @@ impl Runtime {
             reset_controls_hash,
             notice_context_hash,
             schedule_stops_hash,
-            starts_here: self.first_message().is_some(),
+            starts_with_task: self.starts_with_task(),
         };
 
         let (prefix_key, prefix_specs) = self.build_prefix_specs(unloaded, reset_controls);
