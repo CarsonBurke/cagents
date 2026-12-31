@@ -8,13 +8,13 @@
       "Read a pull request or an issue on a full-width page, and act on it there.",
       "See an agent's plan in the inspector beside its chat.",
       "Add an account from a short list of agents, and compare in one menu what each has left and when it resets.",
-      "Yellow and red now mark only what needs you."
+      "Permission requests put Allow once and Deny first; wider choices are behind the arrows beside them."
     ],
     "fixed": [
-      "After an update or a restart, chats connect again by themselves, and one whose agent had stopped goes on when you write, also one that 0.2.25 left stuck.",
-      "A failed reply says once what went wrong and why, and always offers Try again.",
+      "After an update or a restart, chats connect again by themselves. A Claude or Antigravity chat whose agent had stopped goes on when you write, even if 0.2.25 left it stuck.",
+      "A failed reply says once what went wrong, and long replies from Claude, Codex and Oh My Pi now offer Try again too.",
       "Switching channels shows its panes in place at once: they no longer stop halfway or slide in each time.",
-      "A paused Claude or Codex chat scrolls back through every message, and long chats no longer stop at grey lines."
+      "A paused Claude or Codex chat scrolls back through every message. In long chats, history that stayed grey now loads by itself, or offers Retry."
     ],
     "install": [
       "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
