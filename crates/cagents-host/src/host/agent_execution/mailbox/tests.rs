@@ -1328,6 +1328,62 @@ fn compaction_queue_never_transfers_to_a_replacement_actor() {
     assert_eq!(fixture.actor.compaction_count(), 0);
 }
 
+/// The daemon ends only once nothing holds a chat it replaced, and its
+/// services keep the courier's handle until then.
+#[test]
+fn a_stopped_courier_lets_go_of_a_replaced_chat_with_a_queued_compaction() {
+    use crate::agent_execution::{Compaction, CompactionState, Operation, Reply};
+    use crate::chat::runtime::courier_tests::RequestRaceFixture;
+    let Delivering {
+        courier: kept,
+        host,
+        registry,
+        session,
+        actor,
+        _directory,
+        ..
+    } = Delivering::new(&[]);
+    host.lock()
+        .unwrap()
+        .services
+        .set_execution_registry(Some(registry));
+    let compact = || {
+        let operation = Operation::Compact(session.to_string());
+        super::super::process(&host, Authority::default(), operation)
+    };
+    let courier = Courier {
+        handle: kept.clone(),
+        thread: None,
+    };
+    actor.set_persons_queue(true);
+    let queued = Reply::Compact(Compaction {
+        session,
+        state: CompactionState::Queued,
+    });
+    assert_eq!(compact().unwrap(), queued);
+
+    let replaced = actor.handle.compaction_owner();
+    let successor = RequestRaceFixture::new();
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&session)
+        .unwrap()
+        .set_handle_for_test(successor.handle.clone());
+    drop(actor);
+    assert!(kept.has_pending_compaction(session));
+    assert!(
+        replaced.upgrade().is_some(),
+        "its compaction still holds it"
+    );
+    drop(courier);
+    assert!(replaced.upgrade().is_none());
+
+    // Nor does a request that comes later hold one that nothing will compact.
+    assert!(compact().is_err());
+    assert!(!kept.has_pending_compaction(session));
+}
+
 impl Delivering {
     /// `bodies` are written oldest first.
     fn new(bodies: &[&str]) -> Self {

@@ -469,7 +469,7 @@ fn find_reaches_words_from_before_an_omp_compaction() {
     ));
 
     // One answer can run out of time before it has read both rows.
-    let matches = |saved: &Replay| {
+    let matches = |saved: &mut Replay| {
         let mut search = Request {
             chat: crate::model::TerminalId::new(),
             query: "lighthouse".into(),
@@ -483,7 +483,7 @@ fn find_reaches_words_from_before_an_omp_compaction() {
         };
         let mut matches = 0;
         loop {
-            let found = saved.stored.store.reader().find(&search).unwrap();
+            let found = saved.stored.store.reader().unwrap().find(&search).unwrap();
             matches += found.matches.len();
             if found.done {
                 return matches;
@@ -491,7 +491,7 @@ fn find_reaches_words_from_before_an_omp_compaction() {
             search.from = Start::Before(found.next);
         }
     };
-    assert_eq!(matches(&saved), 0);
+    assert_eq!(matches(&mut saved), 0);
     assert_eq!(
         saved.stored.store.earlier_for_find(true, false),
         Earlier::Loading
@@ -505,7 +505,7 @@ fn find_reaches_words_from_before_an_omp_compaction() {
     assert!(saved.apply(answered).is_empty());
     assert!(!saved.stored.history_loading);
 
-    assert_eq!(matches(&saved), 1);
+    assert_eq!(matches(&mut saved), 1);
     assert_eq!(
         saved.stored.store.earlier_for_find(true, false),
         Earlier::None

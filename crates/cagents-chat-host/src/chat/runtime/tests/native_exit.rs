@@ -85,6 +85,7 @@ fn ended(
     let ownership = NativeOwnership::New(Box::new(source), Default::default(), None);
     let (send, receive) = crossbeam_channel::unbounded();
     let handle = LocalHandle::start_inner(
+        &Default::default(),
         spec,
         adapter,
         initial,

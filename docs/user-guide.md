@@ -506,6 +506,10 @@ floats over the side. The sidebar's edge works the same way.
   terminal or an editor the section opens by default, and folding it there folds
   it in that pane until cagents restarts. A folder that is not a Git worktree
   lists its files without tabs, and a window of another computer has no search.
+- **Plan** leads a chat's inspector while its agent works to a plan: the step in
+  hand, what is left, and one line that shows the finished steps. While the
+  inspector is closed, a line under the inspector button fills as steps finish,
+  and its tooltip names the step in hand.
 - **Work** lists what the focused chat worked on (see
   [A chat's work](#a-chats-work)). It appears once there is
   something to list.
@@ -2961,6 +2965,13 @@ works where the agent can read a message midway and waits for the turn to end
 otherwise, and `Ctrl+Shift+Enter` sends
 the other way. Claude Code reads messages midway from version 2.1.286; with an
 older one they wait and are sent together when the turn ends.
+
+From Claude Code 2.1.354, a message sent this way doesn't wait for one long shell
+command either: after a few seconds the command goes on in the background, Claude
+reads the message, and it hears when the command ends. **Stop** during that turn ends
+the command too, and Claude Code stops one that runs in the background for 30 minutes.
+In a run, such as a bot's or the first task of an agent another agent started, the
+command stays where it is and the message waits.
 
 Everything waiting is listed in the queue above the composer, one line per
 message: its pictures, the start of its text, how many other files it carries and

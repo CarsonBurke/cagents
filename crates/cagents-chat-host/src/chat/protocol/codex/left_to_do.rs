@@ -114,6 +114,23 @@ impl Codex {
         }
     }
 
+    /// A stopped process cannot still have a turn with extra access. Its
+    /// thread may already be disconnected, so preserve exactly the other
+    /// obligations we last published, including any still to be taken up.
+    pub(super) fn clear_given_at_exit(&mut self, step: &mut Step) {
+        self.given.clear();
+        if let Ok(Value::Object(mut left)) = serde_json::from_str(&self.left_told)
+            && left.remove("given").is_some()
+        {
+            self.left_told = if left.is_empty() {
+                String::new()
+            } else {
+                Value::Object(left).to_string()
+            };
+            step.events.push(Event::LeftToDo(self.left_told.clone()));
+        }
+    }
+
     /// Tells what is left to do where that has changed.
     pub(super) fn tell_left_to_do(&mut self, step: &mut Step) {
         // A chat that only shows its thread has yet to take that up.

@@ -19,6 +19,18 @@ struct Start {
     last: Instant,
     answering: Option<Duration>,
     parts: String,
+    helpers: Helpers,
+}
+
+/// The helpers of an earlier daemon's chats that a start tried to take up again,
+/// whether or not it could.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Helpers {
+    pub(super) count: usize,
+    /// How long the one that took the longest did. Several are taken up side
+    /// by side, so the part of the start they belong to can take less than
+    /// all of them together, and no less than this one.
+    pub(super) slowest: Duration,
 }
 
 /// A start that is over.
@@ -29,6 +41,7 @@ pub(super) struct Report {
     pub(super) ready: Duration,
     /// Each part in order, with its milliseconds.
     pub(super) parts: String,
+    pub(super) helpers: Helpers,
 }
 
 /// This thread starts a daemon.
@@ -39,6 +52,7 @@ pub(super) fn begin() {
         last: now,
         answering: None,
         parts: String::new(),
+        helpers: Helpers::default(),
     }));
 }
 
@@ -51,6 +65,15 @@ pub(super) fn done(part: &str) {
         start.last = now;
         let separator = if start.parts.is_empty() { "" } else { ", " };
         let _ = write!(start.parts, "{separator}{part} {took:.1}");
+    });
+}
+
+/// These helpers were tried.
+pub(super) fn took_up(helpers: Helpers) {
+    START.with_borrow_mut(|start| {
+        if let Some(start) = start {
+            start.helpers = helpers;
+        }
     });
 }
 
@@ -71,6 +94,7 @@ pub(super) fn finish() -> Option<Report> {
         answering: start.answering.unwrap_or(ready),
         ready,
         parts: start.parts,
+        helpers: start.helpers,
     })
 }
 
@@ -86,6 +110,11 @@ mod tests {
         begin();
         done("lease");
         answering();
+        let helpers = Helpers {
+            count: 3,
+            slowest: Duration::from_millis(40),
+        };
+        took_up(helpers);
         done("the workspace");
         let report = finish().unwrap();
         let names = report
@@ -94,6 +123,7 @@ mod tests {
             .map(|part| part.rsplit_once(' ').unwrap().0)
             .collect::<Vec<_>>();
         assert_eq!(names, ["lease", "the workspace"]);
+        assert_eq!(report.helpers, helpers);
         assert!(report.answering <= report.ready);
         assert!(finish().is_none());
     }

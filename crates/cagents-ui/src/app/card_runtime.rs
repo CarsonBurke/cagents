@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use cagents_terminal_client::TerminalSurface;
 use cosmic::widget;
+#[cfg(target_os = "linux")]
 use url::Url;
 
 #[cfg(target_os = "linux")]

@@ -234,6 +234,8 @@ pub enum Action {
         offset: f32,
         viewport: f32,
     },
+    /// The pointer moved over a result that isn't the highlighted one.
+    Pointed(usize),
     /// Enter pressed in the search field; see [`State::query_entered`].
     QueryEntered,
     Run(MessageBox),
@@ -946,17 +948,6 @@ pub(super) fn overlay_card() -> cosmic::theme::Container<'static> {
     design::elevated()
 }
 
-/// A result row: filled when it is the selection, more faintly under the
-/// pointer, and ringed if it ever holds keyboard focus, as an assistive
-/// technology can give it. Tab keeps to the search field (see
-/// `palette_owns_keyboard`), so the fill is the one current row.
-fn palette_row_style(selected: bool) -> cosmic::theme::Button {
-    // The row Enter takes is filled with the text's ink at a selected
-    // control's strength, and the pointer's row at half that, so in the
-    // light theme too the hovered row never reads as a second selection.
-    sidebar::highlighted_row_style(selected)
-}
-
 impl Cagents {
     pub(super) fn update_palette(&mut self, action: Action) -> Task<Message> {
         // Every palette action is user input but the answers a command's run
@@ -1213,6 +1204,11 @@ impl Cagents {
             }
             Action::Scrolled { offset, viewport } => {
                 self.palette.results.reported(offset, viewport);
+                Task::none()
+            }
+            Action::Pointed(index) => {
+                // What a click takes and what Enter takes are one row.
+                self.select_palette_row(index);
                 Task::none()
             }
             Action::Run(MessageBox(message)) => self.run_palette_command(*message),
@@ -1956,14 +1952,19 @@ impl Cagents {
         ) else {
             return Task::none();
         };
+        self.select_palette_row(next);
+        self.reveal_palette_selection()
+    }
+
+    /// Highlights the result at `index`, which Enter then takes.
+    fn select_palette_row(&mut self, index: usize) {
         let selected = self
             .palette
             .results()
-            .nth(next)
+            .nth(index)
             .and_then(|entry| entry.identity.clone());
         self.palette.returning = None;
         self.palette.selected = selected;
-        self.reveal_palette_selection()
     }
 
     fn record_shortcut(&mut self, field: SettingsField, chord: String) -> Task<Message> {
@@ -3479,7 +3480,7 @@ impl Cagents {
             )
             .id(identity.widget_id())
             .name(label)
-            .class(palette_row_style(is_selected))
+            .class(sidebar::navigation_row_style(is_selected))
             // A row's highlight spans the search field's width, its glyph sits
             // in the column the field's own takes and its label starts on the
             // field's text column, while its shortcut ends the row's inset from
@@ -3501,9 +3502,13 @@ impl Cagents {
             ),
             _ => None,
         };
+        let pointed = crate::ui_controls::pointed(
+            button,
+            (!is_selected).then_some(Message::Palette(Action::Pointed(index))),
+        );
         row::owned(
             identity,
-            crate::ui_controls::listbox::option_of(button, is_selected, index, count),
+            crate::ui_controls::listbox::option_of(pointed, is_selected, index, count),
             edit,
         )
     }

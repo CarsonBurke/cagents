@@ -25,11 +25,16 @@ pub enum SessionKind {
 /// the update carries. Waiting never clears them; only a service stop installs.
 pub const UNRESOLVED_CHECKPOINT: &str = "An earlier update's checkpoint is unresolved.";
 pub const PRESERVATION_UNAVAILABLE: &str = "Terminal preservation is unavailable.";
+pub const PROVIDER_UNCONFIRMED: &str = "A chat's agent could not be confirmed stopped.";
 /// A source's blockers while a chat or terminal closes or opens. They clear by
 /// themselves, and the source names no session with them.
 pub const SESSION_CLOSING: &str = "Wait for native provider cleanup to finish.";
 pub const SESSION_OPENING: &str = "Wait for starting sessions to finish opening.";
-const CLEARED_ONLY_BY_SERVICE_STOP: &[&str] = &[UNRESOLVED_CHECKPOINT, PRESERVATION_UNAVAILABLE];
+const CLEARED_ONLY_BY_SERVICE_STOP: &[&str] = &[
+    UNRESOLVED_CHECKPOINT,
+    PRESERVATION_UNAVAILABLE,
+    PROVIDER_UNCONFIRMED,
+];
 
 /// A conversation has a delivery in flight: a run its dispatcher claimed but
 /// the provider hasn't started, which is never redispatched after a restart,
@@ -738,6 +743,9 @@ impl DaemonImpact {
                 }
                 PRESERVATION_UNAVAILABLE => {
                     "Running work cannot be kept through this update, and waiting will not change that. Installing it means stopping the background service and the work running in it."
+                }
+                PROVIDER_UNCONFIRMED => {
+                    "An agent could not be confirmed stopped, and waiting will not change that. Installing this update means stopping the background service and the work running in it."
                 }
                 _ => {
                     "The update could not confirm that running work can be preserved. Let pending work finish, check that chats and terminals respond, then try the update again."
@@ -2409,9 +2417,10 @@ pub(super) mod tests {
         daemon.blockers = vec![
             UNRESOLVED_CHECKPOINT.into(),
             PRESERVATION_UNAVAILABLE.into(),
+            PROVIDER_UNCONFIRMED.into(),
         ];
         let notices = daemon.review_notices();
-        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(notices.len(), 3, "{notices:?}");
         assert!(
             notices
                 .iter()

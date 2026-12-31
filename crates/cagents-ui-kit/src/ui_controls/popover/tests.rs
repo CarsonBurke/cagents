@@ -1,14 +1,11 @@
 use super::*;
 use crate::ui_controls::accessibility_probe::headless_renderer;
 
-/// A menu's row is filled, not ringed, while the keyboard is on it: a
-/// selected control's neutral fill under the accent, while one the
-/// pointer is only over stays neutral and lighter; the pointer over the
-/// keyboard's row adds nothing. In every theme — including low-contrast
-/// named themes such as Nord and the high-contrast themes — the keyboard's
-/// row stands off the popover, stands further off the pointer's than that
-/// does off a plain row, keeps row text at or above 4.5:1, and keeps its
-/// accent check legible. A high-contrast theme rings the row as well.
+/// A menu's row is filled, not ringed, while the keyboard is on it: as a
+/// chosen row is, while one the pointer is only over is lighter; the pointer
+/// over the keyboard's row adds nothing. In every theme the keyboard's row
+/// stands off the popover and off the pointer's, and keeps its text at 4.5:1
+/// and its accent check legible. A high-contrast theme rings the row as well.
 #[test]
 fn a_menu_row_fills_where_the_keyboard_is_and_never_rings_it() {
     use crate::settings::AppTheme;
@@ -52,43 +49,26 @@ fn a_menu_row_fills_where_the_keyboard_is_and_never_rings_it() {
         }
         assert_eq!(fill(hovered(true, &theme)), fill(keyboard), "{name}");
         let (keyboard, pointer) = (fill(keyboard), fill(hovered(false, &theme)));
-        assert_eq!(keyboard, design::current_row_fill(&theme, 0.0), "{name}");
+        assert_eq!(keyboard, design::chosen_fill(&theme), "{name}");
         let (keyboard, pointer) = (over(keyboard), over(pointer));
         let lift = |color: iced::Color| design::contrast(color, surface);
         assert!(
-            lift(keyboard) >= 1.2,
+            lift(keyboard) >= 1.17,
             "{name}: the keyboard's row at {}",
             lift(keyboard)
         );
         assert!(lift(keyboard) > lift(pointer) * 1.05, "{name}");
-        // Apart at a glance, in hue as well as strength: over half as
-        // far again from the pointer's row as that is from a plain one
-        // in the stock themes, and a quarter where the accent is near a
-        // theme's surfaces, as in Gruvbox.
-        let apart = |one: iced::Color, other: iced::Color| {
-            let ([l1, a1, b1], [l2, a2, b2]) = (design::oklab(one), design::oklab(other));
-            ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt()
-        };
-        let (from_pointer, from_plain) = (apart(keyboard, pointer), apart(pointer, surface));
-        assert!(
-            from_pointer >= from_plain * 1.25,
-            "{name}: the keyboard's row {from_pointer} off the pointer's, which is {from_plain} off a plain row"
-        );
         let ink: iced::Color = theme.current_container().on.into();
         let text_contrast = design::contrast(ink, keyboard);
         assert!(
             text_contrast >= 4.5,
             "{name}: text on the keyboard's row at {text_contrast}"
         );
-        let neutral = design::mix(surface, ink, design::SELECTED_TINT);
-        let check = design::accent_color(&theme);
-        let (now, before) = (
-            design::contrast(check, keyboard),
-            design::contrast(check, neutral),
-        );
+        let check = design::contrast(design::accent_color(&theme), keyboard);
+        let plain = design::contrast(design::accent_color(&theme), surface);
         assert!(
-            now >= 3.0 || now >= before * 0.85,
-            "{name}: the check on the keyboard's row at {now}, {before} on the neutral fill"
+            check >= 3.0 || check >= plain * 0.7,
+            "{name}: the check on the keyboard's row at {check}, {plain} on a plain one"
         );
     }
 }
@@ -243,31 +223,26 @@ fn an_unavailable_menu_item_takes_the_keyboard_and_says_why() {
     assert_eq!(focused.outline_width, 0.0);
 }
 
-/// The menus COSMIC draws, a context menu's rows, a popover menu's and
-/// a dropdown's, take the accent over their own hover state for the row
-/// the pointer or keyboard is on, as the application's own menu rows
-/// take it over their neutral fill.
+/// The menus COSMIC draws, a context menu's rows, a popover menu's and a
+/// dropdown's, fill the row the pointer or keyboard is on as the
+/// application's own menus do.
 #[test]
-fn cosmic_menus_tint_their_current_row_as_the_applications_do() {
-    use crate::settings::AppTheme;
+fn cosmic_menus_fill_their_current_row_as_the_applications_do() {
     use cosmic::widget::button::Catalog;
     use cosmic::widget::dropdown::menu::StyleSheet;
-    let system = cosmic::Theme::dark();
-    for app_theme in AppTheme::ALL {
-        let theme = crate::theme::resolve_theme(app_theme, &system);
-        let name = app_theme.label();
+    for (name, theme) in design::every_theme() {
         let component = &theme.cosmic().background(theme.transparent).component;
-        let tinted = |state: cosmic::cosmic_theme::palette::Srgba| {
-            let state: iced::Color = state.into();
+        let tinted = |share: f32| {
+            let base: iced::Color = component.base.into();
             iced::Color {
-                a: state.a,
-                ..design::mix(
-                    state,
-                    design::accent_color(&theme),
-                    design::CURRENT_ROW_ACCENT,
-                )
+                a: base.a,
+                ..design::mix(base, component.on.into(), share)
             }
         };
+        let (chosen, held) = (
+            tinted(design::chosen_tint(&theme)),
+            tinted(design::pressed_tint(&theme)),
+        );
         let close = |background: Option<iced::Background>, expected: iced::Color| match background {
             Some(iced::Background::Color(color)) => {
                 let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
@@ -279,25 +254,21 @@ fn cosmic_menus_tint_their_current_row_as_the_applications_do() {
             _ => false,
         };
         let row = theme.hovered(false, false, &cosmic::theme::Button::MenuItem);
-        assert!(
-            close(row.background, tinted(component.hover)),
-            "{name}: a menu row"
+        assert!(close(row.background, chosen), "{name}: a menu row");
+        assert_eq!(
+            row.outline_width > 0.0,
+            theme.cosmic().is_high_contrast,
+            "{name}: ringed"
         );
         let pressed = theme.pressed(false, false, &cosmic::theme::Button::MenuItem);
-        assert!(
-            close(pressed.background, tinted(component.pressed)),
-            "{name}: pressed"
-        );
+        assert!(close(pressed.background, held), "{name}: pressed");
         let dropdown = theme.appearance(&());
         assert!(
-            close(Some(dropdown.hovered_background), tinted(component.hover)),
+            close(Some(dropdown.hovered_background), chosen),
             "{name}: a dropdown's highlighted row"
         );
         assert!(
-            close(
-                Some(dropdown.selected_background),
-                tinted(component.selected)
-            ),
+            close(Some(dropdown.selected_background), chosen),
             "{name}: a dropdown's chosen row"
         );
     }

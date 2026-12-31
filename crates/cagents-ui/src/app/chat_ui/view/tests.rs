@@ -1,3 +1,4 @@
+use super::plan::{PENDING_RING, PlanMarker, plan_step_row};
 use super::*;
 use crate::app::chat_ui::selection::tests::{ClipboardText, command};
 use crate::app::chat_ui::test_support::{
@@ -2379,8 +2380,7 @@ fn one_back_from_a_subagent_catches_up_with_what_they_missed() {
 
 /// A reply or prompt shorter than its Copy and time keeps those on one line,
 /// as wide as they are drawn alone, rather than wrapping them into the
-/// message's own width over the message (#7686): a prompt's beneath it, at
-/// the end of the row, and a reply's beside it.
+/// message's own width over the message (#7686), both beside it.
 #[test]
 fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
     use iced::advanced::Layout;
@@ -21432,247 +21432,206 @@ fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
     assert!(!snapshot.works_on_plan());
 }
 
+/// A chat whose agent keeps `plan` in the turn under way.
+fn planning(plan: &[chat::PlanStep]) -> (Cagents, Target) {
+    let (mut app, target, _handle) = super::super::test_support::mounted_chat(&[]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.plan = plan.to_vec();
+    snapshot.plan_turn = Some(snapshot.turn_generation);
+    (app, target)
+}
+
+/// What is left leads, and what is done waits behind its count.
 #[test]
-fn the_plan_card_heads_its_steps_with_how_many_are_done() {
+fn the_plan_section_lists_what_is_left_and_folds_what_is_done() {
     use chat::PlanState::{Active, Done, Pending};
     let plan = [
         plan_step("Reproduce with 50 concurrent requests", Done),
         plan_step("Hold the token behind the refresh lock", Active),
         plan_step("Run the focused auth tests", Pending),
     ];
-    let mut card = plan_card(&plan, true);
-    let said = texts(&mut card, iced::Size::new(520.0, 1000.0));
-    for expected in [
-        "Plan",
-        "1 of 3",
+    let (mut app, target) = planning(&plan);
+    let size = iced::Size::new(320.0, 1000.0);
+    let listed = |app: &Cagents| {
+        let mut said = texts(&mut app.chat_runtime(target).unwrap().plan_view(), size);
+        said.retain(|text| !text.trim().is_empty());
+        said
+    };
+    let left = [
         "Hold the token behind the refresh lock",
         "Run the focused auth tests",
-    ] {
-        assert!(
-            said.iter().any(|text| text == expected),
-            "{expected:?} in {said:?}"
-        );
-    }
-    let renderer = crate::app::tests::headless_renderer();
-    let (tree, node) = laid_out(&mut card, &renderer, iced::Size::new(520.0, 1000.0));
-    let accessible = card.as_widget().a11y_nodes(
-        cosmic::iced::advanced::Layout::new(&node),
-        &tree,
-        iced::mouse::Cursor::Unavailable,
+    ];
+    assert_eq!(listed(&app), [left[0], left[1], "1 done"]);
+
+    drop(app.handle_chat_ui(Action::PlanFinished(target, true)));
+    assert_eq!(
+        listed(&app),
+        [
+            left[0],
+            left[1],
+            "1 done",
+            "Reproduce with 50 concurrent requests"
+        ]
     );
-    let a11y_labels: Vec<String> = super::super::test_support::a11y_nodes(&accessible)
-        .filter_map(|node| node.node().label().map(str::to_owned))
-        .collect();
+    assert!(Action::PlanFinished(target, true).is_from_reader());
+
+    // A plan with nothing done yet has nothing to fold.
+    let (app, target) = planning(&[plan_step("Reproduce", Pending)]);
+    let said = texts(&mut app.chat_runtime(target).unwrap().plan_view(), size);
+    assert!(!said.iter().any(|text| text.ends_with("done")), "{said:?}");
+}
+
+/// The plan leads a chat's inspector beneath its header, counted there, and
+/// is gone with the plan. A subagent's transcript in the pane leaves the
+/// inspector the conversation's.
+#[test]
+fn the_plan_leads_a_chats_inspector_while_there_is_one() {
+    use crate::app::context_sections::{Section, tests::card_names};
+    use chat::PlanState::{Active, Done};
+    let (mut app, target) = planning(&[plan_step("Reproduce", Done), plan_step("Fix", Active)]);
+    let card = target.card;
+    assert_eq!(
+        app.context_section_order(card)[..2],
+        [Section::Environment, Section::Plan]
+    );
+    let names = card_names(&app, card);
     assert!(
-        a11y_labels.iter().any(|label| label == "1 of 3 steps done"),
-        "expected accessible progress label in {a11y_labels:?}"
+        names
+            .iter()
+            .any(|name| name == "Plan section, expanded, 1 of 2 steps done"),
+        "{names:?}"
     );
+    assert!(
+        names.iter().any(|name| name == "1 finished step, hidden"),
+        "{names:?}"
+    );
+    app.chat_runtime_mut(target).unwrap().selected_subagent = Some("child".into());
+    assert!(app.context_section_order(card).contains(&Section::Plan));
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).plan.clear();
+    assert!(!app.context_section_order(card).contains(&Section::Plan));
+}
+
+/// The closed inspector says the step in hand, or the next one, until none
+/// is left.
+#[test]
+fn a_closed_inspector_says_the_step_in_hand_until_the_plan_is_done() {
+    use crate::app::pane_inspector::PlanSign;
+    use chat::PlanState::{Active, Done, Pending};
+    let sign = |plan: &[chat::PlanStep]| {
+        let (app, target) = planning(plan);
+        app.chat_runtime(target).unwrap().plan_sign()
+    };
+    let says = |done, of, step: &str| {
+        Some(PlanSign {
+            done,
+            of,
+            step: step.into(),
+        })
+    };
+    let (reproduce, fix) = ("Reproduce", "Fix");
+    assert_eq!(
+        sign(&[plan_step(reproduce, Pending), plan_step(fix, Active)]),
+        says(0, 2, fix)
+    );
+    assert_eq!(
+        sign(&[plan_step(reproduce, Done), plan_step(fix, Pending)]),
+        says(1, 2, fix)
+    );
+    assert_eq!(
+        sign(&[plan_step(reproduce, Done), plan_step(fix, Done)]),
+        None
+    );
+    assert_eq!(sign(&[]), None);
 }
 
 #[test]
-fn a_pending_plan_step_centers_its_ring_in_the_marker_column() {
+fn a_pending_plan_step_centers_its_ring_in_the_icon_column() {
     use chat::PlanState::{Active, Done, Pending};
     use cosmic::iced::advanced::Layout;
 
+    let renderer = crate::app::tests::headless_renderer();
     let plan = [
         plan_step("Reproduce with 50 concurrent requests", Done),
         plan_step("Hold the token behind the refresh lock", Active),
         plan_step("Run the focused auth tests", Pending),
     ];
-    let mut card = plan_card(&plan, false);
-    let renderer = crate::app::tests::headless_renderer();
-    let (_tree, node) = laid_out(&mut card, &renderer, iced::Size::new(520.0, 1000.0));
-    let card_layout = Layout::new(&node);
-    let body_col = card_layout.children().next().expect("card column");
-    let scrollable = body_col.children().nth(1).expect("steps scrollable");
-    let steps_col = scrollable.children().next().expect("steps column");
-    let rows: Vec<_> = steps_col.children().collect();
-    assert_eq!(rows.len(), 3);
-
-    let text_x: Vec<f32> = rows
-        .iter()
-        .map(|row| row.children().nth(1).expect("step text").bounds().x)
-        .collect();
-    assert!((text_x[0] - text_x[1]).abs() < 0.5);
-    assert!((text_x[1] - text_x[2]).abs() < 0.5);
-
-    let pending_slot = rows[2].children().next().expect("pending marker slot");
-    let slot_bounds = pending_slot.bounds();
-    let ring_bounds = pending_slot
-        .children()
-        .next()
-        .expect("pending ring")
-        .bounds();
-    assert!((slot_bounds.width - PLAN_MARKER).abs() < 0.5);
-    assert!((slot_bounds.height - design::LINE_BODY).abs() < 0.5);
-    assert!((ring_bounds.width - PENDING_RING).abs() < 0.5);
-    assert!((ring_bounds.height - PENDING_RING).abs() < 0.5);
-    assert!(
-        (ring_bounds.center_x() - slot_bounds.center_x()).abs() < 0.5,
-        "ring center_x {} vs slot center_x {}",
-        ring_bounds.center_x(),
-        slot_bounds.center_x(),
-    );
-    assert!(
-        (ring_bounds.center_y() - slot_bounds.center_y()).abs() < 0.5,
-        "ring center_y {} vs slot center_y {}",
-        ring_bounds.center_y(),
-        slot_bounds.center_y(),
-    );
+    for step in &plan {
+        let mut row = plan_step_row(step, false);
+        let (_tree, node) = laid_out(&mut row, &renderer, iced::Size::new(320.0, 1000.0));
+        assert!((node.size().height - design::DENSE_ROW_HEIGHT).abs() < 0.5);
+        let cells = Layout::new(&node).children().next().expect("the row");
+        let slot = cells.children().next().expect("the marker's slot");
+        let text = cells.children().nth(1).expect("the text");
+        assert!((text.bounds().x - design::list::label_offset()).abs() < 0.5);
+        if step.status == Pending {
+            let ring = slot.children().next().expect("the ring").bounds();
+            assert!((ring.width - PENDING_RING).abs() < 0.5);
+            assert!((ring.height - PENDING_RING).abs() < 0.5);
+            assert!((ring.center_x() - slot.bounds().center_x()).abs() < 0.5);
+            assert!((ring.center_y() - slot.bounds().center_y()).abs() < 0.5);
+        }
+    }
 }
 
 #[test]
-fn a_long_plan_step_wraps_within_two_lines_and_the_card_within_its_ceiling() {
+fn a_long_plan_step_wraps_within_two_lines() {
     use chat::PlanState::{Done, Pending};
     let long = "Move every caller of the old token cache onto the refresh lock, then \
                 remove the cache, its eviction timer, the metrics it reported and the \
                 configuration that sized it, in every service that still reads it";
     let renderer = crate::app::tests::headless_renderer();
-    let single = [plan_step("Short", Pending)];
-    let wrapped = [plan_step(long, Pending)];
-    let struck = [plan_step(long, Done)];
-    let height = |plan: &[chat::PlanStep]| {
-        let mut card = plan_card(plan, false);
-        laid_out(&mut card, &renderer, iced::Size::new(240.0, 1000.0))
+    let height = |step: &chat::PlanStep| {
+        let mut row = plan_step_row(step, false);
+        laid_out(&mut row, &renderer, iced::Size::new(240.0, 1000.0))
             .1
             .size()
             .height
     };
-    let one = height(&single);
-    for plan in [&wrapped[..], &struck[..]] {
-        let extra = height(plan) - one;
+    let one = height(&plan_step("Short", Pending));
+    for status in [Pending, Done] {
+        let extra = height(&plan_step(long, status)) - one;
         assert!(
             (extra - design::LINE_BODY).abs() < 1.0,
             "a long step takes exactly one more line, took {extra}"
         );
     }
-    let many: Vec<_> = (0..20)
-        .map(|index| plan_step(&format!("Step {index}"), Pending))
-        .collect();
-    assert!(height(&many) <= PLAN_CEILING);
 }
 
+/// The finished steps of a plan stay as the reader left them while it goes
+/// on, and fold again once another plan takes its place.
 #[test]
-fn a_collapsed_plan_card_folds_to_one_line_and_scales_ceiling_to_short_panes() {
+fn another_plan_folds_its_finished_steps_again() {
     use chat::PlanState::{Active, Done, Pending};
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation as _, Tree},
-    };
-    let plan = [
-        plan_step("Reproduce with 50 concurrent requests", Done),
-        plan_step("Hold the token behind the single-flight lock", Active),
-        plan_step("Run the focused auth tests", Pending),
-    ];
-    let target = Target {
-        card: CardId::new(),
-        generation: 1,
-    };
-    assert!(Action::TogglePlan(target).is_from_reader());
-    let mut folded = plan_card_in(
-        &plan,
-        true,
-        true,
-        plan_ceiling(900.0),
-        Some(Action::TogglePlan(target)),
-    );
-    let renderer = crate::app::tests::headless_renderer();
-    let (_tree, node) = laid_out(&mut folded, &renderer, iced::Size::new(520.0, 400.0));
-    assert!(
-        node.size().height <= 48.0,
-        "collapsed plan card must stay one compact row tall: {:?}",
-        node.size()
-    );
-    let said = texts(&mut folded, iced::Size::new(520.0, 400.0));
-    assert!(
-        said.iter().any(|text| text == "Plan")
-            && said.iter().any(|text| text == "1 of 3")
-            && said
-                .iter()
-                .any(|text| text == "Hold the token behind the single-flight lock"),
-        "collapsed plan card should keep title, active step, and progress: {said:?}"
-    );
-    assert!(plan_ceiling(400.0) < PLAN_CEILING);
-    assert_eq!(plan_ceiling(900.0), PLAN_CEILING);
-
-    // Keyboard focus must stay on the toggle button across collapse and expand.
-    let card = plan_card_in(
-        &plan,
-        true,
-        false,
-        plan_ceiling(900.0),
-        Some(Action::TogglePlan(target)),
-    );
-    let mut tree = Tree::new(card.as_widget());
-    let viewport = iced::Rectangle::with_size(iced::Size::new(520.0, 400.0));
-    let toggle_id = card_control_id(target.card, "chat-plan-toggle");
-    for (index, collapsed) in [false, true, false].into_iter().enumerate() {
-        let mut next = plan_card_in(
-            &plan,
-            true,
-            collapsed,
-            plan_ceiling(900.0),
-            Some(Action::TogglePlan(target)),
-        );
-        tree.diff(next.as_widget_mut());
-        let node = next.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
-        );
-        if index == 0 {
-            let mut focus =
-                iced::advanced::widget::operation::focusable::focus::<()>(toggle_id.clone());
-            next.as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
-        }
-        let mut count = iced::advanced::widget::operation::focusable::count();
-        next.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut iced::advanced::widget::operation::black_box(&mut count),
-        );
-        assert!(
-            matches!(
-                count.finish(),
-                iced::advanced::widget::operation::Outcome::Some(found) if found.focused.is_some()
-            ),
-            "plan toggle must keep keyboard focus across collapse={collapsed}"
-        );
-    }
-
-    // Replacing a collapsed plan with a brand-new plan expands it again while
-    // same-plan progress updates keep it collapsed.
     let (mut runtime, _handle) = prepared_runtime_for_test(&[]);
     let mut first = (*runtime.snapshot).clone();
     first.turn_generation = 1;
     first.plan_turn = Some(1);
-    first.plan = plan.to_vec();
+    first.plan = vec![
+        plan_step("Reproduce", Done),
+        plan_step("Hold the token", Active),
+        plan_step("Run the tests", Pending),
+    ];
     runtime.install_snapshot(Arc::new(first.clone()), None);
-    runtime.plan_collapsed = true;
+    runtime.plan_finished_shown = true;
 
     let mut progress = first.clone();
     progress.plan[1].status = Done;
     progress.plan[2].status = Active;
     runtime.install_snapshot(Arc::new(progress), None);
-    assert!(
-        runtime.plan_collapsed,
-        "in-place progress updates on the same plan must keep it collapsed"
-    );
+    assert!(runtime.plan_finished_shown, "the same plan goes on");
 
     let mut fresh = first;
     fresh.turn_generation = 2;
     fresh.plan_turn = Some(2);
     fresh.plan = vec![
-        plan_step("Audit rate-limit notices", Active),
-        plan_step("Capture before and after screenshots", Pending),
+        plan_step("Audit rate-limit notices", Done),
+        plan_step("Capture screenshots", Pending),
     ];
     runtime.install_snapshot(Arc::new(fresh), None);
-    assert!(
-        !runtime.plan_collapsed,
-        "a brand-new plan must expand instead of staying hidden under the previous collapse"
-    );
+    assert!(!runtime.plan_finished_shown, "another plan");
 }
 
 #[test]

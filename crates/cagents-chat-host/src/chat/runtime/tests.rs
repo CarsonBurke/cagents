@@ -5,6 +5,7 @@ mod claude_bypass_restart;
 mod claude_queue_lifecycle;
 #[cfg(target_os = "linux")]
 mod courier_receipts;
+mod joins;
 mod login_recovery;
 mod native_exit;
 mod streamed_prose;
@@ -12332,7 +12333,7 @@ fn a_panicked_join_cannot_be_retired_even_after_a_completion_publication() {
     handle.close().unwrap();
     // Model a panic after the worker published completion, such as a
     // teardown notification failing. Join outcome must take precedence.
-    *handle.0.worker.lock().unwrap() = Some(thread::spawn(|| panic!("fixture join failure")));
+    handle.0.worker.lock().unwrap().thread = Some(thread::spawn(|| panic!("fixture join failure")));
     assert!(handle.close().unwrap_err().contains("unconfirmed"));
     assert!(!handle.is_completed());
     assert!(
@@ -13408,6 +13409,7 @@ fn start_local(spec: ProcessSpec, mut adapter: Box<dyn Adapter>) -> LocalHandle 
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     LocalHandle::start_with_scope(
+        Some(&Default::default()),
         spec,
         adapter,
         initial,
@@ -13473,6 +13475,7 @@ fn a_runs_outcome_names_the_turn_it_ended() {
     let store = preflight(&spec, &mut initial).unwrap();
     let (publish, published) = crossbeam_channel::unbounded();
     let handle = LocalHandle::start_with_scope(
+        Some(&Default::default()),
         spec,
         adapter,
         initial,

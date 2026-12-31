@@ -22,6 +22,7 @@ fn the_inspector_toggle_stays_pressed_while_a_dialog_disables_it() {
                     widget::Id::new("inspector.toggle"),
                     open,
                     &ToggleReach::of(&settings),
+                    None,
                     modal_open,
                 ),
                 &crate::ui_controls::accessibility_probe::headless_renderer(),

@@ -5,6 +5,7 @@ mod asked;
 mod edits;
 mod file_changes;
 mod find;
+mod gathering;
 #[cfg(test)]
 pub(crate) mod history_test;
 pub(super) mod saved;
@@ -17,6 +18,7 @@ use crate::chat::{
 };
 use crate::digest::sha256_hex;
 use base64::Engine as _;
+pub(super) use gathering::SharedCache;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::{HashMap, HashSet},
@@ -24,10 +26,6 @@ use std::{
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
 };
 pub use unread::Unread;
 
@@ -145,12 +143,12 @@ const ORDINAL_STRIDE: i64 = 1 << 32;
 const ORDINAL_LIMIT: i64 = i64::MAX / 2;
 /// Matches `journal_size_limit`: the WAL bytes retained between writes.
 const WAL_LIMIT: u64 = 1024 * 1024;
-/// The heap page cache. The file lives in the runtime directory, normally
-/// memory, so every cached page is a second copy of one. Writes fill the
-/// cache to this size and it stays full until the turn finishes; long text is
-/// read straight from overflow pages and barely uses it. The bundled SQLite
-/// manages memory, so every connection in the process shares one cache whose
-/// limit is the sum of the open connections' sizes.
+/// The heap page cache, which holds the pages that gathered changes touched
+/// until they are committed or their room is needed. Writes fill the cache to
+/// this size and it stays full until the turn finishes; long text is read
+/// straight from overflow pages and barely uses it. The bundled SQLite manages
+/// memory, so every connection in the process shares one cache whose limit is
+/// the sum of the open connections' sizes.
 const PAGE_CACHE_BYTES: i64 = 1024 * 1024;
 /// The serialized item carries identity only, so it is not pageable and must stay small.
 const METADATA_LIMIT: usize = 64 * 1024;
@@ -467,7 +465,14 @@ impl Drop for CacheDirectory {
 pub struct Store {
     // Close SQLite before removing its directory and releasing the lease.
     db: Connection,
-    reader: CacheReader,
+    shared: SharedCache,
+    /// Whether changes are gathered in one transaction, as [`gathering`]
+    /// says, rather than each committed by itself.
+    gathers: bool,
+    /// That transaction is open.
+    gathered: bool,
+    /// It is one of [`Self::by_itself`].
+    by_itself: bool,
     pub(super) diagnostics: super::child_diagnostics::Backing,
     copy_cache: uuid::Uuid,
     copy_revision: u64,
@@ -566,23 +571,20 @@ pub struct Store {
     /// these when it starts.
     pub(super) startup_receipt_retries: HashSet<String>,
     #[cfg(test)]
-    after_history_item_commit: Option<Box<dyn FnOnce() + Send>>,
+    after_history_item: Option<Box<dyn FnMut() + Send>>,
 }
 
-/// A reader of the live cache. Each request sees one committed WAL snapshot,
-/// including its cursor authority and the chunks it names.
+/// A reader of the live cache with a connection of its own. Each request sees
+/// one committed WAL snapshot, including its cursor authority and the chunks it
+/// names. One comes from [`Store::reader`] or [`SharedCache::reader`], which see
+/// to it that what was written so far is in the file.
 #[derive(Clone)]
 pub(super) struct CacheReader {
     path: PathBuf,
-    epoch: Arc<AtomicU64>,
     #[cfg(test)]
-    pub(super) receipt_reads: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) receipt_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 impl CacheReader {
-    pub(super) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
-    }
-
     pub(super) fn file_query(
         &self,
         command: &Command,
@@ -616,7 +618,8 @@ impl CacheReader {
         checked: &mut Vec<String>,
     ) -> Result<Vec<Item>, StoreError> {
         #[cfg(test)]
-        self.receipt_reads.fetch_add(1, Ordering::Relaxed);
+        self.receipt_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.read(|db| {
             let mut query = db.prepare_cached("SELECT metadata,len0 FROM items WHERE id=?1")?;
             let mut items = Vec::new();
@@ -721,11 +724,7 @@ fn prefer_opening(
 
 impl Store {
     pub(super) fn invalidate_presentations(&self) {
-        self.reader.epoch.fetch_add(1, Ordering::AcqRel);
-    }
-
-    pub(super) fn reader(&self) -> CacheReader {
-        self.reader.clone()
+        self.shared.advance_epoch();
     }
 
     #[cfg(test)]
@@ -992,7 +991,10 @@ impl Store {
                 if mode != "wal" {
                     return Err("Transcript cache requires SQLite WAL mode".into());
                 }
-                db.execute_batch(&format!("PRAGMA cache_size=-{}; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON;", PAGE_CACHE_BYTES / 1024)).map_err(|error| error.to_string())?;
+                // Inside a transaction SQLite keeps what a savepoint would
+                // have to restore, by default in a temporary file. For long
+                // tool output that would write more than gathering saves.
+                db.execute_batch(&format!("PRAGMA cache_size=-{}; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout=0; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;", PAGE_CACHE_BYTES / 1024)).map_err(|error| error.to_string())?;
                 // A drop discards the files, so there is no reason to copy the
                 // last WAL pages into the soon-to-be-deleted database.
                 db.set_db_config(
@@ -1029,12 +1031,14 @@ impl Store {
                 file_cwd: None,
                 presented_file_changes: None,
                 db,
-                reader: CacheReader {
+                shared: SharedCache::new(CacheReader {
                     path,
-                    epoch: Arc::default(),
                     #[cfg(test)]
-                    receipt_reads: Arc::default(),
-                },
+                    receipt_reads: std::sync::Arc::default(),
+                }),
+                gathers: !diagnostic,
+                gathered: false,
+                by_itself: false,
                 directory,
                 retained_directory: None,
                 end: None,
@@ -1082,21 +1086,22 @@ impl Store {
                 opening_history_complete: false,
                 history_opening: None,
                 #[cfg(test)]
-                after_history_item_commit: None,
+                after_history_item: None,
             })
         }
     }
-    /// A single large transaction can grow the WAL past the autocheckpoint
-    /// size; truncate it now rather than at the next write. Best-effort: the
-    /// writer has no busy timeout, so a
-    /// checkpoint blocked by a reader returns at once and the next write
-    /// retries it.
-    fn trim_wal(&self) {
+    /// The WAL grows by the pages of an open transaction that the page cache
+    /// has no room for. Commit and truncate it once it is long. The truncation
+    /// is best-effort: the writer has no busy timeout, so a checkpoint blocked
+    /// by a reader returns at once and the next write retries it.
+    fn trim_wal(&mut self) -> Result<(), StoreError> {
         if fs::metadata(self.directory.path.join("transcript.sqlite-wal"))
             .is_ok_and(|wal| wal.len() > WAL_LIMIT)
         {
+            self.commit()?;
             let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         }
+        Ok(())
     }
     /// Checkpoints and empties the WAL. Best-effort, like [`Self::trim_wal`]:
     /// a reader holding a snapshot makes it return at once, and the next
@@ -1108,13 +1113,16 @@ impl Store {
             let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         }
     }
-    /// Returns what an idle chat holds in memory besides the file itself: the
-    /// WAL, and the page cache, whose pages are copies of the file's. The
-    /// cache is shared by the process, so this also drops other connections'
-    /// unused pages; they reload cheaply from the file when next needed.
-    fn settle(&self) {
+    /// Commits what was gathered and returns what an idle chat holds in memory
+    /// besides the file itself: the WAL, and the page cache, whose pages are
+    /// copies of the file's. The cache is shared by the process, so this also
+    /// drops other connections' unused pages; they reload cheaply from the file
+    /// when next needed.
+    fn settle(&mut self) -> Result<(), StoreError> {
+        self.commit()?;
         self.release_wal();
         let _ = self.db.execute_batch("PRAGMA shrink_memory");
+        Ok(())
     }
     /// Whether the transcript holds the item `id`; on a failed read, that it
     /// does not.
@@ -1162,7 +1170,7 @@ impl Store {
             self.dirty = true;
             #[cfg(test)]
             if !matches!(origin, ItemOrigin::Live { .. })
-                && let Some(observe) = self.after_history_item_commit.take()
+                && let Some(observe) = &mut self.after_history_item
             {
                 observe();
             }
@@ -1171,7 +1179,7 @@ impl Store {
     }
 
     /// Writes the row, body and indexes. The caller publishes the resident
-    /// changes after its transaction commits.
+    /// changes once its savepoint is released.
     fn write_item_at(
         &mut self,
         mut item: Item,
@@ -1644,7 +1652,8 @@ impl Store {
     /// The temporary range is disjoint from every normally allocated ordinal,
     /// so UNIQUE stays enforced through both phases of the atomic update.
     fn rebalance(&mut self) -> Result<(), StoreError> {
-        let transaction = self.db.transaction()?;
+        self.gather()?;
+        let transaction = self.db.savepoint()?;
         transaction.execute_batch("CREATE TEMP TABLE ordinal_remap(old INTEGER PRIMARY KEY, temporary INTEGER UNIQUE NOT NULL, new INTEGER UNIQUE NOT NULL);")?;
         let count: i64 =
             transaction.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))?;
@@ -1762,18 +1771,14 @@ impl Store {
                         let ordinals =
                             self.history_ordinals(Some(&stored_id), after.as_deref(), run.len())?;
                         for (item, ordinal) in run.drain(..).zip(ordinals) {
-                            if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
-                                warnings.push(warning);
-                            }
+                            warnings.extend(self.merge_item(item, origin, ordinal)?);
                         }
                     }
                     after = Some(stored_id);
                 }
                 // Keep the existing ordinal even when the recovered tail
                 // settles a tool or replay classifies a fallback row.
-                if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
-                    warnings.push(warning);
-                }
+                warnings.extend(self.merge_item(item, origin, ordinal)?);
             } else {
                 run.push(item);
             }
@@ -1789,12 +1794,22 @@ impl Store {
                 self.history_ordinals(None, after.as_deref(), run.len())?
             };
             for (item, ordinal) in run.into_iter().zip(ordinals) {
-                if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
-                    warnings.push(warning);
-                }
+                warnings.extend(self.merge_item(item, origin, ordinal)?);
             }
         }
         Ok(warnings)
+    }
+
+    /// A page too long for the WAL is committed in parts.
+    fn merge_item(
+        &mut self,
+        item: Item,
+        origin: ItemOrigin,
+        ordinal: i64,
+    ) -> Result<Option<String>, StoreError> {
+        let (warning, _) = self.put_at(item, origin, Some(ordinal))?;
+        self.trim_wal()?;
+        Ok(warning)
     }
 
     pub(super) fn append_history(
@@ -1843,7 +1858,7 @@ impl Store {
         let warnings = self.merge_history(append.items, true, after.clone(), origin)?;
         self.relocate_tail_rows(after.as_deref(), order)?;
         self.explain_stops(&stops)?;
-        self.trim_wal();
+        self.trim_wal()?;
         Ok(warnings)
     }
 
@@ -1858,6 +1873,7 @@ impl Store {
             };
             // Only what the row says changes, so it keeps its place and time.
             if crate::chat::explain_stop(&mut marker, notice) {
+                self.gather()?;
                 self.db.execute(
                     "UPDATE items SET metadata=?2 WHERE id=?1",
                     params![marker.id, postcard::to_stdvec(&marker)?],
@@ -1938,7 +1954,8 @@ impl Store {
             return Ok(());
         }
         let ordinals = self.history_ordinals(None, after, rows.len())?;
-        let transaction = self.db.transaction()?;
+        self.gather()?;
+        let transaction = self.db.savepoint()?;
         let mut moved = HashMap::new();
         let revision = self.file_revision.saturating_add(1);
         let mut files_moved = false;
@@ -2011,7 +2028,7 @@ impl Store {
     pub(super) fn replace_recognized_receipt(&mut self, item: Item) -> Result<bool, String> {
         let (_, changed) = self.put_at(item, ItemOrigin::RecognizedReceipt, None)?;
         if changed {
-            self.trim_wal();
+            self.trim_wal()?;
         }
         Ok(changed)
     }
@@ -2054,7 +2071,7 @@ impl Store {
             .iter()
             .filter(|event| matches!(event, Event::Item(_)))
             .count();
-        // Rebalancing has its own transaction and cursor updates.
+        // Rebalancing has its own savepoint and cursor updates.
         let mut ordinals = self.edge_ordinals(false, count)?.into_iter();
         let opening_title = self.opening_title.clone();
         let history_opening = self.history_opening.clone();
@@ -2118,7 +2135,7 @@ impl Store {
         if let Some(warning) = self.pending_warning.take() {
             projected.insert(0, nonfatal(warning));
         }
-        self.trim_wal();
+        self.trim_wal()?;
         Ok((queue, projected, item_ids))
     }
 
@@ -2215,7 +2232,12 @@ impl Store {
     }
 
     fn apply_inner(&mut self, event: Event) -> Result<Vec<Event>, StoreError> {
-        let mut events = self.apply_event(event)?;
+        let mut events = match event {
+            Event::History { .. } | Event::LatestHistory { .. } => {
+                self.by_itself(|store| store.apply_event(event))?
+            }
+            _ => self.apply_event(event)?,
+        };
         if let Some(warning) = self.pending_warning.take() {
             events.insert(0, nonfatal(warning));
         }
@@ -2319,7 +2341,8 @@ impl Store {
                 let at = observed_at();
                 item.grew(at, at);
                 let metadata = postcard::to_stdvec(&item)?;
-                let transaction = self.db.transaction()?;
+                self.gather()?;
+                let transaction = self.db.savepoint()?;
                 insert_body(&transaction, &id, field, offset as i64, &delta)?;
                 let update = if field == 0 {
                     "UPDATE items SET len0=len0+?2,metadata=?3 WHERE id=?1"
@@ -2452,9 +2475,10 @@ impl Store {
                     self.pending_earlier = None;
                     self.pending_pivot = None;
                 }
-                // Retained readers can see each committed item during the
-                // merge. Publish partial coverage before the first write and
-                // keep it through a failed merge. Paging follows the provider.
+                // A merge that fails keeps the items it finished, and one
+                // too long for the WAL is committed in parts. Publish partial
+                // coverage before the first write, for readers that find the
+                // cache like that. Paging follows the provider.
                 if has_earlier || !items.is_empty() {
                     self.set_file_history_incomplete(true)?;
                 }
@@ -2618,7 +2642,7 @@ impl Store {
                 self.opening_history_end = None;
                 self.dirty = true;
                 out.push(Event::Reset { reason });
-                self.trim_wal();
+                self.trim_wal()?;
                 return Ok(out);
             }
             Event::HistoryLoading(false) => {
@@ -2668,7 +2692,7 @@ impl Store {
                 // An idle chat rarely writes, so the WAL's retained megabyte
                 // and the page cache would otherwise sit in memory until its
                 // next turn.
-                self.settle();
+                self.settle()?;
                 out.push(event);
                 return Ok(out);
             }
@@ -2678,7 +2702,7 @@ impl Store {
             }
         }
         self.explain_stops(&stops)?;
-        self.trim_wal();
+        self.trim_wal()?;
         Ok(out)
     }
     fn buffer_append(&mut self, next: PendingAppend) -> Result<Option<String>, StoreError> {
@@ -2726,7 +2750,7 @@ impl Store {
     fn write_row(&mut self, row: &PendingRow) -> Result<Option<String>, StoreError> {
         let origin = ItemOrigin::Live { at: row.at };
         let (warning, _) = self.put_at(row.item.clone(), origin, None)?;
-        self.trim_wal();
+        self.trim_wal()?;
         Ok(warning)
     }
 
@@ -2773,7 +2797,8 @@ impl Store {
         }
         item.grew(append.began, append.at);
         let metadata = postcard::to_stdvec(&item)?;
-        let transaction = self.db.transaction()?;
+        self.gather()?;
+        let transaction = self.db.savepoint()?;
         if offset == 0 && length != 0 && !delta.is_empty() {
             // A restarted block with the same ID can inherit the previous
             // input from its empty opening Item. Replace it on the first bytes.
@@ -2791,7 +2816,7 @@ impl Store {
         )?;
         transaction.commit()?;
         self.changed(id);
-        self.trim_wal();
+        self.trim_wal()?;
         Ok(())
     }
 
@@ -2834,7 +2859,7 @@ impl Store {
             if !self.exists(id)? {
                 // The item could not be cached. Removing its copy source can
                 // still leave a checkpoint due.
-                self.trim_wal();
+                self.trim_wal()?;
                 return Ok(warning);
             }
         }
@@ -2852,7 +2877,8 @@ impl Store {
             // finished item carries is the moment its last delta arrived.
             item.grew(append.began, append.at);
             let stamped = postcard::to_stdvec(&item)?;
-            let transaction = self.db.transaction()?;
+            self.gather()?;
+            let transaction = self.db.savepoint()?;
             insert_body(&transaction, id, 0, length, delta)?;
             transaction.execute(
                 "UPDATE items SET len0=len0+?2,metadata=?3 WHERE id=?1",
@@ -2862,7 +2888,7 @@ impl Store {
             transaction.commit()?;
             self.changed(id);
         }
-        self.trim_wal();
+        self.trim_wal()?;
         Ok(warning)
     }
     /// Slide the window toward earlier history. It keeps the older half of
@@ -3289,7 +3315,8 @@ impl Store {
         }
         drop(rows);
         drop(statement);
-        let transaction = self.db.transaction().map_err(|e| e.to_string())?;
+        self.gather()?;
+        let transaction = self.db.savepoint().map_err(|e| e.to_string())?;
         for (id, metadata) in &stopped {
             transaction
                 .execute(
@@ -3332,7 +3359,7 @@ impl Store {
         self.window_reusing(&mut Vec::new())
     }
     #[cfg(test)]
-    pub(crate) fn items_for_test(&mut self) -> Vec<Arc<Item>> {
+    pub(crate) fn items_for_test(&mut self) -> Vec<std::sync::Arc<Item>> {
         self.window().unwrap().items
     }
     /// Fills `snapshot` with the newest window of the conversation, as a

@@ -51,6 +51,11 @@ pub struct Counter {
     /// How long each transcript was when nothing more could be read from it:
     /// its last record may be cut off, or it can't be opened.
     done: HashMap<PathBuf, u64>,
+    /// Transcripts whose next record at `offset` was held because its
+    /// timestamp exceeded `until_ms`. Re-reading them before `until_ms`
+    /// reaches `held_at_ms` would hit the exact same record and make zero
+    /// progress.
+    held: HashMap<PathBuf, (u64, i64)>,
     pending: VecDeque<Transcript>,
     /// Those of `pending` that a turn which ended waits for. Its cost is saved
     /// already, so what it used is saved as soon as they are read.
@@ -58,6 +63,9 @@ pub struct Counter {
     progress: Progress,
     /// When the transcripts were looked over the time before.
     before_ms: Option<i64>,
+    /// Latest timestamp passed to `sweep`, used to judge held transcripts on
+    /// `settle`.
+    last_now_ms: i64,
     saved_ms: i64,
     /// Whether anything was read or found unreadable since the last save.
     unsaved: bool,
@@ -73,9 +81,11 @@ impl Counter {
             store,
             running: HashMap::new(),
             done: HashMap::new(),
+            held: HashMap::new(),
             pending: VecDeque::new(),
             ended: HashSet::new(),
             before_ms: None,
+            last_now_ms: 0,
             saved_ms: 0,
             unsaved: false,
         })
@@ -117,13 +127,15 @@ impl Counter {
             for path in &gone {
                 self.places.remove(path);
                 self.done.remove(path);
+                self.held.remove(path);
             }
         }
         self.running = sweep.running;
+        self.last_now_ms = sweep.now_ms;
         let ended = std::mem::take(&mut self.ended);
         let (ended, rest): (Vec<_>, Vec<_>) = found
             .into_iter()
-            .filter(|transcript| self.wants(transcript))
+            .filter(|transcript| self.wants(transcript, sweep.now_ms))
             .partition(|transcript| ended.contains(&transcript.path));
         self.pending = find::order(rest);
         self.put_first(ended);
@@ -147,9 +159,10 @@ impl Counter {
             self.settled.insert(turn.session.to_owned(), turn.now.at_ms);
         }
         if let Some(path) = transcript {
+            let now_ms = self.last_now_ms.max(turn.now.at_ms);
             let mut found = find::of_conversation(roots, turn.provider, path, cancel);
             let paths: HashSet<PathBuf> = found.iter().map(|found| found.path.clone()).collect();
-            found.retain(|transcript| self.wants(transcript));
+            found.retain(|transcript| self.wants(transcript, now_ms));
             // Copies of it kept elsewhere may have to count before it, too.
             let kept: HashSet<_> = found.iter().map(kept_as).collect();
             let (copies, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
@@ -172,11 +185,24 @@ impl Counter {
         }
     }
 
-    fn wants(&self, transcript: &Transcript) -> bool {
-        self.places
-            .get(&transcript.path)
-            .is_none_or(|place| place.offset != transcript.len)
-            && self.done.get(&transcript.path) != Some(&transcript.len)
+    fn wants(&self, transcript: &Transcript, now_ms: i64) -> bool {
+        let place = self.places.get(&transcript.path);
+        if place.is_some_and(|place| place.offset == transcript.len)
+            || self.done.get(&transcript.path) == Some(&transcript.len)
+        {
+            return false;
+        }
+        let offset = place.map_or(0, |place| place.offset);
+        if let Some(&(held_offset, held_at_ms)) = self.held.get(&transcript.path)
+            && offset == held_offset
+            && transcript.len >= held_offset
+            && self
+                .until(transcript, now_ms)
+                .is_some_and(|until| held_at_ms > until)
+        {
+            return false;
+        }
+        true
     }
 
     /// Until when the responses in `transcript` are to be counted.
@@ -218,6 +244,7 @@ impl Counter {
         ) else {
             // It is gone, or can't be read as it is.
             if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                self.held.remove(&transcript.path);
                 self.done.insert(transcript.path, transcript.len);
                 self.passed(now_ms)?;
             }
@@ -231,10 +258,17 @@ impl Counter {
                 &step.used,
                 &step.place,
             )?;
-            self.places.insert(transcript.path.clone(), step.place);
+            self.places
+                .insert(transcript.path.clone(), step.place.clone());
+        }
+        if let Some(held_at_ms) = step.held_at_ms {
+            self.held
+                .insert(transcript.path.clone(), (step.place.offset, held_at_ms));
+        } else {
+            self.held.remove(&transcript.path);
         }
         if !step.more {
-            if !step.held {
+            if step.held_at_ms.is_none() {
                 self.done.insert(transcript.path, transcript.len);
             }
             self.passed(now_ms)?;

@@ -944,7 +944,7 @@ impl Cagents {
             remember,
             remember_harness,
             skills,
-            self.save_snapshot_soon(),
+            self.save_durable_snapshot_soon(),
             iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
                 .map(cosmic::Action::App),
         ])

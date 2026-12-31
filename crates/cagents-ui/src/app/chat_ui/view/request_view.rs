@@ -513,7 +513,6 @@ impl<'a> RequestCard<'a> {
                 } else {
                     "This change can’t be shown here."
                 })
-                .class(cosmic::theme::Text::Custom(design::warning_text))
                 .into(),
             );
         }
@@ -1148,7 +1147,7 @@ impl<'a> RequestCard<'a> {
                     .spacing(space::XXS)
                     .width(Length::Fill),
             )
-            .class(crate::ui_controls::option_row_style(false))
+            .class(crate::ui_controls::option_row_style(None))
             .padding([space::S, space::M])
             .width(Length::Fill)
             .id(card_answer_id(self.target, serial, &choice.id))
