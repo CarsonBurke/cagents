@@ -157,10 +157,6 @@ pub struct UpdateFace {
     pub linked_computers: Vec<String>,
 }
 
-/// The widest a page grows. It is the same for every page, so going from one
-/// to another moves no title.
-const CONTENT_MAX_WIDTH: f32 = 720.0;
-
 fn release_notes_button<'a>(url: &str) -> Element<'a, Action> {
     ui_controls::button::quiet("Release notes")
         .on_press(Action::OpenReleaseNotes(url.to_owned()))
@@ -2208,7 +2204,8 @@ fn settings_layout<'a>(
     };
     let mut filters = (category == SettingsCategory::Keyboard && !searching)
         .then(|| keyboard_page::filters(context.pressed_key, &context.keys, conflicts_only));
-    let gutter = if narrow { space::M } else { space::XL };
+    let page_width = if narrow { width } else { width - RAIL_WIDTH };
+    let gutter = ui_controls::page_gutter(page_width);
 
     let search = ui_controls::field::clearable(
         ui_controls::field::search("Search settings", query)
@@ -2450,38 +2447,28 @@ fn settings_layout<'a>(
         header.push(design::description(description).into());
     }
     let header = (!header.is_empty()).then(|| {
-        widget::container(
-            widget::container(widget::column::with_children(header).width(Length::Fill))
-                .max_width(CONTENT_MAX_WIDTH),
+        ui_controls::page_column(
+            widget::column::with_children(header).width(Length::Fill),
+            page_width,
+            ui_controls::PAGE_WIDTH,
+            ui_controls::page_top(page_width),
+            0.0,
         )
-        .padding(iced::Padding {
-            top: gutter,
-            right: gutter,
-            bottom: 0.0,
-            left: gutter,
-        })
-        .center_x(Length::Fill)
     });
-    let scroll = widget::scrollable(
-        widget::container(
-            widget::column::with_children(vec![
-                failed,
-                widget::column::with_children(results)
-                    .spacing(design::rhythm::SECTION_TO_SECTION)
-                    .width(Length::Fill)
-                    .into(),
-            ])
-            .width(Length::Fill)
-            .max_width(CONTENT_MAX_WIDTH),
-        )
-        .padding(iced::Padding {
-            top: design::rhythm::PAGE_TO_SECTION,
-            right: gutter,
-            bottom: space::XL,
-            left: gutter,
-        })
-        .center_x(Length::Fill),
-    )
+    let scroll = widget::scrollable(ui_controls::page_column(
+        widget::column::with_children(vec![
+            failed,
+            widget::column::with_children(results)
+                .spacing(design::rhythm::SECTION_TO_SECTION)
+                .width(Length::Fill)
+                .into(),
+        ])
+        .width(Length::Fill),
+        page_width,
+        ui_controls::PAGE_WIDTH,
+        design::rhythm::PAGE_TO_SECTION,
+        space::XL,
+    ))
     .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
         design::scrollbar(),
     ))
