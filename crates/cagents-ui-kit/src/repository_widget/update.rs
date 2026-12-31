@@ -6,9 +6,7 @@ const MAX_DOCUMENT_DISCARDS: u8 = 3;
 
 impl RepositoryRuntime {
     pub fn update(&mut self, action: RepositoryAction) -> Task<RepositoryAction> {
-        let task = self.apply_action(action);
-        self.leave_absent_preview();
-        task
+        self.apply_action(action)
     }
 
     /// A buffer that stopped being Markdown, as a reload or a chosen language
@@ -58,6 +56,7 @@ impl RepositoryRuntime {
         );
         let over_diff = self.find_open && self.diff_text_visible();
         let task = self.update_inner(action);
+        self.leave_absent_preview();
         if opens_comparison {
             // One that was refused leaves nowhere to start for a later one.
             self.opens_at = None;

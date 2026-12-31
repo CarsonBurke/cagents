@@ -257,7 +257,11 @@ pub(super) fn file_views(runtime: &RepositoryRuntime) -> Vec<FileView> {
                 return Vec::new();
             };
             let path = selected.path.as_path();
-            if image::ImageFormat::from_path(path).is_ok() {
+            if image::ImageFormat::from_path(path).is_ok()
+                || path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+            {
                 vec![FileView::Preview]
             } else if path
                 .extension()
@@ -775,11 +779,14 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
         views.first().copied()
     };
     let reading = runtime.source_surface == SourceSurface::Editor && !opening;
+    let loading_without_edit = opening
+        && runtime.source_surface == SourceSurface::Editor
+        && !views.contains(&FileView::Edit);
     let modes: Option<Element<'a, RepositoryAction>> = (!views.is_empty()).then(|| {
         let buttons = views.iter().map(|&view| -> Element<'a, RepositoryAction> {
             let button = match view {
                 FileView::Preview => icon_button(Icon::Preview, "Preview file")
-                    .selected(reading && (!editable || !editing))
+                    .selected((reading || loading_without_edit) && (!editable || !editing))
                     .on_press_maybe(runtime.can_apply_markdown_mode(true).then(|| {
                         RepositoryAction::ApplyMarkdownMode {
                             card,
@@ -790,7 +797,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
                 // have no file information to switch to. This keeps inspecting
                 // a binary diff reversible.
                 FileView::Information => icon_button(Icon::Info, "View file information")
-                    .selected(reading)
+                    .selected(reading || loading_without_edit)
                     .on_press_maybe(
                         (!opening && !runtime.is_saving())
                             .then_some(RepositoryAction::ApplySourceSurface { card, diff: false }),
@@ -889,10 +896,12 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
     // A More that opens onto nothing would only look broken.
     let menu = file_menu(card, runtime, review.as_ref(), editing, &map);
     // Where the keyboard goes from a control that leaves.
-    let stays = if menu.is_empty() {
-        focus_restore_id(card)
+    let stays = if !menu.is_empty() {
+        Some(toolbar_overflow_id(card))
+    } else if !views.is_empty() {
+        Some(focus_restore_id(card))
     } else {
-        toolbar_overflow_id(card)
+        None
     };
     let more = (!menu.is_empty()).then(|| {
         let more = icon_button(Icon::More, "More file actions")
@@ -949,12 +958,15 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
     // Pressing the note takes it away, and saving takes Save, and the
     // keyboard with it.
     let noted = review.is_some() && hidden_whitespace_note(runtime).is_some();
-    Some(crate::interaction::focus_fallbacks(
-        widget::column::with_children(rows).width(Length::Fill),
+    let pairs = stays.map_or_else(Vec::new, |stays| {
         vec![
             (noted.then(|| whitespace_note_id(card)), stays.clone()),
             (saving.then(|| save_id(card)), stays),
-        ],
+        ]
+    });
+    Some(crate::interaction::focus_fallbacks(
+        widget::column::with_children(rows).width(Length::Fill),
+        pairs,
     ))
 }
 

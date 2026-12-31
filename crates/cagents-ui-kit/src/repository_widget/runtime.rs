@@ -3997,7 +3997,7 @@ impl RepositoryRuntime {
             return Task::none();
         };
         document.sync_language();
-        if !document.markdown {
+        if !document.has_preview() {
             return Task::none();
         }
         document.sync_markdown(self.syntax_theme);
@@ -4065,7 +4065,7 @@ impl RepositoryRuntime {
             return Task::none();
         };
         document.sync_language();
-        if !document.markdown {
+        if !document.has_preview() {
             return Task::none();
         }
         document.sync_markdown(self.syntax_theme);
