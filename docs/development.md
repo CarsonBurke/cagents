@@ -1651,6 +1651,18 @@ does: the build host can't tell that from a lost connection. The host may not
 notice a loss while nothing passes through the connection. The checkout's next
 build then takes the place once the host has heard nothing for three minutes.
 
+A build with `CAGENTS_BUILD_IDLE=queued` can wait: each build without it that
+comes up to two hours later still gets a slot first. One that comes later than
+that does not, so a build that can wait always gets its turn. Set it for what
+nobody is waiting for. The mark counts only while waiting for a slot. A build
+that has one takes the host's memory shares in turn like any other, and only
+its separate test phase runs at a lower priority. To move a waiting build up,
+stop it and run it again without the setting: it goes by when it first got in
+line.
+
+While it waits, a build says how many are ahead of it, and again every five
+minutes if that has changed.
+
 A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
 gets in line an hour before it came, because one run tests several finished
 pull requests. It passes builds that have waited less than that when it comes,
@@ -1745,7 +1757,8 @@ field still records only own-slot wait in seconds. A missing `queue_ms`
 value in older records means the duration is unknown. Requests cancelled
 before a grant are outside this population. `returned` in `leases.log` marks a
 build that took over the place in line of its checkout's earlier one; its
-`queue_ms` counts only its own wait. `train` marks a merge train's.
+`queue_ms` counts only its own wait. `train` marks a merge train's,
+and `yields` one that let later builds go first.
 
 For an offloaded `build`, `check`, `clippy` or `test` lease, and for a
 `cargo-gate exec --hold` or `test-lib` hold, `holds.log` can also carry
