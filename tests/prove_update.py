@@ -1728,9 +1728,9 @@ class AppPass(unittest.TestCase):
             with patch.object(proof.app, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=later)):
                 run.finished("turns", *"abc")
 
-        turns(100)
+        turns(80)
         with self.assertRaisesRegex(Exception, "turns is running and ran"):
-            turns(130)
+            turns(95)
 
     def stop(self, obeys, withdraws):
         """A chat of one turn that is stopped, by a service that obeys or not and withdraws what waits or not."""

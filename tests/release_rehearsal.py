@@ -108,11 +108,17 @@ class Verdict(unittest.TestCase):
         self.assertLessEqual(len(covers), 140)
         self.assertTrue(rehearsal.COVERS.fullmatch(covers))
         slow, tabs, search = ({"kind": kind} for kind in ("command_waited_too_long", "app_tabs", "app_search"))
-        self.assertEqual(rehearsal.in_short({}), "")
-        self.assertEqual(rehearsal.in_short({"0.2.19": [tabs], "0.2.22": [tabs]}), "; failed once: app_tabs")
-        says = COVERS + rehearsal.in_short({"0.2.19": [slow, tabs, search], "0.2.22": [slow]})
+        self.assertEqual(rehearsal.in_short({}, 48), "")
+        self.assertEqual(rehearsal.in_short({"0.2.19": [tabs], "0.2.22": [tabs]}, 48), "; failed once: app_tabs")
+        says = COVERS + rehearsal.in_short({"0.2.19": [slow, tabs, search], "0.2.22": [slow]}, 140 - len(COVERS))
         self.assertTrue(says.endswith("; failed once: command_waited_too_long, +2"))
         self.assertLessEqual(len(says), 140)
+        # Beside the longest wait there may be no room for a name, and part of one would mislead.
+        covers += rehearsal.how_long({"0.2.22": [{"waited_ms": 12345.6}]})
+        for once, count in (([slow], "1 check"), ([slow, tabs, search], "3 checks")):
+            says = covers + rehearsal.in_short({"0.2.19": once}, 140 - len(covers))
+            self.assertTrue(says.endswith(f" ms; failed once: {count}"))
+            self.assertLessEqual(len(says), 140)
 
     def test_people_update_from_the_offered_release_and_the_newest_nightly_before_it(self):
         self.assertEqual(rehearsal.sources("0.2.23", "0.2.19", RELEASES), ["0.2.19", "0.2.22"])
