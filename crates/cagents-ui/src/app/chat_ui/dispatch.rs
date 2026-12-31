@@ -2431,18 +2431,14 @@ impl Cagents {
                     runtime.recall(false);
                 }
             }
-            Action::RetryEarlierHistory(target) => {
+            Action::RetryHistory(target) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let Some(sought) = runtime.failed_history_seek() else {
-                    return Task::none();
-                };
-                if !runtime.can_retry_history_seek() {
+                if runtime.failed_history_seek().is_none() || !runtime.can_retry_history_seek() {
                     return Task::none();
                 }
-                runtime.earlier_page_failed = None;
-                return self.follow_into_history(target, sought);
+                return self.retry_history(target);
             }
             Action::Command(target, command) => {
                 let forks = matches!(command, Command::Branch { .. });
@@ -3277,6 +3273,15 @@ impl Cagents {
                 let Some(mut pending) = runtime.commands.finish(id) else {
                     return Task::none();
                 };
+                match &result {
+                    Ok(()) if pending.page.is_some() || pending.seeks() => {
+                        runtime.history_space.window_granted();
+                    }
+                    Err(error) if pending.moves_window && !chat::failure::unacknowledged(error) => {
+                        runtime.history_space.window_refused();
+                    }
+                    _ => {}
+                }
                 // Nobody asked for this check. One refused, as when another
                 // window's had already mended the conversation, says nothing.
                 if result.is_err() && runtime.automatic_check_refused(id) {
@@ -3556,13 +3561,14 @@ impl Cagents {
                         None
                     }
                     (Err(error), None) => {
-                        let failed_earlier_page = pending.page == Some(view::Page::Earlier)
-                            && runtime.snapshot.history.unfetched.unwrap_or(0) > 0;
-                        let failed_provider_seek = pending.seeks()
-                            && runtime.deferred_page == Some(HistoryNavigation::ContinueSeek);
-                        if !starting && (failed_earlier_page || failed_provider_seek) {
-                            runtime.earlier_page_failed = Some(error.clone());
+                        let missed = runtime.space_left_by(&pending).filter(|_| !starting);
+                        if let Some(page) = missed {
+                            runtime.page_missed(page, Some(error.clone()));
                         }
+                        // It is asked for once more, or the space left for it
+                        // says that it failed.
+                        let said_in_space =
+                            missed.is_some_and(|page| runtime.parent_scroll().shows_space(page));
                         let reading = pending.page.is_some() || pending.seeks();
                         // Whether they asked for one place, such as either
                         // end, rather than scrolled there.
@@ -3626,8 +3632,10 @@ impl Cagents {
                         // A page that didn't come leaves a chat as
                         // unconnected as it was, for the reason it was, which
                         // may be yet to be told here, and one cut short by a
-                        // new start is superseded by it.
+                        // new start is superseded by it. The space left on
+                        // screen for one says so itself.
                         } else if !(unasked
+                            || said_in_space
                             || reading
                                 && (starting
                                     || runtime.disconnected
@@ -5343,12 +5351,15 @@ impl Cagents {
                 return self.continue_card_close(target.card, false);
             }
             Action::HistoryViewportChanged(target) => {
-                if self
-                    .chat_runtime(target)
-                    .is_some_and(Runtime::awaits_history_viewport)
-                {
+                if self.chat_runtime(target).is_some_and(|runtime| {
+                    runtime.awaits_history_viewport()
+                        || runtime.parent_scroll().unfilled().is_some()
+                }) {
                     return self.resume_history_navigation(target);
                 }
+            }
+            Action::HistorySpaceDue(target, watch) => {
+                return self.history_space_due(target, watch);
             }
             Action::Scrolled(target, subagent, scroll, direction) => {
                 return self.handle_chat_scrolled(target, subagent, scroll, direction);

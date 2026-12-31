@@ -1837,10 +1837,14 @@ pub const HISTORY_NOT_KEPT: &str =
 pub const HISTORY_NOT_KEPT_PAUSED: &str =
     "This part of the chat can't be shown while the chat is paused. Send a message to resume it.";
 
-/// Whether a reader was refused with `reason` only because those messages
-/// were not kept.
+/// Whether a reader was refused with `reason` only because no agent is there
+/// to read those messages: they were not kept as it stopped, or it died and
+/// its helper serves nothing more. Asking again can't help until one runs.
 pub fn history_not_kept(reason: &str) -> bool {
-    matches!(reason, HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED)
+    matches!(
+        reason,
+        HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED | delivery::CLOSING_INPUT
+    )
 }
 
 /// Answers a reader whose window has no page before it. A pane knows this

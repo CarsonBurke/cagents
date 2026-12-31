@@ -186,6 +186,7 @@ impl Runtime {
             // Rows that are no longer drawn hear no pointer leave them, so
             // the hold the pointer took on them ends here instead.
             self.agents_hold = None;
+            self.scroll_memory.let_go();
             self.find_navigation.hide();
             self.preparation.clear_local();
             self.forget_local_presentations();
@@ -198,11 +199,15 @@ impl Runtime {
             self.forget_heard_limit();
             // An open viewer reads its picture again.
             self.read_pictures = self.image_viewer.is_some();
+            // What came while it was hidden is only looked at now.
+            self.history_space.window_granted();
+            self.scroll_memory.shown_again();
         }
         if !visible {
             self.drop_kept_place();
         }
         if changed && !visible {
+            self.history_space.drop_overdue();
             self.find_navigation.reader_left();
             // Behind a subagent's transcript it was out of sight already.
             if self.selected_subagent.is_none() {

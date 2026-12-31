@@ -19,6 +19,7 @@ mod schedule;
 mod task_stops;
 mod transcript_memo;
 mod turn_view;
+use super::history_space::{Cause, HistoryNotice};
 pub(in crate::app) use crate::launch_form::effort_label;
 use composer_view::{SessionControls, send_changes_control};
 use model_picker::*;
@@ -1271,7 +1272,6 @@ struct MainTranscriptKey {
     history_unloaded: (u32, u32),
     history_landing: Option<String>,
     history_answer: Option<String>,
-    history_earlier_failure: Option<crate::chat::HistoryExtent>,
     history_window_layout: Option<HistoryLayout>,
     history_awaiting_navigation: bool,
     history_covered_bits: u32,
@@ -3278,7 +3278,7 @@ pub(super) fn reveal_composer_row(
 /// newest after the reader has gone back - and the surface says which one it
 /// is waiting on at the edge the rows will appear at, so the direction has to
 /// travel with the request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     Earlier,
     Newer,
@@ -3322,6 +3322,12 @@ pub struct Scroll {
     kept: Option<Kept>,
     /// The space standing for history before and after the loaded window.
     unloaded: Unloaded,
+    /// Where the rows start, on the far side, that a page for the space on
+    /// screen leaves out. Known only while such space is on screen.
+    next_drops: Option<f32>,
+    /// The primary button is held over the transcript, as while its
+    /// scrollbar's thumb is dragged.
+    held: bool,
     /// The settled main transcript layout, absent during provisional restoration.
     history_layout: Option<HistoryLayout>,
 }
@@ -3418,6 +3424,8 @@ impl Scroll {
             window,
             kept: None,
             unloaded: Unloaded::default(),
+            next_drops: None,
+            held: false,
             history_layout: None,
         }
     }
@@ -3435,6 +3443,12 @@ impl Scroll {
     }
     pub(super) fn with_unloaded(self, unloaded: Unloaded) -> Self {
         Self { unloaded, ..self }
+    }
+    pub(super) fn with_next_drops(self, next_drops: Option<f32>) -> Self {
+        Self { next_drops, ..self }
+    }
+    pub(super) fn with_held(self, held: bool) -> Self {
+        Self { held, ..self }
     }
     /// The same geometry scrolled to `from_top`.
     pub(super) fn at(self, from_top: f32) -> Self {
@@ -3553,6 +3567,56 @@ impl Scroll {
         } else {
             None
         }
+    }
+
+    /// Whether the reader is at the conversation's newest messages. Space
+    /// before the window is only on screen there when what is loaded is too
+    /// short for the screen, and nothing is on its way to fill it.
+    pub(super) fn at_newest(self) -> bool {
+        self.unloaded.after <= 0.0 && self.at_bottom()
+    }
+
+    /// Whether any of the space that `page` would fill is on screen.
+    pub(super) fn shows_space(self, page: Page) -> bool {
+        match page {
+            Page::Earlier => self.unloaded.before > 0.0 && self.into_loaded() < 0.0,
+            Page::Newer | Page::Latest => {
+                self.unloaded.after > 0.0 && self.short_of_loaded_end() < 0.0
+            }
+        }
+    }
+
+    /// The page for the space on screen, the earlier one first.
+    pub(super) fn space_shown(self) -> Option<Page> {
+        [Page::Earlier, Page::Newer]
+            .into_iter()
+            .find(|page| self.shows_space(*page))
+    }
+
+    /// Whether any loaded row can be on screen.
+    pub(super) fn shows_loaded(self) -> bool {
+        self.from_top + self.window > self.unloaded.before
+            && self.from_top < self.content - self.unloaded.after
+    }
+
+    /// The page to load because the space standing for it is on screen,
+    /// however the reader came to it.
+    ///
+    /// There is none where loading it would only take away other rows they
+    /// see: at the conversation's newest messages, and where the loaded rows
+    /// are too few to cover the screen. Nor is there while they hold the
+    /// thumb, whose place in the conversation a page would change.
+    pub(super) fn unfilled(self) -> Option<Page> {
+        if self.held {
+            return None;
+        }
+        let page = self.space_shown()?;
+        let covers = !self.shows_loaded() || self.loaded() >= self.window;
+        let keeps = self.next_drops.is_none_or(|drops| match page {
+            Page::Earlier => self.from_top + self.window <= drops,
+            Page::Newer | Page::Latest => self.from_top >= drops,
+        });
+        (covers && keeps && !(page == Page::Earlier && self.at_newest())).then_some(page)
     }
 
     pub(super) fn unfetched_target(self, history: chat::HistoryExtent) -> Option<Sought> {
@@ -5485,6 +5549,8 @@ pub(super) fn note_opener_id(target: Target, card: u64) -> widget::Id {
 
 #[cfg(test)]
 mod frame_cost;
+#[cfg(test)]
+mod history_space_tests;
 #[cfg(test)]
 mod issue1506_tests;
 #[cfg(test)]

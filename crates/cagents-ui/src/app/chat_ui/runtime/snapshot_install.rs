@@ -314,10 +314,9 @@ impl Runtime {
         source_clock: Option<chat::client::SourceClock>,
     ) -> TranscriptPass {
         let plan_was_pinned = self.observe_plan(&snapshot);
+        self.observe_other_readers(&snapshot);
+        self.observe_history_returning(&snapshot);
         let page_requested = self.page_request.is_some();
-        if snapshot.history.unfetched != self.snapshot.history.unfetched {
-            self.earlier_page_failed = None;
-        }
         self.scroll_memory.latest_source(
             self.page_request
                 .filter(|(page, _)| *page == view::Page::Latest)

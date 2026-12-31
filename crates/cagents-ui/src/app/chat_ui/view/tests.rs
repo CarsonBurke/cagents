@@ -5921,10 +5921,10 @@ const LATEST_END: &str = "LATEST_END_NATIVE_ATTESTATION";
 
 /// The transcript scroller as one native read finds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Reading {
-    top: f32,
-    travel: f32,
-    viewport: iced::Rectangle,
+pub(super) struct Reading {
+    pub(super) top: f32,
+    pub(super) travel: f32,
+    pub(super) viewport: iced::Rectangle,
     /// Whether the transcript's selectable prose holds [`LATEST_END`].
     latest_end: bool,
 }
@@ -6009,16 +6009,16 @@ fn with_child(snapshot: &mut Snapshot, item: &str, subagent: &str) {
 
 /// A chat mounted in the test app's focused card and drawn 620 by 720, with
 /// one native tree kept across frames as the app keeps it.
-struct NativeReader {
-    app: Cagents,
-    target: Target,
-    handle: Arc<ClientHandle>,
+pub(super) struct NativeReader {
+    pub(super) app: Cagents,
+    pub(super) target: Target,
+    pub(super) handle: Arc<ClientHandle>,
     renderer: cosmic::Renderer,
     tree: iced::advanced::widget::Tree,
 }
 
 /// One laid-out frame of a [`NativeReader`].
-struct ReaderFrame<'a> {
+pub(super) struct ReaderFrame<'a> {
     element: Element<'a, Message>,
     tree: &'a mut iced::advanced::widget::Tree,
     node: iced::advanced::layout::Node,
@@ -6027,7 +6027,7 @@ struct ReaderFrame<'a> {
 }
 
 impl NativeReader {
-    fn new(items: &[chat::Item]) -> Self {
+    pub(super) fn new(items: &[chat::Item]) -> Self {
         let (app, target, handle) = mounted_chat(items);
         Self {
             app,
@@ -6038,21 +6038,21 @@ impl NativeReader {
         }
     }
 
-    fn runtime(&self) -> &Runtime {
+    pub(super) fn runtime(&self) -> &Runtime {
         chat_runtime(&self.app, self.target.card)
     }
 
-    fn runtime_mut(&mut self) -> &mut Runtime {
+    pub(super) fn runtime_mut(&mut self) -> &mut Runtime {
         self.app.chat_runtime_mut(self.target).unwrap()
     }
 
     /// Finishes the chat's pending preparation.
-    fn drain(&mut self) {
+    pub(super) fn drain(&mut self) {
         preparation::drain_fixture(self.runtime_mut());
     }
 
     /// Publishes the client's snapshot as `edit` changes it, and refreshes.
-    fn publish(&mut self, edit: impl FnOnce(&mut Snapshot)) {
+    pub(super) fn publish(&mut self, edit: impl FnOnce(&mut Snapshot)) {
         let mut snapshot = (*self.handle.snapshot()).clone();
         edit(&mut snapshot);
         self.handle.replace_snapshot_for_test(snapshot);
@@ -6060,16 +6060,16 @@ impl NativeReader {
     }
 
     /// The next frame, diffed against the kept tree.
-    fn frame(&mut self) -> ReaderFrame<'_> {
+    pub(super) fn frame(&mut self) -> ReaderFrame<'_> {
         self.draw(false)
     }
 
     /// A frame on a new tree, as a pane mounted afresh draws.
-    fn fresh_frame(&mut self) -> ReaderFrame<'_> {
+    pub(super) fn fresh_frame(&mut self) -> ReaderFrame<'_> {
         self.draw(true)
     }
 
-    fn draw(&mut self, fresh: bool) -> ReaderFrame<'_> {
+    pub(super) fn draw(&mut self, fresh: bool) -> ReaderFrame<'_> {
         let mut element = card_view(&self.app, self.target, 620.0);
         if fresh {
             self.tree = iced::advanced::widget::Tree::new(&element);
@@ -6091,14 +6091,14 @@ impl NativeReader {
     }
 
     /// Lays out one frame and draws nothing from it.
-    fn lay_out(&mut self) {
+    pub(super) fn lay_out(&mut self) {
         drop(self.frame());
     }
 
     /// Scrolls the main transcript to 700, hides and cools the pane until
     /// its cache is empty, and reopens it on a cold placeholder for the same
     /// source. Returns where the reader was.
-    fn cool_and_reopen(&mut self) -> f32 {
+    pub(super) fn cool_and_reopen(&mut self) -> f32 {
         let expected = {
             let mut frame = self.fresh_frame();
             frame.scroll_to(700.0);
@@ -6123,7 +6123,7 @@ impl NativeReader {
 }
 
 impl ReaderFrame<'_> {
-    fn operate(&mut self, operation: &mut dyn iced::advanced::widget::Operation) {
+    pub(super) fn operate(&mut self, operation: &mut dyn iced::advanced::widget::Operation) {
         self.element.as_widget_mut().operate(
             self.tree,
             iced::advanced::Layout::new(&self.node),
@@ -6132,7 +6132,7 @@ impl ReaderFrame<'_> {
         );
     }
 
-    fn probe(&mut self, bottom: Option<f32>) -> Reading {
+    pub(super) fn probe(&mut self, bottom: Option<f32>) -> Reading {
         let mut probe = ReaderProbe {
             id: self.scroll.clone(),
             bottom,
@@ -6146,15 +6146,15 @@ impl ReaderFrame<'_> {
         }
     }
 
-    fn read(&mut self) -> Reading {
+    pub(super) fn read(&mut self) -> Reading {
         self.probe(None)
     }
 
-    fn scroll_to(&mut self, bottom: f32) {
+    pub(super) fn scroll_to(&mut self, bottom: f32) {
         self.probe(Some(bottom));
     }
 
-    fn redraw(&mut self) -> Vec<Message> {
+    pub(super) fn redraw(&mut self) -> Vec<Message> {
         self.update(
             iced::Event::Window(iced::window::Event::RedrawRequested(
                 std::time::Instant::now(),
@@ -6163,7 +6163,7 @@ impl ReaderFrame<'_> {
         )
     }
 
-    fn wheel(&mut self, y: f32) -> Reading {
+    pub(super) fn wheel(&mut self, y: f32) -> Reading {
         let viewport = self.read().viewport;
         drop(self.update(
             iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
@@ -6174,7 +6174,11 @@ impl ReaderFrame<'_> {
         self.read()
     }
 
-    fn update(&mut self, event: iced::Event, cursor: iced::mouse::Cursor) -> Vec<Message> {
+    pub(super) fn update(
+        &mut self,
+        event: iced::Event,
+        cursor: iced::mouse::Cursor,
+    ) -> Vec<Message> {
         let mut messages = Vec::new();
         self.element.as_widget_mut().update(
             self.tree,
@@ -6190,7 +6194,7 @@ impl ReaderFrame<'_> {
     }
 
     /// Applies `task`'s first effect, which must be a widget operation.
-    fn apply(&mut self, task: Task<Message>) {
+    pub(super) fn apply(&mut self, task: Task<Message>) {
         use iced::futures::StreamExt;
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()

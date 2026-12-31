@@ -46,36 +46,61 @@ impl Runtime {
             .or(self.snapshot.history_loading.then_some(Page::Earlier))
     }
 
-    pub(super) fn history_retry_view(&self, transitioning: bool) -> Option<Element<'_, Message>> {
-        self.failed_history_seek()?;
-        let notice = if let Some(reason) = self.history_kept_back() {
-            crate::app::notice_surface(
-                crate::app::NoticeSeverity::Warning,
-                crate::app::notice_body(reason),
-                None,
-            )
-        } else {
-            let retry = widget::button::text("Retry")
-                .id(card_control_id(self.target.card, "retry-earlier-history"))
-                .name("Retry loading earlier history")
+    /// What the space for history that couldn't be loaded says of it.
+    pub(super) fn history_notice(&self, notice: HistoryNotice) -> Element<'static, Message> {
+        let button = |label: &'static str, name: &'static str, enabled: bool| {
+            widget::button::text(label)
+                .id(card_control_id(self.target.card, "retry-history"))
+                .name(name)
                 .class(crate::app::notice_surface_button())
-                .on_press_maybe(
-                    (!transitioning && self.can_retry_history_seek())
-                        .then(|| action(Action::RetryEarlierHistory(self.target))),
-                );
-            crate::app::notice_surface(
-                crate::app::NoticeSeverity::Error,
-                crate::app::notice_body("Could not load earlier history"),
-                Some(retry.into()),
-            )
+                .on_press_maybe(enabled.then(|| action(Action::RetryHistory(self.target))))
+                .into()
         };
-        Some(
-            widget::container(
-                widget::container(notice).max_width(super::super::layout::READING_COLUMN),
-            )
-            .padding(step::GAP_M)
-            .center(Length::Fill)
-            .into(),
+        let (page, cause, retries) = match notice {
+            HistoryNotice::Taken { returns } => {
+                return crate::app::notice_surface_marked(
+                    widget::icon(Icon::Info.handle())
+                        .size(crate::app::NOTICE_ICON_SIZE)
+                        .into(),
+                    crate::app::notice_body("This chat was scrolled in another window."),
+                    Some(button(
+                        "Show here",
+                        "Show these messages in this window",
+                        returns,
+                    )),
+                );
+            }
+            HistoryNotice::NotKept => {
+                return widget::container(
+                    design::transcript("These messages can’t be shown right now.")
+                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                )
+                .center_x(Length::Fill)
+                .into();
+            }
+            HistoryNotice::Failed {
+                page,
+                cause,
+                retries,
+            } => (page, cause, retries),
+        };
+        let retry = button(
+            "Retry",
+            match page {
+                Page::Earlier => "Retry loading earlier messages",
+                Page::Newer | Page::Latest => "Retry loading later messages",
+            },
+            retries,
+        );
+        crate::app::notice_surface(
+            crate::app::NoticeSeverity::Error,
+            crate::app::notice_body(match (page, cause) {
+                (Page::Earlier, Cause::Lost) => "Earlier messages didn’t arrive.",
+                (Page::Earlier, Cause::Refused) => "Earlier messages couldn’t be read.",
+                (Page::Newer | Page::Latest, Cause::Lost) => "Later messages didn’t arrive.",
+                (Page::Newer | Page::Latest, Cause::Refused) => "Later messages couldn’t be read.",
+            }),
+            Some(retry),
         )
     }
 
