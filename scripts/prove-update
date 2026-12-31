@@ -909,6 +909,19 @@ def stores_with(data, text):
     return holding
 
 
+def window_claimed_terminal(stderr):
+    """Only this refusal guarantees that Close did nothing when the window saved its claim."""
+    try:
+        reply = json.loads(stderr)
+        error = reply["error"]
+        return (reply["ok"] is False and error["kind"] == "protocol"
+                and error["details"]["code"] == "terminal_unavailable"
+                and error["details"]["retryable"] is True
+                and error["message"] == "Saved terminal ownership changed before close; no cleanup was started")
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def lost_in(before, after):
     """What `after` lacks or has otherwise than `before`, one sentence for each."""
     return [f"{kind} {name}: " + ("gone" if name not in after.get(kind, {}) else
@@ -1961,6 +1974,7 @@ class InstalledProof(Proof):
     button = None, ()  # where the window offers the update, and all that it showed then
     app_parts = ()  # what --app went through, with how long each part took
     restarted_ms = None  # how long the restart after the update took, with its checks
+    terminal_close_retried = False
     bot = None  # one that goes on in one chat, which the window shows
     github = None  # what both versions take for github.com
 
@@ -2707,13 +2721,22 @@ class InstalledProof(Proof):
 
     def verify_new_terminal(self):
         """One opens, takes a line and shows what its program says to it."""
-        program = 'IFS= read -r line; echo "got $line"; exec sleep 600'
+        program = 'while IFS= read -r line; do echo "got $line"; done'
         try:
             _, out, _, _ = self.cli("terminal", "spawn", "--cwd", str(self.project), "--", "/bin/sh", "-c", program)
             terminal = out["data"]["terminal"]["session"]["id"]
             self.cli("terminal", "write", terminal, "a line\n")
             self.cli("terminal", "wait", terminal, "--text", "got a line", timeout=30.0)
-            self.cli("terminal", "close", terminal)
+            rc, _, out, err = self.cli("terminal", "close", terminal, check=False)
+            if rc:
+                if not self.has_desktop or rc != 1 or not window_claimed_terminal(err):
+                    raise RuntimeError(f"terminal close failed (rc={rc}): {err.strip() or out.strip()}")
+                # The window can first claim this terminal while Close is checking
+                # its owner. Prove the same shell still works before trying once more.
+                self.cli("terminal", "write", terminal, "after refusal\n")
+                self.cli("terminal", "wait", terminal, "--text", "got after refusal", timeout=30.0)
+                self.terminal_close_retried = True
+                self.cli("terminal", "close", terminal)
         except (RuntimeError, subprocess.TimeoutExpired) as error:
             self.record_failure("no_new_terminal", "terminals", f"after the restart: {error}")
 
@@ -2762,6 +2785,7 @@ class InstalledProof(Proof):
 
     def report(self):
         return {**super().report(), "restarted_ms": self.restarted_ms, "draft_left": self.draft_left,
+                "terminal_close_retried": self.terminal_close_retried,
                 "github_bytes": self.github and self.github.bytes,
                 "app": list(self.app_parts)}
 
