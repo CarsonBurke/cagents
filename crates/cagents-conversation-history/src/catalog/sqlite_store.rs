@@ -612,3 +612,55 @@ pub(super) fn save_waiting(
     }
     enforce
 }
+
+/// Looks up cached conversation titles for specific transcript `paths` from a
+/// SQLite catalog store without loading the full catalog. Returns only paths
+/// that have a non-empty cached title; any missing, busy, or foreign-version
+/// catalog fails open with an empty map.
+#[cfg(feature = "host")]
+pub(super) fn lookup_titles(
+    store_path: &Path,
+    paths: &[&Path],
+) -> std::collections::HashMap<PathBuf, String> {
+    use rusqlite::OptionalExtension as _;
+    let mut found = std::collections::HashMap::new();
+    if paths.is_empty() || !matches!(classify_file(store_path, STORE_LIMIT), FileKind::Sqlite) {
+        return found;
+    }
+    let Ok(conn) = open_read_only(store_path, Duration::from_millis(50)) else {
+        return found;
+    };
+    let Ok(version) = conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
+    else {
+        return found;
+    };
+    if version != SQLITE_FORMAT {
+        return found;
+    }
+    let Ok(mut statement) = conn.prepare("SELECT scan FROM entries WHERE path = ?1") else {
+        return found;
+    };
+    for &transcript in paths {
+        if found.contains_key(transcript) {
+            continue;
+        }
+        let path_bytes = OsStr::as_bytes(transcript.as_os_str());
+        let Ok(Some(scan_bytes)) = statement
+            .query_row([path_bytes], |row| row.get::<_, Vec<u8>>(0))
+            .optional()
+        else {
+            continue;
+        };
+        let Ok(scan) = postcard::from_bytes::<Scan>(&scan_bytes) else {
+            continue;
+        };
+        if let Some(title) = scan
+            .summary()
+            .and_then(crate::scan::Summary::title)
+            .filter(|title| !title.trim().is_empty())
+        {
+            found.insert(transcript.to_path_buf(), title);
+        }
+    }
+    found
+}
