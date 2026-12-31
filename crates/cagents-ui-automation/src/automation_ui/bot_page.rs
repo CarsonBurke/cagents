@@ -134,16 +134,21 @@ pub(super) fn first_runs_fact(definition: &Definition) -> Option<Fact> {
     )
 }
 
+/// What takes `trigger` off the page.
+pub(super) fn remove_trigger_id(trigger: TriggerId) -> widget::Id {
+    widget::Id::new(format!("automation.trigger.remove.{trigger}"))
+}
+
+/// What puts the trigger last removed back.
+pub(super) fn undo_removal_id() -> widget::Id {
+    widget::Id::new("automation.trigger.undo-removal")
+}
+
 /// What the agent of `definition` may do.
 pub(super) fn permissions_fact(definition: &Definition) -> Fact {
     let agent = &definition.agent;
     let label = permission_label(agent.provider, agent.permission_mode.as_deref());
     Fact::new("Permissions", crate::hidden_text::shown_line(label), "")
-}
-
-/// The zone the times of `when` are in, if it is a schedule.
-fn zone(when: &When) -> Option<jiff::tz::TimeZone> {
-    jiff::tz::db().get(&when.schedule()?.timezone).ok()
 }
 
 impl State {
@@ -153,9 +158,7 @@ impl State {
         let mut rows = trigger_rows(definition, calendar);
         let next = automation.next.as_ref().zip(next_trigger(automation));
         if let Some((next, index)) = next {
-            let zone = definition.all_triggers().nth(index).and_then(zone);
-            let next = next_moment(calendar, next, zone.as_ref());
-            rows[index].note(&format!("Next: {next}"));
+            rows[index].note(&format!("Next: {}", moment(calendar, next.due_ms)));
         }
         for note in &automation.trigger_notes {
             if let Some(row) = rows.get_mut(note.index) {
@@ -412,6 +415,7 @@ impl State {
             if its.len() > 1 {
                 controls.push(
                     crate::ui_controls::icon_button(Icon::Close, "Remove trigger")
+                        .id(remove_trigger_id(trigger))
                         .on_press_maybe((!busy).then_some(Action::RemoveTrigger {
                             id: selected.id,
                             revision: selected.revision,
@@ -438,7 +442,26 @@ impl State {
                         .into()
                 }),
         };
-        triggers_card("Triggers", triggers, controls, last)
+        let removed = self.removed_from(selected).map(|removed| {
+            let undo = crate::ui_controls::button::quiet("Undo")
+                .id(undo_removal_id())
+                .on_press(Action::RestoreTrigger)
+                .into();
+            (removed.at, removed_row(&removed.when, undo))
+        });
+        triggers_card("Triggers", triggers, controls, removed, last)
+    }
+
+    /// The trigger the person last removed from `selected`, unless it has that
+    /// again or no room for it.
+    pub(super) fn removed_from(&self, selected: &Automation) -> Option<&RemovedTrigger> {
+        let definition = &selected.definition;
+        self.removed_trigger.as_ref().filter(|removed| {
+            removed.gone
+                && removed.bot == selected.id
+                && definition.bot.extra_triggers.len() < crate::automations::MAX_EXTRA_TRIGGERS
+                && definition.all_triggers().all(|when| *when != removed.when)
+        })
     }
 
     /// What isn't among its settings: what it is for, what turning it on would

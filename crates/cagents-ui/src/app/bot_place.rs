@@ -71,6 +71,8 @@ pub(super) struct State {
     /// The bot whose chat was asked for last, by choosing the bot or running
     /// it, rather than one that a schedule began.
     asked_chat: Option<Uuid>,
+    /// The request the page last sent for a run whose chat that is, and its bot.
+    asked_on_page: Option<(u64, Uuid)>,
     /// Whether the person came to what concerns every bot to make one, from
     /// elsewhere, where giving that up returns them.
     came_to_make: bool,
@@ -422,6 +424,22 @@ impl Cagents {
     /// The person asked for a chat of bot `id`, which may still be opening.
     pub(super) fn expect_bot_chat(&mut self, id: Uuid) {
         self.bot_places.asked_chat = Some(id);
+    }
+
+    /// The page asked for a chat of bot `id` with the request `sequence`.
+    pub(super) fn expect_bot_chat_by(&mut self, sequence: u64, id: Uuid) {
+        self.expect_bot_chat(id);
+        self.bot_places.asked_on_page = Some((sequence, id));
+    }
+
+    /// The request `sequence` of the page is answered, or `refused`.
+    pub(super) fn bot_request_answered(&mut self, sequence: u64, refused: bool) {
+        let asked = &mut self.bot_places.asked_on_page;
+        if let Some((_, id)) = asked.take_if(|(asked, _)| *asked == sequence)
+            && refused
+        {
+            self.no_bot_chat_comes(id);
+        }
     }
 
     /// The chat asked for of bot `id` doesn't come: its run was refused.

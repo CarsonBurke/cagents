@@ -178,12 +178,6 @@ fn does_as_agreed(automation: &Automation, agreed: Option<&str>) -> bool {
     agreed.is_some_and(|agreed| agreed == automation.what_it_does())
 }
 
-/// Whether `saved`, which was `before`, still runs in the folder it ran in. The
-/// device's number tells nothing, as the same folder gets another at a restart.
-pub(super) fn in_same_folder(before: &Automation, saved: &Automation) -> bool {
-    before.target_identity.inode == saved.target_identity.inode
-}
-
 /// Whether `automation` can be turned on wherever the person is, because it
 /// does what they last [`agreed`](State::agreed_to) to.
 pub fn enables_as_agreed(automation: &Automation, agreed: Option<&str>) -> bool {
@@ -287,13 +281,11 @@ impl State {
             Pending::Save => self
                 .draft
                 .as_ref()
+                // Nor have they agreed to a folder that couldn't be looked at.
+                .filter(|draft| !matches!(draft.folder_look(), Some(Err(_))))
                 .and_then(|draft| draft.agreed_command.clone().ok()),
-            Pending::EditTriggers { .. } => self
-                .selected
-                .as_ref()
-                .filter(|shown| shown.id == reply.id && in_same_folder(shown, reply))
-                .map(shown_command),
-            Pending::Mutate
+            Pending::EditTriggers(_)
+            | Pending::Mutate
             | Pending::Turn { on: true }
             | Pending::SaveFolder(_)
             | Pending::ResumeFolder(_) => self
@@ -327,9 +319,15 @@ impl State {
         self.show_read_first();
     }
 
-    /// What the page shows beneath why it opened is what the person reads.
+    /// What the page shows beneath why it opened is what the person reads, once
+    /// nothing else is in its place.
     pub(super) fn show_read_first(&mut self) {
+        let covered = self.draft.is_some()
+            || self.run.is_some()
+            || self.reviews_import()
+            || self.section != Section::Automations;
         if let Some(read) = &mut self.read_first
+            && !covered
             && read.does.is_none()
             && let Some(shown) = &self.selected
             && shown.id == read.automation
@@ -373,7 +371,9 @@ impl State {
             .as_ref()
             .filter(|open| open.id == id)
             .filter(|open| {
-                !starts || open.enabled || agreed.is_none() || does_as_agreed(open, agreed)
+                // What a saved command says can change while its bot is on.
+                let goes_on = open.enabled && open.definition.command.is_none();
+                !starts || goes_on || agreed.is_none() || does_as_agreed(open, agreed)
             })
             .filter(|_| self.draft.is_none() && self.run.is_none() && !self.selected_unconfirmed());
         let Some(open) = open else {

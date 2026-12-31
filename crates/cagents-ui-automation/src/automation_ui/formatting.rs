@@ -155,8 +155,8 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         Pending::AnswerWaiting => "Checking waiting prompts…",
         Pending::Mutate
         | Pending::Turn { .. }
-        | Pending::CheckTriggers { .. }
-        | Pending::EditTriggers { .. }
+        | Pending::CheckTriggers(_)
+        | Pending::EditTriggers(_)
         | Pending::CheckFolder(_)
         | Pending::SaveFolder(_)
         | Pending::ResumeFolder(_) => "Updating bot…",
@@ -361,21 +361,6 @@ pub(super) fn ago(calendar: &Calendar, milliseconds: u64) -> String {
         .map_or_else(|| "Unavailable time".into(), |at| calendar.recent(at).text)
 }
 
-/// When a schedule next runs, in the reader's time and, when the schedule's
-/// zone keeps another clock then, in its own. A zone this computer doesn't
-/// know leaves only the reader's time, which the daemon computed.
-pub(super) fn next_moment(
-    calendar: &Calendar,
-    next: &crate::automations::Occurrence,
-    zone: Option<&jiff::tz::TimeZone>,
-) -> String {
-    match (crate::ui_controls::timestamp_ms(next.due_ms), zone) {
-        (Some(at), Some(zone)) => calendar.moment_beside(at, zone),
-        (Some(at), None) => calendar.moment(at),
-        (None, _) => "Unavailable time".into(),
-    }
-}
-
 /// The moments from `first` to `last` on the reader's calendar.
 pub(super) fn span(calendar: &Calendar, first: u64, last: u64) -> String {
     match (
@@ -458,25 +443,37 @@ pub(super) fn name_from(line: &str) -> String {
     name.trim_end_matches(['.', ',', ':', ';', '!']).to_owned()
 }
 
-/// A schedule in words, as `Weekdays at 08:30`, naming its zone when that
-/// zone's clock differs from the reader's, or when the zone is unknown here:
-/// `Weekdays at 08:30 America/New_York`. `zone` is the schedule's, already
-/// looked up.
+/// A schedule in words and in the reader's time, as `Weekdays at 05:30`. Where
+/// it was set by another clock it names that zone, `zone` once looked up:
+/// `Weekdays at 05:30 (set in America/New_York)`. One that can't be told in the
+/// reader's time, or whose zone is unknown here, keeps its own:
+/// `Monthly on the 1st at 02:00 America/New_York`.
 pub fn schedule_description(
     schedule: &crate::automations::Schedule,
     zone: Option<&jiff::tz::TimeZone>,
     calendar: &Calendar,
 ) -> String {
-    let phrase = schedule.pattern.phrase();
-    if zone.is_some_and(|zone| !calendar.differs_now(zone)) {
-        phrase
-    } else {
-        format!("{phrase} {}", schedule.timezone)
+    use crate::automations::schedule::{cadence, cadence_ahead};
+    let own = schedule.pattern.phrase();
+    let ahead = zone.map(|zone| calendar.minutes_ahead_of(zone));
+    if ahead == Some(0) {
+        return own;
+    }
+    let cron = schedule.pattern.expression().ok();
+    match cron
+        .as_deref()
+        .zip(ahead)
+        .and_then(|(cron, ahead)| cadence_ahead(cron, ahead))
+    {
+        // Every ten minutes is that by any clock.
+        Some(here) if cron.as_deref().and_then(cadence).as_ref() == Some(&here) => own,
+        Some(here) => format!("{here} (set in {})", schedule.timezone),
+        None => format!("{own} {}", schedule.timezone),
     }
 }
 
-/// What starts an automation's runs, as a person reads it: its schedule in
-/// its own timezone, or the event.
+/// What starts an automation's runs, as a person reads it: its schedule, or the
+/// event.
 pub fn when_description(when: &When, calendar: &Calendar) -> String {
     match when {
         When::Schedule(schedule) => schedule_description(

@@ -3262,8 +3262,8 @@ fn a_page_shows_paths_from_home_and_times_by_day() {
     };
     let vancouver = read_in("America/Vancouver");
     let outline = Outline::of(&vancouver, 900.0, 700.0);
-    outline.text("Weekdays at 08:30 America/New_York");
-    outline.text("Next: Tomorrow at 05:30 (08:30 America/New_York)");
+    outline.text("Weekdays at 05:30 (set in America/New_York)");
+    outline.text("Next: Tomorrow at 05:30");
     outline.text("~/projects/acme-api");
     let home = home.to_string_lossy();
     assert!(
@@ -7810,8 +7810,8 @@ fn retained_history_press_cannot_open_a_replacement_after_explicit_refresh() {
     }
 }
 
-/// Answers the look at its folder that comes before an edit to one that is
-/// on: it is the folder it was.
+/// Answers the look at its folder that comes before an edit: it is the folder
+/// it was.
 fn past_folder_check(state: &mut State, effect: Option<Effect>) -> Option<Effect> {
     match effect {
         Some(Effect::Request {
@@ -7901,8 +7901,9 @@ fn an_edit_replaces_one_made_elsewhere_only_when_saved_again() {
             .any(|(text, _)| text.contains("changed elsewhere"))
     );
     assert_eq!(state.draft.as_ref().unwrap().name, "Renamed again");
+    let save = state.update(Action::Save);
     assert!(matches!(
-        state.update(Action::Save),
+        past_folder_check(&mut state, save),
         Some(Effect::Request { request: Request::Edit { revision, .. }, .. })
             if revision == now.revision
     ));
@@ -8884,7 +8885,7 @@ fn saving_an_edit_to_one_that_is_on_leaves_it_on() {
     on.revision += 1;
     answer(&mut state, read(&on));
     assert!(!state.has_draft() && state.selected.as_ref().unwrap().enabled);
-    assert_eq!(state.notice.as_deref(), Some("Saved."));
+    assert_eq!(state.notice, None, "its page says what it does now");
 }
 
 /// A name changes nothing that runs, so nothing is asked after it is saved.
@@ -8907,13 +8908,28 @@ fn an_edit_saved_from_a_paused_one_stays_paused_unless_asked() {
     let before = reviewer(false);
     let mut state = editing_placed(&before);
     rewrite(&mut state);
-    let edit = sent(state.update(Action::Save));
+    assert_eq!(
+        sent(state.update(Action::Save)),
+        Some(turn_on(&before, false)),
+        "another folder there is told, though it stays off"
+    );
+    let edit = answer(&mut state, refusal(crate::automations::CONFIRM_ENABLING));
     let saved = edited(&before, edit, false);
     assert!(matches!(
         answer(&mut state, read(&saved)),
         Some(Request::History { .. })
     ));
     assert_eq!(state.notice.as_deref(), Some(SAVED_PAUSED));
+    assert!(enables_as_agreed(&saved, state.agreed_to(saved.id)));
+
+    // Where that couldn't be told, it isn't agreed to.
+    let mut state = editing_placed(&before);
+    rewrite(&mut state);
+    state.update(Action::Save);
+    let edit = answer(&mut state, refusal("The daemon is busy"));
+    let saved = edited(&before, edit, false);
+    answer(&mut state, read(&saved));
+    assert!(!enables_as_agreed(&saved, state.agreed_to(saved.id)));
 
     let mut state = editing_placed(&before);
     rewrite(&mut state);
@@ -8930,7 +8946,7 @@ fn an_edit_saved_from_a_paused_one_stays_paused_unless_asked() {
     let mut on = saved.clone();
     on.enabled = true;
     answer(&mut state, read(&on));
-    assert_eq!(state.notice.as_deref(), Some("Saved and turned on."));
+    assert_eq!(state.notice, None);
 }
 
 /// One paused elsewhere while it was edited is not turned on by saving it.
@@ -8947,7 +8963,10 @@ fn one_paused_while_it_was_edited_stays_paused() {
     let mut paused = before.clone();
     paused.enabled = false;
     paused.revision += 1;
-    let edit = answer(&mut state, read(&paused));
+    // Its folder is looked at again, as the revision to be saved has it.
+    let look = answer(&mut state, read(&paused));
+    assert_eq!(look, Some(turn_on(&paused, false)));
+    let edit = answer(&mut state, refusal(crate::automations::CONFIRM_ENABLING));
     let saved = edited(&paused, edit, false);
     assert!(matches!(
         answer(&mut state, read(&saved)),
@@ -9469,10 +9488,11 @@ fn an_automation_can_follow_a_saved_command() {
     let written = state.draft.as_ref().unwrap().values();
     assert!(reopened.draft.as_ref().unwrap().values() == written);
 
+    let save = state.update(Action::Save);
     let Some(Effect::Request {
         request: Request::Edit { definition, .. },
         ..
-    }) = state.update(Action::Save)
+    }) = past_folder_check(&mut state, save)
     else {
         panic!("it is saved");
     };
@@ -10265,6 +10285,12 @@ fn a_switch_that_fails_goes_back_and_says_why() {
     assert_eq!(said(&state, "Its run is starting"), 1);
 }
 
+/// Opens the form that adds a trigger, on the kind that runs a command.
+fn open_command_form(state: &mut State) {
+    state.update(Action::OpenTriggerForm);
+    state.update(Action::TriggerForm(TriggerEdit::Kind(1)));
+}
+
 /// Each trigger can go until one is left, and what is about one is beside it.
 #[test]
 fn a_bots_triggers_are_added_and_removed_on_its_page() {
@@ -10307,7 +10333,7 @@ fn a_bots_triggers_are_added_and_removed_on_its_page() {
     assert_eq!(count(&state, "Remove trigger"), 0, "it needs one");
 
     // Another is written in place of the last row.
-    state.update(Action::OpenTriggerForm);
+    open_command_form(&mut state);
     assert_eq!(count(&state, "Add trigger"), 0);
     let add = |state: &State| Action::AddTrigger {
         revision: state.selected.as_ref().unwrap().revision,
@@ -10342,6 +10368,132 @@ fn a_bots_triggers_are_added_and_removed_on_its_page() {
     bot.definition.bot.extra_triggers =
         vec![When::External { label: None }; crate::automations::MAX_EXTRA_TRIGGERS];
     assert_eq!(count(&state, "Add trigger"), 0, "as many as it can have");
+}
+
+/// A trigger removed by mistake comes back as it was, command and place, until
+/// something else is done with them.
+#[test]
+fn a_removed_trigger_can_be_put_back() {
+    let mut bot = paused_bot();
+    let command = When::ShellCommand {
+        command: "inbox poll --unread".into(),
+        interval_seconds: 90,
+        timeout_seconds: 5,
+    };
+    bot.definition.bot.extra_triggers = vec![command, When::External { label: None }];
+    for (trigger, _) in bot.definition.triggers() {
+        let mut state = State {
+            rows: vec![bot.summary(None)].into(),
+            selected: Some(bot.clone()),
+            list_status: ListStatus::Loaded,
+            history_status: HistoryStatus::Loaded,
+            ..State::default()
+        };
+        let remove = |state: &State| Action::RemoveTrigger {
+            id: bot.id,
+            revision: state.selected.as_ref().unwrap().revision,
+            trigger,
+        };
+        let press = remove(&state);
+        let edit = sent(state.update(press));
+        let mut now = edited(&bot, edit, false);
+        assert_eq!(said(&state, "Removed: "), 0, "it isn't yet");
+        answer(&mut state, read(&now));
+        state.pending = None;
+        assert_eq!(state.notice, None);
+        assert_eq!(said(&state, "Removed: "), 1);
+        assert_eq!(state.take_focus(), Some(undo_removal_id()));
+
+        let Some(Request::Edit { definition, .. }) = sent(state.update(Action::RestoreTrigger))
+        else {
+            panic!("it is put back");
+        };
+        assert!(definition.all_triggers().eq(bot.definition.all_triggers()));
+        // Refused, it can still be.
+        answer(&mut state, Err("The daemon is busy".into()));
+        assert_eq!(said(&state, "Removed: "), 1);
+        now.definition = definition;
+        now.revision += 1;
+        state.pending = None;
+        state.update(Action::RestoreTrigger).unwrap();
+        answer(&mut state, read(&now));
+        state.pending = None;
+        assert_eq!(said(&state, "Removed: "), 0);
+
+        // One that couldn't be removed is still there, and has the keyboard.
+        state.take_focus();
+        let press = remove(&state);
+        if sent(state.update(press)).is_some() {
+            answer(&mut state, Err("The daemon is busy".into()));
+            assert_eq!(state.take_focus(), Some(remove_trigger_id(trigger)));
+            assert_eq!(said(&state, "Removed: "), 0);
+        }
+    }
+}
+
+/// A run asked for of one bot while another is being saved is done after it.
+#[test]
+fn a_press_in_a_row_waits_for_the_command_under_way() {
+    let bot = paused_bot();
+    let mut other = automation();
+    other.definition.name = "Weekly audit".into();
+    other.enabled = true;
+    let mut state = State {
+        selected: Some(bot.clone()),
+        rows: vec![bot.summary(None), other.summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        history_status: HistoryStatus::Loaded,
+        ..State::default()
+    };
+    state.agree_to(&other);
+    state.update(Action::Enable(Seen::of(&bot))).unwrap();
+    let press = Action::Bot {
+        id: other.id,
+        revision: other.revision,
+        action: BotAction::Run,
+    };
+    assert!(state.update(press).is_none());
+    let mut on = bot.clone();
+    on.enabled = true;
+    on.revision += 1;
+    let next = answer(&mut state, read(&on));
+    assert_eq!(next, Some(Request::Show { id: other.id }));
+    let next = answer(&mut state, read(&other));
+    assert!(matches!(next, Some(Request::RunNow { id, .. }) if id == other.id));
+}
+
+/// What a saved command says may have changed while its bot was on, so that a
+/// page left open doesn't stand for the person having read it.
+#[test]
+fn a_command_changed_while_its_bot_is_on_is_read_before_a_run() {
+    let mut bot = paused_bot();
+    bot.enabled = true;
+    bot.definition.command = running(7);
+    let mut state = State {
+        rows: vec![bot.summary(None)].into(),
+        ..State::default()
+    };
+    state.agree_to(&bot);
+    bot.definition.prompt = "Do something else".into();
+    bot.definition.command = running(8);
+    state.selected = Some(bot.clone());
+    let read = sent(state.update(Action::Bot {
+        id: bot.id,
+        revision: bot.revision,
+        action: BotAction::Run,
+    }));
+    assert_eq!(read, Some(Request::Show { id: bot.id }));
+}
+
+/// What a form covers hasn't been read.
+#[test]
+fn a_page_under_a_form_is_read_once_the_form_is_gone() {
+    let (mut state, bot) = editing(None, None);
+    state.say_read_first(bot.id, BotAction::Run, false);
+    assert_eq!(state.read_or_agreed(bot.id), None);
+    state.update(Action::CancelEdit);
+    let does = bot.what_it_does();
+    assert_eq!(state.read_or_agreed(bot.id), Some(does.as_str()));
 }
 
 /// The sidebar's row has what was changed there before the page read it.
@@ -10397,7 +10549,7 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
     for adds in [false, true] {
         let mut state = open();
         let press = if adds {
-            state.update(Action::OpenTriggerForm);
+            open_command_form(&mut state);
             assert_eq!(said(&state, triggers::RUNS_COMMAND), 1);
             state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
             Action::AddTrigger {
@@ -10448,7 +10600,7 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
         assert!(state.trigger_form.is_none());
         now.enabled = true;
         answer(&mut state, Ok(Response::Automation(Box::new(now))));
-        assert_eq!(state.notice.as_deref(), Some("Saved."));
+        assert_eq!(state.notice, None, "its rows say it");
     }
 
     // Another folder put there is told before anything is saved.
@@ -10462,13 +10614,15 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
 
     // The Add form keeps the command and offers the same way to recover.
     let mut state = open();
-    state.update(Action::OpenTriggerForm);
+    open_command_form(&mut state);
     state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
     state.update(Action::AddTrigger {
         revision: bot.revision,
     });
-    answer(&mut state, Err(refusal));
+    state.take_focus();
+    answer(&mut state, Err(refusal.clone()));
     assert!(state.trigger_form.is_some());
+    assert!(state.take_focus().is_some(), "it has the keyboard again");
     assert_eq!(said(&state, "Use this folder"), 1);
 
     // A restart gives the same folder another device number.
@@ -10485,17 +10639,18 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
     ));
     assert!(enables_as_agreed(&now, state.agreed_to(now.id)));
 
-    // A replacement between checking the folder and saving the trigger
-    // isn't agreed to, and the switch stays off.
+    // One put there between looking and saving keeps it from going on, until
+    // the person uses that one.
     let mut state = open();
-    state.agree_to(&bot);
+    state.selected.as_mut().unwrap().definition.command = None;
     state.update(remove());
     answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()));
-    let mut now = saved(&state, false);
-    now.target_identity.inode += 1;
-    assert!(answer(&mut state, Ok(Response::Automation(Box::new(now.clone())))).is_none());
-    assert!(!enables_as_agreed(&now, state.agreed_to(now.id)));
-    assert_eq!(said(&state, "Its folder changed"), 1);
+    let now = saved(&state, false);
+    answer(&mut state, Ok(Response::Automation(Box::new(now))));
+    answer(&mut state, Err(refusal.clone()));
+    assert_eq!(said(&state, SAVED_STILL_PAUSED), 1);
+    assert_eq!(said(&state, "Use this folder"), 1);
+    assert!(state.folder_press().unwrap().resumes);
 
     // It says so where it couldn't be turned on again.
     let mut state = open();
@@ -10551,7 +10706,8 @@ fn ones_own_change_after_reading_a_page_needs_no_other_press() {
     state.update(Action::Prompt(text_editor::Action::Edit(
         text_editor::Edit::Insert('!'),
     )));
-    let edit = sent(state.update(Action::Save));
+    state.update(Action::Save);
+    let edit = answer(&mut state, refusal(crate::automations::CONFIRM_ENABLING));
     let mut now = edited(&bot, edit, false);
     assert_ne!(now.what_it_does(), bot.what_it_does());
     answer(&mut state, read(&now));
@@ -10563,7 +10719,7 @@ fn ones_own_change_after_reading_a_page_needs_no_other_press() {
     now.enabled = true;
     state.agree_to(&now);
     state.selected = Some(now.clone());
-    state.update(Action::OpenTriggerForm);
+    open_command_form(&mut state);
     state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
     state.update(Action::AddTrigger {
         revision: now.revision,
@@ -11138,7 +11294,7 @@ fn what_the_person_made_of_a_bot_is_turned_on_by_one_press() {
     };
     for (pending, agrees) in [
         (Pending::Mutate, true),
-        (Pending::EditTriggers { adds: true }, true),
+        (Pending::EditTriggers(TriggerChange::Add), true),
         (Pending::Turn { on: true }, true),
         (Pending::Turn { on: false }, false),
         (Pending::Show { id: bot.id }, false),

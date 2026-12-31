@@ -41,15 +41,20 @@ pub(super) fn opener_id() -> widget::Id {
     widget::Id::new("automation.trigger.add")
 }
 
-pub(super) fn command_id() -> widget::Id {
-    widget::Id::new("automation.trigger.command")
+/// The first field of the form for a trigger of `kind`.
+fn first_id(kind: usize) -> widget::Id {
+    widget::Id::new(match kind {
+        SHELL_COMMAND_TRIGGER => "automation.trigger.command",
+        EXTERNAL_TRIGGER => "automation.trigger.label",
+        _ => "automation.trigger.cron",
+    })
 }
 
 impl TriggerForm {
     pub(super) fn new(bot: Uuid) -> Self {
         Self {
             bot,
-            kind: SHELL_COMMAND_TRIGGER,
+            kind: OFFERED[0],
             command: String::new(),
             interval: "60".into(),
             timeout: "30".into(),
@@ -57,6 +62,12 @@ impl TriggerForm {
             cron: "0 9 * * 1-5".into(),
             error: None,
         }
+    }
+
+    /// Where the keyboard goes as it opens, and where what is written in it
+    /// couldn't be saved.
+    pub(super) fn focus_id(&self) -> widget::Id {
+        first_id(self.kind)
     }
 
     pub(super) fn edit(&mut self, edit: TriggerEdit) {
@@ -160,7 +171,7 @@ impl TriggerForm {
                         "Command",
                         "e.g. ./check-inbox --unread",
                         &self.command,
-                        command_id(),
+                        self.focus_id(),
                         TriggerEdit::Command,
                     ))
                     .push(
@@ -189,7 +200,7 @@ impl TriggerForm {
                     "Label",
                     "Optional, e.g. deploy script",
                     &self.label,
-                    widget::Id::new("automation.trigger.label"),
+                    self.focus_id(),
                     TriggerEdit::Label,
                 ));
             }
@@ -198,7 +209,7 @@ impl TriggerForm {
                     "Cron",
                     "0 9 * * 1-5",
                     &self.cron,
-                    widget::Id::new("automation.trigger.cron"),
+                    self.focus_id(),
                     TriggerEdit::Cron,
                 ));
             }
@@ -229,6 +240,9 @@ mod tests {
     #[test]
     fn what_is_written_is_checked_before_it_is_sent() {
         let mut form = TriggerForm::new(Uuid::new_v4());
+        assert!(matches!(form.when().unwrap(), When::Schedule(_)));
+        let place = |kind| OFFERED.iter().position(|it| *it == kind).unwrap();
+        form.edit(TriggerEdit::Kind(place(SHELL_COMMAND_TRIGGER)));
         assert!(form.when().is_err(), "it has no command");
         form.edit(TriggerEdit::Command("inbox poll --unread".into()));
         form.edit(TriggerEdit::Interval("5".into()));
@@ -245,7 +259,6 @@ mod tests {
                 timeout_seconds: 15,
             }
         );
-        let place = |kind| OFFERED.iter().position(|it| *it == kind).unwrap();
         form.edit(TriggerEdit::Kind(place(EXTERNAL_TRIGGER)));
         form.edit(TriggerEdit::Label(" inbox ".into()));
         assert_eq!(

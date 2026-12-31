@@ -1409,6 +1409,20 @@ impl Definition {
         Ok(id)
     }
 
+    /// [`Self::add_trigger`] at the place `at` among them.
+    pub fn insert_trigger(&mut self, at: usize, when: When) -> Result<TriggerId, String> {
+        let id = self.add_trigger(when)?;
+        let extras = &mut self.bot.extra_triggers;
+        if at < extras.len() {
+            self.bot.trigger_ids[at..].rotate_right(1);
+            extras[at.saturating_sub(1)..].rotate_right(1);
+            if at == 0 {
+                std::mem::swap(&mut self.when, &mut extras[0]);
+            }
+        }
+        Ok(id)
+    }
+
     /// Has the trigger `id` be `when` from now on. The others stay as they are.
     pub fn edit_trigger(&mut self, id: TriggerId, when: When) -> Result<(), String> {
         let at = self.trigger_place(id)?;

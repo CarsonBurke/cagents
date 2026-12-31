@@ -1247,6 +1247,9 @@ impl Cagents {
             },
             _ => None,
         };
+        if let Action::Received { sequence, result } = &action {
+            self.bot_request_answered(*sequence, result.is_err());
+        }
         let was_question = self.automation_ui.draft_question();
         let effect = self.automation_ui.update(action);
         let reads_form = Task::batch([
@@ -1366,7 +1369,7 @@ impl Cagents {
                         .selected_automation()
                         .is_some_and(|bot| bot.id == *id && bot.definition.answers_when_run())
                 {
-                    self.expect_bot_chat(*id);
+                    self.expect_bot_chat_by(sequence, *id);
                 }
                 let history_open = match &request {
                     crate::automations::Request::ShowFiring { id } if opens_run => self

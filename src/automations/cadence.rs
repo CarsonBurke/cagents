@@ -317,12 +317,64 @@ fn join_and(items: &[String]) -> String {
     }
 }
 
+/// The minutes, hours and weekdays of times `ahead` minutes later, or `None`
+/// where no cron expression has those. Only times of `any_date` can fall on
+/// another day.
+fn moved(
+    ahead: i32,
+    minute: Field,
+    hour: Field,
+    weekday: Field,
+    any_date: bool,
+) -> Option<(Field, Field, Field)> {
+    const DAY: i32 = 24 * 60;
+    let (mut minutes, mut hours, mut times, mut days) = (0_u64, 0_u64, 0, 0_u64);
+    // Bit 1 of `days` is the same day, those beside it the ones before and after.
+    for hour in hour.list() {
+        for minute in minute.list() {
+            let at = i32::try_from(hour * 60 + minute).ok()? + ahead;
+            let time = at.rem_euclid(DAY);
+            minutes |= 1 << (time % 60);
+            hours |= 1 << (time / 60);
+            days |= 1 << u32::try_from(at.div_euclid(DAY) + 1).ok()?;
+            times += 1;
+        }
+    }
+    if minutes.count_ones() * hours.count_ones() != times {
+        return None;
+    }
+    let field = |values| Field {
+        values,
+        star: false,
+    };
+    // Sunday is 0 or 7.
+    let week = (weekday.values | weekday.values >> 7) & 0x7f;
+    let any_day = weekday.star || week == 0x7f;
+    let weekday = match days {
+        0b010 => weekday,
+        _ if !any_date => return None,
+        _ if any_day => weekday,
+        0b001 => field((week >> 1 | week << 6) & 0x7f),
+        0b100 => field((week << 1 | week >> 6) & 0x7f),
+        _ => return None,
+    };
+    Some((field(minutes), field(hours), weekday))
+}
+
 /// How often `expression` runs, in words, or `None` when it has no short
 /// wording, as an expression restricted to both day fields, to a day some of
 /// its months lack, to many scattered days or months, or to irregular minutes
 /// across a span of hours has not. Times are the expression's own, in 24-hour
 /// form.
 pub fn cadence(expression: &str) -> Option<String> {
+    cadence_ahead(expression, 0)
+}
+
+/// [`cadence`] as a clock `ahead` minutes ahead of the expression's own reads
+/// it, or behind where that is negative: 09:00 on Mondays is 01:00 on Tuesdays
+/// sixteen hours ahead. It has no wording either where the days it runs on
+/// there can't be told.
+pub fn cadence_ahead(expression: &str, ahead: i32) -> Option<String> {
     let expression = match expression.trim() {
         "@hourly" => "0 * * * *",
         "@daily" | "@midnight" => "0 0 * * *",
@@ -347,6 +399,10 @@ pub fn cadence(expression: &str) -> Option<String> {
     let day = Field::parse(day, 1, 31, &[])?;
     let month = Field::parse(month, 1, 12, &MONTH_NAMES)?;
     let weekday = Field::parse(weekday, 0, 7, &WEEKDAY_NAMES)?;
+    let (minute, hour, weekday) = match ahead {
+        0 => (minute, hour, weekday),
+        _ => moved(ahead, minute, hour, weekday, day.star && month.star)?,
+    };
     let months = Months::of(month)?;
     let days = Days::of(day, weekday, months.max_safe_day())?;
     let every_hour = hour.every(0, 23);
@@ -400,7 +456,48 @@ pub fn cadence(expression: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::cadence;
+    use super::{cadence, cadence_ahead};
+
+    #[test]
+    fn another_clock_reads_the_same_times_as_its_own() {
+        const HOUR: i32 = 60;
+        for (expression, ahead, words) in [
+            ("0 9 * * *", -7 * HOUR, Some("Every day at 02:00")),
+            ("0 3 * * *", -7 * HOUR, Some("Every day at 20:00")),
+            ("30 9 * * *", 5 * HOUR + 30, Some("Every day at 15:00")),
+            ("0 9 * * 1-5", -7 * HOUR, Some("Weekdays at 02:00")),
+            ("0 9 * * 1", 16 * HOUR, Some("Every Tuesday at 01:00")),
+            ("0 3 * * 1", -7 * HOUR, Some("Every Sunday at 20:00")),
+            ("0 3 * * 7", -7 * HOUR, Some("Every Saturday at 20:00")),
+            ("0 20 * * 6", 7 * HOUR, Some("Every Sunday at 03:00")),
+            ("0 3 * * 2-6", -7 * HOUR, Some("Weekdays at 20:00")),
+            (
+                "0 9,17 * * *",
+                9 * HOUR,
+                Some("Every day at 02:00 and 18:00"),
+            ),
+            // One is on the day after, the other is not.
+            ("0 9,17 * * 1", 9 * HOUR, None),
+            // How often it runs is the same everywhere.
+            ("*/10 * * * *", -7 * HOUR, Some("Every 10 min")),
+            ("17 * * * *", 5 * HOUR + 30, Some("Every hour at :47")),
+            (
+                "*/15 9-17 * * 1-5",
+                -7 * HOUR,
+                Some("Every 15 min from 02:00 to 10:45 on weekdays"),
+            ),
+            ("*/20 9-17 * * *", 30, None),
+            ("0 9 1 * *", -7 * HOUR, Some("Monthly on the 1st at 02:00")),
+            ("0 3 1 * *", -7 * HOUR, None),
+            ("0 3 * jan *", -7 * HOUR, None),
+        ] {
+            assert_eq!(
+                cadence_ahead(expression, ahead).as_deref(),
+                words,
+                "{expression} {ahead}"
+            );
+        }
+    }
 
     #[test]
     fn common_schedules_read_as_words() {

@@ -83,30 +83,6 @@ impl Calendar {
         })
     }
 
-    /// [`Calendar::moment`], followed by the same instant in `other`'s zone
-    /// when that zone's clock differs then, as `Today at 14:30 (08:30
-    /// America/New_York)`. A schedule saved in another zone is still read in
-    /// the reader's time first, and its own time confirms the hour it was set
-    /// for.
-    pub fn moment_beside(&self, at: Timestamp, other: &TimeZone) -> String {
-        let mut text = self.moment(at);
-        if !self.differs(other, at) {
-            return text;
-        }
-        let here = at.to_zoned(self.zone.clone());
-        let there = at.to_zoned(other.clone());
-        let clock = if there.date() == here.date() {
-            there.strftime("%H:%M")
-        } else {
-            there.strftime("%a %H:%M")
-        };
-        let name = other
-            .iana_name()
-            .map_or_else(|| there.strftime("UTC%:z").to_string(), str::to_owned);
-        text.push_str(&format!(" ({clock} {name})"));
-        text
-    }
-
     /// Whether `other` keeps a different clock from this calendar's at `at`.
     /// Zones with different names but the same offset then, such as Toronto
     /// and New York, read the same.
@@ -114,9 +90,11 @@ impl Calendar {
         self.zone.to_offset(at) != other.to_offset(at)
     }
 
-    /// Whether `other` keeps a different clock from this calendar's now.
-    pub fn differs_now(&self, other: &TimeZone) -> bool {
-        self.differs(other, self.now)
+    /// How many minutes this calendar's clock is ahead of `other`'s now, or
+    /// behind where that is negative.
+    pub fn minutes_ahead_of(&self, other: &TimeZone) -> i32 {
+        let offset = |zone: &TimeZone| zone.to_offset(self.now).seconds();
+        (offset(&self.zone) - offset(other)) / 60
     }
 
     /// The moments from `first` to `last`, naming their day once when they
@@ -516,45 +494,21 @@ mod tests {
             fall.span(at("2026-11-01T05:45:00Z"), at("2026-11-01T06:15:00Z")),
             "Tomorrow, 01:45 – 01:15"
         );
-        // For the weeks Europe and the US change on different dates, London
-        // is four hours from New York rather than five.
-        let london = calendar("2026-03-10T12:00:00Z", "Europe/London");
-        assert_eq!(
-            london.moment_beside(at("2026-03-11T12:30:00Z"), &zone("America/New_York")),
-            "Tomorrow at 12:30 (08:30 America/New_York)"
-        );
     }
 
     #[test]
-    fn another_zone_is_named_only_when_its_clock_differs() {
-        let now = "2026-11-30T09:00:00Z";
-        let next = at("2026-12-01T13:30:00Z");
+    fn a_clock_is_ahead_of_another_by_what_they_read_now() {
         let new_york = zone("America/New_York");
-        assert_eq!(
-            calendar(now, "America/New_York").moment_beside(next, &new_york),
-            "Tomorrow at 08:30"
-        );
-        // Toronto keeps New York's clock, so its name adds nothing.
-        let toronto = calendar(now, "America/Toronto");
-        assert!(!toronto.differs_now(&new_york));
-        assert_eq!(toronto.moment_beside(next, &new_york), "Tomorrow at 08:30");
-        let berlin = calendar(now, "Europe/Berlin");
-        assert!(berlin.differs_now(&new_york));
-        assert_eq!(
-            berlin.moment_beside(next, &new_york),
-            "Tomorrow at 14:30 (08:30 America/New_York)"
-        );
-        // 20:00 on Tuesday in New York is already Wednesday in Tokyo.
-        assert_eq!(
-            calendar(now, "Asia/Tokyo").moment_beside(at("2026-12-02T01:00:00Z"), &new_york),
-            "Wed at 10:00 (Tue 20:00 America/New_York)"
-        );
-        // A zone without a name is told by its offset.
-        assert_eq!(
-            calendar(now, "America/New_York")
-                .moment_beside(next, &TimeZone::fixed(jiff::tz::offset(5))),
-            "Tomorrow at 08:30 (18:30 UTC+05:00)"
-        );
+        let ahead = |now, here| calendar(now, here).minutes_ahead_of(&new_york);
+        let winter = "2026-11-30T09:00:00Z";
+        assert_eq!(ahead(winter, "America/New_York"), 0);
+        assert_eq!(ahead(winter, "America/Toronto"), 0);
+        assert_eq!(ahead(winter, "Europe/Berlin"), 6 * 60);
+        assert_eq!(ahead(winter, "Asia/Kolkata"), 10 * 60 + 30);
+        assert_eq!(ahead(winter, "America/Los_Angeles"), -3 * 60);
+        // For the weeks Europe and the US change on different dates, London
+        // is four hours from New York rather than five.
+        assert_eq!(ahead("2026-03-10T12:00:00Z", "Europe/London"), 4 * 60);
     }
 
     #[test]

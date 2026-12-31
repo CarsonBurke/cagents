@@ -842,34 +842,41 @@ impl Cagents {
                 .flatten();
             // What answering permission prompts allows says what starts it.
             let answers = automation.definition.has_permission_prompt();
-            let (says, about): (Element<'_, Message>, _) =
-                if let Some(allows) = allows.as_ref().filter(|_| answers) {
-                    let follows = automation.definition.command.as_ref().map(|command| {
-                        let name = crate::hidden_text::shown_line(&command.name);
-                        format!("Follows the command “{name}”")
-                    });
-                    (
-                        design::body(allows.clone()).width(Length::Fill).into(),
-                        follows,
+            let (says, about): (Element<'_, Message>, _) = if let Some(allows) =
+                allows.as_ref().filter(|_| answers)
+            {
+                let follows = automation.definition.command.as_ref().map(|command| {
+                    let name = crate::hidden_text::shown_line(&command.name);
+                    format!("Follows the command “{name}”")
+                });
+                (
+                    design::body(allows.clone()).width(Length::Fill).into(),
+                    follows,
+                )
+            } else {
+                let calendar = crate::ui_controls::Calendar::now();
+                let glance = self.automation_ui.glance(automation, &calendar);
+                let more = (!glance.others.is_empty()).then(|| {
+                    let count = glance.others.len();
+                    let name = match count {
+                        1 => "1 more trigger".to_owned(),
+                        _ => format!("{count} more triggers"),
+                    };
+                    crate::interaction::tooltip(
+                        crate::ui_controls::button::quiet(format!("+{count}"))
+                            .name(name)
+                            .on_press(Message::BotInspector(Action::OpenHistory { id: bot_id })),
+                        glance.others.join("\n"),
                     )
-                } else {
-                    let calendar = crate::ui_controls::Calendar::now();
-                    let glance = self.automation_ui.glance(automation, &calendar);
-                    let more = (!glance.others.is_empty()).then(|| {
-                        crate::interaction::tooltip(
-                            design::body(format!("+{}", glance.others.len()))
-                                .class(cosmic::theme::Text::Custom(design::muted_text)),
-                            glance.others.join("\n"),
-                        )
-                    });
-                    let starts = widget::row::with_capacity(2)
-                        .spacing(space::XS)
-                        .width(Length::Fill)
-                        .push(design::body(glance.starts))
-                        .push_maybe(more)
-                        .wrap();
-                    (starts.into(), Some(glance.about))
-                };
+                });
+                let starts = widget::row::with_capacity(2)
+                    .spacing(space::XS)
+                    .width(Length::Fill)
+                    .push(design::body(glance.starts))
+                    .push_maybe(more)
+                    .wrap();
+                (starts.into(), Some(glance.about))
+            };
             let on = self.bot_inspector.turning.get(&bot_id).copied();
             let refused = cagents_ui_kit::bot::held_reason(
                 automation.blocked.is_some(),

@@ -716,7 +716,7 @@ fn ticks_read_after_a_save_are_saved_by_the_next() {
     saved.enabled = true;
     saved.revision += 1;
     received(&mut state, &saved);
-    assert_eq!(state.notice.as_deref(), Some("Saved."));
+    assert_eq!(state.notice, None);
 }
 
 /// A second save that is refused leaves the ticks. If they are read by then,

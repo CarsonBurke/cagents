@@ -579,6 +579,17 @@ fn a_page_gives_way_only_to_a_chat_of_its_bot_that_was_asked_for() {
     assert_eq!(shown(&app), [page, run]);
     settle(&mut app);
     close(&mut app, run);
+    app.expect_bot_chat_by(u64::MAX, id);
+    drop(app.update(Message::AutomationReceived {
+        sequence: u64::MAX,
+        result: Arc::new(Err("Its folder is gone".into())),
+        receipt_source: None,
+        open_from: None,
+    }));
+    let run = runs.start(&mut app);
+    assert_eq!(shown(&app), [page, run], "refused on its page");
+    settle(&mut app);
+    close(&mut app, run);
 
     // The run they ask for does.
     assert_eq!(shown(&app), [page]);

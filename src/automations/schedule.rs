@@ -1,7 +1,7 @@
 //! Cron matches civil time; cagents owns the explicit gap/fold policy.
 
 // Its readers in the daemon and the window name it here.
-pub use super::cadence::cadence;
+pub use super::cadence::{cadence, cadence_ahead};
 
 use croner::{
     Cron,
@@ -87,12 +87,6 @@ impl Compiled {
             cron,
             timezone: TimeZone::system(),
         })
-    }
-
-    #[cfg(feature = "ui")]
-    /// The zone the schedule's civil times are read in.
-    pub fn timezone(&self) -> &TimeZone {
-        &self.timezone
     }
 
     /// Strictly after `after_ms`. Nonexistent civil minutes are skipped;

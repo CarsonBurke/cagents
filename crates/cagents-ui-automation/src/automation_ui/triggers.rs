@@ -122,22 +122,44 @@ pub(super) fn trigger_rows(definition: &Definition, calendar: &Calendar) -> Vec<
 }
 
 /// `triggers` on a card under `title`, each ending in what `controls` gives for
-/// its place, over a row of `last`.
+/// its place, over a row of `last`. `removed` is a row in the place one had.
 pub(super) fn triggers_card<'a, Message: Clone + 'static>(
     title: &'static str,
     triggers: Vec<TriggerRow>,
     mut controls: impl FnMut(usize) -> Vec<Element<'a, Message>>,
+    removed: Option<(usize, Setting<'a, Message>)>,
     last: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let rows = triggers
+    let mut rows: Vec<_> = triggers
         .into_iter()
         .enumerate()
         .map(|(index, trigger)| trigger.with(controls(index)))
-        .chain(last.map(|last| field("Add trigger", "", last).label_in_control().stacked()))
         .collect();
+    if let Some((at, removed)) = removed {
+        rows.insert(at.min(rows.len()), removed);
+    }
+    rows.extend(last.map(|last| field("Add trigger", "", last).label_in_control().stacked()));
     group(title, "", rows)
         .view("", "")
         .unwrap_or_else(|| widget::Space::new().into())
+}
+
+/// The row in the place of `when`, which was removed, ending in `undo`.
+pub(super) fn removed_row<'a, Message: Clone + 'static>(
+    when: &When,
+    undo: Element<'a, Message>,
+) -> Setting<'a, Message> {
+    let (icon, name) = KINDS[kind(when)];
+    let named = leading(
+        Some(passive_icon(icon, crate::design::LEADING_ICON_SIZE)),
+        crate::design::body(format!("Removed: {name}"))
+            .width(Length::Fill)
+            .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+    );
+    let line = labeled_controls(named, [undo])
+        .min_label(NAME_MIN_WIDTH)
+        .label_gap(space::S);
+    field(name, "", line.into()).label_in_control().stacked()
 }
 
 fn row<'a, Message: Clone + 'static>(

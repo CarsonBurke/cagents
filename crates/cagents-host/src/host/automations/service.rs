@@ -605,9 +605,11 @@ fn save_edit(
     let result = (|| {
         let (mut definition, identity) =
             prepare(host, definition, Some(&previous.definition.agent.target))?;
-        let target_changed = !previous_target.matches(&identity);
         definition.visibility = definition.visibility.or(previous.definition.visibility);
         definition.settle_account(Some(&previous.definition));
+        // Other triggers leave it the folder it has.
+        let target_changed = !previous_target.matches(&identity)
+            && !definition.only_starts_unlike(&previous.definition);
         let material = definition.needs_consent_again(&previous.definition, target_changed);
         let scope_changed =
             definition.is_project_agnostic() != previous.definition.is_project_agnostic();
@@ -1487,6 +1489,18 @@ mod tests {
         std::fs::rename(&project, root.path().join("moved")).unwrap();
         std::fs::create_dir(&project).unwrap();
         assert_eq!(look(&saved), StartProblem::FolderDifferent.why_paused());
+
+        // What starts it says nothing of that folder, and saving it as it is
+        // gives it that one.
+        let mut other = saved.definition.clone();
+        other
+            .add_trigger(crate::automations::When::External { label: None })
+            .unwrap();
+        let other = edit(&host, saved.id, saved.revision, other).unwrap();
+        assert_eq!(other.target_identity, saved.target_identity);
+        assert_eq!(look(&other), StartProblem::FolderDifferent.why_paused());
+        let used = edit(&host, other.id, other.revision, other.definition).unwrap();
+        assert_eq!(look(&used), crate::automations::CONFIRM_ENABLING);
         let registry = agent_execution::registry(&host).unwrap();
         for id in [same.id, saved.id] {
             assert!(!registry.lock().unwrap().automation(id).unwrap().enabled);

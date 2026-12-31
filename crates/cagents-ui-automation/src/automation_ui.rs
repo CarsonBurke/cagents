@@ -53,6 +53,7 @@ pub use bot_action::{
     runs_as_agreed,
 };
 use bot_action::{Agreement, Asked, OnPage, ReadFirst};
+use bot_page::{remove_trigger_id, undo_removal_id};
 pub use cagents_ui_kit::bot::BotAction;
 use cagents_ui_kit::bot::{held_reason, interrupted};
 pub use devices_row::DevicesRead;
@@ -70,7 +71,7 @@ pub use shown::{Returning, Shown};
 pub use trigger_form::TriggerEdit;
 use trigger_form::TriggerForm;
 pub use triggers::Glance;
-use triggers::{KINDS, TriggerRow, trigger_rows, triggers_card};
+use triggers::{KINDS, TriggerRow, removed_row, trigger_rows, triggers_card};
 
 const PAGE: usize = 50;
 const CANCELLATION_REQUESTED: &str =
@@ -337,6 +338,8 @@ pub enum Action {
         revision: u64,
         trigger: TriggerId,
     },
+    /// Gives the open automation the trigger last removed again.
+    RestoreTrigger,
     /// Gives up what a trigger command found and no run took up. The
     /// application handles it.
     DiscardFound {
@@ -634,13 +637,9 @@ enum Pending {
     },
     /// Has the daemon look at the folder of the open automation, which is on
     /// and is to stay on with other triggers.
-    CheckTriggers {
-        adds: bool,
-    },
+    CheckTriggers(TriggerChange),
     /// Saves the open automation with another trigger, or one fewer.
-    EditTriggers {
-        adds: bool,
-    },
+    EditTriggers(TriggerChange),
     /// Has the daemon look at the folder of the automation being edited, which
     /// saving it to be on would agree to.
     CheckSave,
@@ -719,8 +718,8 @@ impl Pending {
                 | Self::Mutate
                 | Self::AnswerWaiting
                 | Self::Turn { .. }
-                | Self::CheckTriggers { .. }
-                | Self::EditTriggers { .. }
+                | Self::CheckTriggers(_)
+                | Self::EditTriggers(_)
                 | Self::OpenRun
         ) || self.folder_press().is_some()
     }
@@ -728,7 +727,7 @@ impl Pending {
     fn adds_trigger(self) -> bool {
         matches!(
             self,
-            Self::CheckTriggers { adds: true } | Self::EditTriggers { adds: true }
+            Self::CheckTriggers(TriggerChange::Add) | Self::EditTriggers(TriggerChange::Add)
         )
     }
 
@@ -773,6 +772,25 @@ impl Pending {
                 | Self::Decisions { .. }
         )
     }
+}
+
+/// What the person changed about the triggers on a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerChange {
+    Add,
+    Remove { trigger: TriggerId },
+    Restore,
+}
+
+/// A trigger removed on the page of `bot`.
+#[derive(Debug, Clone)]
+struct RemovedTrigger {
+    bot: Uuid,
+    /// Its place among the others.
+    at: usize,
+    when: When,
+    /// Whether that is saved.
+    gone: bool,
 }
 
 /// What an automation that answers permission prompts decided, as its page
@@ -2306,12 +2324,14 @@ pub struct State {
     /// The open automation with other triggers, which is saved once the folder
     /// of one that is on was looked at.
     other_triggers: Option<Box<Definition>>,
+    /// The trigger last removed on a page, which that offers to put back.
+    removed_trigger: Option<RemovedTrigger>,
     /// What it showed in the window's last process, until it shows that.
     returning: Option<Returning>,
     discard_draft: Option<HeldBack>,
     /// The automation asked for while a command was under way, which opens
     /// once that is done. One that fails stays on screen with why instead.
-    open_after_command: Option<Uuid>,
+    open_after_command: Option<(Uuid, Option<Asked>)>,
     /// The list is to be read by the next background read, behind an
     /// automation opened from elsewhere before it; see
     /// [`State::read_list_later`].
@@ -2476,6 +2496,11 @@ fn saved_notice(saved: &str, dropped_devices: bool) -> String {
     }
 }
 
+/// What is left to say of a bot saved as the page now shows it.
+fn unapplied_notice(dropped_devices: bool) -> Option<String> {
+    dropped_devices.then(|| saved_notice("Saved.", true))
+}
+
 impl State {
     /// What the pane shows (#7937).
     pub fn section(&self) -> Section {
@@ -2579,6 +2604,7 @@ impl State {
         }
         // One chosen while another is being changed opens once that is done.
         self.open_after_command
+            .map(|(id, _)| id)
             .or_else(|| self.opening())
             .or_else(|| self.selected.as_ref().map(|bot| bot.id))
             // One opened from a notification.
@@ -3110,12 +3136,18 @@ impl State {
     /// Does `action` with automation `id` once the read that
     /// [`Action::Select`] just began is back: what is done is then what the
     /// daemon has. Where unsaved changes hold that back, it is done once they
-    /// are discarded.
+    /// are discarded, and where a command under way does, once that is done.
     pub fn do_once_read(&mut self, id: Uuid, action: BotAction, seen: Option<u64>) {
         let asks = Asked { action, seen };
         if let Some(held) = &mut self.discard_draft {
             held.asks =
                 matches!(held.action, Action::Select(next) if next == id).then_some((id, asks));
+            return;
+        }
+        if let Some((next, held)) = &mut self.open_after_command
+            && *next == id
+        {
+            *held = Some(asks);
             return;
         }
         self.asks = self.pending.and_then(|(sequence, pending)| match pending {
@@ -3243,6 +3275,7 @@ impl State {
             | Action::OpenTriggerForm
             | Action::AddTrigger { .. }
             | Action::RemoveTrigger { .. }
+            | Action::RestoreTrigger
             | Action::Remove
             | Action::RestoreDefault => self.selected.is_some(),
             Action::Pause(id) => self.selected.as_ref().is_some_and(|it| it.id == *id),
@@ -3334,13 +3367,14 @@ impl State {
             Ok(definition) => {
                 let sent = draft.settled(definition.clone());
                 // Saving gives it whatever folder is now at its path, which
-                // turning it on would agree to unseen. An edit of how it
-                // looks leaves it the folder it has.
+                // turning it on, now or later, would agree to unseen. An edit
+                // of how it looks or what starts it leaves it the folder it has.
                 if let Some((id, revision)) = draft.base
-                    && draft.turns_on()
                     && draft.folder_look().is_none()
                     && draft.saved.as_ref().is_some_and(|saved| {
-                        saved.agent.target == sent.agent.target && !sent.only_looks_unlike(saved)
+                        saved.agent.target == sent.agent.target
+                            && !sent.only_looks_unlike(saved)
+                            && !sent.only_starts_unlike(saved)
                     })
                 {
                     let request = Request::SetEnabled {
@@ -3425,10 +3459,10 @@ impl State {
         self.save()
     }
 
-    /// Saves the open automation with the triggers of `definition`. One that is
-    /// on stays on, so its folder is looked at first: saving gives it whatever
-    /// is now at that path.
-    fn edit_triggers(&mut self, definition: Definition, adds: bool) -> Option<Effect> {
+    /// Saves the open automation with the triggers of `definition`. Saving pauses
+    /// one that is on, which can't go on in another folder than it has, so that
+    /// is looked at first.
+    fn edit_triggers(&mut self, definition: Definition, change: TriggerChange) -> Option<Effect> {
         let selected = self.selected.as_ref()?;
         let (id, revision) = (selected.id, selected.revision);
         if selected.enabled {
@@ -3440,14 +3474,14 @@ impl State {
                 confirmed: false,
                 shown_command: None,
             };
-            return self.request(Pending::CheckTriggers { adds }, request);
+            return self.request(Pending::CheckTriggers(change), request);
         }
         let request = Request::Edit {
             id,
             revision,
             definition,
         };
-        self.request(Pending::EditTriggers { adds }, request)
+        self.request(Pending::EditTriggers(change), request)
     }
 
     /// The daemon looked at that folder, and refused only for want of a
@@ -3455,7 +3489,7 @@ impl State {
     /// saved.
     fn triggers_checked(
         &mut self,
-        adds: bool,
+        change: TriggerChange,
         looked: Result<Response, String>,
     ) -> Result<Option<Effect>, String> {
         let definition = self.other_triggers.take();
@@ -3472,7 +3506,7 @@ impl State {
             revision: selected.revision,
             definition: *definition,
         };
-        Ok(self.request(Pending::EditTriggers { adds }, request))
+        Ok(self.request(Pending::EditTriggers(change), request))
     }
 
     /// The ID to ask for a run of `id` by hand with. One whose reply was lost is
@@ -3506,8 +3540,11 @@ impl State {
         if let Some(draft) = draft.filter(|draft| !enabled && draft.turns_on()) {
             return self.enable_saved(&draft);
         }
-        let saved = if enabled { "Saved." } else { SAVED_PAUSED };
-        self.notice = Some(saved_notice(saved, dropped_devices));
+        self.notice = if enabled {
+            unapplied_notice(dropped_devices)
+        } else {
+            Some(saved_notice(SAVED_PAUSED, dropped_devices))
+        };
         None
     }
 
@@ -4424,7 +4461,7 @@ impl State {
             );
         let mut effect = self.apply(action);
         if !self.pending.is_some_and(|(_, pending)| pending.command())
-            && let Some(next) = self.open_after_command.take()
+            && let Some((next, asks)) = self.open_after_command.take()
             && succeeded
             && self.draft.is_none()
             && !self.shows_commands()
@@ -4433,6 +4470,9 @@ impl State {
             // to read for that page is not needed.
             self.clear_error();
             effect = self.apply(Action::Select(next)).or(effect);
+            if let Some(asks) = asks {
+                self.do_once_read(next, asks.action, asks.seen);
+            }
         }
         // A reply the view refused leaves its error to be read, not
         // replaced by a read of its own.
@@ -4456,6 +4496,7 @@ impl State {
         if settles {
             self.rest();
         }
+        self.show_read_first();
         effect
     }
 
@@ -4702,8 +4743,9 @@ impl State {
             }
             Action::OpenTriggerForm => {
                 let selected = self.selected.as_ref()?;
-                self.trigger_form = Some(TriggerForm::new(selected.id));
-                self.focus = Some(trigger_form::command_id());
+                let form = TriggerForm::new(selected.id);
+                self.focus = Some(form.focus_id());
+                self.trigger_form = Some(form);
                 return None;
             }
             Action::TriggerForm(edit) => {
@@ -4977,7 +5019,7 @@ impl State {
                 return self.save_checked(&result);
             }
             let result = match pending {
-                Pending::CheckTriggers { adds } => match self.triggers_checked(adds, result) {
+                Pending::CheckTriggers(change) => match self.triggers_checked(change, result) {
                     Ok(saves) => return saves,
                     Err(refusal) => Err(refusal),
                 },
@@ -4998,6 +5040,13 @@ impl State {
                             // Its runs are still to be read.
                             self.changed = true;
                             let why = crate::design::failure_cause(&error);
+                            // Agreeing to its folder turns it on, as was asked.
+                            if StartProblem::folder_doubt(why).is_some() {
+                                self.unresumed = self
+                                    .selected
+                                    .as_ref()
+                                    .map(|saved| (saved.id, saved.revision));
+                            }
                             let paused = saved_notice(SAVED_STILL_PAUSED, dropped_devices);
                             format!("{paused}\n{why}")
                         }
@@ -5050,6 +5099,20 @@ impl State {
                         }
                         _ => self.set_error(error, pending.command() || opening),
                     }
+                    // What had the keyboard couldn't while that was under way.
+                    if let Pending::CheckTriggers(change) | Pending::EditTriggers(change) = pending
+                    {
+                        self.focus = match change {
+                            TriggerChange::Add => {
+                                self.trigger_form.as_ref().map(TriggerForm::focus_id)
+                            }
+                            TriggerChange::Remove { trigger } => {
+                                self.removed_trigger = None;
+                                Some(remove_trigger_id(trigger))
+                            }
+                            TriggerChange::Restore => Some(undo_removal_id()),
+                        };
+                    }
                     // It may be refused because it changed since it was read
                     // here, which is read again before anything else is done.
                     if matches!(
@@ -5057,8 +5120,8 @@ impl State {
                         Pending::Mutate
                             | Pending::AnswerWaiting
                             | Pending::Turn { .. }
-                            | Pending::CheckTriggers { .. }
-                            | Pending::EditTriggers { .. }
+                            | Pending::CheckTriggers(_)
+                            | Pending::EditTriggers(_)
                     ) {
                         self.unconfirmed = self.selected.as_ref().map(|open| open.id);
                         self.changed = true;
@@ -5160,7 +5223,6 @@ impl State {
                         .selected
                         .replace(*automation)
                         .filter(|before| before.id == id && before.enabled);
-                    self.show_read_first();
                     if matches!(pending, Pending::Show { .. }) && !self.is_returning() {
                         self.opened = Some(id);
                     }
@@ -5176,35 +5238,28 @@ impl State {
                             return Some(turns_on);
                         }
                     } else if let Pending::EnableSaved {
-                        was_on,
-                        dropped_devices,
+                        dropped_devices, ..
                     } = pending
                     {
-                        let saved = if was_on {
-                            "Saved."
-                        } else {
-                            "Saved and turned on."
-                        };
-                        self.notice = Some(saved_notice(saved, dropped_devices));
-                    } else if let Pending::EditTriggers { adds } = pending {
+                        self.notice = unapplied_notice(dropped_devices);
+                    } else if let Pending::EditTriggers(change) = pending {
                         // The row or the form the keyboard was in is gone.
-                        if adds {
-                            self.trigger_form = None;
+                        self.focus = Some(match change {
+                            TriggerChange::Add => {
+                                self.trigger_form = None;
+                                trigger_form::opener_id()
+                            }
+                            TriggerChange::Remove { .. } => undo_removal_id(),
+                            TriggerChange::Restore => trigger_form::opener_id(),
+                        });
+                        match (change, &mut self.removed_trigger) {
+                            (TriggerChange::Remove { .. }, Some(removed)) => removed.gone = true,
+                            (_, removed) => *removed = None,
                         }
-                        self.focus = Some(trigger_form::opener_id());
                         // The person's own change needs no other press.
                         if let Some((before, saved)) = before.zip(self.selected.as_ref())
                             && !saved.enabled
                         {
-                            // The folder can change between the check and the
-                            // edit. The trigger was saved, not that consent.
-                            if !bot_action::in_same_folder(&before, saved) {
-                                self.set_error(
-                                    format!("{SAVED_STILL_PAUSED} Its folder changed. Check it before turning it on."),
-                                    true,
-                                );
-                                return None;
-                            }
                             let request = Request::SetEnabled {
                                 id,
                                 revision: saved.revision,
@@ -5218,7 +5273,6 @@ impl State {
                             };
                             return self.request(pending, request);
                         }
-                        self.notice = Some("Saved.".into());
                     } else if let (Pending::SaveFolder(press), Some(saved)) =
                         (pending, &self.selected)
                     {
@@ -5232,14 +5286,7 @@ impl State {
                             };
                             return self.request(Pending::ResumeFolder(press), request);
                         }
-                        self.notice = Some(
-                            if saved.enabled {
-                                "Saved."
-                            } else {
-                                SAVED_PAUSED
-                            }
-                            .into(),
-                        );
+                        self.notice = (!saved.enabled).then(|| SAVED_PAUSED.into());
                     } else if self
                         .notice
                         .as_deref()
@@ -5558,6 +5605,7 @@ impl State {
                 | Action::Pause(_)
                 | Action::AddTrigger { .. }
                 | Action::RemoveTrigger { .. }
+                | Action::RestoreTrigger
                 | Action::Remove
                     if self.selected.is_some() && self.fills_page() =>
                 {
@@ -5582,7 +5630,7 @@ impl State {
                     let shown = self.run.is_none()
                         && self.draft.as_ref().is_none_or(|draft| draft.base.is_some())
                         && self.current_row() == Some(id);
-                    self.open_after_command = (!shown).then_some(id);
+                    self.open_after_command = (!shown).then_some((id, None));
                 }
                 return None;
             }
@@ -6119,7 +6167,7 @@ impl State {
                     return None;
                 }
                 self.notice = None;
-                return self.edit_triggers(definition, true);
+                return self.edit_triggers(definition, TriggerChange::Add);
             }
             Action::RemoveTrigger {
                 id,
@@ -6133,11 +6181,34 @@ impl State {
                     return None;
                 }
                 let mut definition = selected.definition.clone();
+                let mut its = definition.triggers();
+                let removed = its
+                    .position(|(its, _)| its == trigger)
+                    .zip(definition.trigger(trigger).cloned());
+                drop(its);
                 if let Err(error) = definition.remove_trigger(trigger) {
                     self.set_error(error, true);
                     return None;
                 }
-                return self.edit_triggers(definition, false);
+                self.removed_trigger = removed.map(|(at, when)| RemovedTrigger {
+                    bot: id,
+                    at,
+                    when,
+                    gone: false,
+                });
+                return self.edit_triggers(definition, TriggerChange::Remove { trigger });
+            }
+            Action::RestoreTrigger => {
+                let selected = self.selected.as_ref()?;
+                let removed = self.removed_from(selected)?;
+                let mut definition = selected.definition.clone();
+                let restored = definition.insert_trigger(removed.at, removed.when.clone());
+                self.notice = None;
+                if let Err(error) = restored {
+                    self.set_error(error, true);
+                    return None;
+                }
+                return self.edit_triggers(definition, TriggerChange::Restore);
             }
             Action::UseFolder(press) => {
                 if self.draft.is_some()

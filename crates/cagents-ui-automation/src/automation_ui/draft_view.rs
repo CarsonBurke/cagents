@@ -287,7 +287,8 @@ impl Draft {
             .iter()
             .map(|when| TriggerRow::new(when, calendar))
             .collect();
-        (!others.is_empty()).then(|| triggers_card("Other triggers", others, |_| Vec::new(), None))
+        (!others.is_empty())
+            .then(|| triggers_card("Other triggers", others, |_| Vec::new(), None, None))
     }
 
     /// When a schedule starts it.
@@ -894,7 +895,7 @@ impl Draft {
             .and_then(|schedule| {
                 let compiled = crate::automations::schedule::Compiled::new(&schedule)?;
                 let next = compiled.next_after(now)?;
-                Ok(next_moment(&calendar, &next, Some(compiled.timezone())))
+                Ok(moment(&calendar, next.due_ms))
             })
             .map_or_else(|error| error, |next| format!("Next run: {next}"))
     }

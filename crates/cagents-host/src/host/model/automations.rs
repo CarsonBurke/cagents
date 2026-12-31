@@ -2987,6 +2987,17 @@ impl Registry {
             require_open_project(&tx, &definition)?;
         }
         let previous_target = read_target_identity(&tx, id, automation.execution_revision)?;
+        // What starts the next run is nothing to one under way, which goes on
+        // as it was started, just as when its bot is paused.
+        let only_starts = definition.only_starts_unlike(&automation.definition);
+        // Nor does it say anything of a folder that took the place of the one
+        // agreed to: it stays the one its runs are for, so that they, and
+        // turning it on, are refused in the other.
+        let target_identity = if only_starts && !previous_target.matches(&target_identity) {
+            previous_target.clone()
+        } else {
+            target_identity
+        };
         let target_changed = !previous_target.matches(&target_identity);
         // Saving the unchanged target after its directory was replaced is an
         // explicit refresh of that definition; it must pause for new consent.
@@ -2998,9 +3009,6 @@ impl Registry {
             || (material && target_changed)
             || scope_changed;
         let new_target = definition.agent.target != automation.definition.agent.target;
-        // What starts the next run is nothing to one under way, which goes on
-        // as it was started, just as when its bot is paused.
-        let only_starts = definition.only_starts_unlike(&automation.definition) && !target_changed;
         if material
             && !only_starts
             && (automation.active_firing.is_some() || automation.blocked.is_some())

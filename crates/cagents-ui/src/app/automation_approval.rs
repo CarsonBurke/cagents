@@ -2264,7 +2264,7 @@ pub(super) mod tests {
         proposal.definition.agent.target.directory = project;
         // Read from New York, whose clock differs from the schedule's.
         let calendar = crate::ui_controls::Calendar::new(
-            "2026-12-01T12:00:00Z".parse().unwrap(),
+            "2025-12-01T12:00:00Z".parse().unwrap(),
             jiff::tz::db().get("America/New_York").unwrap(),
         );
         let channel = crate::model::ChannelId::new();
@@ -2281,7 +2281,7 @@ pub(super) mod tests {
             "{summary}"
         );
         assert!(
-            summary.ends_with("Schedule: Weekdays at 09:30 America/Vancouver"),
+            summary.ends_with("Schedule: Weekdays at 12:30 (set in America/Vancouver)"),
             "{summary}"
         );
         assert!(
