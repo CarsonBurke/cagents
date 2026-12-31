@@ -699,12 +699,31 @@ enum Pending {
         refresh: HistoryRefresh,
         before: Option<HistoryKey>,
     },
-    ViewRun,
+    ViewRun(AskedRun),
     OpenRun,
     /// What the selected automation decided about permission prompts.
     Decisions {
         id: Uuid,
     },
+}
+
+/// A run the person asked to see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskedRun {
+    /// As a notification names it, which doesn't say whose it is.
+    Noticed(crate::model::RunId),
+    /// As a list of runs does.
+    Listed(Uuid),
+}
+
+impl AskedRun {
+    /// Asks for it again.
+    fn action(self) -> Action {
+        match self {
+            Self::Noticed(run) => Action::InspectRun(run),
+            Self::Listed(id) => Action::Run(id),
+        }
+    }
 }
 
 impl Pending {
@@ -2372,6 +2391,9 @@ pub struct State {
     error: Option<String>,
     /// A command failure belongs to the user's action, not to later reads.
     error_is_command: bool,
+    /// The run that `error` says why it couldn't be read, unless it is gone
+    /// for good.
+    unopened: Option<AskedRun>,
     notice: Option<String>,
     /// The run `notice` says was asked for, until it has started.
     requested_run: Option<Uuid>,
@@ -3202,6 +3224,7 @@ impl State {
     fn clear_error(&mut self) {
         self.error = None;
         self.error_is_command = false;
+        self.unopened = None;
     }
 
     /// Whether a run or the run history of every automation is shown in the
@@ -3219,6 +3242,7 @@ impl State {
         if command || !self.error_is_command {
             self.error = Some(error);
             self.error_is_command = command;
+            self.unopened = None;
         }
     }
 
@@ -5032,11 +5056,12 @@ impl State {
                         self.notice = Some(format!("{nothing}."));
                         return None;
                     }
+                    let gone = error.contains(crate::automations::RUN_DETAILS_EXPIRED);
                     // No poll retries a run or an automation the person asked
                     // for and could not open, so a poll's success must not
                     // erase why it did not.
                     let opening = match pending {
-                        Pending::ViewRun => self.run.is_none(),
+                        Pending::ViewRun(_) => self.run.is_none(),
                         Pending::Show { .. } => true,
                         _ => false,
                     };
@@ -5049,6 +5074,12 @@ impl State {
                             form.error = Some(error);
                         }
                         _ => self.set_error(error, pending.command() || opening),
+                    }
+                    if let Pending::ViewRun(run) = pending
+                        && opening
+                        && !gone
+                    {
+                        self.unopened = Some(run);
                     }
                     // It may be refused because it changed since it was read
                     // here, which is read again before anything else is done.
@@ -5427,7 +5458,7 @@ impl State {
                         self.run = Some(detail.clone());
                         return Some(Effect::OpenRun(detail));
                     }
-                    let read = if matches!(pending, Pending::ViewRun) {
+                    let read = if matches!(pending, Pending::ViewRun(_)) {
                         RunRead::from_detail(&detail).map(Effect::ReadRun)
                     } else {
                         None
@@ -5517,7 +5548,10 @@ impl State {
             self.run = None;
             self.history.clear();
             self.history_next = None;
-            return self.request(Pending::ViewRun, Request::ShowRun { run });
+            return self.request(
+                Pending::ViewRun(AskedRun::Noticed(run)),
+                Request::ShowRun { run },
+            );
         }
         // Hiding the receipts reads nothing, so it is never held up by a
         // request in flight; one still reading them is dropped.
@@ -6213,7 +6247,10 @@ impl State {
                 if self.run.as_ref().map(|detail| detail.firing.id) != Some(id) {
                     self.notice = None;
                 }
-                return self.request(Pending::ViewRun, Request::ShowFiring { id });
+                return self.request(
+                    Pending::ViewRun(AskedRun::Listed(id)),
+                    Request::ShowFiring { id },
+                );
             }
             Action::CloseRun => {
                 if self.run.is_some() {
@@ -6440,10 +6477,21 @@ impl State {
             _ => None,
         };
         let said = [
-            self.error
-                .as_ref()
-                .filter(|error| history_failure != Some(error))
-                .map(|error| crate::design::failure(error)),
+            match (&self.error, self.unopened) {
+                // The history page says it in place, with the one retry.
+                (Some(_), Some(_)) if history_failure.is_some() && self.selected.is_none() => None,
+                (Some(error), Some(run)) => Some(
+                    widget::column::with_capacity(2)
+                        .spacing(space::S)
+                        .push(crate::design::failure(error))
+                        .push(button("Try again", run.action(), !busy))
+                        .into(),
+                ),
+                (Some(error), None) if history_failure != Some(error) => {
+                    Some(crate::design::failure(error))
+                }
+                _ => None,
+            },
             self.notice
                 .as_ref()
                 .map(|notice| crate::design::body(notice).into()),
@@ -6727,6 +6775,15 @@ pub mod test_support {
         Action::Received {
             sequence,
             result: std::sync::Arc::new(Ok(Response::Automation(Box::new(automation)))),
+        }
+    }
+
+    /// The run being read for a notification that named it, and the sequence
+    /// its reply bears.
+    pub fn noticed_run(state: &State) -> Option<(u64, crate::model::RunId)> {
+        match state.pending? {
+            (sequence, Pending::ViewRun(AskedRun::Noticed(run))) => Some((sequence, run)),
+            _ => None,
         }
     }
 
