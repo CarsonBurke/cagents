@@ -30,7 +30,7 @@ fn confirmed_carry_failures_preserve_real_owners_through_shutdown() {
             .unwrap();
         // Each case can start a holder and adopt it through a separate
         // daemon incarnation. Use an aggregate deadline for this coordinator.
-        let deadline = Instant::now() + 4 * crate::terminal::SPAWN_START_TIMEOUT;
+        let deadline = Instant::now() + 6 * crate::terminal::SPAWN_START_TIMEOUT;
         loop {
             if let Some(status) = child.try_wait().unwrap() {
                 assert!(status.success());
@@ -44,6 +44,11 @@ fn confirmed_carry_failures_preserve_real_owners_through_shutdown() {
             thread::sleep(Duration::from_millis(10));
         }
     };
+    // This process is the test's own, so it can say what its daemons log.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
     let root = std::path::PathBuf::from(root);
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let mut proof = HostSessionProof {
@@ -69,8 +74,14 @@ fn confirmed_carry_failures_preserve_real_owners_through_shutdown() {
     }
     let mut cleanup = Cleanup(Vec::new());
     // "publish" carries like "none"; its successor's Registry then refuses
-    // the adopted source's publication.
-    for (index, fault) in ["carry", "save", "none", "publish"].iter().enumerate() {
+    // the adopted source's publication. "worker" is a chat worker that never
+    // settles, so the update fails before it carries anything. "plain" is that
+    // in an update that wasn't asked to keep the terminals running.
+    for (index, fault) in ["carry", "save", "none", "publish", "worker", "plain"]
+        .iter()
+        .enumerate()
+    {
+        let strict = *fault != "plain";
         let mut state = HostState::new(proof.clone());
         state.enable_holder_recovery();
         let host = Arc::new(crate::host::state::HostLock::new(state));
@@ -126,18 +137,26 @@ fn confirmed_carry_failures_preserve_real_owners_through_shutdown() {
         assert!(!host.lock().unwrap().shutting_down());
         assert!(owner.root.is_current());
 
-        prepare_upgrade_with_carry_policy(&host, capability(), false, Some(&holders), true, || {
-            Store::open(&checkpoint)
-        })
+        crate::test_timing::eventually("the terminal's program to start", || {
+            fs::read_to_string(&launches).is_ok_and(|text| text == "launch\n")
+        });
+        prepare_upgrade_with_carry_policy(
+            &host,
+            capability(),
+            false,
+            Some(&holders),
+            strict,
+            || Store::open(&checkpoint),
+        )
         .unwrap();
         let store = Store::open(&checkpoint).unwrap();
         let prepared = store.load().unwrap().unwrap();
         assert!(prepared.terminals.is_empty());
         assert_eq!(prepared.carried.len(), 1);
-        assert!(prepared.preserve_carried);
+        assert_eq!(prepared.preserve_carried, strict);
         let encoded: serde_json::Value =
             serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
-        assert_eq!(encoded["version"], 4);
+        assert_eq!(encoded["version"] == 4, strict);
         if *fault == "carry" {
             // The real registered holder rejects a different detach endpoint.
             // Its original discovery remains intact for exact crash adoption.
@@ -148,20 +167,27 @@ fn confirmed_carry_failures_preserve_real_owners_through_shutdown() {
             fs::create_dir(&store.path).unwrap();
         }
         let (shutdown, _) = host.lock().unwrap().graceful_shutdown();
-        let result = super::super::finish_chat_shutdown(&host);
+        let unsettled = matches!(*fault, "worker" | "plain")
+            .then(|| host.services().chat_workers().fixture_unsettled());
+        let result = if unsettled.is_some() {
+            super::super::finish_chat_shutdown_until(&host, Instant::now())
+        } else {
+            super::super::finish_chat_shutdown(&host)
+        };
         assert_eq!(
             result.is_err(),
-            matches!(*fault, "carry" | "save"),
+            !matches!(*fault, "none" | "publish"),
             "{result:?}"
         );
         for handle in shutdown {
             let _ = handle.shutdown();
         }
-        assert!(
+        assert_eq!(
             owner.root.is_current(),
+            strict,
             "{fault} failure released continuing process"
         );
-        assert!(owner.holder.is_current());
+        assert!(!strict || owner.holder.is_current());
         if *fault != "save" {
             let retained = store.load().unwrap().unwrap();
             assert!(
@@ -227,6 +253,16 @@ fn confirmed_carry_failures_preserve_real_owners_through_shutdown() {
             );
             assert!(!owner.root.is_current());
             // One held original leaves nothing for a later start to restore.
+            assert!(store.load().unwrap().is_none());
+            continue;
+        }
+        if !strict {
+            // Its command ended with the daemon that failed to hand it over.
+            // Unlike a shell, it can't safely be run again.
+            crate::test_timing::eventually("the terminal's holder to end", || owner.holder_gone());
+            restore_upgrade(&successor).unwrap();
+            assert!(successor.lock().unwrap().terminals.is_empty());
+            assert_eq!(fs::read_to_string(&launches).unwrap(), "launch\n");
             assert!(store.load().unwrap().is_none());
             continue;
         }
