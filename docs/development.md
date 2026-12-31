@@ -1658,15 +1658,17 @@ place in line is kept in the same way, for 15 minutes from when the build host
 last heard from the caller or noticed the loss. The slot itself is free for
 another build only once the lost command has ended there.
 
-A build that fails before any test ran, because something doesn't compile or a
-lane found a warning, leaves its place for 15 minutes too, and says so. The
+A build that fails before any test ran, because something doesn't compile, leaves its
+place for 15 minutes too, and says so. The
 checkout's next build takes it, whether or not it is the same command, so repair
 it and build again rather than start over at the end of the line. A place is kept
 after two such failures and given up at the third, so a checkout that never
 compiles can't hold the front. A build next in line keeps its turn: the one that
-comes back goes right after it. A single `cargo-lane` command whose only fault is
-a warning is over for the build host before the lane counts the warnings, and
-keeps no place; `check:*` without arguments does.
+comes back goes right after it. A warning alone counts only for the checks that run
+two commands in one turn, such as `check:cli`, `check:host` and `check:ui` without arguments.
+After a single command the build host is done before the lane counts the warnings.
+A failing documentation test, a build that ran out of memory or a script that fails
+after its builds passed keeps no place.
 
 A build that finishes, fails later or is cancelled keeps no place. One whose client is killed with SIGKILL
 does: the build host can't tell that from a lost connection. The host may not

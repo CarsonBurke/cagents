@@ -3971,6 +3971,10 @@ class RemoteRun(unittest.TestCase):
                 ("hold:test-lib", [("status", 0), *ran, ("status", 101)], False),
                 ("test:1:run", [*ran, ("status", 101)], False),
                 ("hold:sh", [], False),  # no Cargo command ran
+                ("hold:sh", [("status", 0), ("status", 101)], True),
+                ("hold:sh", [("status", 0)], False),  # what failed came after its build
+                ("hold:cargo-lane", [("status", 0), ("status", 137)], False),  # killed, as for its memory
+                ("test:1", [("combined_ms", 5), ("status", 101)], False),  # documentation tests
                 ("run:1", [("status", 101)], False)):  # not known what ran
             with self.subTest(kind=kind, events=events), self.slots() as base:
                 self.assertEqual(self.fail_build(*self.lease(base, kind=kind), *events), "kept 1" if kept else None)

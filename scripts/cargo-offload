@@ -129,9 +129,12 @@ LEASE_DONE = b"."
 # What it sends instead when the build failed. If that was before any test ran,
 # its place in line is kept for the checkout's next build, this many times.
 LEASE_FAILED = b"!"
-# How Cargo exits when something didn't compile or a test failed.
-CARGO_FAILED = 101
 FAILURES_FORGIVEN = 2
+# How Cargo exits when something didn't compile or a test failed, and what the
+# lanes' script exits with for a warning, which Cargo itself passes.
+CARGO_FAILED = 101
+LANE_WARNED = 1
+LANE_HOLD = "hold:cargo-lane"
 # The commands that only compile, so that one whose connection was lost can run
 # again without repeating what it did, and how many times it does.
 REPEATABLE = {"build", "check", "clippy", "doc"}
@@ -968,6 +971,7 @@ sys.modules[timing.__name__] = timing
 exec(compile({_timing_source!r}, "cargo_lease_timing.py", "exec"), timing.__dict__)
 BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
 LEASE_DONE, LEASE_FAILED, FAILURES_FORGIVEN = {LEASE_DONE!r}, {LEASE_FAILED!r}, {FAILURES_FORGIVEN}
+CARGO_FAILED, LANE_HOLD = {CARGO_FAILED}, {LANE_HOLD!r}
 TIMED_COMMANDS = {TIMED_COMMANDS!r}
 EXPIRED, TRAIN_LEAD, PLACE_KEPT, CALLER_SILENCE = {EXPIRED}, {TRAIN_LEAD}, {PLACE_KEPT}, {CALLER_SILENCE}
 GIVES_WAY, LINE_TOLD = {GIVES_WAY}, {LINE_TOLD}
@@ -2480,13 +2484,18 @@ if command == "lease":
     granted_ns = None
     generation = None
     phase_log = None
-    def compiled_only():
-        """Whether Cargo ran for this lease, but no test or program."""
+    def did_not_compile():
+        """Whether the last Cargo command of this lease that failed did so for
+        the code, or its lane for a warning, and no test or program ran."""
         try:
-            log = phase_log.read_bytes()
-        except (AttributeError, OSError):
+            events = [json.loads(line) for line in phase_log.read_bytes().splitlines()]
+        except (AttributeError, OSError, ValueError):
             return False
-        return b'"status"' in log and b'"run_started_ns"' not in log
+        # Documentation tests are built and run in one, which is `combined_ms`.
+        if any(event[0] in ("run_started_ns", "combined_ms") for event in events):
+            return False
+        ended = [event[1] for event in events if event[0] == "status"][-1:]
+        return ended == [CARGO_FAILED] or ended == [0] and kind == LANE_HOLD
     def release(status=0):
         # Revoke new admission before waiting for already-admitted work.
         # Keep proof_gate through exit so startup cannot publish afterwards.
@@ -2496,7 +2505,7 @@ if command == "lease":
         if leases:
             # At once, though the slot is free only once the command ended.
             try:
-                if failed and not status and compiled_only():
+                if failed and not status and did_not_compile():
                     if place.fail():
                         say("kept", FAILURES_FORGIVEN - place.failures)
                 elif done or status:
@@ -5012,7 +5021,8 @@ class Hold(Offload):
                                                 "generation": self.slot_generation,
                                                 "lock": lock, "control": self.control})
                 status = self.execute(environment)
-                self.failed = status != 0
+                # A script may pass Cargo's failure on as its own.
+                self.failed = status in (LANE_WARNED, CARGO_FAILED)
                 return status
             finally:
                 self.end_lease()
