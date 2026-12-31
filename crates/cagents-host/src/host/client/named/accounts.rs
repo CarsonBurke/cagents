@@ -70,13 +70,16 @@ fn listed_account(
     home: Option<std::path::PathBuf>,
     noun: &str,
 ) -> Result<crate::account::Account, ProtocolError> {
-    use crate::account::{home::Homes, registry::Store};
+    use crate::account::{
+        home::Homes,
+        registry::{LIST_PATIENCE, Store, patiently},
+    };
 
     let invalid = |message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
-    let registry = Store::installation()
-        .ok_or_else(|| invalid("The account registry is unavailable".into()))?
-        .load()
-        .map_err(|error| invalid(error.to_string()))?;
+    let store = Store::installation()
+        .ok_or_else(|| invalid("The account registry is unavailable".into()))?;
+    let registry = patiently(LIST_PATIENCE, || store.try_load())
+        .map_err(|error| crate::host::client::lifecycle_refusal(error.into()))?;
     if registry.is_newer() {
         return Err(invalid(
             "The account registry needs a newer cagents version".into(),
@@ -234,7 +237,11 @@ pub(super) fn own_settings(
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::{
-        account::{Account, home::Homes, registry::Store},
+        account::{
+            Account,
+            home::Homes,
+            registry::{LIST_PATIENCE, Store},
+        },
         agent::Provider,
     };
 
@@ -264,32 +271,37 @@ pub(super) fn own_settings(
     let system = Account::system(Provider::Codex)
         .resolved_home()
         .ok_or_else(|| invalid("Codex has no home folder on this device"))?;
-    let settings = own_settings_of(host, &homes, &store, &system, request)?;
+    let settings = own_settings_of(host, &homes, &store, &system, request, LIST_PATIENCE)?;
     reply::<AccountOwnSettings>(frame, proof, settings, Vec::new())
 }
 
 /// What `request` leaves an account in use with. One that is archived, or that
-/// is being added, signed out or removed, keeps what it has.
+/// is being added, signed out or removed, keeps what it has. The caller holds
+/// the daemon's admission, so a held account list is waited for only until
+/// `patience` is over.
 fn own_settings_of(
     host: &SharedHost,
     homes: &crate::account::home::Homes,
     store: &crate::account::registry::Store,
     system: &std::path::Path,
     AccountOwnSettings { key, own, discard }: AccountOwnSettings,
+    patience: std::time::Duration,
 ) -> Result<crate::account::home::OwnSettings, ProtocolError> {
-    use crate::{
-        account::registry::{LIST_PATIENCE, patiently},
-        agent::Provider,
-    };
+    use crate::{account::registry::patiently, agent::Provider, host::client::lifecycle_refusal};
 
-    let invalid =
-        |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
-    let registry = store.load().map_err(|error| invalid(error.to_string()))?;
+    let deadline = std::time::Instant::now() + patience;
+    let registry = patiently(patience, || store.try_load())
+        .map_err(|error| lifecycle_refusal(error.into()))?;
     if !registry.contains_managed_home(homes, Provider::Codex, key) || registry.is_archived(key) {
-        return Err(invalid("This account is no longer on the device".into()));
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "This account is no longer on the device".into(),
+            false,
+        ));
     }
     crate::host::account_lifecycle::ensure_paths(host, [homes.path(Provider::Codex, key)])?;
-    patiently(LIST_PATIENCE, || {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    patiently(left, || {
         let _changing = own
             .is_some()
             .then(|| homes.try_lifecycle_lock())
@@ -300,7 +312,7 @@ fn own_settings_of(
             Some(false) => homes.share_settings(key, system, discard),
         }
     })
-    .map_err(|error| invalid(error.to_string()))
+    .map_err(|error| lifecycle_refusal(error.into()))
 }
 
 /// Non-secret model catalog across configured providers and accounts, admitted
@@ -561,6 +573,8 @@ pub(super) fn route_chat(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::{
         account::{
@@ -592,7 +606,14 @@ mod tests {
                 own,
                 discard: false,
             };
-            own_settings_of(&host, &homes, &store, &system, request)
+            own_settings_of(
+                &host,
+                &homes,
+                &store,
+                &system,
+                request,
+                Duration::from_millis(30),
+            )
         };
         let refused = |own| ask(own).unwrap_err().message;
         let state = |own| OwnSettings {
@@ -619,6 +640,21 @@ mod tests {
         assert_eq!(ask(Some(true)).unwrap(), state(true));
         assert_eq!(ask(None).unwrap(), state(true));
         assert_eq!(ask(Some(false)).unwrap(), state(false));
+
+        // Another process that holds the list is waited for only so long.
+        for (held, code) in [
+            (store.lock(), ProtocolErrorCode::AccountRegistryBusy),
+            (
+                homes.lifecycle_lock(),
+                ProtocolErrorCode::AccountLifecycleBusy,
+            ),
+        ] {
+            let _held = held.unwrap();
+            let refusal = ask(Some(true)).unwrap_err();
+            assert_eq!(refusal.code, code);
+            assert!(refusal.message.contains("Try again in a moment"));
+        }
+        assert_eq!(ask(None).unwrap(), state(false));
 
         let account = Account::managed(Provider::Codex, key, home.clone());
         let reservation =

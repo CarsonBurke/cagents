@@ -747,8 +747,21 @@ fn an_account_in_use_keeps_its_place_though_it_shares_its_login() {
             .collect();
         (works, rows)
     };
-    // Left to cagents, new chats start on the system account.
+    // Left to cagents, new chats start on the system account while it takes
+    // work.
     assert_eq!(list(&app, None), ([true, false], vec![true, false, true]));
+    let mut out = snapshot.clone().unwrap();
+    for window in &mut out.windows {
+        window.used = 1.0;
+    }
+    let signed_out = UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW);
+    for stopped in [out, signed_out] {
+        let usage = app.account_ui.account_mut(&system).unwrap();
+        usage.usage_for_test().snapshot = Some(stopped);
+        assert_eq!(list(&app, None), ([false, false], vec![false, true, true]));
+    }
+    let usage = app.account_ui.account_mut(&system).unwrap();
+    usage.usage_for_test().snapshot = snapshot.clone();
 
     let chosen = app.account_ui.account(&fine).unwrap().account.clone();
     app.account_ui.set_default_fixture(&chosen);
