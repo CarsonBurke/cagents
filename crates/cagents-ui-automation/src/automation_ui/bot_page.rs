@@ -1,6 +1,8 @@
 //! A bot's page: what starts it and what it does, as the rows of Settings its
 //! form edits, then its instructions and its runs.
 
+use super::trigger_drafts::{add_trigger, copy_trigger_command};
+use super::triggers::{Whole, command_text};
 use super::*;
 use crate::settings_widgets::{Setting, card, field, list_card, titled};
 use crate::ui_controls::Icon;
@@ -62,32 +64,46 @@ impl Fact {
 }
 
 /// `facts` on a card, as Settings has its rows.
-fn facts_card<'a, Message: Clone + 'static>(facts: Vec<Fact>) -> Element<'a, Message> {
-    let rows = facts.into_iter().map(fact_row).collect();
+fn facts_card<'a, Message: Clone + 'static>(
+    facts: Vec<Fact>,
+    whole: impl Fn() -> Whole<Message>,
+) -> Element<'a, Message> {
+    let rows = facts
+        .into_iter()
+        .map(|fact| fact_row(fact, whole()))
+        .collect();
     crate::settings_widgets::group("", "", rows)
         .view("", "")
         .unwrap_or_else(|| widget::Space::new().into())
 }
 
-/// `fact` as a row of a card.
-fn fact_row<'a, Message: Clone + 'static>(fact: Fact) -> Setting<'a, Message> {
+/// `fact` as a row of a card. `whole` is for one that is a command.
+fn fact_row<'a, Message: Clone + 'static>(
+    fact: Fact,
+    whole: Whole<Message>,
+) -> Setting<'a, Message> {
     row_of(
         fact.name,
         fact.value.into(),
         fact.detail.into(),
         fact.shape,
         fact.provider,
+        whole,
     )
 }
 
 /// `fact` as a row of a card, for a page that keeps what it says.
-pub(super) fn kept_fact_row<Message: Clone + 'static>(fact: &Fact) -> Setting<'_, Message> {
+pub(super) fn kept_fact_row<Message: Clone + 'static>(
+    fact: &Fact,
+    whole: Whole<Message>,
+) -> Setting<'_, Message> {
     row_of(
         fact.name,
         fact.value.as_str().into(),
         fact.detail.as_str().into(),
         fact.shape,
         fact.provider,
+        whole,
     )
 }
 
@@ -97,17 +113,13 @@ fn row_of<'a, Message: Clone + 'static>(
     detail: Cow<'a, str>,
     shape: Shape,
     provider: Option<Provider>,
+    whole: Whole<Message>,
 ) -> Setting<'a, Message> {
-    // A command can go on without a place to break, and nothing of it may run
-    // past the edge.
-    let value = crate::design::body(value).wrapping(Wrapping::WordOrGlyph);
+    let text = |value| crate::design::body(value).wrapping(Wrapping::WordOrGlyph);
     let value: Element<'a, Message> = match shape {
-        Shape::Line => value.into(),
-        Shape::Text => value.width(Length::Fill).into(),
-        Shape::Command => value
-            .font(cosmic::iced::Font::MONOSPACE)
-            .width(Length::Fill)
-            .into(),
+        Shape::Line => text(value).into(),
+        Shape::Text => text(value).width(Length::Fill).into(),
+        Shape::Command => command_text(value, whole),
     };
     let value = match provider {
         Some(provider) => beside_provider(provider, value),
@@ -361,7 +373,9 @@ impl State {
         page.extend(self.standing(selected, waits));
         let triggers = self.triggers(selected, calendar);
         page.push(self.triggers_section(selected, triggers, waits));
-        page.push(facts_card(self.facts(selected)));
+        page.push(facts_card(self.facts(selected), || {
+            self.whole(selected, None)
+        }));
         page.push(self.instructions(selected));
         if let Some(decisions) = self
             .decisions
@@ -405,11 +419,7 @@ impl State {
                 )
             }));
             if when.is_external() {
-                controls.push(
-                    crate::ui_controls::icon_button(Icon::Copy, "Copy the command that starts it")
-                        .on_press(Action::CopyTriggerCommand(selected.id))
-                        .into(),
-                );
+                controls.push(copy_trigger_command(selected.id));
             }
             // A bot needs one.
             if its.len() > 1 {
@@ -426,22 +436,8 @@ impl State {
             }
             controls
         };
-        let form = self
-            .trigger_form
-            .as_ref()
-            .filter(|form| form.bot == selected.id);
-        let last = match form {
-            Some(form) => Some(form.view(busy, selected)),
-            None => (definition.bot.extra_triggers.len() < crate::automations::MAX_EXTRA_TRIGGERS)
-                .then(|| {
-                    crate::ui_controls::button::quiet("Add trigger")
-                        .icon(Icon::Plus)
-                        .outdent()
-                        .id(trigger_form::opener_id())
-                        .on_press(Action::OpenTriggerForm)
-                        .into()
-                }),
-        };
+        let kinds: Vec<_> = its.iter().map(|(_, when)| triggers::kind(when)).collect();
+        let last = add_trigger(&kinds, self.steward_queue, self.trigger_menu, busy);
         let removed = self.removed_from(selected).map(|removed| {
             let undo = crate::ui_controls::button::quiet("Undo")
                 .id(undo_removal_id())
@@ -449,7 +445,18 @@ impl State {
                 .into();
             (removed.at, removed_row(&removed.when, undo))
         });
-        triggers_card("Triggers", triggers, controls, removed, last)
+        let whole =
+            |index: usize| self.whole(selected, its.get(index).map(|(trigger, _)| *trigger));
+        triggers_card("Triggers", triggers, controls, whole, removed, last)
+    }
+
+    /// Whether all of a command of `selected` shows: that of `trigger`, or the
+    /// one that runs first.
+    fn whole(&self, selected: &Automation, trigger: Option<TriggerId>) -> Whole<Action> {
+        Whole {
+            open: self.whole_commands.contains(&(selected.id, trigger)),
+            toggle: Action::ToggleCommand(trigger),
+        }
     }
 
     /// The trigger the person last removed from `selected`, unless it has that

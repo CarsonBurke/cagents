@@ -305,6 +305,22 @@ fn opened_instructions_take_the_room_they_need() {
     assert!(next(&review) - closed > 20.0 * 12.0);
 }
 
+/// All of a long command can be read before the bot is added.
+#[test]
+fn the_rest_of_a_long_command_shows_with_a_press() {
+    let script = "./check\n".repeat(9) + "./last";
+    let bots = file(&[json!({"triggers": [{"shell_command": {
+        "command": script, "interval_seconds": 60, "timeout_seconds": 60,
+    }}]})]);
+    let mut review = ImportReview::new(bots, web(), &[]);
+    let has = |review: &ImportReview, part: &str| {
+        texts(review, 900.0).iter().any(|text| text.contains(part))
+    };
+    assert!(has(&review, "7 more lines") && !has(&review, "./last"));
+    review.update(Message::Command(0, Some(0)));
+    assert!(has(&review, "./last"));
+}
+
 #[test]
 fn where_a_bot_runs_is_said_with_a_project_and_without() {
     let steward = |scope| json!([{"steward_queue": {"scope": scope, "at_once": 1}}]);

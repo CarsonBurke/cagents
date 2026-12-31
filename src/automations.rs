@@ -1200,7 +1200,17 @@ pub struct UnsentAutomation {
     pub account_chosen: bool,
     /// Where it runs, unless its path can't be saved.
     pub target: Option<crate::agent_execution::Target>,
-    /// What starts it, and how often, as the form names them, so that a
+    /// Every trigger as the form had it. Versions up to 0.2.25 read what
+    /// follows instead, which holds as much of them as it can, and leave this
+    /// out of what they write. None too where another version wrote one this
+    /// can't read.
+    #[serde(
+        default,
+        deserialize_with = "readable_triggers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub triggers: Option<Vec<UnsentTrigger>>,
+    /// What starts it first, and how often, as the form names them, so that a
     /// version with other choices takes none for another.
     pub trigger: String,
     pub schedule: String,
@@ -1241,6 +1251,34 @@ pub struct UnsentAutomation {
     /// The linked devices chosen in it, if that isn't what was saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devices: Option<UnsentDevices>,
+}
+
+/// One trigger as it was typed in the form, which may be nothing that can be
+/// saved yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentTrigger {
+    pub id: TriggerId,
+    /// What it is, and how often it comes, as [`UnsentAutomation`] names them.
+    pub trigger: String,
+    pub schedule: String,
+    pub scope: PromptScope,
+    pub at_once: u32,
+    pub timezone: String,
+    pub time: String,
+    pub minute: String,
+    pub cron: String,
+    pub weekday: usize,
+    pub label: String,
+    pub command: String,
+    pub interval: String,
+    pub timeout: String,
+}
+
+fn readable_triggers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<UnsentTrigger>>, D::Error> {
+    let triggers = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(triggers).unwrap_or_default())
 }
 
 /// The linked devices whose prompts a bot is to answer.
@@ -1391,7 +1429,8 @@ impl Definition {
         )
     }
 
-    fn last_trigger_id(&self) -> TriggerId {
+    /// The highest ID a trigger of this bot has or had.
+    pub fn last_trigger_id(&self) -> TriggerId {
         let highest = self.trigger_ids().into_iter().max().unwrap_or_default();
         highest.max(self.bot.last_trigger_id)
     }

@@ -2,11 +2,32 @@ use super::test_support::*;
 use super::*;
 use crate::chat::Model;
 
-/// The places offered in a window with one project, and whose events each is.
-const WATCHED: [(Place, PromptScope); 2] = [
-    (Place::OwnFolder, PromptScope::Everywhere),
-    (Place::Project(0), PromptScope::Project),
+/// Whose events are offered in a window with one project.
+const WATCHED: [(Option<usize>, PromptScope); 2] = [
+    (None, PromptScope::Everywhere),
+    (Some(0), PromptScope::Project),
 ];
+
+/// Edits the first trigger in the open form.
+pub(super) fn edit_first(state: &mut State, edit: TriggerEdit) {
+    let first = state.draft.as_ref().unwrap().triggers[0].id;
+    state.update(Action::EditTrigger(first, edit));
+}
+
+/// Has a trigger of `kind` start the bot in the open form in place of its others.
+pub(super) fn start_only_on(state: &mut State, kind: usize) {
+    while !state.draft.as_ref().unwrap().triggers.is_empty() {
+        edit_first(state, TriggerEdit::Remove);
+    }
+    state.update(Action::AddTrigger(kind));
+}
+
+/// The first trigger in the open form, or what it lacks.
+fn first_when(state: &State) -> Result<When, String> {
+    let draft = state.draft.as_ref().unwrap();
+    let first = &draft.triggers[0];
+    first.typed.when(draft.saved_trigger(first.id))
+}
 
 #[test]
 fn a_row_answering_in_every_project_names_no_single_project() {
@@ -36,12 +57,12 @@ fn a_row_answering_in_every_project_names_no_single_project() {
 
 #[test]
 fn an_automation_a_merge_starts_edits_and_saves_as_one() {
-    for (place, scope) in WATCHED {
+    for (project, scope) in WATCHED {
         let (mut state, _) = editing(None, None);
-        state.update(Action::Trigger(PULL_REQUEST_MERGED));
-        state.update(Action::Place(place));
+        start_only_on(&mut state, PULL_REQUEST_MERGED);
+        edit_first(&mut state, TriggerEdit::Scope(project));
         let draft = state.draft.as_ref().unwrap();
-        assert!(draft.runs_on_merges());
+        assert!(draft.starts_on(PULL_REQUEST_MERGED));
         assert!(!draft.answers_prompts());
         let saved = draft.definition(&state.models, &[]).unwrap();
         assert_eq!(saved.when, When::PullRequestMerged { scope });
@@ -51,29 +72,29 @@ fn an_automation_a_merge_starts_edits_and_saves_as_one() {
         state.selected.as_mut().unwrap().definition = saved.clone();
         state.update(Action::Edit);
         let draft = state.draft.as_ref().unwrap();
-        assert!(draft.runs_on_merges());
+        assert!(draft.starts_on(PULL_REQUEST_MERGED));
         assert_eq!(draft.definition(&state.models, &[]).unwrap(), saved);
     }
 }
 
 #[test]
 fn an_automation_on_the_steward_queue_edits_and_saves_as_one() {
-    for (place, scope) in WATCHED {
+    for (project, scope) in WATCHED {
         let (mut state, _) = editing(None, None);
         // Neither has a place in a run about one item in its own worktree.
         state.update(Action::Keep(REUSE_TIMES.len()));
         state.update(Action::Precheck(true));
-        state.update(Action::Trigger(STEWARD_QUEUE));
-        state.update(Action::Place(place));
+        start_only_on(&mut state, STEWARD_QUEUE);
+        edit_first(&mut state, TriggerEdit::Scope(project));
         let draft = state.draft.as_ref().unwrap();
         let first = draft.definition(&state.models, &[]).unwrap();
         assert_eq!(first.when, When::StewardQueue { scope, at_once: 1 });
         assert_eq!(first.session_mode, SessionMode::Fresh);
         assert_eq!(first.precheck, None);
 
-        state.update(Action::AtOnce(2));
+        edit_first(&mut state, TriggerEdit::AtOnce(2));
         // More than there may be is no choice.
-        state.update(Action::AtOnce(MAX_AT_ONCE as usize));
+        edit_first(&mut state, TriggerEdit::AtOnce(MAX_AT_ONCE as usize));
         let draft = state.draft.as_ref().unwrap();
         let saved = draft.definition(&state.models, &[]).unwrap();
         assert_eq!(saved.when, When::StewardQueue { scope, at_once: 3 });
@@ -131,8 +152,8 @@ fn what_was_written_in_an_automation_comes_back_with_its_form() {
     };
     let write = |state: &mut State| {
         state.update(Action::Field(Field::Name, "Morning review".into()));
-        state.update(Action::Schedule(3));
-        state.update(Action::Weekday(4));
+        edit_first(state, TriggerEdit::Schedule(3));
+        edit_first(state, TriggerEdit::Weekday(4));
         state.update(Action::Keep(REUSE_TIMES.len()));
     };
     let mut state = State::default();
@@ -202,7 +223,7 @@ fn the_name_written_for_a_new_automation_is_seen_when_it_comes_back() {
         let mut state = State::default();
         state.update(Action::New);
         state.update(Action::Field(Field::Name, name.into()));
-        state.update(Action::Schedule(3));
+        edit_first(&mut state, TriggerEdit::Schedule(3));
         let left = state.unsent();
         let mut state = State::default();
         state.restore_unsent(left);
@@ -1991,7 +2012,34 @@ fn controls(
     state: &State,
     width: f32,
 ) -> Vec<(iced_accessibility::accesskit::Role, String, bool, bool)> {
-    use cosmic::iced::Size;
+    controls_with(state, cosmic::iced::Size::new(width, 700.0), |node| {
+        (
+            node.role(),
+            node.label().unwrap_or_default().to_owned(),
+            !node.is_disabled(),
+            node.toggled() == Some(iced_accessibility::accesskit::Toggled::True),
+        )
+    })
+}
+
+/// What every select named `name` has chosen, or asks for.
+fn chosen(state: &State, name: &str) -> Vec<String> {
+    use iced_accessibility::accesskit::Role;
+    controls_with(state, cosmic::iced::Size::new(900.0, 2400.0), |node| {
+        (node.role() == Role::ComboBox && node.label() == Some(name))
+            .then(|| node.value().unwrap_or_default().to_owned())
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// `read` of every accessible part of what `state` draws in `size`.
+fn controls_with<T>(
+    state: &State,
+    size: cosmic::iced::Size,
+    read: impl Fn(&iced_accessibility::accesskit::Node) -> T,
+) -> Vec<T> {
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     let mut element = state.view();
@@ -1999,7 +2047,7 @@ fn controls(
     let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(width, 700.0)),
+        &layout::Limits::new(cosmic::iced::Size::ZERO, size),
     );
     let nodes =
         element
@@ -2009,14 +2057,7 @@ fn controls(
         .root()
         .iter()
         .chain(nodes.children())
-        .map(|node| {
-            (
-                node.node().role(),
-                node.node().label().unwrap_or_default().to_owned(),
-                !node.node().is_disabled(),
-                node.node().toggled() == Some(iced_accessibility::accesskit::Toggled::True),
-            )
-        })
+        .map(|node| read(node.node()))
         .collect()
 }
 
@@ -3454,7 +3495,7 @@ fn a_new_automation_needs_only_its_instructions_and_name() {
     state.update(Action::New);
     state.update(Action::Agent(1, DraftAccount::Auto));
     state.update(Action::Field(Field::Name, "Daily review".into()));
-    state.update(Action::Field(Field::Timezone, "UTC".into()));
+    edit_first(&mut state, TriggerEdit::Timezone("UTC".into()));
     state.update(Action::Prompt(text_editor::Action::Edit(
         text_editor::Edit::Insert('x'),
     )));
@@ -3502,10 +3543,10 @@ fn a_time_is_read_as_people_type_it() {
 #[test]
 fn a_typed_time_is_saved_for_every_schedule_that_has_one() {
     let (mut state, _) = editing(None, None);
-    state.update(Action::Field(Field::Time, "6:45 pm".into()));
-    let pattern = |state: &State| {
-        let schedule = state.draft.as_ref().unwrap().schedule();
-        schedule.map(|schedule| schedule.pattern)
+    edit_first(&mut state, TriggerEdit::Time("6:45 pm".into()));
+    let pattern = |state: &State| -> Result<_, String> {
+        let when = first_when(state)?;
+        Ok(when.schedule().unwrap().pattern.clone())
     };
     let (hour, minute) = (18, 45);
     for (index, expected) in [
@@ -3520,17 +3561,17 @@ fn a_typed_time_is_saved_for_every_schedule_that_has_one() {
             },
         ),
     ] {
-        state.update(Action::Schedule(index));
+        edit_first(&mut state, TriggerEdit::Schedule(index));
         assert_eq!(pattern(&state), Ok(expected));
     }
-    state.update(Action::Field(Field::Time, "later".into()));
+    edit_first(&mut state, TriggerEdit::Time("later".into()));
     assert_eq!(
         pattern(&state),
         Err("Enter a time, such as 9:30 or 21:30".into())
     );
     // An hourly schedule has a minute and no time of day.
-    state.update(Action::Schedule(0));
-    state.update(Action::Field(Field::Minute, "15".into()));
+    edit_first(&mut state, TriggerEdit::Schedule(0));
+    edit_first(&mut state, TriggerEdit::Minute("15".into()));
     assert_eq!(pattern(&state), Ok(SchedulePattern::Hourly { minute: 15 }));
 }
 
@@ -3564,7 +3605,7 @@ fn a_new_automation_is_named_from_its_instructions_unless_one_is_typed() {
     state.update(Action::CancelEdit);
     state.update(Action::New);
     state.update(Action::Agent(1, DraftAccount::Auto));
-    state.update(Action::Field(Field::Timezone, "UTC".into()));
+    edit_first(&mut state, TriggerEdit::Timezone("UTC".into()));
     let save = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
         draft.definition(&state.models, &[]).map(|saved| saved.name)
@@ -3587,17 +3628,22 @@ fn the_form_keeps_one_order_at_any_width() {
     let (state, _) = editing(None, None);
     for width in [560.0, 1200.0] {
         let outline = Outline::of(&state, width, 2400.0);
-        let rows = ["Name", "Trigger", "Project", "Account", "Model"].map(|row| outline.text(row));
-        let [instructions, agent] = ["Instructions", "Agent"].map(|title| outline.text(title));
+        let rows = ["Name", "Project", "Account", "Model"].map(|row| outline.text(row));
+        let [triggers, instructions, agent] =
+            ["Triggers", "Instructions", "Agent"].map(|title| outline.text(title));
         assert!(
             rows.is_sorted_by(|above, below| above.y < below.y && above.x == below.x),
             "{width}"
         );
         assert!(
-            rows[2].y < instructions.y && instructions.y < agent.y,
+            rows[1].y < triggers.y && triggers.y < instructions.y && instructions.y < agent.y,
             "{width}"
         );
-        assert!(agent.y < rows[3].y && agent.x == instructions.x, "{width}");
+        assert!(agent.y < rows[2].y, "{width}");
+        assert!(
+            agent.x == instructions.x && agent.x == triggers.x,
+            "{width}"
+        );
     }
 }
 
@@ -3643,6 +3689,7 @@ fn a_new_automation_shows_every_setting() {
         Models::default(),
     );
     state.update(Action::New);
+    edit_first(&mut state, TriggerEdit::Open(true));
     let shows = |state: &State, label: &str| {
         Outline::of(state, 1200.0, 2400.0)
             .texts
@@ -3652,7 +3699,9 @@ fn a_new_automation_shows_every_setting() {
     for label in [
         "New bot",
         "Name",
-        "Trigger",
+        "Triggers",
+        "On a schedule",
+        "Add trigger",
         "Repeats",
         "Time",
         "Timezone",
@@ -3671,11 +3720,16 @@ fn a_new_automation_shows_every_setting() {
     assert!(shows(&state, "Morning review") && !shows(&state, "New bot"));
 
     // No command decides whether one answers prompts.
-    state.update(Action::Trigger(PERMISSION_PROMPT));
-    for label in ["Projects", "Permissions", "Keep the same chat for"] {
+    start_only_on(&mut state, PERMISSION_PROMPT);
+    assert_eq!(chosen(&state, "Projects"), ["Fixture"]);
+    for label in ["Permissions", "Keep the same chat for"] {
         assert!(shows(&state, label), "{label}");
     }
-    for label in ["Repeats", "If it fails, the agent isn’t started."] {
+    for label in [
+        "Repeats",
+        "Project",
+        "If it fails, the agent isn’t started.",
+    ] {
         assert!(!shows(&state, label), "{label}");
     }
 }
@@ -3766,7 +3820,11 @@ fn restoring_a_built_in_says_that_its_other_triggers_go() {
     state.update(Action::CancelEdit);
     state.update(Action::RestoreDefault);
     assert_eq!(said(&state, line), 1);
-    assert_eq!(said(&state, "Other triggers"), 0);
+    // One that the person takes away needs no such word.
+    state.draft = None;
+    state.update(Action::Edit);
+    edit_first(&mut state, TriggerEdit::Remove);
+    assert_eq!(said(&state, line), 0);
 }
 
 #[test]
@@ -4288,7 +4346,7 @@ fn a_new_automation_leaves_its_account_to_each_run() {
 fn a_new_automation_starts_in_the_system_timezone() {
     let mut state = State::default();
     state.update(Action::New);
-    let timezone = &state.draft.as_ref().unwrap().timezone;
+    let timezone = &state.draft.as_ref().unwrap().triggers[0].typed.timezone;
     assert_eq!(
         Some(timezone),
         crate::automations::schedule::system_timezone()
@@ -4321,11 +4379,14 @@ fn timezones_are_found_by_city_before_any_other_part() {
 #[test]
 fn an_unknown_timezone_is_refused_before_the_daemon_sees_it() {
     let (mut state, existing) = editing(None, None);
-    state.update(Action::Field(Field::Timezone, "Vancouver".into()));
+    edit_first(&mut state, TriggerEdit::Timezone("Vancouver".into()));
     let draft = state.draft.as_ref().unwrap();
     let error = draft.definition(&state.models, &[]).unwrap_err();
     assert!(error.contains("\"Vancouver\""), "{error}");
-    state.update(Action::Field(Field::Timezone, "america/vancouver".into()));
+    edit_first(
+        &mut state,
+        TriggerEdit::Timezone("america/vancouver".into()),
+    );
     let saved = state
         .draft
         .as_ref()
@@ -4342,16 +4403,16 @@ fn a_saved_timezone_keeps_its_spelling_so_a_rename_stays_immaterial() {
     existing.definition.when.schedule_mut().unwrap().timezone = "america/vancouver".into();
     let mut draft = Draft::new(&[], &[], Some(&existing));
     draft.name = "Renamed review".into();
-    assert_eq!(
-        Some(&draft.schedule().unwrap()),
-        existing.definition.when.schedule()
-    );
+    let when = |draft: &Draft| draft.whens().unwrap().remove(0).1;
+    assert_eq!(when(&draft), existing.definition.when);
     // The same zone typed in another case is still the saved one.
-    draft.timezone = "America/Vancouver".into();
-    assert_eq!(draft.schedule().unwrap().timezone, "america/vancouver");
+    let mut zone = |typed: &str| {
+        draft.triggers[0].typed.timezone = typed.into();
+        when(&draft).schedule().unwrap().timezone.clone()
+    };
+    assert_eq!(zone("America/Vancouver"), "america/vancouver");
     // A different zone takes the database's spelling.
-    draft.timezone = "europe/london".into();
-    assert_eq!(draft.schedule().unwrap().timezone, "Europe/London");
+    assert_eq!(zone("europe/london"), "Europe/London");
 }
 
 #[test]
@@ -5770,7 +5831,7 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
     state.update(Action::New);
     state.update(Action::Agent(1, DraftAccount::Auto));
     state.update(Action::Field(Field::Name, "Saved outlier".into()));
-    state.update(Action::Field(Field::Timezone, "UTC".into()));
+    edit_first(&mut state, TriggerEdit::Timezone("UTC".into()));
     state.update(Action::Prompt(text_editor::Action::Edit(
         text_editor::Edit::Insert('x'),
     )));
@@ -8103,7 +8164,7 @@ fn writing_new() -> State {
     state.update(Action::New);
     state.update(Action::Agent(1, DraftAccount::Auto));
     state.update(Action::Field(Field::Name, "Daily review".into()));
-    state.update(Action::Field(Field::Timezone, "UTC".into()));
+    edit_first(&mut state, TriggerEdit::Timezone("UTC".into()));
     state.update(Action::Prompt(text_editor::Action::Edit(
         text_editor::Edit::Insert('x'),
     )));
@@ -8565,11 +8626,11 @@ fn permissions_are_chosen_from_those_the_agent_has() {
             ));
         }
         let before = saved(&state);
-        state.update(Action::Trigger(PERMISSION_PROMPT));
+        start_only_on(&mut state, PERMISSION_PROMPT);
         let draft = state.draft.as_ref().unwrap();
         assert_eq!(AUTOMATION_PROVIDERS[draft.provider], chosen);
         assert_eq!(saved(&state), before);
-        state.update(Action::Trigger(0));
+        start_only_on(&mut state, SCHEDULE);
         assert_eq!(saved(&state), before);
     }
 
@@ -8716,26 +8777,41 @@ fn an_automation_opened_and_saved_unchanged_stays_as_it_was() {
         unchanged(&back, "restored");
         state.update(Action::Field(Field::Name, saved.definition.name.clone()));
 
+        // Another choice for a trigger, or of the project, and this one again.
         let draft = state.draft.as_ref().unwrap();
-        let place = draft.place().expect("what it has is among the choices");
-        let checkout = draft.target;
-        let places = draft.places();
-        assert!(places.iter().any(|(_, offered)| *offered == place));
-        for (_, other) in places {
-            state.update(Action::Place(other));
-            state.update(Action::Place(place));
-            if let (Place::Project(_), Some(checkout)) = (place, checkout) {
-                state.update(Action::Target(checkout));
+        let (project, checkout) = (draft.project(), draft.target);
+        assert_eq!(project.is_none(), draft.project_agnostic);
+        let projects: Vec<_> = draft.projects().into_iter().map(Some).collect();
+        let scope = draft.triggers[0].typed.scope;
+        if draft.triggers[0].typed.watches() {
+            let own = project.filter(|_| scope == PromptScope::Project);
+            for other in projects.iter().copied().chain([None]) {
+                edit_first(&mut state, TriggerEdit::Scope(other));
+                edit_first(&mut state, TriggerEdit::Scope(own));
+                state.update(Action::Project(project));
+                if let Some(checkout) = checkout.filter(|_| project.is_some()) {
+                    state.update(Action::Target(checkout));
+                }
+                unchanged(&state, "chosen again");
             }
-            unchanged(&state, "chosen again");
+        }
+        if state.draft.as_ref().unwrap().works_in_place() {
+            for other in projects.into_iter().chain([None]) {
+                state.update(Action::Project(other));
+                state.update(Action::Project(project));
+                if let Some(checkout) = checkout.filter(|_| project.is_some()) {
+                    state.update(Action::Target(checkout));
+                }
+                unchanged(&state, "worked elsewhere");
+            }
         }
     }
 }
 
-/// One choice sets whose events count, the project, and whether the runs have
-/// a folder of their own.
+/// Whose events start it is chosen for each trigger, and where it works once for
+/// them all. A project chosen in one of them is the bot's.
 #[test]
-fn the_place_chosen_sets_scope_project_and_folder_together() {
+fn each_trigger_has_its_projects_and_the_bot_one_place_to_work() {
     let place_of = |state: &State| {
         let sent = state
             .draft
@@ -8744,65 +8820,62 @@ fn the_place_chosen_sets_scope_project_and_folder_together() {
             .definition(&state.models, &[])
             .unwrap();
         (
-            sent.when.scope(),
+            sent.all_triggers().map(When::scope).collect::<Vec<_>>(),
             sent.bot.project_agnostic,
             sent.agent.target.directory.display().to_string(),
         )
     };
-    let names = |state: &State| {
-        let places = state.draft.as_ref().unwrap().places();
-        places.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
-    };
+    let (every, one) = (Some(PromptScope::Everywhere), Some(PromptScope::Project));
     let atlas = atlas_and_notes()[0].target.clone();
+    let scheduled = placed(automation().definition.when, Some(atlas.clone()));
 
-    let mut state = editing_placed(&placed(automation().definition.when, Some(atlas.clone())));
-    assert_eq!(names(&state), ["None", "atlas", "notes"]);
-    state.update(Action::Place(Place::Project(2)));
-    assert_eq!(place_of(&state), (None, false, "/notes".into()));
-    state.update(Action::Place(Place::OwnFolder));
-    assert_eq!(place_of(&state), (None, true, String::new()));
+    let mut state = editing_placed(&scheduled);
+    state.update(Action::Project(Some(2)));
+    assert_eq!(place_of(&state), (vec![None], false, "/notes".into()));
+    // Only what is offered as one is a project.
+    state.update(Action::Project(Some(1)));
+    assert_eq!(place_of(&state), (vec![None], false, "/notes".into()));
+    state.update(Action::Project(None));
+    assert_eq!(place_of(&state), (vec![None], true, String::new()));
 
-    for (index, when) in [PERMISSION_PROMPT, PULL_REQUEST_MERGED, STEWARD_QUEUE]
+    for (kind, when) in [PERMISSION_PROMPT, PULL_REQUEST_MERGED, STEWARD_QUEUE]
         .into_iter()
         .zip(watching(PromptScope::Everywhere))
     {
-        // Begun on a schedule in a project, it watches that one.
-        let scheduled = placed(automation().definition.when, Some(atlas.clone()));
+        // One added to a bot with a project watches that one.
         let mut state = editing_placed(&scheduled);
-        state.update(Action::Trigger(index));
-        assert_eq!(names(&state), ["Every project", "atlas", "notes"]);
-        let every = Some(PromptScope::Everywhere);
-        let one = Some(PromptScope::Project);
-        assert_eq!(place_of(&state), (one, false, "/atlas".into()));
-        state.update(Action::Place(Place::Project(2)));
-        assert_eq!(place_of(&state), (one, false, "/notes".into()));
-        // It goes back to a schedule in the project it watched.
-        state.update(Action::Trigger(0));
-        assert_eq!(place_of(&state), (None, false, "/notes".into()));
-        state.update(Action::Trigger(index));
-        assert_eq!(place_of(&state), (one, false, "/notes".into()));
-        // One without a project watches every one, and one that watched
-        // every one still does once it is only looked at another way.
-        state.update(Action::Trigger(0));
-        state.update(Action::Place(Place::OwnFolder));
-        state.update(Action::Trigger(index));
-        assert_eq!(place_of(&state), (every, true, String::new()));
-        let saved = placed(when.clone(), Some(atlas.clone()));
-        let mut state = editing_placed(&saved);
-        state.update(Action::Trigger(0));
-        state.update(Action::Trigger(index));
-        assert_eq!(place_of(&state), (every, false, "/atlas".into()));
+        state.update(Action::AddTrigger(kind));
+        let added = state.draft.as_ref().unwrap().triggers[1].id;
+        let scope = |project| Action::EditTrigger(added, TriggerEdit::Scope(project));
+        assert_eq!(place_of(&state), (vec![None, one], false, "/atlas".into()));
+        state.update(scope(Some(2)));
+        assert_eq!(place_of(&state), (vec![None, one], false, "/notes".into()));
+        // Watching them all leaves where it works alone.
+        state.update(scope(None));
+        assert_eq!(
+            place_of(&state),
+            (vec![None, every], false, "/notes".into())
+        );
+        // Without the project it watches, one has to be chosen.
+        state.update(scope(Some(0)));
+        state.update(Action::Project(None));
+        assert_eq!(chosen(&state, "Projects"), ["Choose a project"]);
+        assert!(state.update(Action::Save).is_none());
+        assert_eq!(state.error.as_deref(), Some("Choose a project"));
+        assert!(state.take_focus().is_some(), "at the trigger that lacks it");
+        state.update(scope(None));
+        assert_eq!(place_of(&state), (vec![None, every], true, String::new()));
+        // One added to a bot without a project watches every one.
+        state.update(Action::EditTrigger(added, TriggerEdit::Remove));
+        state.update(Action::AddTrigger(kind));
+        assert_eq!(place_of(&state), (vec![None, every], true, String::new()));
 
         // One saved in a checkout keeps it, and says so where its agent can
         // change files there.
         let state = editing_placed(&placed(when, Some(atlas.clone())));
-        assert_eq!(place_of(&state), (every, false, "/atlas".into()));
-        assert_eq!(
-            names(&state)[1] == "Every project, working in atlas",
-            index != PERMISSION_PROMPT,
-            "{:?}",
-            names(&state)
-        );
+        assert_eq!(place_of(&state), (vec![every], false, "/atlas".into()));
+        let place = chosen(&state, "Project");
+        assert_eq!(place, vec!["atlas"; usize::from(kind != PERMISSION_PROMPT)]);
     }
 }
 
@@ -8866,8 +8939,8 @@ fn read(automation: &Automation) -> Result<Response, String> {
 fn saving_an_edit_to_one_that_is_on_leaves_it_on() {
     let before = reviewer(true);
     let mut state = editing_placed(&before);
-    state.update(Action::Place(Place::Project(2)));
-    state.update(Action::Place(Place::KeptCheckout));
+    edit_first(&mut state, TriggerEdit::Scope(Some(2)));
+    edit_first(&mut state, TriggerEdit::Scope(None));
     rewrite(&mut state);
     assert_eq!(
         sent(state.update(Action::Save)),
@@ -9178,7 +9251,14 @@ fn editing_a_command(revision: u64) -> (State, Automation) {
     );
     before.definition.command = running(revision);
     let mut state = editing_placed(&before);
-    state.set_commands(&[commands::Summary {
+    state.set_commands(&[listed(revision)]);
+    state.command_to_read().unwrap();
+    (state, before)
+}
+
+/// [`look_into`] as the list of saved commands has it.
+fn listed(revision: u64) -> commands::Summary {
+    commands::Summary {
         id: Uuid::from_u128(5),
         revision,
         name: "Look into".into(),
@@ -9189,9 +9269,7 @@ fn editing_a_command(revision: u64) -> (State, Automation) {
         created_by: commands::CreatedBy::User,
         updated_at: 0,
         last_run_at: None,
-    }]);
-    state.command_to_read().unwrap();
-    (state, before)
+    }
 }
 
 fn command_read(state: &mut State, result: Result<commands::Command, String>) {
@@ -9207,7 +9285,7 @@ fn command_read(state: &mut State, result: Result<commands::Command, String>) {
 fn a_command_changed_during_the_save_is_not_agreed_to() {
     let (mut state, before) = editing_a_command(7);
     command_read(&mut state, Ok(look_into(7)));
-    state.update(Action::Place(Place::Project(2)));
+    state.update(Action::Project(Some(2)));
     let edit = sent(state.update(Action::Save));
     command_read(&mut state, Ok(look_into(8)));
     let paused = edited(&before, edit, false);
@@ -9224,7 +9302,7 @@ fn a_command_changed_during_the_save_is_not_agreed_to() {
     // Nor is one first read after it.
     let (mut state, before) = editing_a_command(7);
     command_read(&mut state, Err("Connection lost".into()));
-    state.update(Action::Place(Place::Project(2)));
+    state.update(Action::Project(Some(2)));
     let edit = sent(state.update(Action::Save));
     command_read(&mut state, Ok(look_into(7)));
     let paused = edited(&before, edit, false);
@@ -9245,14 +9323,14 @@ fn an_unread_command_says_that_saving_pauses_it() {
     const PAUSES: &str = "Saving turns it off, because what its command says couldn’t be shown.";
     let says = |state: &State| Outline::of(state, 900.0, 2400.0).says(PAUSES);
     let (mut state, _) = editing_a_command(7);
-    state.update(Action::Place(Place::Project(2)));
+    state.update(Action::Project(Some(2)));
     assert!(!says(&state), "it is still being read");
     command_read(&mut state, Err("Connection lost".into()));
     assert!(says(&state));
-    state.update(Action::Place(Place::Project(0)));
+    state.update(Action::Project(Some(0)));
     state.update(Action::Field(Field::Name, "Renamed".into()));
     assert!(!says(&state), "a name pauses nothing");
-    state.update(Action::Place(Place::Project(2)));
+    state.update(Action::Project(Some(2)));
     command_read(&mut state, Ok(look_into(7)));
     assert!(!says(&state));
 
@@ -9260,13 +9338,13 @@ fn an_unread_command_says_that_saving_pauses_it() {
     let (mut state, _) = editing_a_command(7);
     state.draft.as_mut().unwrap().command_read = None;
     state.set_commands(&[]);
-    state.update(Action::Place(Place::Project(2)));
+    state.update(Action::Project(Some(2)));
     assert!(says(&state));
 }
 
-/// What else starts it shows, though the form can't change it.
+/// Every trigger has its row in the form.
 #[test]
-fn its_other_triggers_are_named() {
+fn each_of_its_triggers_shows() {
     let mut saved = placed(
         When::External { label: None },
         Some(atlas_and_notes()[0].target.clone()),
@@ -9325,13 +9403,13 @@ fn a_place_is_a_project_then_one_of_its_checkouts() {
     assert_eq!(state.draft.as_ref().unwrap().projects(), [0, 2]);
     assert_eq!(state.draft.as_ref().unwrap().project_targets(), [0, 1]);
     state.update(Action::Target(1));
-    state.update(Action::Place(Place::Project(0)));
+    state.update(Action::Project(Some(0)));
     assert_eq!(
         directory(&state),
         std::path::Path::new("/worktrees/export"),
         "choosing the same project again changes nothing"
     );
-    state.update(Action::Place(Place::Project(2)));
+    state.update(Action::Project(Some(2)));
     assert_eq!(directory(&state), std::path::Path::new("/notes"));
     assert_eq!(state.draft.as_ref().unwrap().project_targets(), [2]);
 }
@@ -9341,7 +9419,7 @@ fn a_place_is_a_project_then_one_of_its_checkouts() {
 #[test]
 fn a_placeholder_is_written_into_the_prompt_by_a_press() {
     let (mut state, _) = editing(None, None);
-    state.update(Action::Trigger(STEWARD_QUEUE));
+    start_only_on(&mut state, STEWARD_QUEUE);
     state.draft.as_mut().unwrap().prompt = text_editor::Content::new();
     state.update(Action::Prompt(text_editor::Action::Edit(
         text_editor::Edit::Paste(Arc::new("Steward ".into())),
@@ -9512,7 +9590,7 @@ fn an_automation_can_follow_a_saved_command() {
 
     // What starts it may need instructions of its own.
     state.pending = None;
-    state.update(Action::Trigger(PERMISSION_PROMPT));
+    start_only_on(&mut state, PERMISSION_PROMPT);
     let draft = state.draft.as_ref().unwrap();
     assert!(draft.runs_command().is_none());
     // What was asked of one command isn't said to another.
@@ -9657,7 +9735,7 @@ fn saved(state: &State, enabled: bool) -> Automation {
     saved
 }
 
-fn said(state: &State, wanted: &str) -> usize {
+pub(super) fn said(state: &State, wanted: &str) -> usize {
     Outline::of(state, 900.0, 700.0)
         .texts
         .iter()
@@ -10285,16 +10363,21 @@ fn a_switch_that_fails_goes_back_and_says_why() {
     assert_eq!(said(&state, "Its run is starting"), 1);
 }
 
-/// Opens the form that adds a trigger, on the kind that runs a command.
-fn open_command_form(state: &mut State) {
-    state.update(Action::OpenTriggerForm);
-    state.update(Action::TriggerForm(TriggerEdit::Kind(1)));
+/// Gives the open bot a trigger that runs `command`, and returns what saving
+/// that sends.
+fn add_command(state: &mut State, command: &str) -> Option<Request> {
+    state.update(Action::AddTrigger(SHELL_COMMAND_TRIGGER));
+    let added = state.draft.as_ref().unwrap().triggers.last().unwrap().id;
+    let typed = TriggerEdit::Command(command.into());
+    state.update(Action::EditTrigger(added, typed));
+    sent(state.update(Action::Save))
 }
 
 /// Each trigger can go until one is left, and what is about one is beside it.
 #[test]
 fn a_bots_triggers_are_added_and_removed_on_its_page() {
     let mut bot = paused_bot();
+    bot.definition.agent.account = None;
     bot.definition.bot.extra_triggers = vec![When::External { label: None }];
     let removed = bot.definition.triggers().next().unwrap().0;
     let mut state = State {
@@ -10332,36 +10415,28 @@ fn a_bots_triggers_are_added_and_removed_on_its_page() {
     state.pending = None;
     assert_eq!(count(&state, "Remove trigger"), 0, "it needs one");
 
-    // Another is written in place of the last row.
-    open_command_form(&mut state);
-    assert_eq!(count(&state, "Add trigger"), 0);
-    let add = |state: &State| Action::AddTrigger {
-        revision: state.selected.as_ref().unwrap().revision,
-    };
-    let press = add(&state);
-    assert!(state.update(press.clone()).is_none());
-    assert_eq!(said(&state, "Enter a shell command"), 1);
-    state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
-    // It is added only to what the person saw.
-    let early = Action::AddTrigger {
-        revision: bot.revision,
-    };
-    assert!(state.update(early).is_none());
-    assert_eq!(said(&state, "It changed as you pressed that"), 1);
-    let Some(Request::Edit { definition, .. }) = sent(state.update(press.clone())) else {
-        panic!("it is added");
+    // Another is chosen from a menu and written in the bot's form.
+    let opened = state.update(Action::TriggerMenu(true));
+    assert!(matches!(opened, Some(Effect::EnterMenu(_))));
+    assert!(state.trigger_menu);
+    state.update(Action::AddTrigger(SHELL_COMMAND_TRIGGER));
+    assert!(state.has_draft() && !state.trigger_menu);
+    let first = state.take_focus();
+    assert!(first.is_some(), "the keyboard is where its command goes");
+    assert!(state.update(Action::Save).is_none(), "it has none yet");
+    assert_eq!(said(&state, "Enter the trigger command"), 1);
+    assert_eq!(state.take_focus(), first);
+    let added = state.draft.as_ref().unwrap().triggers[1].id;
+    let typed = TriggerEdit::Command("true".into());
+    state.update(Action::EditTrigger(added, typed));
+    let Some(Request::Edit { definition, .. }) = sent(state.update(Action::Save)) else {
+        panic!("it is saved");
     };
     assert_eq!(definition.all_triggers().count(), 2);
-    // What was written stays where it couldn't be added.
-    answer(&mut state, Err("It changed".into()));
-    assert_eq!(said(&state, "It changed"), 1);
-    state.pending = None;
-    assert!(state.trigger_form.is_some());
-    state.update(press).unwrap();
     now.definition = definition;
     now.revision += 1;
     answer(&mut state, Ok(Response::Automation(Box::new(now))));
-    assert!(state.trigger_form.is_none());
+    assert!(!state.has_draft());
     assert_eq!(count(&state, "Add trigger"), 1);
 
     let bot = state.selected.as_mut().unwrap();
@@ -10518,6 +10593,7 @@ fn the_page_offers_to_pin_what_the_sidebar_lists_as_unpinned() {
 fn a_bot_that_is_on_stays_on_with_other_triggers() {
     let mut bot = paused_bot();
     bot.enabled = true;
+    bot.definition.agent.account = None;
     bot.definition.command = running(7);
     bot.definition.bot.extra_triggers = vec![When::External { label: None }];
     let removed = bot.definition.triggers().nth(1).unwrap().0;
@@ -10548,34 +10624,22 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
     };
     for adds in [false, true] {
         let mut state = open();
-        let press = if adds {
-            open_command_form(&mut state);
-            assert_eq!(said(&state, triggers::RUNS_COMMAND), 1);
-            state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
-            Action::AddTrigger {
-                revision: bot.revision,
-            }
+        let edit = if adds {
+            // Its folder and what its runs do stay as they are.
+            state.set_commands(&[listed(7)]);
+            state.update(Action::Edit);
+            state.command_to_read().unwrap();
+            command_read(&mut state, Ok(look_into(7)));
+            add_command(&mut state, "true")
         } else {
-            remove()
+            assert_eq!(sent(state.update(remove())), Some(look.clone()));
+            answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()))
         };
-        assert_eq!(sent(state.update(press)), Some(look.clone()));
-        if adds {
-            state.update(Action::TriggerForm(TriggerEdit::Command("false".into())));
-            state.update(Action::CloseTriggerForm);
-            assert_eq!(
-                state.trigger_form.as_ref().unwrap().when().unwrap(),
-                When::ShellCommand {
-                    command: "true".into(),
-                    interval_seconds: 60,
-                    timeout_seconds: 30,
-                },
-            );
-        }
         let Some(Request::Edit {
             revision,
             definition,
             ..
-        }) = answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()))
+        }) = edit
         else {
             panic!("it is saved");
         };
@@ -10597,7 +10661,7 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
             })
         );
         assert!(!says_off(&state), "it isn’t off for the person");
-        assert!(state.trigger_form.is_none());
+        assert!(!state.has_draft());
         now.enabled = true;
         answer(&mut state, Ok(Response::Automation(Box::new(now))));
         assert_eq!(state.notice, None, "its rows say it");
@@ -10610,19 +10674,6 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
     assert!(answer(&mut state, Err(refusal.clone())).is_none());
     assert!(state.other_triggers.is_none());
     assert_eq!(state.selected.as_ref().unwrap().revision, bot.revision);
-    assert_eq!(said(&state, "Use this folder"), 1);
-
-    // The Add form keeps the command and offers the same way to recover.
-    let mut state = open();
-    open_command_form(&mut state);
-    state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
-    state.update(Action::AddTrigger {
-        revision: bot.revision,
-    });
-    state.take_focus();
-    answer(&mut state, Err(refusal.clone()));
-    assert!(state.trigger_form.is_some());
-    assert!(state.take_focus().is_some(), "it has the keyboard again");
     assert_eq!(said(&state, "Use this folder"), 1);
 
     // A restart gives the same folder another device number.
@@ -10719,12 +10770,7 @@ fn ones_own_change_after_reading_a_page_needs_no_other_press() {
     now.enabled = true;
     state.agree_to(&now);
     state.selected = Some(now.clone());
-    open_command_form(&mut state);
-    state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
-    state.update(Action::AddTrigger {
-        revision: now.revision,
-    });
-    let edit = answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()));
+    let edit = add_command(&mut state, "true");
     let other = edited(&now, edit, false);
     assert_ne!(other.what_it_does(), now.what_it_does());
     answer(&mut state, read(&other));
@@ -10963,7 +11009,7 @@ fn a_decision_names_what_was_asked_without_marks_or_whole_paths() {
 }
 
 #[test]
-fn a_bot_keeps_its_other_triggers_whatever_its_first_one_becomes() {
+fn a_bot_keeps_its_other_triggers_when_one_takes_the_place_of_its_first() {
     let mut existing = automation();
     existing.definition.bot.extra_triggers = vec![When::External {
         label: Some("wacli-ai".into()),
@@ -10996,20 +11042,20 @@ fn a_bot_keeps_its_other_triggers_whatever_its_first_one_becomes() {
             Models::default(),
         );
         state.update(Action::Edit);
-        state.update(Action::Trigger(trigger_index));
+        edit_first(&mut state, TriggerEdit::Remove);
+        state.update(Action::AddTrigger(trigger_index));
 
-        // Neither is lost, and the form says so.
-        let drawn = Outline::of(&state, 900.0, 2000.0);
-        assert!(drawn.says("wacli-ai"), "trigger {trigger_index}");
+        // The other isn't lost.
         let draft = state.draft.as_ref().expect("draft open");
+        assert_eq!(draft.triggers[0].typed.label, "wacli-ai");
         let built = draft
             .definition(&state.models, &state.commands)
             .expect("switching to prompt/steward must validate cleanly");
-        assert_eq!(
-            built.bot, existing.definition.bot,
-            "trigger {trigger_index}"
-        );
-        assert_ne!(built.when, existing.definition.when);
+        assert_eq!(built.when, existing.definition.bot.extra_triggers[0]);
+        let ids: Vec<_> = built.triggers().map(|(id, _)| id).collect();
+        assert_eq!(ids, [5, 7], "no trigger takes the ID of one that went");
+        let added = &built.bot.extra_triggers[0];
+        assert_eq!(triggers::kind(added), trigger_index);
     }
 }
 
@@ -11042,8 +11088,8 @@ fn saving_another_field_keeps_every_line_of_a_command() {
     assert_eq!(definition.when, shell_trigger(script));
 }
 
-/// Whoever enables a bot agrees to all of what it runs, so its page has that
-/// without another press.
+/// Whoever enables a bot agrees to all of what it runs, so its page has every
+/// command.
 #[test]
 fn a_paused_bots_page_shows_every_trigger_command_in_full() {
     let long = format!("echo {} && rm -rf ~/work", "a".repeat(80));
@@ -11084,6 +11130,36 @@ fn a_bots_settings_have_all_of_its_trigger_commands() {
     assert!(outline.says(crate::hidden_text::NOTE));
 }
 
+/// A script leaves room for the rest of the page: it has its first lines, and
+/// all of it with a press. Each command opens on its own.
+#[test]
+fn a_page_has_the_first_lines_of_a_long_command() {
+    let script = |name: &str| {
+        let lines: Vec<_> = (1..=70).map(|line| format!("{name} {line}")).collect();
+        lines.join("\n")
+    };
+    let mut bot = automation();
+    bot.definition.when = shell_trigger(&script("check"));
+    bot.definition.bot.extra_triggers = vec![shell_trigger(&script("poll"))];
+    let first = bot.definition.triggers().next().unwrap().0;
+    let mut state = State {
+        selected: Some(bot),
+        ..State::default()
+    };
+    let closed = Outline::of(&state, 900.0, 4000.0);
+    for name in ["check", "poll"] {
+        assert!(closed.says(&format!("{name} 3")));
+        assert!(!closed.says(&format!("{name} 4")));
+    }
+    assert!(closed.says("67 more lines"));
+    state.update(Action::ToggleCommand(Some(first)));
+    let open = Outline::of(&state, 900.0, 4000.0);
+    assert!(open.says("check 70") && !open.says("poll 4"));
+    assert!(open.says("Show less"));
+    state.update(Action::ToggleCommand(Some(first)));
+    assert!(!Outline::of(&state, 900.0, 4000.0).says("check 4"));
+}
+
 /// A command without a place to break goes on over more lines, rather than past
 /// the edge of the page.
 #[test]
@@ -11097,7 +11173,7 @@ fn a_page_wraps_a_command_that_has_no_place_to_break() {
         };
         Outline::of(&state, 900.0, 1600.0).part(command).height
     };
-    let long = format!("A={};reboot", "a".repeat(400));
+    let long = format!("A={};reboot", "a".repeat(300));
     assert!(height(&long) > height("true"));
 }
 
@@ -11294,7 +11370,7 @@ fn what_the_person_made_of_a_bot_is_turned_on_by_one_press() {
     };
     for (pending, agrees) in [
         (Pending::Mutate, true),
-        (Pending::EditTriggers(TriggerChange::Add), true),
+        (Pending::EditTriggers(TriggerChange::Restore), true),
         (Pending::Turn { on: true }, true),
         (Pending::Turn { on: false }, false),
         (Pending::Show { id: bot.id }, false),
@@ -11674,24 +11750,29 @@ fn a_bot_that_prompts_and_a_schedule_start_is_run_by_hand_as_a_scheduled_one() {
     }
 }
 
-/// The form lists the other triggers as the page does, and won't have the first
-/// become an app event that one of them is, unless it was saved so.
+/// An event of the app starts a bot once, unless it was saved otherwise, and two
+/// triggers that say the same are one too many.
 #[test]
-fn the_form_refuses_a_trigger_the_bot_has_already() {
+fn the_form_offers_and_saves_no_trigger_twice() {
     let [bot, prompts_first] = scheduled_reviewers();
     let mut state = editing_placed(&bot);
-    assert_eq!(said(&state, "Other triggers"), 1);
-    assert_eq!(said(&state, "Every project"), 1);
     let saves = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
         draft.definition(&state.models, &state.commands).map(drop)
     };
     assert_eq!(saves(&state), Ok(()));
-    state.update(Action::Trigger(PERMISSION_PROMPT));
-    assert_eq!(said(&state, REPEATS_TRIGGER), 1);
+    let has = state.draft.as_ref().unwrap().triggers.len();
+    state.update(Action::AddTrigger(PERMISSION_PROMPT));
+    assert_eq!(state.draft.as_ref().unwrap().triggers.len(), has);
+    let kinds = state.draft.as_ref().unwrap().trigger_kinds();
+    assert!(!trigger_drafts::offered(&kinds, true).any(|kind| kind == PERMISSION_PROMPT));
+    // Any number of schedules may start it, but not at the same time.
+    state.update(Action::AddTrigger(SCHEDULE));
+    state.update(Action::AddTrigger(SCHEDULE));
     assert_eq!(saves(&state), Err(REPEATS_TRIGGER.into()));
-    state.update(Action::Trigger(EXTERNAL_TRIGGER));
-    assert_eq!(said(&state, REPEATS_TRIGGER), 0);
+    let last = state.draft.as_ref().unwrap().triggers.last().unwrap().id;
+    let later = TriggerEdit::Time("17:45".into());
+    state.update(Action::EditTrigger(last, later));
     assert_eq!(saves(&state), Ok(()));
 
     let mut twice = prompts_first;
@@ -11700,6 +11781,27 @@ fn the_form_refuses_a_trigger_the_bot_has_already() {
     }];
     let state = editing_placed(&twice);
     assert_eq!(saves(&state), Ok(()));
+}
+
+/// Without a trigger it can't be saved, and what adds one has the keyboard.
+#[test]
+fn the_last_trigger_can_go_but_not_be_saved_away() {
+    let mut state = State::default();
+    state.start_new_bot_draft();
+    edit_first(&mut state, TriggerEdit::Remove);
+    assert!(state.draft_dirty());
+    assert_eq!(state.take_focus(), Some(add_trigger_id()));
+    assert!(state.update(Action::Save).is_none());
+    assert_eq!(state.error.as_deref(), Some("Add a trigger"));
+    assert_eq!(state.take_focus(), Some(add_trigger_id()));
+    state.update(Action::AddTrigger(SCHEDULE));
+    assert_eq!(state.error, None);
+    assert!(!state.draft_dirty(), "it is as it began");
+    // Removing one of several leaves the keyboard on the next.
+    state.update(Action::AddTrigger(EXTERNAL_TRIGGER));
+    state.take_focus();
+    edit_first(&mut state, TriggerEdit::Remove);
+    assert!(state.take_focus().is_some_and(|id| id != add_trigger_id()));
 }
 
 /// The person chooses what an agent may do that answers prompts among other

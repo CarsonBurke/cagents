@@ -5,8 +5,8 @@
 use cosmic::iced::Task;
 
 use super::{
-    Automation, BTreeSet, Draft, Effect, PAGE, Pending, PromptScope, State, Uuid, When,
-    formatting::button,
+    Automation, BTreeSet, Draft, Effect, Element, PAGE, PERMISSION_PROMPT, Pending, PromptScope,
+    State, Uuid, When, formatting::button,
 };
 use crate::{
     automations::{
@@ -15,7 +15,6 @@ use crate::{
     },
     device_trust::RelayState,
     hidden_text::shown_line,
-    settings_widgets::{Setting, field},
     ui_controls::{
         Icon,
         multi_select::{
@@ -346,9 +345,9 @@ impl DevicesRow {
         std::iter::once(here).chain(devices).collect()
     }
 
-    /// The row, unless no device is linked. `host` is as for
+    /// What chooses them, unless no device is linked. `host` is as for
     /// [`Self::options`].
-    fn setting(&self, host: Option<&str>) -> Option<Setting<'_, super::Action>> {
+    fn control(&self, host: Option<&str>) -> Option<DevicesControl<'_>> {
         if self.devices.devices.is_empty() {
             return None;
         }
@@ -358,8 +357,22 @@ impl DevicesRow {
             .footer(footer(host))
             .view(&self.list)
             .map(super::Action::Devices);
-        Some(field("Devices", self.uncovered(), control))
+        Some(DevicesControl {
+            control,
+            note: self.uncovered(),
+            failure: None,
+        })
     }
+}
+
+/// What chooses the devices of a trigger that permission prompts start, for the
+/// end of its row.
+pub(super) struct DevicesControl<'a> {
+    pub(super) control: Element<'a, super::Action>,
+    /// What to know of the devices chosen.
+    pub(super) note: String,
+    /// Why there are none to choose from.
+    pub(super) failure: Option<&'a str>,
 }
 
 /// The device this window is on, and so the bots in it, unless that is this
@@ -420,7 +433,9 @@ fn these(devices: impl IntoIterator<Item = String>) -> Chosen<Place> {
 impl Draft {
     /// Whether the form lets the person choose devices.
     fn offers_devices(&self) -> bool {
-        self.answers_prompts() && self.scope == PromptScope::Everywhere
+        self.triggers.iter().any(|one| {
+            one.typed.kind == PERMISSION_PROMPT && one.typed.scope == PromptScope::Everywhere
+        })
     }
 
     /// Whether the bot, as it was saved, can answer other devices.
@@ -441,10 +456,7 @@ impl Draft {
     /// What to say where saving ends its answering other devices, because it
     /// no longer answers every project.
     pub(super) fn drops_devices(&self) -> Option<&'static str> {
-        if self.offers_devices()
-            || self.extra_triggers.iter().any(When::answers_every_project)
-            || !self.could_answer_devices()
-        {
+        if self.offers_devices() || !self.could_answer_devices() {
             return None;
         }
         match &self.devices.row {
@@ -489,20 +501,17 @@ impl Draft {
     }
 
     /// The devices whose prompts it answers, where it can and any is linked.
-    pub(super) fn devices_setting(&self) -> Option<Setting<'_, super::Action>> {
+    pub(super) fn devices_control(&self) -> Option<DevicesControl<'_>> {
         if !self.offers_devices() {
             return None;
         }
         match (&self.devices.row, &self.devices.failure) {
-            (Some(row), _) => row.setting(host()),
-            (None, Some(failure)) => Some(
-                field(
-                    "Devices",
-                    "",
-                    button("Try again", super::Action::ReadDevices, true),
-                )
-                .error(Some(failure)),
-            ),
+            (Some(row), _) => row.control(host()),
+            (None, Some(failure)) => Some(DevicesControl {
+                control: button("Try again", super::Action::ReadDevices, true),
+                note: String::new(),
+                failure: Some(failure),
+            }),
             (None, None) => None,
         }
     }

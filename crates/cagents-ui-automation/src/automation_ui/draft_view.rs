@@ -124,6 +124,7 @@ impl Draft {
         commands: &'a [commands::Summary],
         turned_off: &BTreeSet<Provider>,
         steward_queue: bool,
+        adds_trigger: bool,
         calendar: &Calendar,
     ) -> Element<'a, Action> {
         let mut rows = vec![typed_row(
@@ -134,14 +135,13 @@ impl Draft {
             Field::Name,
             NAME_WIDTH,
         )];
-        rows.extend(self.trigger_rows(steward_queue));
         rows.extend(self.place_rows());
         widget::column::with_children(
             [
                 self.allows()
                     .map(|allows| crate::design::body(allows).into()),
                 group("", "", rows).view("", ""),
-                self.other_triggers(calendar),
+                Some(self.triggers_section(steward_queue, adds_trigger, calendar)),
                 Some(self.instructions(commands)),
                 group("Agent", "", self.agent_rows(models, turned_off)).view("", ""),
             ]
@@ -154,190 +154,37 @@ impl Draft {
         .into()
     }
 
-    /// What starts its runs.
-    fn trigger_rows(&self, steward_queue: bool) -> Vec<Setting<'_, Action>> {
-        // One saved on it still shows what starts it without the queue.
-        let offered = if steward_queue || self.stewards() {
-            KINDS.len()
-        } else {
-            STEWARD_QUEUE
-        };
-        // Where it still answers prompts, its projects say this.
-        let drops_devices = self.drops_devices().filter(|_| !self.answers_prompts());
-        let detail = if self.drops_triggers() {
-            ["Saving removes its other triggers."]
-                .into_iter()
-                .chain(drops_devices)
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else if let Some(drops) = drops_devices {
-            drops.to_owned()
-        } else if self.runs_on_merges() {
-            "Counts only pull requests from your worktrees.".to_owned()
-        } else if self.is_external() {
-            match self.base {
-                Some((id, _)) => format!("Start it with `cagents bot trigger {id}`."),
-                None => "Start it with `cagents bot trigger ID`.".to_owned(),
-            }
-        } else {
-            String::new()
-        };
-        let kinds = KINDS[..offered].iter().map(|(_, name)| *name).collect();
-        let mut rows = vec![
-            select_row(
-                "Trigger",
-                detail,
-                kinds,
-                Some(self.trigger),
-                Action::Trigger,
-            )
-            .error(self.repeats_trigger().then_some(REPEATS_TRIGGER)),
-        ];
-        if self.stewards() {
-            rows.push(select_row(
-                "At once",
-                "",
-                (1..=MAX_AT_ONCE)
-                    .map(|count| count.to_string())
-                    .collect::<Vec<_>>(),
-                (1..=MAX_AT_ONCE).position(|count| count == self.at_once),
-                Action::AtOnce,
-            ));
-        } else if self.is_external() {
-            rows.push(typed_row(
-                "Trigger label",
-                "",
-                "Optional, e.g. deploy script",
-                &self.trigger_label,
-                Field::TriggerLabel,
-                TEXT_INPUT_WIDTH,
-            ));
-        } else if self.is_shell_command() {
-            rows.push(field(
-                "Trigger command",
-                "Each time it exits with 0, a run starts and is given its output.",
-                crate::ui_controls::field::text(
-                    "e.g. ./check-inbox --unread",
-                    &self.trigger_command,
-                )
-                .name("Trigger command")
-                .keeps_lines()
-                .on_input(|value| Action::Field(Field::TriggerCommand, value))
-                .width(Length::Fixed(TEXT_INPUT_WIDTH))
-                .into(),
-            ));
-            rows.extend(written_out(crate::hidden_text::reveal_command(
-                &self.trigger_command,
-            )));
-            rows.push(seconds_row(
-                "Check every",
-                "60",
-                &self.trigger_interval,
-                Field::TriggerInterval,
-            ));
-            rows.push(seconds_row(
-                "Stop it after",
-                "30",
-                &self.trigger_timeout,
-                Field::TriggerTimeout,
-            ));
-        } else if !self.answers_prompts() && !self.runs_on_merges() {
-            rows.extend(self.schedule_rows());
-        }
-        rows
-    }
-
     /// What having it on lets it do, as its page says that.
     fn allows(&self) -> Option<String> {
-        let own = match self.trigger {
-            PERMISSION_PROMPT => Some(When::PermissionPrompt { scope: self.scope }),
-            STEWARD_QUEUE => Some(When::StewardQueue {
-                scope: self.scope,
-                at_once: self.at_once,
-            }),
-            SHELL_COMMAND_TRIGGER => Some(When::ShellCommand {
-                command: String::new(),
-                interval_seconds: 0,
-                timeout_seconds: 0,
-            }),
-            _ => None,
-        };
+        // What a command says doesn't matter here, nor that it is still written.
+        let triggers: Vec<When> = self
+            .triggers
+            .iter()
+            .filter_map(|one| match one.typed.kind {
+                SHELL_COMMAND_TRIGGER => Some(When::ShellCommand {
+                    command: String::new(),
+                    interval_seconds: 0,
+                    timeout_seconds: 0,
+                }),
+                _ => one.typed.when(None).ok(),
+            })
+            .collect();
         let project = self
             .target
             .and_then(|index| self.targets.get(index))
             .map_or("its project", |target| target.project.as_str());
-        let prompt = if self.takes_items() {
+        let prompt = if self.stewards() {
             self.prompt.text()
         } else {
             String::new()
         };
         triggers::allows(
-            own.iter().chain(&self.extra_triggers),
+            triggers.iter(),
             project,
             self.precheck,
             &prompt,
             self.answered_on(),
         )
-    }
-
-    /// What else starts it, which this form keeps as it is.
-    fn other_triggers<'a>(&self, calendar: &Calendar) -> Option<Element<'a, Action>> {
-        let others: Vec<_> = self
-            .extra_triggers
-            .iter()
-            .map(|when| TriggerRow::new(when, calendar))
-            .collect();
-        (!others.is_empty())
-            .then(|| triggers_card("Other triggers", others, |_| Vec::new(), None, None))
-    }
-
-    /// When a schedule starts it.
-    fn schedule_rows(&self) -> Vec<Setting<'_, Action>> {
-        let mut rows = vec![select_row(
-            "Repeats",
-            "",
-            SCHEDULES.to_vec(),
-            Some(self.schedule),
-            Action::Schedule,
-        )];
-        if self.schedule == 3 {
-            rows.push(select_row(
-                "Day",
-                "",
-                WEEKDAYS.to_vec(),
-                Some(self.weekday),
-                Action::Weekday,
-            ));
-        }
-        let next = self.next_run();
-        rows.push(match self.schedule {
-            0 => typed_row(
-                "Minutes past the hour",
-                next,
-                "0",
-                &self.minute,
-                Field::Minute,
-                AMOUNT_INPUT_WIDTH,
-            ),
-            4 => typed_row(
-                "Cron",
-                next,
-                "0 9 * * 1-5",
-                &self.cron,
-                Field::Cron,
-                TEXT_INPUT_WIDTH,
-            ),
-            _ => typed_row(
-                "Time",
-                next,
-                "9:30",
-                &self.time,
-                Field::Time,
-                TIME_INPUT_WIDTH,
-            ),
-        });
-        rows.push(field("Timezone", "", self.timezone_picker()));
-        rows
     }
 }
 
@@ -380,7 +227,7 @@ impl Draft {
                     .view("", ""),
                 );
         }
-        if self.takes_items() {
+        if self.stewards() {
             section = section.push(self.placeholders());
         }
         section.into()
@@ -497,9 +344,7 @@ impl Draft {
 
 use crate::{
     launch_form::DEFAULT,
-    settings_widgets::{
-        AMOUNT_INPUT_WIDTH, Setting, TEXT_INPUT_WIDTH, amount, field, group, toggle,
-    },
+    settings_widgets::{Setting, TEXT_INPUT_WIDTH, amount, field, group, toggle},
 };
 
 /// The least room there is to write the instructions in, and the most they
@@ -509,9 +354,6 @@ const INSTRUCTIONS_MAX_HEIGHT: f32 = 360.0;
 
 /// Room for a bot's name.
 const NAME_WIDTH: f32 = 280.0;
-
-/// Room for a time of day, such as "9:30 a.m.".
-const TIME_INPUT_WIDTH: f32 = 96.0;
 
 /// Text to be read in full: it breaks anywhere rather than run past the edge.
 fn whole<'a>(text: String) -> Element<'a, Action> {
@@ -523,13 +365,13 @@ fn whole<'a>(text: String) -> Element<'a, Action> {
 
 /// What a field holds with its hidden characters written out, where it has
 /// any: the field itself can't show them.
-fn written_out<'a>(revealed: Option<String>) -> Option<Setting<'a, Action>> {
+pub(super) fn written_out<'a>(revealed: Option<String>) -> Option<Setting<'a, Action>> {
     revealed.map(|text| field("Hidden characters", crate::hidden_text::NOTE, whole(text)).stacked())
 }
 
 /// A choice among a few values, which stands as plain text at the end of its
 /// row until the pointer or the keyboard is on it.
-fn select_row<'a, S: AsRef<str> + Clone + 'static>(
+pub(super) fn select_row<'a, S: AsRef<str> + Clone + 'static>(
     label: &'static str,
     detail: impl Into<Cow<'a, str>>,
     options: Vec<S>,
@@ -648,40 +490,32 @@ impl Draft {
         column.into()
     }
 
-    /// Whose events start it and where it runs, then which of the project's
-    /// checkouts.
+    /// Which project it works in, and which of that project's checkouts.
     fn place_rows(&self) -> Vec<Setting<'_, Action>> {
-        let label = if self.watches() {
-            "Projects"
-        } else {
-            "Project"
-        };
-        let place = self.place();
-        let (names, places): (Vec<_>, Vec<_>) = self.places().into_iter().unzip();
-        let chosen = places.iter().position(|offered| Some(*offered) == place);
-        let effect = self.place_effect();
+        if !self.works_in_place() {
+            return Vec::new();
+        }
+        let (mut names, mut projects) = (vec!["None".to_owned()], vec![None]);
+        for (name, index) in self.project_names() {
+            names.push(name);
+            projects.push(Some(index));
+        }
+        let project = self.project();
+        // None is chosen while its project has to be chosen again.
+        let chosen = projects
+            .iter()
+            .position(|offered| *offered == project)
+            .filter(|_| project.is_some() || self.project_agnostic);
         let checkouts = self.project_targets();
-        // Which checkout is nothing to choose for an agent with no work there,
-        // unless the one it has is gone.
-        let chooses_checkout = matches!(place, Some(Place::Project(_)))
-            && checkouts.len() > 1
-            && (!self.only_answers_prompts()
-                || self.gone_checkout.is_some() && self.gone_checkout == self.target);
-        let drops_devices = self.drops_devices().filter(|_| self.answers_prompts());
+        let chooses_checkout = project.is_some() && checkouts.len() > 1;
+        let effect = self.place_effect();
         let mut rows = vec![select_row(
-            label,
-            if let Some(drops) = drops_devices {
-                drops
-            } else if chooses_checkout {
-                ""
-            } else {
-                effect
-            },
+            "Project",
+            if chooses_checkout { "" } else { effect },
             names,
             chosen,
-            move |choice| Action::Place(places[choice]),
+            move |choice| Action::Project(projects[choice]),
         )];
-        rows.extend(self.devices_setting());
         if chooses_checkout {
             let labels = checkouts
                 .iter()
@@ -704,17 +538,23 @@ impl Draft {
     /// What the choice of place doesn't say of it: that its runs change files
     /// the person may be working on.
     fn place_effect(&self) -> &'static str {
-        match self.place() {
-            None => "",
-            Some(_) if self.only_answers_prompts() => "",
-            Some(Place::Project(_)) if self.stewards() => {
+        if self.only_answers_prompts() {
+            ""
+        } else if self.stewards()
+            && self
+                .trigger_kinds()
+                .iter()
+                .all(|kind| *kind == STEWARD_QUEUE)
+        {
+            if self.project().is_some() {
                 "An item without a worktree is worked on in this checkout, uncommitted changes included."
-            }
-            Some(_) if self.stewards() => {
+            } else {
                 "An item without a worktree is worked on in its project’s main checkout, uncommitted changes included."
             }
-            Some(Place::OwnFolder) => "",
-            Some(_) => "Runs work in this checkout itself, uncommitted changes included.",
+        } else if self.project().is_some() {
+            "Runs work in this checkout itself, uncommitted changes included."
+        } else {
+            ""
         }
     }
 
@@ -769,7 +609,7 @@ impl Draft {
             choices.iter().position(|mode| *mode == self.permission),
             Action::Permission,
         ));
-        if !self.takes_items() {
+        if !self.stewards() {
             let times = self.reuse_times();
             rows.push(select_row(
                 match self.surface {
@@ -855,48 +695,5 @@ impl Draft {
         .providers(providers)
         .name("Account");
         field("Account", detail, select.into()).error(error)
-    }
-
-    /// The timezone is typed to search the system's zones; a match fills it.
-    fn timezone_picker(&self) -> Element<'_, Action> {
-        let mut column = widget::column::with_children(vec![
-            crate::ui_controls::field::search("City or region", &self.timezone)
-                .name("Timezone")
-                .on_input(|value| Action::Field(Field::Timezone, value))
-                .into(),
-        ])
-        .spacing(space::XS)
-        .width(TEXT_INPUT_WIDTH);
-        if let Some(matches) = &self.timezone_matches {
-            if matches.is_empty() && !self.timezone.trim().is_empty() {
-                column = column.push(crate::design::description(
-                    "No timezone matches this search.",
-                ));
-            }
-            for name in matches.iter().copied() {
-                column = column.push(
-                    widget::button::custom(crate::design::body(name))
-                        .class(crate::ui_controls::control_style(false, None))
-                        .width(Length::Fill)
-                        .on_press(Action::Field(Field::Timezone, name.to_owned())),
-                );
-            }
-        }
-        column.into()
-    }
-
-    /// When the schedule as entered runs next, or why it cannot run.
-    pub(super) fn next_run(&self) -> String {
-        let calendar = Calendar::now();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis() as u64);
-        self.schedule()
-            .and_then(|schedule| {
-                let compiled = crate::automations::schedule::Compiled::new(&schedule)?;
-                let next = compiled.next_after(now)?;
-                Ok(moment(&calendar, next.due_ms))
-            })
-            .map_or_else(|error| error, |next| format!("Next run: {next}"))
     }
 }

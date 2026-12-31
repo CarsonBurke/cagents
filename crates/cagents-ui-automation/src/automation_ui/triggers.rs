@@ -88,13 +88,15 @@ impl TriggerRow {
     }
 
     /// Its row, for a page that keeps what it says.
-    pub(super) fn kept<Message: Clone + 'static>(&self) -> Setting<'_, Message> {
+    pub(super) fn kept<Message: Clone + 'static>(
+        &self,
+        whole: Whole<Message>,
+    ) -> Setting<'_, Message> {
         row(
             self.kind,
-            self.apart.as_str().into(),
-            self.command.as_deref().map(Cow::Borrowed),
+            Vec::from_iter(apart(self.apart.as_str().into())),
+            Below::command(self.command.as_deref().map(Cow::Borrowed), whole),
             self.notes.as_str().into(),
-            Vec::new(),
         )
     }
 
@@ -102,13 +104,16 @@ impl TriggerRow {
     fn with<'a, Message: Clone + 'static>(
         self,
         controls: Vec<Element<'a, Message>>,
+        whole: Whole<Message>,
     ) -> Setting<'a, Message> {
         row(
             self.kind,
-            self.apart.into(),
-            self.command.map(Cow::Owned),
+            apart(self.apart.into())
+                .into_iter()
+                .chain(controls)
+                .collect(),
+            Below::command(self.command.map(Cow::Owned), whole),
             self.notes.into(),
-            controls,
         )
     }
 }
@@ -122,18 +127,20 @@ pub(super) fn trigger_rows(definition: &Definition, calendar: &Calendar) -> Vec<
 }
 
 /// `triggers` on a card under `title`, each ending in what `controls` gives for
-/// its place, over a row of `last`. `removed` is a row in the place one had.
+/// its place, over a row of `last`. `whole` says of its command whether all of
+/// it shows. `removed` is a row in the place one had.
 pub(super) fn triggers_card<'a, Message: Clone + 'static>(
     title: &'static str,
     triggers: Vec<TriggerRow>,
     mut controls: impl FnMut(usize) -> Vec<Element<'a, Message>>,
+    whole: impl Fn(usize) -> Whole<Message>,
     removed: Option<(usize, Setting<'a, Message>)>,
     last: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let mut rows: Vec<_> = triggers
         .into_iter()
         .enumerate()
-        .map(|(index, trigger)| trigger.with(controls(index)))
+        .map(|(index, trigger)| trigger.with(controls(index), whole(index)))
         .collect();
     if let Some((at, removed)) = removed {
         rows.insert(at.min(rows.len()), removed);
@@ -162,44 +169,147 @@ pub(super) fn removed_row<'a, Message: Clone + 'static>(
     field(name, "", line.into()).label_in_control().stacked()
 }
 
-fn row<'a, Message: Clone + 'static>(
-    kind: usize,
-    apart: Cow<'a, str>,
-    command: Option<Cow<'a, str>>,
-    notes: Cow<'a, str>,
-    controls: Vec<Element<'a, Message>>,
-) -> Setting<'a, Message> {
-    let (icon, name) = KINDS[kind];
-    let muted = |text| {
-        crate::design::body(text)
+/// What a trigger's row has beneath its line.
+pub(super) enum Below<'a, Message> {
+    Nothing,
+    /// The command it runs.
+    Command(Cow<'a, str>, Whole<Message>),
+    /// What there is to fill in for it.
+    Fields(Vec<Setting<'a, Message>>),
+}
+
+impl<'a, Message> Below<'a, Message> {
+    fn command(command: Option<Cow<'a, str>>, whole: Whole<Message>) -> Self {
+        command.map_or(Self::Nothing, |command| Self::Command(command, whole))
+    }
+}
+
+/// Whether all of a long command shows, and what a press on the rest does.
+pub(super) struct Whole<Message> {
+    pub(super) open: bool,
+    pub(super) toggle: Message,
+}
+
+/// The most of a command that shows until the person wants the rest, so that a
+/// script doesn't push away what is beneath it.
+const FIRST_LINES: usize = 3;
+const FIRST_CHARACTERS: usize = 400;
+
+/// The first lines of a `command` too long to show whole, and how much more
+/// there is.
+fn cut(command: &str) -> Option<(Vec<&str>, String)> {
+    let command = command.trim_end();
+    let more = command.lines().count().saturating_sub(FIRST_LINES);
+    let says = match more {
+        0 if command.chars().count() <= FIRST_CHARACTERS => return None,
+        0 => "Show all".to_owned(),
+        1 => "1 more line".to_owned(),
+        more => format!("{more} more lines"),
+    };
+    Some((command.lines().take(FIRST_LINES).collect(), says))
+}
+
+/// A `command` as it runs, in the font that tells each character from the
+/// others. Of a long one only the first lines show, each cut at the edge, until
+/// `whole` is open.
+pub(super) fn command_text<'a, Message: Clone + 'static>(
+    command: Cow<'a, str>,
+    whole: Whole<Message>,
+) -> Element<'a, Message> {
+    let mono = cosmic::iced::Font::MONOSPACE;
+    let Some((first, more)) = cut(&command) else {
+        return all_of(command);
+    };
+    let first: Vec<Element<'a, Message>> = first
+        .into_iter()
+        .map(|line| {
+            // An empty line is as tall as any.
+            let line = if line.is_empty() { " " } else { line };
+            crate::ui_controls::fade_text(line.replace('\t', "    "))
+                .font(mono)
+                .width(Length::Fill)
+                .into()
+        })
+        .collect();
+    let shown = if whole.open {
+        all_of(command)
+    } else {
+        widget::column::with_children(first)
+            .width(Length::Fill)
+            .into()
+    };
+    let rest = crate::ui_controls::button::disclosure(more, "Show less", whole.open)
+        .outdent()
+        .on_press(whole.toggle);
+    widget::column::with_children(vec![shown, rest.into()])
+        .spacing(space::XS)
+        .width(Length::Fill)
+        .into()
+}
+
+/// All of `command`. It can go on without a place to break, and nothing of it
+/// may run past the edge.
+fn all_of<'a, Message: 'static>(command: Cow<'a, str>) -> Element<'a, Message> {
+    crate::design::body(command)
+        .wrapping(Wrapping::WordOrGlyph)
+        .font(cosmic::iced::Font::MONOSPACE)
+        .width(Length::Fill)
+        .into()
+}
+
+/// What tells a trigger from another of its kind, at the end of its line.
+fn apart<'a, Message: Clone + 'static>(says: Cow<'a, str>) -> Option<Element<'a, Message>> {
+    (!says.is_empty()).then(|| {
+        crate::design::body(says)
             .wrapping(Wrapping::WordOrGlyph)
             .class(cosmic::theme::Text::Custom(crate::design::muted_text))
-    };
+            .into()
+    })
+}
+
+/// The row of a trigger of `kind`, whose line ends in `end`.
+pub(super) fn row<'a, Message: Clone + 'static>(
+    kind: usize,
+    end: Vec<Element<'a, Message>>,
+    below: Below<'a, Message>,
+    notes: Cow<'a, str>,
+) -> Setting<'a, Message> {
+    let (icon, name) = KINDS[kind];
     let named = leading(
         Some(passive_icon(icon, crate::design::LEADING_ICON_SIZE)),
         crate::design::heading(name).width(Length::Fill),
     );
-    let apart = (!apart.is_empty()).then(|| muted(apart).into());
-    let mut lines = widget::column::with_capacity(3)
+    let mut lines = widget::column::with_capacity(4)
         .spacing(crate::design::rhythm::LABEL_TO_DESCRIPTION)
         .width(Length::Fill)
         .push(
-            labeled_controls(named, apart.into_iter().chain(controls))
+            labeled_controls(named, end)
                 .min_label(NAME_MIN_WIDTH)
                 .label_gap(space::S)
                 .spacing(space::XS),
         );
-    if let Some(command) = command {
-        // It can go on without a place to break, and nothing of it may run past
-        // the edge.
-        let command = crate::design::body(command)
-            .wrapping(Wrapping::WordOrGlyph)
-            .font(cosmic::iced::Font::MONOSPACE)
-            .width(Length::Fill);
-        lines = lines.push(on_label_column(command));
-    }
+    let fields = match below {
+        Below::Nothing => None,
+        Below::Command(command, whole) => {
+            lines = lines.push(on_label_column(command_text(command, whole)));
+            None
+        }
+        Below::Fields(fields) => Some(fields),
+    };
     if !notes.is_empty() {
         lines = lines.push(on_label_column(crate::design::description(notes)));
+    }
+    if let Some(fields) = fields {
+        let fields = fields.into_iter().map(Setting::shown).collect::<Vec<_>>();
+        let fields = widget::column::with_children(fields)
+            .spacing(space::S)
+            .width(Length::Fill);
+        lines = lines.push(on_label_column(widget::container(fields).padding([
+            space::S,
+            0.0,
+            0.0,
+            0.0,
+        ])));
     }
     // As tall as its lines, which a narrow pane has more of.
     field(name, "", lines.into()).label_in_control().stacked()
@@ -372,6 +482,21 @@ mod tests {
 
     fn apart(when: &When) -> String {
         TriggerRow::new(when, &Calendar::now()).apart
+    }
+
+    #[test]
+    fn a_long_command_starts_with_three_lines() {
+        assert_eq!(cut("./check-inbox --unread"), None);
+        assert_eq!(cut("set -e\ncd inbox\n./check\n"), None);
+        let script = |lines| "echo hi\n".repeat(lines);
+        let says = |command: &str| {
+            let (first, says) = cut(command).unwrap();
+            (first.len(), says)
+        };
+        assert_eq!(says(&script(4)), (3, "1 more line".into()));
+        assert_eq!(says(&script(70)), (3, "67 more lines".into()));
+        // One of few lines can fill a page as well.
+        assert_eq!(says(&"x".repeat(500)), (1, "Show all".into()));
     }
 
     /// The form's list has them in the same order.

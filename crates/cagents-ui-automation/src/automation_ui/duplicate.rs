@@ -26,7 +26,6 @@ impl Draft {
         if draft.account == DraftAccount::Gone {
             draft.unlisted_account = copy.agent.account.clone();
         }
-        draft.refresh_timezone_matches();
         draft.baseline = Some(draft.values());
         draft
     }
@@ -143,14 +142,11 @@ mod tests {
             state.update(Action::Duplicate);
             let _ = state.view();
             let draft = state.draft.as_ref().unwrap();
-            assert!(draft.place().is_none());
-            assert!(matches!(
-                draft.places().as_slice(),
-                [(name, Place::OwnFolder)] if name == "Every project"
-            ));
+            assert!(draft.project().is_none() && !draft.project_agnostic);
             assert!(state.update(Action::Save).is_none(), "one has to be chosen");
-            state.update(Action::Place(Place::OwnFolder));
-            assert!(state.draft.as_ref().unwrap().place() == Some(Place::OwnFolder));
+            state.update(Action::Project(None));
+            state.update(Action::Save);
+            assert!(state.error.is_none(), "{:?}", state.error);
         }
     }
 

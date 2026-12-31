@@ -44,7 +44,7 @@ mod run_page;
 mod run_result;
 mod run_work;
 mod shown;
-mod trigger_form;
+mod trigger_drafts;
 mod triggers;
 mod unsent;
 use bot_action::CHANGED_MEANWHILE;
@@ -68,8 +68,8 @@ pub use formatting::{
 use rows::{Derived, Tracked};
 pub use run_work::{NamedIssue, RunWork, WorkItem};
 pub use shown::{Returning, Shown};
-pub use trigger_form::TriggerEdit;
-use trigger_form::TriggerForm;
+pub use trigger_drafts::TriggerEdit;
+use trigger_drafts::{TriggerDraft, Typed, add_trigger_id, add_trigger_menu_id};
 pub use triggers::Glance;
 use triggers::{KINDS, TriggerRow, removed_row, trigger_rows, triggers_card};
 
@@ -105,6 +105,8 @@ const SCHEDULES: [&str; 5] = [
     "Every week",
     "Custom (cron)",
 ];
+/// The editor's index of a run started by a schedule.
+const SCHEDULE: usize = 0;
 /// The editor's index of a run started by a permission prompt.
 const PERMISSION_PROMPT: usize = 1;
 /// The editor's index of a run started by a worktree's pull request merging.
@@ -116,22 +118,8 @@ const SHELL_COMMAND_TRIGGER: usize = 4;
 /// The editor's index of a run started by an item of the steward queue: the
 /// last one, which only a daemon that has the queue is offered.
 const STEWARD_QUEUE: usize = 5;
-/// Why a trigger that starts a bot already can't be chosen for it again.
-const REPEATS_TRIGGER: &str = "It already has this trigger. Choose another.";
-/// Whose events start an automation's runs and where those work, as the one
-/// choice the editor makes of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Place {
-    /// Every project's events, or no project where nothing is watched: runs
-    /// work in a folder of the automation's own.
-    OwnFolder,
-    /// Every project's events, with runs in the project's checkout it was
-    /// saved with: how built-ins are added, and automations were before they
-    /// could have a folder of their own.
-    KeptCheckout,
-    /// One project, by the first target listed for it.
-    Project(usize),
-}
+/// Why a trigger that starts a bot already can't be given to it again.
+const REPEATS_TRIGGER: &str = "It already has this trigger. Change or remove one of them";
 /// The reuse times the editor offers, in minutes; `None` keeps the agent for
 /// as long as it stays open. A saved time not among them is offered too.
 const REUSE_TIMES: [Option<u32>; 7] = [
@@ -192,17 +180,7 @@ use crate::launch_form::{ModelSelection, PROVIDERS as AUTOMATION_PROVIDERS};
 pub enum Field {
     Name,
     Model,
-    Timezone,
-    /// The time of day a daily, weekday or weekly schedule runs at.
-    Time,
-    /// The minute of each hour an hourly schedule runs at.
-    Minute,
-    Cron,
     Timeout,
-    TriggerLabel,
-    TriggerCommand,
-    TriggerInterval,
-    TriggerTimeout,
 }
 
 #[derive(Debug, Clone)]
@@ -283,9 +261,9 @@ pub enum Action {
     Agent(usize, DraftAccount),
     Model(ModelChoice),
     Effort(Option<String>),
-    /// Chooses whose events start it and where it runs, from
-    /// [`Draft::places`].
-    Place(Place),
+    /// Chooses the project it works in, by the first target listed for it, or
+    /// none.
+    Project(Option<usize>),
     /// Chooses which of the project's checkouts it runs in.
     Target(usize),
     /// Chooses what its agent may do, from [`Draft::permission_choices`].
@@ -293,19 +271,22 @@ pub enum Action {
     /// Writes one of [`crate::candidates::steward::PLACEHOLDERS`] at the
     /// prompt's cursor.
     Placeholder(usize),
-    /// Chooses what starts its runs, from [`KINDS`].
-    Trigger(usize),
-    /// Chooses how many items of the steward queue it works on at once: one
-    /// more than this.
-    AtOnce(usize),
-    Schedule(usize),
-    Weekday(usize),
+    /// Opens or closes the menu of triggers that the open automation, or the
+    /// one in the form, can be given.
+    TriggerMenu(bool),
+    /// Gives it one of these [`KINDS`], which is written in its form.
+    AddTrigger(usize),
+    /// Changes one of its triggers there.
+    EditTrigger(TriggerId, TriggerEdit),
     /// Chooses how long one chat serves its runs: only the run it was made
     /// for, or, one further on, one of [`Draft::reuse_times`].
     Keep(usize),
     Precheck(bool),
     /// Shows all of the selected automation's instructions, or only their start.
     ToggleInstructions,
+    /// Shows all of a long command of the selected automation, or only its
+    /// start: that of the trigger, or the one that runs first.
+    ToggleCommand(Option<TriggerId>),
     /// Shows or hides the prompt the open run's agent was sent.
     ToggleRunPrompt,
     /// Has its runs follow this saved command, or the instructions written
@@ -321,16 +302,6 @@ pub enum Action {
     Enable(Seen),
     /// Pauses the automation its button was drawn for.
     Pause(Uuid),
-    /// Opens the form that gives the open automation another trigger.
-    OpenTriggerForm,
-    /// Writes in it.
-    TriggerForm(TriggerEdit),
-    CloseTriggerForm,
-    /// Gives the open automation the trigger written there, as it read when the
-    /// button was drawn.
-    AddTrigger {
-        revision: u64,
-    },
     /// Takes a trigger from the automation, as it read when the button was
     /// drawn.
     RemoveTrigger {
@@ -420,9 +391,9 @@ impl Action {
                 | Self::Precheck(..)
                 | Self::Keep(_)
                 | Self::Agent(..)
-                | Self::Place(_)
-                | Self::AtOnce(_)
-                | Self::Trigger(_)
+                | Self::Project(_)
+                | Self::AddTrigger(_)
+                | Self::EditTrigger(..)
         )
     }
     pub fn background(&self) -> bool {
@@ -638,7 +609,7 @@ enum Pending {
     /// Has the daemon look at the folder of the open automation, which is on
     /// and is to stay on with other triggers.
     CheckTriggers(TriggerChange),
-    /// Saves the open automation with another trigger, or one fewer.
+    /// Saves the open automation with one trigger fewer, or that one again.
     EditTriggers(TriggerChange),
     /// Has the daemon look at the folder of the automation being edited, which
     /// saving it to be on would agree to.
@@ -724,13 +695,6 @@ impl Pending {
         ) || self.folder_press().is_some()
     }
 
-    fn adds_trigger(self) -> bool {
-        matches!(
-            self,
-            Self::CheckTriggers(TriggerChange::Add) | Self::EditTriggers(TriggerChange::Add)
-        )
-    }
-
     /// The confirmed folder it is part of saving.
     fn folder_press(self) -> Option<FolderPress> {
         match self {
@@ -777,7 +741,6 @@ impl Pending {
 /// What the person changed about the triggers on a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TriggerChange {
-    Add,
     Remove { trigger: TriggerId },
     Restore,
 }
@@ -874,27 +837,14 @@ struct DraftValues {
     model: String,
     effort: Option<String>,
     permission: String,
-    timezone: String,
-    time: String,
-    minute: String,
-    cron: String,
+    triggers: Vec<Typed>,
     timeout: String,
-    trigger_label: String,
-    trigger_command: String,
-    trigger_interval: String,
-    trigger_timeout: String,
     provider: usize,
     account: DraftAccount,
     account_chosen: bool,
     target: Option<usize>,
     own_folder: bool,
     pinned: bool,
-    trigger: usize,
-    /// Only while something is watched.
-    scope: Option<PromptScope>,
-    at_once: u32,
-    schedule: usize,
-    weekday: usize,
     reuse: bool,
     reuse_minutes: Option<u32>,
     precheck: bool,
@@ -945,22 +895,7 @@ pub struct Draft {
     /// The model and reasoning effort, for the chosen provider.
     launch: ModelSelection,
     permission: String,
-    timezone: String,
-    /// The saved automation's timezone exactly as stored. The daemon treats
-    /// any change in its spelling as a material edit, so the same zone typed
-    /// in another case saves this string unchanged.
-    loaded_timezone: Option<String>,
-    /// Zones suggested for the typed timezone, or `None` once it resolves;
-    /// recomputed when the timezone changes rather than on every redraw.
-    timezone_matches: Option<Vec<&'static str>>,
-    time: String,
-    minute: String,
-    cron: String,
     timeout: String,
-    trigger_label: String,
-    trigger_command: String,
-    trigger_interval: String,
-    trigger_timeout: String,
     provider: usize,
     account: DraftAccount,
     /// The one meant by [`DraftAccount::Gone`] where it isn't the saved one:
@@ -969,37 +904,23 @@ pub struct Draft {
     /// Whether that was picked for it here or before, rather than only saved
     /// with it; see [`Definition::account_chosen`].
     account_chosen: bool,
-    /// Where it ran when its trigger was last changed from one that watches
-    /// projects, so that changing it back keeps what it watched.
-    left_watching: Option<Option<Place>>,
     /// The checkout of the project chosen, which stays while none is; see
     /// [`Draft::working_target`].
     target: Option<usize>,
-    /// Whether it has no project, unless it watches something: then `scope`
-    /// says.
+    /// Whether it has no project, and works in a folder of its own.
     project_agnostic: bool,
-    /// The checkout it was saved with where every project's events start it.
+    /// The checkout it was saved with where it only answers every project's
+    /// prompts, which is where that has it run.
     kept_checkout: Option<usize>,
-    /// Whether its runs work there while every project's events start it.
-    in_kept_checkout: bool,
     /// The checkout it was saved with, where that is no longer listed.
     gone_checkout: Option<usize>,
     pinned: bool,
-    extra_triggers: Vec<When>,
-    /// Which trigger is which, the first one's and then the others', as saved.
-    trigger_ids: Vec<TriggerId>,
+    /// What starts its runs.
+    triggers: Vec<TriggerDraft>,
+    /// The highest ID that any of them has or had.
     last_trigger_id: TriggerId,
-    /// What starts its runs: an index into [`KINDS`].
-    trigger: usize,
-    /// The same as it was read, which may be one of its others too.
-    loaded_trigger: usize,
-    /// Where the event that starts it may happen, when one does: whose
-    /// prompts it answers, whose merges start it, or whose items it takes.
-    scope: PromptScope,
-    /// How many items of the steward queue it works on at once.
-    at_once: u32,
-    schedule: usize,
-    weekday: usize,
+    /// Whether it shows a built-in's default in place of what was saved.
+    restores: bool,
     reuse: bool,
     /// How long its agent stays for the next run, when it reuses one.
     reuse_minutes: Option<u32>,
@@ -1054,39 +975,20 @@ impl Draft {
             name: String::new(),
             launch: ModelSelection::default(),
             permission: String::new(),
-            timezone: crate::automations::schedule::system_timezone()
-                .unwrap_or_else(|| "UTC".into()),
-            loaded_timezone: None,
-            timezone_matches: None,
-            time: clock_time(9, 0),
-            minute: "0".into(),
-            cron: "0 9 * * 1-5".into(),
             timeout: "30".into(),
-            trigger_label: String::new(),
-            trigger_command: String::new(),
-            trigger_interval: "60".into(),
-            trigger_timeout: "30".into(),
             provider: 0,
             account: DraftAccount::Auto,
             unlisted_account: None,
             account_chosen: false,
-            left_watching: None,
             target: (!targets.is_empty()).then_some(0),
             project_agnostic: targets.is_empty(),
             kept_checkout: None,
-            in_kept_checkout: false,
             gone_checkout: None,
             pinned: false,
-            extra_triggers: Vec::new(),
-            trigger_ids: Vec::new(),
-            last_trigger_id: 0,
-            trigger: 0,
-            loaded_trigger: 0,
-            scope: PromptScope::default(),
-            at_once: 1,
+            triggers: vec![TriggerDraft::new(1, Typed::new(SCHEDULE))],
+            last_trigger_id: 1,
+            restores: false,
             builtin: None,
-            schedule: 1,
-            weekday: 0,
             reuse: false,
             reuse_minutes: None,
             precheck: false,
@@ -1108,7 +1010,6 @@ impl Draft {
             value.blocked = automation.blocked.is_some();
             value.fill(&automation.definition);
         }
-        value.refresh_timezone_matches();
         value.baseline = Some(value.values());
         value
     }
@@ -1134,9 +1035,7 @@ impl Draft {
         self.account_chosen = definition.account_chosen;
         self.project_agnostic = definition.bot.project_agnostic;
         self.pinned = definition.bot.pinned;
-        self.extra_triggers = definition.bot.extra_triggers.clone();
-        self.trigger_ids = definition.bot.trigger_ids.clone();
-        self.last_trigger_id = definition.bot.last_trigger_id;
+        self.fill_triggers(definition);
         self.target = self
             .targets
             .iter()
@@ -1209,9 +1108,7 @@ impl Draft {
                 may_leave,
             });
         }
-        self.in_kept_checkout = definition.when.scope() == Some(PromptScope::Everywhere)
-            && !definition.bot.project_agnostic;
-        self.kept_checkout = self.target.filter(|_| self.in_kept_checkout);
+        self.keep_checkout();
         self.reuse = definition.session_mode == SessionMode::Reuse;
         self.reuse_minutes = definition.reuse_minutes;
         self.prompt = text_editor::Content::with_text(&definition.prompt);
@@ -1235,72 +1132,6 @@ impl Draft {
         if let Some(precheck) = &definition.precheck {
             self.shell = text_editor::Content::with_text(&precheck.command);
             self.timeout = precheck.timeout_seconds.to_string();
-        }
-        self.loaded_trigger = triggers::kind(&definition.when);
-        let schedule = match &definition.when {
-            When::Schedule(schedule) => schedule,
-            When::PermissionPrompt { scope } => {
-                self.trigger = PERMISSION_PROMPT;
-                self.scope = *scope;
-                return;
-            }
-            When::PullRequestMerged { scope } => {
-                self.trigger = PULL_REQUEST_MERGED;
-                self.scope = *scope;
-                return;
-            }
-            When::External { label } => {
-                self.trigger = EXTERNAL_TRIGGER;
-                self.trigger_label = label.clone().unwrap_or_default();
-                return;
-            }
-            When::ShellCommand {
-                command,
-                interval_seconds,
-                timeout_seconds,
-            } => {
-                self.trigger = SHELL_COMMAND_TRIGGER;
-                self.trigger_command = command.clone();
-                self.trigger_interval = interval_seconds.to_string();
-                self.trigger_timeout = timeout_seconds.to_string();
-                return;
-            }
-            When::StewardQueue { scope, at_once } => {
-                self.trigger = STEWARD_QUEUE;
-                self.scope = *scope;
-                self.at_once = *at_once;
-                return;
-            }
-        };
-        self.trigger = 0;
-        self.timezone = schedule.timezone.clone();
-        self.loaded_timezone = Some(schedule.timezone.clone());
-        match &schedule.pattern {
-            SchedulePattern::Hourly { minute } => {
-                self.schedule = 0;
-                self.minute = minute.to_string();
-            }
-            SchedulePattern::Daily { hour, minute } => {
-                self.schedule = 1;
-                self.time = clock_time(*hour, *minute);
-            }
-            SchedulePattern::Weekdays { hour, minute } => {
-                self.schedule = 2;
-                self.time = clock_time(*hour, *minute);
-            }
-            SchedulePattern::Weekly {
-                weekday,
-                hour,
-                minute,
-            } => {
-                self.schedule = 3;
-                self.weekday = usize::from(*weekday).saturating_sub(1);
-                self.time = clock_time(*hour, *minute);
-            }
-            SchedulePattern::Cron { expression } => {
-                self.schedule = 4;
-                self.cron = expression.clone();
-            }
         }
     }
 
@@ -1335,26 +1166,14 @@ impl Draft {
             model: self.launch.model.clone(),
             effort: self.launch.effort.clone(),
             permission: self.permission.clone(),
-            timezone: self.timezone.clone(),
-            time: self.time.clone(),
-            minute: self.minute.clone(),
-            cron: self.cron.clone(),
+            triggers: self.triggers.iter().map(|one| one.typed.clone()).collect(),
             timeout: self.timeout.clone(),
-            trigger_label: self.trigger_label.clone(),
-            trigger_command: self.trigger_command.clone(),
-            trigger_interval: self.trigger_interval.clone(),
-            trigger_timeout: self.trigger_timeout.clone(),
             provider: self.provider,
             account: self.account,
             account_chosen: self.account_chosen,
             target: self.working_target(),
-            own_folder: self.has_own_folder(),
+            own_folder: self.project_agnostic,
             pinned: self.pinned,
-            trigger: self.trigger,
-            scope: self.watches().then_some(self.scope),
-            at_once: self.at_once,
-            schedule: self.schedule,
-            weekday: self.weekday,
             reuse: self.reuse,
             // One left from another choice is not saved without it.
             reuse_minutes: self.reuse_minutes.filter(|_| self.reuse),
@@ -1402,146 +1221,73 @@ impl Draft {
             .collect()
     }
 
-    /// Whether events of projects start it, so that whose do is to be chosen.
-    fn watches(&self) -> bool {
-        self.answers_prompts() || self.runs_on_merges() || self.stewards()
-    }
-
-    fn watches_every_project(&self) -> bool {
-        self.watches() && self.scope == PromptScope::Everywhere
-    }
-
-    /// Whether its runs work in a folder of the automation's own, rather than
-    /// in a project.
-    fn has_own_folder(&self) -> bool {
-        if self.watches() {
-            self.watches_every_project() && !self.in_kept_checkout
-        } else {
-            self.project_agnostic
+    /// The project it works in, by the first target listed for it: none in a
+    /// folder of its own, or while one has to be chosen again.
+    fn project(&self) -> Option<usize> {
+        if self.project_agnostic {
+            return None;
         }
+        self.project_targets().first().copied()
+    }
+
+    /// What each of [`Self::projects`] is called.
+    fn project_names(&self) -> Vec<(String, usize)> {
+        let projects = self.projects();
+        let name = |index: usize| {
+            let choice = &self.targets[index];
+            let same = projects
+                .iter()
+                .filter(|other| self.targets[**other].project == choice.project)
+                .count();
+            if same > 1 {
+                let main = crate::workspace_model::primary_checkout(&choice.target.repository);
+                format!(
+                    "{} ({})",
+                    choice.project,
+                    crate::ui_controls::display_path(main)
+                )
+            } else {
+                choice.project.clone()
+            }
+        };
+        projects
+            .iter()
+            .map(|index| (name(*index), *index))
+            .collect()
+    }
+
+    /// Has it work in one of [`Self::projects`], or in a folder of its own. The
+    /// project it is already in keeps the worktree chosen.
+    fn choose_project(&mut self, project: Option<usize>) {
+        self.project_agnostic = project.is_none();
+        if let Some(index) = project
+            && !self.project_targets().contains(&index)
+        {
+            self.target = Some(index);
+        }
+    }
+
+    /// Notes the checkout that only answering every project's prompts leaves it.
+    fn keep_checkout(&mut self) {
+        let every = |one: &TriggerDraft| one.typed.scope == PromptScope::Everywhere;
+        let keeps = !self.project_agnostic
+            && self.only_answers_prompts()
+            && self.triggers.iter().all(every);
+        self.kept_checkout = self.target.filter(|_| keeps);
+    }
+
+    /// Whether where it runs is a choice to make. An agent that only answers
+    /// prompts has no work there, so it is one only while it can't start there.
+    fn works_in_place(&self) -> bool {
+        let listed = self.target.is_some() && self.target != self.gone_checkout;
+        !self.only_answers_prompts() || !self.project_agnostic && !listed
     }
 
     /// The target its runs work in; none in a folder of its own, or while no
     /// project is chosen.
     fn working_target(&self) -> Option<usize> {
-        if self.has_own_folder() {
-            None
-        } else if self.watches_every_project() {
-            self.kept_checkout
-        } else {
-            self.target
-        }
-        .filter(|index| *index < self.targets.len())
-    }
-
-    /// The places the editor offers, with what each is called.
-    fn places(&self) -> Vec<(String, Place)> {
-        let own = if self.watches() {
-            "Every project"
-        } else {
-            "None"
-        };
-        let mut places = Vec::new();
-        match self.kept_checkout.filter(|_| self.watches()) {
-            // Its agent has no work there, so where it runs is no choice to make
-            // while it can start there.
-            Some(kept) if self.only_answers_prompts() && self.gone_checkout != Some(kept) => {
-                places.push((own.to_owned(), Place::KeptCheckout));
-            }
-            kept => {
-                places.push((own.to_owned(), Place::OwnFolder));
-                if let Some(kept) = kept {
-                    let kept = &self.targets[kept];
-                    let main = crate::workspace_model::primary_checkout(&kept.target.repository);
-                    places.push((
-                        if kept.target.directory == main {
-                            format!("{own}, working in {}", kept.project)
-                        } else {
-                            format!("{own}, working in {}, {}", kept.project, kept.label)
-                        },
-                        Place::KeptCheckout,
-                    ));
-                }
-            }
-        }
-        let projects = self.projects();
-        places.extend(projects.iter().map(|index| {
-            let choice = &self.targets[*index];
-            let same = projects
-                .iter()
-                .filter(|other| self.targets[**other].project == choice.project)
-                .count();
-            let name = if same > 1 {
-                format!(
-                    "{} ({})",
-                    choice.project,
-                    crate::ui_controls::display_path(crate::workspace_model::primary_checkout(
-                        &choice.target.repository
-                    ))
-                )
-            } else {
-                choice.project.clone()
-            };
-            (name, Place::Project(*index))
-        }));
-        places
-    }
-
-    /// The one of [`Self::places`] it has; none while its project has to be
-    /// chosen again.
-    fn place(&self) -> Option<Place> {
-        if self.has_own_folder() {
-            Some(Place::OwnFolder)
-        } else if self.watches_every_project() {
-            self.working_target().map(|_| Place::KeptCheckout)
-        } else {
-            self.project_targets().first().copied().map(Place::Project)
-        }
-    }
-
-    /// Starts it another way, in the project it has.
-    fn choose_trigger(&mut self, index: usize) {
-        let (watched, place) = (self.watches(), self.place());
-        self.trigger = index;
-        if watched == self.watches() {
-            return;
-        }
-        if watched {
-            if self.scope == PromptScope::Project {
-                self.project_agnostic = false;
-            }
-            self.left_watching = Some(self.place());
-        } else if self.left_watching.take() != Some(place) {
-            self.scope = if self.project_agnostic {
-                PromptScope::Everywhere
-            } else {
-                PromptScope::Project
-            };
-        }
-    }
-
-    fn choose_place(&mut self, place: Place) {
-        let watches = self.watches();
-        match place {
-            Place::OwnFolder | Place::KeptCheckout if watches => {
-                self.scope = PromptScope::Everywhere;
-                self.in_kept_checkout = place == Place::KeptCheckout;
-            }
-            Place::OwnFolder => self.project_agnostic = true,
-            // Offered only where something is watched.
-            Place::KeptCheckout => {}
-            Place::Project(index) => {
-                // The project it is already in keeps the worktree chosen.
-                if !self.project_targets().contains(&index) {
-                    self.target = Some(index);
-                }
-                if watches {
-                    self.scope = PromptScope::Project;
-                } else {
-                    self.project_agnostic = false;
-                }
-            }
-        }
+        self.target
+            .filter(|index| !self.project_agnostic && *index < self.targets.len())
     }
 
     /// Whether it is to be on once saved: the person asked for that, or it is
@@ -1635,86 +1381,34 @@ impl Draft {
         )
     }
 
-    /// Whether a permission prompt starts its runs, rather than a schedule.
-    fn answers_prompts(&self) -> bool {
-        self.trigger == PERMISSION_PROMPT
-    }
-
-    /// Whether the app event chosen to start it does so already, which would
-    /// answer or work on the same twice.
-    fn repeats_trigger(&self) -> bool {
-        self.watches()
-            && self.trigger != self.loaded_trigger
-            && self
-                .extra_triggers
-                .iter()
-                .any(|when| triggers::kind(when) == self.trigger)
-    }
-
-    /// Whether saving would remove triggers that it has, as restoring a
-    /// built-in's default does.
-    fn drops_triggers(&self) -> bool {
-        self.extra_triggers.is_empty()
-            && self
-                .saved
-                .as_ref()
-                .is_some_and(|saved| !saved.bot.extra_triggers.is_empty())
-    }
-
     /// Whether a permission prompt starts any of its runs.
-    fn answers_any_prompts(&self) -> bool {
-        self.answers_prompts() || self.extra_triggers.iter().any(When::answers_prompts)
+    fn answers_prompts(&self) -> bool {
+        self.starts_on(PERMISSION_PROMPT)
     }
 
     /// Whether nothing but permission prompts starts it, so that its agent has
     /// no work where it runs.
     fn only_answers_prompts(&self) -> bool {
-        self.answers_prompts() && self.extra_triggers.iter().all(When::answers_prompts)
-    }
-
-    /// Whether the steward queue starts any of its runs.
-    fn takes_items(&self) -> bool {
-        self.stewards() || self.extra_triggers.iter().any(When::stewards)
+        let answers = |one: &TriggerDraft| one.typed.kind == PERMISSION_PROMPT;
+        !self.triggers.is_empty() && self.triggers.iter().all(answers)
     }
 
     /// What becomes of its runs while one waits for an answer.
     fn while_asking(&self) -> &'static str {
-        Meanwhile::said(self.trigger_kinds().map(Meanwhile::of))
+        Meanwhile::said(self.trigger_kinds().into_iter().map(Meanwhile::of))
     }
 
-    /// The kind of each trigger that starts its runs.
-    fn trigger_kinds(&self) -> impl Iterator<Item = usize> {
-        let others = self.extra_triggers.iter().map(triggers::kind);
-        std::iter::once(self.trigger).chain(others)
-    }
-
-    /// Whether a worktree's pull request merging starts its runs.
-    fn runs_on_merges(&self) -> bool {
-        self.trigger == PULL_REQUEST_MERGED
-    }
-
-    /// Whether items of the steward queue start its runs.
+    /// Whether items of the steward queue start any of its runs.
     fn stewards(&self) -> bool {
-        self.trigger == STEWARD_QUEUE
-    }
-
-    /// Whether an external / CLI push trigger starts its runs.
-    fn is_external(&self) -> bool {
-        self.trigger == EXTERNAL_TRIGGER
-    }
-
-    /// Whether an arbitrary shell command trigger starts its runs.
-    fn is_shell_command(&self) -> bool {
-        self.trigger == SHELL_COMMAND_TRIGGER
+        self.starts_on(STEWARD_QUEUE)
     }
 
     /// Whether its runs may follow a saved command, as the daemon has it: one
     /// that a schedule or a merge starts, whatever else does.
     fn takes_command(&self) -> bool {
-        self.trigger_kinds()
-            .any(|kind| kind == 0 || kind == PULL_REQUEST_MERGED)
-            && !self.answers_any_prompts()
-            && !self.takes_items()
+        (self.starts_on(SCHEDULE) || self.starts_on(PULL_REQUEST_MERGED))
+            && !self.answers_prompts()
+            && !self.stewards()
     }
 
     /// The saved command its runs follow, if they follow one.
@@ -1777,14 +1471,14 @@ impl Draft {
     /// Whether its runs may go on in one agent. Each item of the steward
     /// queue is other work, in another folder.
     fn reuses(&self) -> bool {
-        self.reuse && !self.takes_items()
+        self.reuse && !self.stewards()
     }
 
     /// Whether a command may decide if a run starts. One would only keep a
     /// permission request waiting, and would take an item off the queue
     /// before it is known whether anything runs.
     fn takes_precheck(&self) -> bool {
-        !self.answers_any_prompts() && !self.takes_items()
+        !self.answers_prompts() && !self.stewards()
     }
 
     /// A new automation from the built-in `key`'s current default, in the
@@ -1808,7 +1502,7 @@ impl Draft {
         let Some(reference) = self.builtin.clone() else {
             return false;
         };
-        let own_folder = self.has_own_folder();
+        let own_folder = self.project_agnostic;
         let target = if own_folder {
             self.saved.as_ref().map(|saved| saved.agent.target.clone())
         } else {
@@ -1828,7 +1522,9 @@ impl Draft {
         let provider = self.provider;
         default.bot.pinned = self.pinned;
         default.bot.project_agnostic = own_folder;
+        default.settle_triggers(self.saved.as_deref());
         self.fill(&default);
+        self.restores = true;
         // An account belongs to one provider.
         if self.provider == provider {
             self.account = account;
@@ -1870,15 +1566,6 @@ impl Draft {
             || self.changes_devices()
     }
 
-    /// Suggestions for the typed timezone; none once it names a zone.
-    fn refresh_timezone_matches(&mut self) {
-        let query = self.timezone.trim();
-        self.timezone_matches = jiff::tz::db()
-            .get(query)
-            .is_err()
-            .then(|| timezone_matches(query, 6));
-    }
-
     /// Someone picks `account` here, even the one it already has.
     fn choose_account(&mut self, account: DraftAccount) {
         self.account = account;
@@ -1916,7 +1603,7 @@ impl Draft {
             return None;
         }
         let target = self.working_target().map(|index| &self.targets[index]);
-        if target.is_none() && !self.has_own_folder() {
+        if target.is_none() && !self.project_agnostic {
             return None;
         }
         if let Some(target) = target {
@@ -2002,54 +1689,6 @@ impl Draft {
         choices
     }
 
-    /// Validates the shell-command trigger fields as entered.
-    fn shell_command_when(&self) -> Result<When, String> {
-        let command = self.trigger_command.clone();
-        if command.trim().is_empty() {
-            return Err("Enter the trigger command".into());
-        }
-        if command.len() > crate::automations::MAX_PRECHECK_BYTES || command.contains('\0') {
-            return Err(format!(
-                "The trigger command must fit in {} bytes, without NUL characters",
-                crate::automations::MAX_PRECHECK_BYTES
-            ));
-        }
-        let interval_seconds = self
-            .trigger_interval
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|s| {
-                (crate::automations::MIN_COMMAND_TRIGGER_INTERVAL_SECONDS
-                    ..=crate::automations::MAX_COMMAND_TRIGGER_INTERVAL_SECONDS)
-                    .contains(s)
-            })
-            .ok_or_else(|| {
-                format!(
-                    "Enter how often to run the command, from {} to {} seconds",
-                    crate::automations::MIN_COMMAND_TRIGGER_INTERVAL_SECONDS,
-                    crate::automations::MAX_COMMAND_TRIGGER_INTERVAL_SECONDS
-                )
-            })?;
-        let timeout_seconds = self
-            .trigger_timeout
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|s| (1..=crate::automations::MAX_PRECHECK_SECONDS).contains(s))
-            .ok_or_else(|| {
-                format!(
-                    "Enter how long the command may take, from 1 to {} seconds",
-                    crate::automations::MAX_PRECHECK_SECONDS
-                )
-            })?;
-        Ok(When::ShellCommand {
-            command,
-            interval_seconds,
-            timeout_seconds,
-        })
-    }
-
     #[cfg(test)]
     fn efforts(&self, models: &Models) -> Vec<String> {
         self.launch.efforts(self.models(models))
@@ -2060,57 +1699,6 @@ impl Draft {
         self.launch.choose(choice, models);
     }
 
-    /// The schedule as entered, with a timezone the database knows. The daemon
-    /// checks the same again when saving.
-    fn schedule(&self) -> Result<Schedule, String> {
-        let time =
-            || parse_time(&self.time).ok_or("Enter a time, such as 9:30 or 21:30".to_owned());
-        let pattern = match self.schedule {
-            0 => SchedulePattern::Hourly {
-                minute: self
-                    .minute
-                    .trim()
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|minute| *minute < 60)
-                    .ok_or("Enter how many minutes past the hour, from 0 to 59")?,
-            },
-            1 => {
-                let (hour, minute) = time()?;
-                SchedulePattern::Daily { hour, minute }
-            }
-            2 => {
-                let (hour, minute) = time()?;
-                SchedulePattern::Weekdays { hour, minute }
-            }
-            3 => {
-                let (hour, minute) = time()?;
-                SchedulePattern::Weekly {
-                    weekday: self.weekday as u8 + 1,
-                    hour,
-                    minute,
-                }
-            }
-            _ => SchedulePattern::Cron {
-                expression: self.cron.clone(),
-            },
-        };
-        pattern.expression()?;
-        let typed = self.timezone.trim();
-        // The daemon resolves the zone the same way, ignoring case; the saved
-        // name is the database's own spelling of it, except that the saved
-        // automation's zone keeps its stored spelling so an unchanged zone is
-        // not a material edit.
-        let zone = jiff::tz::db()
-            .get(typed)
-            .map_err(|_| format!("Choose a timezone from the list; {typed:?} is not one"))?;
-        let timezone = match &self.loaded_timezone {
-            Some(loaded) if loaded.trim().eq_ignore_ascii_case(typed) => loaded.clone(),
-            _ => zone.iana_name().unwrap_or(typed).into(),
-        };
-        Ok(Schedule { pattern, timezone })
-    }
-
     fn definition(
         &self,
         models: &Models,
@@ -2118,22 +1706,9 @@ impl Draft {
     ) -> Result<Definition, String> {
         self.launch
             .check(self.models(models), self.moved_account(), None)?;
-        if self.repeats_trigger() {
-            return Err(REPEATS_TRIGGER.into());
-        }
-        let when = match self.trigger {
-            PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
-            PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
-            EXTERNAL_TRIGGER => When::External {
-                label: optional(&self.trigger_label),
-            },
-            SHELL_COMMAND_TRIGGER => self.shell_command_when()?,
-            STEWARD_QUEUE => When::StewardQueue {
-                scope: self.scope,
-                at_once: self.at_once,
-            },
-            _ => When::Schedule(self.schedule()?),
-        };
+        let whens = self.whens().map_err(|(_, lack)| lack)?;
+        let (trigger_ids, mut whens): (Vec<_>, Vec<_>) = whens.into_iter().unzip();
+        let when = whens.remove(0);
         let account = match self.account {
             DraftAccount::Auto => None,
             DraftAccount::Listed(index) => self.accounts.get(index).map(|account| &account.id),
@@ -2143,7 +1718,7 @@ impl Draft {
                 );
             }
         };
-        let target = if self.has_own_folder() {
+        let target = if self.project_agnostic {
             if let Some(saved) = self.saved.as_ref().filter(|saved| {
                 saved.bot.project_agnostic && !saved.agent.target.directory.as_os_str().is_empty()
             }) {
@@ -2167,7 +1742,7 @@ impl Draft {
         if command.is_none() && self.prompt.text().trim().is_empty() {
             return Err("Say what the agent should do".into());
         }
-        let value = Definition {
+        let mut value = Definition {
             name: self.effective_name(),
             // The daemon fills in the command's own.
             prompt: match &command {
@@ -2207,12 +1782,13 @@ impl Draft {
             builtin: self.builtin.clone(),
             bot: crate::automations::BotOptions {
                 pinned: self.pinned,
-                project_agnostic: self.has_own_folder(),
-                extra_triggers: self.extra_triggers.clone(),
-                trigger_ids: self.trigger_ids.clone(),
+                project_agnostic: self.project_agnostic,
+                extra_triggers: whens,
+                trigger_ids,
                 last_trigger_id: self.last_trigger_id,
             },
         };
+        value.settle_triggers(self.saved.as_deref());
         value.validate()?;
         Ok(value)
     }
@@ -2307,8 +1883,9 @@ pub struct State {
     /// The automation whose instructions are all shown. Any other opens with
     /// long ones cut short.
     instructions_open: Option<Uuid>,
-    /// The trigger being written on an automation's page.
-    trigger_form: Option<TriggerForm>,
+    /// The bots' commands all of which show, as [`Action::ToggleCommand`] names
+    /// them.
+    whole_commands: BTreeSet<(Uuid, Option<TriggerId>)>,
     /// The computers whose prompts each paused bot answers, if not only its
     /// own, and the revision of the bot they were read for.
     answers: HashMap<Uuid, (u64, Option<String>)>,
@@ -2425,6 +2002,8 @@ pub struct State {
     decisions: Option<Decisions>,
     /// The automation whose menu is open.
     menu_open: Option<Uuid>,
+    /// Whether the menu of triggers to add is.
+    trigger_menu: bool,
     /// The control the keyboard goes to next; see [`State::take_focus`].
     focus: Option<widget::Id>,
     /// The titles of the sessions open in the window, which name the
@@ -3272,17 +2851,18 @@ impl State {
             | Action::Duplicate
             | Action::Enable(_)
             | Action::RunNow(_)
-            | Action::OpenTriggerForm
-            | Action::AddTrigger { .. }
             | Action::RemoveTrigger { .. }
             | Action::RestoreTrigger
             | Action::Remove
             | Action::RestoreDefault => self.selected.is_some(),
             Action::Pause(id) => self.selected.as_ref().is_some_and(|it| it.id == *id),
             Action::AddBuiltin(_) => true,
-            Action::Trigger(index) => self.draft.is_some() && *index < KINDS.len(),
-            Action::Place(_) => self.draft.is_some(),
-            Action::AtOnce(index) => self.draft.is_some() && *index < MAX_AT_ONCE as usize,
+            Action::AddTrigger(_) => self.draft.is_some() || self.selected.is_some(),
+            // Looking at it is no change to it.
+            Action::EditTrigger(_, edit) => {
+                self.draft.is_some() && !matches!(edit, TriggerEdit::Open(_))
+            }
+            Action::Project(_) => self.draft.is_some(),
             Action::CloseRun => self.run.is_some(),
             Action::CancelRun { automation, firing } => {
                 self.cancellable_run(*automation, *firing).is_some()
@@ -3313,8 +2893,6 @@ impl State {
             Action::Placeholder(index) => {
                 self.draft.is_some() && *index < crate::candidates::steward::PLACEHOLDERS.len()
             }
-            Action::Schedule(index) => self.draft.is_some() && *index < SCHEDULES.len(),
-            Action::Weekday(index) => self.draft.is_some() && *index < WEEKDAYS.len(),
             Action::Prompt(action) | Action::Shell(action) => {
                 self.draft.is_some() && action.is_edit()
             }
@@ -3401,6 +2979,7 @@ impl State {
                 self.request(Pending::Save, request)
             }
             Err(error) => {
+                self.focus = draft.show_lack(&error);
                 self.set_error(error, true);
                 None
             }
@@ -4373,6 +3952,7 @@ impl State {
         if !action.background() {
             self.returning = None;
             self.menu_open = None;
+            self.trigger_menu = false;
         }
         // Whatever else the person turns to takes the place of a file they
         // haven't imported, once they agree to lose what they chose there.
@@ -4728,36 +4308,12 @@ impl State {
                 .menu_open
                 .map(|_| Effect::EnterMenu(more_menu::content_id()));
         }
+        if let Action::TriggerMenu(open) = action {
+            self.trigger_menu = open;
+            return open.then(|| Effect::EnterMenu(add_trigger_menu_id()));
+        }
         if let Action::DismissMenu(opener) = action {
             return Some(Effect::ReturnFocus(opener));
-        }
-        // Reads go on beneath the form. Once submitted, the command stays
-        // as it was sent until the daemon answers.
-        match action {
-            Action::OpenTriggerForm | Action::TriggerForm(_) | Action::CloseTriggerForm
-                if self
-                    .pending
-                    .is_some_and(|(_, pending)| pending.adds_trigger()) =>
-            {
-                return None;
-            }
-            Action::OpenTriggerForm => {
-                let selected = self.selected.as_ref()?;
-                let form = TriggerForm::new(selected.id);
-                self.focus = Some(form.focus_id());
-                self.trigger_form = Some(form);
-                return None;
-            }
-            Action::TriggerForm(edit) => {
-                self.trigger_form.as_mut()?.edit(edit);
-                return None;
-            }
-            Action::CloseTriggerForm => {
-                self.trigger_form = None;
-                self.focus = Some(trigger_form::opener_id());
-                return None;
-            }
-            _ => {}
         }
         if let Action::SelectProposal(id) = action {
             if self
@@ -5089,23 +4645,11 @@ impl State {
                         Pending::Show { .. } => true,
                         _ => false,
                     };
-                    match &mut self.trigger_form {
-                        // Beside what was written, which stays.
-                        Some(form)
-                            if pending.adds_trigger()
-                                && StartProblem::folder_doubt(&error).is_none() =>
-                        {
-                            form.error = Some(error);
-                        }
-                        _ => self.set_error(error, pending.command() || opening),
-                    }
+                    self.set_error(error, pending.command() || opening);
                     // What had the keyboard couldn't while that was under way.
                     if let Pending::CheckTriggers(change) | Pending::EditTriggers(change) = pending
                     {
                         self.focus = match change {
-                            TriggerChange::Add => {
-                                self.trigger_form.as_ref().map(TriggerForm::focus_id)
-                            }
                             TriggerChange::Remove { trigger } => {
                                 self.removed_trigger = None;
                                 Some(remove_trigger_id(trigger))
@@ -5243,14 +4787,10 @@ impl State {
                     {
                         self.notice = unapplied_notice(dropped_devices);
                     } else if let Pending::EditTriggers(change) = pending {
-                        // The row or the form the keyboard was in is gone.
+                        // The row the keyboard was in is gone.
                         self.focus = Some(match change {
-                            TriggerChange::Add => {
-                                self.trigger_form = None;
-                                trigger_form::opener_id()
-                            }
                             TriggerChange::Remove { .. } => undo_removal_id(),
-                            TriggerChange::Restore => trigger_form::opener_id(),
+                            TriggerChange::Restore => add_trigger_id(),
                         });
                         match (change, &mut self.removed_trigger) {
                             (TriggerChange::Remove { .. }, Some(removed)) => removed.gone = true,
@@ -5603,7 +5143,7 @@ impl State {
                 | Action::Enable(_)
                 | Action::RunNow(_)
                 | Action::Pause(_)
-                | Action::AddTrigger { .. }
+                | Action::AddTrigger(_)
                 | Action::RemoveTrigger { .. }
                 | Action::RestoreTrigger
                 | Action::Remove
@@ -5831,21 +5371,25 @@ impl State {
                     }
                 }
             }
-            Action::Trigger(index) if index < KINDS.len() => {
-                if let Some(draft) = &mut self.draft {
-                    draft.choose_trigger(index);
-                }
-            }
-            Action::Place(place) => {
+            Action::Project(project) => {
                 if let Some(draft) = &mut self.draft
-                    && draft.places().iter().any(|(_, offered)| *offered == place)
+                    && project.is_none_or(|index| draft.projects().contains(&index))
                 {
-                    draft.choose_place(place);
+                    draft.choose_project(project);
                 }
             }
-            Action::AtOnce(index) if index < MAX_AT_ONCE as usize => {
-                if let Some(draft) = &mut self.draft {
-                    draft.at_once = index as u32 + 1;
+            Action::AddTrigger(kind) => {
+                if self.draft.is_none() {
+                    let draft = self.draft_of(self.selected.as_ref()?);
+                    self.open_draft(draft);
+                    self.notice = None;
+                }
+                let draft = self.draft.as_mut()?;
+                self.focus = draft.add_trigger(kind).or_else(|| draft.trigger_of(kind));
+            }
+            Action::EditTrigger(id, edit) => {
+                if let Some(focus) = self.draft.as_mut()?.edit_trigger(id, edit) {
+                    self.focus = Some(focus);
                 }
             }
             Action::Select(id) => {
@@ -5916,22 +5460,11 @@ impl State {
                     *match field {
                         Field::Name => &mut draft.name,
                         Field::Model => &mut draft.launch.model,
-                        Field::Timezone => &mut draft.timezone,
-                        Field::Time => &mut draft.time,
-                        Field::Minute => &mut draft.minute,
-                        Field::Cron => &mut draft.cron,
                         Field::Timeout => &mut draft.timeout,
-                        Field::TriggerLabel => &mut draft.trigger_label,
-                        Field::TriggerCommand => &mut draft.trigger_command,
-                        Field::TriggerInterval => &mut draft.trigger_interval,
-                        Field::TriggerTimeout => &mut draft.trigger_timeout,
                     } = value;
                     if matches!(field, Field::Model) {
                         // It stays typed while it is cleared for another.
                         draft.launch.custom = true;
-                    }
-                    if matches!(field, Field::Timezone) {
-                        draft.refresh_timezone_matches();
                     }
                 }
             }
@@ -6024,16 +5557,6 @@ impl State {
                         )));
                 }
             }
-            Action::Schedule(index) if index < SCHEDULES.len() => {
-                if let Some(draft) = &mut self.draft {
-                    draft.schedule = index;
-                }
-            }
-            Action::Weekday(index) if index < WEEKDAYS.len() => {
-                if let Some(draft) = &mut self.draft {
-                    draft.weekday = index;
-                }
-            }
             Action::Keep(index) => {
                 if let Some(draft) = &mut self.draft {
                     match index.checked_sub(1) {
@@ -6050,6 +5573,14 @@ impl State {
             Action::Precheck(value) => {
                 if let Some(draft) = &mut self.draft {
                     draft.precheck = value;
+                }
+            }
+            Action::ToggleCommand(trigger) => {
+                if let Some(selected) = &self.selected {
+                    let command = (selected.id, trigger);
+                    if !self.whole_commands.remove(&command) {
+                        self.whole_commands.insert(command);
+                    }
                 }
             }
             Action::ToggleInstructions => {
@@ -6145,29 +5676,6 @@ impl State {
                         },
                     );
                 }
-            }
-            Action::AddTrigger { revision } => {
-                let selected = self.selected.as_ref()?;
-                if selected.revision != revision {
-                    self.notice = None;
-                    self.set_error(CHANGED_MEANWHILE.into(), true);
-                    return None;
-                }
-                let form = self
-                    .trigger_form
-                    .as_mut()
-                    .filter(|form| form.bot == selected.id)?;
-                let mut definition = selected.definition.clone();
-                let added = form
-                    .when()
-                    .and_then(|when| definition.add_trigger(when))
-                    .and_then(|_| definition.validate());
-                if let Err(error) = added {
-                    form.error = Some(error);
-                    return None;
-                }
-                self.notice = None;
-                return self.edit_triggers(definition, TriggerChange::Add);
             }
             Action::RemoveTrigger {
                 id,
@@ -6459,6 +5967,7 @@ impl State {
                     &self.commands,
                     &self.turned_off,
                     self.steward_queue,
+                    self.trigger_menu,
                     calendar,
                 )),
             ];

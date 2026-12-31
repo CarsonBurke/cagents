@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use super::{
     super::{
-        Automation, Field, Response, Target,
-        tests::{editing_placed, placed},
+        Automation, Field, Response, Target, TriggerEdit,
+        tests::{edit_first, editing_placed, placed, said},
     },
     *,
 };
@@ -479,25 +479,32 @@ fn devices_left_as_they_were_are_not_saved() {
 #[test]
 fn only_a_bot_for_every_project_has_devices() {
     let (mut state, _) = form();
-    let shows = |state: &State| state.draft.as_ref().unwrap().devices_setting().is_some();
+    let shows = |state: &State| state.draft.as_ref().unwrap().devices_control().is_some();
     let drops = |state: &State| state.draft.as_ref().unwrap().drops_devices();
     assert!(shows(&state) && drops(&state).is_none());
     choose(&mut state, &["laptop", "office"]);
-    state.draft.as_mut().unwrap().scope = PromptScope::Project;
+    state.draft.as_mut().unwrap().triggers[0].typed.scope = PromptScope::Project;
     assert!(!shows(&state));
     let certain = "Saving stops it answering your other devices.";
     assert_eq!(drops(&state), Some(certain));
     assert_eq!(state.draft.as_ref().unwrap().devices_choice(), None);
-    state.draft.as_mut().unwrap().scope = PromptScope::Everywhere;
+    state.draft.as_mut().unwrap().triggers[0].typed.scope = PromptScope::Everywhere;
     assert!(
         shows(&state) && state.draft_dirty(),
         "the ticks are still there"
     );
+    // So it is where the trigger goes, and is added again.
+    edit_first(&mut state, TriggerEdit::Remove);
+    assert_eq!(drops(&state), Some(certain));
+    assert_eq!(said(&state, certain), 1);
+    state.update(super::super::Action::AddTrigger(PERMISSION_PROMPT));
+    assert!(shows(&state) && drops(&state).is_none());
+    assert!(state.draft.as_ref().unwrap().devices_choice().is_some());
 
     // Before they are read, or if they can't be, that isn't known.
     let everywhere = placed(prompts(PromptScope::Everywhere), None);
     let mut state = editing_placed(&everywhere);
-    state.draft.as_mut().unwrap().scope = PromptScope::Project;
+    state.draft.as_mut().unwrap().triggers[0].typed.scope = PromptScope::Project;
     let perhaps = "If it answers your other devices, saving stops that.";
     assert_eq!(drops(&state), Some(perhaps));
 
@@ -506,7 +513,7 @@ fn only_a_bot_for_every_project_has_devices() {
     let saved = placed(prompts(PromptScope::Project), Some(folder));
     let mut state = editing_placed(&saved);
     assert_eq!(state.devices_to_read(), None);
-    state.draft.as_mut().unwrap().scope = PromptScope::Everywhere;
+    state.draft.as_mut().unwrap().triggers[0].typed.scope = PromptScope::Everywhere;
     let read = state.devices_to_read().unwrap();
     assert_eq!(read.automation, Some(saved.id));
 }
