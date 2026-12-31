@@ -37,13 +37,17 @@ Beside each window's `sessions.sqlite3` is a `carried.sqlite3`, with what the
 window's next process must show again whatever ends this one: an update, a crash
 or a kill. The window's store takes a whole snapshot, a second or so after a
 change; this file takes single values and has them within a tenth of a second.
+A power cut can still take the last second of what was typed or opened, and the
+last half minute of how things stood on screen: what was scrolled where,
+unfolded or searched for, and what had the keyboard.
 Each is JSON under a key (the window or a pane) and a facet (such as what is
 typed outside the chats). Each save of the window's store says, in the same
-commit, how many of these changes it has. So a value counts as missed once a
-version that doesn't keep the file, or the facet, has saved the window: then what
-the store has wins. Text that was never saved and gives way to other text
-this way stays in the file for 30 days. The rules for adding a facet are at the
-top of `crates/cagents-window-store/src/persistence/carried.rs`.
+commit, which of these changes it has, apart from those that can be half a
+minute late. So a value counts as missed once a version that doesn't keep the
+file, or the facet, has saved the window: then what the store has wins. Text
+that was never saved and gives way to other text this way stays in the file for
+30 days. The rules for adding a facet are at the top of
+`crates/cagents-window-store/src/persistence/carried.rs`.
 
 What is too large for a value is a file in `carried/` beside it, named after its
 SHA-256, that the value names. That is where a picture pasted for a chat on
