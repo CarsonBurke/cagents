@@ -92,9 +92,12 @@ pub fn hairline(theme: &Theme) -> Color {
     mix(
         base(theme),
         theme.current_container().on.into(),
-        0.12 * rule_strength(theme),
+        HAIRLINE * rule_strength(theme),
     )
 }
+
+/// How far a [`hairline`] leans from its surface toward the ink.
+const HAIRLINE: f32 = 0.12;
 
 /// How strongly shell rules paint relative to the theme's own divider. The
 /// theme's divider is tuned for cosmic's boxed widgets; between panes that
@@ -293,17 +296,22 @@ pub fn control_surface_border(theme: &Theme) -> Color {
     })
 }
 
-/// Resting 1px border of a field a person types in.
+/// Resting 1px border of a field a person types in: a [`hairline`] that, as
+/// the field's own fill, stands off whichever surface the field is on.
 pub fn field_edge(theme: &Theme) -> Color {
-    control_edge(theme).unwrap_or_else(|| hairline(theme))
+    control_edge(theme).unwrap_or_else(|| field_edge_disabled(theme))
+}
+
+/// [`field_edge`] of a field that can't be typed in now.
+pub fn field_edge_disabled(theme: &Theme) -> Color {
+    ink_tint(theme, HAIRLINE * rule_strength(theme))
 }
 
 /// [`field_edge`] under the pointer.
 pub fn field_edge_hovered(theme: &Theme) -> Color {
-    let on: Color = theme.current_container().on.into();
     match control_edge(theme) {
-        Some(edge) => mix(edge, on, 0.3),
-        None => mix(base(theme), on, 0.24),
+        Some(edge) => mix(edge, theme.current_container().on.into(), 0.3),
+        None => ink_tint(theme, 0.24),
     }
 }
 
@@ -1299,13 +1307,7 @@ mod tests {
     fn a_control_stands_off_every_surface_by_the_same_step() {
         let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
         for (name, theme) in every_theme() {
-            for (place, surface) in [
-                ("the pane", base(&theme)),
-                ("a card", raised(&theme)),
-                ("a component", component_base(&theme)),
-                ("a dialog", dialog_base(&theme)),
-                ("a popover", crate::design::floating_fill(&theme)),
-            ] {
+            for (place, theme, surface) in surfaces(&theme) {
                 let shown = [
                     lift_disabled(&theme),
                     lift(&theme),
@@ -1321,6 +1323,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Each surface a control can stand on, by name, and the theme it is drawn
+    /// with there: the sidebar is a layer of its own.
+    fn surfaces(theme: &Theme) -> [(&'static str, Theme, Color); 7] {
+        let mut sidebar = theme.clone();
+        sidebar.layer = cosmic::cosmic_theme::Layer::Primary;
+        let on_pane = |place, surface| (place, theme.clone(), surface);
+        [
+            on_pane("the pane", base(theme)),
+            on_pane("a card", raised(theme)),
+            on_pane("a sunken surface", sunken(theme)),
+            on_pane("a component", component_base(theme)),
+            on_pane("a dialog", dialog_base(theme)),
+            on_pane("a popover", crate::design::floating_fill(theme)),
+            ("the sidebar", sidebar.clone(), base(&sidebar)),
+        ]
+    }
+
+    /// A field is a shallower well than a control's lift, so its edge shows
+    /// where it is on every surface, and more so under the pointer.
+    #[test]
+    fn a_field_shows_on_every_surface() {
+        let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
+        for (name, theme) in every_theme() {
+            for (place, theme, surface) in surfaces(&theme) {
+                let shown = [
+                    crate::ui_controls::field::well(&theme),
+                    field_edge(&theme),
+                    field_edge_hovered(&theme),
+                ]
+                .map(|color| contrast(over(surface, color), surface));
+                let [fill, edge, hovered] = shown;
+                assert!(
+                    1.04 <= fill && fill < edge && edge < hovered,
+                    "{name} on {place}: {shown:?}"
+                );
+            }
+        }
+    }
+
+    /// What a button says reads on its fill in every state, on whichever
+    /// surface it stands, in a theme with as little room as Nord too.
+    #[test]
+    fn a_controls_label_reads_on_its_fill() {
+        let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
+        let mut faint = Vec::new();
+        for (name, theme) in every_theme() {
+            for (place, theme, surface) in surfaces(&theme) {
+                let ink: Color = theme.current_container().on.into();
+                for (state, fill) in [
+                    ("at rest", lift(&theme)),
+                    ("under the pointer", lift_hovered(&theme)),
+                    ("held down", lift_pressed(&theme)),
+                ] {
+                    let ratio = contrast(ink, over(surface, fill));
+                    if ratio < TEXT_CONTRAST {
+                        faint.push(format!("{name} on {place} {state}: {ratio:.2}"));
+                    }
+                }
+            }
+        }
+        assert!(faint.is_empty(), "{}", faint.join("\n"));
     }
 
     /// A checkbox's empty tile has no outline, so its fill alone has to show

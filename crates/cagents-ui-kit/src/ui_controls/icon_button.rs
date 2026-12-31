@@ -558,7 +558,7 @@ pub fn soft_control_style(selected: bool, tone: Option<Tone>) -> cosmic::theme::
         active: Box::new(move |focused, theme| appearance(focused, theme, design::lift(theme))),
         disabled: Box::new(move |theme| widget::button::Style {
             icon_color: Some(design::disabled_icon_color(theme)),
-            ..appearance(false, theme, design::lift(theme))
+            ..appearance(false, theme, design::lift_disabled(theme))
         }),
         hovered: Box::new(move |focused, theme| {
             appearance(focused, theme, design::lift_hovered(theme))

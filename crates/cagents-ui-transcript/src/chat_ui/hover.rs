@@ -2067,6 +2067,125 @@ mod tests {
         assert_eq!(at(400.0, 36.0, above), Vector::new(266.0, -26.0));
     }
 
+    /// While they show, the actions of a row take their room from its words'
+    /// cell before the row is laid out, and stand at the end of that cell. The
+    /// row keeps its size.
+    #[test]
+    fn a_row_makes_room_for_its_actions_among_its_words() {
+        use iced::widget::Space;
+
+        /// The words' cell: what is left of the row before 60 px of time.
+        struct Words(Rc<Room>);
+        impl Widget<(), cosmic::Theme, cosmic::Renderer> for Words {
+            fn size(&self) -> Size<iced::Length> {
+                Size::new(iced::Length::Fill, iced::Length::Fixed(20.0))
+            }
+            fn layout(
+                &mut self,
+                _: &mut Tree,
+                _: &cosmic::Renderer,
+                limits: &Limits,
+            ) -> iced::advanced::layout::Node {
+                self.0.set_width(limits.max().width - self.0.start() - 60.0);
+                iced::advanced::layout::Node::new(Size::new(limits.max().width, 20.0))
+            }
+            fn draw(
+                &self,
+                _: &Tree,
+                _: &mut cosmic::Renderer,
+                _: &cosmic::Theme,
+                _: &iced::advanced::renderer::Style,
+                _: Layout<'_>,
+                _: mouse::Cursor,
+                _: &iced::Rectangle,
+            ) {
+            }
+        }
+
+        let renderer = headless_renderer();
+        let viewport = iced::Rectangle::with_size(Size::new(400.0, 400.0));
+        let limits = Limits::new(Size::ZERO, viewport.size());
+        let room = Room::new(30.0, 0.0);
+        let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_room(
+            Element::new(Words(room.clone())),
+            Space::new().width(100.0).height(20.0),
+            room.clone(),
+            false,
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let mut node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        for (y, shown) in [(300.0, false), (10.0, true), (12.0, true), (300.0, false)] {
+            let position = Point::new(50.0, y);
+            let mut messages = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            let was = room.taken() > 0.0;
+            element.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Mouse(mouse::Event::CursorMoved { position }),
+                Layout::new(&node),
+                mouse::Cursor::Available(position),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            // Moving along the row lays nothing out again.
+            assert_eq!(shell.is_layout_invalid(), shown != was, "at {y}");
+            node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            assert_eq!(room.taken(), if shown { 100.0 } else { 0.0 }, "at {y}");
+            assert_eq!(node.size(), Size::new(400.0, 20.0));
+            assert_eq!(node.children()[1].bounds().x, 240.0);
+        }
+    }
+
+    /// With no room above it in view, the actions go over the message's lower
+    /// edge, not over what follows it.
+    #[test]
+    fn actions_with_no_room_above_go_over_the_lower_edge() {
+        use iced::widget::Space;
+
+        let place = Place::Before {
+            foot: 8.0,
+            otherwise: Otherwise::Above(34.0),
+        };
+        let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
+            Space::new().width(350.0).height(40.0),
+            Space::new().width(100.0).height(24.0),
+            true,
+            place,
+            2.0,
+        );
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let window = Size::new(400.0, 400.0);
+        let node =
+            element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, window));
+        for (down, expected) in [(60.0, 34.0), (26.0, 0.0), (25.0, 57.0), (0.0, 32.0)] {
+            let mut overlay = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::with_offset(Vector::new(50.0, down), &node),
+                    &renderer,
+                    &iced::Rectangle::with_size(window),
+                    Vector::ZERO,
+                )
+                .expect("pinned actions show");
+            let placed = overlay.as_overlay_mut().layout(&renderer, window);
+            assert_eq!(
+                placed.bounds().position(),
+                Point::new(266.0, expected),
+                "{down} down"
+            );
+        }
+    }
+
     /// A selection can come to a message only drawn since the button went
     /// down. Letting go over its actions still ends it.
     #[test]
@@ -2341,10 +2460,10 @@ mod tests {
         assert!(above_it(&[(300.0, 80.0), (300.0, 58.0), (300.0, 40.0)]));
         assert!(above_it(&[(120.0, 70.0), (160.0, 58.0), (300.0, 40.0)]));
         assert!(!above_it(&[(300.0, 80.0), (300.0, 40.0), (300.0, 20.0)]));
-        // With its top at the edge of the view they are beneath it, from 44 to
-        // 68 down.
+        // With its top at the edge of the view they are over its lower edge,
+        // from 32 to 56 down.
         let at_the_edge = |way: &[(f32, f32)]| shown_from(0.0, above, 350.0, way);
-        assert!(at_the_edge(&[(300.0, 20.0), (300.0, 42.0), (300.0, 60.0)]));
+        assert!(at_the_edge(&[(300.0, 20.0), (300.0, 42.0), (300.0, 52.0)]));
 
         let shown_after = |way: &[(f32, f32)]| shown_after(Place::Beside, 350.0, way);
         // They are from 250 to 350 across, and from 44 to 68 down.

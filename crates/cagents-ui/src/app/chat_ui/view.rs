@@ -5638,6 +5638,9 @@ mod live_preview_tests;
 mod worked_fold_tests;
 
 #[cfg(test)]
+mod message_actions_tests;
+
+#[cfg(test)]
 mod user_bubble_tests;
 
 #[cfg(test)]
