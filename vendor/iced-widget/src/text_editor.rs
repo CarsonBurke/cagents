@@ -1662,7 +1662,7 @@ impl<Message> Binding<Message> {
                 } else if let keyboard::Key::Named(named_key) =
                     modified_key.as_ref()
                 {
-                    let motion = motion(*named_key)?;
+                    let motion = motion(named_key)?;
 
                     let motion = if modifiers.macos_command() {
                         match motion {
