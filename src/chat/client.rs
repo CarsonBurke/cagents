@@ -1023,6 +1023,8 @@ struct ReadState {
     ahead: Ahead,
     /// Whether the chat was hidden since the last answer taken in sight.
     behind: bool,
+    /// Whether only the newest messages of the window have come yet.
+    partial: bool,
 }
 /// One read made while the chat is hidden, for when it is shown. The daemon
 /// is told the chat is visible for just that long, as it answers no other
@@ -1059,6 +1061,21 @@ impl Reads {
         let mut state = self.state();
         state.resync = true;
         state.due = true;
+    }
+    /// Only the newest messages came with the attachment. The chat is as one
+    /// that fell behind until showing it has read the whole window.
+    fn begin_partial(&self) {
+        let mut state = self.state();
+        state.partial = true;
+        state.behind = true;
+        state.resync = true;
+        state.due = true;
+    }
+    /// The whole window arrived.
+    fn take_whole(&self) {
+        let mut state = self.state();
+        state.resync = false;
+        state.partial = false;
     }
     fn pending(&self) -> Option<SentRead> {
         self.state().pending
@@ -1541,7 +1558,16 @@ impl ClientHandle {
     #[doc(hidden)]
     pub fn publish_snapshot_for_test(&self, snapshot: Snapshot) {
         self.install_snapshot_for_test(snapshot);
+        self.inner.reads.take_whole();
         self.deliver_unchanged_for_test();
+    }
+
+    /// Has only the newest messages be here so far, as an attachment leaves it
+    /// that asked for no more.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn begin_partial_for_test(&self) {
+        self.inner.reads.begin_partial();
     }
 
     /// Apply a fixture publication through the production delta validator and
@@ -1737,6 +1763,7 @@ impl ClientHandle {
         self.inner
             .publication
             .replace(snapshot, &self.inner.body_requested, false, false);
+        self.inner.reads.take_whole();
         self.deliver_unchanged_for_test();
     }
 
@@ -2287,7 +2314,11 @@ impl ClientHandle {
     fn connect_on_with_pane_and_environment(
         endpoint: DeviceEndpoint,
         stream: impl Into<ChatStream>,
-        Reconnect { session, held }: Reconnect,
+        Reconnect {
+            session,
+            held,
+            newest,
+        }: Reconnect,
         intent: Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
@@ -2664,8 +2695,8 @@ impl ClientHandle {
         let pane_retry = baseline
             .filter(|request| matches!(request, ClientRequest::ChatStartInPane { .. }))
             .cloned();
-        let mut reattachment =
-            baseline.and_then(|request| Reattachment::instead_of(request, held, capabilities));
+        let mut reattachment = baseline
+            .and_then(|request| Reattachment::instead_of(request, held, newest, capabilities));
         let request = match &reattachment {
             Some(reattachment) => AttachRequest::Named(
                 reattachment
@@ -2729,7 +2760,7 @@ impl ClientHandle {
         let mut ended_queues = VecDeque::new();
         let mut seen_queue_executions = [None; 2];
         let mut attach_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
-        let (session, mut initial) = loop {
+        let (session, mut initial, partial) = loop {
             #[cfg(feature = "ui")]
             let health_request = crate::daemon_health::begin();
             let mut reader = DeadlineReader::new(&mut stream, attach_deadline);
@@ -2858,16 +2889,18 @@ impl ClientHandle {
                 } if session.id == id && envelope.request_id == Some(attach_request) => {
                     #[cfg(feature = "ui")]
                     crate::daemon_health::frame(&stream, None, health_request);
-                    if let Some(reattachment) = reattachment.take()
-                        && !reattachment.complete(&mut snapshot)
-                    {
-                        tracing::warn!(chat = %id, "what is left here of a conversation doesn't fit what its daemon sent; asking for all of it");
-                        ask(&mut stream, &mut codec, reattachment.plainly())
-                            .map_err(|error| error.to_string())?;
-                        attach_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
-                        continue;
+                    let mut partial = false;
+                    if let Some(reattachment) = reattachment.take() {
+                        if !reattachment.complete(&mut snapshot) {
+                            tracing::warn!(chat = %id, "what is left here of a conversation doesn't fit what its daemon sent; asking for all of it");
+                            ask(&mut stream, &mut codec, reattachment.plainly())
+                                .map_err(|error| error.to_string())?;
+                            attach_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
+                            continue;
+                        }
+                        partial = reattachment.is_partial();
                     }
-                    break (session, snapshot);
+                    break (session, snapshot, partial);
                 }
                 ServerMessage::Error(error) if envelope.request_id == Some(attach_request) => {
                     #[cfg(feature = "ui")]
@@ -3021,6 +3054,9 @@ impl ClientHandle {
         let left = Arc::new(AtomicBool::new(false));
         let visible = Arc::new(AtomicBool::new(false));
         let reads = Arc::new(Reads::new(publication.clone(), body_requested.clone()));
+        if partial {
+            reads.begin_partial();
+        }
         let pending: Pending = Arc::new(Mutex::new(BTreeMap::new()));
         let file_pending: FilePending = Arc::new(Mutex::new(BTreeMap::new()));
         let find_pending = FindPending::default();
@@ -3254,6 +3290,7 @@ impl ClientHandle {
                         _ => unreachable!(),
                     };
                     if chat_id!=id { break "Daemon closed a different chat".into(); }
+                    reads.state().partial = false;
                     if terminal.is_some() && !final_snapshot.exited {
                         // A shared-server CLI is another view, not a closed
                         // native actor. Keep this connection and pending work.
@@ -3408,7 +3445,7 @@ impl ClientHandle {
                     ServerMessage::Response { response: ServerResponse::ChatSnapshot { chat_id, snapshot: update } } if chat_id == id => {
                         unanswered = None;
                         if let Some(update) = update {
-                            reads.state().resync = false;
+                            reads.take_whole();
                             user_item_seen.fetch_or(update.items.iter().any(|item| item.role == super::Role::User), Ordering::AcqRel);
                             let previous_bytes = publication.current.load().body_bytes;
                             let resident = publication.replace(update, &body_requested, true, false);
@@ -3612,6 +3649,14 @@ impl ClientHandle {
     /// hidden: the read made for showing it has not been answered.
     pub fn is_behind(&self) -> bool {
         self.inner.reads.state().behind
+    }
+
+    /// Whether only the newest messages of the window are here, as
+    /// [`Reconnect::newest`] asked. The daemon has the others: its window
+    /// begins above what this one shows. They come with the read made for
+    /// showing the chat, until which it [is behind](Self::is_behind) too.
+    pub fn is_partial(&self) -> bool {
+        self.inner.reads.state().partial
     }
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.inner.publication.current.load().snapshot.clone()
