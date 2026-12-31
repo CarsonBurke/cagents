@@ -731,13 +731,15 @@ fn an_account_in_use_keeps_its_place_though_it_shares_its_login() {
         usage.snapshot = snapshot.clone();
     }
     chat_on(&mut app, &shared);
-    let fine = app
-        .account_ui
-        .short_name(app.account_ui.account(&fine).unwrap());
+    let fine = format!(
+        "{}, ",
+        app.account_ui
+            .short_name(app.account_ui.account(&fine).unwrap())
+    );
     let labels = controls(app.account_popover_content(), 420.0);
     let rows: Vec<_> = labels
         .iter()
-        .filter(|label| label.contains("Same login") || label.starts_with(&fine))
+        .filter(|label| label.contains(", Same login") || label.starts_with(&fine))
         .collect();
     assert_eq!(rows.len(), 3, "{labels:?}");
     assert!(rows[0].contains("Same login, this chat"), "{labels:?}");
