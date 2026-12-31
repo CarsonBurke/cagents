@@ -211,6 +211,67 @@ fn each_block_keeps_the_lines_it_was_written_on() {
     assert_eq!(crlf, lines);
 }
 
+#[test]
+fn display_math_in_brackets_leaves_its_neighbours_their_lines() {
+    let source = "before\n\\[\nc\n\\]\nafter\n\\[ d \\]\nend";
+    let (items, lines) = parse_with_lines(source);
+    assert_eq!(
+        shown(&items),
+        ["before", "[[\\[\nc\n\\]]]", "after", "[[\\[ d \\]]]", "end"]
+    );
+    assert_eq!(lines.as_ref(), [1..=1, 2..=4, 5..=5, 6..=6, 7..=7]);
+}
+
+/// The parser says what is code: its text is the file's, wherever it is
+/// nested and however it is indented.
+#[test]
+fn code_in_lists_and_quotes_stays_as_written() {
+    for (source, expected) in [
+        ("- Run:\n\n      grep '\\(a_1\\)' f", "grep '\\(a_1\\)' f"),
+        (
+            "> Run:\n>\n>     PS1=\"\\[\\e[0m\\]\"\n>\n> End",
+            "PS1=\"\\[\\e[0m\\]\"",
+        ),
+        ("1. A\n   - B\n\n         \\(a_1\\)", "\\(a_1\\)"),
+        ("- Run:\n\n\t  \\(a_1\\)", "\\(a_1\\)"),
+        ("-     \\(a_1\\)", "\\(a_1\\)"),
+        ("> - Run:\n>\n>       \\(a_1\\)", "\\(a_1\\)"),
+        ("- Run:\n\n  ```\n  \\(a_1\\)\n  ```", "\\(a_1\\)"),
+        ("- Run:\n\n      a\n\n      \\(a_1\\)", "a\n\n\\(a_1\\)"),
+    ] {
+        for items in [parse(source), parse_with_lines(source).0] {
+            let texts = shown(&items);
+            // The parser runs indented code into the paragraph after it.
+            let text = texts.concat();
+            assert!(
+                text.contains(expected) && !text.contains('$'),
+                "{source:?} read as {texts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn indented_text_that_is_not_code_still_has_its_math() {
+    for source in [
+        // It continues the paragraph.
+        "- Then\n      \\(a_1\\)",
+        "> Then\n      \\(a_1\\)",
+        // It is the item's own text.
+        "10. Then\n\n    \\(a_1\\)",
+        // What looks like a fence is code itself, and opens nothing.
+        "- Run:\n\n      ```\n\n  \\(a_1\\)",
+        // The fence ended with its item.
+        "- ```\n  a\n\n\\(a_1\\)",
+    ] {
+        let texts = shown(&parse(source));
+        assert!(
+            texts.last().unwrap().ends_with("[\\(a_1\\)]"),
+            "{source:?} read as {texts:?}"
+        );
+    }
+}
+
 /// Only an answer's Markdown is rewritten beyond its math.
 #[test]
 fn the_rest_of_a_document_reads_as_it_did_without_math() {
@@ -220,6 +281,28 @@ fn the_rest_of_a_document_reads_as_it_did_without_math() {
     let texts = shown(&with_math);
     assert_eq!(texts.last().unwrap(), "[\\(x\\)]");
     assert_eq!(texts[..texts.len() - 1], shown(&items));
+}
+
+/// Each delimiter that opens nothing is read past once, not to the end of
+/// its line, which took minutes on a line this long.
+#[test]
+fn a_long_line_of_unclosed_delimiters_is_read_once() {
+    for unclosed in [" \\(", " \\[", "(\\("] {
+        let source = unclosed.repeat(200_000);
+        let start = std::time::Instant::now();
+        let read = readable(&source, markdown::OPTIONS);
+        assert_eq!(read, source);
+        assert!(start.elapsed().as_secs() < 20, "{unclosed:?}");
+    }
+    // The last one that opens is the one that closes, however long it is.
+    let long = "a_1".to_owned() + &"{}".repeat(1500);
+    assert_eq!(
+        readable(
+            &format!("An \\(open one, then \\({long}\\)."),
+            markdown::OPTIONS
+        ),
+        format!("An \\(open one, then $\\({long}\\)$.")
+    );
 }
 
 /// Opening a long document full of math, against the same one with its
