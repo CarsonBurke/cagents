@@ -17,6 +17,8 @@ pub(super) struct NextAccount {
     ends: Option<crate::agent::background::Tasks>,
     /// Why the messages that wait here don't go there by themselves.
     hold: Option<QueueHold>,
+    /// The chat's turn when that began.
+    held_since: u64,
     /// The provider's own queued messages that were asked back, or can't be.
     seen: Vec<String>,
 }
@@ -95,9 +97,10 @@ impl NextAccount {
         &self.label
     }
 
-    /// The move no longer holds the queue.
-    pub(super) fn forget_hold(&mut self) {
-        self.hold = None;
+    /// The reader stopped `turn`, which leaves the queue to them, whatever the
+    /// move held it for before. Whether it did.
+    pub(super) fn yield_hold_to_stop(&mut self, turn: u64) -> bool {
+        self.held_since != turn && self.hold.take().is_some()
     }
 }
 
@@ -191,6 +194,7 @@ impl Runtime {
     fn hold_queue(&mut self, hold: QueueHold, why: impl Into<String>) {
         if let Some(next) = &mut self.next_account {
             next.hold = Some(hold);
+            next.held_since = self.snapshot.turn_generation;
         }
         self.followups_stopped = true;
         self.note_waiting_message(why);
@@ -212,7 +216,12 @@ impl Runtime {
     /// The provider's own queued messages, where it holds them for the reader
     /// and none is on its way here.
     fn kept_by_provider(&self) -> usize {
-        if self.snapshot.busy || !self.snapshot.capabilities.queue_holds || self.awaits_recall() {
+        if self.snapshot.busy
+            || !self.snapshot.capabilities.queue_holds
+            || self.awaits_recall()
+            // Send now is taking them already.
+            || self.snapshot.send_now.is_some_and(chat::SendNow::in_flight)
+        {
             return 0;
         }
         self.snapshot
@@ -220,25 +229,6 @@ impl Runtime {
             .iter()
             .filter(|message| !self.queue_taken_back(&message.id))
             .count()
-    }
-
-    /// Whether Send now asks once more for what the provider wouldn't let go
-    /// of, rather than send it on the account the chat is leaving.
-    pub(super) fn asks_again_to_move_queue(&mut self) -> bool {
-        if self.snapshot.busy
-            || !self
-                .snapshot
-                .queued_messages
-                .iter()
-                .any(|message| self.provider_take_back(message))
-        {
-            return false;
-        }
-        let Some(next) = &mut self.next_account else {
-            return false;
-        };
-        next.seen.clear();
-        true
     }
 
     /// Queues here the message the provider let go of for the move, behind
@@ -309,7 +299,6 @@ impl Cagents {
                 runtime.forget_next_account();
                 runtime.next_account = next;
                 runtime.drop_attempt_note();
-                runtime.drop_waiting_message_note();
                 // What waits here goes where the footer now says.
                 return self.dispatch_queued(target);
             }
@@ -374,6 +363,7 @@ impl Cagents {
             session,
             ends: None,
             hold: None,
+            held_since: 0,
             seen: Vec::new(),
         }))
     }
