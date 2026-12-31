@@ -1711,6 +1711,26 @@ class AppPass(unittest.TestCase):
             data = answer(*command) if callable(answer) else answer
             return (1, None, "", data) if isinstance(data, str) else (0, {"ok": True, "data": data}, "", "")
 
+    def test_three_turns_may_take_longer_than_one_but_not_forever(self):
+        def turns(seconds):
+            clock = SimpleNamespace(now=0.0)
+            def later(pause):
+                clock.now += pause
+            def listed(*_):
+                if clock.now >= seconds and not service.ledger:
+                    service.ledger += [{"event": event, "token": token} for token in "abc"
+                                       for event in ("prompt_start", "prompt_done")]
+                return {"agents": [{"name": "turns", "state": "succeeded" if service.ledger else "running"}]}
+            service = self.Service(agent_list=listed)
+            service._read_ledger = lambda: listed() and service.ledger
+            run = proof.app.App(service, kill=None)
+            with patch.object(proof.app, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=later)):
+                run.finished("turns", *"abc")
+
+        turns(100)
+        with self.assertRaisesRegex(Exception, "turns is running and ran"):
+            turns(130)
+
     def stop(self, obeys, withdraws):
         """A chat of one turn that is stopped, by a service that obeys or not and withdraws what waits or not."""
         state, waiting = ["running"], []

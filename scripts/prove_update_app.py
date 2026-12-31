@@ -99,8 +99,11 @@ class App:
                      f"the provider never got {token}")
 
     def finished(self, name, *tokens):
+        """Waits until `name` has done all `tokens`. Nobody waits for that in the app: it only has to happen, and
+        the stand-in provider saves each step to a disk that others use too, so each turn gets time of its own."""
         until(lambda: ran_once(self.events(), *tokens) and self.agent(name)["state"] == "succeeded",
-              lambda: f"{name} is {self.agent(name)['state']} and ran {[(token, count(self.events(), 'prompt_start', token)) for token in tokens]}")
+              lambda: f"{name} is {self.agent(name)['state']} and ran {[(token, count(self.events(), 'prompt_start', token)) for token in tokens]}",
+              PATIENCE * (1 + len(tokens)))
 
     # The parts.
 
