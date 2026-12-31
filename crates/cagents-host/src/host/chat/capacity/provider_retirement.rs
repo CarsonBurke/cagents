@@ -12,6 +12,10 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const IMMEDIATE_REPLACEMENT_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const UNKNOWN_CACHE_IDLE: Duration = Duration::from_secs(30 * 60);
+/// How long after its latest request an idle Codex stops. Its cache doesn't
+/// matter here: OpenAI keeps it, and a resumed thread sends the same
+/// instructions, history and cache key, so it still reads it.
+const CODEX_IDLE: Duration = Duration::from_secs(5 * 60);
 
 #[cfg(target_os = "macos")]
 static WAKE: std::sync::LazyLock<(Mutex<u64>, Condvar)> =
@@ -114,11 +118,17 @@ pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
     Ok(())
 }
 
-fn deadline(finished_at: u64, cache_expires_at: Option<u64>) -> u64 {
-    cache_expires_at.map_or_else(
+/// When a provider idle since `finished_at` stops: at `due_at`, where its
+/// latest request says, but never before it finished.
+fn deadline(finished_at: u64, due_at: Option<u64>) -> u64 {
+    due_at.map_or_else(
         || finished_at.saturating_add(UNKNOWN_CACHE_IDLE.as_millis() as u64),
-        |expiry| expiry.max(finished_at),
+        |due_at| due_at.max(finished_at),
     )
+}
+
+fn codex_due_at(requested_at: Option<u64>) -> Option<u64> {
+    requested_at.map(|at| at.saturating_add(CODEX_IDLE.as_millis() as u64))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,7 +241,8 @@ fn exited_outdated_candidate(
 }
 
 impl Candidate {
-    /// Whether the provider has been idle past its prompt cache. A helper from
+    /// Whether the provider has been idle past its prompt cache, or Codex for
+    /// [`CODEX_IDLE`]. A helper from
     /// another version waits as long as any other: after an update every helper
     /// is one, and stopping them all then would have every chat start its
     /// provider again for its next prompt.
@@ -239,20 +250,19 @@ impl Candidate {
         if self.replace_immediately {
             return true;
         }
-        let cache_expires_at = if matches!(self.provider, Provider::Claude | Provider::Codex) {
-            let (activity, context_tokens) = self.handle.prompt_cache();
-            state
-                .services
-                .prompt_cache()
-                .estimate(self.provider, None, activity, context_tokens)
-                .map(|cache| cache.expires_at())
-        } else {
-            None
+        let due_at = match self.provider {
+            Provider::Claude => {
+                let (activity, context_tokens) = self.handle.prompt_cache();
+                state
+                    .services
+                    .prompt_cache()
+                    .estimate(self.provider, None, None, activity, context_tokens)
+                    .map(|cache| cache.expires_at())
+            }
+            Provider::Codex => codex_due_at(self.handle.prompt_cache().0.requested_at),
+            Provider::Omp | Provider::Antigravity | Provider::Muse => None,
         };
-        now >= deadline(
-            self.finished_at.unwrap_or(observed_idle_at),
-            cache_expires_at,
-        )
+        now >= deadline(self.finished_at.unwrap_or(observed_idle_at), due_at)
     }
 }
 
@@ -844,6 +854,12 @@ mod tests {
         assert_eq!(deadline(finished, Some(600_000)), 600_000);
         assert_eq!(deadline(finished, Some(60_000)), finished);
         assert_eq!(deadline(finished, None), finished + 30 * 60 * 1000);
+    }
+
+    #[test]
+    fn an_idle_codex_stops_five_minutes_after_its_latest_request() {
+        assert_eq!(codex_due_at(Some(60_000)), Some(360_000));
+        assert_eq!(codex_due_at(None), None);
     }
 
     #[test]
