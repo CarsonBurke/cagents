@@ -611,7 +611,7 @@ person may. What it does there is its own:
 - A channel it opens for a candidate has an agent's name, which the person's
   own replaces.
 - Nothing it does marks a candidate or an item as seen by the person. Only the
-  person's window and phone do that.
+  person's phone does that.
 - A run the queue starts has its automation's permissions, whoever queued the
   item.
 
