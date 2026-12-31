@@ -1604,6 +1604,19 @@ impl Cagents {
         })
     }
 
+    /// Whether the chat of the start `attempted` is attached by another one,
+    /// though its provider may not be ready yet. What that connection reports
+    /// next settles what waited for the start.
+    pub(super) fn chat_came_back_otherwise(&self, attempted: Target) -> bool {
+        matches!(
+            self.cards.get(&attempted.card),
+            Some(CardRuntime::Chat(runtime))
+                if runtime.target != attempted
+                    && runtime.connected()
+                    && !runtime.provider_stopped()
+        )
+    }
+
     /// An authoritative upgrade can arrive before or during an ordinary
     /// reconnect. Keep the live Content owner, but admit the canonical target
     /// through the same exact lineage and durable checkpoint as a cached pane.
@@ -1669,6 +1682,11 @@ impl Cagents {
             return (Task::none(), None);
         };
         assert!(runtime.awaiting_admission());
+        if !resolve_upgrade {
+            // Only an explicit retry reconnects it. A message that waited for
+            // it is the reader's draft again rather than sent by that retry.
+            runtime.return_unconnected_followups();
+        }
         // The canonical pane may already belong to a close. Admit it
         // through that lifecycle before considering any upgrade attachment.
         let close = match &pane.kind {

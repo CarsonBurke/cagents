@@ -194,8 +194,6 @@ impl Cagents {
             // canonical actor. Keep it as an inert copy and leave
             // reconnection explicit; no provider restart is authorized.
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
-                // A message that waited for it is the reader's draft again.
-                runtime.return_unconnected_followups();
                 runtime.connection = Connection::AwaitingAdmission;
             }
             if let Some(pane) = self
