@@ -1472,7 +1472,7 @@ pub fn layout<Message>(
 }
 
 /// What of `text` goes in as it is pasted or dropped.
-fn pasted(text: &str, keeps_lines: bool) -> String {
+fn pasted_text(text: &str, keeps_lines: bool) -> String {
     let line = |c| keeps_lines && matches!(c, '\n' | '\t');
     text.chars()
         .filter(|c| !c.is_control() || line(*c))
@@ -2260,7 +2260,7 @@ pub fn update<'a, Message: Clone + 'static>(
             if state.is_focused() && !state.is_read_only && (on_input.is_some() || manage_value) {
                 let mut pasted = false;
                 for text in state.pending_paste.drain_ready() {
-                    let filtered = pasted(&text, keeps_lines);
+                    let filtered = pasted_text(&text, keeps_lines);
                     let content = Value::new(&filtered);
                     if state.paste_held {
                         state.is_pasting = Some(content.clone());
@@ -2421,7 +2421,7 @@ pub fn update<'a, Message: Clone + 'static>(
                     return;
                 };
 
-                let filtered = pasted(&content, keeps_lines);
+                let filtered = pasted_text(&content, keeps_lines);
                 apply_paste(
                     unsecured_value,
                     &mut state.cursor,
@@ -3281,6 +3281,11 @@ fn measure_cursor_and_scroll_offset(
     let byte_index = value.byte_index_at_grapheme(cursor_index);
     let position = paragraph
         .cursor_position(0, byte_index, affinity)
+        .or_else(|| {
+            // Of several lines only the first shows, and what is past it is at its end.
+            let end = value.to_string().find('\n')?;
+            paragraph.cursor_position(0, end.min(byte_index), affinity)
+        })
         .unwrap_or(Point::ORIGIN);
 
     // The visible window in paragraph coordinates is:

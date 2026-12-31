@@ -858,6 +858,54 @@ mod tests {
         }
     }
 
+    /// Only the first of several lines shows. What is typed after a paste goes in
+    /// at the end of the last, so the caret isn't at the start of the field.
+    #[test]
+    fn the_caret_is_past_the_first_line_when_it_is_on_a_later_one() {
+        use cosmic::iced::core::InputMethod;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let caret = |value: &'static str| {
+            let mut field = TextInput::new("Command", value)
+                .on_input(|value| value)
+                .keeps_lines();
+            let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+            let limits = layout::Limits::new(Size::ZERO, FIELD);
+            let node = field.layout(&mut tree, &renderer, &limits);
+            let layout = Layout::new(&node);
+            dispatch(
+                &mut field,
+                &mut tree,
+                &renderer,
+                layout,
+                Action::Focus,
+                None,
+            );
+            tree.children[0]
+                .state
+                .downcast_mut::<widget::text_input::State>()
+                .move_cursor_to_end();
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            field.update(
+                &mut tree,
+                &redraw(),
+                layout,
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &layout.bounds(),
+            );
+            let InputMethod::Enabled { cursor, .. } = shell.input_method() else {
+                panic!("the field has the keyboard");
+            };
+            cursor.x
+        };
+        assert!(caret("set -eu") > caret(""));
+        assert_eq!(caret("set -eu\ncat inbox"), caret("set -eu"));
+    }
+
     /// The desktop's primary selection, answered at once.
     struct PrimarySelection(String);
 
