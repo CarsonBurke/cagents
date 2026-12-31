@@ -17,8 +17,8 @@
 # the side's ceditor, which native-evidence doesn't build; without it the scene
 # stops after the pane.
 #
-# The scene commits report.md to the fixture's project. The conversation's one
-# turn runs `cagents pane open report.md`. It shoots, with the side's prefix as
+# The scene commits report.md to the fixture's project. The conversation's
+# turns run `cagents pane open` for report.md and long.md. It shoots, with the side's prefix as
 # native-evidence does:
 #
 #   formulas-pane      the report previewed in an editor pane
@@ -112,6 +112,8 @@ git -C "$project" -c user.name=Fixture -c user.email=fixture@example.invalid \
     commit --quiet -m 'Add the notes' >/dev/null 2>&1 || log "the notes were already committed"
 
 printf '%s\n' 'cagents pane open report.md' >"$config/fixture-run-once"
+# The second question waits for the first turn to end.
+printf '%s\n' 2 >"$config/fixture-first-turn-seconds"
 printf '%s\n' 'The notes are beside us.' >"$config/fixture-reply.md"
 
 # A fresh fixture has no project open yet; opening one again is harmless.
