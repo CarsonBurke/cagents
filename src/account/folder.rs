@@ -1,5 +1,6 @@
-//! Which agent a folder with a login in it belongs to, told by the files it
-//! holds. Only their names are looked at: a sign-in file is never opened.
+//! Which agent a folder with a login in it belongs to, told by the names of
+//! the files its CLI leaves there as it runs. The sign-in itself is the CLI's
+//! own business, so its file isn't among them.
 
 use std::{
     fs,
@@ -12,29 +13,15 @@ use crate::agent::Provider;
 /// The most entries of the home folder looked through for logins.
 const LOOKED_THROUGH: usize = 4_096;
 
-/// The file `provider`'s CLI keeps its sign-in in, within its home. On macOS
-/// Claude Code uses the keychain instead, so it may be missing there.
-fn sign_in_file(provider: Provider) -> Option<&'static str> {
-    match provider {
-        Provider::Claude => Some(".credentials.json"),
-        Provider::Codex => Some("auth.json"),
-        Provider::Antigravity => Some("antigravity-cli/antigravity-oauth-token"),
-        Provider::Omp | Provider::Muse => None,
-    }
-}
-
-/// Whether `folder` holds a file only `provider`'s CLI makes, or two that
-/// together are only its own.
+/// Whether `folder` holds what only `provider`'s CLI leaves there.
 fn belongs_to(folder: &Path, provider: Provider) -> bool {
     let has = |name: &str| folder.join(name).exists();
-    let signed_in = sign_in_file(provider).is_some_and(has);
-    signed_in
-        || match provider {
-            Provider::Claude => has("projects") && (has("settings.json") || has("history.jsonl")),
-            Provider::Codex => has("sessions") && (has("config.toml") || has("history.jsonl")),
-            Provider::Antigravity => has("antigravity-cli"),
-            Provider::Omp | Provider::Muse => false,
-        }
+    match provider {
+        Provider::Claude => has("projects") && (has("settings.json") || has("history.jsonl")),
+        Provider::Codex => has("sessions") && (has("config.toml") || has("history.jsonl")),
+        Provider::Antigravity => has("antigravity-cli"),
+        Provider::Omp | Provider::Muse => false,
+    }
 }
 
 /// The agent whose folder this is, or `None` where its files name none, or
@@ -46,9 +33,10 @@ pub fn provider_of(folder: &Path) -> Option<Provider> {
     owners.next().filter(|_| owners.next().is_none())
 }
 
-/// The folders beside the agents' own ones in `user_home` that hold a login
-/// no account in `registry` uses, by name.
-pub fn unused_logins(
+/// The folders beside the agents' own ones in `user_home` that an agent has
+/// run in and no account in `registry` uses, by name. Whether one is still
+/// signed in shows once it is added.
+pub fn unused_folders(
     user_home: &Path,
     registry: &Registry,
     homes: Option<&Homes>,
@@ -75,9 +63,8 @@ pub fn unused_logins(
         .filter_map(|entry| {
             let path = entry.path();
             let provider = provider_of(&path)?;
-            let signed_in = path.join(sign_in_file(provider)?).exists();
             let home = fs::canonicalize(&path).ok()?;
-            (signed_in && !used.contains(&home)).then_some((provider, path))
+            (!used.contains(&home)).then_some((provider, path))
         })
         .collect();
     found.sort_by(|one, other| one.1.cmp(&other.1));
@@ -107,16 +94,16 @@ mod tests {
     fn a_folder_s_files_say_whose_it_is_or_leave_it_open() {
         let root = tempfile::tempdir().unwrap();
         for (index, (files, provider)) in [
-            (&[".credentials.json"][..], Some(Provider::Claude)),
-            (&["projects/", "settings.json"], Some(Provider::Claude)),
-            (&["auth.json"], Some(Provider::Codex)),
+            (&["projects/", "settings.json"][..], Some(Provider::Claude)),
+            (&["projects/", "history.jsonl"], Some(Provider::Claude)),
             (&["sessions/", "config.toml"], Some(Provider::Codex)),
+            (&["sessions/", "history.jsonl"], Some(Provider::Codex)),
             (&["antigravity-cli/"], Some(Provider::Antigravity)),
             // A project's folder, an empty one and one two agents share.
             (&["projects/", "README.md"], None),
             (&["config.toml"], None),
             (&[], None),
-            (&["auth.json", ".credentials.json"], None),
+            (&["projects/", "sessions/", "history.jsonl"], None),
         ]
         .into_iter()
         .enumerate()
@@ -127,25 +114,17 @@ mod tests {
         assert_eq!(provider_of(&root.path().join("missing")), None);
     }
 
-    /// A sign-in file nobody may read is found all the same, as it is never
-    /// opened.
     #[test]
-    fn a_login_is_found_unread_until_an_account_uses_it() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn a_folder_an_agent_ran_in_is_found_until_an_account_uses_it() {
         let root = tempfile::tempdir().unwrap();
-        let work = folder(root.path(), ".claude-work", &[".credentials.json"]);
-        let second = folder(root.path(), ".codex-2", &["auth.json"]);
-        fs::set_permissions(second.join("auth.json"), fs::Permissions::from_mode(0o000)).unwrap();
-        folder(
-            root.path(),
-            ".codex-signed-out",
-            &["config.toml", "sessions/"],
-        );
-        folder(root.path(), "claude-elsewhere", &[".credentials.json"]);
+        let claude = ["projects/", "settings.json"];
+        let work = folder(root.path(), ".claude-work", &claude);
+        let second = folder(root.path(), ".codex-2", &["sessions/", "config.toml"]);
+        folder(root.path(), ".codex-empty", &["config.toml"]);
+        folder(root.path(), "claude-elsewhere", &claude);
         let mut registry = Registry::default();
         assert_eq!(
-            unused_logins(root.path(), &registry, None),
+            unused_folders(root.path(), &registry, None),
             [
                 (Provider::Claude, work.clone()),
                 (Provider::Codex, second.clone())
@@ -162,7 +141,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            unused_logins(root.path(), &registry, None),
+            unused_folders(root.path(), &registry, None),
             [(Provider::Codex, second)]
         );
     }
