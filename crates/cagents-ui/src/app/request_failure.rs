@@ -6,6 +6,8 @@ use crate::{automations::Request, control::ControlError, terminal_ipc::ProtocolE
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Activity {
     ViewAutomations,
+    /// Reading one run of a bot.
+    ViewRun,
     ChangeAutomations,
     /// Reading which devices a bot answers.
     ReadBotDevices,
@@ -62,10 +64,9 @@ impl Activity {
             Request::List { .. }
             | Request::Show { .. }
             | Request::History { .. }
-            | Request::ShowFiring { .. }
-            | Request::ShowRun { .. }
             | Request::PromptAnswering
             | Request::PromptDecisions { .. } => Self::ViewAutomations,
+            Request::ShowFiring { .. } | Request::ShowRun { .. } => Self::ViewRun,
             Request::Proposal { .. } | Request::PendingProposals { .. } => Self::ViewApprovals,
             Request::ResolveProposal { .. } => Self::DecideApproval,
             Request::Audit { .. } => Self::ViewLifecycle,
@@ -82,6 +83,7 @@ impl Activity {
     fn verb(self) -> &'static str {
         match self {
             Self::ViewAutomations => "view bots",
+            Self::ViewRun => "open this run",
             Self::ChangeAutomations => "change bots",
             Self::ReadBotDevices => "read your devices",
             Self::ViewApprovals => "view requests for new bots",
@@ -399,6 +401,7 @@ mod tests {
                 "Couldn't approve or decline requests for new bots.",
             ),
             (Activity::ViewAutomations, "Couldn't view bots."),
+            (Activity::ViewRun, "Couldn't open this run."),
             (Activity::ReadBotDevices, "Couldn't read your devices."),
         ] {
             let internal = || ControlError::Remote {

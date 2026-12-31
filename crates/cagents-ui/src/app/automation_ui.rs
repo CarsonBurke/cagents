@@ -1284,6 +1284,12 @@ impl Cagents {
             .automation_ui
             .take_focus()
             .filter(|_| !self.modal_is_open())
+            // A run read again may fail once the person has gone on to
+            // another pane, which keeps the keyboard.
+            .filter(|control| {
+                *control != crate::automation_ui::retry_run_button_id()
+                    || self.bots_page_is_focused()
+            })
             .map_or_else(Task::none, |control| {
                 // The key that opened the page isn't an answer to it.
                 crate::interaction::rest_answer_key(crate::interaction::SECOND_PRESS);
