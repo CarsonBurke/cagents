@@ -1747,7 +1747,7 @@ pub(super) mod tests {
         drop(app.chrome_popup_surface_closed(surface));
         assert!(shown_surface(&app).is_none());
         assert_eq!(app.switcher_in_window(), Some(SwitcherInWindow::Kept));
-        assert!(app.workspace_switcher_open(), "the hold goes on");
+        assert!(app.workspace_switcher_held(), "the hold goes on");
         assert!(!app.modal_is_surface());
         assert!(app.pane_page_covered(app.workspace.focused().expect("a pane")));
     }
@@ -1781,7 +1781,7 @@ pub(super) mod tests {
         }));
         drop(app.update(Message::WorkspaceSwitcherReleased(since)));
         assert_eq!(app.active_workspace_destination(), selected);
-        assert!(!app.workspace_switcher_open());
+        assert!(!app.workspace_switcher_held());
         drop(app.reconcile_chrome_popup(Task::none()));
         assert!(
             app.chrome_popup.shown.is_none(),
