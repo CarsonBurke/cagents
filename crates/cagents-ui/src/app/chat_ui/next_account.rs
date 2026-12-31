@@ -400,6 +400,8 @@ impl Cagents {
             && (session.launch.session_id.is_some() || session.is_unstarted())
             && !self.chat_start_pending(card)
             && self.chat_working_session(card).is_none()
+            && !matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                if runtime.would_lose_schedule())
             // The daemon can stop an idle Codex and open its chat again only
             // on Linux.
             && (cfg!(target_os = "linux")
@@ -818,7 +820,8 @@ impl Cagents {
     }
 
     /// Has every chat give up an account picked for it that was removed, here
-    /// or in another window.
+    /// or in another window, and lets open chats whose last account was removed
+    /// pick up a newly added account and drop their stale removal error.
     pub(in crate::app) fn leave_removed_choices(&mut self) -> Task<Message> {
         let picked: Vec<Target> = self
             .cards
@@ -834,6 +837,22 @@ impl Cagents {
         for target in picked {
             if self.leave_removed_choice(target) {
                 tasks.push(self.dispatch_queued(target));
+            }
+        }
+        let waiting: Vec<CardId> = self.chat_ui.removed_accounts.iter().copied().collect();
+        for card in waiting {
+            let needs_account = matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime)) if runtime.next_account.is_none()
+            );
+            if needs_account && self.goes_on_after_removal(card) {
+                self.show_account_after_removal(card);
+                if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+                    && runtime.next_account.is_some()
+                {
+                    runtime.error = None;
+                    runtime.connect = saved_view::Connect::default();
+                }
             }
         }
         Task::batch(tasks)

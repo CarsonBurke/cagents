@@ -1167,8 +1167,13 @@ impl State {
 
     /// Whether another account can take over the chats of `account`.
     fn has_other_account(&self, account: &AccountState) -> bool {
+        let now = now_ms();
         self.of(account.account.provider).any(|other| {
-            other.id != account.id && !other.account.is_brokered() && other.usage().present
+            other.id != account.id
+                && !other.account.is_brokered()
+                && other.usage().present
+                && self.login_conflict(other).is_none()
+                && !self.signed_out(other, now)
         })
     }
 
