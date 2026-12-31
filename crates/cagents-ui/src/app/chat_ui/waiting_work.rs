@@ -171,7 +171,7 @@ fn remove(chat: TerminalId, id: uuid::Uuid) -> Result<(), String> {
 fn removed(answer: Result<Option<Vec<Entry>>, ControlError>) -> Result<(), String> {
     match answer {
         Ok(Some(_)) => Ok(()),
-        Ok(None) => Err("The cagents daemon running now can't remove messages.".into()),
+        Ok(None) => Err("This version of the background service can't remove queued messages. Update or reopen cagents to remove it.".into()),
         Err(ControlError::Remote { message, .. }) => Err(message),
         Err(error) => Err(format!(
             "cagents didn't say whether it removed the message: {error}"

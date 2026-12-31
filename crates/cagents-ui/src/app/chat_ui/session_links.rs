@@ -23,7 +23,7 @@ fn never_sent(
         .map_err(|error| error.to_string())?
     {
         Reply::Submitted(submitted) => Ok(submitted),
-        _ => Err("The daemon answered something else".into()),
+        _ => Err("The background service sent a reply that couldn't be used. Try again.".into()),
     }
 }
 

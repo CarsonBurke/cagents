@@ -1626,9 +1626,13 @@ pub(super) fn save_lane_view(
             NoticeSeverity::Error,
             "Changes in this window can't be saved".to_owned(),
             format!("Database: {path}\nLast saved: {last_success}"),
-            "Copy anything you haven't sent or saved, then restart cagents. Your chats and terminals keep running."
+            "Copy anything you haven't sent or saved, then reopen this window. Your chats and terminals keep running."
                 .into(),
-            None,
+            Some(
+                crate::ui_controls::button::secondary("Reopen window")
+                    .on_press(Message::DaemonHealthUi(daemon_health_ui::Action::ReopenWindow))
+                    .into(),
+            ),
         ),
     };
     Some(notice_surface(

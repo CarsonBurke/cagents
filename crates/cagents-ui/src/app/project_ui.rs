@@ -4933,7 +4933,7 @@ pub(super) fn worktree_is_listed(subject: &Subject) -> Result<bool, String> {
             .worktrees
             .iter()
             .any(|worktree| worktree.path == subject.path)),
-        _ => Err("Unexpected project navigation reply".into()),
+        _ => Err("The device sent a project reply that couldn't be used. Try again.".into()),
     }
 }
 

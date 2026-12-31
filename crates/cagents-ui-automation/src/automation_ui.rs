@@ -5477,7 +5477,7 @@ impl State {
                 }
                 Ok(Response::Proposal(_) | Response::Proposals(_)) => {
                     self.set_error(
-                        "Unexpected automation approval response".into(),
+                        "The background service sent a reply about this bot that couldn't be used. Try again.".into(),
                         pending.command(),
                     );
                 }
@@ -5487,7 +5487,7 @@ impl State {
                 }
                 Ok(Response::PromptAnswering(_) | Response::PromptDecisions(_)) => {
                     self.set_error(
-                        "Unexpected permission prompt response".into(),
+                        "The background service sent a reply about permission prompts that couldn't be used. Try again.".into(),
                         pending.command(),
                     );
                 }

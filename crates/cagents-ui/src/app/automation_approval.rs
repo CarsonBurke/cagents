@@ -1823,7 +1823,7 @@ impl Cagents {
                                     Ok(Proposal::Command(proposal))
                                 }
                                 crate::commands::Response::Refused(error) => Err(error.to_string()),
-                                _ => Err("Unexpected command approval result".into()),
+                                _ => Err("The background service sent a reply about this command that couldn't be used. Try again.".into()),
                             }
                         } else {
                             match context.request(Request::ResolveProposal {
@@ -1832,7 +1832,7 @@ impl Cagents {
                                 approved,
                             })? {
                                 Response::Proposal(proposal) => Ok(Proposal::Automation(proposal)),
-                                _ => Err("Unexpected automation approval result".into()),
+                                _ => Err("The background service sent a reply about this bot that couldn't be used. Try again.".into()),
                             }
                         }
                     })

@@ -3221,8 +3221,10 @@ impl Cagents {
                     .into_iter()
                     .next()
                     .map(|row| row.path)
-                    .ok_or_else(|| "Unexpected device response".into()),
-                _ => Err("Unexpected device response".into()),
+                    .ok_or_else(|| {
+                        "The device sent a reply that couldn't be used. Try again.".into()
+                    }),
+                _ => Err("The device sent a reply that couldn't be used. Try again.".into()),
             });
             Message::ResumeConversation(Action::KeptDraftDirectory(attempt, result))
         })

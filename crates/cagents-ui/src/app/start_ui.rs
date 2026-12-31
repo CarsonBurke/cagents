@@ -534,10 +534,17 @@ impl Cagents {
                 .is_some_and(SaveHealthState::writer_is_unavailable);
         let mut content = vec![
             if unread {
-                introduction(
-                    "This window’s saved layout couldn’t be opened",
-                    "Your chats are still on this computer. Restart cagents to try again. You can open a project folder now, but this window won’t remember it.",
-                )
+                widget::column::with_children(vec![
+                    introduction(
+                        "This window’s saved layout couldn’t be opened",
+                        "Your chats are still on this computer. Reopen this window to try again. You can open a project folder now, but this window won’t remember it.",
+                    ),
+                    button::secondary("Reopen window")
+                        .on_press(Message::DaemonHealthUi(daemon_health_ui::Action::ReopenWindow))
+                        .into(),
+                ])
+                .spacing(space::S)
+                .into()
             } else {
                 introduction(
                     "Put coding agents to work on your projects",
@@ -781,8 +788,8 @@ impl Cagents {
                     design::body("Every agent is turned off.")
                         .width(Length::Fill)
                         .into(),
-                    button::secondary("Open Settings")
-                        .on_press(Message::Sidebar(SidebarAction::OpenSettings))
+                    button::secondary("Open Accounts")
+                        .on_press(Message::ChatUi(chat_ui::Action::OpenAgentSettings))
                         .into(),
                 ])
                 .spacing(space::M)

@@ -1015,9 +1015,10 @@ fn a_window_that_could_not_read_its_layout_says_so() {
     assert!(!welcomes(&app));
     let (buttons, texts) = page(&app);
     assert!(
-        texts.iter().any(|text| text.contains("Restart cagents")),
+        texts.iter().any(|text| text.contains("Reopen this window")),
         "{texts:?}"
     );
+    assert!(buttons.iter().any(|name| name == "Reopen window"));
     assert!(buttons.iter().any(|name| name == "Open folder"));
 }
 

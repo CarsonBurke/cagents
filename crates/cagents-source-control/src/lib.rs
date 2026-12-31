@@ -643,7 +643,9 @@ fn ask_device<E: From<String>>(
     match send(Operation::Repository(request))? {
         Reply::Repository(encoded) => serde_json::from_str(&encoded)
             .map_err(|error| format!("The device's answer could not be read: {error}").into()),
-        _ => Err("Unexpected device response".to_owned().into()),
+        _ => Err("The device sent a reply that couldn't be used. Try again."
+            .to_owned()
+            .into()),
     }
 }
 

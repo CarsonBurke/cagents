@@ -325,7 +325,8 @@ fn unreplaced(error: crate::control::ControlError) -> Failure {
 }
 
 #[cfg(feature = "ui")]
-const UNEXPECTED: &str = "Unexpected device file reply";
+const UNEXPECTED: &str =
+    "The device sent a reply about this file that couldn't be used. Try again.";
 
 /// Which version of `path` in `root` the selected device holds. It reads the
 /// whole file to say, which `cancel` ends the wait for.

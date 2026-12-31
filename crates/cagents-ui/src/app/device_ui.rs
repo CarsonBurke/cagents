@@ -951,7 +951,7 @@ async fn request_navigation(
     {
         Reply::ProjectNavigation(navigation) => Ok(navigation),
         _ => Err(ReadFailure::Failed(
-            "Unexpected project navigation reply".into(),
+            "The device sent a project reply that couldn't be used. Try again.".into(),
         )),
     }
 }
@@ -3873,7 +3873,9 @@ impl Cagents {
                     }
                     Ok(reply @ (Reply::Saved | Reply::SavedUnconfirmed { .. })) => {
                         let Some(Operation::Write { content, .. }) = pending else {
-                            self.device_ui.notice = Some("Unexpected device response".into());
+                            self.device_ui.notice = Some(
+                                "The device sent a reply that couldn't be used. Try again.".into(),
+                            );
                             return Task::none();
                         };
                         self.device_ui.unconfirmed_save = None;
@@ -3949,7 +3951,10 @@ impl Cagents {
                             kind,
                         });
                     }
-                    Ok(_) => self.device_ui.notice = Some("Unexpected device response".into()),
+                    Ok(_) => {
+                        self.device_ui.notice =
+                            Some("The device sent a reply that couldn't be used. Try again.".into())
+                    }
                 }
                 return Task::none();
             }

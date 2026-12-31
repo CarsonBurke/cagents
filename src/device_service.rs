@@ -2619,7 +2619,9 @@ fn editor_read_on(
         .map_err(reader_message)?;
     match reply {
         Some(editor::Reply::Read(loaded)) => Ok(loaded),
-        Some(editor::Reply::Saved(_)) => Err("Unexpected device editor reply".into()),
+        Some(editor::Reply::Saved(_)) => {
+            Err("The device sent a reply about this file that couldn't be used. Try again.".into())
+        }
         None => match client
             .device_operation(Operation::Read { root, path })
             .map_err(reader_message)?
@@ -2628,7 +2630,9 @@ fn editor_read_on(
                 text,
                 revision: None,
             }),
-            _ => Err("Unexpected device editor reply".into()),
+            _ => Err(
+                "The device sent a reply about this file that couldn't be used. Try again.".into(),
+            ),
         },
     }
 }
@@ -2756,7 +2760,7 @@ pub fn request_editor_write(request: editor::Request) -> Result<editor::Saved, F
             "This device does not support versioned file saves.".into(),
         )),
         Ok(Some(_)) => Err(FileSaveFailure {
-            message: "Unexpected device editor reply".into(),
+            message: "The device sent a reply about this file that couldn't be used. Check the file before saving again.".into(),
             outcome_unknown: true,
         }),
         Err(error) => Err(editor_save_failure(error)),
@@ -3032,7 +3036,7 @@ pub fn request_worktree_removal_on(
             .map_err(reader_message)?
         {
             Some(RemovalReply::Removed) => Ok(()),
-            Some(RemovalReply::Checked(_)) => Err("Unexpected worktree removal reply".into()),
+            Some(RemovalReply::Checked(_)) => Err("The device sent a reply about removing this worktree that couldn't be used. Try again.".into()),
             // Preflight received a bound checkout identity, so an older or
             // downgraded daemon cannot verify that the checkout still matches.
             None => Err(crate::worktree_cleanup::WORKTREE_CHANGED.into()),
@@ -3048,7 +3052,7 @@ pub fn request_worktree_removal_on(
                 .map_err(reader_message)?
             {
                 Reply::Text(_) => Ok(()),
-                _ => Err("Unexpected worktree removal reply".into()),
+                _ => Err("The device sent a reply about removing this worktree that couldn't be used. Try again.".into()),
             }
         }
     }

@@ -34,6 +34,7 @@ pub(super) struct State {
 #[derive(Clone, Debug)]
 pub enum Action {
     Open,
+    ReopenWindow,
     CheckAgain {
         generation: u64,
     },
@@ -174,6 +175,23 @@ impl Cagents {
                     self.focus_after_closing(ModalLayer::DaemonHealth)
                 }
             }
+            Action::ReopenWindow => {
+                if self.window_exit.exit.is_some() {
+                    return Task::none();
+                }
+                match spawn_reopen_after_exit() {
+                    Ok(()) => self.commit_application_exit(None),
+                    Err(error) => {
+                        self.status = Some(TransientNotice::error(
+                            Raised::Asked,
+                            format!(
+                                "Couldn't reopen this window automatically. Close and open cagents again. {error}"
+                            ),
+                        ));
+                        Task::none()
+                    }
+                }
+            }
             _ => Task::none(),
         }
     }
@@ -298,21 +316,36 @@ impl Cagents {
             return None;
         }
         let (detail, alike) = health_details(&self.daemon_health_ui.health)?;
-        let restart = crate::ui_controls::button::secondary("Restart background service")
-            .instead(
-                if self.daemon_health_ui.starting_only {
-                    "Starting…"
-                } else {
-                    "Restarting…"
-                },
-                self.daemon_health_ui.restarting,
-            )
-            .on_press_maybe(
-                (!self.daemon_health_ui.restarting && !self.modal_is_open())
-                    .then_some(Message::DaemonHealthUi(Action::Open)),
-            )
-            .into();
-        Some(health_banner(detail, alike, Some(restart)))
+        let incompatible = matches!(
+            self.daemon_health_ui.health,
+            daemon_health::State::Incompatible { .. }
+        );
+        let action: Element<'_, Message> = if incompatible {
+            // Reopening the window reconnects cleanly without stopping any
+            // running chats, terminals, or subagents.
+            crate::ui_controls::button::primary("Reopen window")
+                .on_press_maybe(
+                    (!self.modal_is_open())
+                        .then_some(Message::DaemonHealthUi(Action::ReopenWindow)),
+                )
+                .into()
+        } else {
+            crate::ui_controls::button::secondary("Restart background service")
+                .instead(
+                    if self.daemon_health_ui.starting_only {
+                        "Starting…"
+                    } else {
+                        "Restarting…"
+                    },
+                    self.daemon_health_ui.restarting,
+                )
+                .on_press_maybe(
+                    (!self.daemon_health_ui.restarting && !self.modal_is_open())
+                        .then_some(Message::DaemonHealthUi(Action::Open)),
+                )
+                .into()
+        };
+        Some(health_banner(detail, alike, Some(action)))
     }
 
     pub(super) fn daemon_health_dialog(&self) -> Option<Element<'_, Message>> {
@@ -809,6 +842,67 @@ impl iced::advanced::widget::Operation for HealthFocus {
     }
 }
 
+/// Spawns a replacement `cagents ui` once this process exits, so reopening a
+/// mismatched or wedged window leaves running chats and terminals untouched.
+fn spawn_reopen_after_exit() -> Result<(), String> {
+    let launcher = cagents::companion::Product::Cli
+        .beside_current()
+        .map_err(|error| error.to_string())?;
+    if !launcher.is_file() {
+        return Err(format!(
+            "the cagents launcher was not found beside this executable at {}",
+            launcher.display()
+        ));
+    }
+    let mut command = cagents::descriptor_limit::companion("/bin/sh");
+    command
+        .arg("-c")
+        .arg(
+            "pid=\"$1\"; shift; i=0; while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done; exec \"$@\"",
+        )
+        .arg("--")
+        .arg(std::process::id().to_string())
+        .arg(&launcher);
+    match crate::device::selected() {
+        Some(device) => {
+            let slot = crate::instance::window_slot();
+            let origin = crate::device::placement::origin(&device.name, slot)
+                .ok()
+                .flatten();
+            command.args(["--device", &device.name, "ui"]);
+            if let Some(origin) = origin {
+                command.args(["--window", &origin]);
+            }
+        }
+        None => {
+            command.args([
+                "--device",
+                "local",
+                "ui",
+                "--window",
+                crate::instance::window_slot(),
+            ]);
+        }
+    }
+    for name in cagents::instance::UI_LAUNCH_ENVIRONMENT {
+        command.env_remove(name);
+    }
+    command
+        .env(cagents::instance::UI_LAUNCH_FROM_APP_ENV, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,6 +1006,32 @@ mod tests {
             })),
         );
         assert!(app.own_daemon_health_banner().is_some());
+    }
+
+    #[test]
+    fn an_incompatible_service_offers_reopen_window_instead_of_restart() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(
+            app.update(Message::DaemonHealth(daemon_health::State::Incompatible {
+                since: std::time::SystemTime::UNIX_EPOCH,
+                actual: crate::terminal_ipc::PROTOCOL_VERSION + 1,
+            })),
+        );
+        let mut banner = app.own_daemon_health_banner().expect("banner shown");
+        let labels: Vec<String> = super::super::tests::accessible_nodes(
+            &mut banner,
+            &crate::ui_controls::accessibility_probe::headless_renderer(),
+            iced::Size::new(1200.0, 200.0),
+        )
+        .into_iter()
+        .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect();
+        assert!(labels.contains(&"Reopen window".to_owned()), "{labels:?}");
+        assert!(
+            !labels.contains(&"Restart background service".to_owned()),
+            "{labels:?}"
+        );
     }
 
     /// A stop reads as one, and one that is stuck says what to do next where
