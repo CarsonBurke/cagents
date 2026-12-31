@@ -1210,8 +1210,9 @@ impl Reader {
                 .find(|(_, held)| held.as_ref() == Some(source))
                 .map(|(item, _)| item.id.clone())
         });
-        let reader = |open: &Open, source: &TextCopySource| {
-            open.store.text_copy(source, offset).map_err(Failure::from)
+        let reader = |open: &mut Open, source: &TextCopySource| -> Result<TextCopyPage, Failure> {
+            let reader = open.store.reader().map_err(String::from)?;
+            Ok(reader.text_copy(source, offset)?)
         };
         let Some(row) = row else {
             return reader(self.reading()?, source);
