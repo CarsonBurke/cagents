@@ -992,3 +992,105 @@ fn a_worktree_made_while_another_cannot_be_planned_is_polled() {
         Some(BTreeSet::from([made]))
     );
 }
+
+/// Adding a brand-new untracked file to a watched worktree without touching
+/// any tracked file or Git metadata updates its dirty status on the Work board.
+#[test]
+fn adding_an_untracked_file_to_a_watched_worktree_updates_its_board_status() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repository");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "Watch fixture"]);
+    git(&root, &["config", "user.email", "watch@example.invalid"]);
+    std::fs::write(root.join("README"), "tracked\n").unwrap();
+    git(&root, &["add", "README"]);
+    git(&root, &["commit", "-qm", "fixture"]);
+    let linked = directory.path().join("linked");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let root = root.canonicalize().unwrap();
+    let linked = linked.canonicalize().unwrap();
+    let repository = root.join(".git");
+    let handle = fixture_handle();
+    let id = handle.shared().track(&repository, "fixture", 0, None).id;
+    let watcher = WatchFixture::default();
+    let mut scanner = Scanner {
+        monitor: Some(watcher.start(|| {})),
+        ..Scanner::default()
+    };
+    let later = now_unix_ms() + crate::work::ACTIVE_WINDOW_MS + 1;
+    let rescan = |scanner: &mut Scanner| {
+        handle
+            .shared()
+            .projects
+            .get_mut(&repository)
+            .unwrap()
+            .last_scan = Some(Instant::now() - SCAN_SPACING);
+        complete_scan_at(scanner, &handle, later);
+    };
+    complete_scan_at(&mut scanner, &handle, later);
+    scanner.configure(&handle);
+    coverage(&mut scanner, &handle, id, true);
+    if handle.shared().projects[&repository].pending.is_some() {
+        rescan(&mut scanner);
+    }
+
+    let before = handle.shared().projects[&repository].local.clone().unwrap();
+    let primary_id = before
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.path == root)
+        .unwrap()
+        .id;
+    let linked_before = before
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.path == linked)
+        .unwrap()
+        .clone();
+    assert_eq!(before.worktrees[0].dirty.as_ref().unwrap().paths, 0);
+
+    // Create an untracked file in the watched primary checkout without editing
+    // any tracked file or touching .git.
+    let new_file = root.join("brand-new.txt");
+    std::fs::write(&new_file, "untracked\n").unwrap();
+    watcher.emit(EventKind::Create(CreateKind::File), new_file);
+    scanner.drain(&handle);
+    {
+        let shared = handle.shared();
+        let pending = shared.projects[&repository]
+            .pending
+            .as_ref()
+            .expect("untracked event should queue a scan");
+        assert!(pending.untracked_only());
+        assert_eq!(pending.untracked, BTreeSet::from([primary_id]));
+    }
+    rescan(&mut scanner);
+
+    let after = handle.shared().projects[&repository].local.clone().unwrap();
+    let primary_after = after
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.path == root)
+        .unwrap();
+    let linked_after = after
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.path == linked)
+        .unwrap();
+    assert_eq!(primary_after.dirty.as_ref().unwrap().paths, 1);
+    assert_eq!(
+        linked_after.status_read_at, linked_before.status_read_at,
+        "sibling worktrees are not re-read for another worktree's untracked file"
+    );
+}
