@@ -458,6 +458,40 @@ pub fn before_history_extents<T>(_: &T) -> bool {
 thread_local! {
     /// The older protocol this thread is decoding a message from.
     static DECODING_FROM: Cell<Option<u16>> = const { Cell::new(None) };
+    /// The older protocol of the peer this thread is encoding a message for,
+    /// kept separate from fixed-shape `Recorded<T, PROTOCOL>` layout scopes so
+    /// newer `Provider` variants still encode for current peers while remaining
+    /// withheld from peers that predate them.
+    static PEER_PROTOCOL: Cell<Option<u16>> = const { Cell::new(None) };
+}
+
+/// Runs `encode` with this thread encoding for a peer of `protocol`, scoping
+/// peer-capability checks such as [`peer_before`] without changing fixed-shape
+/// capability layouts.
+pub(crate) fn with_peer_protocol<R>(protocol: u16, encode: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u16>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PEER_PROTOCOL.set(self.0);
+        }
+    }
+    let older = (protocol < PROTOCOL_VERSION).then_some(protocol);
+    let _restore = Restore(PEER_PROTOCOL.replace(older));
+    encode()
+}
+
+/// Runs `encode` with this thread encoding struct fields in `protocol`'s fixed
+/// layout while preserving the enclosing peer protocol for [`peer_before`].
+pub(crate) fn encoding_layout<R>(protocol: u16, encode: impl FnOnce() -> R) -> R {
+    cagents_repository::peer_encoding::encoding_for(
+        (protocol < PROTOCOL_VERSION).then_some(protocol),
+        encode,
+    )
+}
+
+/// Whether the peer being encoded for predates `protocol`.
+pub(crate) fn peer_before(protocol: u16) -> bool {
+    PEER_PROTOCOL.get().is_some_and(|older| older < protocol)
 }
 
 /// Runs `encode` with this thread encoding for a client of `protocol`, so that
@@ -470,10 +504,7 @@ thread_local! {
 /// write to a client must serialize inside this scope (as
 /// `ServerEnvelopeRef::serialize` does).
 pub fn encoding_for<R>(protocol: u16, encode: impl FnOnce() -> R) -> R {
-    cagents_repository::peer_encoding::encoding_for(
-        (protocol < PROTOCOL_VERSION).then_some(protocol),
-        encode,
-    )
+    with_peer_protocol(protocol, || encoding_layout(protocol, encode))
 }
 
 /// Runs `decode` with this thread decoding a message from a peer of

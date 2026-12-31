@@ -657,9 +657,7 @@ impl Provider {
 
     /// Whether the client being encoded for, if any, knows this provider.
     fn is_encodable(self) -> bool {
-        !self
-            .since()
-            .is_some_and(crate::terminal_ipc::encoding_before)
+        !self.since().is_some_and(crate::terminal_ipc::peer_before)
     }
 
     /// Every provider in declaration order, for menus and for recognizing the

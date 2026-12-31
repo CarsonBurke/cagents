@@ -771,6 +771,7 @@ pub use peer_encoding::{
     before_work_descriptions, before_worktree_head_comparison, decoding_before, decoding_from,
     encoding_before, encoding_for,
 };
+pub(crate) use peer_encoding::{encoding_layout, peer_before, with_peer_protocol};
 
 fn terminal_minimum_contrast_wire<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
