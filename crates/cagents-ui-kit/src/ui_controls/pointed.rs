@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn a_named_row_is_named_once_in_the_tree() {
         let row: Element<'_, ()> = pointed(
-            cosmic::widget::container(Space::new()).id(Id::new("row")),
+            cosmic::widget::button::custom(Space::new()).id(Id::new("row")),
             None,
         );
         let mut tree = Tree::new(&row);
