@@ -446,6 +446,9 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
             "Codex sign-in is no longer valid. Sign in to the account on your computer to continue.",
         );
     }
+    if let Some(blocked) = blocked_text(provider, message) {
+        return Cow::Owned(blocked);
+    }
     if provider == Provider::Codex {
         return Cow::Borrowed(codex_words(message));
     }
@@ -463,6 +466,35 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
         ClaudeLogin::Unrenewed => "Try again, or open this chat on your computer.",
     };
     Cow::Owned(format!("{}. {action}", login.summary()))
+}
+
+/// What the phone says of a request the provider's service turned down, as the
+/// desktop does: its words alone read as a lost connection. A reason it gives
+/// follows.
+fn blocked_text(provider: Provider, message: &str) -> Option<String> {
+    chat::failure::Failure::parse(provider, message)
+        .filter(|failure| failure.kind == chat::failure::FailureKind::Blocked)
+        .map(|failure| match failure.reason {
+            Some(reason) => format!("{}. {reason}", failure.summary),
+            None => format!("{}.", failure.summary),
+        })
+}
+
+/// What the phone says of an error a provider reported whose own words don't
+/// say what happened, as the desktop does. The phone has no details to open,
+/// so words nobody here knows follow. Claude Code writes its errors for its
+/// reader.
+fn named_failure(provider: Provider, words: &str) -> Option<String> {
+    blocked_text(provider, words).or_else(|| {
+        (provider != Provider::Claude && chat::failure::Failure::parse(provider, words).is_none())
+            .then(|| {
+                let said = format!("{} stopped with an error", provider.label());
+                match chat::failure::reported_text(words).trim() {
+                    "" => said,
+                    words => format!("{said}: {words}"),
+                }
+            })
+    })
 }
 
 /// A Codex failure in its own words, without the code its adapter may put
@@ -1376,7 +1408,22 @@ impl Mirror {
         let mut state = conversation_state(snapshot);
         let error = snapshot.error.as_deref();
         if let Some(message) = error {
-            state.error = Some(failure_text(self.provider, message).into_owned());
+            // The daemon's word on the permission mode stands below whatever
+            // failed, and is kept there.
+            let reported = chat::failure::without_mode_notice(message).unwrap_or(message);
+            let mode_notice = &message[reported.len()..];
+            // The provider's own error, where the conversation has it as one:
+            // cagents' reports of anything else name what they are about.
+            let words = chat::failure::reported_text(reported).trim();
+            let provider_said = snapshot.items.iter().rev().any(|item| {
+                chat::failure::provider_error_text(self.provider, item)
+                    .is_some_and(|said| chat::failure::reported_text(said).trim() == words)
+            });
+            let said = provider_said
+                .then(|| named_failure(self.provider, reported))
+                .flatten()
+                .map_or_else(|| failure_text(self.provider, reported), Cow::Owned);
+            state.error = Some(format!("{said}{mode_notice}"));
         }
         if !snapshot.exited {
             self.resume_failure = None;
@@ -1458,6 +1505,12 @@ impl Mirror {
                 if words.len() < body.len() {
                     *body = words.to_owned();
                 }
+            }
+            if let Some(named) = chat::failure::provider_error_text(self.provider, source)
+                .and_then(|words| named_failure(self.provider, words))
+                && let api::ItemBody::Delivery { body, .. } = &mut current.body
+            {
+                *body = named;
             }
             match held {
                 Some((_, held)) if !reset => {

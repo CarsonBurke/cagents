@@ -212,8 +212,8 @@ mod kept_draft;
 mod kept_place;
 pub(in crate::app) mod limit_wait;
 use field_value::FieldValue;
-use kept_draft::ConfirmedLoss;
 pub(super) use kept_draft::KeptWork;
+use kept_draft::{ConfirmedLoss, QueueConversation, ReturnedQueueMessages};
 use revised::Revised;
 mod held_choice;
 mod held_first_send;
@@ -1310,7 +1310,7 @@ pub(super) struct State {
     returned_queue_conversations: HashMap<(CardId, ExitedQueueKey), kept_draft::QueueConversation>,
     /// The messages of those receipts by ID, since this window opened. Another
     /// receipt of the conversation can hold some of them among others.
-    returned_queue_messages: HashMap<kept_draft::QueueConversation, HashSet<String>>,
+    returned_queue_messages: ReturnedQueueMessages,
     /// An authenticated exit can be delivered before its start installs the runtime.
     completed_queues: HashMap<CardId, PendingCompletedChatQueues>,
     /// The chats whose docked queue the reader folded, so that each action
@@ -1474,7 +1474,7 @@ impl Default for State {
             restored_queues: HashMap::new(),
             pending_queue_checkpoints: HashSet::new(),
             returned_queue_conversations: HashMap::new(),
-            returned_queue_messages: HashMap::new(),
+            returned_queue_messages: ReturnedQueueMessages::default(),
             completed_queues: HashMap::new(),
             folded_queues: HashSet::new(),
             confirmed_losses: HashMap::new(),
@@ -1745,11 +1745,15 @@ impl State {
         }
         self
     }
-    /// Settles what is saved of `card`'s queue against the one its chat ended
-    /// with; see [`SavedQueue::settle`].
-    fn settle_waiting(&mut self, card: CardId, named: impl Fn(&str) -> bool) {
+    /// Only the final queue of the current actor can settle messages it
+    /// doesn't name. An earlier archive says nothing about those.
+    fn settle_waiting(&mut self, card: CardId, current: bool, named: impl Fn(&str) -> bool) {
         if let Some(queue) = self.waiting.get_mut(&card) {
-            queue.settle(named);
+            if current {
+                queue.settle(named);
+            } else {
+                queue.messages.retain(|message| !named(&message.id));
+            }
             if queue.messages.is_empty() {
                 self.waiting.remove(&card);
             }
@@ -4519,10 +4523,48 @@ struct RestoredWaiting {
     delivery: RecoveredDelivery,
 }
 
+/// A receipt keeps its own conversation even where the draft takes
+/// several together. An unnamed one can't vouch for another actor's IDs.
+struct QueueForDraft<'a> {
+    messages: &'a [chat::QueuedMessage],
+    conversation: Option<QueueConversation>,
+}
+
+impl<'a> QueueForDraft<'a> {
+    fn of(session: &chat::Session, messages: &'a [chat::QueuedMessage]) -> Self {
+        Self {
+            messages,
+            conversation: QueueConversation::of(session),
+        }
+    }
+
+    fn unnamed(messages: &'a [chat::QueuedMessage]) -> Self {
+        Self {
+            messages,
+            conversation: None,
+        }
+    }
+}
+
 impl RestoredWaiting {
-    fn collect<'a>(
-        messages: impl IntoIterator<Item = &'a chat::QueuedMessage>,
+    #[cfg(test)]
+    fn collect(
+        messages: &[chat::QueuedMessage],
         delivery: RecoveredDelivery,
+    ) -> Option<(String, Vec<Attachment>, Self)> {
+        Self::collect_queues(
+            &[QueueForDraft::unnamed(messages)],
+            delivery,
+            &mut Default::default(),
+            |_| true,
+        )
+    }
+
+    fn collect_queues(
+        queues: &[QueueForDraft<'_>],
+        delivery: RecoveredDelivery,
+        returned: &mut ReturnedQueueMessages,
+        mut wanted: impl FnMut(&chat::QueuedMessage) -> bool,
     ) -> Option<(String, Vec<Attachment>, Self)> {
         let mut text = String::new();
         let mut attachments = Vec::new();
@@ -4533,33 +4575,49 @@ impl RestoredWaiting {
             whole: true,
             delivery,
         };
-        for message in messages {
-            if message.cut_text().is_some() {
-                notice.cut.push(message.clone());
-                continue;
-            }
-            let Some(words) = message.persons_text() else {
-                notice.others.push(message.clone());
-                continue;
-            };
-            notice.count += 1;
-            notice.whole &= message.editable;
-            if !message.editable {
-                continue;
-            }
-            let body = words.trim_end();
-            if !body.is_empty() {
-                if !text.is_empty() {
-                    text.push('\n');
+        for queue in queues {
+            let mut ids = returned.for_conversation(queue.conversation.clone());
+            for message in queue.messages.iter().filter(|message| wanted(message)) {
+                if message.cut_text().is_some() {
+                    notice.cut.push(message.clone());
+                    continue;
                 }
-                text.push_str(body);
-            }
-            // A path the provider could not vouch for names no file here.
-            for attachment in &message.attachments {
-                if attachment.reference.is_none() && attachment.path.as_os_str().is_empty() {
-                    notice.whole = false;
-                } else if !attachments.contains(attachment) {
-                    attachments.push(attachment.clone());
+                let Some(words) = message.persons_text() else {
+                    notice.others.push(message.clone());
+                    continue;
+                };
+                let body = words.trim_end();
+                // A preview or a notice about somebody else's message never
+                // entered the draft. Its full text may still turn up later.
+                if message.editable
+                    && let Some(ids) = ids.as_deref_mut()
+                    && (!body.is_empty()
+                        || message.attachments.iter().any(|attachment| {
+                            attachment.reference.is_some()
+                                || !attachment.path.as_os_str().is_empty()
+                        }))
+                    && !ids.insert(message.id.clone())
+                {
+                    continue;
+                }
+                notice.count += 1;
+                notice.whole &= message.editable;
+                if !message.editable {
+                    continue;
+                }
+                if !body.is_empty() {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(body);
+                }
+                // A path the provider could not vouch for names no file here.
+                for attachment in &message.attachments {
+                    if attachment.reference.is_none() && attachment.path.as_os_str().is_empty() {
+                        notice.whole = false;
+                    } else if !attachments.contains(attachment) {
+                        attachments.push(attachment.clone());
+                    }
                 }
             }
         }

@@ -4678,6 +4678,55 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
     assert!(adapter.receive(foreign).unwrap().events.is_empty());
 }
 
+/// Frames recorded from Codex 0.177.1 whose provider answered every attempt
+/// with "Request blocked.": the same sentence comes as each attempt's cause,
+/// as the final error and as what the turn failed on.
+#[test]
+fn a_turn_that_fails_after_an_outage_says_why_once_live_and_in_history() {
+    let said = "stream disconnected before completion: Request blocked.";
+    let failed = json!({"message":said,"codexErrorInfo":"other","additionalDetails":null});
+    let turn =
+        |status: &str, error: Value| json!({"id":"turn","status":status,"items":[],"error":error});
+    let mut frames = vec![
+        json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":turn("inProgress", Value::Null)}}),
+        json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":"turn","item":{"type":"agentMessage","id":"work","text":"Reading the importer."}}}),
+    ];
+    frames.extend((1..=5).map(|attempt| {
+        json!({"method":"error","params":{"threadId":"thread-exact","turnId":"turn","willRetry":true,
+            "error":{"message":format!("Reconnecting... {attempt}/5"),"additionalDetails":said}}})
+    }));
+    frames.extend([
+        json!({"method":"error","params":{"threadId":"thread-exact","turnId":"turn","willRetry":false,"error":failed}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":turn("failed", failed.clone())}}),
+    ]);
+    let (_, state) = crate::chat::runtime::notification_frames_with_snapshot_for_test(
+        Box::new(adapter()),
+        frames,
+        false,
+    );
+    let ids: Vec<_> = state.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["turn/work", "codex-notice:failed:turn"]);
+    assert_eq!(
+        chat::failure::provider_error_text(Provider::Codex, &state.items[1]),
+        Some(said)
+    );
+
+    // Reading the turn again finds the item that is there.
+    let mut step = Step::default();
+    adapter()
+        .page(
+            &json!({"data":[turn("failed", failed)],"nextCursor":null}),
+            &mut step,
+            true,
+        )
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(
+        event,
+        Event::History { items, .. } | Event::LatestHistory { items, .. }
+            if items.last().is_some_and(|item| item.id == ids[1])
+    )));
+}
+
 #[test]
 fn child_retry_stays_advisory_through_completion_or_a_bare_failure() {
     let retry = "Reconnecting... 1/2";

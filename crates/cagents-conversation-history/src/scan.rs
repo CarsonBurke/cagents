@@ -532,7 +532,7 @@ pub(crate) fn uncache_range(file: &std::fs::File, offset: u64, len: u64) {
 pub(crate) fn uncache(_file: &std::fs::File) {}
 
 /// See [`read_uncached`]: Darwin read it without caching it.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "host"))]
 pub(crate) fn uncache_range(_file: &std::fs::File, _offset: u64, _len: u64) {}
 
 /// Reads records into a scan.

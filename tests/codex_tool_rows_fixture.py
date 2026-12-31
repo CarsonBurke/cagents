@@ -373,6 +373,31 @@ class CodexToolRowsFixture(unittest.TestCase):
                 "tokenUsage": usage,
             })
 
+    def test_a_failing_script_retries_then_ends_on_its_error(self):
+        import json
+
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            scenario = PEER["Scenario"]()
+            done = {"id": "find", "type": "commandExecution", "command": "rg race", "status": "completed"}
+            script = {"name": "Race", "answer": "", "items": [done],
+                      "failure": {"message": "Request blocked.", "retries": 2}}
+            Path(home, "fixture-turn.json").write_text(json.dumps(script))
+            _, *events = scenario.request({"id": 1, "method": "turn/start", "params": {
+                "threadId": scenario.thread}}, home)
+            *_, first, second, last, completed = events
+            self.assertEqual([event["params"]["willRetry"] for event in (first, second, last)],
+                             [True, True, False])
+            turn = completed["params"]["turn"]
+            self.assertEqual((turn["status"], turn["error"]["message"]), ("failed", "Request blocked."))
+            self.assertEqual([item["id"] for item in turn["items"]], ["find"])
+
+            script["failure"]["retries"] = 11
+            Path(home, "fixture-turn.json").write_text(json.dumps(script))
+            with self.assertRaisesRegex(ValueError, "retries"):
+                scenario.request({"id": 2, "method": "turn/start", "params": {
+                    "threadId": scenario.thread}}, home)
+
     def test_a_running_script_reports_its_work_then_holds_its_live_items(self):
         import json
 

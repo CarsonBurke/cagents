@@ -173,6 +173,7 @@ impl Adapter for Claude {
             .chain(self.idle_result_deadline())
             .chain(self.stranded_deadline())
             .chain(self.send_now_deadline())
+            .chain(self.command_move_deadline())
             .chain(self.restart_deadline())
             .min()
     }
@@ -181,6 +182,9 @@ impl Adapter for Claude {
             return Some(step);
         }
         if let Some(step) = self.expire_send_now(now) {
+            return Some(step);
+        }
+        if let Some(step) = self.move_awaited_command(now) {
             return Some(step);
         }
         if self.bypass_awaited && self.change_given_up_at().is_some_and(|at| at <= now) {

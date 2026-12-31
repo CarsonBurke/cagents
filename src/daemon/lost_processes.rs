@@ -70,6 +70,8 @@ mod platform;
 #[path = "lost_processes/linux.rs"]
 mod platform;
 
+#[cfg(all(feature = "host", target_os = "linux"))]
+pub use platform::each_ended;
 #[cfg(target_os = "macos")]
 pub use platform::listener_providers;
 pub use platform::{census, listener_census, provider_given, writer_of};

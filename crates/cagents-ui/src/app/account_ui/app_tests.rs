@@ -391,14 +391,22 @@ fn a_new_account_whose_browser_is_taken_signs_in_with_a_code() {
     drop(app.add_account(Provider::Codex, false));
     let key = uuid::Uuid::from_u128(512);
     let home = PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string());
-    let _ = app.update(Message::AccountUi(Action::HomeReady {
-        provider: Provider::Codex,
-        device: false,
-        recovery: None,
-        left_out: Vec::new(),
-        code_instead: true,
-        result: Ok((key, home.clone(), "/tools/codex".into(), None)),
-    }));
+    let mut answered = |result| {
+        // The older notice doesn't keep the reason from being said.
+        app.status = Some(TransientNotice::success(Raised::Asked, "An older notice"));
+        let _ = app.update(Message::AccountUi(Action::HomeReady {
+            provider: Provider::Codex,
+            device: false,
+            recovery: None,
+            left_out: Vec::new(),
+            code_instead: true,
+            result,
+        }));
+        app.status.as_ref().unwrap().message.to_string()
+    };
+    assert!(answered(Err("fixture".into())).starts_with("Couldn't add"));
+    let said = answered(Ok((key, home.clone(), "/tools/codex".into(), None)));
+    assert!(said.starts_with("Codex's browser sign-in is busy"));
     assert!(!app.account_ui.browser_preparing);
     let card = app.sign_in_card(Provider::Codex, &home).unwrap();
     assert!(matches!(

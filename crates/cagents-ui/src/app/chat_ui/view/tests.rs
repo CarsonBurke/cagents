@@ -2380,8 +2380,7 @@ fn one_back_from_a_subagent_catches_up_with_what_they_missed() {
 
 /// A reply or prompt shorter than its Copy and time keeps those on one line,
 /// as wide as they are drawn alone, rather than wrapping them into the
-/// message's own width over the message (#7686): a prompt's beneath it, at
-/// the end of the row, and a reply's beside it.
+/// message's own width over the message (#7686), both beside it.
 #[test]
 fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
     use iced::advanced::Layout;

@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext, suppress
 import ctypes
 from dataclasses import dataclass
+from datetime import datetime
 import fcntl
 import json
 import math
@@ -572,6 +573,35 @@ def typing_issues(lines, answered, unanswered):
     return issues
 
 
+def change_steps(parting, lines, start):
+    """When each step of a change of services was, in milliseconds after the old one said that it let go.
+
+    The new one says how long before a line of its own each step was, whichever version the old one is, and the
+    time of day in both logs is the same computer's. `ended` is when the old process was gone, `placed` when the
+    new one was given its place, `first_line` its first line in the log. `disk_faults` leaves out the wait
+    for a page already being read ahead, so 0 doesn't say that nothing waited. Empty if it doesn't say so."""
+    def at(line):
+        return datetime.fromisoformat(line.split(maxsplit=1)[0].replace("Z", "+00:00")).timestamp() * 1000
+
+    since = lines[lines.index(parting):]
+    told = [line for line in since if "how long ago each step of the change of daemons was" in line]
+    if not told or start not in since:
+        return {}
+    first = [line for line in since if ": starting cagentsd" in line]
+    try:
+        let_go, said, ready = at(parting), at(told[-1]), at(start)
+        first_line = at(first[-1]) if first else None
+    except ValueError:  # a line without a time
+        return {}
+    return {
+        **{name: round(said - int(ago) - let_go)
+           for name, ago in re.findall(r"\b(began|waiting|asked|ended|placed)_ms=(\d+)", told[-1])},
+        **({"first_line": round(first_line - let_go)} if first else {}),
+        "ready": round(ready - let_go),
+        **{name: int(it) for name, it in re.findall(r"\b(disk_faults)=(\d+)", told[-1])},
+    }
+
+
 def pages_in_memory(path):
     """How many of a file's pages the system has in memory, and how many there are. Linux only."""
     libc = ctypes.CDLL(None, use_errno=True)
@@ -638,9 +668,11 @@ def start_steps(said):
     if not starts or not (parts := re.search(r'parts_ms="([^"]+)".*\n', starts[-1])):
         return None
     parting = [line for line in lines if "let go for the daemon that takes this one's place" in line]
+    change = change_steps(parting[-1], lines, starts[-1]) if parting else {}
     return {
+        **({"change_ms": change} if change else {}),
         **({"let_go": {name: int(it) for name, it in re.findall(r"\b([a-z_]+)=(\d+)", parting[-1])}} if parting else {}),
-        **{name: int(took) for name, took in re.findall(r"\b(answering_ms|ready_ms)=(\d+)", starts[-1])},
+        **{name: int(took) for name, took in re.findall(r"\b(answering_ms|ready_ms|helpers|slowest_helper_ms)=(\d+)", starts[-1])},
         "parts_ms": {name: float(took) for name, took in (part.rsplit(" ", 1) for part in parts[1].split(", "))},
     }
 

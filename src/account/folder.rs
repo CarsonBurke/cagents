@@ -1,4 +1,4 @@
-//! Which agent a folder with a login in it belongs to, told by the names of
+//! Which agent keeps its settings and chats in a folder, told by the names of
 //! the files its CLI leaves there as it runs. The sign-in itself is the CLI's
 //! own business, so its file isn't among them.
 
@@ -10,15 +10,25 @@ use std::{
 use super::{home::Homes, registry::Registry};
 use crate::agent::Provider;
 
-/// The most entries of the home folder looked through for logins.
+/// The most entries of the home folder looked through for agents' folders.
 const LOOKED_THROUGH: usize = 4_096;
 
 /// Whether `folder` holds what only `provider`'s CLI leaves there.
 fn belongs_to(folder: &Path, provider: Provider) -> bool {
     let has = |name: &str| folder.join(name).exists();
     match provider {
-        Provider::Claude => has("projects") && (has("settings.json") || has("history.jsonl")),
-        Provider::Codex => has("sessions") && (has("config.toml") || has("history.jsonl")),
+        // Beside `.claude`, `.claude.json` is that folder's, and this is a
+        // person's home.
+        Provider::Claude => {
+            has(".claude.json") && !has(".claude")
+                || has("projects") && (has("settings.json") || has("history.jsonl"))
+        }
+        // Claude Code keeps `sessions` and `history.jsonl` as well.
+        Provider::Codex => {
+            has("sessions")
+                && (has("config.toml")
+                    || has("history.jsonl") && !has("projects") && !has(".claude.json"))
+        }
         Provider::Antigravity => has("antigravity-cli"),
         Provider::Omp | Provider::Muse => false,
     }
@@ -90,20 +100,60 @@ mod tests {
         folder
     }
 
+    /// What the folder of an agent used for a while holds, besides its
+    /// sign-in.
+    const CLAUDE: &[&str] = &[
+        ".claude.json",
+        "file-history/",
+        "history.jsonl",
+        "plugins/",
+        "projects/",
+        "sessions/",
+        "settings.json",
+        "shell-snapshots/",
+        "todos/",
+    ];
+    const CODEX: &[&str] = &[
+        "archived_sessions/",
+        "config.toml",
+        "history.jsonl",
+        "installation_id",
+        "log/",
+        "sessions/",
+        "shell_snapshots/",
+        "version.json",
+    ];
+
     #[test]
     fn a_folder_s_files_say_whose_it_is_or_leave_it_open() {
         let root = tempfile::tempdir().unwrap();
         for (index, (files, provider)) in [
-            (&["projects/", "settings.json"][..], Some(Provider::Claude)),
-            (&["projects/", "history.jsonl"], Some(Provider::Claude)),
+            (CLAUDE, Some(Provider::Claude)),
+            (CODEX, Some(Provider::Codex)),
+            // Signed in and never used.
+            (&[".claude.json"], Some(Provider::Claude)),
+            (&["projects/", "settings.json"], Some(Provider::Claude)),
+            (
+                &["projects/", "sessions/", "history.jsonl"],
+                Some(Provider::Claude),
+            ),
+            (
+                &[".claude.json", "sessions/", "history.jsonl"],
+                Some(Provider::Claude),
+            ),
             (&["sessions/", "config.toml"], Some(Provider::Codex)),
             (&["sessions/", "history.jsonl"], Some(Provider::Codex)),
             (&["antigravity-cli/"], Some(Provider::Antigravity)),
-            // A project's folder, an empty one and one two agents share.
+            // A project's folder, a person's home, an empty folder and one two
+            // agents share.
             (&["projects/", "README.md"], None),
+            (&[".claude.json", ".claude/", "projects/"], None),
             (&["config.toml"], None),
             (&[], None),
-            (&["projects/", "sessions/", "history.jsonl"], None),
+            (
+                &["projects/", "settings.json", "sessions/", "config.toml"],
+                None,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -117,11 +167,10 @@ mod tests {
     #[test]
     fn a_folder_an_agent_ran_in_is_found_until_an_account_uses_it() {
         let root = tempfile::tempdir().unwrap();
-        let claude = ["projects/", "settings.json"];
-        let work = folder(root.path(), ".claude-work", &claude);
-        let second = folder(root.path(), ".codex-2", &["sessions/", "config.toml"]);
+        let work = folder(root.path(), ".claude-work", CLAUDE);
+        let second = folder(root.path(), ".codex-2", CODEX);
         folder(root.path(), ".codex-empty", &["config.toml"]);
-        folder(root.path(), "claude-elsewhere", &claude);
+        folder(root.path(), "claude-elsewhere", CLAUDE);
         let mut registry = Registry::default();
         assert_eq!(
             unused_folders(root.path(), &registry, None),

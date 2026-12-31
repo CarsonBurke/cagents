@@ -1566,6 +1566,7 @@ dependencies = [
  "directories",
  "fancy-regex",
  "foldhash 0.2.0",
+ "fontconfig-parser",
  "glob",
  "hayro",
  "iced_accessibility",

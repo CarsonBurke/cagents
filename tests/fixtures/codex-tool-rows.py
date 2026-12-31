@@ -86,6 +86,9 @@ any, and its own "items" as started, and the turn holds for its "seconds"
 agent mid-task, such as a test run still going. Its optional "thinking" text
 streams word by word across those seconds, as a reasoning summary does: an item
 started empty, a delta for each word, then the whole item.
+An optional "failure" object ends the turn with its "message" as the error
+instead of an answer, after its "retries" attempts (at most 10) to reconnect,
+as Codex does when its service refuses every one.
 CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
 "sandbox" a started or resumed thread reports, such as on-request with
 {"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
@@ -335,6 +338,12 @@ def scripted_turn(codex_home):
             and isinstance(running.get("thinking", ""), str)):
         raise ValueError('fixture-turn.json\'s "running" needs "items" with ids and types, "seconds" '
                          'from 0 to 3600, "plan" steps with a "step" and a status, and "thinking" as text')
+    failure = turn.get("failure")
+    if failure is not None and not (
+            running is None and isinstance(failure, dict) and isinstance(failure.get("message"), str)
+            and isinstance(failure.get("retries", 0), int) and 0 <= failure.get("retries", 0) <= 10):
+        raise ValueError('fixture-turn.json\'s "failure" needs a "message", and "retries" from 0 to 10, '
+                         'without "running"')
     return turn
 
 
@@ -966,6 +975,16 @@ class Scenario:
                 "plan": [{"step": step, "status": state} for step, state in zip(steps, states)]})
         planning = [] if plan is None else [planned("completed", "in_progress", "pending")]
         settling = [] if plan is None else [planned("completed", "completed", "completed")]
+        ending = [notify("item/completed", turnId=turn, item=answer),
+                  notify("turn/completed", turn={**finished, "items": [*settled, answer]})]
+        if script and script.get("failure"):
+            message, retries = script["failure"]["message"], script["failure"].get("retries", 0)
+            error = {"message": message, "codexErrorInfo": "other", "additionalDetails": None}
+            ending = [*(notify("error", turnId=turn, willRetry=True, error={
+                          "message": f"Reconnecting... {attempt}/{retries}", "additionalDetails": message})
+                        for attempt in range(1, retries + 1)),
+                      notify("error", turnId=turn, willRetry=False, error=error),
+                      notify("turn/completed", turn={**finished, "status": "failed", "error": error})]
         return [notify("turn/started", turn={"id": turn, "status": "inProgress", "items": []}),
                 *planning,
                 *replayed,
@@ -976,9 +995,7 @@ class Scenario:
                 # The collaboration calls only render rows. The child needs
                 # its own lifecycle receipt, as an actual app-server sends.
                 *child_completed,
-                notify("item/completed", turnId=turn, item=answer),
-                notify("turn/completed", turn={**finished,
-                                               "items": [*settled, answer]})]
+                *ending]
 
     def held_notifications(self, turn, script, notify, user):
         """A scripted turn caught mid-task: what it has done so far, its plan

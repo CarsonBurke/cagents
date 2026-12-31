@@ -141,7 +141,7 @@ fn a_sign_in_waiting_to_be_asked_again_no_longer_points_at_its_terminal() {
         discard_failures: 0,
         discard_cancelled_code: false,
     };
-    assert!(login_caption(&login).starts_with("Finish signing in in the terminal"));
+    assert!(login_caption(&login).starts_with("Finish in the terminal"));
     // Between asks the phase is `Waiting` again, with the terminal ended.
     login.attempts = 1;
     assert_eq!(login_caption(&login), "Checking which account signed in…");
@@ -370,6 +370,7 @@ fn the_add_menu_is_one_line_for_each_way_to_add() {
         })]
     ));
     app.account_ui.table.linking = true;
+    assert!(texts(&app).contains(&"Another folder is still being added".to_owned()));
     let waiting: Vec<_> = accessible(add_menu(&app.account_ui), iced::Size::new(420.0, 900.0))
         .into_iter()
         .filter(|(_, _, enabled)| !enabled)

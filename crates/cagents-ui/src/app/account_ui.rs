@@ -2649,7 +2649,7 @@ pub enum Action {
     /// Asks for the folder in the desktop's picker.
     LinkBrowse,
     LinkBrowsed(Result<Option<PathBuf>, String>),
-    /// The folders with a login that no account uses.
+    /// The folders an agent has run in that no account uses.
     LinkFolders(Vec<(Provider, PathBuf)>),
     /// Adds one of those.
     LinkFound(Provider, PathBuf),

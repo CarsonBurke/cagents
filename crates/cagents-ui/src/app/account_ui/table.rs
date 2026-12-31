@@ -32,7 +32,7 @@ impl Sort {
     const LABELS: [&'static str; 3] = ["Most usage left", "Soonest reset first", "By name"];
 }
 
-/// A folder with a login in it, on its way to becoming an account.
+/// An agent's folder, on its way to becoming an account.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::app) struct Link {
     pub(in crate::app) path: String,
@@ -40,7 +40,8 @@ pub(in crate::app) struct Link {
     pub(in crate::app) provider: Option<Provider>,
     /// Its files name no one agent, so the reader is asked which it is.
     pub(in crate::app) ask: bool,
-    /// Folders with a login that no account uses yet.
+    /// Folders an agent has run in that no account uses yet, signed in or
+    /// not.
     pub(in crate::app) found: Vec<(Provider, PathBuf)>,
 }
 
@@ -781,8 +782,10 @@ fn short_name(provider: Provider) -> &'static str {
     }
 }
 
+const FROM_A_FOLDER: &str = "From a folder…";
+
 /// The agents in use that accounts can be added to, one line each, and a
-/// folder that has a login already.
+/// folder an agent already has.
 fn add_menu(state: &State) -> Element<'_, Message> {
     let action = |action| Message::AccountUi(action);
     let mut items: Vec<Element<'_, Message>> = Account::PROVIDERS
@@ -822,17 +825,18 @@ fn add_menu(state: &State) -> Element<'_, Message> {
             .padding([space::XS, space::S])
             .into(),
     );
-    items.push(
-        crate::ui_controls::popover_item(
+    // The form holds one folder until it is added or refused.
+    items.push(if state.table.linking {
+        crate::ui_controls::popover_item_unavailable(
             Icon::Folder,
-            "From a folder…",
-            "",
-            action(Action::LinkStart),
+            FROM_A_FOLDER,
+            "Another folder is still being added",
         )
-        // The form holds one folder until it is added or refused.
-        .on_press_maybe((!state.table.linking).then(|| action(Action::LinkStart)))
-        .into(),
-    );
+        .into()
+    } else {
+        crate::ui_controls::popover_item(Icon::Folder, FROM_A_FOLDER, "", action(Action::LinkStart))
+            .into()
+    });
     widget::container(crate::ui_controls::pointer_moves_focus(
         widget::column::with_children(items).spacing(space::XXS),
     ))
@@ -841,7 +845,7 @@ fn add_menu(state: &State) -> Element<'_, Message> {
     .into()
 }
 
-/// Adds a folder that has a login already: one that was found, or any other
+/// Adds a folder an agent already has: one that was found, or any other
 /// by its path. The agent is asked for only where the files don't tell it.
 fn link_form<'a>(state: &'a State, link: &'a Link) -> Element<'a, Message> {
     let action = |action| Message::AccountUi(action);
