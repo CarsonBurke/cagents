@@ -311,6 +311,30 @@ pub fn key_hints<'a, 'c, Message: 'a>(
     .into()
 }
 
+/// About the most room the caps of `chord` take in [`key_hints`], with the gap
+/// after them.
+fn caps_width(chord: &str) -> f32 {
+    KeyChord::new(chord)
+        .keys()
+        .into_iter()
+        .map(|key| {
+            (design::caption_width_bound(key) + 2.0 * CAP_PADDING).max(min_cap_width()) + CAP_GAP
+        })
+        .sum::<f32>()
+        + space::XS
+}
+
+/// About the most width [`key_hints`] takes on one line, for a layout that
+/// leaves them out where they wouldn't fit.
+pub fn key_hints_width(hints: &[(&str, &str)]) -> f32 {
+    let gaps = hints.len().saturating_sub(1) as f32 * space::M;
+    hints
+        .iter()
+        .map(|(chord, action)| caps_width(chord) + design::caption_width_bound(action))
+        .sum::<f32>()
+        + gaps
+}
+
 /// About the most room [`key_hints`] takes in `width` for `hints`, each one
 /// chord and what it does, for a layout that must keep it before it is drawn:
 /// hints that don't fit beside each other are set beneath each other, and one
@@ -319,16 +343,7 @@ pub fn key_hints_height(hints: &[(&str, &str)], width: f32) -> f32 {
     let mut height = 0.0;
     let mut room = 0.0;
     for (chord, action) in hints {
-        let chord = KeyChord::new(*chord);
-        let caps: f32 = chord
-            .keys()
-            .into_iter()
-            .map(|key| {
-                (design::caption_width_bound(key) + 2.0 * CAP_PADDING).max(min_cap_width())
-                    + CAP_GAP
-            })
-            .sum::<f32>()
-            + space::XS;
+        let caps = caps_width(chord);
         let action = design::caption_width_bound(action);
         if height > 0.0 && space::M + caps + action <= room {
             room -= space::M + caps + action;

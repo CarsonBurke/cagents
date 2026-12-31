@@ -1878,12 +1878,12 @@ impl Cagents {
                                 TransientNotice::success(
                                     Raised::Asked,
                                     shown_line(format!(
-                                        "Enabled bot {}",
+                                        "Turned on bot {}",
                                         automation.definition.name
                                     )),
                                 )
                             }
-                            (Proposal::Automation(_), _) => TransientNotice::warning(
+                            (Proposal::Automation(_), _) => TransientNotice::success(
                                 Raised::Asked,
                                 "Request declined; no bot was created",
                             ),
@@ -1896,7 +1896,7 @@ impl Cagents {
                                     )),
                                 )
                             }
-                            (Proposal::Command(_), _) => TransientNotice::warning(
+                            (Proposal::Command(_), _) => TransientNotice::success(
                                 Raised::Asked,
                                 "Command request declined; no command was saved",
                             ),
@@ -2026,7 +2026,7 @@ impl Cagents {
                 // Last, since it may be long and its lines can read as anything.
                 rows.push(design::caption("Prompt").into());
                 rows.push(notice_body(state.prompt.shown(&definition.prompt)));
-                (rows, "Approve and enable")
+                (rows, "Approve and turn on")
             }
             Proposal::Command(command) => {
                 let definition = &command.definition;
@@ -2066,7 +2066,6 @@ impl Cagents {
                         design::caption(
                             "Its permissions are limited to what the agent that asked may do.",
                         )
-                        .class(cosmic::theme::Text::Custom(design::warning_text))
                         .into(),
                     );
                 }

@@ -1131,7 +1131,15 @@ fn finish_test_terminal_close(
     generation: Result<Option<String>, String>,
 ) -> Result<(), ProtocolError> {
     let source = host.lock().unwrap().terminals[&terminal].session.clone();
-    let close = reserve_terminal_close(host, terminal, handle, &source, None, generation, None)?;
+    let close = reserve_terminal_close(
+        host,
+        terminal,
+        handle,
+        &source,
+        None,
+        generation,
+        CloseBasis::Saved(None),
+    )?;
     finish_terminal_close(host, close)
 }
 
@@ -1157,18 +1165,22 @@ fn retry_retirement_close(
     }
 }
 
-fn retention_client_host(
-    name: &str,
-) -> (
+type RetentionClient = (
     SharedHost,
     tempfile::TempDir,
     crate::model::TerminalSession,
     crate::terminal::TerminalHandle,
-) {
+);
+
+fn retention_client_host(name: &str) -> RetentionClient {
+    retention_client_worker(name, false)
+}
+
+fn retention_client_worker(name: &str, running: bool) -> RetentionClient {
     let (_, host) = panic_test_host(name);
     let directory = tempfile::Builder::new().prefix("rp-").tempdir().unwrap();
     let mut recipe = crate::model::LaunchRecipe::shell(directory.path().into()).unwrap();
-    recipe.program = "/usr/bin/true".into();
+    recipe.program = if running { "/bin/cat" } else { "/usr/bin/true" }.into();
     recipe.arguments.clear();
     let session = crate::model::TerminalSession {
         id: TerminalId::new(),
@@ -1186,19 +1198,21 @@ fn retention_client_host(
     let terminal =
         crate::terminal::TerminalHandle::spawn(session.clone(), Default::default(), |_| {})
             .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !terminal.is_completed() {
-        assert!(Instant::now() < deadline, "real PTY did not complete");
-        thread::sleep(Duration::from_millis(5));
+    if !running {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !terminal.is_completed() {
+            assert!(Instant::now() < deadline, "real PTY did not complete");
+            thread::sleep(Duration::from_millis(5));
+        }
+        terminal.shutdown().unwrap();
+        let proof = host.lock().unwrap().proof_handle();
+        wait_client_retirement(|| {
+            matches!(
+                terminal.completed_retirement(&session, &proof),
+                crate::terminal::TerminalRetirement::Released
+            )
+        });
     }
-    terminal.shutdown().unwrap();
-    let proof = host.lock().unwrap().proof_handle();
-    wait_client_retirement(|| {
-        matches!(
-            terminal.completed_retirement(&session, &proof),
-            crate::terminal::TerminalRetirement::Released
-        )
-    });
     {
         let mut state = host.lock().unwrap();
         state.install_model(
@@ -1872,13 +1886,104 @@ fn close_wait(budget: Duration) -> CloseWait {
     }
 }
 
+/// The publication can finish between the attached client's read and the
+/// reservation. Its receipt must go through the final comparison and delete.
+#[test]
+fn a_first_window_claim_can_arrive_during_an_attached_close() {
+    let (host, _directory, session, handle) = retention_client_worker("claim-at-close", true);
+    let id = session.id;
+    let source = host.lock().unwrap().terminals[&id].session.clone();
+    let before = retention_pin_generation(&host, id);
+    assert_eq!(before, Ok(None));
+    process_request(
+        &host,
+        1,
+        ClientRequest::NotificationPresence {
+            presence: terminal_presence(id),
+        },
+    )
+    .unwrap();
+    let claim = retention_pin_generation(&host, id);
+    assert!(claim.as_ref().unwrap().is_some());
+    let reserve =
+        |basis| reserve_terminal_close(&host, id, &handle, &source, None, before.clone(), basis);
+    // Even a saved source with no shared view cannot take the new claim.
+    assert!(reserve(CloseBasis::Saved(None)).is_err());
+    let close = reserve(CloseBasis::Attached).unwrap();
+    assert_eq!(close.generation, claim);
+    assert_eq!(
+        handle.close_checked(true),
+        crate::terminal_ipc::TerminalCloseResult::Closed
+    );
+    finish_terminal_close(&host, close).unwrap();
+    assert_eq!(retention_pin_generation(&host, id), Ok(None));
+    assert!(!host.lock().unwrap().terminals.contains_key(&id));
+}
+
+#[test]
+fn a_second_window_claim_still_fences_an_attached_close() {
+    let (host, _directory, session, handle) = retention_client_worker("two-claims-at-close", true);
+    let id = session.id;
+    let source = host.lock().unwrap().terminals[&id].session.clone();
+    let before = retention_pin_generation(&host, id);
+    assert_eq!(before, Ok(None));
+    let publish = |window: &str| {
+        let mut presence = terminal_presence(id);
+        presence.window = window.into();
+        process_request(&host, 1, ClientRequest::NotificationPresence { presence }).unwrap();
+        retention_pin_generation(&host, id)
+    };
+    let first = publish("one");
+    let reserve = |generation| {
+        reserve_terminal_close(
+            &host,
+            id,
+            &handle,
+            &source,
+            None,
+            generation,
+            CloseBasis::Attached,
+        )
+    };
+    let close = reserve(before.clone()).unwrap();
+    // An Active answer leaves this new owner's pin in place.
+    withdraw_terminal_close(&host, close);
+    assert_eq!(retention_pin_generation(&host, id), first);
+    let second = publish("two");
+    assert_ne!(first, second);
+    for stale in [before, first, Err("unknown".into())] {
+        let error = reserve(stale).err().expect("a newer claim must survive");
+        assert_eq!(error.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(error.retryable);
+        assert!(!handle.is_completed());
+        assert_eq!(retention_pin_generation(&host, id), second);
+        assert!(!host.lock().unwrap().terminal_retirements.contains_key(&id));
+    }
+    let close = reserve(second).unwrap();
+    assert_eq!(
+        handle.close_checked(true),
+        crate::terminal_ipc::TerminalCloseResult::Closed
+    );
+    finish_terminal_close(&host, close).unwrap();
+    assert_eq!(retention_pin_generation(&host, id), Ok(None));
+}
+
 #[test]
 fn a_close_whose_terminal_ended_past_its_deadline_still_finishes() {
     let (host, _directory, session, handle) = retention_client_host("close-slow-end");
     let id = session.id;
     let source = host.lock().unwrap().terminals[&id].session.clone();
     let pin = retention_pin_generation(&host, id);
-    let mut close = reserve_terminal_close(&host, id, &handle, &source, None, pin, None).unwrap();
+    let mut close = reserve_terminal_close(
+        &host,
+        id,
+        &handle,
+        &source,
+        None,
+        pin,
+        CloseBasis::Saved(None),
+    )
+    .unwrap();
     handle.shutdown().unwrap();
     close.deadline = Instant::now();
     finish_terminal_close(&host, close).unwrap();
@@ -1934,8 +2039,16 @@ fn a_close_refused_after_removing_its_pin_can_retry() {
     drop(slow_request);
 
     let source = host.lock().unwrap().terminals[&id].session.clone();
-    let close =
-        reserve_terminal_close(&host, id, &handle, &source, None, pin.clone(), None).unwrap();
+    let close = reserve_terminal_close(
+        &host,
+        id,
+        &handle,
+        &source,
+        None,
+        pin.clone(),
+        CloseBasis::Saved(None),
+    )
+    .unwrap();
     super::super::agent_execution::registry(&host)
         .unwrap()
         .lock()
@@ -1959,7 +2072,16 @@ fn a_withdrawn_close_restores_the_retirement_it_displaced() {
     let source = host.lock().unwrap().terminals[&id].session.clone();
     let reserve = || {
         let pin = retention_pin_generation(&host, id);
-        reserve_terminal_close(&host, id, &handle, &source, None, pin, None).unwrap()
+        reserve_terminal_close(
+            &host,
+            id,
+            &handle,
+            &source,
+            None,
+            pin,
+            CloseBasis::Saved(None),
+        )
+        .unwrap()
     };
 
     // Nothing displaced: the reservation simply goes.
@@ -2043,9 +2165,17 @@ fn terminal_close_ignores_observed_resume_hint_updates_but_rejects_owner_changes
     // still be rejected before reserving the close.
     let mut wrong_owner = source.clone();
     wrong_owner.launch.program = "/different-program".into();
-    let mismatch = reserve_terminal_close(&host, id, &handle, &wrong_owner, None, Ok(None), None)
-        .err()
-        .expect("immutable owner mismatch must be rejected");
+    let mismatch = reserve_terminal_close(
+        &host,
+        id,
+        &handle,
+        &wrong_owner,
+        None,
+        Ok(None),
+        CloseBasis::Saved(None),
+    )
+    .err()
+    .expect("immutable owner mismatch must be rejected");
     assert_eq!(mismatch.code, ProtocolErrorCode::TerminalUnavailable);
     assert!(mismatch.retryable);
 
@@ -2078,7 +2208,16 @@ fn terminal_close_ignores_observed_resume_hint_updates_but_rejects_owner_changes
             ProtocolErrorCode::TerminalCloseSourceConflict
         );
     }
-    let close = reserve_terminal_close(&host, id, &handle, &source, None, Ok(None), None).unwrap();
+    let close = reserve_terminal_close(
+        &host,
+        id,
+        &handle,
+        &source,
+        None,
+        Ok(None),
+        CloseBasis::Saved(None),
+    )
+    .unwrap();
 
     // Another `ResumeHintChanged` update (e.g. foreground CLI exiting while
     // shutdown settles) before `finish_terminal_close` must not abort
@@ -2187,7 +2326,7 @@ fn explicit_completed_close_cannot_forget_a_republished_pin_or_fake_missing_clea
                     &worker_source,
                     None,
                     worker_generation,
-                    None,
+                    CloseBasis::Saved(None),
                 ))
                 .is_ok()
         );
@@ -3149,7 +3288,7 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
         &current_source,
         None,
         pin.clone(),
-        None,
+        CloseBasis::Saved(None),
     )
     .unwrap();
     let mut refused_recipe = source.launch.clone();

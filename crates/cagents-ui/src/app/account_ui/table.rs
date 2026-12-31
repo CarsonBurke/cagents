@@ -605,21 +605,16 @@ fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element
         .on_press(action(Action::AddMenu(!state.table.add_menu)));
     // With every provider accounts can be added to turned off there is
     // nothing to add.
-    let add = Account::PROVIDERS
-        .into_iter()
-        .any(|provider| state.uses(provider))
-        .then(|| {
-            crate::ui_controls::popover(
-                add_button,
-                state.table.add_menu.then(|| add_menu(state, browser_busy)),
-                widget::popover::Position::Bottom,
-                crate::ui_controls::Close::new(
-                    action(Action::AddMenu(false)),
-                    add_id(),
-                    |opener| action(Action::Escape(opener)),
-                ),
-            )
-        });
+    let add = state.can_add_account().then(|| {
+        crate::ui_controls::popover(
+            add_button,
+            state.table.add_menu.then(|| add_menu(state, browser_busy)),
+            widget::popover::Position::Bottom,
+            crate::ui_controls::Close::new(action(Action::AddMenu(false)), add_id(), |opener| {
+                action(Action::Escape(opener))
+            }),
+        )
+    });
     // The page title is the size of Settings' and says only which accounts
     // these are; what the pane is for needs no sentence of its own.
     let device = crate::device::selected();
@@ -1069,6 +1064,7 @@ fn heading<'a>(
     // Folded, there is no history in view for the control to show or hide.
     if !missing && !collapsed && state.forecasts.providers.contains_key(&provider) {
         let shown = app.shows_usage_history(provider);
+        let empty = !app.has_usage_history(provider);
         controls.push(
             crate::ui_controls::icon_button(
                 Icon::History,
@@ -1081,7 +1077,12 @@ fn heading<'a>(
             .name(format!("{} usage history", provider.label()))
             .compact()
             .pressed(shown)
-            .on_press(action(Action::History(provider)))
+            .disabled_reason(if state.forecasts.history_unavailable {
+                "Usage history isn't available from this device"
+            } else {
+                "Nothing to chart yet"
+            })
+            .on_press_maybe((!empty).then(|| action(Action::History(provider))))
             .into(),
         );
     }

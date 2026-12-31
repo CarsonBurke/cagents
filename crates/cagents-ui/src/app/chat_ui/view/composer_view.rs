@@ -46,68 +46,62 @@ impl Runtime {
             .or(self.snapshot.history_loading.then_some(Page::Earlier))
     }
 
-    pub(super) fn history_retry_view(&self, transitioning: bool) -> Option<Element<'_, Message>> {
-        self.failed_history_seek()?;
-        let notice = if let Some(reason) = self.history_kept_back() {
-            crate::app::notice_surface(
-                crate::app::NoticeSeverity::Warning,
-                crate::app::notice_body(reason),
-                None,
-            )
-        } else {
-            let retry = widget::button::text("Retry")
-                .id(card_control_id(self.target.card, "retry-earlier-history"))
-                .name("Retry loading earlier history")
+    /// What the space for history that couldn't be loaded says of it.
+    pub(super) fn history_notice(&self, notice: HistoryNotice) -> Element<'static, Message> {
+        let button = |label: &'static str, name: &'static str, enabled: bool| {
+            widget::button::text(label)
+                .id(card_control_id(self.target.card, "retry-history"))
+                .name(name)
                 .class(crate::app::notice_surface_button())
-                .on_press_maybe(
-                    (!transitioning && self.can_retry_history_seek())
-                        .then(|| action(Action::RetryEarlierHistory(self.target))),
-                );
-            crate::app::notice_surface(
-                crate::app::NoticeSeverity::Error,
-                crate::app::notice_body("Could not load earlier history"),
-                Some(retry.into()),
-            )
+                .on_press_maybe(enabled.then(|| action(Action::RetryHistory(self.target))))
+                .into()
         };
-        Some(
-            widget::container(
-                widget::container(notice).max_width(super::super::layout::READING_COLUMN),
-            )
-            .padding(step::GAP_M)
-            .center(Length::Fill)
-            .into(),
+        let (page, cause, retries) = match notice {
+            HistoryNotice::Taken { returns } => {
+                return crate::app::notice_surface_marked(
+                    widget::icon(Icon::Info.handle())
+                        .size(crate::app::NOTICE_ICON_SIZE)
+                        .into(),
+                    crate::app::notice_body("This chat was scrolled in another window."),
+                    Some(button(
+                        "Show here",
+                        "Show these messages in this window",
+                        returns,
+                    )),
+                );
+            }
+            HistoryNotice::NotKept => {
+                return widget::container(
+                    design::transcript("These messages can’t be shown right now.")
+                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                )
+                .center_x(Length::Fill)
+                .into();
+            }
+            HistoryNotice::Failed {
+                page,
+                cause,
+                retries,
+            } => (page, cause, retries),
+        };
+        let retry = button(
+            "Retry",
+            match page {
+                Page::Earlier => "Retry loading earlier messages",
+                Page::Newer | Page::Latest => "Retry loading later messages",
+            },
+            retries,
+        );
+        crate::app::notice_surface(
+            crate::app::NoticeSeverity::Error,
+            crate::app::notice_body(match (page, cause) {
+                (Page::Earlier, Cause::Lost) => "Earlier messages didn’t arrive.",
+                (Page::Earlier, Cause::Refused) => "Earlier messages couldn’t be read.",
+                (Page::Newer | Page::Latest, Cause::Lost) => "Later messages didn’t arrive.",
+                (Page::Newer | Page::Latest, Cause::Refused) => "Later messages couldn’t be read.",
+            }),
+            Some(retry),
         )
-    }
-
-    /// The plan the conversation is working to, or nothing where the provider
-    /// has published none.
-    ///
-    /// Only the newest plan is drawn, and only as its steps' current state:
-    /// the point of a pinned plan is what is left, not the document the agent
-    /// wrote about it. It is a card of its own, headed by how far along it is;
-    /// its steps scroll under that heading past [`PLAN_CEILING`], so a plan
-    /// cannot take the pane from the conversation it is about.
-    ///
-    /// The plan is the lead's, so a subagent's transcript doesn't show it;
-    /// [`chat::Snapshot::pinned_plan`] says for how long it is shown.
-    pub(super) fn plan_view(&self, pane_height: f32) -> Option<Element<'_, Message>> {
-        let working = self.plan_shown()?;
-        Some(plan_card_in(
-            &self.snapshot.plan,
-            working,
-            self.plan_collapsed,
-            plan_ceiling(pane_height),
-            Some(Action::TogglePlan(self.target)),
-        ))
-    }
-
-    /// Whether the pinned plan is drawn, and if so whether the agent is at
-    /// work on its step in hand; see [`Self::plan_view`].
-    pub(in crate::app::chat_ui) fn plan_shown(&self) -> Option<bool> {
-        if self.selected_subagent.is_some() {
-            return None;
-        }
-        self.snapshot.pinned_plan(self.plan_turn)
     }
 
     /// The submit modes the send controls expose, in the order the keyboard
@@ -956,6 +950,12 @@ impl Runtime {
                 );
                 divided = true;
             }
+            let current = chosen.map_or(RowCurrent::Menu, |chosen| RowCurrent::Searched {
+                enter: chosen == index,
+            });
+            // The pointer moves the row Enter takes, as the arrows do.
+            let marks = (enabled && chosen.is_some_and(|chosen| chosen != index))
+                .then(|| action(Action::ComposerActionsPoint(target, control.clone())));
             let row_element: Element<'_, Message> = match entry {
                 MenuEntry::Row(row) => {
                     saw_action = true;
@@ -964,7 +964,7 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-                                "Attach files or images…".into(),
+                                "Attach files or images".into(),
                                 "Add to this draft".into(),
                                 None,
                             ),
@@ -1017,7 +1017,7 @@ impl Runtime {
                             }
                             ComposerRow::Fork => (
                                 Icon::Branch,
-                                "Fork chat…".into(),
+                                "Fork chat".into(),
                                 "Branch from an earlier turn".into(),
                                 None,
                             ),
@@ -1028,9 +1028,6 @@ impl Runtime {
                                 Some("Compact the chat: summarize earlier turns to free context"),
                             ),
                         };
-                    let current = RowCurrent::Menu {
-                        enter: chosen == Some(index),
-                    };
                     let mut button = menu_row(
                         Some(icon),
                         label.clone(),
@@ -1057,9 +1054,7 @@ impl Runtime {
                         name.description,
                         crate::ui_controls::FadeEdge::End,
                         badge,
-                        RowCurrent::Menu {
-                            enter: chosen == Some(index),
-                        },
+                        current,
                     )
                     .name(format!("{kind}: {}", name.label()))
                     .id(control)
@@ -1070,7 +1065,7 @@ impl Runtime {
                 }
             };
             rows.push(crate::ui_controls::listbox::option(
-                row_element,
+                crate::ui_controls::pointed(row_element, marks),
                 chosen == Some(index),
             ));
         }
@@ -1372,11 +1367,13 @@ impl Runtime {
                     .into()
             }
         };
-        // The account's usage stands where its avatar would: the allowance
-        // it has least of, a figure a reader acts on before sending, where an
-        // avatar only repeats the name beside it. An account with no current
-        // figure keeps the avatar.
+        // An unknown figure has the same broken ring as in the list. Keep
+        // the avatar for an unknown home or a limit already explained above.
         let gauge = accounts.gauge;
+        let unread = accounts
+            .choices
+            .current_unread()
+            .filter(|_| gauge.is_none() && self.said_out_of_usage().is_none());
         let shorter_warning = || -> Option<Element<'a, Message>> {
             if !named || self.said_out_of_usage().is_some() {
                 return None;
@@ -1397,6 +1394,7 @@ impl Runtime {
                 Some(gauge) => {
                     crate::ui_controls::budget_radial_toned(gauge.fraction, gauge.tone.ring_tone())
                 }
+                None if unread.is_some() => crate::ui_controls::unknown_radial(),
                 None if passive => crate::ui_controls::passive_icon(
                     Icon::Avatar.handle(),
                     design::COMPACT_ICON_SIZE,
@@ -1406,9 +1404,10 @@ impl Runtime {
                     .into(),
             }
         };
-        let usage = |tip: crate::interaction::RichTip<'static>| match gauge {
-            Some(gauge) => gauge.detail(tip),
-            None => tip,
+        let usage = |tip: crate::interaction::RichTip<'static>| match (gauge, unread) {
+            (Some(gauge), _) => gauge.detail(tip),
+            (_, Some(reason)) => tip.note(reason.to_owned()),
+            _ => tip,
         };
         if transitioning || !self.choosing() || !accounts.choosable {
             // Manual choices are made before the first message. Automatic
@@ -1556,17 +1555,22 @@ impl Runtime {
                 .enumerate()
                 .map(|(rank, (index, choice))| {
                     let mut row: Vec<Element<'a, Message>> = Vec::new();
-                    match choice.usage_fraction {
-                        Some(fraction) => row.push(crate::ui_controls::budget_radial_toned(
+                    let outlook = choice.outlook();
+                    let ring = match choice.usage_fraction {
+                        Some(fraction) => crate::ui_controls::budget_radial_toned(
                             fraction,
                             choice.tone.ring_tone(),
-                        )),
-                        None => row.push(
-                            iced::widget::Space::new()
-                                .width(design::RADIAL_GAUGE_SIZE)
-                                .into(),
                         ),
-                    }
+                        None => crate::ui_controls::unknown_radial(),
+                    };
+                    let about = choice
+                        .unread
+                        .map(str::to_owned)
+                        .or_else(|| Some(outlook.as_ref()?.detail.clone()));
+                    row.push(match about {
+                        Some(about) => crate::interaction::tooltip_above(ring, about),
+                        None => ring,
+                    });
                     let mut text: Vec<Element<'a, Message>> =
                         vec![crate::ui_controls::fade_text(choice.label).into()];
                     let mut captions: Vec<Element<'a, Message>> = Vec::new();
@@ -1577,7 +1581,30 @@ impl Runtime {
                                 .into(),
                         );
                     }
-                    if let Some(resets_in) = choice.resets_in {
+                    // One that won't last says when it runs out in place of
+                    // when it resets, which its tip says too.
+                    let mut shorter = choice.shorter;
+                    if let Some(outlook) = outlook
+                        && let Some(runs_out) = outlook.runs_out
+                    {
+                        let time = design::caption(runs_out)
+                            .class(cosmic::theme::Text::Custom(design::muted_text));
+                        let caption: Element<'a, Message> =
+                            match shorter.take_if(|_| outlook.shorter) {
+                                Some(limit) => widget::row::with_children(vec![
+                                    design::caption(limit.figure())
+                                        .class(limit.tone.alert_class())
+                                        .into(),
+                                    time.into(),
+                                ])
+                                .spacing(space::S)
+                                .wrap()
+                                .vertical_spacing(1)
+                                .into(),
+                                None => time.into(),
+                            };
+                        captions.push(crate::interaction::tooltip_above(caption, outlook.detail));
+                    } else if let Some(resets_in) = choice.resets_in {
                         // Whichever limit leads, the week or not, the tip
                         // names it.
                         captions.push(crate::interaction::tooltip_above(
@@ -1586,7 +1613,7 @@ impl Runtime {
                             resets_in.tip.as_str(),
                         ));
                     }
-                    if let Some(shorter) = choice.shorter {
+                    if let Some(shorter) = shorter {
                         captions.push(
                             design::caption(shorter.text.as_str())
                                 .class(shorter.tone.alert_class())
@@ -1598,6 +1625,7 @@ impl Runtime {
                             widget::row::with_children(captions)
                                 .spacing(space::S)
                                 .wrap()
+                                .vertical_spacing(1)
                                 .into(),
                         );
                     }
@@ -1666,7 +1694,7 @@ impl Runtime {
                 rows.extend(listed);
             }
             rows.push(
-                widget::button::custom(design::caption("Manage accounts…"))
+                widget::button::custom(design::caption("Manage accounts"))
                     .id(card_control_id(target.card, "chat-manage-accounts"))
                     .class(crate::sidebar::menu_row_style())
                     .padding([step::GAP_XS, step::GAP_S])
@@ -1795,7 +1823,7 @@ impl Runtime {
     ///
     /// A started conversation lists its own provider's models. A draft can
     /// start on any provider, so its rail holds one icon for each and the
-    /// list beside it shows the provider picked there, opening on the
+    /// list below it shows the provider picked there, opening on the
     /// conversation's own. A search looks across every provider at once,
     /// grouped under each, so nothing hides behind the rail.
     ///
@@ -1846,15 +1874,43 @@ impl Runtime {
             browsing,
         );
         let searching = !query.trim().is_empty();
-        let show_rail = offers.len() > 1;
-        let rail = show_rail.then(|| {
-            model_rail(
-                self.target,
-                &offers,
-                browsing,
-                searching.then_some(matches.as_slice()),
-            )
-        });
+        let mut pane = Vec::new();
+        if draft {
+            let heading = if searching {
+                "All models"
+            } else {
+                family_label(browsing)
+            };
+            let mut bar = vec![
+                widget::container(design::body(heading).font(design::section_heading_font()))
+                    .padding(iced::Padding::ZERO.left(design::POPOVER_ROW_INSET_X))
+                    .width(Length::Fill)
+                    .into(),
+            ];
+            if offers.len() > 1 {
+                bar.push(model_rail(
+                    self.target,
+                    &offers,
+                    browsing,
+                    searching.then_some(matches.as_slice()),
+                ));
+            }
+            bar.push(
+                crate::ui_controls::icon_button(Icon::Plus, "Add provider")
+                    .id(card_control_id(self.target.card, "chat-add-provider"))
+                    .on_press(Message::AccountUi(
+                        crate::app::account_ui::Action::OpenAddMenu,
+                    ))
+                    .into(),
+            );
+            pane.push(
+                widget::row::with_children(bar)
+                    .align_y(Alignment::Center)
+                    .spacing(space::XS)
+                    .into(),
+            );
+        }
+        pane.push(models);
         let mut settings: Vec<Element<'a, Message>> = Vec::new();
         // The effort and fast mode belong to the conversation's model. Under
         // another provider's models they would read as that provider's, and a
@@ -1914,7 +1970,6 @@ impl Runtime {
                 fast_mode_tooltip(mode),
             ));
         }
-        let mut pane = vec![models];
         if !settings.is_empty() {
             pane.push(design::horizontal_rule());
             pane.push(
@@ -1924,7 +1979,7 @@ impl Runtime {
                     .into(),
             );
         }
-        if let Some(footer) = default_footer {
+        if own && let Some(footer) = default_footer {
             pane.push(design::horizontal_rule());
             pane.push(footer.view(self.target));
         }
@@ -1934,18 +1989,13 @@ impl Runtime {
             // without it the panel spanned the pane and the list
             // became a wall of slugs, and a panel that hugged its
             // widest row would change width with every keystroke.
-            .width(design::MODEL_POPUP_WIDTH)
+            .width(if draft {
+                design::MODEL_POPUP_WIDTH + MODEL_RAIL_TILE
+            } else {
+                design::MODEL_POPUP_WIDTH
+            })
             .into();
-        let body: Element<'a, Message> = match rail {
-            Some(rail) => widget::row::with_children(vec![rail, design::vertical_rule(), content])
-                .spacing(space::XS)
-                // The rule takes the height of the rail or the pane, whichever
-                // is taller, rather than every pixel the popover could have.
-                .height(Length::Shrink)
-                .into(),
-            None => content,
-        };
-        Some(widget::container(body).padding(space::XXS).into())
+        Some(widget::container(content).padding(space::XXS).into())
     }
 }
 

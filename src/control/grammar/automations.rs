@@ -16,7 +16,7 @@ macro_rules! trigger_help {
 {"permission_prompt": {"scope": "everywhere"}}
 {"steward_queue": {"scope": "project", "at_once": 2}}
 
-The other triggers stay as they are: when each is next due, and what each waits for. A run under way goes on, though one that hasn't begun is called off. The bot is then paused until you enable it, since it would start on its own in another way than you agreed to."#
+The other triggers stay as they are: when each is next due, and what each waits for. A run under way goes on, though one that hasn't begun is called off. The bot is then paused until you turn it on, since it would start on its own in another way than you agreed to."#
     };
 }
 
@@ -158,7 +158,7 @@ pub enum AutomationCommand {
     },
     /// Replace a definition at the exact revision shown by `show`, or save it unchanged.
     #[command(
-        after_help = "Without --definition, saves the automation as it is with the folder now at its path, which confirms that folder. If the folder is not the one saved before, the automation is paused until you enable it.\n\nA definition replaces the saved one: start from the one `show` prints with --json."
+        after_help = "Without --definition, saves the automation as it is with the folder now at its path, which confirms that folder. If the folder is not the one saved before, the automation is paused until you turn it on.\n\nA definition replaces the saved one: start from the one `show` prints with --json."
     )]
     Edit {
         #[arg(help = "The stable resource ID.")]
@@ -208,7 +208,7 @@ pub enum AutomationCommand {
     },
     /// Remove one of a bot's triggers.
     #[command(
-        after_help = "The other triggers stay as they are. A run under way goes on, though one that hasn't begun is called off. The bot is then paused until you enable it. A bot's only trigger can't be removed: edit it, or pause the bot."
+        after_help = "The other triggers stay as they are. A run under way goes on, though one that hasn't begun is called off. The bot is then paused until you turn it on. A bot's only trigger can't be removed: edit it, or pause the bot."
     )]
     RemoveTrigger {
         /// The stable bot ID.

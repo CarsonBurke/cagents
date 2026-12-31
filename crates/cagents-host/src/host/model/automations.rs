@@ -2527,7 +2527,7 @@ impl Registry {
         let interrupted_owned =
             state == FiringState::Interrupted && interruption_pauses(&tx, &firing)?;
         if interrupted_owned {
-            automation.blocked = Some("Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again.".into());
+            automation.blocked = Some("Its last run was cut off. Check what its chat got done, end that chat, then turn the automation on again.".into());
             automation.enabled = false;
             automation.next = None;
             // Keep the exact firing as the unresolved owner even though its

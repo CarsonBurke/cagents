@@ -151,6 +151,7 @@ icons! {
     ReviewApproved => "review-approved",
     ReviewChanges => "review-changes",
     ReviewRequired => "review-required",
+    Run => "run",
     Save => "save",
     Search => "search",
     Send => "send",
@@ -193,6 +194,16 @@ static HANDLES: LazyLock<Vec<Handle>> = LazyLock::new(|| {
 impl Icon {
     pub fn handle(self) -> Handle {
         HANDLES[self as usize].clone()
+    }
+
+    /// The icon beside a computer's name: a display for the one the person
+    /// sits at, and a server for any other, also in that one's own window.
+    pub const fn computer(this_one: bool) -> Self {
+        if this_one {
+            Self::Display
+        } else {
+            Self::Server
+        }
     }
 }
 
@@ -329,6 +340,12 @@ mod tests {
         }
         assert!(image.pixels().any(|pixel| pixel[3] == 255));
         assert_ne!(pixels, application_window_icon().into_raw().0);
+    }
+
+    #[test]
+    fn only_this_computer_has_a_display() {
+        assert_eq!(Icon::computer(true), Icon::Display);
+        assert_eq!(Icon::computer(false), Icon::Server);
     }
 
     #[test]

@@ -474,22 +474,7 @@ fn reference_change_recounts_moved_upstreams_without_rereading_status() {
     // own change event carries that news separately.
     fs::write(work.join("tracked.txt"), "dirty\n").unwrap();
     fs::write(feature_worktree.join("tracked.txt"), "dirty\n").unwrap();
-    let read = |snapshot: Snapshot| {
-        read_local_with_plan(
-            ProjectId::new(),
-            snapshot,
-            git_watch::Change {
-                references: true,
-                ..Default::default()
-            },
-            CancellationToken::default(),
-            None,
-            &HashMap::new(),
-        )
-        .unwrap()
-        .0
-    };
-    let updated = read(snapshot);
+    let updated = read_moved_refs(snapshot);
     // The worktree whose upstream stayed put keeps its recorded status
     // exactly: no status ran again to notice the dirty edit.
     assert_eq!(
@@ -517,12 +502,132 @@ fn reference_change_recounts_moved_upstreams_without_rereading_status() {
     );
     // A second identical change reuses the counted pair: the same
     // result, still without re-reading either status.
-    let updated = read(updated);
+    let updated = read_moved_refs(updated);
     assert_eq!(
         status_of(&updated, "refs/heads/main"),
         status_of(&before, "refs/heads/main")
     );
     assert_eq!(status_of(&updated, "refs/heads/feature"), feature);
+}
+
+/// Reads what a change of shared refs alone calls for.
+fn read_moved_refs(snapshot: Snapshot) -> Snapshot {
+    read_local_with_plan(
+        ProjectId::new(),
+        snapshot,
+        git_watch::Change {
+            references: true,
+            ..Default::default()
+        },
+        CancellationToken::default(),
+        None,
+        &HashMap::new(),
+    )
+    .unwrap()
+    .0
+}
+
+/// As every worktree is whose pull request merged and whose branch the
+/// remote then deleted: a commit anywhere must not read all of them again.
+#[test]
+fn reference_change_does_not_reread_a_worktree_whose_upstream_is_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (snapshot, seed, work, feature_worktree) = two_worktree_clone(root);
+    let before = status_of(&snapshot, "refs/heads/feature");
+    let origin = root.join("origin.git");
+    git(&origin, &["update-ref", "-d", "refs/heads/feature"]);
+    git(&work, &["fetch", "--prune", "origin"]);
+    // An edit that only a status would report.
+    fs::write(feature_worktree.join("tracked.txt"), "dirty\n").unwrap();
+    let gone = TrackingState::Unknown {
+        upstream: Some("origin/feature".into()),
+    };
+    let actual = RepositoryService::system("git")
+        .status_with_untracked(&feature_worktree, false, &CancellationToken::default())
+        .unwrap();
+    assert_eq!(actual.tracking, gone, "what a status says of it");
+
+    let mut updated = read_moved_refs(snapshot);
+    for _ in 0..2 {
+        let feature = status_of(&updated, "refs/heads/feature");
+        assert_eq!(feature.tracking, gone);
+        assert_eq!(feature.dirty, before.dirty, "no status ran");
+        updated = read_moved_refs(updated);
+    }
+
+    // The branch is pushed again with one commit more.
+    git(&seed, &["checkout", "feature"]);
+    git(&seed, &["commit", "--allow-empty", "-m", "advance feature"]);
+    git(&seed, &["push", origin.to_str().unwrap(), "feature"]);
+    git(&work, &["fetch", "origin"]);
+    let feature = status_of(&read_moved_refs(updated), "refs/heads/feature");
+    assert_eq!(
+        feature.tracking,
+        TrackingState::Compared {
+            upstream: "origin/feature".into(),
+            ahead: 0,
+            behind: 1,
+        }
+    );
+    assert_eq!(feature.dirty, before.dirty, "no status ran");
+}
+
+/// A branch can follow a local one, a name that stands for another ref, as
+/// after a remote renamed its default branch, or a ref with no remote in its
+/// name. The listing covers all of these, but no tags.
+#[test]
+fn reference_change_recounts_against_every_upstream_the_refs_tell_of() {
+    let service = RepositoryService::system("git");
+    for (remote, merge, moves, takes_status) in [
+        (".", "refs/heads/main", "refs/heads/main", false),
+        (
+            "origin",
+            "refs/heads/renamed",
+            "refs/remotes/origin/main",
+            false,
+        ),
+        (".", "refs/remotes/plain", "refs/remotes/plain", false),
+        (".", "refs/tags/moving", "refs/tags/moving", true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let (mut snapshot, _seed, work, feature_worktree) = two_worktree_clone(root);
+        git(
+            &work,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/renamed",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git(&work, &["update-ref", "refs/remotes/plain", "main"]);
+        git(&work, &["update-ref", "refs/tags/moving", "main"]);
+        git(&work, &["config", "branch.feature.remote", remote]);
+        git(&work, &["config", "branch.feature.merge", merge]);
+        let status = || {
+            service
+                .status_with_untracked(&feature_worktree, false, &CancellationToken::default())
+                .unwrap()
+        };
+        let before = status();
+        for (record, status) in &mut snapshot.worktrees {
+            if record.branch.as_deref() == Some("refs/heads/feature") {
+                *status = Some(before.clone());
+            }
+        }
+        git(&work, &["commit", "--allow-empty", "-m", "advance main"]);
+        git(&work, &["update-ref", moves, "main"]);
+        fs::write(feature_worktree.join("tracked.txt"), "dirty\n").unwrap();
+        let actual = status();
+        assert_ne!(actual.tracking, before.tracking, "{merge}");
+        assert_ne!(actual.dirty, before.dirty);
+
+        let feature = status_of(&read_moved_refs(snapshot), "refs/heads/feature");
+        assert_eq!(feature.tracking, actual.tracking, "{merge}");
+        let expected = if takes_status { &actual } else { &before };
+        assert_eq!(feature.dirty, expected.dirty, "{merge}");
+    }
 }
 
 #[test]
@@ -4387,5 +4492,91 @@ fn apply_local_with_panels_preserves_secondary_inspector_untracked_counts() {
     assert_eq!(
         sidebar::worktree_indicators(&project.worktrees[1]).dirty_count,
         Some(3)
+    );
+}
+
+#[test]
+fn untracked_watch_change_updates_non_inspected_sidebar_worktree() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let main = root.join("main");
+    let feature = root.join("feature");
+    let snapshot = fixture(&main);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature",
+            feature.to_str().unwrap(),
+        ],
+    );
+    let project_id = ProjectId::new();
+    let (snapshot, _) = read_local(
+        project_id,
+        snapshot,
+        git_watch::Change {
+            topology: true,
+            ..Default::default()
+        },
+        CancellationToken::default(),
+    )
+    .unwrap();
+    let feature_id = snapshot
+        .worktrees
+        .iter()
+        .find(|(record, _)| record.path == feature)
+        .unwrap()
+        .0
+        .id;
+    let main_id = snapshot
+        .worktrees
+        .iter()
+        .find(|(record, _)| record.path == main)
+        .unwrap()
+        .0
+        .id;
+    let main_read_before = snapshot.read_at(main_id);
+
+    // Without an open Changes panel, an untracked-only watch change still
+    // skips workspace projection while queueing a targeted sidebar read.
+    let (mut app, _) = catalog_app(&snapshot);
+    let project = app.sidebar_model.projects[0].id;
+    app.refresh_ui
+        .git
+        .entries
+        .insert(project, Entry::new(snapshot.clone(), 1, None));
+    app.refresh_ui
+        .git
+        .work
+        .insert((project, feature_id), git_watch::Interest::Active);
+    let change = git_watch::Change {
+        untracked: BTreeSet::from([feature_id]),
+        ..Default::default()
+    };
+    assert!(
+        !app.apply_git_changes([(project, change.clone())]),
+        "untracked-only watch change skips workspace projection"
+    );
+    assert!(
+        app.refresh_ui.git.queue.contains(&project),
+        "non-inspected watched worktree queues a sidebar status read"
+    );
+
+    // The targeted read picks up the new untracked file without re-reading siblings.
+    fs::write(feature.join("new_file.rs"), "pub fn hi() {}\n").unwrap();
+    let (updated, _) =
+        read_local(project_id, snapshot, change, CancellationToken::default()).unwrap();
+    assert_eq!(updated.read_at(main_id), main_read_before);
+    apply_local(&mut app.sidebar_model.projects[0], &updated, None);
+    let feature_row = app.sidebar_model.projects[0]
+        .worktrees
+        .iter()
+        .find(|row| row.id == feature_id)
+        .unwrap();
+    assert_eq!(
+        sidebar::worktree_indicators(feature_row).dirty_count,
+        Some(1)
     );
 }

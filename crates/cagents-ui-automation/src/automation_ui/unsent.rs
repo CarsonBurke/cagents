@@ -230,9 +230,11 @@ impl State {
             .any(|left| left.base.is_some_and(|(written, _)| written == id))
     }
 
-    /// Forgets what was written in the forms of automations that are gone.
+    /// Forgets what was written in the forms of automations that are gone, and
+    /// what was agreed to of them.
     pub(super) fn forget_unsent(&mut self, gone: impl Fn(Uuid) -> bool) {
         self.unsent
             .retain(|left| left.base.is_none_or(|(id, _)| !gone(id)));
+        self.agreed.retain(|id, _| !gone(*id));
     }
 }

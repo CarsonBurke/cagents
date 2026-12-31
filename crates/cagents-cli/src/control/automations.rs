@@ -398,7 +398,7 @@ fn execute_trigger(
     if !saved.enabled {
         return Err(AppError::new(
             "invalid_request",
-            "This bot is paused. Enable it before triggering it externally.",
+            "This bot is paused. Turn it on before triggering it externally.",
         ));
     }
     let req_id = request_id.unwrap_or_else(Uuid::new_v4);
@@ -1023,7 +1023,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
             && !firing.trigger.outlives_interruption();
         lines.push(
             if cut_off {
-                "Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then enable the automation again."
+                "Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then turn the automation on again."
             } else {
                 "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open."
             }

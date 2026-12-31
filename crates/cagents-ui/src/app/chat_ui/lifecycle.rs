@@ -428,7 +428,10 @@ impl Cagents {
         let target = runtime.target;
         self.clear_chat_account_recovery(card);
         self.replace_chat_conversation(card, session);
-        Task::batch([self.load_draft_details(target), self.save_snapshot_soon()])
+        Task::batch([
+            self.load_draft_details(target),
+            self.save_durable_snapshot_soon(),
+        ])
     }
 
     /// A start the daemon refused because its provider isn't installed, in

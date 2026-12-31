@@ -1,15 +1,15 @@
 //! A bot's page: what starts it and what it does, as the rows of Settings its
-//! form edits, then its instructions and its runs. The bot inspector draws the
-//! same from [`State::triggers`] and [`State::facts`].
+//! form edits, then its instructions and its runs.
 
 use super::*;
 use crate::settings_widgets::{Setting, card, field, list_card, titled};
+use crate::ui_controls::Icon;
 use cosmic::iced::widget::text::Wrapping;
 
 /// Something to know of a bot: a row of its card.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fact {
-    name: &'static str,
+pub(super) struct Fact {
+    pub(super) name: &'static str,
     value: String,
     detail: String,
     shape: Shape,
@@ -62,7 +62,7 @@ impl Fact {
 }
 
 /// `facts` on a card, as Settings has its rows.
-pub fn facts_card<'a, Message: Clone + 'static>(facts: Vec<Fact>) -> Element<'a, Message> {
+fn facts_card<'a, Message: Clone + 'static>(facts: Vec<Fact>) -> Element<'a, Message> {
     let rows = facts.into_iter().map(fact_row).collect();
     crate::settings_widgets::group("", "", rows)
         .view("", "")
@@ -148,7 +148,7 @@ fn zone(when: &When) -> Option<jiff::tz::TimeZone> {
 
 impl State {
     /// What starts `automation`, with when it does next.
-    pub fn triggers(&self, automation: &Automation, calendar: &Calendar) -> Vec<TriggerRow> {
+    fn triggers(&self, automation: &Automation, calendar: &Calendar) -> Vec<TriggerRow> {
         let definition = &automation.definition;
         let mut rows = trigger_rows(definition, calendar);
         let next = automation.next.as_ref().zip(next_trigger(automation));
@@ -167,7 +167,7 @@ impl State {
 
     /// What there is to know of `automation`, but its triggers, its
     /// instructions and its runs.
-    pub fn facts(&self, automation: &Automation) -> Vec<Fact> {
+    pub(super) fn facts(&self, automation: &Automation) -> Vec<Fact> {
         let definition = &automation.definition;
         let mut facts = Vec::with_capacity(8);
         facts.extend(self.place_fact(definition));
@@ -207,31 +207,26 @@ impl State {
         facts
     }
 
-    /// The facts as they stand beside the bot's chat, where the folder of one
-    /// without a project says nothing: it is the bot's own.
-    pub fn facts_in_brief(&self, automation: &Automation) -> Vec<Fact> {
-        let mut facts = self.facts(automation);
-        if automation.definition.bot.project_agnostic {
-            for fact in facts.iter_mut().filter(|fact| fact.name == "Project") {
-                fact.detail.clear();
-            }
-        }
-        facts
-    }
-
     /// Where its runs work. Whose events start them is said of each trigger.
     fn place_fact(&self, definition: &Definition) -> Option<Fact> {
         let target = &definition.agent.target;
         let checkout = self.main_checkout(&target.repository);
         let directory = crate::ui_controls::display_path(&target.directory);
         let placed = !target.directory.as_os_str().is_empty();
-        if definition.answers_everywhere() {
+        let everywhere = definition.answers_everywhere();
+        // The folder of one without a project says nothing: it is its own.
+        if definition.bot.project_agnostic {
+            let project = if everywhere {
+                "Every project"
+            } else {
+                "No project"
+            };
+            return Some(Fact::new("Project", project, ""));
+        }
+        if everywhere {
             return placed.then(|| Fact::new("Runs in", directory, ""));
         }
-        Some(if definition.bot.project_agnostic {
-            let runs_in = placed.then(|| format!("Runs in {directory}"));
-            Fact::new("Project", "No project", runs_in.unwrap_or_default())
-        } else if checkout == target.directory {
+        Some(if checkout == target.directory {
             // The path alone names it.
             Fact::new("Project", directory, "")
         } else {
@@ -279,55 +274,67 @@ impl State {
         let shown = Seen::of(selected);
         let held = self.held(selected);
         let blocked = held.filter(|_| selected.blocked.is_some());
-        let mut controls: Vec<Element<'_, Action>> = Vec::with_capacity(6);
+        let mut controls: Vec<Element<'_, Action>> = Vec::with_capacity(5);
         controls.extend(self.header_progress(busy).map(progress_indicator));
-        if self.history.iter().any(|run| run.agent.is_some()) {
-            controls.push(button("Open chat", Action::OpenChat(selected.id), !busy));
-        }
         let paused_by = self.system_pause().map(|pause| pause.cause);
         if let Some(runs) = run_by_hand(selected, paused_by) {
-            let refused = runs.err();
-            let run = crate::ui_controls::button::secondary(BotAction::Run.label())
-                .id(run_button_id())
-                .on_press_maybe((!busy && refused.is_none()).then_some(Action::RunNow(shown)));
-            // Asking again for the prompts that wait is no retry.
-            let run = if selected.definition.answers_when_run() {
-                run
+            let again = self
+                .manual_requests
+                .get(&selected.id)
+                .is_some_and(|(revision, _)| *revision == selected.execution_revision);
+            let label = if again {
+                "Retry run"
             } else {
-                run.instead(
-                    "Retry run",
-                    self.manual_requests
-                        .get(&selected.id)
-                        .is_some_and(|(revision, _)| *revision == selected.execution_revision),
-                )
+                BotAction::Run.label()
             };
-            controls.push(self.pressed_once(explained(run, refused)));
+            let mut run = crate::ui_controls::icon_button(BotAction::Run.icon(), label)
+                .id(run_button_id())
+                .on_press_maybe((!busy && runs.is_ok()).then_some(Action::RunNow(shown)));
+            if let Err(reason) = runs {
+                run = run.disabled_reason(reason);
+            }
+            controls.push(self.pressed_once(run.into()));
         }
-        controls.push(button(BotAction::Edit.label(), Action::Edit, !busy));
-        // Either keeps the room of both, so the one after it stays put.
-        let (pause, enable) = (BotAction::Pause.label(), BotAction::Enable.label());
         controls.push(
-            self.pressed_once(explained(
-                if selected.enabled {
-                    crate::ui_controls::button::secondary(pause)
-                        .keep_room_for([enable])
-                        .on_press_maybe((!busy).then_some(Action::Pause(selected.id)))
-                } else {
-                    crate::ui_controls::button::primary(enable)
-                        .keep_room_for([pause])
-                        .on_press_maybe(
-                            (!busy && blocked.is_none()).then_some(Action::Enable(shown)),
-                        )
-                }
-                .id(enable_button_id()),
-                blocked,
-            )),
+            crate::ui_controls::icon_button(BotAction::Edit.icon(), BotAction::Edit.label())
+                .on_press_maybe((!busy).then_some(Action::Edit))
+                .into(),
         );
         controls.push(self.more_control(selected, held, busy));
+        let on = match self.pending {
+            Some((_, Pending::Turn { on })) => on,
+            _ => self.stays_on(selected),
+        };
+        let id = selected.id;
+        // A press while another request is under way is dropped where every
+        // command is, and leaves the keyboard here.
+        controls.push(cagents_ui_kit::bot::switch(
+            &crate::hidden_text::shown_line(&selected.definition.name),
+            on,
+            blocked.filter(|_| !selected.enabled),
+            enable_button_id(),
+            (!self.selected_unconfirmed()).then_some(move |on| {
+                if on {
+                    Action::Enable(shown)
+                } else {
+                    Action::Pause(id)
+                }
+            }),
+        ));
         page::title_row(
             crate::hidden_text::shown_line(&selected.definition.name),
             controls,
         )
+    }
+
+    /// Whether `selected` is on, or was as the person changed it and is turned on
+    /// again right now.
+    fn stays_on(&self, selected: &Automation) -> bool {
+        selected.enabled
+            || matches!(
+                self.pending,
+                Some((_, Pending::EnableSaved { was_on: true, .. }))
+            )
     }
 
     /// Why `selected` can't be run by hand or removed yet.
@@ -350,7 +357,7 @@ impl State {
         let mut page = Vec::with_capacity(7);
         page.extend(self.standing(selected, waits));
         let triggers = self.triggers(selected, calendar);
-        page.push(triggers_card("Triggers", triggers, |_| Vec::new()));
+        page.push(self.triggers_section(selected, triggers, waits));
         page.push(facts_card(self.facts(selected)));
         page.push(self.instructions(selected));
         if let Some(decisions) = self
@@ -365,21 +372,93 @@ impl State {
         page
     }
 
+    /// What starts it, each trigger with what can be done about it.
+    fn triggers_section<'a>(
+        &'a self,
+        selected: &'a Automation,
+        triggers: Vec<TriggerRow>,
+        busy: bool,
+    ) -> Element<'a, Action> {
+        let definition = &selected.definition;
+        let its: Vec<_> = definition.triggers().collect();
+        let controls = |index: usize| {
+            let mut controls: Vec<Element<'_, Action>> = Vec::with_capacity(3);
+            let Some((trigger, when)) = its.get(index).copied() else {
+                return controls;
+            };
+            let found = selected
+                .trigger_notes
+                .iter()
+                .find(|note| note.index == index)
+                .and_then(|note| note.holds.clone());
+            controls.extend(found.map(|found| {
+                button(
+                    "Discard what it found",
+                    Action::DiscardFound {
+                        id: selected.id,
+                        found,
+                    },
+                    !busy,
+                )
+            }));
+            if when.is_external() {
+                controls.push(
+                    crate::ui_controls::icon_button(Icon::Copy, "Copy the command that starts it")
+                        .on_press(Action::CopyTriggerCommand(selected.id))
+                        .into(),
+                );
+            }
+            // A bot needs one.
+            if its.len() > 1 {
+                controls.push(
+                    crate::ui_controls::icon_button(Icon::Close, "Remove trigger")
+                        .on_press_maybe((!busy).then_some(Action::RemoveTrigger {
+                            id: selected.id,
+                            revision: selected.revision,
+                            trigger,
+                        }))
+                        .into(),
+                );
+            }
+            controls
+        };
+        let form = self
+            .trigger_form
+            .as_ref()
+            .filter(|form| form.bot == selected.id);
+        let last = match form {
+            Some(form) => Some(form.view(busy, selected)),
+            None => (definition.bot.extra_triggers.len() < crate::automations::MAX_EXTRA_TRIGGERS)
+                .then(|| {
+                    crate::ui_controls::button::quiet("Add trigger")
+                        .icon(Icon::Plus)
+                        .outdent()
+                        .id(trigger_form::opener_id())
+                        .on_press(Action::OpenTriggerForm)
+                        .into()
+                }),
+        };
+        triggers_card("Triggers", triggers, controls, last)
+    }
+
     /// What isn't among its settings: what it is for, what turning it on would
     /// let it do, and why it is held up.
     fn standing<'a>(&'a self, selected: &'a Automation, busy: bool) -> Option<Element<'a, Action>> {
-        let mut said: Vec<Element<'_, Action>> = Vec::with_capacity(5);
+        let mut said: Vec<Element<'_, Action>> = Vec::with_capacity(6);
+        said.extend(
+            self.read_first
+                .as_ref()
+                .filter(|asks| asks.of(selected))
+                .map(|asks| crate::design::body(asks.says()).into()),
+        );
         let builtin = selected.definition.builtin.as_ref();
-        said.extend(
+        said.extend(if self.stays_on(selected) {
             triggers::purpose(&selected.definition)
-                .map(|purpose| crate::design::body(purpose).into()),
-        );
-        said.extend(
-            (!selected.enabled)
-                .then(|| consent(&selected.definition))
-                .flatten()
-                .map(|allows| crate::design::body(allows).into()),
-        );
+                .map(|purpose| crate::design::body(purpose).into())
+        } else {
+            self.before_enabling(selected)
+                .map(|allows| crate::design::body(allows).into())
+        });
         if builtin.is_some_and(|it| {
             !builtin::unedited(&selected.definition)
                 && builtin::latest(&it.key).is_some_and(|latest| latest > it.version)
@@ -515,14 +594,7 @@ impl State {
                 .is_some()
                 .then(|| button("Older runs", Action::MoreHistory, !busy)),
         );
-        Some(titled(
-            if only_decides {
-                "Unfinished runs"
-            } else {
-                "Runs"
-            },
-            content,
-        ))
+        Some(titled("Runs", content))
     }
 
     /// Who and what changed it, on request.

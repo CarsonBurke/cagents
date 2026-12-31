@@ -65,27 +65,80 @@ fn working_time_is_integrated_between_samples() {
 }
 
 #[test]
-fn writes_follow_changes_of_load_and_heartbeats_not_every_sample() {
+fn writes_follow_heartbeats_rather_than_every_load_change() {
     let a = TerminalId::new();
     let mut sampler = Sampler::default();
     let mut workload = Workload::default();
+    // Idle on startup: no immediate boot write, only the idle heartbeat.
     sampler.observe(T, vec![on(a, false)]);
-    sampler.flush(&mut workload);
-    // Idle: only the idle heartbeat is due.
+    assert!(!sampler.due(T));
     sampler.observe(T + TICK_MS, vec![on(a, false)]);
     assert!(!sampler.due(T + TICK_MS));
-    // A conversation starts: due once the shortest spacing has passed.
-    sampler.observe(T + 2 * TICK_MS, vec![on(a, true)]);
-    assert!(sampler.due(T + 2 * TICK_MS));
+    assert!(sampler.due(T + workload::IDLE_HEARTBEAT_MS));
     sampler.flush(&mut workload);
-    sampler.observe(T + 3 * TICK_MS, vec![on(a, true)]);
-    assert!(!sampler.due(T + 3 * TICK_MS));
-    let mut at = T + 3 * TICK_MS;
-    while at < T + 2 * TICK_MS + HEARTBEAT_MS {
+
+    // A conversation starts after an earlier write: staged in memory rather
+    // than rewriting the whole file every 30 s, then flushed at HEARTBEAT_MS.
+    let mut at = T + 2 * TICK_MS;
+    sampler.observe(at, vec![on(a, true)]);
+    assert!(!sampler.due(at));
+    while at < T + TICK_MS + HEARTBEAT_MS {
         at += TICK_MS;
         sampler.observe(at, vec![on(a, true)]);
     }
     assert!(sampler.due(at));
+    sampler.flush(&mut workload);
+    assert!(!sampler.has_unflushed());
+}
+
+#[test]
+fn churning_load_writes_at_heartbeat_cadence_without_losing_knot_fidelity() {
+    let (a, b) = (TerminalId::new(), TerminalId::new());
+    let mut sampler = Sampler::default();
+    let mut workload = Workload::default();
+    let hour = 3_600_000;
+    let mut flushes = 0usize;
+    let mut at = T;
+    let mut tick = 0u64;
+    while at <= T + hour {
+        // Alternate active load every 15 s (the worst case that previously
+        // triggered a full file rewrite every 30 s -> 121 writes/hour).
+        let obs = match tick % 3 {
+            0 => vec![on(a, true), on(b, false)],
+            1 => vec![on(a, true), on(b, true)],
+            _ => vec![on(a, false), on(b, true)],
+        };
+        sampler.observe(at, obs);
+        if sampler.due(at) {
+            sampler.flush(&mut workload);
+            flushes += 1;
+        }
+        at += TICK_MS;
+        tick += 1;
+    }
+    if sampler.has_unflushed() {
+        sampler.flush(&mut workload);
+        flushes += 1;
+    }
+    // 1 initial active write + 20 3-minute heartbeats (vs 121 writes/hr before).
+    assert!(
+        flushes <= 22,
+        "expected <= 22 writes over 1 h of churning load, got {flushes}"
+    );
+    let series = &workload.accounts[KEY];
+    // Intermediate per-minute knots were staged in memory and preserved.
+    assert!(
+        series.knots.len() >= 30,
+        "expected per-minute knots preserved across 3-min flushes, got {}",
+        series.knots.len()
+    );
+    assert!(workload.covers(T, T + hour));
+    // Average active load across the 3-tick cycle is (1 + 2 + 1) / 3 = 4/3.
+    let measured = series.hours_at(T + hour, 0.6);
+    assert!(
+        (measured - 4.0 / 3.0).abs() < 0.05,
+        "expected ~1.333 conversation-hours, got {measured}"
+    );
 }
 
 #[test]
@@ -108,22 +161,51 @@ fn an_interruption_counts_nothing_and_starts_coverage_again() {
     let a = TerminalId::new();
     let mut sampler = Sampler::default();
     let mut workload = Workload::default();
-    run(&mut sampler, &mut workload, T, T + 10 * TICK_MS, |_| {
-        vec![on(a, true)]
-    });
+    let until = T + HEARTBEAT_MS + 2 * TICK_MS;
+    run(&mut sampler, &mut workload, T, until, |_| vec![on(a, true)]);
     let before = worked(&workload);
     let paused = workload.accounts[KEY].knots.last().unwrap().at;
     let measured = workload.accounts[KEY].hours_at(paused, 0.6);
-    let resumed = T + 10 * TICK_MS + 3_600_000;
+    let resumed = until + 3_600_000;
     sampler.observe(resumed, vec![on(a, true)]);
     sampler.flush(&mut workload);
     // Only what was measured before it, never the hour away.
     assert!(worked(&workload) - before <= 2 * TICK_MS);
     assert_eq!(workload.coverage.len(), 2);
-    assert!(!workload.covers(T + 11 * TICK_MS, resumed));
+    assert!(!workload.covers(until + TICK_MS, resumed));
     // The work before the pause stays where it was measured, rather than
     // being spread across the time away.
     assert_eq!(workload.accounts[KEY].hours_at(paused, 0.6), measured);
+}
+
+#[test]
+fn staged_overflow_across_interruption_preserves_coverage_gap() {
+    let a = TerminalId::new();
+    let mut sampler = Sampler::default();
+    let mut workload = Workload::default();
+    let mut at = T;
+    // Fill `MAX_STAGED` intervals without flushing (e.g. repeated disk write
+    // errors), then trigger an interruption gap and another staged interval.
+    sampler.observe(at, vec![on(a, true)]);
+    sampler.flush(&mut workload);
+    for step in 1..=(MAX_STAGED as u64 + 2) {
+        // Alternate load every minute so each minute stages an interval.
+        for tick in 1..=4u64 {
+            at += TICK_MS;
+            let working = if tick == 4 { step % 2 == 0 } else { true };
+            sampler.observe(at, vec![on(a, working)]);
+        }
+    }
+    let before_gap = at;
+    let after_gap = before_gap + 3_600_000;
+    sampler.observe(after_gap, vec![on(a, true)]);
+    sampler.observe(after_gap + TICK_MS, vec![on(a, true)]);
+    let after_second_gap = after_gap + TICK_MS + 3_600_000;
+    sampler.observe(after_second_gap, vec![on(a, true)]);
+    sampler.flush(&mut workload);
+
+    assert!(!workload.covers(before_gap + TICK_MS, after_gap));
+    assert!(!workload.covers(after_gap + 2 * TICK_MS, after_second_gap));
 }
 
 #[test]

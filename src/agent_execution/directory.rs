@@ -250,7 +250,16 @@ pub enum TtlBasis {
     /// The lifetime the provider reported for the conversation's latest
     /// cache write.
     Reported,
+    /// Nothing says how long the provider keeps it, so [`GUESSED_TTL_MS`]
+    /// stands in. Only [`Member::prompt_cache`] makes one, for whoever reads
+    /// the listing: no daemon sends it.
+    #[serde(skip)]
+    Guessed,
 }
+
+/// How long a cache is taken to last where nothing says: the longest any
+/// provider keeps one by default, so that what is called cold mostly is.
+pub const GUESSED_TTL_MS: u64 = 60 * 60 * 1000;
 
 /// Context smaller than this costs little to read again, so nothing points
 /// out that its cache went cold.
@@ -366,7 +375,7 @@ impl Member {
     /// matter. A session never wakes itself, and an exited one can't be
     /// woken.
     pub fn cold_context(&self, now: u64) -> Option<u64> {
-        let cache = self.cache.as_ref()?;
+        let cache = self.prompt_cache()?;
         (!self.exited
             && self.session.relation != Relation::Myself
             && cache.context_tokens >= COLD_CONTEXT_TOKENS
@@ -385,11 +394,36 @@ impl Member {
         if self.session.state == ActivityState::Working {
             return Warmth::Warm;
         }
-        match self.cache.as_ref().map(PromptCache::expires_at) {
+        match self.prompt_cache().map(|cache| cache.expires_at()) {
             Some(expires_at) if now < expires_at => Warmth::Warm,
             Some(_) => Warmth::Cold,
             None => Warmth::Unknown,
         }
+    }
+
+    /// The daemon's estimate of the conversation's prompt cache, or a guess
+    /// from when it was last active where the daemon has none: several
+    /// providers say neither when they were asked nor how long they keep a
+    /// cache. A turn counts as activity only when it starts and ends, so one
+    /// held up by a request was active when it asked, and of one held open by
+    /// what it started, such as subagents, nothing tells. None there, and
+    /// where its context is unknown, as in a terminal.
+    pub fn prompt_cache(&self) -> Option<PromptCache> {
+        self.cache.or_else(|| {
+            if self.session.state == ActivityState::Background {
+                return None;
+            }
+            let asked_at = self
+                .request
+                .as_ref()
+                .and_then(|request| request.asked_at_ms);
+            Some(PromptCache {
+                requested_at: self.active_at.max(asked_at)?,
+                ttl_ms: GUESSED_TTL_MS,
+                basis: TtlBasis::Guessed,
+                context_tokens: self.context?.tokens,
+            })
+        })
     }
 }
 

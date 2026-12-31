@@ -1,3 +1,4 @@
+use super::plan::{PENDING_RING, PlanMarker, plan_step_row};
 use super::*;
 use crate::app::chat_ui::selection::tests::{ClipboardText, command};
 use crate::app::chat_ui::test_support::{
@@ -2505,7 +2506,10 @@ fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
             .expect("the message's text is drawn");
             assert!(
                 if item.role == chat::Role::User {
-                    copy.y0 as f32 >= body.y + body.height && placed.x > width / 2.0
+                    // Before the bubble, level with its one line.
+                    placed.x + placed.width <= body.x
+                        && ((copy.y0 + copy.y1) as f32 / 2.0 - (body.y + body.height / 2.0)).abs()
+                            <= 2.0
                 } else {
                     // Beneath the last line, its icon where the words start.
                     copy.y0 as f32 >= body.y + body.height
@@ -5921,10 +5925,10 @@ const LATEST_END: &str = "LATEST_END_NATIVE_ATTESTATION";
 
 /// The transcript scroller as one native read finds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Reading {
-    top: f32,
-    travel: f32,
-    viewport: iced::Rectangle,
+pub(super) struct Reading {
+    pub(super) top: f32,
+    pub(super) travel: f32,
+    pub(super) viewport: iced::Rectangle,
     /// Whether the transcript's selectable prose holds [`LATEST_END`].
     latest_end: bool,
 }
@@ -6009,16 +6013,16 @@ fn with_child(snapshot: &mut Snapshot, item: &str, subagent: &str) {
 
 /// A chat mounted in the test app's focused card and drawn 620 by 720, with
 /// one native tree kept across frames as the app keeps it.
-struct NativeReader {
-    app: Cagents,
-    target: Target,
-    handle: Arc<ClientHandle>,
+pub(super) struct NativeReader {
+    pub(super) app: Cagents,
+    pub(super) target: Target,
+    pub(super) handle: Arc<ClientHandle>,
     renderer: cosmic::Renderer,
     tree: iced::advanced::widget::Tree,
 }
 
 /// One laid-out frame of a [`NativeReader`].
-struct ReaderFrame<'a> {
+pub(super) struct ReaderFrame<'a> {
     element: Element<'a, Message>,
     tree: &'a mut iced::advanced::widget::Tree,
     node: iced::advanced::layout::Node,
@@ -6027,7 +6031,7 @@ struct ReaderFrame<'a> {
 }
 
 impl NativeReader {
-    fn new(items: &[chat::Item]) -> Self {
+    pub(super) fn new(items: &[chat::Item]) -> Self {
         let (app, target, handle) = mounted_chat(items);
         Self {
             app,
@@ -6038,21 +6042,21 @@ impl NativeReader {
         }
     }
 
-    fn runtime(&self) -> &Runtime {
+    pub(super) fn runtime(&self) -> &Runtime {
         chat_runtime(&self.app, self.target.card)
     }
 
-    fn runtime_mut(&mut self) -> &mut Runtime {
+    pub(super) fn runtime_mut(&mut self) -> &mut Runtime {
         self.app.chat_runtime_mut(self.target).unwrap()
     }
 
     /// Finishes the chat's pending preparation.
-    fn drain(&mut self) {
+    pub(super) fn drain(&mut self) {
         preparation::drain_fixture(self.runtime_mut());
     }
 
     /// Publishes the client's snapshot as `edit` changes it, and refreshes.
-    fn publish(&mut self, edit: impl FnOnce(&mut Snapshot)) {
+    pub(super) fn publish(&mut self, edit: impl FnOnce(&mut Snapshot)) {
         let mut snapshot = (*self.handle.snapshot()).clone();
         edit(&mut snapshot);
         self.handle.replace_snapshot_for_test(snapshot);
@@ -6060,16 +6064,16 @@ impl NativeReader {
     }
 
     /// The next frame, diffed against the kept tree.
-    fn frame(&mut self) -> ReaderFrame<'_> {
+    pub(super) fn frame(&mut self) -> ReaderFrame<'_> {
         self.draw(false)
     }
 
     /// A frame on a new tree, as a pane mounted afresh draws.
-    fn fresh_frame(&mut self) -> ReaderFrame<'_> {
+    pub(super) fn fresh_frame(&mut self) -> ReaderFrame<'_> {
         self.draw(true)
     }
 
-    fn draw(&mut self, fresh: bool) -> ReaderFrame<'_> {
+    pub(super) fn draw(&mut self, fresh: bool) -> ReaderFrame<'_> {
         let mut element = card_view(&self.app, self.target, 620.0);
         if fresh {
             self.tree = iced::advanced::widget::Tree::new(&element);
@@ -6091,14 +6095,14 @@ impl NativeReader {
     }
 
     /// Lays out one frame and draws nothing from it.
-    fn lay_out(&mut self) {
+    pub(super) fn lay_out(&mut self) {
         drop(self.frame());
     }
 
     /// Scrolls the main transcript to 700, hides and cools the pane until
     /// its cache is empty, and reopens it on a cold placeholder for the same
     /// source. Returns where the reader was.
-    fn cool_and_reopen(&mut self) -> f32 {
+    pub(super) fn cool_and_reopen(&mut self) -> f32 {
         let expected = {
             let mut frame = self.fresh_frame();
             frame.scroll_to(700.0);
@@ -6123,7 +6127,7 @@ impl NativeReader {
 }
 
 impl ReaderFrame<'_> {
-    fn operate(&mut self, operation: &mut dyn iced::advanced::widget::Operation) {
+    pub(super) fn operate(&mut self, operation: &mut dyn iced::advanced::widget::Operation) {
         self.element.as_widget_mut().operate(
             self.tree,
             iced::advanced::Layout::new(&self.node),
@@ -6132,7 +6136,7 @@ impl ReaderFrame<'_> {
         );
     }
 
-    fn probe(&mut self, bottom: Option<f32>) -> Reading {
+    pub(super) fn probe(&mut self, bottom: Option<f32>) -> Reading {
         let mut probe = ReaderProbe {
             id: self.scroll.clone(),
             bottom,
@@ -6146,15 +6150,15 @@ impl ReaderFrame<'_> {
         }
     }
 
-    fn read(&mut self) -> Reading {
+    pub(super) fn read(&mut self) -> Reading {
         self.probe(None)
     }
 
-    fn scroll_to(&mut self, bottom: f32) {
+    pub(super) fn scroll_to(&mut self, bottom: f32) {
         self.probe(Some(bottom));
     }
 
-    fn redraw(&mut self) -> Vec<Message> {
+    pub(super) fn redraw(&mut self) -> Vec<Message> {
         self.update(
             iced::Event::Window(iced::window::Event::RedrawRequested(
                 std::time::Instant::now(),
@@ -6163,7 +6167,7 @@ impl ReaderFrame<'_> {
         )
     }
 
-    fn wheel(&mut self, y: f32) -> Reading {
+    pub(super) fn wheel(&mut self, y: f32) -> Reading {
         let viewport = self.read().viewport;
         drop(self.update(
             iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
@@ -6174,7 +6178,11 @@ impl ReaderFrame<'_> {
         self.read()
     }
 
-    fn update(&mut self, event: iced::Event, cursor: iced::mouse::Cursor) -> Vec<Message> {
+    pub(super) fn update(
+        &mut self,
+        event: iced::Event,
+        cursor: iced::mouse::Cursor,
+    ) -> Vec<Message> {
         let mut messages = Vec::new();
         self.element.as_widget_mut().update(
             self.tree,
@@ -6190,7 +6198,7 @@ impl ReaderFrame<'_> {
     }
 
     /// Applies `task`'s first effect, which must be a widget operation.
-    fn apply(&mut self, task: Task<Message>) {
+    pub(super) fn apply(&mut self, task: Task<Message>) {
         use iced::futures::StreamExt;
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -15873,7 +15881,12 @@ fn the_step_an_approval_is_about_waits_among_those_that_run() {
         snapshot.requests = vec![asks("Claude", "make build")];
     });
     assert_eq!(marks(&runtime), [waits, None]);
-    assert_eq!(runtime.strip_status(&runtime.turns[0]), waits);
+    // The request's card says all that the step would, so only what else runs
+    // is in the group.
+    assert_eq!(
+        runtime.strip_status(&runtime.turns[0]),
+        Some(disclosure::Status::Tool(chat::ToolStatus::Running))
+    );
     let (glyph, label) = runtime
         .timeline_activity(false, None)
         .expect("the agent waits");
@@ -16668,8 +16681,8 @@ fn every_providers_default_names_the_model_it_resolves_to() {
         },
     ];
     let renderer = crate::app::tests::headless_renderer();
-    // Each provider's models are listed as the rail shows them, one
-    // provider at a time under its heading.
+    // Each provider's models are listed as the toolbar over them shows them,
+    // one provider at a time; the toolbar names the provider.
     let texts_for = |browsing: Provider| {
         let (mut list, _) = model_list(
             Target {
@@ -16686,34 +16699,42 @@ fn every_providers_default_names_the_model_it_resolves_to() {
         let texts = operated(&mut list, &mut tree, &node, &renderer, Texts(Vec::new()));
         texts.0
     };
-    let texts: Vec<String> = offers
+    let texts: Vec<Vec<String>> = offers
         .iter()
-        .flat_map(|offer| texts_for(offer.provider))
+        .map(|offer| texts_for(offer.provider))
         .collect();
-    let after = |heading: &str| {
-        let at = texts.iter().position(|text| text == heading).unwrap();
-        texts[at + 1..].iter().take(2).cloned().collect::<Vec<_>>()
+    let first = |provider: Provider| {
+        let at = offers
+            .iter()
+            .position(|offer| offer.provider == provider)
+            .unwrap();
+        texts[at].iter().take(2).cloned().collect::<Vec<_>>()
     };
-    assert_eq!(after("Codex"), ["GPT-5.5", "Default"], "{texts:?}");
-    assert_eq!(after("Claude"), ["Opus 5.5", "Default"], "{texts:?}");
+    assert_eq!(first(Provider::Codex), ["GPT-5.5", "Default"], "{texts:?}");
     assert_eq!(
-        after("Antigravity"),
+        first(Provider::Claude),
+        ["Opus 5.5", "Default"],
+        "{texts:?}"
+    );
+    assert_eq!(
+        first(Provider::Antigravity),
         ["Gemini 4 Neon", "Default"],
         "{texts:?}"
     );
     assert_eq!(
-        after("Other models"),
+        first(Provider::Omp),
         ["Default model", "Whichever its settings choose"],
         "{texts:?}"
     );
     assert_eq!(
-        after("Muse"),
+        first(Provider::Muse),
         ["Default model", "Its models are listed once it has run"],
         "{texts:?}"
     );
     assert!(
         !texts
             .iter()
+            .flatten()
             .any(|text| text.contains("would choose itself")),
         "{texts:?}"
     );
@@ -20366,6 +20387,36 @@ fn repeated_completions_are_distinct_options() {
     assert_eq!(ids, completion_row_ids(card, &rows));
 }
 
+#[test]
+fn a_draft_can_add_a_provider_even_before_it_has_a_second_one() {
+    let (mut runtime, _handle) = furnished_runtime();
+    runtime.connection = Connection::Draft;
+    runtime.model_picker = Some(ModelPicker::default());
+    let card = runtime.target.card;
+    let add = card_control_id(card, "chat-add-provider");
+    for count in [1, MODEL_FAMILIES.len()] {
+        let offers = MODEL_FAMILIES
+            .iter()
+            .take(count)
+            .map(|&provider| Offer {
+                provider,
+                models: &[],
+                catalog: None,
+            })
+            .collect();
+        let mut menu = runtime.model_search(offers, None).unwrap();
+        let (layout, messages) = PickerLayout::with_messages(&mut menu, Some(&add));
+        assert_eq!(
+            layout.mounts(&card_control_id(card, "chat-model-rail-Codex")),
+            count > 1
+        );
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            Message::AccountUi(crate::app::account_ui::Action::OpenAddMenu)
+        )));
+    }
+}
+
 /// A started conversation can switch only among its own provider's models,
 /// so it omits the redundant provider rail and lists only its own models.
 #[test]
@@ -21382,247 +21433,206 @@ fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
     assert!(!snapshot.works_on_plan());
 }
 
+/// A chat whose agent keeps `plan` in the turn under way.
+fn planning(plan: &[chat::PlanStep]) -> (Cagents, Target) {
+    let (mut app, target, _handle) = super::super::test_support::mounted_chat(&[]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.plan = plan.to_vec();
+    snapshot.plan_turn = Some(snapshot.turn_generation);
+    (app, target)
+}
+
+/// What is left leads, and what is done waits behind its count.
 #[test]
-fn the_plan_card_heads_its_steps_with_how_many_are_done() {
+fn the_plan_section_lists_what_is_left_and_folds_what_is_done() {
     use chat::PlanState::{Active, Done, Pending};
     let plan = [
         plan_step("Reproduce with 50 concurrent requests", Done),
         plan_step("Hold the token behind the refresh lock", Active),
         plan_step("Run the focused auth tests", Pending),
     ];
-    let mut card = plan_card(&plan, true);
-    let said = texts(&mut card, iced::Size::new(520.0, 1000.0));
-    for expected in [
-        "Plan",
-        "1 of 3",
+    let (mut app, target) = planning(&plan);
+    let size = iced::Size::new(320.0, 1000.0);
+    let listed = |app: &Cagents| {
+        let mut said = texts(&mut app.chat_runtime(target).unwrap().plan_view(), size);
+        said.retain(|text| !text.trim().is_empty());
+        said
+    };
+    let left = [
         "Hold the token behind the refresh lock",
         "Run the focused auth tests",
-    ] {
-        assert!(
-            said.iter().any(|text| text == expected),
-            "{expected:?} in {said:?}"
-        );
-    }
-    let renderer = crate::app::tests::headless_renderer();
-    let (tree, node) = laid_out(&mut card, &renderer, iced::Size::new(520.0, 1000.0));
-    let accessible = card.as_widget().a11y_nodes(
-        cosmic::iced::advanced::Layout::new(&node),
-        &tree,
-        iced::mouse::Cursor::Unavailable,
+    ];
+    assert_eq!(listed(&app), [left[0], left[1], "1 done"]);
+
+    drop(app.handle_chat_ui(Action::PlanFinished(target, true)));
+    assert_eq!(
+        listed(&app),
+        [
+            left[0],
+            left[1],
+            "1 done",
+            "Reproduce with 50 concurrent requests"
+        ]
     );
-    let a11y_labels: Vec<String> = super::super::test_support::a11y_nodes(&accessible)
-        .filter_map(|node| node.node().label().map(str::to_owned))
-        .collect();
+    assert!(Action::PlanFinished(target, true).is_from_reader());
+
+    // A plan with nothing done yet has nothing to fold.
+    let (app, target) = planning(&[plan_step("Reproduce", Pending)]);
+    let said = texts(&mut app.chat_runtime(target).unwrap().plan_view(), size);
+    assert!(!said.iter().any(|text| text.ends_with("done")), "{said:?}");
+}
+
+/// The plan leads a chat's inspector beneath its header, counted there, and
+/// is gone with the plan. A subagent's transcript in the pane leaves the
+/// inspector the conversation's.
+#[test]
+fn the_plan_leads_a_chats_inspector_while_there_is_one() {
+    use crate::app::context_sections::{Section, tests::card_names};
+    use chat::PlanState::{Active, Done};
+    let (mut app, target) = planning(&[plan_step("Reproduce", Done), plan_step("Fix", Active)]);
+    let card = target.card;
+    assert_eq!(
+        app.context_section_order(card)[..2],
+        [Section::Environment, Section::Plan]
+    );
+    let names = card_names(&app, card);
     assert!(
-        a11y_labels.iter().any(|label| label == "1 of 3 steps done"),
-        "expected accessible progress label in {a11y_labels:?}"
+        names
+            .iter()
+            .any(|name| name == "Plan section, expanded, 1 of 2 steps done"),
+        "{names:?}"
     );
+    assert!(
+        names.iter().any(|name| name == "1 finished step, hidden"),
+        "{names:?}"
+    );
+    app.chat_runtime_mut(target).unwrap().selected_subagent = Some("child".into());
+    assert!(app.context_section_order(card).contains(&Section::Plan));
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).plan.clear();
+    assert!(!app.context_section_order(card).contains(&Section::Plan));
+}
+
+/// The closed inspector says the step in hand, or the next one, until none
+/// is left.
+#[test]
+fn a_closed_inspector_says_the_step_in_hand_until_the_plan_is_done() {
+    use crate::app::pane_inspector::PlanSign;
+    use chat::PlanState::{Active, Done, Pending};
+    let sign = |plan: &[chat::PlanStep]| {
+        let (app, target) = planning(plan);
+        app.chat_runtime(target).unwrap().plan_sign()
+    };
+    let says = |done, of, step: &str| {
+        Some(PlanSign {
+            done,
+            of,
+            step: step.into(),
+        })
+    };
+    let (reproduce, fix) = ("Reproduce", "Fix");
+    assert_eq!(
+        sign(&[plan_step(reproduce, Pending), plan_step(fix, Active)]),
+        says(0, 2, fix)
+    );
+    assert_eq!(
+        sign(&[plan_step(reproduce, Done), plan_step(fix, Pending)]),
+        says(1, 2, fix)
+    );
+    assert_eq!(
+        sign(&[plan_step(reproduce, Done), plan_step(fix, Done)]),
+        None
+    );
+    assert_eq!(sign(&[]), None);
 }
 
 #[test]
-fn a_pending_plan_step_centers_its_ring_in_the_marker_column() {
+fn a_pending_plan_step_centers_its_ring_in_the_icon_column() {
     use chat::PlanState::{Active, Done, Pending};
     use cosmic::iced::advanced::Layout;
 
+    let renderer = crate::app::tests::headless_renderer();
     let plan = [
         plan_step("Reproduce with 50 concurrent requests", Done),
         plan_step("Hold the token behind the refresh lock", Active),
         plan_step("Run the focused auth tests", Pending),
     ];
-    let mut card = plan_card(&plan, false);
-    let renderer = crate::app::tests::headless_renderer();
-    let (_tree, node) = laid_out(&mut card, &renderer, iced::Size::new(520.0, 1000.0));
-    let card_layout = Layout::new(&node);
-    let body_col = card_layout.children().next().expect("card column");
-    let scrollable = body_col.children().nth(1).expect("steps scrollable");
-    let steps_col = scrollable.children().next().expect("steps column");
-    let rows: Vec<_> = steps_col.children().collect();
-    assert_eq!(rows.len(), 3);
-
-    let text_x: Vec<f32> = rows
-        .iter()
-        .map(|row| row.children().nth(1).expect("step text").bounds().x)
-        .collect();
-    assert!((text_x[0] - text_x[1]).abs() < 0.5);
-    assert!((text_x[1] - text_x[2]).abs() < 0.5);
-
-    let pending_slot = rows[2].children().next().expect("pending marker slot");
-    let slot_bounds = pending_slot.bounds();
-    let ring_bounds = pending_slot
-        .children()
-        .next()
-        .expect("pending ring")
-        .bounds();
-    assert!((slot_bounds.width - PLAN_MARKER).abs() < 0.5);
-    assert!((slot_bounds.height - design::LINE_BODY).abs() < 0.5);
-    assert!((ring_bounds.width - PENDING_RING).abs() < 0.5);
-    assert!((ring_bounds.height - PENDING_RING).abs() < 0.5);
-    assert!(
-        (ring_bounds.center_x() - slot_bounds.center_x()).abs() < 0.5,
-        "ring center_x {} vs slot center_x {}",
-        ring_bounds.center_x(),
-        slot_bounds.center_x(),
-    );
-    assert!(
-        (ring_bounds.center_y() - slot_bounds.center_y()).abs() < 0.5,
-        "ring center_y {} vs slot center_y {}",
-        ring_bounds.center_y(),
-        slot_bounds.center_y(),
-    );
+    for step in &plan {
+        let mut row = plan_step_row(step, false);
+        let (_tree, node) = laid_out(&mut row, &renderer, iced::Size::new(320.0, 1000.0));
+        assert!((node.size().height - design::DENSE_ROW_HEIGHT).abs() < 0.5);
+        let cells = Layout::new(&node).children().next().expect("the row");
+        let slot = cells.children().next().expect("the marker's slot");
+        let text = cells.children().nth(1).expect("the text");
+        assert!((text.bounds().x - design::list::label_offset()).abs() < 0.5);
+        if step.status == Pending {
+            let ring = slot.children().next().expect("the ring").bounds();
+            assert!((ring.width - PENDING_RING).abs() < 0.5);
+            assert!((ring.height - PENDING_RING).abs() < 0.5);
+            assert!((ring.center_x() - slot.bounds().center_x()).abs() < 0.5);
+            assert!((ring.center_y() - slot.bounds().center_y()).abs() < 0.5);
+        }
+    }
 }
 
 #[test]
-fn a_long_plan_step_wraps_within_two_lines_and_the_card_within_its_ceiling() {
+fn a_long_plan_step_wraps_within_two_lines() {
     use chat::PlanState::{Done, Pending};
     let long = "Move every caller of the old token cache onto the refresh lock, then \
                 remove the cache, its eviction timer, the metrics it reported and the \
                 configuration that sized it, in every service that still reads it";
     let renderer = crate::app::tests::headless_renderer();
-    let single = [plan_step("Short", Pending)];
-    let wrapped = [plan_step(long, Pending)];
-    let struck = [plan_step(long, Done)];
-    let height = |plan: &[chat::PlanStep]| {
-        let mut card = plan_card(plan, false);
-        laid_out(&mut card, &renderer, iced::Size::new(240.0, 1000.0))
+    let height = |step: &chat::PlanStep| {
+        let mut row = plan_step_row(step, false);
+        laid_out(&mut row, &renderer, iced::Size::new(240.0, 1000.0))
             .1
             .size()
             .height
     };
-    let one = height(&single);
-    for plan in [&wrapped[..], &struck[..]] {
-        let extra = height(plan) - one;
+    let one = height(&plan_step("Short", Pending));
+    for status in [Pending, Done] {
+        let extra = height(&plan_step(long, status)) - one;
         assert!(
             (extra - design::LINE_BODY).abs() < 1.0,
             "a long step takes exactly one more line, took {extra}"
         );
     }
-    let many: Vec<_> = (0..20)
-        .map(|index| plan_step(&format!("Step {index}"), Pending))
-        .collect();
-    assert!(height(&many) <= PLAN_CEILING);
 }
 
+/// The finished steps of a plan stay as the reader left them while it goes
+/// on, and fold again once another plan takes its place.
 #[test]
-fn a_collapsed_plan_card_folds_to_one_line_and_scales_ceiling_to_short_panes() {
+fn another_plan_folds_its_finished_steps_again() {
     use chat::PlanState::{Active, Done, Pending};
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation as _, Tree},
-    };
-    let plan = [
-        plan_step("Reproduce with 50 concurrent requests", Done),
-        plan_step("Hold the token behind the single-flight lock", Active),
-        plan_step("Run the focused auth tests", Pending),
-    ];
-    let target = Target {
-        card: CardId::new(),
-        generation: 1,
-    };
-    assert!(Action::TogglePlan(target).is_from_reader());
-    let mut folded = plan_card_in(
-        &plan,
-        true,
-        true,
-        plan_ceiling(900.0),
-        Some(Action::TogglePlan(target)),
-    );
-    let renderer = crate::app::tests::headless_renderer();
-    let (_tree, node) = laid_out(&mut folded, &renderer, iced::Size::new(520.0, 400.0));
-    assert!(
-        node.size().height <= 48.0,
-        "collapsed plan card must stay one compact row tall: {:?}",
-        node.size()
-    );
-    let said = texts(&mut folded, iced::Size::new(520.0, 400.0));
-    assert!(
-        said.iter().any(|text| text == "Plan")
-            && said.iter().any(|text| text == "1 of 3")
-            && said
-                .iter()
-                .any(|text| text == "Hold the token behind the single-flight lock"),
-        "collapsed plan card should keep title, active step, and progress: {said:?}"
-    );
-    assert!(plan_ceiling(400.0) < PLAN_CEILING);
-    assert_eq!(plan_ceiling(900.0), PLAN_CEILING);
-
-    // Keyboard focus must stay on the toggle button across collapse and expand.
-    let card = plan_card_in(
-        &plan,
-        true,
-        false,
-        plan_ceiling(900.0),
-        Some(Action::TogglePlan(target)),
-    );
-    let mut tree = Tree::new(card.as_widget());
-    let viewport = iced::Rectangle::with_size(iced::Size::new(520.0, 400.0));
-    let toggle_id = card_control_id(target.card, "chat-plan-toggle");
-    for (index, collapsed) in [false, true, false].into_iter().enumerate() {
-        let mut next = plan_card_in(
-            &plan,
-            true,
-            collapsed,
-            plan_ceiling(900.0),
-            Some(Action::TogglePlan(target)),
-        );
-        tree.diff(next.as_widget_mut());
-        let node = next.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
-        );
-        if index == 0 {
-            let mut focus =
-                iced::advanced::widget::operation::focusable::focus::<()>(toggle_id.clone());
-            next.as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
-        }
-        let mut count = iced::advanced::widget::operation::focusable::count();
-        next.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut iced::advanced::widget::operation::black_box(&mut count),
-        );
-        assert!(
-            matches!(
-                count.finish(),
-                iced::advanced::widget::operation::Outcome::Some(found) if found.focused.is_some()
-            ),
-            "plan toggle must keep keyboard focus across collapse={collapsed}"
-        );
-    }
-
-    // Replacing a collapsed plan with a brand-new plan expands it again while
-    // same-plan progress updates keep it collapsed.
     let (mut runtime, _handle) = prepared_runtime_for_test(&[]);
     let mut first = (*runtime.snapshot).clone();
     first.turn_generation = 1;
     first.plan_turn = Some(1);
-    first.plan = plan.to_vec();
+    first.plan = vec![
+        plan_step("Reproduce", Done),
+        plan_step("Hold the token", Active),
+        plan_step("Run the tests", Pending),
+    ];
     runtime.install_snapshot(Arc::new(first.clone()), None);
-    runtime.plan_collapsed = true;
+    runtime.plan_finished_shown = true;
 
     let mut progress = first.clone();
     progress.plan[1].status = Done;
     progress.plan[2].status = Active;
     runtime.install_snapshot(Arc::new(progress), None);
-    assert!(
-        runtime.plan_collapsed,
-        "in-place progress updates on the same plan must keep it collapsed"
-    );
+    assert!(runtime.plan_finished_shown, "the same plan goes on");
 
     let mut fresh = first;
     fresh.turn_generation = 2;
     fresh.plan_turn = Some(2);
     fresh.plan = vec![
-        plan_step("Audit rate-limit notices", Active),
-        plan_step("Capture before and after screenshots", Pending),
+        plan_step("Audit rate-limit notices", Done),
+        plan_step("Capture screenshots", Pending),
     ];
     runtime.install_snapshot(Arc::new(fresh), None);
-    assert!(
-        !runtime.plan_collapsed,
-        "a brand-new plan must expand instead of staying hidden under the previous collapse"
-    );
+    assert!(!runtime.plan_finished_shown, "another plan");
 }
 
 #[test]
@@ -22793,11 +22803,9 @@ fn permissions_popover_anchors_to_its_trigger_and_falls_back_to_footer() {
     assert!(fallback_scroll.width > 0.0 && fallback_scroll.height > 0.0);
 }
 
-/// The default-choice footer gives its caption the full popover width and
-/// stacks the action beneath it so neither the model nor permission menu wraps
-/// a trailing orphan word.
+/// Only the model picker has a short enough caption to share the action row.
 #[test]
-fn default_footer_stacks_caption_above_action_without_orphan_wrap() {
+fn default_footer_keeps_model_action_inline_and_stacks_permission_action() {
     use super::super::make_default::{DefaultPart, Press};
     use iced::advanced::widget::{Operation, operation::Focusable};
 
@@ -22832,7 +22840,7 @@ fn default_footer_stacks_caption_above_action_without_orphan_wrap() {
         (
             design::MODEL_POPUP_WIDTH,
             DefaultPart::Model,
-            "New chats start with what you used last.",
+            "New chats · Last used",
         ),
         (
             crate::ui_controls::scrolling_width(design::PERMISSIONS_POPOVER_WIDTH)
@@ -22878,6 +22886,13 @@ fn default_footer_stacks_caption_above_action_without_orphan_wrap() {
             caption.height <= design::LINE_CAPTION + 1.0,
             "caption should stay on one line at {width}px: {caption:?}"
         );
+        if part == DefaultPart::Model {
+            assert!(button.x >= caption.x + caption.width);
+            assert!(
+                button.y <= caption.y && button.y + button.height >= caption.y + caption.height
+            );
+            continue;
+        }
         assert!(
             button.y >= caption.y + caption.height,
             "action should sit beneath the caption: button={button:?}, caption={caption:?}"

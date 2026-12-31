@@ -307,22 +307,19 @@ mod tests {
         );
     }
 
-    /// The rows of the current database as schema 26 holds them. Schema 30 adds
-    /// each channel's checkout, which a channel made before it lacks: it
-    /// works in the main checkout. Schema 32 adds automation attention
-    /// resolution, schema 33 lineage predecessors, schema 34 project order,
-    /// schema 35 chat-pane successions, schema 39 agent browser panes and
-    /// schema 42 local draft provenance, and schemas 44 and 46 saved commands.
-    /// Schema 43 adds a nullable courier claim to each message. Schema 49
-    /// records the sequence of each active project close. Schema 51 marks a
-    /// channel internal, which none of these is. Schema 55 records whether a
-    /// firing opened its run's pane and which run panes it opened, and schema
-    /// 56 the conversations taken over from automations and whether each
-    /// agent shows in the workspace, as every older agent does. Schema 59
-    /// adds the name an agent gave a channel or pane, which none has. Schema
-    /// 64 adds the agent lineage that created a channel, which none has.
+    /// The rows of the current database as schema 26 holds them, to compare with
+    /// those it had `before` the upgrade. Schema 30 adds each channel's
+    /// checkout, which a channel made before it lacks: it works in the main
+    /// checkout. Schema 43 adds a nullable courier claim to each message.
+    /// Schema 49 records the sequence of each active project close. Schema 51
+    /// marks a channel internal, which none of these is. Schema 55 records
+    /// whether a firing opened its run's pane, and schema 56 whether each agent
+    /// shows in the workspace, as every older agent does. Schema 59 adds the
+    /// name an agent gave a channel or pane, which none has. Schema 64 adds the
+    /// agent lineage that created a channel, which none has.
     fn schema_26_rows(
         mut rows: BTreeMap<String, Vec<Vec<Value>>>,
+        before: &BTreeMap<String, Vec<Vec<Value>>>,
     ) -> BTreeMap<String, Vec<Vec<Value>>> {
         for channel in rows.get_mut("channels").unwrap() {
             assert_eq!(channel.pop(), Some(Value::Null));
@@ -356,49 +353,16 @@ mod tests {
         rows.remove("detached_view_operations").unwrap();
         // The build that opened the store last.
         rows.remove("last_opened").unwrap();
-        for table in [
-            "local_pane_chat_drafts",
-            "local_pane_chat_replacements",
-            "automation_attention_resolution",
-            "session_lineage_predecessors",
-            "project_order",
-            "chat_pane_successions",
-            "agent_run_continuations",
-            "browser_owners",
-            "browser_closes",
-            "agent_run_update_suspensions",
-            "agent_run_update_resumptions",
-            "agent_run_update_forgone",
-            "agent_run_limits",
-            "chat_limit_waits",
-            "chat_accounts_left",
-            "automation_sign_in_waits",
-            "automation_sign_in_notices",
-            "automation_auto_panes",
-            "automation_detached_agents",
-            "device_peer_lineages",
-            "device_lineages",
-            "automation_prompt_decisions",
-            "automation_prompt_settled",
-            "automation_prompt_opt_outs",
-            "automation_builtins_added",
-            "automation_merge_arms",
-            "automation_merge_starts",
-            "automation_steward_queue",
-            "holds",
-            "agent_widenings",
-            "automation_prompts_sent",
-        ]
-        .into_iter()
-        .chain(super::super::command_schema::TABLE_NAMES)
-        .chain(super::super::COMMAND_RUNTIME_TABLES.iter().copied())
-        {
-            assert_eq!(rows.remove(table), Some(Vec::new()), "{table}");
-        }
         // Schema 68 notes whose permission mode an older store never kept.
         for row in rows.remove("chat_owed_modes").unwrap() {
             assert_eq!(row[1], Value::Text(String::new()));
         }
+        // Every other table added since starts empty.
+        rows.retain(|table, held| {
+            let kept = before.contains_key(table);
+            assert!(kept || held.is_empty(), "{table} starts with {held:?}");
+            kept
+        });
         rows
     }
 
@@ -430,7 +394,7 @@ mod tests {
             "the preexisting close is stamped at the migration watermark"
         );
         assert_eq!(
-            schema_26_rows(migrated),
+            schema_26_rows(migrated, &before),
             before,
             "only channel work is removed"
         );
@@ -478,7 +442,7 @@ mod tests {
             "old history must not retain an empty channel"
         );
         registry.db.execute("UPDATE native_actor_retirements SET receipt='receipt written after upgrade' WHERE actor='actor'",[]).unwrap();
-        let current = schema_26_rows(rows(&registry.db));
+        let current = schema_26_rows(rows(&registry.db), &before);
         let views = sorted(views::all(&registry.db).unwrap());
         let mut model = registry.model().unwrap();
         model.views = sorted(model.views);

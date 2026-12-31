@@ -258,7 +258,7 @@ pub(super) fn begin_chat_command(
     // from what became of its delivery key before.
     let tried = std::cell::Cell::new(false);
     use super::super::agent_execution::{
-        admit_answer, admit_chat_input, admit_chat_question, admit_turn_input,
+        admit_answer, admit_chat_input, admit_chat_question, admit_turn_input, answer_widens,
     };
     // Send now hands over messages that wait, and begins a turn with them
     // where none runs.
@@ -267,12 +267,10 @@ pub(super) fn begin_chat_command(
         _ if only_asks => admit_chat_question,
         chat::Command::Answer {
             request_id, action, ..
-        } if chat::declines(action)
-            || chat::plan_approval_mode(action).is_none()
-                && handle
-                    .requests()
-                    .iter()
-                    .any(|request| request.id == *request_id && request.answers_alone(action)) =>
+        } if handle
+            .requests()
+            .iter()
+            .any(|request| request.id == *request_id && !answer_widens(request, action)) =>
         {
             admit_answer
         }
@@ -748,7 +746,7 @@ fn prepare_resume_source(
     // this daemon resumes the same way as one a daemon stop ended:
     // the exited actor is retired as a stop first, so the checks
     // below find its verified retirement rather than a present owner.
-    retained_actor::finish_exited_attachment_for_start(host, &source).map_err(setup_error)?;
+    retained_actor::finish_exited_attachment_for_resume(host, &source).map_err(setup_error)?;
     // An unnamed pane resumes the conversation its ended actors
     // confirmed, through the same checks as a named one; when they
     // confirmed none, every actor's end is already proved and the

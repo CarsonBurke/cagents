@@ -436,7 +436,7 @@ impl ImportReview {
         let says = match obstacle {
             Some(obstacle) => design::body(obstacle),
             None if failed > 0 => design::body(format!("{} couldn't be imported", bots(failed))),
-            None => design::description("Each is added paused."),
+            None => design::description("Each is added turned off."),
         };
         let leave = if self.bots.iter().any(|bot| bot.saved) {
             "Close"
@@ -468,7 +468,7 @@ impl ImportReview {
         let detail = if bot.changed_since {
             "Imported, and changed since"
         } else if bot.saved {
-            "Imported, paused"
+            "Imported, off"
         } else if homeless {
             "Open a project to import it into"
         } else {

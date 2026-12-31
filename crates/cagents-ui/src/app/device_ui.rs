@@ -4679,8 +4679,10 @@ impl Cagents {
             .map(|(index, name)| {
                 let label = device_label(name);
                 let current = name == selected;
-                let (icon, detail, relay_note, relay_tip) = if name == "local" {
-                    (Icon::Display, None, None, None)
+                let local = name == "local";
+                let icon = Icon::computer(local);
+                let (detail, relay_note, relay_tip) = if local {
+                    (None, None, None)
                 } else {
                     // A device named after its host is not told so twice.
                     let host = self
@@ -4698,7 +4700,7 @@ impl Cagents {
                         (Some(only), None) | (None, Some(only)) => Some(only.to_owned()),
                         (None, None) => None,
                     };
-                    (Icon::Server, detail, relay_note, relay_tip)
+                    (detail, relay_note, relay_tip)
                 };
                 // A menu's row: filled where the keyboard is, and marked
                 // current by its check.
@@ -4782,7 +4784,7 @@ impl Cagents {
             .max_height(280)
             .into(),
             design::horizontal_rule(),
-            crate::ui_controls::list_row(Some(Icon::Plus), "Connect to a device…")
+            crate::ui_controls::list_row(Some(Icon::Plus), "Connect to a device")
                 .dense()
                 .menu()
                 .on_press_maybe(enabled.then_some(Message::Device(Action::Configure)))
@@ -4790,7 +4792,7 @@ impl Cagents {
         ]);
         if crate::device::is_remote() {
             rows.push(
-                crate::ui_controls::list_row(Some(Icon::Folder), "Browse device files…")
+                crate::ui_controls::list_row(Some(Icon::Folder), "Browse device files")
                     .dense()
                     .menu()
                     .on_press_maybe(enabled.then_some(Message::Device(Action::Open)))

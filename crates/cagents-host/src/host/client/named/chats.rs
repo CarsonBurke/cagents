@@ -575,7 +575,7 @@ pub(super) fn hosted(
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let HostedChat { chat, resume } = payload::<HostedChat>(frame)?;
     let session = if resume {
-        resume_hosted(host, client_id, chat)?
+        resume_hosted(host, client_id, chat, None)?.session
     } else {
         let gate = control_gate(host);
         let _shared = gate.shared();
@@ -586,17 +586,31 @@ pub(super) fn hosted(
     reply::<HostedChat>(frame, proof, session, Vec::new())
 }
 
-/// The conversation `chat` and its provider, unless that ended for good.
+pub(super) fn restart_hosted(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let RestartHostedChat { chat, conversation } = payload::<RestartHostedChat>(frame)?;
+    let restarted = resume_hosted(host, client_id, chat, Some(&conversation))?;
+    reply::<RestartHostedChat>(frame, proof, restarted, Vec::new())
+}
+
+/// The conversation `chat` and its provider, unless that ended for good: no
+/// message starts it again, or no pane shows it any more.
 fn hosted_session(
     host: &SharedHost,
     chat: TerminalId,
 ) -> Result<(crate::chat::Session, crate::chat::runtime::Handle), ProtocolError> {
     use crate::host::chat::Availability;
+    let goes_on = crate::host::agent_execution::goes_on_from_phone(host, chat)
+        .map_err(|message| agent_acceptance_refusal(message.into()))?;
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     state
         .chats
         .get(&chat)
-        .filter(|_| state.chat_availability(chat) != Availability::Exited)
+        .filter(|_| goes_on || state.chat_availability(chat) != Availability::Exited)
         .map(|record| (record.current_session(), record.handle()))
         .ok_or_else(|| {
             ProtocolError::new(
@@ -608,16 +622,30 @@ fn hosted_session(
 }
 
 /// Resumes `chat` where the daemon let its provider go while it was idle, as
-/// the mailbox does for a message to it, and answers once it can be written
-/// to. The caller holds no control admission, so nothing waits behind this.
+/// the mailbox does for a message to it, or where its provider ended, and
+/// answers once it can be written to. The caller holds no control admission,
+/// so nothing waits behind this.
 fn resume_hosted(
     host: &SharedHost,
     client_id: ClientId,
     chat: TerminalId,
-) -> Result<crate::chat::Session, ProtocolError> {
+    restart: Option<&str>,
+) -> Result<RestartHostedChatReply, ProtocolError> {
     use crate::host::chat::Availability;
     let refused = |reason: String| ProtocolError::new(ProtocolErrorCode::NotAdmitted, reason, true);
+    // A window can have resumed it a moment ago, which left this one behind.
+    let chat = crate::host::agent_execution::resumed_as(host, chat)
+        .map_err(refused)?
+        .unwrap_or(chat);
     let (source, parked) = hosted_session(host, chat)?;
+    if let Some(conversation) = restart
+        && source.launch.session_id.as_deref() != Some(conversation)
+    {
+        return Err(refused(
+            "This chat's agent now runs another conversation.".into(),
+        ));
+    }
+    let mut note = None;
     // Admitted as a window resuming its own pane.
     let admission = ClientRequest::ChatResumeDirect {
         source,
@@ -645,6 +673,18 @@ fn resume_hosted(
                     {
                         break hosted_session(host, resumed)?;
                     }
+                    if availability == Availability::Exited {
+                        // A phone can still see the chat as parked after a window
+                        // has woken its provider and the provider has ended again.
+                        let Some(conversation) = restart else {
+                            return Err(refused("The chat ended. To restart it, allow this phone to start work on the computer.".into()));
+                        };
+                        let resumed =
+                            crate::host::agent_execution::resume_ended(host, chat, conversation)
+                                .map_err(refused)?;
+                        note = resumed.note;
+                        break hosted_session(host, resumed.session)?;
+                    }
                 }
             }
         }
@@ -668,7 +708,10 @@ fn resume_hosted(
                 .unwrap_or_else(|| "The chat ended as it was resumed".into()),
         ));
     }
-    Ok(resumed)
+    Ok(RestartHostedChatReply {
+        session: resumed,
+        note,
+    })
 }
 
 pub(super) fn open_history(

@@ -68,13 +68,16 @@ pub struct IconButton<'a, Message> {
     focus_stop: bool,
     tab_stop: bool,
     tone: Option<Tone>,
-    /// Drawn on [`design::soft_lift`] rather than the quiet surface.
+    /// Drawn on [`design::lift`] rather than the quiet surface.
     soft: bool,
     /// Whether the tooltip opens above the control rather than below it.
     tip_above: bool,
     /// Shared opacity handle for hover-revealed corner controls so their
     /// symbolic SVG glyphs fade smoothly on the GPU.
     fade: Option<super::Fade>,
+    /// How far along what the control leads to is, from 0 to 1, drawn
+    /// beneath the glyph.
+    progress: Option<f32>,
     on_press: Option<Message>,
     id: Option<widget::Id>,
 }
@@ -120,6 +123,7 @@ fn control<'a, Message>(glyph: Glyph, label: TipBody<'a>) -> IconButton<'a, Mess
         soft: false,
         tip_above: false,
         fade: None,
+        progress: None,
         on_press: None,
         id: None,
     }
@@ -138,8 +142,8 @@ impl<'a, Message> IconButton<'a, Message> {
         self
     }
 
-    /// Lifts the control off the [`design::raised`] surface it sits on with
-    /// a borderless [`design::soft_lift`], as the composer's Send is: the
+    /// Lifts the control off the surface it sits on with
+    /// a borderless [`design::lift`], as the composer's Send is: the
     /// one control there that stands for what pressing Enter does.
     pub fn soft(mut self) -> Self {
         self.soft = true;
@@ -242,6 +246,15 @@ impl<'a, Message> IconButton<'a, Message> {
         self
     }
 
+    /// Draws a short muted line beneath the glyph, filled as far as
+    /// `progress`, from 0 to 1, goes: for a control that leads to work under
+    /// way, whose tooltip says what that is. The control's size, its glyph's
+    /// place and its state stay as they are while the line comes and goes.
+    pub fn progress(mut self, progress: Option<f32>) -> Self {
+        self.progress = progress;
+        self
+    }
+
     /// Shows the chord bound to `action` beside the tooltip's title, read
     /// from the user's bindings, so the tooltip follows a rebind and says
     /// nothing for an action left unbound.
@@ -278,6 +291,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             soft,
             tip_above,
             fade,
+            progress,
             on_press,
             id,
         } = control;
@@ -303,9 +317,14 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             ),
         };
         let name = name.unwrap_or_else(|| Cow::Owned(label.title().to_owned()));
-        let content = widget::container(glyph)
+        let content: Element<'a, Message> = widget::container(glyph)
             .class(design::transparent())
-            .center(Length::Fill);
+            .center(Length::Fill)
+            .into();
+        let content = match progress {
+            Some(progress) => iced::widget::stack([content, progress_line(progress)]).into(),
+            None => content,
+        };
         let mut button = widget::button::custom(content)
             .name(name.clone())
             .selected(selected)
@@ -354,6 +373,44 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             }
         })
     }
+}
+
+/// How long and how thick the line under a control's glyph is, and how far
+/// above the control's edge.
+const PROGRESS_LENGTH: f32 = 14.0;
+const PROGRESS_THICKNESS: f32 = 2.0;
+const PROGRESS_INSET: f32 = 3.0;
+
+/// The line [`IconButton::progress`] draws at the foot of its control.
+fn progress_line<'a, Message: 'a>(progress: f32) -> Element<'a, Message> {
+    let line = |length: f32, color: fn(&cosmic::Theme) -> iced::Color| {
+        widget::container(widget::Space::new())
+            .width(length)
+            .height(PROGRESS_THICKNESS)
+            .class(cosmic::theme::Container::custom(move |theme| {
+                widget::container::Style {
+                    background: Some(iced::Background::Color(color(theme))),
+                    border: iced::Border {
+                        radius: (PROGRESS_THICKNESS / 2.0).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }))
+    };
+    let track = line(PROGRESS_LENGTH, |theme| {
+        design::faint_color(theme).scale_alpha(0.4)
+    });
+    let filled = line(
+        PROGRESS_LENGTH * progress.clamp(0.0, 1.0),
+        design::muted_icon_color,
+    );
+    widget::container(iced::widget::stack![track, filled])
+        .center_x(Length::Fill)
+        .align_y(iced::Alignment::End)
+        .height(Length::Fill)
+        .padding(iced::Padding::ZERO.bottom(PROGRESS_INSET))
+        .into()
 }
 
 /// Whether `name` is `title` said in full: every word of the title in its
@@ -525,7 +582,7 @@ fn styled_control(selected: bool, tone: Option<Tone>, outlined: bool) -> cosmic:
 /// the ink when it has none, beyond the soft lift it rests on.
 const SOFT_SELECTED_TINT: f32 = 0.18;
 
-/// An icon control on [`design::soft_lift`], borderless, deepening under the
+/// An icon control on [`design::lift`], borderless, deepening under the
 /// pointer as the composer's other soft controls do. Selected, as an armed
 /// Stop is, its fill leans toward its tone, so the state reads in the body
 /// and not the glyph alone. Keyboard focus rings it.
@@ -534,7 +591,13 @@ pub fn soft_control_style(selected: bool, tone: Option<Tone>) -> cosmic::theme::
         let component = &theme.current_container().component;
         let fill = if selected {
             let toward = tone.map_or(component.on.into(), |tone| tone.resolve(theme));
-            design::mix(fill, toward, SOFT_SELECTED_TINT)
+            design::layered(
+                fill,
+                iced::Color {
+                    a: SOFT_SELECTED_TINT,
+                    ..toward
+                },
+            )
         } else {
             fill
         };
@@ -549,18 +612,16 @@ pub fn soft_control_style(selected: bool, tone: Option<Tone>) -> cosmic::theme::
         )
     };
     cosmic::theme::Button::Custom {
-        active: Box::new(move |focused, theme| {
-            appearance(focused, theme, design::soft_lift(theme))
-        }),
+        active: Box::new(move |focused, theme| appearance(focused, theme, design::lift(theme))),
         disabled: Box::new(move |theme| widget::button::Style {
             icon_color: Some(design::disabled_icon_color(theme)),
-            ..appearance(false, theme, design::soft_lift(theme))
+            ..appearance(false, theme, design::lift(theme))
         }),
         hovered: Box::new(move |focused, theme| {
-            appearance(focused, theme, design::soft_lift_hovered(theme))
+            appearance(focused, theme, design::lift_hovered(theme))
         }),
         pressed: Box::new(move |focused, theme| {
-            appearance(focused, theme, design::soft_lift_pressed(theme))
+            appearance(focused, theme, design::lift_pressed(theme))
         }),
     }
 }
@@ -661,14 +722,14 @@ pub fn floating_control_style() -> cosmic::theme::Button {
 /// matches COSMIC's; on a dark pane it is quieter than COSMIC's was, as the
 /// sidebar's selected rows are.
 pub fn selected_fill(theme: &cosmic::Theme) -> iced::Color {
-    design::ink_tint(theme, design::SELECTED_TINT)
+    design::chosen_fill(theme)
 }
 
-/// The fill of a hovered control that is not selected: half the selected
-/// fill, which still answers the pointer while a hovered peer never reads as
+/// The fill of a hovered control that is not selected: about half the
+/// selected fill, which still answers the pointer while a hovered peer never reads as
 /// a second selection.
 pub fn hover_fill(theme: &cosmic::Theme) -> iced::Color {
-    design::ink_tint(theme, design::HOVERED_TINT)
+    design::ink_tint(theme, design::pointed_tint(theme))
 }
 
 /// The track of a segmented control: recessed into the surface it sits on
@@ -678,12 +739,12 @@ pub fn hover_fill(theme: &cosmic::Theme) -> iced::Color {
 /// selected segment's ink tint brought it back to the pane's own shade.
 #[cfg(test)]
 pub fn segment_track_fill(theme: &cosmic::Theme) -> iced::Color {
-    design::ink_tint(theme, design::HOVERED_TINT)
+    design::ink_tint(theme, design::pointed_tint(theme))
 }
 
 /// The fill of a control held down by the pointer.
 pub fn pressed_fill(theme: &cosmic::Theme) -> iced::Color {
-    design::ink_tint(theme, design::PRESSED_TINT)
+    design::ink_tint(theme, design::pressed_tint(theme))
 }
 
 /// How far a [`focus_ring`] reaches outside its control's bounds: the
@@ -727,6 +788,32 @@ pub fn focus_ring(
         widget::button::Style {
             outline_width: design::BORDER_WIDTH,
             outline_color: design::focus_edge(theme),
+            ..style
+        }
+    }
+}
+
+/// `style`, a chosen row's, with the line around it a high-contrast theme
+/// asks for ([`design::chosen_edge`]), inside the row if it can sit flush with
+/// the edge of its scroll area. The keyboard's ring replaces it.
+pub(crate) fn chosen_ring(
+    style: widget::button::Style,
+    inside: bool,
+    theme: &cosmic::Theme,
+) -> widget::button::Style {
+    let Some(edge) = design::chosen_edge(theme) else {
+        return style;
+    };
+    if inside {
+        widget::button::Style {
+            border_width: design::BORDER_WIDTH,
+            border_color: edge,
+            ..style
+        }
+    } else {
+        widget::button::Style {
+            outline_width: design::BORDER_WIDTH,
+            outline_color: edge,
             ..style
         }
     }
@@ -910,7 +997,7 @@ mod tests {
             }
         };
         let (rest, armed) = (fill(false), fill(true));
-        assert_eq!(rest, design::soft_lift(&theme));
+        assert_eq!(rest, design::lift(&theme));
         let red = design::destructive_color(&theme);
         let distance = |color: iced::Color| {
             (color.r - red.r).abs() + (color.g - red.g).abs() + (color.b - red.b).abs()

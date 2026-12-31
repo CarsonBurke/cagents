@@ -28,13 +28,13 @@ impl Editor {
         let actions = [
             ("New note", EditorShortcut::NewTab, Message::NewTab, true),
             (
-                "Open file…",
+                "Open file",
                 EditorShortcut::OpenFile,
                 Message::Choose(false),
                 false,
             ),
             (
-                "Open folder…",
+                "Open folder",
                 EditorShortcut::OpenFolder,
                 Message::Choose(true),
                 false,
@@ -2202,7 +2202,7 @@ impl Editor {
         }
         let Some(tab) = self.tab_mut(id) else {
             // The tab closed before GitHub answered for marks made there.
-            if let Some(said) = action.refused_marks() {
+            if let Some(said) = action.refused() {
                 self.push_notice(said);
             }
             return Task::none();
@@ -2246,7 +2246,7 @@ impl Editor {
                 .map(move |action| Message::PullRequestReview(id, action))
                 .map(cosmic::Action::App),
         );
-        for url in applied.open_urls {
+        for url in applied.open_urls.into_iter().chain(applied.open_page) {
             tasks.push(self.open_external_link(url));
         }
         if let Some(said) = applied.refused {

@@ -42,6 +42,7 @@ impl Cagents {
             answers: self.unsent_answers(),
             automations: self.automation_ui.unsent(),
             commands: self.commands.pane.unsent(),
+            agreed_bots: self.automation_ui.agreed_bots().clone(),
             chat,
             chat_picture,
         }
@@ -62,13 +63,14 @@ impl Cagents {
             .restore_unsent_messages(unsent.merges);
         self.chat_ui.unsent_answers = unsent.answers;
         self.automation_ui.restore_unsent(unsent.automations);
+        self.automation_ui.restore_agreed(unsent.agreed_bots);
         self.commands.pane.restore_unsent(unsent.commands);
     }
 
     /// Saves what was typed outside the chats, when it changed.
     pub(super) fn save_unsent_text_soon(&mut self) -> Task<Message> {
         if self.note_unsent_text() {
-            self.save_snapshot_soon()
+            self.save_durable_snapshot_soon()
         } else {
             Task::none()
         }
@@ -87,6 +89,19 @@ impl Cagents {
         let _ = self.persist_workspace();
     }
 
+    /// As [`Self::persist`], for navigation, reported titles, or daemon-driven
+    /// updates that can be reconstructed and need not force a disk flush on
+    /// their own.
+    pub(super) fn persist_reconstructible(&mut self) {
+        self.reported_title_save.cards.clear();
+        self.reported_title_save.scroll = false;
+        let _ = self.save_projected_workspace_with_durability(
+            false,
+            crate::session::WriteDurability::Reconstructible,
+            |app, _| app.publish_view_changes(),
+        );
+    }
+
     pub(super) fn persist_workspace(&mut self) -> Option<Arc<WorkspaceState>> {
         self.reported_title_save.cards.clear();
         self.reported_title_save.scroll = false;
@@ -101,7 +116,18 @@ impl Cagents {
     /// what that channel's view holds. Such a save publishes as
     /// [`Self::persist`] does.
     pub(super) fn save_snapshot(&mut self) {
-        let _ = self.save_projected_workspace(false, |app, moved| {
+        self.save_snapshot_with_durability(crate::session::WriteDurability::Durable);
+    }
+
+    /// As [`Self::save_snapshot`], without forcing a power-loss disk flush on
+    /// its own. Any user-authored changes in the snapshot are still promoted
+    /// to durable by the store.
+    pub(super) fn save_snapshot_reconstructible(&mut self) {
+        self.save_snapshot_with_durability(crate::session::WriteDurability::Reconstructible);
+    }
+
+    fn save_snapshot_with_durability(&mut self, durability: crate::session::WriteDurability) {
+        let _ = self.save_projected_workspace_with_durability(false, durability, |app, moved| {
             if moved {
                 app.reported_title_save.cards.clear();
                 app.reported_title_save.scroll = false;
@@ -131,6 +157,19 @@ impl Cagents {
         replica: bool,
         publish: impl FnOnce(&mut Self, bool),
     ) -> Option<Arc<WorkspaceState>> {
+        self.save_projected_workspace_with_durability(
+            replica,
+            crate::session::WriteDurability::Durable,
+            publish,
+        )
+    }
+
+    pub(super) fn save_projected_workspace_with_durability(
+        &mut self,
+        replica: bool,
+        durability: crate::session::WriteDurability,
+        publish: impl FnOnce(&mut Self, bool),
+    ) -> Option<Arc<WorkspaceState>> {
         self.shared_views.prune_restoration_requests(&self.durable);
         if !self.durable.pending_terminal_creations.is_empty() {
             let open = self
@@ -142,9 +181,16 @@ impl Cagents {
                 })
                 .map(|card| card.id)
                 .collect::<HashSet<_>>();
-            Arc::make_mut(&mut self.durable)
+            if self
+                .durable
                 .pending_terminal_creations
-                .retain(|id| open.contains(id));
+                .iter()
+                .any(|id| !open.contains(id))
+            {
+                Arc::make_mut(&mut self.durable)
+                    .pending_terminal_creations
+                    .retain(|id| open.contains(id));
+            }
         }
         self.shared_views
             .forget_settled_creations(&self.durable.pending_terminal_creations);
@@ -172,7 +218,7 @@ impl Cagents {
             self.mark_replica_snapshot(Instant::now());
             None
         } else {
-            self.capture_prepared_workspace(true)
+            self.capture_prepared_workspace_with_durability(true, durability)
         }
     }
 
@@ -201,6 +247,19 @@ impl Cagents {
         state: Arc<WorkspaceState>,
         ordinary: bool,
     ) -> crate::session::SnapshotOffer {
+        self.snapshot_offer_with_durability(
+            state,
+            ordinary,
+            crate::session::WriteDurability::Durable,
+        )
+    }
+
+    pub(super) fn snapshot_offer_with_durability(
+        &self,
+        state: Arc<WorkspaceState>,
+        ordinary: bool,
+        durability: crate::session::WriteDurability,
+    ) -> crate::session::SnapshotOffer {
         let changes = self.replica_capture.pending.as_ref().map(|pending| {
             if ordinary {
                 pending
@@ -210,7 +269,11 @@ impl Cagents {
                 pending.changes
             }
         });
-        crate::session::SnapshotOffer { state, changes }
+        crate::session::SnapshotOffer {
+            state,
+            changes,
+            durability,
+        }
     }
 
     pub(super) fn snapshot_offer_answered(&mut self, accepted: bool) {
@@ -224,6 +287,7 @@ impl Cagents {
             self.replica_capture.timer_armed = false;
             self.replica_capture.rejected = false;
             self.navigation_save = None;
+            self.navigation_save_durable = false;
         } else if self.replica_capture.pending.is_some() {
             // A poisoned or closed queue cannot recover by spinning timers.
             // Retain the debt for an explicit save/recovery or replacement.
@@ -232,9 +296,10 @@ impl Cagents {
         }
     }
 
-    pub(super) fn capture_prepared_workspace(
+    pub(super) fn capture_prepared_workspace_with_durability(
         &mut self,
         ordinary: bool,
+        durability: crate::session::WriteDurability,
     ) -> Option<Arc<WorkspaceState>> {
         let started =
             tracing::enabled!(target: "cagents::workspace_pipeline", tracing::Level::DEBUG)
@@ -270,7 +335,7 @@ impl Cagents {
                     })
             })
             .collect();
-        let offer = self.snapshot_offer(Arc::clone(&saved), ordinary);
+        let offer = self.snapshot_offer_with_durability(Arc::clone(&saved), ordinary, durability);
         if let Some(writer) = &self.session {
             let result = if self.shared_views.adoptions.is_empty()
                 && self.shared_views.restorations.is_empty()
@@ -302,6 +367,7 @@ impl Cagents {
             // Memory-only windows retain their existing navigation bookkeeping;
             // this is not an accepted offer and acknowledges no replica debt.
             self.navigation_save = None;
+            self.navigation_save_durable = false;
         }
         if let Some(started) = started {
             let parent = SNAPSHOT_CAPTURE_PARENT.with(std::cell::Cell::get);
@@ -314,7 +380,10 @@ impl Cagents {
 
     pub(super) fn materialize_replica_snapshot(&mut self) {
         if self.replica_capture.pending.is_some() {
-            let _ = self.capture_prepared_workspace(false);
+            let _ = self.capture_prepared_workspace_with_durability(
+                false,
+                crate::session::WriteDurability::Reconstructible,
+            );
         }
     }
 
@@ -322,10 +391,13 @@ impl Cagents {
     /// card's conversation made next then finds the window as it is, with a
     /// pane open that was closed until a moment ago, say.
     pub(super) fn save_deferred(&mut self) {
-        match self.navigation_save {
-            Some(DeferredSave::Views) => self.persist(),
-            Some(DeferredSave::Snapshot) => self.save_snapshot(),
-            None => {}
+        let durable = self.navigation_save_durable;
+        match (self.navigation_save, durable) {
+            (Some(DeferredSave::Views), true) => self.persist(),
+            (Some(DeferredSave::Views), false) => self.persist_reconstructible(),
+            (Some(DeferredSave::Snapshot), true) => self.save_snapshot(),
+            (Some(DeferredSave::Snapshot), false) => self.save_snapshot_reconstructible(),
+            (None, _) => {}
         }
         self.materialize_replica_snapshot();
     }
@@ -739,6 +811,9 @@ impl Cagents {
             || (went_on && has_finished)
         {
             self.observe_agent_update_for_card(card);
+        }
+        if went_on && has_finished {
+            self.came_to_rest(card);
         }
         // A turn that ends has often pushed a branch or opened a pull request;
         // one that stops to ask for permission has not finished anything.

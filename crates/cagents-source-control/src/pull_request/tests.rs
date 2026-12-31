@@ -8,7 +8,7 @@ use std::{cell::Cell, fs, path::Path};
 const REPOSITORY: &str = "https://github.com/o/r";
 /// Why the default branch isn't pushed.
 const LANDS: &str = "it is the branch work lands on. Put your commits on a branch of their own \
-    first: choose New worktree from this branch… in the worktree's menu";
+    first: choose “New worktree from this branch” in the worktree's menu";
 
 /// A clone of a bare remote whose `main` has one commit. `origin` is written
 /// as a repository of GitHub's, and stands for the bare one in `online`.

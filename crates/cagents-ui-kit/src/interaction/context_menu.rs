@@ -1436,7 +1436,7 @@ mod tests {
         let mut element = surface(widget::menu::items(
             &crate::interaction::menu_shortcuts([(&["Shift+F2".to_owned()][..], RowAction(0))]),
             vec![
-                Item::Button("Rename…", None, RowAction(0)),
+                Item::Button("Rename", None, RowAction(0)),
                 Item::ButtonDisabled("Copy path", None, RowAction(1)),
                 Item::Divider,
                 Item::Folder(
@@ -1528,12 +1528,12 @@ mod tests {
         );
         send(&mut element, &mut tree, press(Named::Home));
         let nodes = read(&element, &tree);
-        assert_eq!(active(&nodes).as_deref(), Some("Rename…"));
+        assert_eq!(active(&nodes).as_deref(), Some("Rename"));
         assert_eq!(named(&nodes, "Context menu").children().len(), 3);
-        assert_eq!(named(&nodes, "Rename…").role(), Role::MenuItem);
-        assert!(!named(&nodes, "Rename…").is_disabled());
+        assert_eq!(named(&nodes, "Rename").role(), Role::MenuItem);
+        assert!(!named(&nodes, "Rename").is_disabled());
         assert_eq!(
-            named(&nodes, "Rename…").description(),
+            named(&nodes, "Rename").description(),
             Some("Shortcut: Shift F2")
         );
         assert_eq!(named(&nodes, "Copy path").description(), None);
@@ -1826,7 +1826,7 @@ mod tests {
         let mut element = surface(widget::menu::items(
             &std::collections::HashMap::new(),
             vec![widget::menu::Item::Button(
-                "New worktree from this branch…".to_owned(),
+                "New worktree from this branch".to_owned(),
                 None,
                 RowAction(7),
             )],
@@ -1960,7 +1960,7 @@ mod tests {
                         .map(|index| {
                             widget::menu::Item::Button(
                                 if index == 0 {
-                                    "New worktree from this branch…".into()
+                                    "New worktree from this branch".into()
                                 } else {
                                     format!("Action {index}")
                                 },
@@ -2046,7 +2046,7 @@ mod tests {
                     !texts
                         .0
                         .iter()
-                        .any(|text| text == "New worktree from this branch…"),
+                        .any(|text| text == "New worktree from this branch"),
                     "operations must follow the visible scroll slice, not the hidden first row"
                 );
                 assert!(messages.is_empty(), "scrolling must not activate a row");
@@ -2718,9 +2718,9 @@ mod tests {
         let mut element = surface(widget::menu::items(
             &std::collections::HashMap::new(),
             vec![
-                Item::Button("Rename…", None, RowAction(7)),
+                Item::Button("Rename", None, RowAction(7)),
                 Item::ButtonDisabled("Copy path", None, RowAction(1)),
-                Item::Folder("Worktrees", vec![Item::Button("New…", None, RowAction(2))]),
+                Item::Folder("Worktrees", vec![Item::Button("New", None, RowAction(2))]),
             ],
         ));
         let mut tree = Tree::new(&element);
@@ -2800,13 +2800,13 @@ mod tests {
         let (folder, _) = find(&nodes, "Worktrees").unwrap();
         overlaid(&mut element, &mut tree, &click(folder));
         let nodes = read(&element, &tree);
-        assert!(find(&nodes, "New…").is_some(), "the folder opened");
+        assert!(find(&nodes, "New").is_some(), "the folder opened");
 
         let (disabled, item) = find(&nodes, "Copy path").unwrap();
         assert!(!item.supports_action(A11yAction::Click));
         assert!(choose(&mut element, &mut tree, &click(disabled)).is_empty());
 
-        let (rename, _) = find(&nodes, "Rename…").unwrap();
+        let (rename, _) = find(&nodes, "Rename").unwrap();
         assert_eq!(choose(&mut element, &mut tree, &click(rename)), [7]);
         assert!(read(&element, &tree).is_empty(), "the menu closed");
     }

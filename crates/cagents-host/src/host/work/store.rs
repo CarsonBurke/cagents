@@ -16,7 +16,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
 };
 
-use crate::work::Column;
+use crate::{host::model::PragmaOverride, work::Column};
 
 mod holders;
 mod send_back;
@@ -126,13 +126,15 @@ impl Store {
         if version > FORGE_ACTIVITY_SCHEMA_VERSION {
             return Err(newer());
         }
-        // `send_back` records must survive a power loss alongside the mailbox
-        // so an agent is not sent the same message twice.
+        // Most of what is here can be read again where it came from, so a
+        // commit doesn't wait for the disk: that writes a multiple of the few
+        // rows it is for. Nothing is lost if the daemon crashes. For the rest
+        // there is `flushed`.
         connection
             .execute_batch(
                 "PRAGMA busy_timeout=1000;
                  PRAGMA journal_mode=WAL;
-                 PRAGMA synchronous=FULL;",
+                 PRAGMA synchronous=NORMAL;",
             )
             .map_err(failed)?;
         if version != SCHEMA_VERSION
@@ -197,6 +199,13 @@ impl Store {
             connection.execute_batch(tables).map_err(failed)?;
         }
         Ok(Self(connection))
+    }
+
+    /// The connection for what has to outlast a power cut: what nothing else
+    /// could tell, and what the next daemon would go wrong without. The disk
+    /// has what it commits, and all that was committed before.
+    fn flushed(&mut self) -> Result<PragmaOverride<'_>, String> {
+        PragmaOverride::set(&mut self.0, "synchronous", "FULL").map_err(failed)
     }
 
     /// When an agent last worked in each worktree.
@@ -289,13 +298,14 @@ impl Store {
         item: &str,
         column: Option<Column>,
     ) -> Result<(), String> {
+        let db = self.flushed()?;
         match column {
-            Some(column) => self.0.execute(
+            Some(column) => db.execute(
                 "INSERT INTO pins (repository, item, placement) VALUES (?1, ?2, ?3)
                  ON CONFLICT (repository, item) DO UPDATE SET placement = excluded.placement",
                 params![bytes(repository), item, column.as_str()],
             ),
-            None => self.0.execute(
+            None => db.execute(
                 "DELETE FROM pins WHERE repository = ?1 AND item = ?2",
                 params![bytes(repository), item],
             ),
@@ -326,8 +336,8 @@ impl Store {
             .filter(|item| !keep(item))
             .collect::<Vec<_>>();
         if !gone.is_empty() {
-            let tx = self
-                .0
+            let mut db = self.flushed()?;
+            let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(failed)?;
             {
@@ -436,7 +446,7 @@ impl Store {
         snapshot: &str,
     ) -> Result<(), String> {
         let synced = stored(synced_at_unix_ms);
-        self.0
+        self.flushed()?
             .execute(
                 "INSERT INTO forge (repository, synced_at_unix_ms, snapshot, last_used_at_unix_ms)
                  VALUES (?1, ?2, ?3, ?2)
@@ -576,6 +586,20 @@ mod tests {
             store.tickets().unwrap(),
             BTreeMap::from([("uuid".to_owned(), ticket("CORE-2"))])
         );
+    }
+
+    #[test]
+    fn only_what_must_outlast_a_power_cut_waits_for_the_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("work.sqlite3")).unwrap();
+        let synchronous = |db: &Connection| -> i64 {
+            db.pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap()
+        };
+        let (normal, full) = (1, 2);
+        assert_eq!(synchronous(&store.0), normal);
+        assert_eq!(synchronous(&store.flushed().unwrap()), full);
+        assert_eq!(synchronous(&store.0), normal);
     }
 
     #[test]

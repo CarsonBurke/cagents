@@ -358,6 +358,21 @@ else:sys.exit(2)
                 self.assertEqual(self.call("feed", *other).returncode, 0)
                 self.assertFalse(web.exists())
 
+    def test_an_https_only_feed_keeps_the_proxy_without_the_local_override(self):
+        self.assertEqual(self.call("init").returncode, 0)
+        feed, _ = self.feed()
+        proxy, cert = "http://127.0.0.1:9", "/certificates.pem"
+        self.assertEqual(self.call("feed", "--https-only", feed).returncode, 2)
+        self.assertTrue((self.root / "feed").is_file())
+        result = self.call("feed", "--https-only", feed, proxy, cert)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        environment = self.call("env", "/usr/bin/env").stdout.splitlines()
+        self.assertIn(f"HTTPS_PROXY={proxy}", environment)
+        self.assertIn(f"SSL_CERT_FILE={cert}", environment)
+        self.assertFalse(any(line.startswith("CAGENTS_UPDATE_FEED=") for line in environment))
+        self.assertEqual(self.call("feed", feed).returncode, 0)
+        self.assertIn(f"CAGENTS_UPDATE_FEED=file://{feed}", self.call("env", "/usr/bin/env").stdout.splitlines())
+
     def test_an_update_runs_the_installed_builds_upgrade_to_the_feeds_release(self):
         self.assertEqual(self.call("init").returncode, 0)
         prefix = self.root / "home/.local/share/cagents-install"

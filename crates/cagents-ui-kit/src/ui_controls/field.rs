@@ -186,18 +186,21 @@ enum Status {
     Disabled,
 }
 
+/// How strongly a field is tinted with its surface's ink.
+const WELL: f32 = 0.04;
+
 /// A field's look in `status`: a well in the surface with a hairline edge.
 fn appearance(status: Status, theme: &cosmic::Theme) -> cosmic::widget::text_input::Appearance {
     let container = theme.current_container();
-    let surface: iced::Color = container.base.into();
     let on: iced::Color = container.on.into();
     let cosmic = theme.cosmic();
     cosmic::widget::text_input::Appearance {
         // A field is a well in the surface rather than a raised control:
-        // it holds the user's text, it is not pressed.
+        // it holds the user's text, it is not pressed. Translucent, so it
+        // shows on a card and in a dialog as on the pane.
         background: iced::Background::Color(match status {
-            Status::Disabled => surface,
-            _ => design::mix(surface, on, 0.04),
+            Status::Disabled => iced::Color::TRANSPARENT,
+            _ => design::ink_tint(theme, WELL),
         }),
         border_radius: design::RADIUS_S.into(),
         border_offset: None,
@@ -286,10 +289,9 @@ fn editor_style(
 /// Text scrolled past either end of a fixed height runs on through the
 /// vertical inset to the edge rather than being cut off at the inset, and
 /// fades into the field across the inset and up to a line into the text, so
-/// the edge line shows there is more at every scroll position (#3044). A
-/// caller that restyles the editor keeps the fade into its own background,
-/// which must be opaque; a transparent editor on another surface names that
-/// surface with [`TextEditor::fade_into_surface`].
+/// the edge line shows there is more at every scroll position (#3044). The
+/// fade is into the editor's background as it looks on the pane; an editor on
+/// a card or in a dialog says so with [`TextEditor::on_surface`].
 pub fn editor<'a, Message: Clone + 'static>(
     name: impl Into<Cow<'a, str>>,
     content: &'a cosmic::iced::widget::text_editor::Content<cosmic::Renderer>,
@@ -472,11 +474,11 @@ mod tests {
     }
 
     /// A multiline field has a single-line field's hairline edge, corner and
-    /// fill in every status, and an opaque fill, which is what its scrolled
-    /// text fades into, inside a band left between its inset and its edge
-    /// (#3044).
+    /// fill in every status. The fill is a plain color, which over its surface
+    /// is what its scrolled text fades into, inside a band left between its
+    /// inset and its edge (#3044).
     #[test]
-    fn a_multiline_field_takes_the_single_line_shape_and_an_opaque_fill_to_fade_into() {
+    fn a_multiline_field_takes_the_single_line_shape_and_a_plain_fill_to_fade_into() {
         use iced::widget::text_editor::Status as Editor;
         const { assert!(INSET_Y - design::BORDER_WIDTH >= 3.0, "a band to fade in") };
         for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
@@ -494,7 +496,7 @@ mod tests {
                 assert_eq!(style.border.width, design::BORDER_WIDTH);
                 assert_eq!(style.border.radius, design::RADIUS_S.into());
                 assert!(
-                    matches!(style.background, iced::Background::Color(fill) if fill.a == 1.0),
+                    matches!(style.background, iced::Background::Color(_)),
                     "{:?}",
                     style.background
                 );

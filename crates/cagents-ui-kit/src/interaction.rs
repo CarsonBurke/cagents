@@ -82,7 +82,8 @@ mod keycap;
 #[cfg(any(test, feature = "test-support"))]
 pub use keycap::printed_here;
 pub use keycap::{
-    CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height, spoken_chords,
+    CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height, key_hints_width,
+    spoken_chords,
 };
 mod rich_tip;
 pub use rich_tip::{RichTip, TipBody, TipRow, TipTone, find as find_tips};
@@ -461,13 +462,19 @@ impl Operation for LeaveStops {
     }
 }
 
-/// Whether all of `bounds` is in `viewport`, give or take a rounded pixel.
+/// Whether all of `bounds` is in `viewport`, give or take a rounded pixel. What
+/// is taller than that can never be: it is in view once it fills it.
 fn in_view(bounds: Rectangle, viewport: &Rectangle) -> bool {
     const ROUNDING: f32 = 0.5;
+    let (bottom, end) = (bounds.y + bounds.height, viewport.y + viewport.height);
+    let whole = bounds.y >= viewport.y - ROUNDING && bottom <= end + ROUNDING;
+    let fills = viewport.height > 0.0
+        && bounds.height > viewport.height
+        && bounds.y <= viewport.y + ROUNDING
+        && bottom >= end - ROUNDING;
     bounds.x >= viewport.x - ROUNDING
-        && bounds.y >= viewport.y - ROUNDING
         && bounds.x + bounds.width <= viewport.x + viewport.width + ROUNDING
-        && bounds.y + bounds.height <= viewport.y + viewport.height + ROUNDING
+        && (whole || fills)
 }
 
 impl Operation for ChildFocus {
@@ -1218,6 +1225,33 @@ pub fn tooltip_described<'a, Message: 'a>(
         TipPlacement::Below,
         Some(description.into()),
     )
+}
+
+/// [`tooltip_beside`], described as [`tooltip_described`] is, whose tip is
+/// worded as it opens: one that says how long ago something was then needs no
+/// redraw as time passes. Worded as nothing, it doesn't show.
+pub fn tooltip_beside_worded_on_open<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Fn() -> TipBody<'static> + 'a,
+    description: impl Into<Cow<'a, str>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Tooltip,
+        tip: Some(Tip {
+            source: TipSource::Dynamic {
+                generation: Box::new(|| 0),
+                build: Box::new(label),
+                built: None,
+            },
+            placement: TipPlacement::Beside,
+            explains_disabled: false,
+            spoken: Some(description.into()),
+            content: None,
+        }),
+        on_focused_key: None,
+    }
+    .into()
 }
 
 /// [`tooltip_described`], placed as [`tooltip_above`] is.
@@ -3802,6 +3836,23 @@ impl<'a, Message: 'a> Tip<'a, Message> {
         }
     }
 
+    /// Whether the tip, as worded now, has anything to open for.
+    fn says_anything(&mut self) -> bool {
+        if self.source.refresh() {
+            self.content = None;
+        }
+        self.has_words()
+    }
+
+    /// Whether the tip has anything to show, as it was last worded: one that
+    /// is open is worded anew only as it is laid out.
+    fn has_words(&mut self) -> bool {
+        if matches!(self.source, TipSource::Dynamic { built: None, .. }) {
+            self.source.refresh();
+        }
+        !self.source.body().is_empty()
+    }
+
     /// Refreshes a dynamic tip immediately before layout so `content`,
     /// `tip_tree`, and the returned layout node always belong to the same
     /// generation.
@@ -4376,6 +4427,9 @@ impl<'a, Message: 'a> Effect<'a, Message> {
         let Some(tip) = self.tip.as_mut() else {
             return;
         };
+        if !tip.says_anything() {
+            return;
+        }
         // A scrollable lays its content out where it would be unscrolled,
         // and surfaces are placed in the window's coordinates.
         let bounds = layout.bounds() - layout.virtual_offset();
@@ -5453,6 +5507,17 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     }
                     if visible && !state.tip_open {
                         state.tip_open = true;
+                        // A retained row can outlive the time its tip described.
+                        // Cache dynamic wording only for this opening.
+                        if let Some(Tip {
+                            source: TipSource::Dynamic { built, .. },
+                            content,
+                            ..
+                        }) = &mut self.tip
+                        {
+                            *built = None;
+                            *content = None;
+                        }
                         // A tip focus opened sits beside the control, not
                         // wherever the pointer happens to be.
                         state.tip_pointer = cursor
@@ -5578,7 +5643,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             // selected one.
             let alpha = state
                 .hover
-                .interpolate(0.0, crate::design::HOVERED_TINT, state.now);
+                .interpolate(0.0, crate::design::pointed_tint(theme), state.now);
             if alpha > 0.0
                 && let Some(bounds) = layout.bounds().intersection(viewport)
             {
@@ -5614,7 +5679,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             return None;
         }
         // A host's tips are shown on surfaces of their own.
-        let tip_open = tree.state.downcast_ref::<State>().tip_open && !surface_tip::hosted();
+        let tip_open = tree.state.downcast_ref::<State>().tip_open
+            && !surface_tip::hosted()
+            && self.tip.as_mut().is_some_and(Tip::has_words);
         if let Some(tip) = self.tip.as_mut().filter(|_| tip_open) {
             tip.ensure_initialized(&mut tree.children);
         }

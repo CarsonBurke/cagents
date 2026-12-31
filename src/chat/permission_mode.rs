@@ -25,7 +25,7 @@ pub fn draft_modes(provider: Provider) -> Vec<String> {
         Provider::Codex => vec!["readOnly".into(), "workspaceWrite".into(), "yolo".into()],
         // An ACP agent's own modes, by what they mean, until its
         // session lists the ones it offers.
-        Provider::Antigravity | Provider::Muse => provider
+        provider if provider.is_acp() => provider
             .acp()
             .into_iter()
             .flat_map(|acp| acp.mode_meanings())
@@ -35,7 +35,7 @@ pub fn draft_modes(provider: Provider) -> Vec<String> {
                 (provider == Provider::Antigravity).then(|| super::ANTIGRAVITY_BYPASS.to_owned()),
             )
             .collect(),
-        Provider::Omp => Vec::new(),
+        _ => Vec::new(),
     }
 }
 

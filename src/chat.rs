@@ -2959,10 +2959,7 @@ impl SideQuestion {
     /// [capabilities](Capabilities::side_questions).
     pub fn native(provider: crate::agent::Provider) -> bool {
         use crate::agent::Provider;
-        match provider {
-            Provider::Claude | Provider::Codex => true,
-            Provider::Antigravity | Provider::Muse | Provider::Omp => false,
-        }
+        matches!(provider, Provider::Claude | Provider::Codex)
     }
 
     /// Why `provider` can't answer one here, for a person who asked.

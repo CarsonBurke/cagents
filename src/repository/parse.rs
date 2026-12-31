@@ -817,6 +817,7 @@ pub fn parse_refs(output: &[u8]) -> Result<RefListing, GitParseError> {
                     target,
                 });
             }
+            listing.unoffered.push((name, oid));
             continue;
         }
         pending.push((name, oid));
@@ -845,6 +846,7 @@ pub fn parse_refs(output: &[u8]) -> Result<RefListing, GitParseError> {
                     .map(|(remote, branch)| (remote.to_owned(), branch.to_owned()))
             });
         let Some((remote, branch)) = split else {
+            listing.unoffered.push((name, oid));
             continue;
         };
         listing.remote.push(RemoteRefRecord {

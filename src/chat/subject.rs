@@ -37,6 +37,13 @@ pub const UNKNOWN_CHANGE: &str =
 /// accepts is taken to, for as long as the chat is open.
 pub const ACCEPTS_FOLDER: &str = "Codex may keep writing in that folder until this chat closes.";
 
+/// Which way an answer goes, however long it lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answered {
+    Allowed,
+    Refused,
+}
+
 /// The parts of what an approval asks. The request's description still says
 /// all of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,6 +386,55 @@ impl Request {
         matches!(id, "allow" | "accept" | "grant-turn").then_some(false)
     }
 
+    /// Which way `choice`, one of this request's actions, answers it, where
+    /// the adapter's own words settle that: a lasting answer too, which
+    /// [`Self::declined_by`] leaves to the person. `None` for one this version
+    /// doesn't know, and for one that only its agent has words for, since the
+    /// two can't be told apart from those.
+    pub fn answered_by(&self, choice: &Choice) -> Option<Answered> {
+        match self.declined_by(choice) {
+            Some(true) => return Some(Answered::Refused),
+            Some(false) => return Some(Answered::Allowed),
+            None => {}
+        }
+        let (label, terms) = (choice.label.as_str(), choice.description.as_str());
+        // Whatever its ID is, which can be its agent's.
+        if terms == UNKNOWN_ANSWER {
+            return None;
+        }
+        // The adapter says more of an option it named itself. The name of any
+        // other is its agent's, which can call either answer anything.
+        if let Some(more) = terms.strip_prefix(super::ACP_LASTING_DESCRIPTION) {
+            return match label {
+                super::ALLOW_AND_REMEMBER if !more.is_empty() => Some(Answered::Allowed),
+                super::DENY_AND_REMEMBER if !more.is_empty() => Some(Answered::Refused),
+                _ => None,
+            };
+        }
+        match choice.id.as_str() {
+            "acceptForSession"
+            | "grant-session"
+            | "allow_session"
+            | super::ALLOW_TOOL_IN_CHAT
+            | super::ALLOW_TOOL_ALWAYS => Some(Answered::Allowed),
+            // The terms of one that isn't known are as Codex sent them.
+            id if id.starts_with("decision-") => {
+                let allows =
+                    label.starts_with("Allow ") || label.starts_with(super::ALLOW_AND_REMEMBER);
+                if allows && terms.starts_with("Allows ") {
+                    Some(Answered::Allowed)
+                } else if label.starts_with(super::DENY_AND_REMEMBER)
+                    && terms.starts_with("Refuses ")
+                {
+                    Some(Answered::Refused)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the description, which is all that some read, is only part of
     /// the request.
     pub fn is_cut(&self) -> bool {
@@ -454,25 +510,24 @@ pub fn spelled_out(text: &str) -> Cow<'_, str> {
 /// Whether `terms` tell the person something `label` doesn't: a line under
 /// the answers only repeats a button otherwise.
 pub fn says_more(label: &str, terms: &str) -> bool {
-    let plain = |text: &str| {
-        text.chars()
-            .filter(|character| character.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect::<String>()
-    };
-    let (label, terms) = (plain(label), plain(terms));
-    // What an ACP agent's kinds of answer mean, where the button's own words
-    // already do. A button whose words don't, or say the opposite, keeps it.
-    let said: &[&str] = if terms == plain(super::ACP_ALLOW_ONCE_DESCRIPTION) {
-        &["allowonce"]
-    } else if terms == plain(super::ACP_REJECT_ONCE_DESCRIPTION) {
-        &["deny"]
-    } else if terms == plain(super::ACP_LASTING_DESCRIPTION) {
-        &["always", "never", "session"]
-    } else {
-        &[]
-    };
-    !terms.is_empty() && terms != label && !said.iter().any(|said| label.contains(said))
+    // Match the ACP adapter's spelling rules. A symbol such as ≠ can
+    // change a label's meaning even when every word stays the same.
+    let plain = |text: &str| text.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let terms = plain(terms);
+    if terms.is_empty() {
+        return false;
+    }
+    let label = plain(label);
+    if terms == label {
+        return false;
+    }
+    // Only the adapter's plain one-time labels say enough. An agent can
+    // call a lasting permission “Allow once, never remember”.
+    match label.as_str() {
+        "allow once" => terms != plain(super::ACP_ALLOW_ONCE_DESCRIPTION),
+        "deny" => terms != plain(super::ACP_REJECT_ONCE_DESCRIPTION),
+        _ => true,
+    }
 }
 
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
@@ -612,10 +667,76 @@ mod tests {
         assert!(!says_more("Allow once", "Allow once."));
         let once = crate::chat::ACP_ALLOW_ONCE_DESCRIPTION;
         assert!(!says_more("Allow once", once));
+        assert!(!says_more("  ALLOW ONCE! ", once));
+        assert!(says_more("≠ Allow once", once));
+        assert!(says_more("Allow once?", once));
         // An agent's own words for the answer don't say what it does.
         assert!(says_more("Yes, go ahead", once));
         assert!(says_more("Refuse this time", once));
+        assert!(says_more("Do not allow once", once));
+        let refuses = crate::chat::ACP_REJECT_ONCE_DESCRIPTION;
+        assert!(!says_more("Deny!", refuses));
+        assert!(says_more("Always deny", refuses));
+        assert!(says_more("Deny forever", refuses));
+        let lasting = crate::chat::ACP_LASTING_DESCRIPTION;
+        for label in [
+            "Allow once, never remember",
+            "Don't always allow",
+            "Just this session",
+            "Allow once",
+            "Deny",
+        ] {
+            assert!(says_more(label, lasting), "{label}");
+        }
+        assert!(!says_more(lasting, lasting));
+        assert!(says_more("🚫 Remembered after this request", lasting));
         assert!(says_more("Always allow", "Allows cargo test in this chat."));
+    }
+
+    /// An answer that lasts goes with the yes or the no it widens, but only by
+    /// the adapter's own words for it, never by an agent's.
+    #[test]
+    fn an_answer_goes_with_a_yes_or_a_no_only_by_the_adapters_words() {
+        use Answered::{Allowed, Refused};
+        let lasting = crate::chat::ACP_LASTING_DESCRIPTION;
+        let named = format!("{lasting}. Agent doesn\u{2019}t say what this covers.");
+        let request = |kind| Request {
+            kind,
+            id: "req".into(),
+            title: "Approval".into(),
+            description: String::new(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            subject: None,
+        };
+        for (id, label, terms, way) in [
+            ("allow", ALLOW_ONCE, "", Some(Allowed)),
+            ("deny", DENY, "", Some(Refused)),
+            ("decision-3", DENY_AND_STOP, "", Some(Refused)),
+            ("option", "Always allow", &named, Some(Allowed)),
+            ("option", "Always deny", &named, Some(Refused)),
+            ("option", "Always allow", lasting, None),
+            ("option", "Always allow every edit", lasting, None),
+            ("allow_session", "Allow in this chat", UNKNOWN_ANSWER, None),
+            ("decision-4", "Always allow", "expires: true", None),
+            ("decision-4", "Accept for folder", UNKNOWN_ANSWER, None),
+            ("later", "Allow for the day", "Allows it for the day.", None),
+        ] {
+            let choice = Choice {
+                id: id.into(),
+                label: label.into(),
+                description: terms.into(),
+            };
+            let request = request(RequestKind::Approval);
+            assert_eq!(request.answered_by(&choice), way, "{label}: {terms}");
+        }
+        let approves = Choice {
+            id: "approve:acceptEdits".into(),
+            label: "Approve and accept edits automatically".into(),
+            description: String::new(),
+        };
+        let plan = request(RequestKind::Plan);
+        assert_eq!(plan.answered_by(&approves), Some(Allowed));
     }
 
     #[test]

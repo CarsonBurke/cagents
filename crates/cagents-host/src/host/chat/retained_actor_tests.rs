@@ -4935,20 +4935,33 @@ fn unattached_claude_cleanup_authenticates_old_alias_and_closes_original_pair() 
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
+    paired_exit_cases(&[
+        "healthy",
+        "console-closed",
+        "console-alive",
+        "console-alive-retry",
+        "retirement-refused",
+        "retirement-refused-twice",
+    ]);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_watched_chat_keeps_its_exact_console_until_the_retried_resume_starts() {
+    paired_exit_cases(&["watched-retry"]);
+}
+
+fn paired_exit_cases(modes: &[&str]) {
     if crate::retained_fixture::run_isolated() {
         return;
     }
     let _helper_executable = retained_helper_executable();
     const MODE: &str = "CAGENTS_PAIRED_INTERRUPTED_EXIT_TEST";
     if std::env::var_os(MODE).is_none() {
-        for mode in [
-            "healthy",
-            "console-closed",
-            "console-alive",
-            "console-alive-retry",
-            "retirement-refused",
-            "retirement-refused-twice",
-        ] {
+        for mode in modes {
             let directory = tempfile::tempdir_in("/var/tmp").unwrap();
             let root = directory.path();
             for path in [
@@ -5001,6 +5014,9 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     let console_survives = mode.starts_with("console-alive");
     let retry = mode == "console-alive-retry";
     let retirement_refused = mode.starts_with("retirement-refused");
+    if mode == "watched-retry" {
+        fs::write(root.join("persist-history"), "").unwrap();
+    }
     install_provider(&root.join("bin/claude"));
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let proof = |incarnation| HostSessionProof {
@@ -5116,6 +5132,83 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
         record.paired_terminal = Some(console.clone());
     }
     retained_actor::register_ownership(&host, &handle, &saved).unwrap();
+    if mode == "watched-retry" {
+        let phone = 17;
+        let _reader = host.lock().unwrap().register_client(phone);
+        let _window = host.lock().unwrap().register_client(18);
+        process_inner(
+            &host,
+            phone,
+            ClientRequest::ChatAttach {
+                session: saved.clone(),
+            },
+        )
+        .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(phone, crate::terminal_ipc::MobileWatch::Conversation(id))
+            .unwrap();
+        handle.close().unwrap();
+        wait_until(|| handle.is_completed(), "provider did not stop");
+        let prepare = || {
+            process_inner(
+                &host,
+                18,
+                ClientRequest::ChatPrepareResume {
+                    source: saved.clone(),
+                },
+            )
+        };
+        // The first attempt cannot prove the console closed, so both records
+        // must still identify the exact owners for the next attempt.
+        retained_actor::paired_close_fault::arm(id);
+        let refusal = prepare().unwrap_err();
+        assert!(
+            refusal
+                .message
+                .contains(retained_actor::paired_close_fault::REFUSAL),
+            "{refusal:?}"
+        );
+        assert!(pair.holder.is_current());
+        assert!(host.watchers().mobile_follows(id));
+
+        let ServerResponse::ChatResumePrepared { session } = prepare().unwrap() else {
+            panic!("the paired chat did not prepare its retry");
+        };
+        assert_ne!(session.id, id);
+        assert!(console.is_completed());
+        assert!(crate::terminal::holder::cleanup::confirmed_owner(&pair, &first).unwrap());
+        {
+            let state = host.lock().unwrap();
+            assert!(state.terminals[&id].handle.same_worker(&console));
+            assert!(state.chats[&id].handle().same_attachment(&handle));
+        }
+        assert!(host.watchers().mobile_follows(id));
+
+        let ServerResponse::ChatAttached { session, .. } = process_inner(
+            &host,
+            18,
+            ClientRequest::ChatStart {
+                session,
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        )
+        .unwrap() else {
+            panic!("the window did not resume the paired chat");
+        };
+        assert_eq!(session.launch.session_id, saved.launch.session_id);
+        {
+            let state = host.lock().unwrap();
+            assert!(!state.chats.contains_key(&id));
+            assert!(!state.terminals.contains_key(&id));
+            assert!(state.chats.contains_key(&session.id));
+        }
+        assert!(!host.watchers().mobile_follows(id));
+        super::super::finish_chat_shutdown(&host).unwrap();
+        return;
+    }
     // When interrupted, the second turn's outcomes cannot commit, so the exit
     // closes the provider but cannot retire its helper.
     let fault = rusqlite::Connection::open(&registry_path).unwrap();

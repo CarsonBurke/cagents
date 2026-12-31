@@ -4,6 +4,25 @@ use super::*;
 
 pub(super) const STATUS_SURFACE_MAX_WIDTH: f32 = 360.0;
 
+/// How wide the card of a pane that failed grows.
+pub(super) const FAILED_SURFACE_MAX_WIDTH: f32 = 520.0;
+
+/// The card in the middle of a pane that has only its own state to show, on
+/// the surface every other card has.
+pub(super) fn pane_card<'a>(
+    content: impl Into<Element<'a, Message>>,
+    max_width: f32,
+) -> widget::Container<'a, Message, cosmic::Theme> {
+    widget::container(content)
+        .class(design::surface(
+            Some(design::raised),
+            [design::RADIUS_M; 4],
+            true,
+        ))
+        .max_width(max_width)
+        .padding(space::XL)
+}
+
 /// Variants are ordered by escalation, so `max` picks the severity a combined
 /// surface must present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1148,6 +1167,25 @@ pub(super) fn notice_surface_with_footer<'a>(
     action: Option<Element<'a, Message>>,
     footer: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
+    notice_surface_of(severity.mark(NOTICE_ICON_SIZE), body, action, footer)
+}
+
+/// [`notice_surface`] for something to know that is neither done, under way
+/// nor wrong, led by `mark` in the text's own colour.
+pub(super) fn notice_surface_marked<'a>(
+    mark: Element<'a, Message>,
+    body: Element<'a, Message>,
+    action: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    notice_surface_of(mark, body, action, None)
+}
+
+fn notice_surface_of<'a>(
+    mark: Element<'a, Message>,
+    body: Element<'a, Message>,
+    action: Option<Element<'a, Message>>,
+    footer: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
     let main: Element<'a, Message> = match action {
         Some(action) => crate::ui_controls::labeled_controls(body, [action])
             .min_label(NOTICE_MIN_BODY_WIDTH)
@@ -1157,11 +1195,10 @@ pub(super) fn notice_surface_with_footer<'a>(
             .into(),
         None => body,
     };
-    let row: Element<'a, Message> =
-        widget::row::with_children(vec![severity.mark(NOTICE_ICON_SIZE), main])
-            .align_y(Alignment::Center)
-            .spacing(space::S)
-            .into();
+    let row: Element<'a, Message> = widget::row::with_children(vec![mark, main])
+        .align_y(Alignment::Center)
+        .spacing(space::S)
+        .into();
     let content = match footer {
         // Aligned with the body, past the severity icon.
         Some(footer) => widget::column::with_children(vec![
@@ -1278,7 +1315,7 @@ pub(super) const NOTICE_DETAIL_LINES: usize = 4;
 
 /// Button styling for a control inside a `notice_surface`.
 pub(super) fn notice_surface_button() -> cosmic::theme::Button {
-    crate::ui_controls::button::soft_class()
+    crate::ui_controls::button::secondary_class()
 }
 
 /// Button styling for a notice's lesser action: without a resting surface, so

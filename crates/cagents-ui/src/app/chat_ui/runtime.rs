@@ -2529,7 +2529,7 @@ impl Runtime {
             copy_feedback: None,
             interrupt_armed: None,
             plan_turn: 0,
-            plan_collapsed: false,
+            plan_finished_shown: false,
             drop_hover: false,
             cache: Revised::default(),
             child_cache: HashMap::new(),
@@ -2677,7 +2677,7 @@ impl Runtime {
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
-            earlier_page_failed: None,
+            history_space: Default::default(),
             unseen_activity: false,
             earlier_asked: None,
             later_asked: None,
@@ -2710,7 +2710,7 @@ impl Runtime {
         self.last_presented_start = None;
         self.turns = Revised::default();
         self.plan_turn = 0;
-        self.plan_collapsed = false;
+        self.plan_finished_shown = false;
         self.settled_folds.clear();
         self.reports.clear();
         self.selected_subagent = None;
@@ -2718,7 +2718,7 @@ impl Runtime {
         self.subagent_scroll.clear();
         self.page_request = None;
         self.deferred_page = None;
-        self.earlier_page_failed = None;
+        self.history_space = Default::default();
         self.scroll = view::Scroll::default();
         self.history_estimate.take();
         self.sought = None;
@@ -2796,6 +2796,7 @@ impl Runtime {
                 addresses: &self.agent_addresses,
                 settled_folds: &self.settled_folds,
                 plan_pinned: snapshot.pinned_plan(self.plan_turn).is_some(),
+                asked_steps: asked_steps::AskedSteps::read(snapshot, self.session.launch.provider),
                 directory: &self.session.launch.recipe.working_directory,
             },
         )
@@ -3841,6 +3842,10 @@ impl Runtime {
             self.withdraw_declined_send();
         }
     }
+    pub(in crate::app) fn account_picker_is_open(&self) -> bool {
+        self.account_picker
+    }
+
     /// Close the account picker and forget its search, so nothing reads a
     /// query the popup no longer shows.
     pub(in crate::app) fn close_account_picker(&mut self) {
@@ -4179,7 +4184,7 @@ impl Runtime {
     /// reached the daemon, so the same one is sent again rather than awaited.
     pub(super) fn forget_history_requests(&mut self) {
         self.page_request = None;
-        self.earlier_page_failed = None;
+        self.history_space.connection_ended();
         self.earlier_asked = None;
         self.later_asked = None;
         self.sought = None;

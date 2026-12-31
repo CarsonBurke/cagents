@@ -767,18 +767,15 @@ fn parse_skill(path: &Path, provider: Provider, require_description: bool) -> Op
     if require_description && description.is_empty() {
         return None;
     }
-    let description = if description.is_empty()
-        && matches!(
-            provider,
-            Provider::Claude | Provider::Antigravity | Provider::Muse
-        ) {
-        body.lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or_default()
-            .trim()
-    } else {
-        description
-    };
+    let description =
+        if description.is_empty() && (provider == Provider::Claude || provider.is_acp()) {
+            body.lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default()
+                .trim()
+        } else {
+            description
+        };
     let description: String = description.chars().take(160).collect();
     let invocation = match provider {
         Provider::Codex => {
@@ -792,8 +789,8 @@ fn parse_skill(path: &Path, provider: Provider, require_description: bool) -> Op
             }
             format!("[${name}]({path})")
         }
-        Provider::Claude | Provider::Antigravity | Provider::Muse => format!("/{name}"),
         Provider::Omp => format!("/skill:{name}"),
+        _ => format!("/{name}"),
     };
     Some(Skill {
         name: name.into(),

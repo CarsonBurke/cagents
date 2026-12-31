@@ -759,12 +759,12 @@ impl Cagents {
                     self.restore_completed_chat_queues(target.card, completed, true);
                 // The draft that now holds them and the queue saved
                 // without them are written together.
-                if title.is_some_and(|title| self.adopt_conversation_title(target, title))
-                    || restored_waiting
-                    || draft_echo_settled
-                    || accepted_changed
-                {
+                let title_changed =
+                    title.is_some_and(|title| self.adopt_conversation_title(target, title));
+                if restored_waiting || draft_echo_settled {
                     self.persist();
+                } else if title_changed || accepted_changed {
+                    self.persist_reconstructible();
                 }
                 if let Some((name, source)) = channel_name {
                     self.publish_observed_channel_name(target, name, source);

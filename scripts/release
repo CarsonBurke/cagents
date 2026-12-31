@@ -822,15 +822,33 @@ choose_notes_since() {
     NOTES_SINCE=${NOTES_SINCE:-none}
 }
 
-# The notes of the commit SHA, released as VERSION, after NOTES_SINCE.
+# The commit whose summaries GitHub signs for a tag of SHA: MAIN, or SHA itself
+# when its own release workflow, which is the one its tag runs, doesn't ask main.
+signed_summaries() {
+    local workflow
+    workflow=$(repository_git show "$1:.github/workflows/release.yml" 2>/dev/null) || :
+    if [[ $workflow == *'--summaries-at refs/remotes/origin/main'* ]]; then echo "$MAIN"; else echo "$1"; fi
+}
+
+# The notes of the commit SHA, released as VERSION, after NOTES_SINCE, with the
+# summaries of the commit SUMMARIES, or those that MAIN has now. Refuses a list
+# of summaries that the release workflow would leave out or stop at.
 cut_notes() {
-    local sha=$1 since
+    local sha=$1 summaries=${2:-$MAIN} since
     since=$(awk -v ref="refs/tags/$NOTES_SINCE" '$2 == ref' <<< "$RELEASE_TAGS")
     if [[ -n $since ]]; then
         cut -f1 <<< "$since" | fetch_cut_objects || fail "cannot fetch $NOTES_SINCE from origin"
     fi
     "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" --version "$VERSION" \
-        --since "$NOTES_SINCE" --to "$sha" --tags-from-stdin <<< "$since"
+        --since "$NOTES_SINCE" --to "$sha" --summaries-at "$summaries" --strict --tags-from-stdin <<< "$since"
+}
+
+# Fails unless GitHub can sign notes for a tag of SHA with the summaries main
+# has by now: once it is pushed, the tag cannot move.
+require_signable_notes() {
+    read_origin
+    [[ -n $NOTES_SINCE ]] || choose_notes_since
+    cut_notes "$1" "$(signed_summaries "$1")" >/dev/null || fail "$TAG is not pushed: fix website/releases.json on main, and run this again"
 }
 
 # Whether the tests of each SHA passed on GitHub, as {"verdicts": {SHA: true, false or null}}.
@@ -1105,9 +1123,14 @@ cut_release() {
     if [[ $ACTIONS == true ]]; then
         [[ $qualified_selected == true ]] || require_fw16_verdict "$sha" >/dev/null
         unpin_bundle
+        local summaries notes
+        summaries=$(signed_summaries "$sha")
+        notes=$(cut_notes "$sha" "$summaries") || fail "$TAG is not made: fix website/releases.json on main, and run this again"
         tag_commit "$sha"
         printf '\nTagged %s at %s for GitHub Actions to sign. Its notes will be:\n\n' "$TAG" "$sha"
-        cut_notes "$sha" | sed 's/^/  /'
+        sed 's/^/  /' <<< "$notes"
+        [[ $summaries == "$MAIN" ]] \
+            || printf '\nTheir summary is the one in that commit: its release workflow is from before summaries were taken from main.\n'
         if [[ $qualified_selected == false ]] \
             && ! CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY "$ROOT_DIR/scripts/release-actions" complete-bundle "$sha"; then
             printf 'scripts/release publish pushes %s only after that.\n' "$TAG" >&2
@@ -1310,8 +1333,87 @@ require_draft_harness_on_main() {
 # to the build host, where the published build updates itself as a person's
 # does, from a file feed. --from-draft has the build host download the draft
 # the release workflow left and serve it as it would be published.
+# From checking the release tools through the installed update, including
+# time spent copying the cut and waiting for SSH. As in release-rehearsal.
+REHEARSAL_SECONDS=7200
+limit_rehearsal() {
+    # The initiating machine can be a Mac. Give the command its own process
+    # group so a deadline also wakes a shell waiting for git, scp or ssh.
+    if [[ ${_CAGENTS_REHEARSAL_PARENT:-} == "$PPID" ]]; then
+        unset _CAGENTS_REHEARSAL_PARENT
+        SECONDS=0
+        return
+    fi
+    exec /usr/bin/python3 -I -c '
+import contextlib, os, signal, subprocess, sys
+
+class Stop(Exception):
+    pass
+
+child = interrupted = None
+def interrupt(number, _):
+    global interrupted
+    if interrupted is None:
+        interrupted = number
+        if child is not None:
+            raise Stop
+
+for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(number, interrupt)
+
+try:
+    child = subprocess.Popen(sys.argv[2:], start_new_session=True,
+                             env={**os.environ, "_CAGENTS_REHEARSAL_PARENT": str(os.getpid())})
+    if interrupted is None:
+        status = child.wait(timeout=int(sys.argv[1]))
+        sys.exit(status if status >= 0 else 128 - status)
+except Stop:
+    pass
+except subprocess.TimeoutExpired:
+    with contextlib.suppress(OSError):
+        print(f"release: rehearsal timed out after {sys.argv[1]} seconds", file=sys.stderr)
+
+# The shell asks the host to stop as well. Bound that SSH call too.
+for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(number, signal.SIG_IGN)
+def kill_group(*_):
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(child.pid, signal.SIGKILL)
+
+if child.returncode is None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(child.pid, signal.SIGTERM)
+    signal.signal(signal.SIGALRM, kill_group)
+    signal.alarm(120)
+    # The shell can exit while a child still holds an output pipe. Where
+    # available, keep its PID reserved until the group has been stopped.
+    if hasattr(os, "WNOWAIT") and hasattr(os, "waitid"):
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+    else:
+        child.wait()
+    signal.alarm(0)
+    kill_group()
+    child.wait()
+sys.exit(128 + interrupted if interrupted else 124)
+' "$REHEARSAL_SECONDS" "$ROOT_DIR/scripts/release" "${ARGUMENTS[@]}"
+}
+
+stop_rehearsal() {
+    trap - INT TERM
+    printf 'Stopping the rehearsal on %s.\n' "$BUILD_HOST" >&2
+    on_host "$1" <<'HOST' || :
+incoming=~/.cache/cagents-release-rehearsal/$2
+# There is no supervisor yet if the copy was interrupted.
+if [[ -f $incoming.pid ]] && read -r supervisor < "$incoming.pid" && [[ $supervisor =~ ^[1-9][0-9]+$ ]]; then
+    kill -TERM -- "$supervisor" 2>/dev/null || :
+fi
+rm -rf -- "$incoming"
+HOST
+    exit "${2:-130}"
+}
+
 rehearse() {
-    local bundle=$BUNDLES/$VERSION sha previous started signed=true files=() incoming status
+    local bundle=$BUNDLES/$VERSION sha previous started signed=true files=() incoming status remaining
     local source=bundle metadata=release-metadata.json generation state reason
     local harness_sha
     local -x GIT_NO_REPLACE_OBJECTS=1
@@ -1354,36 +1456,44 @@ rehearse() {
     # Copied apart from any rehearsal running there; the run moves it into
     # place once it holds the lock.
     incoming=incoming-$VERSION-$$-$RANDOM
-    on_host "$incoming" <<'HOST' || fail "cannot prepare $BUILD_HOST for the rehearsal"
+    # An interrupt must also stop the host and remove a partial copy.
+    trap 'stop_rehearsal "$incoming"' INT TERM
+    on_host "$incoming" <<'HOST' || fail "cannot prepare $BUILD_HOST for the rehearsal; ssh can't ask for a passphrase or whether to trust the host here, so \`ssh $BUILD_HOST true\` has to work without a question first"
 mkdir -p -- ~/.cache/cagents-release-rehearsal/"$2"
 HOST
-    # Interrupted here, stop the run there too: it would hold the lock and
-    # the desktop for minutes, its output going nowhere.
-    trap 'trap - INT TERM; printf "Stopping the rehearsal on %s.\n" "$BUILD_HOST" >&2
-          on_host "$incoming" <<<"kill -TERM -- -\$(cat ~/.cache/cagents-release-rehearsal/\$2.pid) 2>/dev/null; rm -rf -- ~/.cache/cagents-release-rehearsal/\$2" || :
-          exit 130' INT TERM
     if ((${#files[@]})) && ! scp -q -- "${files[@]}" "$BUILD_HOST:.cache/cagents-release-rehearsal/$incoming/"; then
         on_host "$incoming" <<<'rm -rf -- ~/.cache/cagents-release-rehearsal/"$2"' || :
         fail "cannot copy the cut to $BUILD_HOST"
     fi
     status=0
+    remaining=$((REHEARSAL_SECONDS - SECONDS))
+    # A zero duration disables timeout.
+    if ((remaining <= 0)); then
+        printf 'release: rehearsal timed out before the update\n' >&2
+        stop_rehearsal "$incoming" 124
+    fi
     on_host "$sha" "$VERSION" "$previous" "$GITHUB_REPOSITORY" "$incoming" "$source" "$metadata" "$harness_sha" "$signed" \
-        <<'HOST' || status=$?
+        "$remaining" <<'HOST' || status=$?
 # Parsed whole before it runs, so nothing it starts reads the rest of it.
 main() {
 set -euo pipefail
 cd ~/"$1"
 local cache=~/.cache/cagents-release-rehearsal
-# The harness, in its own process group, is what an interrupt stops.
-echo $$ > "$cache/$6.pid"
-trap "rm -rf -- '$cache/$6' '$cache/$6.pid'" EXIT
-main_run "$@"
+# A lost SSH connection must not leave an unbounded job. Keep cleanup
+# outside the timed group, even if the proof has to be killed.
+trap "rm -rf -- '$cache/$6' '$cache/$6.pid' '$cache/$6.passed'" EXIT
+timeout --verbose --kill-after=120 "${11}" bash -c "$(declare -f main_run); main_run \"\$@\"" bash "$@"
 }
 main_run() {
+set -euo pipefail
 local repository=$PWD sha=$2 version=$3 previous=$4 github=$5 source=$7 metadata=$8 harness_sha=$9 signed=${10}
 local cache=~/.cache/cagents-release-rehearsal
 local incoming=$cache/$6 new=$cache/cut-$3 old=$cache/$4 feed=$cache/feed-$3 failed=$cache/failed-$3
 local harness=$PWD/.worktrees/.rehearse-release install status=0 digest root app=(--app)
+# timeout relays TERM to the group. Keep the lock until the proof has
+# stopped and never use a successful report returned during cancellation.
+trap 'exit 143' TERM
+echo "$PPID" > "$cache/$6.pid"
 local -x GIT_NO_REPLACE_OBJECTS=1
 if [[ $source == draft ]]; then
     # What the updater fetches of the draft, as GitHub serves it: the
@@ -1483,9 +1593,6 @@ fi
 [[ -z $root ]] || rm -rf -- "$root"
 rm -rf -- "$failed"
 mkdir -- "$failed"
-# An interrupt stops the proof, which then stops what it started; the lock
-# stays held until it has.
-trap : TERM
 # A later harness goes through the app as the released commit does, whose names for the controls it knows.
 if [[ $harness_sha != "$sha" && -n $(git -C "$repository" ls-tree --full-tree "$sha" -- scripts/prove_update_app.py) ]]; then
     git -C "$repository" show "$sha:scripts/prove_update_app.py" > "$failed/walk.py"
@@ -1510,10 +1617,10 @@ sys.exit(not (report["failures"] == [] and report["route"] == sys.argv[2:]
     {
         printf 'Rehearsed metadata: sha256 %s\nRehearsed from: %s\nRehearsed harness: %s\n' "$digest" "$previous" "$harness_sha"
         cat -- "$failed/report.json"
-    } > "$failed/passed.txt"
-    mv -- "$failed/passed.txt" "$cache/passed-$version.txt"
+    } > "$cache/$6.passed"
     git -C "$repository" worktree remove --force "$harness" || :
     rm -rf -- "$feed" "$new" "$failed"
+    mv -- "$cache/$6.passed" "$cache/passed-$version.txt"
     echo "Its report is in $cache/passed-$version.txt on $HOSTNAME."
 else
     /usr/bin/python3 -I -c '
@@ -1527,6 +1634,10 @@ fi
 setsid -w bash -c "$(declare -f main main_run); main \"\$@\"" bash "$@" </dev/null
 HOST
     trap - INT TERM
+    if ((status == 124)); then
+        printf 'release: rehearsal timed out on %s\n' "$BUILD_HOST" >&2
+        exit 124
+    fi
     if ((status == 0)); then
         printf 'Rehearsed %s to %s in %d min %d s.\n' "$previous" "$VERSION" $(((SECONDS - started) / 60)) $(((SECONDS - started) % 60))
     else
@@ -1618,6 +1729,7 @@ publish_in_actions() {
             || fail "GitHub signs only what a qualification built, and a pushed tag uses up its version; nothing is pushed"
     fi
     require_admission "$sha"
+    require_signable_notes "$sha"
     if [[ $YES == false ]]; then
         printf 'Pushing %s starts the workflow for its signed release draft. The tag cannot be moved.\n' "$TAG"
         read -r -p "Type $VERSION to push it: " answer
@@ -2029,6 +2141,9 @@ source "$ROOT_DIR/scripts/release-github-tags.sh"
 
 # bump only edits this checkout's manifests and feed only reads a signed
 # bundle; every other command acts on the release with this checkout's tooling.
+if [[ $COMMAND == rehearse ]]; then
+    limit_rehearsal
+fi
 case $COMMAND in
     cut|build|prepare-macos|rehearse|publish|offer|nightly|withhold|abandon) require_current_tooling ;;
     ship) prepare_ship ;;

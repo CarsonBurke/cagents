@@ -4884,36 +4884,28 @@ fn review_file_panel_control_remains_accessible_across_pane_widths() {
     };
     let mut pane = app.pull_request_pane(&view);
     let renderer = headless_renderer();
-    // The panel holds the pull requests to choose from until one is chosen,
-    // so only a review folds it away on a narrow card unasked: its
-    // description, and then a file's diff, needs the room.
-    #[derive(Clone, Copy)]
-    enum Review {
-        Browsing,
-        Opened,
-        FileChosen,
-    }
     use crate::pull_request_review::discussion_ui::test_support::{ready, ready_unselected};
-    for (width, collapsed, review, label) in [
-        (260.0, None, Review::Browsing, "Hide pull requests"),
-        (260.0, Some(true), Review::Browsing, "Show pull requests"),
-        (500.0, None, Review::Browsing, "Hide pull requests"),
-        (260.0, None, Review::Opened, "Show review files"),
-        (260.0, Some(false), Review::Opened, "Hide review files"),
-        (500.0, None, Review::Opened, "Show review files"),
-        (900.0, None, Review::Opened, "Hide review files"),
-        (900.0, Some(true), Review::Opened, "Show review files"),
-        (260.0, None, Review::FileChosen, "Show review files"),
-        (260.0, Some(false), Review::FileChosen, "Hide review files"),
-        (500.0, None, Review::FileChosen, "Show review files"),
-        (900.0, None, Review::FileChosen, "Hide review files"),
+    // Nothing else has files to list beside it.
+    for review in [
+        app.pull_request_pane(&view).review,
+        ready_unselected().with_descriptions(false),
+    ] {
+        pane.review = review;
+        for collapsed in [None, Some(false)] {
+            pane.file_panel_collapsed = collapsed;
+            drop(app.workspace.resize_viewport(900.0));
+            assert!(!app.pull_request_side_shown(card, &pane));
+        }
+    }
+    pane.review = ready();
+    for (width, collapsed, label) in [
+        (260.0, None, "Show review files"),
+        (260.0, Some(false), "Hide review files"),
+        (500.0, None, "Show review files"),
+        (900.0, None, "Hide review files"),
+        (900.0, Some(true), "Show review files"),
     ] {
         pane.file_panel_collapsed = collapsed;
-        pane.review = match review {
-            Review::Browsing => app.pull_request_pane(&view).review,
-            Review::Opened => ready_unselected().with_descriptions(false),
-            Review::FileChosen => ready(),
-        };
         drop(app.workspace.resize_viewport(width));
         assert_eq!(
             app.pull_request_side_shown(card, &pane),
@@ -20018,6 +20010,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         lsp_ui: lsp_ui::State::new(LspManager::from_settings(&settings)),
         lifecycle_sweep: lifecycle_reconcile::SweepState::default(),
         navigation_save: None,
+        navigation_save_durable: false,
         replica_capture: ReplicaCapture::default(),
         navigation_save_generation: 0,
         pending_repository_reconciliation: Vec::new(),
@@ -24055,7 +24048,7 @@ fn deleting_a_worktree_says_what_closes_only_when_a_terminal_would() {
     }
 }
 
-/// "Delete worktree…" is a request for a confirmation, and a confirmation
+/// "Delete worktree" is a request for a confirmation, and a confirmation
 /// nobody can answer is the same as no command at all: the dialog the
 /// runtime mounts has to carry the question and its confirming button,
 /// and answering it has to start the deletion.

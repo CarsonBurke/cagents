@@ -340,16 +340,18 @@ fn run_state(state: State) -> api::RunState {
     }
 }
 
-/// Whether the daemon let the conversation's idle provider go, which the
-/// next message resumes.
-pub fn parked(snapshot: &chat::Snapshot) -> bool {
-    snapshot.exited && snapshot.provider_parked && snapshot.read_only_reason.is_none()
+/// Whether the next message resumes the conversation: the daemon let its idle
+/// provider go, or its provider ended once it had an ID to resume it by.
+pub fn resumable(snapshot: &chat::Snapshot) -> bool {
+    snapshot.exited
+        && (snapshot.provider_parked || snapshot.session_id.is_some())
+        && snapshot.read_only_reason.is_none()
 }
 
 pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
-    let parked = parked(snapshot);
-    // It paused because nothing was going on.
-    let state = if parked {
+    let resumable = resumable(snapshot);
+    // Nothing goes on in it, whatever its provider last reported.
+    let state = if resumable {
         ActivityState::Idle
     } else {
         snapshot.activity()
@@ -363,9 +365,9 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
         background: background(state, left.as_ref()),
         standing: conversation_standing(snapshot, state),
         busy: snapshot.busy,
-        ready: snapshot.ready || parked,
+        ready: snapshot.ready || resumable,
         can_attach_image: snapshot.capabilities.attachments,
-        exited: snapshot.exited && !parked,
+        exited: snapshot.exited && !resumable,
         error: snapshot.error.clone(),
         read_only: snapshot.read_only_reason.clone(),
         has_earlier: snapshot.has_earlier,
@@ -1246,22 +1248,65 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
 const NEWER_MESSAGES: &str = "cagents:newer-messages";
 
 fn newer_messages(snapshot: &chat::Snapshot) -> chat::Item {
-    let over = (snapshot.exited && !parked(snapshot)) || snapshot.read_only_reason.is_some();
+    let over = (snapshot.exited && !resumable(snapshot)) || snapshot.read_only_reason.is_some();
+    let text = if over {
+        "Newer messages aren't shown here."
+    } else {
+        "Newer messages aren't shown here. Send a message to go back to them."
+    };
+    system_message(NEWER_MESSAGES, text.into())
+}
+
+fn system_message(id: &str, text: String) -> chat::Item {
     chat::Item {
         started_at: None,
-        id: NEWER_MESSAGES.into(),
+        id: id.into(),
         role: chat::Role::System,
         content: chat::ItemContent::Text {
-            text: if over {
-                "Newer messages aren't shown here."
-            } else {
-                "Newer messages aren't shown here. Send a message to go back to them."
-            }
-            .into(),
+            text,
             thinking: false,
             phase: Default::default(),
         },
         at: None,
+    }
+}
+
+/// One notice where the phone resumed the chat, before its next message.
+#[derive(Debug)]
+struct ResumeNote {
+    anchor: ResumeAnchor,
+    row: Arc<chat::Item>,
+}
+
+#[derive(Debug)]
+enum ResumeAnchor {
+    Latest,
+    First,
+    After(String),
+}
+
+impl ResumeNote {
+    /// If the phone was reading older messages, place the notice when
+    /// sending takes it back to the latest messages.
+    fn position(&mut self, snapshot: &chat::Snapshot) -> Option<usize> {
+        if matches!(self.anchor, ResumeAnchor::Latest) {
+            if snapshot.has_later {
+                return None;
+            }
+            self.anchor = match snapshot.items.last() {
+                Some(item) => ResumeAnchor::After(item.id.clone()),
+                None => ResumeAnchor::First,
+            };
+        }
+        match &self.anchor {
+            ResumeAnchor::After(id) => snapshot
+                .items
+                .iter()
+                .position(|item| &item.id == id)
+                .map(|at| at + 1),
+            ResumeAnchor::First if !snapshot.has_earlier => Some(0),
+            _ => None,
+        }
     }
 }
 
@@ -1270,7 +1315,10 @@ fn newer_messages(snapshot: &chat::Snapshot) -> chat::Item {
 #[derive(Debug)]
 pub struct Mirror {
     /// Names the conversation's permission modes.
-    provider: Provider,
+    pub(super) provider: Provider,
+    /// A failed start leaves its reason beside the unsent draft.
+    pub(super) resume_failure: Option<String>,
+    resume_note: Option<ResumeNote>,
     /// Where its steps name their paths from.
     place: Place,
     /// The files its pictures are.
@@ -1298,12 +1346,22 @@ impl Mirror {
             provider,
             place,
             pictures: Known::new(files),
+            resume_failure: None,
+            resume_note: None,
             ended: None,
             state: None,
             catalog: None,
             order: Vec::new(),
             items: HashMap::new(),
         }
+    }
+
+    pub(super) fn resumed(&mut self, note: Option<String>) {
+        self.resume_failure = None;
+        self.resume_note = note.map(|text| ResumeNote {
+            anchor: ResumeAnchor::Latest,
+            row: Arc::new(system_message("cagents:resume-note", text)),
+        });
     }
 
     /// The update that takes the phone from what it holds to `snapshot`.
@@ -1319,6 +1377,12 @@ impl Mirror {
         let error = snapshot.error.as_deref();
         if let Some(message) = error {
             state.error = Some(failure_text(self.provider, message).into_owned());
+        }
+        if !snapshot.exited {
+            self.resume_failure = None;
+        }
+        if let Some(message) = &self.resume_failure {
+            state.error = Some(message.clone());
         }
         let held_end = self.ended;
         self.ended = snapshot.finished_at.map(|at| match self.ended {
@@ -1339,7 +1403,15 @@ impl Mirror {
         let newer = snapshot
             .has_later
             .then(|| Arc::new(newer_messages(snapshot)));
-        let shown = || snapshot.items.iter().chain(&newer);
+        // Keep the notice at the handoff, without writing it to the shared
+        // transcript or repeating it on every subsequent publication.
+        let (at, note) = self
+            .resume_note
+            .as_mut()
+            .and_then(|note| Some((note.position(snapshot)?, Some(&note.row))))
+            .unwrap_or((0, None));
+        let (before, after) = snapshot.items.split_at(at);
+        let shown = || before.iter().chain(note).chain(after).chain(&newer);
         let order: Vec<String> = shown().map(|item| item.id.clone()).collect();
         let mut items = Vec::new();
         let mut appends = Vec::new();

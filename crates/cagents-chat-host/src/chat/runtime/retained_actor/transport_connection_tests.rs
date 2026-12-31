@@ -206,6 +206,11 @@ fn reads_finish_while_the_serve_loop_and_store_writer_are_held() {
             .unwrap();
         assert!(matches!(scope, chat::own_window::Scope::Own { .. }));
         assert_eq!(presentation_metadata(&own).unwrap().items, snapshot.items);
+        // The first read after a change has it committed, which takes the
+        // store. Those after it don't.
+        let _: Option<chat::FileChangeReply> = serving
+            .query("file_query", json!([files]), Instant::now() + TIMEOUT)
+            .unwrap();
         let mut write_store = actor.0.store.lock().unwrap();
         let before_refresh = changed.load(Ordering::Acquire);
         let budget = Duration::from_secs(2);

@@ -218,6 +218,7 @@ use revised::Revised;
 mod held_choice;
 mod held_first_send;
 mod history_resume;
+mod history_space;
 mod literal_content;
 mod logical_prose;
 mod make_default;
@@ -2552,8 +2553,10 @@ struct Grouping<'c> {
     addresses: &'c std::collections::BTreeMap<String, String>,
     /// The folds the transcript had when the turn under way began.
     settled_folds: &'c HashSet<String>,
-    /// Whether the lead's plan card is pinned over this transcript.
+    /// Whether the inspector shows the conversation's plan.
     plan_pinned: bool,
+    /// The steps whose requests wait for an answer.
+    asked_steps: asked_steps::AskedSteps,
     directory: &'c std::path::Path,
 }
 
@@ -2589,11 +2592,17 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
         let listed = self.listed(agent).unwrap_or(agent);
         self.subagents.iter().find(|helper| helper.id == listed)
     }
+    fn asked_about(&self, item: &chat::Item) -> bool {
+        let is_card = self
+            .coordinated(item)
+            .is_some_and(coordination::Coordinated::is_card);
+        self.asked_steps.stands_for(&item.id, is_card)
+    }
     fn publishes_plan(&self, item: &chat::Item) -> bool {
         // Claude Code's to-do list is the conversation's plan, whether
         // written whole or a task at a time (a subagent's is in that agent's
         // own transcript, not here). Its calls leave the transcript only
-        // while the plan card shows the list, so the turns keep a record of
+        // while the inspector shows the list, so the turns keep a record of
         // a plan put away. A call that failed or was refused changed
         // nothing, so it keeps its row to say so.
         let writes = |name: &str| match self.provider {
@@ -4808,12 +4817,13 @@ pub(super) struct Runtime {
     /// When a cancel that would also stop background subagents was pressed,
     /// until it is pressed again or lapses.
     pub(super) interrupt_armed: Option<Instant>,
-    /// The turn in which the pinned plan last changed, as the snapshot's
+    /// The turn in which the shown plan last changed, as the snapshot's
     /// `turn_generation` counts turns: only that turn is at work on its step
     /// in hand, and a finished plan is put away once a later turn starts.
     pub(super) plan_turn: u64,
-    /// Whether the reader folded the pinned Plan card to its single-line summary.
-    pub(super) plan_collapsed: bool,
+    /// Whether the inspector lists the plan's finished steps, which fold
+    /// behind their count until asked for and again once another plan comes.
+    pub(super) plan_finished_shown: bool,
     drop_hover: bool,
     file_suggestions: file_suggestions::State,
     pub(super) target: Target,
@@ -5382,9 +5392,7 @@ pub(super) struct Runtime {
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,
-    /// Why a page of unfetched history didn't come. Pauses automatic
-    /// navigation into it until an explicit retry.
-    earlier_page_failed: Option<String>,
+    history_space: history_space::Asked,
     unseen_activity: bool,
     /// The loaded transcript's height when a page of history was last asked
     /// for from that end, and `None` while the reader is not at that end.

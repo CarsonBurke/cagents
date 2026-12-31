@@ -1781,7 +1781,7 @@ impl RowGrid {
         }
         button::custom(content)
             .class(match self.kind {
-                RowKind::Project => row_button_style::<false, false, PINNING_FILL>(selected),
+                RowKind::Project => row_button_style::<false, false, true>(selected),
                 RowKind::Child => sidebar_button_style(selected),
             })
             .selected(selected)
@@ -1944,7 +1944,7 @@ pub(super) fn project_identity_row(
         tip.push('\n');
         tip.push_str(line);
     }
-    grid.mount(crate::interaction::tooltip(control, tip))
+    grid.mount(crate::interaction::tooltip_beside(control, tip))
 }
 
 /// A project's heading `row`, saying whether the project is open where
@@ -2061,7 +2061,9 @@ fn operation_rows(
 ) -> impl Iterator<Item = Element<'static, SidebarAction>> {
     let grid = RowGrid::child(false);
     project.operations.iter().map(move |operation| {
-        let label = crate::ui_controls::fade_text(operation.label.to_string())
+        let shown = NameShown::default();
+        let label = shown
+            .text(crate::ui_controls::fade_text(operation.label.to_string()))
             .class(theme::Text::Custom(design::muted_text))
             .width(Length::Fill)
             .into();
@@ -2083,7 +2085,13 @@ fn operation_rows(
                 .filter(|_| operation.reopenable),
             )
             .width(Length::Fill);
-        let control = crate::interaction::tooltip(control, operation.detail.to_string());
+        let control = beyond_name(
+            control,
+            shown,
+            operation.label.to_string(),
+            format!("{}\n{}", operation.label, operation.detail),
+            operation.detail.to_string(),
+        );
         let retry = operation.reopenable.then(|| {
             icon_action(
                 Icon::Refresh,
@@ -2127,7 +2135,7 @@ fn compact_operation_rows(
             )
             .name(operation_accessible_name(operation))
             .on_press_maybe(gated_operation_action(operation, modal_open));
-        grid.mount(crate::interaction::tooltip(
+        grid.mount(crate::interaction::tooltip_beside(
             control,
             operation.detail.to_string(),
         ))
@@ -2150,13 +2158,15 @@ fn request_rows(
     };
     requests.iter().map(move |request| {
         let glyph = child_glyph(Icon::Alarm, GlyphTone::Ink(RowInk::Full), compact);
+        let shown = NameShown::default();
         let content = if compact {
             grid.rail(glyph, rail::Badges::attention(waiting))
         } else {
             grid.content(
                 glyph,
                 Some(
-                    crate::ui_controls::fade_text(request.name.clone())
+                    shown
+                        .text(crate::ui_controls::fade_text(request.name.clone()))
                         .width(Length::Fill)
                         .into(),
                 ),
@@ -2179,7 +2189,17 @@ fn request_rows(
                 modal_open,
             ))
             .width(Length::Fill);
-        grid.mount(crate::interaction::tooltip(control, description))
+        grid.mount(if compact {
+            crate::interaction::tooltip_beside(control, description)
+        } else {
+            beyond_name(
+                control,
+                shown,
+                request.name.to_string(),
+                format!("{}\n{}", request.name, request.origin),
+                request.origin.to_string(),
+            )
+        })
     })
 }
 
@@ -2468,7 +2488,10 @@ fn stand_in_row(
     if let Some(id) = row.open_id {
         control = control.id(id);
     }
-    let control = grid.mount(crate::interaction::tooltip(control, description.clone()));
+    let control = grid.mount(crate::interaction::tooltip_beside(
+        control,
+        description.clone(),
+    ));
     let control = stand_in_menu(control, retry.clone(), close_panes.clone(), remove.clone());
     let header = match row.selection {
         Some(selection) => RowInteraction::selectable(control, selection, nav, !modal_open),
@@ -2607,7 +2630,7 @@ fn reason_block(
         .into()
 }
 
-/// An unreadable project's Try again, optional Close panes, and Remove…. A
+/// An unreadable project's Try again, optional Close panes, and Remove. A
 /// dialog disables them rather than hiding them, so the row keeps its shape
 /// while the dialog covers it.
 fn recovery_actions(
@@ -2643,7 +2666,7 @@ fn recovery_actions(
         actions.push(close.into());
     }
     actions.push(
-        crate::ui_controls::button::quiet("Remove…")
+        crate::ui_controls::button::quiet("Remove")
             .name(format!("Remove project {name}"))
             .on_press_maybe(remove)
             .into(),
@@ -2703,7 +2726,7 @@ fn stand_in_menu(
         }
         if let Some(remove) = &remove {
             entries.push(Item::Button(
-                "Remove project…".to_owned(),
+                "Remove project".to_owned(),
                 Some(Icon::Delete.handle()),
                 RunAction(remove),
             ));
@@ -2810,11 +2833,10 @@ pub(super) fn worktree_group_row(
             modal_open,
         ));
     RowInteraction::worktree_disclosure(
-        // Its name and whether it is open say what the tip does.
-        grid.mount(crate::interaction::tooltip_described(
+        grid.mount(disclosure_tip(
             crate::interaction::expanded(control, expanded),
             tip,
-            "",
+            compact,
         )),
         project.id,
         !modal_open,
@@ -3453,7 +3475,7 @@ pub(super) fn compact_project_identity(
             project_heading_action(project, nav.listed_under(project))
                 .and_then(|action| gated(action, modal_open)),
         );
-    grid.mount(crate::interaction::tooltip(control, tip))
+    grid.mount(crate::interaction::tooltip_beside(control, tip))
 }
 
 fn compact_project<'a>(
@@ -3728,6 +3750,8 @@ pub(super) struct WorktreeRowState {
     pub(super) unfinished: Option<Unfinished>,
     /// What its chats left running while they do nothing themselves.
     pub(super) background: Option<Arc<str>>,
+    /// When its chats were last at work, once none is.
+    pub(super) last_active: Option<u64>,
 }
 
 impl WorktreeRowState {
@@ -4271,8 +4295,72 @@ pub(super) fn rail_deletion_badges(
     }
 }
 
+/// A heading that folds its rows, which on the rail, where it is only a glyph,
+/// has a tooltip. Elsewhere its words and chevron say as much. Its name and
+/// whether it is open tell a screen reader either way.
+fn disclosure_tip(
+    control: Element<'static, SidebarAction>,
+    tip: String,
+    compact: bool,
+) -> Element<'static, SidebarAction> {
+    if !compact {
+        return control;
+    }
+    beyond_name(
+        control,
+        NameShown::none(),
+        String::new(),
+        tip,
+        String::new(),
+    )
+}
+
+/// `control` with its row's tooltip beside it: what `tooltip` says that the row
+/// doesn't, and when the row's chats were last at work, which is worded as the
+/// tip opens.
+fn row_tooltip(
+    control: impl Into<Element<'static, SidebarAction>>,
+    shown: NameShown,
+    name: String,
+    tooltip: String,
+    last_active: Option<u64>,
+    new_slot: bool,
+    deletion: Option<&RowDeletion>,
+    description: String,
+) -> Element<'static, SidebarAction> {
+    let deletion = deletion.cloned();
+    crate::interaction::tooltip_beside_worded_on_open(
+        control,
+        move || {
+            let line = last_active
+                .and_then(|at| last_active_line(at, &crate::ui_controls::Calendar::now()));
+            // What became of a deletion is told of the row by name.
+            let said = match &deletion {
+                Some(_) => &*tooltip,
+                None => shown.beyond(&tooltip, &name),
+            };
+            let says = [said, line.as_deref().unwrap_or_default()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            deletion_tooltip(
+                &with_new_slot_hint(Cow::Owned(says), new_slot),
+                deletion.as_ref(),
+            )
+        },
+        description,
+    )
+}
+
+/// When a row's chats were last at work: `Last active 2 days ago`.
+pub(super) fn last_active_line(at: u64, calendar: &crate::ui_controls::Calendar) -> Option<String> {
+    let at = crate::ui_controls::timestamp_ms(at)?;
+    Some(format!("Last active {}", calendar.recent(at).in_sentence()))
+}
+
 /// A row's tooltip, with the deletion its mark stands for.
-fn deletion_tooltip(
+pub(super) fn deletion_tooltip(
     tooltip: &str,
     deletion: Option<&RowDeletion>,
 ) -> crate::interaction::TipBody<'static> {
@@ -4385,6 +4473,11 @@ pub(super) fn channel_view(
     let deletion = channel.deletion.as_ref();
     let deleting = deletion == Some(&RowDeletion::Deleting);
     let ink = channel_ink(channel, listing);
+    let shown = if compact {
+        NameShown::none()
+    } else {
+        NameShown::default()
+    };
     // Who is at work stands in for the glyph. A channel on its way out shows
     // only the muted glyph its label recedes with.
     let mark = (!deleting)
@@ -4420,13 +4513,13 @@ pub(super) fn channel_view(
             rail_deletion_badges(deletion, attention, channel.scheduled.is_some()),
         )
     } else {
-        let title = search_text(
+        let title = shown.text(search_text(
             &channel.title,
             query,
             child_row_text_size(),
             ink.text_class(),
             TitleWeight::Row,
-        );
+        ));
         let (indicator, width) =
             RowStatus::split(deletion_status(deletion, attention).or_else(|| {
                 channel_status(
@@ -4496,14 +4589,16 @@ pub(super) fn channel_view(
         )]
     });
     let action = with_end_controls(
-        crate::interaction::tooltip_described(
+        row_tooltip(
             action,
-            deletion_tooltip(
-                &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), offers.new_slot),
-                deletion,
-            ),
+            shown,
+            channel.title.clone(),
+            channel.tooltip.to_string(),
+            channel.last_active,
+            offers.new_slot,
+            deletion,
             // The name says all the tip does; so for a pane's row too.
-            "",
+            String::new(),
         ),
         controls,
         grid,
@@ -4550,28 +4645,34 @@ pub(super) fn titled_label(
     query: &str,
     ink: RowInk,
     weight: TitleWeight,
+    shown: &NameShown,
 ) -> Element<'static, SidebarAction> {
     let Some(place) = place else {
-        return search_label(
-            title,
-            query,
-            child_row_text_size(),
-            ink.text_class(),
-            weight,
-        );
+        return shown
+            .text(search_text(
+                title,
+                query,
+                child_row_text_size(),
+                ink.text_class(),
+                weight,
+            ))
+            .width(Length::Fill)
+            .into();
     };
     // The title shrinks to its text and is laid out before the filling
     // place, so it fades only if the row cannot hold even that.
     widget::row::with_children(vec![
-        search_text(
-            title,
-            query,
-            child_row_text_size(),
-            ink.text_class(),
-            weight,
-        )
-        .into(),
-        crate::ui_controls::fade_text(format!(" · {place}"))
+        shown
+            .text(search_text(
+                title,
+                query,
+                child_row_text_size(),
+                ink.text_class(),
+                weight,
+            ))
+            .into(),
+        shown
+            .text(crate::ui_controls::fade_text(format!(" · {place}")))
             .size(child_row_text_size())
             .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
                 ROW_TEXT_LINE.into(),
@@ -4626,6 +4727,11 @@ pub(super) fn card_view(
     let ink = RowInk::Full.listed(listing);
     let within = card.place(project);
     let glyph = pane_glyph(card, ink, compact);
+    let name_shown = if compact {
+        NameShown::none()
+    } else {
+        NameShown::default()
+    };
     let shown = nav.shown_attention(card.attention);
     let scheduled = nav.row_schedule(ChatRow::Card(card.id));
     let unfinished = nav.row_unfinished(ChatRow::Card(card.id));
@@ -4644,6 +4750,7 @@ pub(super) fn card_view(
                 &nav.query,
                 ink,
                 TitleWeight::Row,
+                &name_shown,
             )),
             unfinished_status(unfinished, shown)
                 .or_else(|| attention_status(shown, StatusTooltip::Row))
@@ -4668,6 +4775,11 @@ pub(super) fn card_view(
         card.title,
         listing.accessible_suffix()
     );
+    // The row says which checkout, but not the whole path of a folder.
+    let named = match within.filter(|_| card.folder_path().is_none()) {
+        Some(within) => format!("{} · {within}", card.title),
+        None => card.title.clone(),
+    };
     let mut tip = card
         .folder_path()
         .or(within.map(Cow::Borrowed))
@@ -4700,7 +4812,6 @@ pub(super) fn card_view(
         tip.push_str(&scheduled_line(scheduled));
     }
     let new_slot = nav.opens_in_new_slot(SelectionRow::Card(card.id));
-    let tip = with_new_slot_hint(Cow::Owned(tip), new_slot).into_owned();
     let control = grid
         .control(content, drawn_followed_card == Some(card.id))
         .id(card.open_id.clone())
@@ -4712,7 +4823,16 @@ pub(super) fn card_view(
         .acts_on_press(true);
     RowInteraction::selectable(
         grid.mount(card_context_controls(
-            crate::interaction::tooltip_described(control, tip, ""),
+            row_tooltip(
+                control,
+                name_shown,
+                named,
+                tip,
+                nav.row_last_active(ChatRow::Card(card.id)),
+                new_slot,
+                None,
+                String::new(),
+            ),
             card.id,
             modal_open,
             unfinished.is_some_and(|left| left.settles),
@@ -4924,11 +5044,10 @@ pub(super) fn in_progress_section(
         .on_press_maybe(gated(SidebarAction::ToggleInProgress, modal_open));
     let mut column = widget::column::with_capacity(1 + if collapsed { 0 } else { count })
         .width(Length::Fill)
-        // Its name and whether it is open say what the tip does.
-        .push(grid.mount(crate::interaction::tooltip_described(
+        .push(grid.mount(disclosure_tip(
             crate::interaction::expanded(header, !collapsed),
             tip,
-            "",
+            compact,
         )));
     if !collapsed {
         for row in rows {
@@ -4961,6 +5080,11 @@ fn in_progress_row(
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
     let place = row.place();
+    let shown = if compact {
+        NameShown::none()
+    } else {
+        NameShown::default()
+    };
     let (kind, title, glyph, tip_header, members_tip, tip_news, attention, selected, id, action) =
         match row.item {
             InProgressItem::Channel(channel) => {
@@ -5034,6 +5158,7 @@ fn in_progress_row(
                 &nav.query,
                 RowInk::Full,
                 TitleWeight::Row,
+                &shown,
             )),
             attention_status(attention, StatusTooltip::Row).map(|status| status.element),
         )
@@ -5055,7 +5180,13 @@ fn in_progress_row(
         tip.push_str(&tip_news);
     }
     let tip = with_new_slot_hint(Cow::Owned(tip), nav.opens_in_new_slot(row.row())).into_owned();
-    let control = grid.mount(crate::interaction::tooltip_described(control, tip, ""));
+    let control = grid.mount(beyond_name(
+        control,
+        shown,
+        format!("{title} · {place}"),
+        tip,
+        String::new(),
+    ));
     let control = match row.item {
         InProgressItem::Channel(channel) => channel_context_controls(
             control,
@@ -5149,7 +5280,7 @@ pub(super) fn end_controls_width(count: usize, covers: f32) -> f32 {
 fn hovered_row_end(selected: bool, width: f32, lead: f32) -> theme::Container<'static> {
     theme::Container::custom(move |theme| {
         let ground: cosmic::iced::Color = theme.cosmic().primary(false).base.into();
-        let fill = opaque_row_fill(theme, ground, HOVERED_ROW_ALPHA, selected);
+        let fill = opaque_row_fill(theme, ground, design::Pointer::Over, selected);
         let radius = theme.cosmic().corner_radii.radius_s;
         let opaque = (lead / width).clamp(0.0, 1.0);
         cosmic::iced::widget::container::Style {
@@ -5176,17 +5307,15 @@ fn hovered_row_end(selected: bool, width: f32, lead: f32) -> theme::Container<'s
 
 /// The fill a row in [`sidebar_button_style`] shows over `ground`, made
 /// opaque: what a control laid over the row's end paints so the row runs
-/// on beneath it unseen. `pointer` is how much the pointer deepens it:
-/// nothing, [`HOVERED_ROW_ALPHA`] or [`PRESSED_ROW_ALPHA`].
+/// on beneath it unseen.
 pub fn opaque_row_fill(
     theme: &cosmic::Theme,
     ground: cosmic::iced::Color,
-    pointer: f32,
+    pointer: design::Pointer,
     selected: bool,
 ) -> cosmic::iced::Color {
-    let ink: cosmic::iced::Color = theme.current_container().on.into();
-    let alpha = pointer + if selected { SELECTED_ROW_ALPHA } else { 0.0 };
-    design::mix(ground, ink, alpha)
+    design::highlight(theme, selected, pointer)
+        .map_or(ground, |fill| design::mix(ground, fill, fill.a))
 }
 
 /// What a channel's row offers besides what every channel's does, from what
@@ -5201,8 +5330,8 @@ pub(super) struct ChannelOffers {
 
 /// The commands a channel row offers on right-click.
 ///
-/// Deleting a channel closes what it holds, so the entry ends in an ellipsis:
-/// the application asks first, unless the person chose not to be asked.
+/// Deleting a channel closes what it holds, so the application asks first,
+/// unless the person chose not to be asked.
 fn channel_context_controls(
     content: impl Into<Element<'static, SidebarAction>>,
     channel_id: ChannelId,
@@ -5215,11 +5344,8 @@ fn channel_context_controls(
     let Some(menu) = (!modal_open && selection_count.is_some()).then(|| {
         let mut entries = vec![Item::Button(
             match selection_count {
-                Some(count) if count > 1 => format!(
-                    "{}…",
-                    SelectionRow::Channel(channel_id).deletion_label(count)
-                ),
-                _ => "Delete channel…".to_owned(),
+                Some(count) if count > 1 => SelectionRow::Channel(channel_id).deletion_label(count),
+                _ => "Delete channel".to_owned(),
             },
             Some(Icon::Delete.handle()),
             ChannelContextCommand(
@@ -5232,7 +5358,7 @@ fn channel_context_controls(
             entries.insert(
                 0,
                 Item::Button(
-                    "Rename channel…".into(),
+                    "Rename channel".into(),
                     Some(Icon::Rename.handle()),
                     ChannelContextCommand(channel_id, false, ChannelMenuCommand::Rename),
                 ),
@@ -5316,7 +5442,9 @@ pub(super) const NEW_SLOT_HINT: &str = if cfg!(target_os = "macos") {
 
 /// `tooltip`, saying how to open the row in a new slot when it can be.
 pub(super) fn with_new_slot_hint(tooltip: Cow<'_, str>, new_slot: bool) -> Cow<'_, str> {
-    if new_slot {
+    if new_slot && tooltip.is_empty() {
+        NEW_SLOT_HINT.into()
+    } else if new_slot {
         Cow::Owned(format!("{tooltip}\n{NEW_SLOT_HINT}"))
     } else {
         tooltip
@@ -5462,7 +5590,7 @@ pub(super) fn worktree_tooltip(
     primary: bool,
     failure: Option<&str>,
     row_state: &WorktreeRowState,
-) -> crate::interaction::TipBody<'static> {
+) -> String {
     let news = worktree_news(row_state);
     let mut tooltip = if failure.is_some() {
         worktree.unavailable_tooltip()
@@ -5488,7 +5616,7 @@ pub(super) fn worktree_tooltip(
         tooltip.push('\n');
         tooltip.push_str(&line);
     }
-    deletion_tooltip(&tooltip, worktree.deletion.as_ref())
+    tooltip
 }
 
 /// What a worktree's own state contributes to an indicator, as inputs rather
@@ -5569,6 +5697,11 @@ pub(super) fn worktree_view(
     } else {
         row_state.ink()
     };
+    let shown = if compact {
+        NameShown::none()
+    } else {
+        NameShown::default()
+    };
     let mut status_width = 0.0_f32;
     let content = if compact {
         // The rail is for live news only. Dirty changes and pending checks are
@@ -5587,13 +5720,16 @@ pub(super) fn worktree_view(
             rail_deletion_badges(deletion, attention, scheduled.is_some()),
         )
     } else {
-        let label = search_label(
-            &chrome.label,
-            query,
-            child_row_text_size(),
-            deletion_ink(ink, deletion).text_class(),
-            TitleWeight::Row,
-        );
+        let label = shown
+            .text(search_text(
+                &chrome.label,
+                query,
+                child_row_text_size(),
+                deletion_ink(ink, deletion).text_class(),
+                TitleWeight::Row,
+            ))
+            .width(Length::Fill)
+            .into();
         let (indicator, width) = RowStatus::split(worktree_status(
             worktree,
             &row_state,
@@ -5643,9 +5779,14 @@ pub(super) fn worktree_view(
     } else {
         chrome.description.to_string()
     };
-    let action = crate::interaction::tooltip_described(
+    let action = row_tooltip(
         action,
+        shown,
+        chrome.label.to_string(),
         worktree_tooltip(worktree, primary, failure, &row_state),
+        row_state.last_active,
+        false,
+        deletion,
         description,
     );
     let controls = failed_deletion_controls(

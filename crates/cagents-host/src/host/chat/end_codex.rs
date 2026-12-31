@@ -72,6 +72,7 @@ pub(in crate::host) fn end_codex(
     if seen.may_lose_denied_paths() {
         return Err(error(PROFILE));
     }
+    terminal_origin::remember(host, &seen.launch, &seen.execution)?;
     remember(host, terminal, &handle, &seen)?;
     stop_source(&handle, &mut frozen).map_err(|failure| {
         tracing::warn!(%terminal, error = %failure.message, "Codex didn't end for chat");

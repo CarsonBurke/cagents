@@ -162,6 +162,7 @@ NOT_APPLICABLE = {
     "lib/fixture-home.sh": "shared guard definition, not an executable provider",
     "lib/fixture-home.js": "shared guard definition for future JavaScript fixtures",
     "lib/fixture-link.py": "relay library loaded by the guarded fixture SSH entry point",
+    "cargo-offload-place-90.py": "library of an older build gate; writes only in the slot directory its test gives it",
     "lib/palette.sh": "opens the command palette for the guarded scenes; writes nothing",
     "lib/scene-agents.sh": "agents the guarded scenes start; writes only the frames and turns paths they checked",
 }
@@ -649,6 +650,25 @@ class FixtureDevice(Home):
                               capture_output=True, text=True, timeout=30, check=True).stdout
         self.assertIn(f"to the device: {len(sent)} bytes", read)
         self.assertRegex(read, r" 2 x probe \(largest 20, 1 distinct\)")
+
+    def test_a_recorded_link_counts_the_words_that_opened_a_stream_once(self):
+        frame = lambda kind, stream, body: bytes([kind]) + struct.pack(">II", stream, len(body)) + body
+        ask = lambda request: b"\0\1" + bytes([request]) + b"\0\0\0\5probe" + b"body"
+        message = lambda body: struct.pack(">I", len(body)) + body
+        opening, rest = message(ask(1)), message(ask(2))
+        # A device that takes the words, and an older one that is sent them
+        # again. It says what it opened before anything else arrives there.
+        for taken, again in ((struct.pack(">I", len(opening)), b""), (b"", opening)):
+            hello = frame(1, 0, b"cagents-multiplex\1")
+            recording = self.base / "one-recording"
+            pieces = ((1.0, 0, hello + frame(2, 1, opening)), (1.1, 1, hello + frame(3, 1, taken)),
+                      (1.2, 0, frame(5, 1, again + rest)))
+            recording.write_bytes(b"".join(struct.pack(">dBI", when, direction, len(data)) + data
+                                           for when, direction, data in pieces))
+            read = subprocess.run([sys.executable, "-I", "-B", ROOT / "scripts/device-traffic", recording],
+                                  capture_output=True, text=True, timeout=30, check=True).stdout
+            self.assertRegex(read, r" 40 bytes +2 x probe \(largest 20, 1 distinct\)")
+            self.assertRegex(read, r" 9 bytes +1 x stream open ")
 
     @unittest.skipIf(sys.version_info < (3, 14), "zstd came with Python 3.14")
     def test_a_recorded_link_says_what_a_device_packed(self):
@@ -1349,6 +1369,25 @@ class ResolvedProviderWrites(Home):
             finally:
                 if agent.poll() is None:
                     agent.kill()
+
+    def test_acp_permission_options_follow_the_kind_even_when_ids_say_the_opposite(self):
+        self.marked()
+        command = self.prepare_case(Case("fixture-acp.sh", "HOME", "acp", "agy"))
+        options = [{"optionId": "deny", "name": "Allow once", "kind": "allow_once"},
+                   {"optionId": "proceed_once", "name": "Deny", "kind": "reject_once"}]
+        (Path(self.env["FAKE_ACP_STATE"]) / "permission-options.json").write_text(json.dumps(options))
+        for option, status in [("deny", "completed"), ("proceed_once", "failed")]:
+            with self.subTest(option=option), self.running_acp(command) as (agent, session):
+                request = {"id": 2, "method": "session/prompt",
+                           "params": {"sessionId": session, "prompt": [{"type": "text", "text": "permission"}]}}
+                reply = {"id": "agent-1", "result": {"outcome": {"outcome": "selected", "optionId": option}}}
+                output, errors = agent.communicate(json.dumps(request) + "\n" + json.dumps(reply) + "\n", timeout=15)
+                self.assertEqual(agent.returncode, 0, errors)
+                frames = [json.loads(line) for line in output.splitlines()]
+                asked = next(frame for frame in frames if frame.get("method") == "session/request_permission")
+                self.assertEqual(asked["params"]["options"], options)
+                updates = [frame["params"]["update"] for frame in frames if frame.get("method") == "session/update"]
+                self.assertIn(status, [update.get("status") for update in updates])
 
     def test_acp_fixture_settles_after_closing_its_prompt_pipe(self):
         self.marked()

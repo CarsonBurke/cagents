@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     git_watch,
     model::WorktreeId,
-    repository::{HeadState, TrackingState},
+    repository::{HeadState, Oid, RefListing, TrackingState, ValidatedRefName},
     revision::SharedRevisioned,
     sidebar::ReviewScope,
 };
@@ -799,7 +799,7 @@ impl State {
         due
     }
 
-    fn changed(&mut self, project: ProjectId, change: git_watch::Change) {
+    fn changed(&mut self, project: ProjectId, mut change: git_watch::Change) {
         let Some(entry) = self.entries.get_mut(&project) else {
             return;
         };
@@ -825,7 +825,18 @@ impl State {
         } else if let Some(error) = &change.error {
             entry.fallback = Some(error.clone());
         }
+        // Inspected checkouts receive unpaced untracked events for the Changes
+        // panel / untracked diff. Bound and secondary inspectors already write
+        // their read back to the sidebar row; any remaining inspected checkout
+        // still paces sidebar reads to avoid running Git on every ignored write.
+        change.untracked.retain(|worktree| {
+            self.work.get(&(project, *worktree)) != Some(&git_watch::Interest::Inspected)
+                || entry
+                    .read_at(*worktree)
+                    .is_none_or(|read| read.elapsed() >= git_watch::UNTRACKED_PACE)
+        });
         if change.worktrees.is_empty()
+            && change.untracked.is_empty()
             && !change.references
             && !change.topology
             && !change.membership
@@ -1251,7 +1262,7 @@ impl Cagents {
         // A wake with nothing drained keeps the projection it always had;
         // only a batch known to hold untracked paths alone skips it.
         let mut untracked_batch = None;
-        for (project, change) in changes {
+        for (project, mut change) in changes {
             untracked_batch = Some(untracked_batch.unwrap_or(true) && change.untracked_only());
             // Unwatched files alone are routine with many worktrees;
             // only metadata the watcher cannot see is worth saying.
@@ -1267,11 +1278,21 @@ impl Cagents {
                 let name = self.git_notice_project(project);
                 self.status = Some(git_watch_unavailable(project, &name, error));
             }
+            let panel_reads_untracked = self.source_control_reads_untracked();
             if let Some(untracked_only) = self.source_control_watch_change(project, &change) {
                 if self.source_control_on_screen() {
                     self.refresh_ui
                         .source_reload
                         .owe(Instant::now(), untracked_only);
+                    // The on-screen Changes panel reads this checkout itself
+                    // and updates its sidebar row through apply_worktree_status
+                    // whenever it includes untracked files.
+                    if panel_reads_untracked
+                        && let Some(source) = self.sidebar_model.source_control.as_ref()
+                        && source.key.project_id == project
+                    {
+                        change.untracked.remove(&source.key.worktree_id);
+                    }
                 } else {
                     self.refresh_ui.source_missed = true;
                 }
@@ -1282,6 +1303,13 @@ impl Cagents {
                 self.refresh_ui
                     .source_reload
                     .owe_others(Instant::now(), untracked_only);
+                if panel_reads_untracked {
+                    for key in self.inspector_sources.entries.keys() {
+                        if key.project_id == project {
+                            change.untracked.remove(&key.worktree_id);
+                        }
+                    }
+                }
             }
             if self.mark_changed_panes(|key| {
                 key.project_id == project
@@ -1885,6 +1913,7 @@ fn read_local_snapshot(
         // A checkout the listing just found, or found moved, has no status.
         let listed = change.topology && status.is_none();
         let changed = changed_worktrees.contains(&record.id)
+            || change.untracked.contains(&record.id)
             || (change.rescan
                 && git_watch::StatusRead::needs_rescan(
                     snapshot.status_reads.get(&record.id),
@@ -2078,7 +2107,7 @@ fn read_local_snapshot(
 /// Records where each checkout's branch stands on the remotes, and marks the
 /// pull request lookup of each one that moved since due: a push leaves the
 /// head where it was, so only the remote-tracking branch shows it.
-fn note_pushes(snapshot: &mut Snapshot, refs: &crate::repository::RefListing) {
+fn note_pushes(snapshot: &mut Snapshot, refs: &RefListing) {
     // A remote's default branch moves with everyone's merges, and pull
     // requests seldom come from it, so its moves are no news.
     let defaults = refs
@@ -2127,14 +2156,15 @@ fn note_pushes(snapshot: &mut Snapshot, refs: &crate::repository::RefListing) {
     snapshot.pushed = Some(pushed);
 }
 
-/// Settles one worktree from the shared refs alone, when they prove its
-/// recorded status still holds. Returns false where only a status read can
-/// say: the branch went away or was born, the head moved, or the upstream
-/// configuration changed. The head repository stays as recorded, because
-/// the branch it was resolved from did not change.
+/// Settles one worktree from the shared refs alone, when they prove that its
+/// recorded changes still hold. Returns false where only a status read can
+/// say: the branch went away or was born, the head moved, the upstream is
+/// another one or a ref the listing doesn't cover, or Git couldn't count.
+/// The head repository stays as recorded, because the branch it was resolved
+/// from did not change.
 fn recount_from_refs(
     git: &RepositoryService,
-    refs: &crate::repository::RefListing,
+    refs: &RefListing,
     record: &WorktreeRecord,
     status: &mut Option<StatusSnapshot>,
     tracks: &mut HashMap<WorktreeId, TrackedPair>,
@@ -2162,79 +2192,105 @@ fn recount_from_refs(
     if local.oid.as_str() != head {
         return false;
     }
-    match &previous.tracking {
-        TrackingState::Compared {
-            upstream,
-            ahead,
-            behind,
-        } => {
-            let Some(upstream_ref) = local.upstream.as_ref() else {
-                return false;
-            };
-            if upstream_ref.as_str().strip_prefix("refs/remotes/") != Some(upstream.as_str()) {
-                return false;
-            }
-            let Some(upstream_oid) = refs
-                .remote
-                .iter()
-                .find(|remote| remote.name == *upstream_ref)
-                .map(|remote| remote.oid.clone())
+    let recorded = match &previous.tracking {
+        TrackingState::NoUpstream => None,
+        TrackingState::Compared { upstream, .. } => Some(upstream),
+        TrackingState::Unknown { upstream } => upstream.as_ref(),
+    };
+    let (Some(upstream), Some(configured)) = (recorded, local.upstream.as_ref()) else {
+        return recorded.is_none() && local.upstream.is_none();
+    };
+    if configured.short_name() != upstream {
+        return false;
+    }
+    let tracking = match upstream_tip(refs, configured) {
+        Some(tip) => {
+            let Some((ahead, behind)) =
+                count_from_refs(git, record, head, tip, tracks, recounted, cancellation)
             else {
                 return false;
             };
-            if let Some(pair) = tracks.get(&record.id)
-                && pair.head == head
-                && pair.upstream == upstream_oid.as_str()
-            {
-                let (counted_ahead, counted_behind) = (pair.ahead, pair.behind);
-                if (*ahead, *behind) != (counted_ahead, counted_behind) {
-                    let mut next = previous.clone();
-                    next.tracking = TrackingState::Compared {
-                        upstream: upstream.clone(),
-                        ahead: counted_ahead,
-                        behind: counted_behind,
-                    };
-                    *status = Some(next);
-                }
-                return true;
-            }
-            let key = (head.to_owned(), upstream_oid.to_string());
-            let counts = match recounted.get(&key) {
-                Some(counts) => *counts,
-                None => {
-                    let Ok(head_oid) = crate::repository::Oid::parse(head) else {
-                        return false;
-                    };
-                    match git.ahead_behind(&record.path, &head_oid, &upstream_oid, cancellation) {
-                        Ok(counts) => {
-                            recounted.insert(key, counts);
-                            counts
-                        }
-                        Err(_) => return false,
-                    }
-                }
-            };
-            let mut next = previous.clone();
-            next.tracking = TrackingState::Compared {
+            TrackingState::Compared {
                 upstream: upstream.clone(),
-                ahead: counts.0,
-                behind: counts.1,
-            };
-            *status = Some(next);
-            tracks.insert(
-                record.id,
-                TrackedPair {
-                    head: head.to_owned(),
-                    upstream: upstream_oid.to_string(),
-                    ahead: counts.0,
-                    behind: counts.1,
-                },
-            );
-            true
+                ahead,
+                behind,
+            }
         }
-        TrackingState::NoUpstream => local.upstream.is_none(),
-        TrackingState::Unknown { upstream } => upstream.is_none() && local.upstream.is_none(),
+        // Deleted on the remote, as after its pull request merged. A status
+        // would name the upstream and compare the branch with nothing. Most
+        // worktrees of a long-lived repository can be like that.
+        None if would_be_listed(configured) => TrackingState::Unknown {
+            upstream: Some(upstream.clone()),
+        },
+        None => return false,
+    };
+    if previous.tracking != tracking {
+        *status = Some(StatusSnapshot {
+            tracking,
+            ..previous.clone()
+        });
     }
+    true
+}
+
+/// The commit `upstream` leads to.
+fn upstream_tip<'a>(refs: &'a RefListing, upstream: &ValidatedRefName) -> Option<&'a Oid> {
+    let remote = refs.remote.iter().map(|remote| (&remote.name, &remote.oid));
+    let local = refs.local.iter().map(|local| (&local.name, &local.oid));
+    let unoffered = refs.unoffered.iter().map(|(name, oid)| (name, oid));
+    remote
+        .chain(local)
+        .chain(unoffered)
+        .find_map(|(name, oid)| (name == upstream).then_some(oid))
+}
+
+/// Whether the listing covers refs like `upstream`, so that there is no such
+/// ref when it is missing there.
+fn would_be_listed(upstream: &ValidatedRefName) -> bool {
+    let name = upstream.as_str();
+    name.starts_with("refs/heads/") || name.starts_with("refs/remotes/")
+}
+
+/// How far the worktree's `head` is ahead of and behind its `upstream`,
+/// counted once for each pair of commits.
+fn count_from_refs(
+    git: &RepositoryService,
+    record: &WorktreeRecord,
+    head: &str,
+    upstream: &Oid,
+    tracks: &mut HashMap<WorktreeId, TrackedPair>,
+    recounted: &mut HashMap<(String, String), (u64, u64)>,
+    cancellation: &CancellationToken,
+) -> Option<(u64, u64)> {
+    if let Some(pair) = tracks.get(&record.id)
+        && pair.head == head
+        && pair.upstream == upstream.as_str()
+    {
+        return Some((pair.ahead, pair.behind));
+    }
+    let key = (head.to_owned(), upstream.to_string());
+    let counts = match recounted.get(&key) {
+        Some(counts) => *counts,
+        None => {
+            let head = Oid::parse(head).ok()?;
+            let counts = git
+                .ahead_behind(&record.path, &head, upstream, cancellation)
+                .ok()?;
+            recounted.insert(key, counts);
+            counts
+        }
+    };
+    let (ahead, behind) = counts;
+    tracks.insert(
+        record.id,
+        TrackedPair {
+            head: head.to_owned(),
+            upstream: upstream.to_string(),
+            ahead,
+            behind,
+        },
+    );
+    Some(counts)
 }
 
 /// Whether a failed read is explained by the directory no longer being a

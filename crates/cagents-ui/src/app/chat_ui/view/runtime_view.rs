@@ -125,22 +125,29 @@ impl Runtime {
     }
 
     pub(in crate::app::chat_ui) fn failed_history_seek(&self) -> Option<Sought> {
-        if self.earlier_page_failed.is_none()
-            || self.selected_subagent.is_some()
-            || !self.snapshot.has_earlier
-        {
+        let page = self.page_left_to_reader()?;
+        let scroll = self.parent_scroll();
+        if self.selected_subagent.is_some() || !scroll.shows_space(page) {
             return None;
         }
-        self.parent_scroll().unfetched_target(self.snapshot.history)
+        let history = self.snapshot.history;
+        let beside = match page {
+            Page::Earlier => history.before.checked_sub(1),
+            Page::Newer | Page::Latest => Some(history.before + self.window_items().count() as u64),
+        };
+        scroll
+            .unfetched_target(history)
+            .or_else(|| self.history_index(scroll))
+            .or(beside.map(|index| Sought::Cached { index, at: 0.0 }))
     }
 
     /// Why history that did not come can't be asked for again: the chat ended
     /// or was paused without it. Once a message resumes the chat, it can.
     pub(in crate::app::chat_ui) fn history_kept_back(&self) -> Option<&str> {
-        self.earlier_page_failed.as_deref().filter(|reason| {
-            chat::failure::history_not_kept(reason)
-                && (self.snapshot.exited || self.snapshot.provider_parked)
-        })
+        let failure = self.page_failure().filter(|failure| {
+            failure.not_kept() && (self.snapshot.exited || self.snapshot.provider_parked)
+        })?;
+        failure.reason.as_deref()
     }
 
     pub(in crate::app::chat_ui) fn can_retry_history_seek(&self) -> bool {
@@ -1562,7 +1569,7 @@ impl Runtime {
             return Some(if held { control.soft() } else { control }.into());
         }
         let control = if held {
-            crate::ui_controls::button::soft(label)
+            crate::ui_controls::button::secondary(label)
         } else {
             crate::ui_controls::button::quiet(label)
         }
@@ -2988,15 +2995,10 @@ impl Runtime {
         if self.changes.open {
             content.push(self.changes_view(content_width));
         }
-        // A plan is consulted rather than read, so it is pinned above the
-        // transcript that scrolls under it. Inside the transcript it went out
-        // of reach with the first thing the agent did after publishing it,
-        // which is precisely when a reader starts asking what is left.
         // A failure is part of the conversation's record, so it is the last
         // entry in the transcript rather than a line pinned above the
         // composer: it scrolls away with what it was about instead of
         // staying on screen until the next command happens to clear it.
-        content.extend(self.plan_view(pane_height));
         if let Some(error) = self.preparation.error() {
             content.push(
                 widget::row::with_children(vec![
@@ -3151,10 +3153,6 @@ impl Runtime {
                     });
                     let history_landing = self.landing_item().map(str::to_owned);
                     let history_answer = self.newest_answer().map(str::to_owned);
-                    let history_earlier_failure = self
-                        .earlier_page_failed
-                        .is_some()
-                        .then_some(snapshot.history);
                     let history_window_layout = Some(self.history_layout());
                     let history_awaiting_navigation = self.awaits_history_viewport();
                     let find_intent_epoch = self.find_navigation.intent_epoch();
@@ -3183,7 +3181,6 @@ impl Runtime {
                         history_unloaded: (unloaded.before.to_bits(), unloaded.after.to_bits()),
                         history_landing: history_landing.clone(),
                         history_answer: history_answer.clone(),
-                        history_earlier_failure,
                         history_window_layout,
                         history_awaiting_navigation,
                         history_covered_bits: covered.to_bits(),
@@ -3215,7 +3212,6 @@ impl Runtime {
                             unloaded,
                             landing: history_landing.map(Cow::Owned),
                             answer: history_answer.map(Cow::Owned),
-                            earlier_failure: history_earlier_failure,
                             window_layout: history_window_layout,
                             awaiting_navigation: history_awaiting_navigation,
                             covered,
@@ -3347,11 +3343,6 @@ impl Runtime {
         };
         drop(transcript_part);
         let transcript_layer = crate::ui_trace::region("transcript", transcript_layer);
-        let transcript_layer = crate::interaction::layer(
-            transcript_layer,
-            self.history_retry_view(transitioning && !connecting_to_page)
-                .unwrap_or_else(|| widget::Space::new().into()),
-        );
         // The jump to new activity floats over the transcript's foot rather
         // than taking a row of its own, so neither the transcript nor the
         // strip below it moves when it comes and goes. Its slot is always
@@ -4076,6 +4067,15 @@ impl Runtime {
                         return self
                             .composer_history(target, redo)
                             .map(text_editor::Binding::Custom);
+                    }
+                    // The other answers of a request go before the turn does.
+                    if self.shows_other_answers()
+                        && !menu_open
+                        && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::RequestChoices(target, None),
+                        )));
                     }
                     // A list or menu open over the box has these keys, however
                     // it was opened, and none of them sends the draft from

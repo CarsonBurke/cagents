@@ -4717,6 +4717,7 @@ fn a_read_that_fails_gives_no_keyboard_back_later() {
 #[test]
 fn a_refused_submission_keeps_the_keyboard_in_the_popover() {
     use crate::ui_controls::accessibility_probe::keyboard_enters;
+    use iced_accessibility::accesskit::Role;
     let mut state = ready();
     state.target.as_mut().unwrap().repository =
         GitHubRepoKey::new("refused-focus.invalid", None, "o", "r").unwrap();
@@ -4740,7 +4741,7 @@ fn a_refused_submission_keeps_the_keyboard_in_the_popover() {
     let nodes = accessible_nodes(state.review_popup());
     let submit = nodes
         .iter()
-        .find(|node| node.label() == Some("Submit review"));
+        .find(|node| node.role() == Role::Button && node.label() == Some("Submit review"));
     let said = state.discussion.submit_error.as_deref();
     assert!(said.is_some());
     assert_eq!(submit.expect("it can be sent again").description(), said);

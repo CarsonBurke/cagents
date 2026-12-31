@@ -1836,6 +1836,31 @@ impl Operation for HostedChat {
     }
 }
 
+/// Restarts an ended provider for a reader allowed to start work. A reader
+/// that may only wake an idle provider must use [`HostedChat`] instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartHostedChat {
+    pub chat: TerminalId,
+    /// The provider conversation the reader is still looking at.
+    pub conversation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestartHostedChatReply {
+    pub session: crate::chat::Session,
+    /// What changed on the computer, such as messages moved to its draft.
+    pub note: Option<String>,
+}
+
+impl Operation for RestartHostedChat {
+    const CAPABILITY: Capability = Capability::RestartHostedChat;
+    type Reply = RestartHostedChatReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
+}
+
 /// Reopen a project only through the close this window observed at selection.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReopenObservedProject {
@@ -3473,36 +3498,46 @@ mod tests {
         let version = 330;
         super::super::peer_encoding::encoding_for(version, || {
             super::super::peer_encoding::decoding_from(version, || {
+                let session = crate::chat::Session {
+                    id: TerminalId::from_uuid(uuid::Uuid::from_u128(2)),
+                    launch: crate::chat::Launch {
+                        provider: crate::agent::Provider::Codex,
+                        recipe: crate::model::LaunchRecipe {
+                            program: "codex".into(),
+                            arguments: vec!["--remote".into(), "unix://".into()],
+                            working_directory: "/saved".into(),
+                            environment: Default::default(),
+                            unset_environment: Default::default(),
+                        },
+                        session_id: Some("abcdabcd-abcd-4abc-8abc-abcdabcdabcd".into()),
+                        draft_model: None,
+                    },
+                    proof: Some(HostSessionProof {
+                        host_session_id: "session".into(),
+                        boot_id: "boot".into(),
+                        host_incarnation: "incarnation".into(),
+                    }),
+                    terminal: None,
+                    owned_codex_listener: None,
+                    native_continuity: crate::chat::NativeContinuity::Durable {
+                        provider_version: "0.166.0".into(),
+                    },
+                };
+                let chat = TerminalId::from_uuid(uuid::Uuid::from_u128(1));
                 exchange_matches_its_recording(
                     version,
-                    &HostedChat {
-                        chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
-                        resume: true,
+                    &HostedChat { chat, resume: true },
+                    &session,
+                );
+                exchange_matches_its_recording(
+                    version,
+                    &RestartHostedChat {
+                        chat,
+                        conversation: session.launch.session_id.clone().unwrap(),
                     },
-                    &crate::chat::Session {
-                        id: TerminalId::from_uuid(uuid::Uuid::from_u128(2)),
-                        launch: crate::chat::Launch {
-                            provider: crate::agent::Provider::Codex,
-                            recipe: crate::model::LaunchRecipe {
-                                program: "codex".into(),
-                                arguments: vec!["--remote".into(), "unix://".into()],
-                                working_directory: "/saved".into(),
-                                environment: Default::default(),
-                                unset_environment: Default::default(),
-                            },
-                            session_id: Some("abcdabcd-abcd-4abc-8abc-abcdabcdabcd".into()),
-                            draft_model: None,
-                        },
-                        proof: Some(HostSessionProof {
-                            host_session_id: "session".into(),
-                            boot_id: "boot".into(),
-                            host_incarnation: "incarnation".into(),
-                        }),
-                        terminal: None,
-                        owned_codex_listener: None,
-                        native_continuity: crate::chat::NativeContinuity::Durable {
-                            provider_version: "0.166.0".into(),
-                        },
+                    &RestartHostedChatReply {
+                        session,
+                        note: Some("Moved to the draft.".into()),
                     },
                 );
             });
@@ -4396,6 +4431,64 @@ mod tests {
         }
         let read: Released = serde_json::from_value(held).unwrap();
         assert_eq!((read.index, read.said.as_str()), (1, "It waits"));
+    }
+
+    /// What tells a bot's triggers apart goes by these names from 0.2.25 on, and
+    /// is left out for a bot, row or run that earlier releases know all of.
+    #[test]
+    fn a_bots_triggers_are_told_apart_under_these_names() {
+        use crate::automations::{BotOptions, Firing, PromptScope, Summary, When};
+        use serde_json::{from_value, json, to_value};
+
+        let options = json!({"trigger_ids": [2, 5], "last_trigger_id": 6});
+        let told = BotOptions {
+            trigger_ids: vec![2, 5],
+            last_trigger_id: 6,
+            ..BotOptions::default()
+        };
+        assert_eq!(to_value(&told).unwrap(), options);
+        assert_eq!(from_value::<BotOptions>(options).unwrap(), told);
+        assert_eq!(to_value(BotOptions::default()).unwrap(), json!({}));
+
+        let id = "00000000-0000-0000-0000-000000000001";
+        let released = json!({
+            "id": id, "revision": 2, "name": "Review", "provider": "Codex",
+            "directory": "/repo", "enabled": false, "next": null,
+            "active_firing": null, "last_state": null, "blocked": null,
+            "visibility": "headfull",
+        });
+        let mut row: Summary = from_value(released.clone()).unwrap();
+        assert!(row.other_triggers.is_empty());
+        assert_eq!(to_value(&row).unwrap(), released);
+        row.other_triggers = vec![
+            When::External { label: None },
+            When::PermissionPrompt {
+                scope: PromptScope::Everywhere,
+            },
+        ];
+        let mut sent = released;
+        sent["other_triggers"] = json!([
+            {"external": {}},
+            {"permission_prompt": {"scope": "everywhere"}},
+        ]);
+        assert_eq!(to_value(&row).unwrap(), sent);
+        assert_eq!(from_value::<Summary>(sent).unwrap(), row);
+
+        let released = json!({
+            "id": id, "automation": id, "name": "Review", "revision": 2,
+            "trigger": {"manual": {"request": id}}, "state": "running", "release_pending": false,
+            "cancel_requested": false, "created_ms": 1, "started_ms": null,
+            "finished_ms": null, "agent": null, "run": null, "skip": null,
+            "diagnostic": null, "skipped_occurrences": null,
+        });
+        let mut run: Firing = from_value(released.clone()).unwrap();
+        assert_eq!(run.trigger_id, None);
+        assert_eq!(to_value(&run).unwrap(), released);
+        run.trigger_id = Some(5);
+        let mut sent = released;
+        sent["trigger_id"] = json!(5);
+        assert_eq!(to_value(&run).unwrap(), sent);
+        assert_eq!(from_value::<Firing>(sent).unwrap(), run);
     }
 
     /// The command revision a person was shown travels with what they agreed

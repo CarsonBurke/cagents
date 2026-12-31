@@ -1,4 +1,5 @@
 use super::*;
+use crate::design::Pointer;
 
 /// A child that comes and goes shifts every sibling behind it, and iced
 /// reconciles a child carrying a custom widget name at the index that name held
@@ -54,88 +55,55 @@ pub(super) fn gated(action: SidebarAction, modal_open: bool) -> Option<SidebarAc
 
 /// Neutral text, transparent rows, and restrained pointer/keyboard feedback.
 pub fn sidebar_button_style(selected: bool) -> theme::Button {
-    row_button_style::<true, false, SIDEBAR_FILL>(selected)
+    row_button_style::<true, false, false>(selected)
 }
 
 /// A header that pins to the top of its list: as [`sidebar_button_style`],
 /// with the keyboard's ring inside the row. Not for a row that shows its
 /// commands over its own end, which would cover the ring there.
 pub fn pinning_row_style(selected: bool) -> theme::Button {
-    row_button_style::<true, false, PINNING_FILL>(selected)
+    row_button_style::<true, false, true>(selected)
 }
 
-/// A row of a list whose selection a field's keys move, such as the
-/// workspace switcher's or the resume picker's: the selected row is the one
-/// Enter takes, tinted with the accent as [`highlighted_row_style`]'s is. It
-/// takes no hover fill of its own.
-pub fn navigation_row_style(selected: bool) -> theme::Button {
-    row_button_style::<false, false, HIGHLIGHTED_FILL>(selected)
+/// A row of a list whose keys come from elsewhere, such as the command
+/// palette's from its search field: the `current` row is the one Enter takes,
+/// filled as chosen. The pointer's row takes no fill of its own, so the two
+/// can't be mistaken for each other; where choosing is all a row is for, the
+/// pointer moves the current row instead.
+pub fn navigation_row_style(current: bool) -> theme::Button {
+    row_button_style::<false, false, false>(current)
 }
 
 /// A row of a menu or of a picker's list: the row the keyboard is on, the
-/// one Enter takes, is tinted with the accent as the command palette's
-/// highlighted row is (see [`design::current_row_fill`]), and the pointer's
-/// hover is the neutral fill of a hovered sidebar row.
+/// one Enter takes, is filled as chosen.
 ///
-/// A menu has no selection for the fill to be mistaken for: the row the
-/// keyboard is on is the one Enter takes, as the row under the pointer is the
-/// one a click takes, so the two are drawn alike and the row stands out by
-/// its fill alone, as in a native menu, rather than by the focus ring a
-/// control elsewhere takes. A picker marks its current choice with a check
-/// mark instead of a fill. A high-contrast theme, which asks for edges at
-/// full strength, rings the row as well. Pair the rows with
+/// A menu's current choice has a check mark instead of a fill, so the fill
+/// has nothing to be mistaken for: the row the keyboard is on is the one
+/// Enter takes, as the row under the pointer is the one a click takes, and it
+/// stands out by its fill alone, as in a native menu, rather than by the
+/// focus ring a control elsewhere takes. A high-contrast theme, which asks
+/// for edges at full strength, rings the row as well. Pair the rows with
 /// [`crate::ui_controls::pointer_moves_focus`] so the pointer moves the
 /// keyboard's row and only one row is ever filled.
 pub fn menu_row_style() -> theme::Button {
-    row_button_style::<true, true, MENU_FILL>(false)
+    row_button_style::<true, true, false>(false)
 }
-
-/// A row of a list whose highlight a field's keys move while the keyboard
-/// stays in the field, as the command palette's results: the highlighted
-/// row is the one Enter takes, and no focus ring marks it, so it is filled
-/// as [`design::current_row_fill`], with the accent, while the pointer's row
-/// takes the neutral [`HOVERED_ROW_ALPHA`] of the text color. The two differ
-/// in hue, not only in shade, so the pointer's row can't be taken for the
-/// highlighted one in any theme, the light one included. A row that has the
-/// keyboard itself is ringed as a sidebar row is.
-pub fn highlighted_row_style(highlighted: bool) -> theme::Button {
-    row_button_style::<true, false, HIGHLIGHTED_FILL>(highlighted)
-}
-
-/// How strongly a selected navigation row is tinted with the text color.
-pub const SELECTED_ROW_ALPHA: f32 = 0.10;
-/// How much more strongly a hovered sidebar row is.
-pub(crate) const HOVERED_ROW_ALPHA: f32 = 0.06;
-/// How much more strongly a sidebar row held down by the pointer is.
-pub(crate) const PRESSED_ROW_ALPHA: f32 = 0.10;
-
-/// A selection filled as the sidebar's: see [`SELECTED_ROW_ALPHA`].
-pub(super) const SIDEBAR_FILL: u8 = 0;
-/// A selection tinted with the accent as a menu's keyboard row: see
-/// [`menu_row_style`].
-pub(super) const MENU_FILL: u8 = 1;
-/// A selection tinted with the accent as a field's highlighted row: see
-/// [`highlighted_row_style`].
-pub(super) const HIGHLIGHTED_FILL: u8 = 2;
-
-/// [`SIDEBAR_FILL`], on a row that can pin: see [`pinning_row_style`].
-pub(super) const PINNING_FILL: u8 = 3;
 
 /// Inset navigation fills use the theme radius; project labels remain plain
 /// on hover. `MENU` fills the row the keyboard is on rather than ringing it:
-/// see [`menu_row_style`]. `FILL` says how strongly a selection is filled:
-/// [`SIDEBAR_FILL`], [`PINNING_FILL`], [`MENU_FILL`] or [`HIGHLIGHTED_FILL`].
-pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: u8>(
+/// see [`menu_row_style`]. `PINS` draws its edges inside it: see
+/// [`pinning_row_style`].
+pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const PINS: bool>(
     selected: bool,
 ) -> theme::Button {
     fn appearance(
         theme: &cosmic::Theme,
         focused: bool,
         selected: bool,
-        alpha: f32,
+        pointer: Pointer,
         disabled: bool,
         menu: bool,
-        fill: u8,
+        pins: bool,
     ) -> button::Style {
         let mut style = button::Style::new();
         let foreground: cosmic::iced::Color = theme.current_container().on.into();
@@ -153,28 +121,20 @@ pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: 
             design::muted_icon_color(theme)
         });
         style.border_radius = theme.cosmic().corner_radii.radius_s.into();
-        if selected || alpha > 0.0 {
-            let surface = if disabled {
-                foreground.scale_alpha(0.04)
-            } else if selected && matches!(fill, MENU_FILL | HIGHLIGHTED_FILL) {
-                // The row Enter or a click takes, in a menu or a list a
-                // field steers: a selected control's fill under the accent,
-                // so it differs from the pointer's neutral hover in hue as
-                // well as strength. The pointer over it, or pressing it,
-                // strengthens the fill.
-                design::current_row_fill(theme, alpha)
-            } else {
-                // A sidebar row is selected in the text color, a shade
-                // lighter beside its own focus ring.
-                foreground.scale_alpha(if selected { SELECTED_ROW_ALPHA } else { 0.0 } + alpha)
-            };
-            style.background = Some(cosmic::iced::Background::Color(surface));
+        let fill = if disabled {
+            (selected || pointer != Pointer::Away).then(|| foreground.scale_alpha(0.04))
+        } else {
+            design::highlight(theme, selected, pointer)
+        };
+        style.background = fill.map(cosmic::iced::Background::Color);
+        if selected && !disabled {
+            style = crate::ui_controls::chosen_ring(style, pins, theme);
         }
         // Keyboard focus rings a navigation row; a fill would read as hover
         // or as a second selection. A menu's row is filled instead, and
         // ringed only where the theme asks for full-strength edges.
         let ring = focused && (!menu || theme.cosmic().is_high_contrast);
-        if fill == PINNING_FILL {
+        if pins {
             crate::ui_controls::focus_ring_within(style, ring, theme)
         } else {
             crate::ui_controls::focus_ring(style, ring, theme)
@@ -182,13 +142,15 @@ pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: 
     }
     // Noncapturing closures keep the boxed callbacks allocation-free for the
     // hundreds of file rows rebuilt on terminal wakes.
-    fn class<const SELECTED: bool, const HOVER: bool, const MENU: bool, const FILL: u8>()
+    fn class<const SELECTED: bool, const HOVER: bool, const MENU: bool, const PINS: bool>()
     -> theme::Button {
         theme::Button::Custom {
             active: Box::new(|focused, theme| {
-                appearance(theme, focused, SELECTED, 0.0, false, MENU, FILL)
+                appearance(theme, focused, SELECTED, Pointer::Away, false, MENU, PINS)
             }),
-            disabled: Box::new(|theme| appearance(theme, false, SELECTED, 0.0, true, MENU, FILL)),
+            disabled: Box::new(|theme| {
+                appearance(theme, false, SELECTED, Pointer::Away, true, MENU, PINS)
+            }),
             // In a menu the pointer over the keyboard's row adds nothing:
             // the two are one row, and stacking the fills would make a row
             // the pointer moved the keyboard to stronger than one it stepped
@@ -203,13 +165,13 @@ pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: 
                     focused,
                     SELECTED,
                     if HOVER && !(MENU && focused) && !keyboard_fill {
-                        HOVERED_ROW_ALPHA
+                        Pointer::Over
                     } else {
-                        0.0
+                        Pointer::Away
                     },
                     false,
                     MENU,
-                    FILL,
+                    PINS,
                 )
             }),
             pressed: Box::new(|focused, theme| {
@@ -217,18 +179,18 @@ pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: 
                     theme,
                     focused,
                     SELECTED,
-                    if HOVER { PRESSED_ROW_ALPHA } else { 0.0 },
+                    if HOVER { Pointer::Down } else { Pointer::Away },
                     false,
                     MENU,
-                    FILL,
+                    PINS,
                 )
             }),
         }
     }
     if selected {
-        class::<true, HOVER, MENU, FILL>()
+        class::<true, HOVER, MENU, PINS>()
     } else {
-        class::<false, HOVER, MENU, FILL>()
+        class::<false, HOVER, MENU, PINS>()
     }
 }
 
@@ -1503,17 +1465,54 @@ pub(super) fn search_text(
         )
 }
 
-/// [`search_text`] filling its row.
-pub(super) fn search_label(
-    label: &str,
-    query: &str,
-    size: f32,
-    class: theme::Text,
-    weight: TitleWeight,
+/// What a row draws of its name, for a tooltip that says only what the row
+/// leaves out: the name itself only where the row has no room for all of it.
+#[derive(Clone, Default)]
+pub(super) struct NameShown(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl NameShown {
+    /// For a row that draws no name, as the rail's rows do.
+    pub(super) fn none() -> Self {
+        Self(std::rc::Rc::new(std::cell::Cell::new(true)))
+    }
+
+    pub(super) fn text(
+        &self,
+        text: crate::ui_controls::FadeText<'static>,
+    ) -> crate::ui_controls::FadeText<'static> {
+        text.reports_cut(self.0.clone())
+    }
+
+    /// `tip` without the `name` it starts with, where the row shows that.
+    pub(super) fn beyond<'a>(&self, tip: &'a str, name: &str) -> &'a str {
+        if self.0.get() {
+            return tip;
+        }
+        match tip.strip_prefix(name) {
+            Some(rest)
+                if rest.is_empty() || rest.starts_with(['\n']) || rest.starts_with(" · ") =>
+            {
+                rest.trim_start_matches([' ', '·', '\n'])
+            }
+            _ => tip,
+        }
+    }
+}
+
+/// A row's tooltip: beside the sidebar, clear of the rows around it, and only
+/// what the row leaves out of `tip`, which starts with its `name`.
+pub(super) fn beyond_name(
+    control: impl Into<Element<'static, SidebarAction>>,
+    shown: NameShown,
+    name: String,
+    tip: String,
+    description: String,
 ) -> Element<'static, SidebarAction> {
-    search_text(label, query, size, class, weight)
-        .width(Length::Fill)
-        .into()
+    crate::interaction::tooltip_beside_worded_on_open(
+        control,
+        move || shown.beyond(&tip, &name).to_owned().into(),
+        description,
+    )
 }
 
 /// How strong a row's title is.

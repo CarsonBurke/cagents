@@ -69,7 +69,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             return;
         }
         let shared =
-            polling::shared_root().zip(crate::github_status::credential_fingerprint().ok());
+            polling::shared_answers().zip(crate::github_status::credential_fingerprint().ok());
         let now = polling::now();
         let mut remembered = match &shared {
             Some((root, credential)) => {
@@ -201,7 +201,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         wait: Duration,
         cancellation: &CancellationToken,
     ) {
-        if polling::shared_root().is_none() {
+        if polling::shared_answers().is_none() {
             return;
         }
         let failing = checked_out_first(pull_requests, checked_out).filter(|row| {
