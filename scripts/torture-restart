@@ -2134,7 +2134,7 @@ def runtime_directory(root):
         return root / "rt"
     runtime = Path("/dev/shm", f"{root.name}-rt")
     try:
-        taken = (runtime / ".rehearse-update").read_text(encoding="utf-8") != f"{root}\n"
+        taken = (runtime / ".rehearse-update").read_text(encoding="utf-8") not in ("", f"{root}\n")
     except FileNotFoundError:
         taken = False
     return root / "rt" if taken else runtime

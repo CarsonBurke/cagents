@@ -503,8 +503,9 @@ class TortureProviderHookTests(unittest.TestCase):
             self.addCleanup(shutil.rmtree, runtime, True)
             runtime.mkdir(mode=0o700)
             self.assertEqual(torture.filesystem_type(runtime), "tmpfs")
-            for owner, ours in ((f"/tmp/{root.name}", False), (root, True)):
-                (runtime / ".rehearse-update").write_text(f"{owner}\n")
+            # Empty if the run was killed while it wrote the name.
+            for owner, ours in ((f"/tmp/{root.name}\n", False), (f"{root}\n", True), ("", True)):
+                (runtime / ".rehearse-update").write_text(owner)
                 self.assertEqual(torture.runtime_directory(root), runtime if ours else root / "rt")
 
             # Known by its runtime directory alone, as it has another HOME.
