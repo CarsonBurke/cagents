@@ -1798,9 +1798,11 @@ class Proof(torture.TortureRun):
             if time.monotonic() > look:
                 look = time.monotonic() + 0.25
                 now, why = self.goes_on(old) or (True, None)
+                # A first update can fail between the press and the first
+                # poll. On later legs the last refusal may still be showing.
+                if not now and why and (under_way or leg["leg"] == 1):
+                    raise UpdateRefused(f"the old service goes on: {why}")
                 if under_way and not now:
-                    if why:
-                        raise UpdateRefused(f"the old service goes on: {why}")
                     # One that was put off gives no reason. Whoever still wants it asks again.
                     if self.asks_itself and not (installer and installer.worked(asked, time.monotonic())):
                         raise RuntimeError("the old service goes on: the switch was put off, and nobody was in its way")
@@ -2054,9 +2056,12 @@ class BackgroundTurn:
                                       f"{self.name}'s turn wasn't in progress when the service changed")
             return
         # Only what the person could see before pressing the button counts.
+        warning = re.compile(
+            r"\bits current turn (?:(?:is|will be) interrupted|stops|"
+            r"and its (?:\d+ )?background tasks?(?: \([^;]*\))? stop)\b"
+            r"|\bupdating(?: now)? stops this agent['’]s current turn\b", re.I)
         warned = any(re.search(rf"(?<![\w-]){re.escape(self.name)}(?![\w-])", line)
-                     and re.search(r"\bcurrent turn\b[^;]*\bstops?\b|stops this agent.s current turn", line, re.I)
-                     for line in visible)
+                     and warning.search(line) for line in visible)
         self.report["stop_announced"] = warned
         if state == "running":
             return

@@ -940,11 +940,11 @@ class Installers(unittest.TestCase):
 class Switching(unittest.TestCase):
     """What the old service says while nobody serves yet, and what the run makes of it."""
 
-    def run_on(self, said, asks_itself=True, installer=None, rc=None):
+    def run_on(self, said, asks_itself=True, installer=None, rc=None, leg=1):
         """A switch in which another service serves once the old one has said all of `said`."""
         run = proof.Proof.__new__(proof.Proof)
         run.asks_itself, run.patience = asks_itself, 5.0
-        run.legs = [{"leg": 1, "presses": 1}]
+        run.legs = [{"leg": leg, "presses": 1}]
         run.press = lambda target: (time.monotonic(), 1)
         run.gave_up = lambda: rc is not None and not said
         said = list(said)
@@ -967,6 +967,13 @@ class Switching(unittest.TestCase):
                               record_failure=lambda *args: failures.append(args))
         proof.carry_out(run)
         self.assertEqual(failures, [("update_failed", "switch", "the old service goes on: background work")])
+
+    def test_a_first_press_can_fail_before_the_first_poll(self):
+        with self.assertRaisesRegex(proof.UpdateRefused, "background work"):
+            self.run_on([(False, "background work")], asks_itself=False)
+        # A previous refusal is still visible when the next command hasn't asked yet.
+        (served, _), _ = self.run_on([(False, "previous failure"), (True, None)], asks_itself=False, leg=2)
+        self.assertEqual(served, 7.0)
 
     def test_a_service_asks_again_by_itself_for_what_a_command_wants(self):
         _, leg = self.run_on([(True, None), (False, None), (True, None)], asks_itself=False)
@@ -1283,8 +1290,16 @@ class BackgroundTurn(unittest.TestCase):
         self.turn.carried(self.leg, ["check-build-2: its current turn stops"])
         self.assertEqual(self.errors, [("background_turn_lost", "chats")])
         self.errors.clear()
-        self.turn.carried(self.leg, ["check-build: its current turn and both tasks stop"])
-        self.assertFalse(self.errors)
+        self.turn.carried(self.leg, ["check-build: its current turn does not stop"])
+        self.assertEqual(self.errors, [("background_turn_lost", "chats")])
+        self.errors.clear()
+        for warning in ("its current turn is interrupted", "its current turn will be interrupted",
+                        "its current turn and its 2 background tasks stop",
+                        "its current turn and its 2 background tasks (“Map” and “Check”) stop",
+                        "Updating now stops this agent’s current turn"):
+            with self.subTest(warning=warning):
+                self.turn.carried(self.leg, [f"check-build: {warning}; after the update it carries on."])
+                self.assertFalse(self.errors)
         self.turn.settled()
         self.assertEqual(self.errors, [("background_agents_stuck", "chats")])
 

@@ -498,9 +498,11 @@ def prove(source, feed, report, log, walk):
     report.with_suffix(".service.log").unlink(missing_ok=True)
     shutil.rmtree(report.with_suffix(".shots"), ignore_errors=True)
     with log.open("w") as stream:
+        # Let the turns span the window lookup and press on a busy desktop.
+        # They still finish within the first minute we watch the new version.
         proof = subprocess.Popen([SCRIPTS / "prove-update", "--install", source, "--feed", feed, "--windows",
                                   "--button", *(["--app", walk] if walk else []), "--restart", "--steps", "--providers", "codex",
-                                  "--quiet", str(QUIET_SECONDS), "--report", report],
+                                  "--hold", "24", "--quiet", str(QUIET_SECONDS), "--report", report],
                                  stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
         try:
             proof.wait(PROOF_SECONDS)
