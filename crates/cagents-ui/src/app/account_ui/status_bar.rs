@@ -1421,7 +1421,7 @@ impl Cagents {
                 .and_then(|window| reset_countdown(window, now)),
             ),
         };
-        let amount = one_line(amount).class(if stopped.is_some() {
+        let amount = one_line(amount).class(if stopped.is_some() || !summary.known {
             quiet()
         } else {
             summary.tone.text_class()
