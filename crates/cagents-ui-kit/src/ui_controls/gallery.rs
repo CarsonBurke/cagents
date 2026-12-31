@@ -140,12 +140,12 @@ fn devices(count: usize, keeps_first: bool) -> Vec<MultiOption<usize>> {
             let name = DEVICE_NAMES
                 .get(index)
                 .map_or_else(|| format!("runner-{index}"), |name| (*name).to_owned());
-            let device = MultiOption::new(index, name);
+            let device = MultiOption::new(index, name).icon(Icon::computer(index == 0));
             match index {
-                0 if keeps_first => device.icon(Icon::Display).note("This computer").fixed(),
-                0 => device.icon(Icon::Display).note("This computer"),
-                2 => device.icon(Icon::Server).note("Needs an update"),
-                _ => device.icon(Icon::Server),
+                0 if keeps_first => device.note("This computer").fixed(),
+                0 => device.note("This computer"),
+                2 => device.note("Needs an update"),
+                _ => device,
             }
         })
         .collect()
