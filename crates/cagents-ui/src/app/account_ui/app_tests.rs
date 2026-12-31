@@ -7942,7 +7942,7 @@ fn account_popover_scroll_reaches_last_account_inside_short_window() {
     let mut app = context_inspector_test_app(false);
     app.window_geometry.height = 600.0;
     let shown = app.account_ui.add_managed_fixture(Provider::Codex, 9910);
-    for key in [9911, 9912] {
+    for key in 9911..=9922 {
         app.account_ui.add_managed_fixture(Provider::Codex, key);
     }
     app.account_ui
