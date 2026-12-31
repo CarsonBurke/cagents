@@ -64,11 +64,26 @@ fn current_agent_pane(agent: &cagents::agent_execution::Agent, pane: &Pane) -> b
             }))
 }
 
-/// The open agent `target` names, if it names one.
-fn requested_agent<'a>(
+#[derive(Clone, Copy)]
+enum AgentMatch<'a> {
+    Exact(&'a cagents::agent_execution::Agent),
+    Prefix(&'a cagents::agent_execution::Agent),
+}
+
+impl<'a> AgentMatch<'a> {
+    fn agent(self) -> &'a cagents::agent_execution::Agent {
+        match self {
+            Self::Exact(agent) | Self::Prefix(agent) => agent,
+        }
+    }
+}
+
+/// The open agent `target` names, and whether it matched by exact handle
+/// (agent name or full UUID) or only by an ID prefix.
+fn requested_agent_match<'a>(
     model: &'a WorkspaceModel,
     target: &str,
-) -> Result<Option<&'a cagents::agent_execution::Agent>, AppError> {
+) -> Result<Option<AgentMatch<'a>>, AppError> {
     let target = target.trim().to_ascii_lowercase();
     if target.is_empty() {
         return Ok(None);
@@ -90,16 +105,19 @@ fn requested_agent<'a>(
         .copied()
         .filter(|agent| agent.id.to_string() == target)
         .collect::<Vec<_>>();
-    let agents = if !named.is_empty() {
-        named
+    let (agents, is_prefix) = if !named.is_empty() {
+        (named, false)
     } else if !exact.is_empty() {
-        exact
+        (exact, false)
     } else if let Some(prefix) = id_prefix(&target) {
-        open.into_iter()
-            .filter(|agent| agent.id.to_string().starts_with(&prefix))
-            .collect()
+        (
+            open.into_iter()
+                .filter(|agent| agent.id.to_string().starts_with(&prefix))
+                .collect(),
+            true,
+        )
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
     if agents.len() > 1 {
         return Err(AppError::new(
@@ -114,7 +132,26 @@ fn requested_agent<'a>(
             ),
         ));
     }
-    Ok(agents.first().copied())
+    Ok(agents.first().copied().map(|agent| {
+        if is_prefix {
+            AgentMatch::Prefix(agent)
+        } else {
+            AgentMatch::Exact(agent)
+        }
+    }))
+}
+
+/// The open agent `target` names, if it names one.
+fn requested_agent<'a>(
+    model: &'a WorkspaceModel,
+    target: &str,
+) -> Result<Option<&'a cagents::agent_execution::Agent>, AppError> {
+    Ok(requested_agent_match(model, target)?.map(AgentMatch::agent))
+}
+
+fn pane_matches_prefix(pane: &Pane, prefix: &str) -> bool {
+    pane.id.to_string().starts_with(prefix)
+        || session_id(pane).is_some_and(|id| id.to_string().starts_with(prefix))
 }
 
 fn find_pane<'a>(
@@ -127,26 +164,54 @@ fn find_pane<'a>(
     }
     // An agent spelling identifies only its authenticated canonical display.
     // A replaced or absent canonical card must not redirect it to a console.
-    let requested_agent = requested_agent(model, &target)?;
+    let requested = requested_agent_match(model, &target)?;
     let target = target.as_str();
-    let mut matches: Vec<(&View, &Pane)> = model
-        .views
-        .iter()
-        .flat_map(|view| {
-            view.panes.iter().filter_map(move |pane| {
-                let matches = match requested_agent {
-                    Some(agent) => current_agent_pane(agent, pane),
-                    None => {
+    let mut matches: Vec<(&View, &Pane)> = match requested {
+        Some(AgentMatch::Exact(agent)) => model
+            .views
+            .iter()
+            .flat_map(|view| {
+                view.panes
+                    .iter()
+                    .filter(|pane| current_agent_pane(agent, pane))
+                    .map(move |pane| (view, pane))
+            })
+            .collect(),
+        Some(AgentMatch::Prefix(agent)) => {
+            let agent_card = CardId::from_uuid(agent.id.as_uuid());
+            let prefix = id_prefix(target);
+            let prefix = prefix.as_deref();
+            model
+                .views
+                .iter()
+                .flat_map(|view| {
+                    view.panes.iter().filter_map(move |pane| {
+                        let matched = if pane.id == agent_card {
+                            current_agent_pane(agent, pane)
+                        } else {
+                            prefix.is_some_and(|prefix| pane_matches_prefix(pane, prefix))
+                        };
+                        matched.then_some((view, pane))
+                    })
+                })
+                .collect()
+        }
+        None => model
+            .views
+            .iter()
+            .flat_map(|view| {
+                view.panes
+                    .iter()
+                    .filter(|pane| {
                         pane.id.to_string() == target
                             || session_id(pane).is_some_and(|id| id.to_string() == target)
-                    }
-                };
-                matches.then_some((view, pane))
+                    })
+                    .map(move |pane| (view, pane))
             })
-        })
-        .collect();
+            .collect(),
+    };
     if matches.is_empty()
-        && requested_agent.is_none()
+        && requested.is_none()
         && let Some(prefix) = id_prefix(target)
     {
         matches = model
@@ -155,7 +220,7 @@ fn find_pane<'a>(
             .flat_map(|view| {
                 view.panes
                     .iter()
-                    .filter(|pane| pane.id.to_string().starts_with(&prefix))
+                    .filter(|pane| pane_matches_prefix(pane, &prefix))
                     .map(move |pane| (view, pane))
             })
             .collect();
@@ -174,7 +239,7 @@ fn find_pane<'a>(
         return Err(AppError::new(
             "ambiguous",
             format!(
-                "{target:?} is in more than one pane, such as {} and {}; use one of those IDs",
+                "{target:?} matches more than one pane, such as {} and {}; use one of those IDs",
                 found.1.id, another.id
             ),
         ));
@@ -402,10 +467,21 @@ fn pane_list_title(pane: &Pane) -> String {
             }
         }
         CardKind::PullRequests(view) => {
-            if !pane.shown_title().is_empty() {
-                pane.shown_title().to_owned()
+            let shown = pane.shown_title();
+            let renamed = pane.user_title.is_some() || pane.agent_title.is_some();
+            if !renamed && let Some(number) = view.selected_number {
+                let tag = format!("#{number}");
+                if shown.is_empty() || shown.eq_ignore_ascii_case("pull requests") {
+                    format!("PR {tag}")
+                } else if shown.contains(&tag) {
+                    shown.to_owned()
+                } else {
+                    format!("{shown} ({tag})")
+                }
+            } else if !shown.is_empty() {
+                shown.to_owned()
             } else if let Some(number) = view.selected_number {
-                format!("#{number}")
+                format!("PR #{number}")
             } else {
                 "Pull requests".to_owned()
             }
@@ -541,10 +617,24 @@ fn collect_panes<'a>(
 }
 
 fn pane_list_human(shown: &[ListedPane<'_>], model: &WorkspaceModel, width: usize) -> String {
-    let all_pane_ids: Vec<String> = model
+    // `--pane` resolves across pane IDs, session IDs, and open agent IDs, so
+    // abbreviate both printed ID columns against their combined universe.
+    let all_ids: Vec<String> = model
         .views
         .iter()
-        .flat_map(|view| view.panes.iter().map(|pane| pane.id.to_string()))
+        .flat_map(|view| {
+            view.panes.iter().flat_map(|pane| {
+                std::iter::once(pane.id.to_string())
+                    .chain(session_id(pane).map(|id| id.to_string()))
+            })
+        })
+        .chain(
+            model
+                .agents
+                .iter()
+                .filter(|agent| !agent.closed)
+                .map(|agent| agent.id.to_string()),
+        )
         .collect();
     let shown_pane_ids: Vec<String> = shown
         .iter()
@@ -552,21 +642,15 @@ fn pane_list_human(shown: &[ListedPane<'_>], model: &WorkspaceModel, width: usiz
         .collect();
     let pane_len = format::abbreviation_among(
         shown_pane_ids.iter().map(String::as_str),
-        all_pane_ids.iter().map(String::as_str),
+        all_ids.iter().map(String::as_str),
     );
-    let all_session_ids: Vec<String> = model
-        .views
-        .iter()
-        .flat_map(|view| view.panes.iter().filter_map(session_id))
-        .map(|id| id.to_string())
-        .collect();
     let shown_session_ids: Vec<Option<String>> = shown
         .iter()
         .map(|entry| session_id(entry.pane).map(|id| id.to_string()))
         .collect();
     let session_len = format::abbreviation_among(
         shown_session_ids.iter().flatten().map(String::as_str),
-        all_session_ids.iter().map(String::as_str),
+        all_ids.iter().map(String::as_str),
     );
     let rows = shown
         .iter()
@@ -1506,7 +1590,13 @@ mod tests {
         }
         model.agents[1].name = Some("1a2b".into());
         assert_eq!(find_pane(&model, "1a2b").unwrap().1, &other_pane);
+        // Once the second agent is closed, its name no longer wins over
+        // prefixes. While its pane stays open in the view, `1a2b` collides
+        // across both open pane IDs; once its pane is removed too, `1a2b`
+        // resolves to the remaining open agent's pane.
         model.agents[1].closed = true;
+        assert_eq!(find_pane(&model, "1a2b").unwrap_err().kind, "ambiguous");
+        model.views[0].panes.pop();
         assert_eq!(find_pane(&model, "1a2b").unwrap().1, &pane);
         // One open agent's ID starts with it, but nothing is named that.
         assert_eq!(find_pane(&model, "1a2").unwrap_err().kind, "not_found");
@@ -2820,5 +2910,206 @@ mod tests {
         .unwrap();
         assert_eq!(empty.human, "No panes");
         assert_eq!(empty.data["panes"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn find_pane_and_pane_list_handle_cross_namespace_prefix_collisions() {
+        let (mut model, mut terminal_pane, _) = fixture();
+        // Bug A: one pane's `pane.id` collides with another pane's `session_id`
+        // on the first 8 chars; neither self-collides, and both are ambiguous
+        // at the shared prefix while unambiguous once expanded past the hyphen.
+        let agent_id: AgentId = "11112222-0000-4000-8000-000000000001".parse().unwrap();
+        model.agents[0].id = agent_id;
+        terminal_pane.id = CardId::from_uuid(agent_id.as_uuid());
+        let shared_session: TerminalId = "cafe0000-1000-4000-8000-000000000002".parse().unwrap();
+        let CardKind::Terminal(session) = &mut terminal_pane.kind else {
+            unreachable!()
+        };
+        session.id = shared_session;
+        model.agents[0].session = Some(HostedSession::Terminal(session.clone()));
+        model.views[0].panes[0] = terminal_pane.clone();
+
+        let editor_pane = Pane {
+            id: "cafe0000-2000-4000-8000-000000000003".parse().unwrap(),
+            title: "main.rs".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            kind: CardKind::Repository(cagents::model::RepositoryView {
+                project: cagents::model::ProjectId::new(),
+                repository: "/repo/.git".into(),
+                worktree: "/repo".into(),
+                selected_file: Some("src/main.rs".into()),
+                reveal: None,
+            }),
+            scope: None,
+        };
+        model.views[0].panes.push(editor_pane.clone());
+
+        assert_eq!(find_pane(&model, "cafe0000").unwrap_err().kind, "ambiguous");
+        assert!(
+            find_pane(&model, "cafe0000")
+                .unwrap_err()
+                .message
+                .contains("matches more than one pane")
+        );
+        assert_eq!(find_pane(&model, "cafe0000-1").unwrap().1, &terminal_pane);
+        assert_eq!(find_pane(&model, "cafe0000-2").unwrap().1, &editor_pane);
+
+        // `pane_list_human` abbreviates PANE and SESSION against the combined
+        // universe so neither column emits the ambiguous `cafe0000` prefix.
+        let listed = listed_panes(&model, None, false, None, "cagents", 120).unwrap();
+        assert!(listed.human.contains("cafe0000-1"), "{}", listed.human);
+        assert!(listed.human.contains("cafe0000-2"), "{}", listed.human);
+
+        // A pane whose `pane.id == session_id` does not self-collide on prefix.
+        let mut self_same = model.clone();
+        self_same.agents.clear();
+        let same_uuid = uuid::Uuid::parse_str("deadbeef-0000-4000-8000-000000000009").unwrap();
+        let mut self_pane = terminal_pane.clone();
+        self_pane.id = CardId::from_uuid(same_uuid);
+        if let CardKind::Terminal(s) = &mut self_pane.kind {
+            s.id = TerminalId::from_uuid(same_uuid);
+        }
+        self_same.views[0].panes = vec![self_pane.clone()];
+        assert_eq!(find_pane(&self_same, "deadbeef").unwrap().1, &self_pane);
+
+        // Bug B: open agent ID prefix collides with an unrelated editor pane.
+        let mut colliding_editor = editor_pane.clone();
+        colliding_editor.id = "11112222-9000-4000-8000-000000000004".parse().unwrap();
+        model.views[0].panes.push(colliding_editor.clone());
+
+        // Agent has a canonical pane AND colliding_editor shares `11112222` ->
+        // ambiguous at the shared prefix, distinct once extended.
+        assert_eq!(find_pane(&model, "11112222").unwrap_err().kind, "ambiguous");
+        assert_eq!(find_pane(&model, "11112222-0").unwrap().1, &terminal_pane);
+        assert_eq!(
+            find_pane(&model, "11112222-9").unwrap().1,
+            &colliding_editor
+        );
+
+        // Headless open agent (no pane in `model.views`) + distinct editor pane
+        // sharing prefix -> resolves to the editor pane, and `pane_list_human`
+        // still expands the editor's prefix past the open agent's ID.
+        let mut headless = model.clone();
+        headless.views[0].panes = vec![colliding_editor.clone()];
+        assert_eq!(
+            find_pane(&headless, "11112222").unwrap().1,
+            &colliding_editor
+        );
+        let headless_listed = listed_panes(&headless, None, false, None, "cagents", 120).unwrap();
+        assert!(
+            headless_listed.human.contains("11112222-9"),
+            "{}",
+            headless_listed.human
+        );
+
+        // Canonical-agent security invariant: a replaced/unproved card whose
+        // `pane.id == CardId::from_uuid(agent.id)` is NEVER returned by prefix.
+        let mut unproved = model.clone();
+        let mut bad_card = terminal_pane.clone();
+        if let CardKind::Terminal(s) = &mut bad_card.kind {
+            s.id = TerminalId::new();
+        }
+        unproved.views[0].panes = vec![bad_card];
+        assert_eq!(
+            find_pane(&unproved, "11112222").unwrap_err().kind,
+            "not_found"
+        );
+    }
+
+    #[test]
+    fn pane_list_covers_worktrees_pull_requests_and_channel_edge_cases() {
+        let (mut model, _, other_channel_id) = fixture();
+        model.channels[0].title = "Alpha".into();
+        model.channels[1].title = "Empty".into();
+        // `other_channel_id` has no view in `model.views`.
+        let empty = listed_panes(
+            &model,
+            Some(Handle::Id(other_channel_id)),
+            false,
+            None,
+            "cagents",
+            120,
+        )
+        .unwrap();
+        assert_eq!(empty.human, "No panes");
+        assert_eq!(empty.data["panes"].as_array().unwrap().len(), 0);
+
+        // Missing channel returns not_found.
+        assert_eq!(
+            listed_panes(
+                &model,
+                Some(Handle::Named("NoSuchChannel".into())),
+                false,
+                None,
+                "cagents",
+                120,
+            )
+            .err()
+            .unwrap()
+            .kind,
+            "not_found"
+        );
+
+        // Ambiguous channel title returns ambiguous.
+        let mut dup = model.clone();
+        dup.channels[1].title = "Alpha".into();
+        assert_eq!(
+            listed_panes(
+                &dup,
+                Some(Handle::Named("Alpha".into())),
+                false,
+                None,
+                "cagents",
+                120,
+            )
+            .err()
+            .unwrap()
+            .kind,
+            "ambiguous"
+        );
+
+        // Worktree view and PullRequests pane with default title + selected PR.
+        let pr_pane = Pane {
+            id: "feed1234-0000-4000-8000-000000000001".parse().unwrap(),
+            title: "Pull requests".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            kind: CardKind::PullRequests(cagents::model::PullRequestView {
+                repository: "/repo/.git".into(),
+                selected_number: Some(42),
+                file_panel_width: None,
+                file_panel_collapsed: None,
+            }),
+            scope: None,
+        };
+        model.views.push(View {
+            scope: Scope::Worktree {
+                repository: "/repo/.git".into(),
+                path: "/repo/.worktrees/review".into(),
+            },
+            revision: 1,
+            panes: vec![pr_pane],
+            retired: vec![],
+            chat_pane_successions: Vec::new(),
+        });
+        let listed = listed_panes(&model, None, false, None, "cagents", 120).unwrap();
+        let panes = listed.data["panes"].as_array().unwrap();
+        assert_eq!(panes.len(), 2);
+        // Channel views come before worktree views.
+        assert_eq!(panes[1]["kind"], "pull_requests");
+        assert_eq!(panes[1]["title"], "PR #42");
+        assert_eq!(panes[1]["pull_request"], 42);
+        assert_eq!(panes[1]["worktree"], "/repo/.worktrees/review");
+        assert!(listed.human.contains("PR #42"), "{}", listed.human);
+        assert!(
+            listed.human.contains("/repo/.worktrees/review"),
+            "{}",
+            listed.human
+        );
     }
 }

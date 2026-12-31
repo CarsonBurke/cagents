@@ -146,8 +146,7 @@ fn instead(command: &Command, path: &[&str], word: &str) -> Vec<String> {
     {
         return vec![(*other).to_owned()];
     }
-    // `cagents agents` for `cagents agent`, and `cagents command` for
-    // `cagents commands`.
+    // `cagents daemons` for `cagents daemon`, or any unaliased plural/singular.
     let plural = format!("{word}s");
     let number = command.get_subcommands().find(|subcommand| {
         let name = subcommand.get_name();
