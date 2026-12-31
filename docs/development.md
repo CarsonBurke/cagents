@@ -4735,6 +4735,13 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   the press on Update. Negative times precede the press. The three lists are
   terminal input (`type`), prompts (`send`) and agent listings (`look`). A command
   exceeding the wait limit keeps these timings even without `--steps`.
+- `--cold` drops the next version's `cagentsd` from memory right before the press, so
+  that its start reads the file from the disk, as long after the download. Whether it
+  has to otherwise depends on what else the computer has read since. It can't go back
+  to a version, whose helpers still use its file.
+  Nothing else is dropped. `cold` on the leg counts the file's pages in memory before
+  and after, and how they came back from the press on (`back`). The run fails if more
+  than one in a hundred stays, as they do while a process uses the file. It needs Linux.
 - With `--install` on Linux, both versions take `scripts/prove_update_github.py` for
   github.com. A published service from 0.2.20 on asks GitHub itself, whatever
   `CAGENTS_UPDATE_FEED` says, and the version it updates to asks once more whether it is
