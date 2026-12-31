@@ -1457,7 +1457,7 @@ rehearse() {
     incoming=incoming-$VERSION-$$-$RANDOM
     # An interrupt must also stop the host and remove a partial copy.
     trap 'stop_rehearsal "$incoming"' INT TERM
-    on_host "$incoming" <<'HOST' || fail "cannot prepare $BUILD_HOST for the rehearsal"
+    on_host "$incoming" <<'HOST' || fail "cannot prepare $BUILD_HOST for the rehearsal; ssh can't ask for a passphrase or whether to trust the host here, so \`ssh $BUILD_HOST true\` has to work without a question first"
 mkdir -p -- ~/.cache/cagents-release-rehearsal/"$2"
 HOST
     if ((${#files[@]})) && ! scp -q -- "${files[@]}" "$BUILD_HOST:.cache/cagents-release-rehearsal/$incoming/"; then

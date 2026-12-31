@@ -719,7 +719,8 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
 
    It takes about 5 minutes, plus the published release's download the
    first time. The command has two hours in all, including the initial checks
-   and downloads. The build host enforces the remaining time even if SSH drops.
+   and downloads. SSH can't ask questions during it, so the host must be trusted
+   and the key unlocked (`ssh-add`) beforehand. The build host enforces the remaining time even if SSH drops.
    On timeout or interruption the proof gets up to two minutes to shut down.
    An interrupted proof cannot authorize publishing. The harness defaults to
    the cut commit. A draft can select a later harness when testing
