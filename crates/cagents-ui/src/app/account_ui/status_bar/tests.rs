@@ -704,19 +704,14 @@ fn the_popup_lists_accounts_that_take_no_work_last() {
     );
 }
 
-/// Of two rows with one login, the one the chat in front runs on still takes
-/// its work; cagents starts nothing on the other.
+/// Of two rows with one login, the one that takes work keeps its place: where
+/// the chat in front runs, or where new chats start, whoever chose that.
 #[test]
 fn an_account_in_use_keeps_its_place_though_it_shares_its_login() {
     let mut app = app();
     let shared = weekly_account(&mut app, Provider::Codex, 1, 0.4, 0.2);
     let fine = weekly_account(&mut app, Provider::Codex, 2, 0.4, 0.2);
-    let login = account::Identity {
-        email: Some(format!("{}@example.com", uuid::Uuid::from_u128(1))),
-        organization: None,
-        plan: None,
-        disputed_by: None,
-    };
+    let system = Account::system(Provider::Codex).id();
     let snapshot = app
         .account_ui
         .account(&shared)
@@ -724,27 +719,64 @@ fn an_account_in_use_keeps_its_place_though_it_shares_its_login() {
         .usage()
         .snapshot
         .clone();
-    for id in [&shared, &Account::system(Provider::Codex).id()] {
+    for id in [&shared, &system] {
         let usage = app.account_ui.account_mut(id).unwrap().usage_for_test();
         usage.present = true;
-        usage.identity = Some(login.clone());
+        usage.identity = Some(account::Identity {
+            email: Some(format!("{}@example.com", uuid::Uuid::from_u128(1))),
+            organization: None,
+            plan: None,
+            disputed_by: None,
+        });
         usage.snapshot = snapshot.clone();
     }
+    // Which rows keep their place, and whether each row down the list says
+    // that it shares its login.
+    let list = |app: &Cagents, current: Option<&AccountId>| {
+        let works = [&system, &shared]
+            .map(|id| app.works_on_shared_login(app.account_ui.account(id).unwrap(), current));
+        let name = format!(
+            "{}, ",
+            app.account_ui
+                .short_name(app.account_ui.account(&fine).unwrap())
+        );
+        let rows: Vec<bool> = controls(app.account_popover_content(), 420.0)
+            .iter()
+            .filter(|label| label.contains(", Same login") || label.starts_with(&name))
+            .map(|label| label.contains("Same login"))
+            .collect();
+        (works, rows)
+    };
+    // Left to cagents, new chats start on the system account.
+    assert_eq!(list(&app, None), ([true, false], vec![true, false, true]));
+
+    let chosen = app.account_ui.account(&fine).unwrap().account.clone();
+    app.account_ui.set_default_fixture(&chosen);
+    assert_eq!(list(&app, None), ([false, false], vec![false, true, true]));
+
+    let chosen = app.account_ui.account(&shared).unwrap().account.clone();
+    app.account_ui.set_default_fixture(&chosen);
+    assert_eq!(list(&app, None), ([false, true], vec![true, false, true]));
+
+    // The chat goes on, though new ones start elsewhere.
+    let chosen = app.account_ui.account(&fine).unwrap().account.clone();
+    app.account_ui.set_default_fixture(&chosen);
     chat_on(&mut app, &shared);
-    let fine = format!(
-        "{}, ",
-        app.account_ui
-            .short_name(app.account_ui.account(&fine).unwrap())
+    assert_eq!(
+        list(&app, Some(&shared)),
+        ([false, true], vec![true, false, true])
     );
-    let labels = controls(app.account_popover_content(), 420.0);
-    let rows: Vec<_> = labels
-        .iter()
-        .filter(|label| label.contains(", Same login") || label.starts_with(&fine))
-        .collect();
-    assert_eq!(rows.len(), 3, "{labels:?}");
-    assert!(rows[0].contains("Same login, this chat"), "{labels:?}");
-    assert!(rows[1].starts_with(&fine), "{labels:?}");
-    assert!(!rows[2].contains("this chat"), "{labels:?}");
+
+    // One that is signed out takes no work, whoever is on it.
+    app.account_ui
+        .account_mut(&shared)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW));
+    assert_eq!(
+        list(&app, Some(&shared)),
+        ([false, false], vec![false, true, true])
+    );
 }
 
 /// "Running low" and the status bar go by the week of the main models only
