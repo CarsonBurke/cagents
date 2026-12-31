@@ -8,8 +8,12 @@ use std::{
 };
 
 use cosmic::widget::markdown::{self, Bullet, Item, Run, Text};
+use pulldown_cmark::{Event, Options, Parser};
 
-use crate::math::{self, Delimiters, Formula};
+use crate::{
+    markdown_source,
+    math::{self, Delimiters, Formula},
+};
 
 /// A formula in a paragraph, and what it was written in.
 #[derive(Debug, Clone)]
@@ -63,6 +67,50 @@ fn display(text: &Text) -> Option<Arc<Written>> {
 /// centered block.
 pub fn is_display(text: &Text) -> bool {
     display(text).is_some()
+}
+
+/// `document` with its math as the parser is to be given it, which reads it
+/// with `options`.
+///
+/// The parser takes any two dollar signs for math and keeps what is between
+/// them from being read as Markdown, so the first of two that are prices or
+/// shell variables is escaped: "$5 to **$10**" keeps its bold text, and
+/// "$5 for $x$" its formula.
+pub(super) fn readable(document: &str, options: Options) -> Cow<'_, str> {
+    /// An escaped sign frees the one it was paired with to pair with the
+    /// next, which leaves about half as many each time.
+    const PASSES: usize = 16;
+
+    let mut text = markdown_source::rewrite_math(document);
+    for _ in 0..PASSES {
+        if !text.contains('$') {
+            break;
+        }
+        let signs: Vec<usize> = Parser::new_ext(&text, options | Options::ENABLE_MATH)
+            .into_offset_iter()
+            .filter_map(|(event, range)| {
+                let Event::InlineMath(tex) = event else {
+                    return None;
+                };
+                let (delimiters, tex) = Delimiters::of(&tex, false);
+                let next = text[range.end..].chars().next();
+                (!delimiters.hold_math(tex, next)).then_some(range.start)
+            })
+            .collect();
+        if signs.is_empty() {
+            break;
+        }
+        let mut escaped = String::with_capacity(text.len() + signs.len());
+        let mut copied = 0;
+        for sign in signs {
+            escaped.push_str(&text[copied..sign]);
+            escaped.push('\\');
+            copied = sign;
+        }
+        escaped.push_str(&text[copied..]);
+        text = Cow::Owned(escaped);
+    }
+    text
 }
 
 /// The run that shows some math the parser read.

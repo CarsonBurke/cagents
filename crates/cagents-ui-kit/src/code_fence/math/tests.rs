@@ -121,6 +121,43 @@ fn prices_shell_variables_and_code_stay_as_written() {
     );
 }
 
+/// The parser pairs the dollar signs of two prices as math, which hid the
+/// Markdown and the formulas between them.
+#[test]
+fn text_between_prices_is_still_markdown() {
+    for (source, expected) in [
+        (
+            "It costs $5 to $10, with `$HOME` and $PATH:$HOME as written.",
+            "It costs $5 to $10, with {$HOME} and $PATH:$HOME as written.",
+        ),
+        ("From $5 to **$10** now.", "From $5 to $10 now."),
+        (
+            "It costs $5 for $x$ of them.",
+            "It costs $5 for [$x$] of them.",
+        ),
+        ("$1-$2-$3-$4-$5-$6-$7-$8 `c`", "$1-$2-$3-$4-$5-$6-$7-$8 {c}"),
+        (
+            "Already \\$5 or $6, and $y$.",
+            "Already $5 or $6, and [$y$].",
+        ),
+    ] {
+        assert_eq!(parsed(source), [expected]);
+        assert_eq!(shown(&parse_with_lines(source).0), [expected]);
+    }
+    let Item::Paragraph(text) = &parse("From $5 to **$10** now.")[0] else {
+        panic!("expected a paragraph");
+    };
+    let strong: String = text
+        .runs()
+        .filter(|run| run.strong)
+        .map(|run| run.text)
+        .collect();
+    assert_eq!(strong, "$10");
+    // Every line is still counted where it was written.
+    let (_, lines) = parse_with_lines("$5 or `$6`\n\n$$\na\n$$\n\n$1 to $2");
+    assert_eq!(lines.as_ref(), [1..=1, 3..=5, 7..=7]);
+}
+
 #[test]
 fn a_formula_that_cannot_be_drawn_shows_its_tex_and_no_other_is_affected() {
     assert_eq!(

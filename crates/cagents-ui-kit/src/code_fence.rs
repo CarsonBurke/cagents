@@ -505,7 +505,7 @@ const MAX_NESTING: usize = 32;
 /// Parses Markdown for this viewer, which supplies its own code highlighting
 /// and draws its [`math`].
 pub fn parse(source: &str) -> Arc<[markdown::Item]> {
-    let read = crate::markdown_source::rewrite_math(source);
+    let read = math::readable(source, markdown::OPTIONS);
     if nests_too_deep(&read, markdown::OPTIONS) {
         return Arc::from([as_typed(source)]);
     }
@@ -546,9 +546,10 @@ fn nests_too_deep(source: &str, options: pulldown_cmark::Options) -> bool {
 pub fn parse_with_lines(
     source: &str,
 ) -> (Arc<[markdown::Item]>, Arc<[std::ops::RangeInclusive<u32>]>) {
-    use crate::markdown_source::{CRLF, LINE, rewrite_math};
+    use crate::markdown_source::{CRLF, LINE};
 
-    let read = rewrite_math(source);
+    let options = markdown::OPTIONS | markdown::FRONT_MATTER;
+    let read = math::readable(source, options);
     let mut line_starts = vec![0usize];
     line_starts.extend(
         read.match_indices(['\n', LINE, CRLF])
@@ -558,7 +559,7 @@ pub fn parse_with_lines(
         let one_based = line_starts.partition_point(|&start| start <= offset);
         u32::try_from(one_based.max(1)).unwrap_or(u32::MAX)
     };
-    if nests_too_deep(&read, markdown::OPTIONS | markdown::FRONT_MATTER) {
+    if nests_too_deep(&read, options) {
         return (
             Arc::from([as_typed(source)]),
             Arc::from([1..=line_of(read.len().saturating_sub(1))]),
