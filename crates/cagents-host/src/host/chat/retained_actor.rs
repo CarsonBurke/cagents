@@ -2473,7 +2473,8 @@ pub(in crate::host) fn finish_retired_cleanup(
 /// left, and refused until then.
 ///
 /// Returns false, changing nothing, unless `source` names this daemon's
-/// attachment, its actor is retained and its provider has exited. A provider
+/// attachment, or the one before an update that it was adopted from, its actor
+/// is retained and its provider has exited. A provider
 /// that is still running is never ended here. An exit the provider did not
 /// choose, such as a kill, leaves a failure that keeps the actor owning work
 /// until someone answers it; resuming is that answer.
@@ -2504,7 +2505,6 @@ fn finish_exited_attachment(
             return Ok(false);
         };
         if !chat::runtime::supports_retained_json_lines(source.launch.provider)
-            || source.proof.as_ref() != Some(state.proof())
             || record.handle().actor_identity().is_none()
             || !(record.handle().is_completed() || record.handle().lost_helper())
             || record.handle().is_close_only()
@@ -2513,6 +2513,15 @@ fn finish_exited_attachment(
             return Ok(false);
         }
         if !recognizes_cleanup_source(&state, record, source) {
+            if source.proof.as_ref() != Some(state.proof()) {
+                return Ok(false);
+            }
+            tracing::warn!(
+                name: "chat_attach_cleanup_unrecognized",
+                chat = %source.id,
+                provider = ?source.launch.provider,
+                "an ended chat was asked for with a descriptor its helper was not given"
+            );
             return Err(
                 "The retained actor does not recognize this exact cleanup descriptor".into(),
             );
