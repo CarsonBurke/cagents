@@ -5782,6 +5782,7 @@ pub(super) mod tests {
         for recovery in [
             chat::Recovery::Blocked,
             chat::Recovery::Fresh,
+            chat::Recovery::RecheckOwner,
             chat::Recovery::AfterRestart,
             chat::Recovery::Capacity,
             chat::Recovery::Account(None),

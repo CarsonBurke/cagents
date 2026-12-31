@@ -51,10 +51,36 @@ pub(super) struct Ahead {
 }
 
 /// A turn that was given access beyond its mode, which it keeps until it ends.
-#[derive(PartialEq)]
 pub(super) struct Given {
     thread: String,
     turn: String,
+    child: ChildTurn,
+}
+
+/// Only the display needs to remember a failed lookup. It gives no authority
+/// to subscribe to the thread, stop its turn or answer its requests.
+#[derive(PartialEq)]
+enum ChildTurn {
+    /// The child's own parser follows its turn.
+    Following,
+    /// No complete listing has said whether the child is still there.
+    Listing,
+    /// The child could still be running even after the listing ends.
+    Unconfirmed,
+    /// The server reported the end before a parser could follow the turn.
+    Ended,
+}
+
+impl ChildTurn {
+    fn reported(status: &Value) -> Option<Self> {
+        match super::agent_status(status) {
+            Some(chat::ToolStatus::Running) => Some(Self::Unconfirmed),
+            Some(
+                chat::ToolStatus::Succeeded | chat::ToolStatus::Stopped | chat::ToolStatus::Failed,
+            ) => Some(Self::Ended),
+            _ => None,
+        }
+    }
 }
 
 impl Given {
@@ -63,6 +89,7 @@ impl Given {
         Some(Self {
             thread: asked["threadId"].as_str()?.to_owned(),
             turn: asked["turnId"].as_str()?.to_owned(),
+            child: ChildTurn::Following,
         })
     }
 }
@@ -104,25 +131,129 @@ impl Codex {
         self.given = turns.filter_map(Given::turn_of).collect();
     }
 
+    /// A child can be found in history and even fail its read before the
+    /// listing names it. Only a complete listing can establish its absence.
+    pub(super) fn await_given_children(&mut self) {
+        for given in &mut self.given {
+            if given.child == ChildTurn::Following && self.thread.as_ref() != Some(&given.thread) {
+                given.child = ChildTurn::Listing;
+            }
+        }
+    }
+
+    /// A later page cannot fill a gap in an earlier one. Neither can the
+    /// listing overrule an active child or a turn we follow already.
+    pub(super) fn finish_child_listing(&mut self, complete: bool) {
+        for given in &mut self.given {
+            if given.child == ChildTurn::Listing {
+                given.child = if complete {
+                    ChildTurn::Following
+                } else {
+                    ChildTurn::Unconfirmed
+                };
+            }
+        }
+    }
+
+    /// A failed read cannot rule out the turn the child was given access in.
+    pub(super) fn child_reported_running(&mut self, id: &str) {
+        for given in &mut self.given {
+            if given.thread == id && given.child != ChildTurn::Ended {
+                given.child = ChildTurn::Unconfirmed;
+            }
+        }
+    }
+
+    /// The read predates buffered activity, so defer to the parser once it
+    /// has applied both. An active thread without a turn ID may still be
+    /// running the one with access.
+    pub(super) fn child_access_read(&mut self, id: &str, status: &Value) {
+        if ChildTurn::reported(status) == Some(ChildTurn::Ended) {
+            for given in &mut self.given {
+                if given.thread == id && given.child != ChildTurn::Ended {
+                    given.child = ChildTurn::Following;
+                }
+            }
+        }
+    }
+
+    /// Live reports can arrive before the child's listing or read. Only a
+    /// named turn has its own parser to order them. Leave removal to
+    /// `follow_ahead`, which compares modes and publishes the change.
+    pub(super) fn observe_given_child(&mut self, id: &str, method: &str, params: &Value) {
+        if self.given.is_empty() {
+            return;
+        }
+        if let Some(active_turn) = self.children.get(id).and_then(|child| child.turn()) {
+            for given in self
+                .given
+                .iter_mut()
+                .filter(|given| given.thread == id && given.child != ChildTurn::Ended)
+            {
+                given.child = if active_turn == given.turn {
+                    ChildTurn::Following
+                } else {
+                    ChildTurn::Ended
+                };
+            }
+            return;
+        }
+        let turn = params["turn"]["id"]
+            .as_str()
+            .filter(|turn| !turn.is_empty());
+        for given in self
+            .given
+            .iter_mut()
+            .filter(|given| given.thread == id && given.child != ChildTurn::Ended)
+        {
+            let observation = match method {
+                "thread/closed" | "thread/deleted" => Some(ChildTurn::Ended),
+                "turn/completed" if turn == Some(given.turn.as_str()) => Some(ChildTurn::Ended),
+                "turn/started" if turn == Some(given.turn.as_str()) => Some(ChildTurn::Unconfirmed),
+                "turn/started" if turn.is_some() => Some(ChildTurn::Ended),
+                "thread/started" => ChildTurn::reported(&params["thread"]["status"]),
+                "thread/status/changed" => ChildTurn::reported(&params["status"]),
+                _ => None,
+            };
+            if let Some(observation) = observation {
+                given.child = observation;
+            }
+        }
+    }
+
     /// Whether the turn of `given` can still run. One that a new connection has
     /// yet to be told of can.
-    fn still_runs(&self, given: &Given) -> bool {
+    fn still_runs(&self, given: &mut Given) -> bool {
         if self.thread.as_ref() == Some(&given.thread) {
             return self.turn_is_due() && self.turn().is_none_or(|turn| turn == given.turn);
         }
+        if given.child == ChildTurn::Ended || self.is_deleted_child(&given.thread) {
+            return false;
+        }
+        let unconfirmed = matches!(given.child, ChildTurn::Listing | ChildTurn::Unconfirmed);
         match self.children.get(&given.thread) {
             Some(child) => match child.turn() {
-                Some(turn) => turn == given.turn,
-                None => child.activity.is_busy() || self.child_resume_pending(&given.thread),
+                Some(turn) => {
+                    // Its parser now follows that exact turn.
+                    given.child = ChildTurn::Following;
+                    turn == given.turn
+                }
+                None => {
+                    unconfirmed
+                        || child.activity.is_busy()
+                        || self.child_resume_pending(&given.thread)
+                        || self
+                            .child_buffer
+                            .get(&given.thread)
+                            .is_some_and(|buffer| !buffer.frames.is_empty())
+                }
             },
             None => {
-                self.listed_unloaded
-                    .get(&given.thread)
-                    .is_some_and(|child| child.status == chat::ToolStatus::Running)
+                unconfirmed
                     || self
-                        .pending
-                        .values()
-                        .any(|pending| matches!(pending, Pending::ChildList { .. }))
+                        .listed_unloaded
+                        .get(&given.thread)
+                        .is_some_and(|child| child.status == chat::ToolStatus::Running)
             }
         }
     }
@@ -180,7 +311,7 @@ impl Codex {
         // Until the thread is there, nothing tells what runs.
         if self.attached {
             let mut given = std::mem::take(&mut self.given);
-            given.retain(|given| self.still_runs(given));
+            given.retain_mut(|given| self.still_runs(given));
             self.given = given;
         }
         self.follow_turn(step);
@@ -258,7 +389,10 @@ impl Codex {
                 continue;
             }
             if let Some(given) = given
-                && !self.given.contains(&given)
+                && !self
+                    .given
+                    .iter()
+                    .any(|known| known.thread == given.thread && known.turn == given.turn)
             {
                 self.given.push(given);
             }

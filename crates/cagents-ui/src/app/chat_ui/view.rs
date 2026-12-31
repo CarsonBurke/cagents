@@ -1,4 +1,5 @@
 use super::coordination::Coordinated;
+use super::hover::Room;
 use super::make_default::DefaultFooter;
 use super::*;
 use crate::chat::quotation::Quoted;
@@ -12,7 +13,7 @@ mod find_list;
 pub(super) use find_list::height as find_list_height;
 mod model_picker;
 mod new_chat_row;
-mod request_plan;
+mod plan;
 mod request_view;
 mod runtime_view;
 mod schedule;
@@ -27,7 +28,6 @@ pub(super) use model_picker::{
     MODEL_LIST, advertised_default, default_display_parts, model_choice_label,
 };
 pub(in crate::app) use model_picker::{ModelCatalogs, resolve_model_label};
-use request_plan::*;
 pub(super) use request_view::highlighted_answer;
 #[cfg(test)]
 pub(super) use request_view::{RequestCard, RequestSurface};
@@ -1028,8 +1028,8 @@ enum Rhythm {
         seam: logical_prose::Seam,
         answer: bool,
     },
-    /// What sets itself apart: the message that opens an exchange, or a part
-    /// of the transcript of its own, such as a failure or the closing line.
+    /// What sets itself apart: a message of the reader's, or a part of the
+    /// transcript of its own, such as a failure or the closing line.
     Opening,
 }
 
@@ -1513,7 +1513,8 @@ pub(super) fn message_actions<'a>(
 
 /// Where the actions of the reader's own message go: before its bubble, or in
 /// a narrow pane over the blank middle of the "Show more" line of one that
-/// `folds`, and above any other. A step may follow the bubble closely.
+/// `folds`, and above any other. A step may follow the bubble closely, so with
+/// no room above it in view, they take no more than the blank between the two.
 fn prompt_actions(folds: bool) -> super::hover::Place {
     use super::hover::{Otherwise, Place};
     Place::Before {
@@ -1526,37 +1527,29 @@ fn prompt_actions(folds: bool) -> super::hover::Place {
         },
     }
 }
-// Above a message that opens an exchange, the pill stays off what precedes it.
+// Above a message of the reader's, the pill stays off what precedes it.
 const _: () = assert!(MESSAGE_ACTION_REACH <= step::GAP_L);
+/// What the line box of a transcript row leaves blank above its letters.
+const LEADING_BLANK: f32 = 4.0;
+// Over its lower edge, the pill stays off the words on either side of it.
+const _: () =
+    assert!(MESSAGE_ACTION_REACH - MESSAGE_ACTION_GAP - step::GAP_S <= step::GAP_M + LEADING_BLANK);
 
 /// What the chevron at the end of a row takes, with the space around it.
 const ROW_CHEVRON_ROOM: f32 = 2.0 * step::GAP_S + design::COMPACT_ICON_SIZE as f32;
 
 /// [`message_actions`] for a row of the timeline, which has no room beneath
-/// it: at the end of its first line. The words of a row end before them, and
-/// those of one that `discloses` show in full once it is open, so there they
-/// stand before its chevron, which stays put.
+/// it: at the end of its words, in the `room` its heading has for them. The
+/// words fade before them, and its time and chevron stay put.
 fn row_actions<'a>(
     row: Element<'a, Message>,
     actions: Element<'a, Message>,
-    discloses: bool,
+    room: std::rc::Rc<Room>,
     pinned: bool,
 ) -> Element<'a, Message> {
-    let actions = widget::container(action_pill(actions));
-    if !discloses {
-        let actions = actions.padding(iced::Padding::from([2.0, step::GAP_S]).left(step::GAP_XS));
-        return super::hover::over_end(row, actions, pinned);
-    }
-    super::hover::over_pinned(
-        row,
-        actions
-            .padding(iced::Padding::from([2.0, ROW_CHEVRON_ROOM]).left(0.0))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::End)
-            .align_y(Alignment::Start),
-        pinned,
-    )
+    let actions = widget::container(action_pill(actions))
+        .padding(iced::Padding::from([2.0, 0.0]).left(step::GAP_XS));
+    super::hover::over_room(row, actions, room, pinned)
 }
 
 fn action_pill(actions: Element<'_, Message>) -> widget::Container<'_, Message, cosmic::Theme> {
@@ -1579,14 +1572,6 @@ fn action_pill(actions: Element<'_, Message>) -> widget::Container<'_, Message, 
             }
         }))
 }
-
-/// How tall the pinned plan is allowed to grow.
-///
-/// The plan sits above the transcript, so it stays a reference a reader
-/// glances at rather than becoming the pane: past this height it scrolls, and
-/// a twenty-step plan therefore costs the conversation no more room than a
-/// three-step one.
-const PLAN_CEILING: f32 = 176.0;
 
 /// Waiting prompts stay within reach without taking over the conversation.
 const QUEUE_CEILING: f32 = 180.0;
@@ -3077,14 +3062,9 @@ fn turn_state_row<'a>(
     elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let ink = if glyph == TurnStateGlyph::Icon(Icon::Error) {
-        design::destructive_text
-    } else {
-        design::timeline_text
-    };
     let text_cell = |text: String| -> Element<'a, Message> {
         design::transcript(text.replace(['\n', '\r'], " "))
-            .class(cosmic::theme::Text::Custom(ink))
+            .class(cosmic::theme::Text::Custom(design::timeline_text))
             .wrapping(iced::widget::text::Wrapping::None)
             .into()
     };
@@ -3156,11 +3136,12 @@ enum RowCurrent {
     /// it types in the draft: the row the arrow keys are on is filled.
     Highlighted(bool),
     /// A row of the `+` menu, which the keyboard moves through: filled
-    /// where the keyboard or the pointer is, as every menu's row is. While
-    /// the keyboard is in the menu's search instead, `enter` is the row the
-    /// arrows marked for Enter to take: it is filled as the command palette's
-    /// is, and shows the key.
-    Menu { enter: bool },
+    /// where the keyboard or the pointer is, as every menu's row is.
+    Menu,
+    /// A row of the `+` menu while the keyboard is in its search: the one the
+    /// arrows or the pointer marked for Enter to take is filled as the
+    /// command palette's is, and shows the key.
+    Searched { enter: bool },
 }
 
 /// A one-line row of a composer list: optional leading icon, a name, what it
@@ -3224,7 +3205,7 @@ fn menu_row_with_edges<'a>(
                 .into(),
         );
     }
-    if let RowCurrent::Menu { enter: true } = current {
+    if let RowCurrent::Searched { enter: true } = current {
         trail_cells.push(crate::interaction::key_caps(
             &crate::interaction::KeyChord::new("Enter"),
         ));
@@ -3241,13 +3222,10 @@ fn menu_row_with_edges<'a>(
     };
     widget::button::custom(content)
         .class(match current {
-            // The control surface rings keyboard focus, so a row Tab reached
-            // does not read as the highlighted one.
-            RowCurrent::Highlighted(highlighted) => {
-                crate::ui_controls::control_style(highlighted, None)
+            RowCurrent::Highlighted(current) | RowCurrent::Searched { enter: current } => {
+                crate::sidebar::navigation_row_style(current)
             }
-            RowCurrent::Menu { enter: true } => crate::sidebar::highlighted_row_style(true),
-            RowCurrent::Menu { enter: false } => crate::sidebar::menu_row_style(),
+            RowCurrent::Menu => crate::sidebar::menu_row_style(),
         })
         .padding(iced::Padding::from([0.0, design::list::INSET]))
         .height(Length::Fixed(COMPLETION_ROW))
@@ -4569,13 +4547,8 @@ fn reasoning_elapsed(
 /// The providers a draft offers, in the order its picker lists them after
 /// its own.
 /// A provider without native chat is never offered.
-pub(super) const MODEL_FAMILIES: [Provider; 5] = [
-    Provider::Codex,
-    Provider::Claude,
-    Provider::Antigravity,
-    Provider::Muse,
-    Provider::Omp,
-];
+pub(super) const MODEL_FAMILIES: [Provider; Provider::MODEL_FAMILY_ORDER.len()] =
+    Provider::MODEL_FAMILY_ORDER;
 
 /// One provider's models, as a draft's picker offers them.
 struct Offer<'a> {
@@ -4588,13 +4561,7 @@ struct Offer<'a> {
 
 /// What a provider is called where its models are listed.
 pub(super) fn family_label(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Codex => "Codex",
-        Provider::Claude => "Claude",
-        Provider::Omp => "Other models",
-        Provider::Antigravity => "Antigravity",
-        Provider::Muse => "Muse",
-    }
+    provider.family_label()
 }
 
 /// Where a conversation runs, as its footer names it.
@@ -5642,6 +5609,9 @@ mod live_preview_tests;
 
 #[cfg(test)]
 mod worked_fold_tests;
+
+#[cfg(test)]
+mod message_actions_tests;
 
 #[cfg(test)]
 mod user_bubble_tests;

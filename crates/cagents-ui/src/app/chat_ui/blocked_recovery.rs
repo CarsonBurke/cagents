@@ -40,21 +40,21 @@ pub(super) fn unproven_headline(provider: Provider, unsent: bool) -> String {
         provider.label()
     )
 }
-/// The way on from there: `again`, the control that asks once more, when the
-/// agent has ended on `computer`, or else what the new chat that is offered
-/// gives up.
-pub(super) fn unproven_guidance(again: &str, fresh: bool, computer: &str) -> String {
-    let place = if computer == crate::app::device_refusals::THIS_COMPUTER {
-        String::new()
-    } else {
-        format!(" on {computer}")
-    };
+/// Only name the control that checks again when another check can help in
+/// this boot. A chat on a different computer needs that computer restarted.
+pub(super) fn unproven_guidance(again: Option<&str>, fresh: bool, computer: &str) -> String {
     let fresh = if fresh {
         ", or start a new chat, which won't know this conversation"
     } else {
         ""
     };
-    format!("{again} once it has ended{place}{fresh}.")
+    match again {
+        None => format!("Restart {computer} to continue this chat{fresh}."),
+        Some(again) if computer == crate::app::device_refusals::THIS_COMPUTER => {
+            format!("{again} once it has ended{fresh}.")
+        }
+        Some(again) => format!("{again} once it has ended on {computer}{fresh}."),
+    }
 }
 
 /// Where a pane's new draft is recorded: the window's registry, which is
@@ -144,6 +144,9 @@ pub(in crate::app) enum Reopen {
     /// The daemon wouldn't let this window join the chat, which may well run
     /// there. Asking again only joins it, so no second agent starts.
     NotAttached,
+    /// The daemon can check again when the process has ended. Daemons
+    /// before protocol 334 also say this when only a new boot can help.
+    RecheckOwner,
     /// A new boot proves the conversation's earlier process gone, and this
     /// card's own restore then prepares it again.
     AfterRestart,
@@ -175,6 +178,7 @@ impl Reopen {
     pub(in crate::app) fn of(recovery: chat::Recovery) -> Option<Self> {
         match recovery {
             chat::Recovery::Blocked => Some(Self::Unproven),
+            chat::Recovery::RecheckOwner => Some(Self::RecheckOwner),
             chat::Recovery::AfterRestart => Some(Self::AfterRestart),
             chat::Recovery::UpdateRecovery => Some(Self::UpdateRecovery),
             chat::Recovery::UpdateStopped => Some(Self::UpdateStopped),
@@ -196,7 +200,9 @@ impl Reopen {
     pub(in crate::app) fn headline(self, provider: Provider) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Unproven | Self::NotAttached => HEADLINE,
-            Self::AfterRestart => return unproven_headline(provider, false).into(),
+            Self::RecheckOwner | Self::AfterRestart => {
+                return unproven_headline(provider, false).into();
+            }
             Self::UnnamedAgent => UNNAMED_AGENT_HEADLINE,
             Self::UpdateRecovery => UPDATE_HEADLINE,
             Self::UpdateStopped => STOPPED_HEADLINE,
@@ -211,6 +217,7 @@ impl Reopen {
         match self {
             Self::Unproven
             | Self::NotAttached
+            | Self::RecheckOwner
             | Self::AfterRestart
             | Self::UpdateStopped
             | Self::DaemonLost
@@ -243,7 +250,8 @@ impl Reopen {
             (Self::ProjectClosed(_), _) => PROJECT_CLOSED_GUIDANCE.to_owned(),
             (Self::Unproven, true) => FRESH_EXPLANATION.to_owned(),
             (Self::Unproven, false) => CLOSE_GUIDANCE.to_owned(),
-            (Self::AfterRestart, _) => unproven_guidance("Retry", fresh, computer),
+            (Self::RecheckOwner, _) => unproven_guidance(Some("Retry"), fresh, computer),
+            (Self::AfterRestart, _) => unproven_guidance(None, fresh, computer),
         }
     }
 
@@ -253,16 +261,26 @@ impl Reopen {
     pub(super) fn unsendable(self, fresh: bool) -> Unsendable {
         match (self, fresh) {
             // It comes back by itself once the update's restore finishes.
-            (Self::UpdateRecovery, _) | (Self::AfterRestart, false) => UNSENDABLE_UNTIL_RESTART,
+            (Self::UpdateRecovery, _) | (Self::RecheckOwner | Self::AfterRestart, false) => {
+                UNSENDABLE_UNTIL_RESTART
+            }
             (Self::UpdateStopped | Self::DaemonLost | Self::NotAttached, _) => {
                 UNSENDABLE_UNTIL_REOPENED
             }
             (Self::ProjectClosed(_), _) => UNSENDABLE_UNTIL_PROJECT_REOPENED,
-            (Self::Unproven | Self::AfterRestart, true) => UNSENDABLE_UNTIL_FRESH,
+            (Self::Unproven | Self::RecheckOwner | Self::AfterRestart, true) => {
+                UNSENDABLE_UNTIL_FRESH
+            }
             // Its pane shows no message box, only why it can't reopen and
             // Close; this names the case should a draft ever be drawn.
             (Self::Unproven, false) | (Self::UnnamedAgent, _) => UNSENDABLE,
         }
+    }
+
+    /// Both refusals leave the old conversation in its own pane. A fresh
+    /// chat opens beside it without closing an agent that may still run.
+    pub(super) fn agent_may_still_run(self) -> bool {
+        matches!(self, Self::RecheckOwner | Self::AfterRestart)
     }
 
     /// Whether doing nothing is the way back. No button is then emphasized
@@ -285,25 +303,34 @@ impl Reopen {
         )
     }
 
-    /// Whether the reader's Reopen conversation is the way back: a start of
-    /// the saved conversation, which the refused restore would not make.
-    pub(in crate::app) fn reopens(self) -> bool {
-        self.reopen_intent().is_some()
+    /// Whether the reader's Reopen conversation is the way back from this
+    /// window: a start of the saved conversation, which the refused restore
+    /// would not make. A restart of this computer ends this window, so
+    /// retrying after restart is only actionable for another computer.
+    pub(in crate::app) fn reopens_from(self, elsewhere: bool) -> bool {
+        match self {
+            Self::AfterRestart => elsewhere,
+            _ => self.reopen_intent().is_some(),
+        }
     }
 
     /// Whether a message reopens it, as nothing else stands in its way, or
-    /// may not by then: an agent that may still run can have ended.
-    pub(super) fn reopens_on_send(self) -> bool {
-        matches!(
-            self,
-            Self::UpdateStopped | Self::DaemonLost | Self::NotAttached | Self::AfterRestart
-        )
+    /// may not by then. A process can end, or another computer can restart
+    /// while this window stays open; this computer's own restart ends this
+    /// window.
+    pub(super) fn reopens_on_send_from(self, elsewhere: bool) -> bool {
+        match self {
+            Self::UpdateStopped | Self::DaemonLost | Self::NotAttached | Self::RecheckOwner => true,
+            Self::AfterRestart => elsewhere,
+            _ => false,
+        }
     }
 
     /// What the button that reopens it is called.
     pub(in crate::app) fn reopen_label(self) -> &'static str {
         match self {
             Self::ProjectClosed(_) => REOPEN_PROJECT_LABEL,
+            Self::AfterRestart => "Retry after restart",
             _ => REOPEN_LABEL,
         }
     }
@@ -312,7 +339,9 @@ impl Reopen {
         match self {
             Self::UpdateStopped => Some(chat::Intent::Start),
             Self::NotAttached => Some(chat::Intent::RestoreExisting),
-            Self::DaemonLost | Self::AfterRestart => Some(chat::Intent::RetryStart),
+            Self::DaemonLost | Self::RecheckOwner | Self::AfterRestart => {
+                Some(chat::Intent::RetryStart)
+            }
             Self::ProjectClosed(refused) => Some(refused),
             _ => None,
         }
@@ -460,7 +489,7 @@ impl Cagents {
                         Box::new(source.clone()),
                     )))
                     .into(),
-                crate::ui_controls::button::quiet("Copy details")
+                crate::ui_controls::icon_button(Icon::Copy, "Copy details")
                     .on_press(action(Action::CopyBlockedDetails(
                         card,
                         Box::new(source.clone()),
@@ -468,6 +497,7 @@ impl Cagents {
                     .into(),
             ])
             .spacing(space::S)
+            .align_y(Alignment::Center)
             .into(),
         ];
         if open && let Some(details) = self.blocked_details_text(card) {
@@ -825,7 +855,7 @@ impl Cagents {
                 );
             }
             details.push(
-                crate::ui_controls::button::quiet("Copy details")
+                crate::ui_controls::icon_button(Icon::Copy, "Copy details")
                     .on_press(action(Action::CopyBlockedDetails(
                         card,
                         Box::new(source.clone()),
@@ -839,12 +869,10 @@ impl Cagents {
                 .into(),
         );
         Some(
-            widget::container(
-                widget::container(widget::column::with_children(rows).spacing(space::L))
-                    .class(cosmic::theme::Container::Secondary)
-                    .max_width(520)
-                    .padding(space::XL),
-            )
+            widget::container(crate::app::notices::pane_card(
+                widget::column::with_children(rows).spacing(space::L),
+                crate::app::notices::FAILED_SURFACE_MAX_WIDTH,
+            ))
             .center(Length::Fill)
             .into(),
         )
@@ -1071,7 +1099,7 @@ impl Cagents {
             Some(CardRuntime::Chat(runtime)) => runtime.start_blocked,
             _ => self.blocked_failure(card).map(|blocked| blocked.reopen),
         };
-        refused == Some(Reopen::AfterRestart)
+        refused.is_some_and(Reopen::agent_may_still_run)
     }
 
     /// Opens a new chat beside an open agent's pane and moves the unsent
@@ -1397,8 +1425,9 @@ impl Cagents {
         self.resolve_notice(NoticeKey::ChatAttach(card));
         // No provider will say more of a message on its way back.
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
-            let returning = runtime.unanswered_take_backs();
-            runtime.restore_waiting(returning);
+            let returning =
+                runtime.unanswered_take_backs(&mut self.chat_ui.returned_queue_messages);
+            runtime.restore_waiting(returning, &mut self.chat_ui.returned_queue_messages);
         }
         // The text was written to a different conversation, so it is never
         // mistaken for a repeat of the new conversation's first message.

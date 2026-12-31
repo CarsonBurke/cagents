@@ -1188,6 +1188,10 @@ impl Cagents {
         if card.kind == CardKind::Automations {
             return self.automation_ui.title();
         }
+        // So is a pull request pane, for what it is on.
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card.id) {
+            return pane.tab_title();
+        }
         if let CardKind::Browser(session) = &card.kind {
             // An agent's page is named for its agent, as a delegated
             // agent's pane is, and any other for the site it shows.

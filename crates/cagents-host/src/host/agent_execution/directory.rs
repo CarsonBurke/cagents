@@ -44,6 +44,10 @@ pub(super) enum Wanted {
     Scope(Scope),
     /// Members of this channel, or of the caller's own when absent.
     Channel(Option<ChannelId>),
+    /// Every session a phone lists: those that run, and the chats whose agent
+    /// ended while a pane shows them. A message to one starts its agent again,
+    /// so it is listed as one whose idle agent was let go is.
+    Phone,
 }
 
 /// Sessions with the state a member view reports.
@@ -180,6 +184,11 @@ pub(super) fn context(
     standing: bool,
 ) -> Result<crate::agent_execution::directory::Context, String> {
     list(host, authority, Wanted::Scope(scope), false, standing).map(listing_context)
+}
+
+/// The sessions a phone lists; see [`Wanted::Phone`].
+pub(super) fn for_phone(host: &SharedHost, authority: &Authority) -> Result<Vec<Member>, String> {
+    list(host, authority, Wanted::Phone, false, false).map(|listing| listing.sessions)
 }
 
 fn listing_context(listing: Listing) -> crate::agent_execution::directory::Context {
@@ -338,7 +347,12 @@ pub(super) fn list(
     // as a caller outside cagents rather than failing the whole listing.
     let (caller_origin, caller) = caller(host, authority).unwrap_or((Origin::User, None));
     let now = super::now();
-    let mut live = hosted_sessions(host, members);
+    let phone = matches!(wanted, Wanted::Phone);
+    let mut live = hosted_sessions(host, members || phone);
+    if phone {
+        let presentation = host.chat_presentation();
+        live.retain(|entry| !entry.exited || presentation.resumes_ended(entry.id));
+    }
     use crate::agent_execution::directory::PanePlacement;
     let mut saved = HashMap::new();
     let mut placement = BTreeMap::new();
@@ -366,6 +380,15 @@ pub(super) fn list(
                     saved.insert(entry.id, launch);
                     live.push(entry);
                 }
+            }
+            if phone {
+                let mut unshown = HashSet::new();
+                for entry in live.iter().filter(|entry| entry.exited) {
+                    if registry.chat_placement(entry.id)?.panes.is_empty() {
+                        unshown.insert(entry.id);
+                    }
+                }
+                live.retain(|entry| !unshown.contains(&entry.id));
             }
             let lineages = registry.session_lineages(live.iter().map(|entry| entry.id))?;
             // Only the caller's lineage is followed: it is what an agent the
@@ -496,7 +519,7 @@ pub(super) fn list(
         }
         // Resolved against the caller's own entry below.
         Wanted::Channel(channel) => (Wanted::Channel(channel), None),
-        Wanted::Scope(Scope::All) => (Wanted::Scope(Scope::All), None),
+        Wanted::Phone | Wanted::Scope(Scope::All) => (Wanted::Scope(Scope::All), None),
         Wanted::Scope(Scope::Containing(directory)) => match place_cached(&directory).1 {
             Some(project) => (
                 Wanted::Scope(Scope::Project(project.clone())),
@@ -629,7 +652,8 @@ pub(super) fn list(
             .then(|| account_of(live.chat.as_ref(), live.provider))
             .flatten();
         let out = out_of_usage.get(&lineage(live.id));
-        let running = live.provider.filter(|_| !live.exited);
+        let exited = live.exited && !phone;
+        let running = live.provider.filter(|_| !exited);
         let finished_at = live.chat.as_ref().and_then(|chat| chat.finished_at());
         let mut limit = running.and_then(|provider| {
             stopping_limit(
@@ -677,6 +701,10 @@ pub(super) fn list(
                         |(calibration, provider)| {
                             calibration.estimate(
                                 provider,
+                                chat.active_model()
+                                    .1
+                                    .as_ref()
+                                    .map(|model| model.id.as_str()),
                                 account.as_ref(),
                                 activity,
                                 context_tokens,
@@ -696,7 +724,7 @@ pub(super) fn list(
         );
         let member = Member {
             session: entry,
-            exited: live.exited,
+            exited,
             limit,
             account,
             cache,

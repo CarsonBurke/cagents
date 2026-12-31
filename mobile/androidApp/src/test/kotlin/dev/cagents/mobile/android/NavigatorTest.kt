@@ -6,9 +6,11 @@ import androidx.navigation3.runtime.NavKey
 import dev.cagents.mobile.android.ui.ProjectsRoute
 import dev.cagents.mobile.android.ui.AttentionRoute
 import dev.cagents.mobile.android.ui.ChannelRoute
+import dev.cagents.mobile.android.ui.ComputerRoute
 import dev.cagents.mobile.android.ui.ConversationRoute
 import dev.cagents.mobile.android.ui.Destination
 import dev.cagents.mobile.android.ui.HistoryRoute
+import dev.cagents.mobile.android.ui.LicensesRoute
 import dev.cagents.mobile.android.ui.Navigator
 import dev.cagents.mobile.android.ui.PairingRoute
 import dev.cagents.mobile.android.ui.ReturnFocus
@@ -26,6 +28,38 @@ class NavigatorTest {
         mutableStateOf(start),
         Destination.entries.associateWith { NavBackStack<NavKey>(it.root) },
     )
+
+    @Test
+    fun licensesAreLocalAndBackRetracesTheListBeforePairing() {
+        val nav = navigator(Destination.Settings)
+        nav.push(LicensesRoute())
+        nav.push(LicensesRoute("KaTeX fonts"))
+        nav.keepTo(emptySet())
+        assertEquals(LicensesRoute("KaTeX fonts"), nav.top)
+        assertTrue(nav.escape(ReturnFocus(), setUp = false))
+        assertEquals(LicensesRoute(), nav.top)
+        nav.back()
+        assertEquals(SettingsRoute, nav.top)
+        assertFalse(nav.escape(ReturnFocus(), setUp = false))
+    }
+
+    @Test
+    fun onlyAnExplicitConnectionJumpReplacesTheLicenseReaderInSettings() {
+        for (target in listOf(ComputerRoute(DESK), PairingRoute(offer = 7))) {
+            val nav = navigator(Destination.Settings)
+            nav.push(LicensesRoute())
+            nav.push(LicensesRoute("RaTeX"))
+            nav.select(Destination.Projects)
+            nav.select(Destination.Settings)
+            assertEquals(LicensesRoute("RaTeX"), nav.top)
+            nav.select(Destination.Projects)
+            nav.show(Destination.Settings)
+            nav.push(target)
+            assertEquals(target, nav.top)
+            nav.back()
+            assertEquals(SettingsRoute, nav.top)
+        }
+    }
 
     @Test
     fun backLeavesAConversationThenReturnsToAgentsFromAnotherDestination() {

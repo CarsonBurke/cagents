@@ -1368,7 +1368,10 @@ pub(super) fn resume_retained(
         Ok(prepared) => prepared,
         Err(mut failure) => {
             // Its reason says what may still run, and what to do.
-            if failure.recovery == crate::chat::Recovery::AfterRestart {
+            if matches!(
+                failure.recovery,
+                crate::chat::Recovery::RecheckOwner | crate::chat::Recovery::AfterRestart
+            ) {
                 return Err(failure);
             }
             // "Yet" only where a later attempt can succeed.

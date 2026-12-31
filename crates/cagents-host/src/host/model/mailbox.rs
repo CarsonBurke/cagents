@@ -1557,6 +1557,13 @@ impl Registry {
 
     /// Atomically claims all eligible `ids` for `session` and returns them
     /// in the order given. A reply held for a waiting asker stays pending.
+    ///
+    /// Runs under WAL `PRAGMA synchronous=NORMAL`: `PreDispatch` is strictly
+    /// transient before [`Self::mark_claim_dispatched`] (which commits `FULL`
+    /// and syncs both commits together). A process crash keeps `PreDispatch`
+    /// in the page cache for recovery back to `'pending'`, and a power loss
+    /// before dispatch leaves the message `'pending'` (or recovers
+    /// `PreDispatch` to `'pending'`).
     pub(crate) fn deliver_messages(
         &mut self,
         ids: &[MessageId],
@@ -1567,28 +1574,26 @@ impl Registry {
         // A courier's identity followed by the hand-over's identity. Legacy
         // tokens were a single UUID, even for acknowledged deliveries.
         let token = ClaimToken::pre_dispatch(courier);
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
-        let mut settled = Vec::with_capacity(ids.len());
-        {
-            let mut update = prepare_delivery_claim(&tx).map_err(|error| error.to_string())?;
-            let session = session.to_string();
-            for id in ids {
-                if update
-                    .execute(rusqlite::named_params! {
-                        ":id": id.to_string(), ":session": session, ":now": now as i64,
-                        ":claim": token.as_bytes(),
-                    })
-                    .map_err(|error| error.to_string())?
-                    == 1
-                {
-                    settled.push(*id);
+        let settled = self.commit_without_sync(|tx| {
+            let mut settled = Vec::with_capacity(ids.len());
+            {
+                let mut update = prepare_delivery_claim(tx).map_err(|error| error.to_string())?;
+                let session = session.to_string();
+                for id in ids {
+                    if update
+                        .execute(rusqlite::named_params! {
+                            ":id": id.to_string(), ":session": session, ":now": now as i64,
+                            ":claim": token.as_bytes(),
+                        })
+                        .map_err(|error| error.to_string())?
+                        == 1
+                    {
+                        settled.push(*id);
+                    }
                 }
             }
-        }
-        tx.commit().map_err(|error| error.to_string())?;
+            Ok(settled)
+        })?;
         Ok(ConversationClaim {
             ids: settled,
             session,
@@ -1729,12 +1734,20 @@ impl Registry {
 
     /// Settles this hand-over alone. An inbox receipt or a newer hand-over
     /// may have superseded it while the conversation was answering.
+    ///
+    /// - [`ClaimOutcome::KeepDelivered`] only clears `delivery_claim = NULL`
+    ///   on rows already durably `'delivered'` by [`Self::mark_claim_dispatched`],
+    ///   so it commits under WAL `PRAGMA synchronous=NORMAL` (zero extra fsync).
+    /// - [`ClaimOutcome::ReturnPending`] flips a refused message back to
+    ///   `'pending'` and MUST stay `PRAGMA synchronous=FULL` so a refused
+    ///   message is never lost across power failure.
     pub(crate) fn settle_conversation_claim(
         &mut self,
         claim: &ConversationClaim,
         outcome: ClaimOutcome,
     ) -> Result<(), AcceptanceError> {
-        self.try_claim_op(|db| {
+        let relax_sync = matches!(outcome, ClaimOutcome::KeepDelivered);
+        self.try_claim_op_with_sync(relax_sync, |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut failed_row = None;
             {
@@ -2088,13 +2101,31 @@ impl Registry {
         &mut self,
         op: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> Result<T, AcceptanceError> {
+        self.try_claim_op_with_sync(false, op)
+    }
+
+    fn try_claim_op_with_sync<T>(
+        &mut self,
+        normal_sync: bool,
+        op: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, AcceptanceError> {
         let mut db =
             super::PragmaOverride::set(&mut self.db, "busy_timeout", 0).map_err(store_error)?;
-        let result = op(&mut db);
+        let (result, sync_restored) = if normal_sync {
+            let mut synced = super::PragmaOverride::set(&mut db, "synchronous", "NORMAL")
+                .map_err(store_error)?;
+            let result = op(&mut synced);
+            let sync_restored = synced.restore();
+            (result, sync_restored)
+        } else {
+            (op(&mut db), Ok(()))
+        };
         let restored = db.restore();
-        match (result, restored) {
-            (Ok(value), Ok(())) => Ok(value),
-            (Err(error), _) | (Ok(_), Err(error)) => Err(store_error(error)),
+        match (result, sync_restored, restored) {
+            (Ok(value), Ok(()), Ok(())) => Ok(value),
+            (Err(error), _, _) | (Ok(_), Err(error), _) | (Ok(_), Ok(()), Err(error)) => {
+                Err(store_error(error))
+            }
         }
     }
 
@@ -4531,5 +4562,82 @@ mod tests {
         registry
             .post_message(&message(Party::user(), party(b), 101))
             .unwrap();
+    }
+
+    #[test]
+    fn courier_claim_and_keep_delivered_relax_sync_while_dispatch_and_return_pending_stay_full() {
+        let (mut registry, _directory) = registry();
+        let recipient = Lineage(TerminalId::new());
+        let session = TerminalId::new();
+        let courier = uuid::Uuid::new_v4();
+        let first = message(Party::user(), party(recipient), 10);
+        let second = message(Party::user(), party(recipient), 20);
+        registry.post_message(&first).unwrap();
+        registry.post_message(&second).unwrap();
+
+        let sync_level = |registry: &Registry| -> i64 {
+            registry
+                .db
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(sync_level(&registry), 2, "registry rests at FULL");
+
+        // 1. PreDispatch claim uses NORMAL (0 extra fsync) and restores FULL.
+        let before = super::super::normal_sync_overrides();
+        let mut claim = registry
+            .deliver_messages(&[first.id], session, 11, courier)
+            .unwrap();
+        assert_eq!(claim.ids, [first.id]);
+        assert_eq!(super::super::normal_sync_overrides(), before + 1);
+        assert_eq!(sync_level(&registry), 2);
+
+        // 2. Dispatch promotion stays FULL (the single point-of-no-return fsync).
+        let before = super::super::normal_sync_overrides();
+        let dispatched = registry
+            .mark_claim_dispatched(&mut claim, DispatchTarget::Irrevocable)
+            .unwrap();
+        assert_eq!(dispatched, [first.id]);
+        assert_eq!(super::super::normal_sync_overrides(), before);
+        assert_eq!(sync_level(&registry), 2);
+
+        // 3. KeepDelivered settlement uses NORMAL (row is already durably delivered).
+        let before = super::super::normal_sync_overrides();
+        registry
+            .settle_conversation_claim(&claim, ClaimOutcome::KeepDelivered)
+            .unwrap();
+        assert_eq!(super::super::normal_sync_overrides(), before + 1);
+        assert_eq!(sync_level(&registry), 2);
+
+        // 4. ReturnPending settlement MUST stay FULL so a refused message returns
+        //    durably to the queue across power loss.
+        let mut refused = registry
+            .deliver_messages(&[second.id], session, 21, courier)
+            .unwrap();
+        registry
+            .mark_claim_dispatched(&mut refused, DispatchTarget::Irrevocable)
+            .unwrap();
+        let before = super::super::normal_sync_overrides();
+        registry
+            .settle_conversation_claim(&refused, ClaimOutcome::ReturnPending)
+            .unwrap();
+        assert_eq!(
+            super::super::normal_sync_overrides(),
+            before,
+            "ReturnPending must commit under FULL synchronous"
+        );
+        assert_eq!(sync_level(&registry), 2);
+        let pending = registry
+            .peek_messages(
+                Some(recipient),
+                &Inbox {
+                    all: false,
+                    replies_to: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, second.id);
+        assert_eq!(pending[0].state, State::Pending);
     }
 }

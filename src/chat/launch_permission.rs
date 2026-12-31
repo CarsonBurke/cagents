@@ -70,8 +70,10 @@ pub fn recipe_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Perm
                 PermissionPreview::ReadConfig
             }
         }
-        Provider::Muse => PermissionPreview::Known(super::acp_permission_mode(recipe, provider)),
-        Provider::Omp => PermissionPreview::Known(None),
+        provider if provider.is_acp() => {
+            PermissionPreview::Known(super::acp_permission_mode(recipe, provider))
+        }
+        _ => PermissionPreview::Known(None),
     }
 }
 

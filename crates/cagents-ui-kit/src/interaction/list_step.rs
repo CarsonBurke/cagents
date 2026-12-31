@@ -145,6 +145,7 @@ impl ListStep {
             ends,
             drawn: vec![None; rows.len()],
             rows,
+            next: 0,
             current,
             view: Views::default(),
             of_list: None,
@@ -190,6 +191,8 @@ struct AmongDrawn {
     step: ListStep,
     ends: Ends,
     rows: Vec<Id>,
+    /// The row after the last one found, which is met next.
+    next: usize,
     drawn: Vec<Option<Rectangle>>,
     current: Id,
     view: Views,
@@ -224,7 +227,9 @@ impl Operation<Id> for AmongDrawn {
         let Some(id) = id else {
             return;
         };
-        if let Some(row) = self.rows.iter().position(|row| row == id) {
+        let next = Some(self.next).filter(|next| self.rows.get(*next) == Some(id));
+        if let Some(row) = next.or_else(|| self.rows.iter().position(|row| row == id)) {
+            self.next = row + 1;
             self.drawn[row] = Some(bounds);
             if *id == self.current {
                 self.of_list = self.view.around;

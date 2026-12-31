@@ -70,7 +70,9 @@ impl Cagents {
             self.commands.pane.return_to(left);
             let users = self.read_command_users();
             let effect = match effect {
-                Some(crate::command_ui::Effect::Focus(_)) => Task::none(),
+                Some(
+                    crate::command_ui::Effect::Focus(_) | crate::command_ui::Effect::Return { .. },
+                ) => Task::none(),
                 effect => self.command_pane_effect(effect),
             };
             Task::batch([users, effect])

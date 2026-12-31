@@ -3683,3 +3683,74 @@ fn a_saved_pane_opens_whatever_its_title_and_width_say() {
         assert_eq!(card.width, CardWidth::Fraction(0.5));
     }
 }
+
+/// Whatever happens to a strip while it slides, the place it says it is going
+/// to rest at is where it stops, and another strip of the same panes put there
+/// shows the same.
+#[test]
+fn a_sliding_strip_knows_where_it_will_rest() {
+    type Change = fn(&mut Workspace, &[CardId]);
+    let changes: [(&str, Change); 8] = [
+        ("nothing", |_, _| {}),
+        ("another pane chosen", |workspace, ids| {
+            workspace.focus(ids[1]).unwrap();
+        }),
+        ("scrolled by hand", |workspace, _| {
+            workspace.native_scroll(130.0, 1_000.0);
+        }),
+        ("window narrowed", |workspace, _| {
+            workspace.resize_viewport(800.0);
+        }),
+        ("pane widened", |workspace, ids| {
+            workspace
+                .animate_card_width(ids[0], CardWidth::Fraction(0.9))
+                .unwrap();
+        }),
+        ("pane opened", |workspace, _| {
+            workspace
+                .add_card(card(CardWidth::Fraction(0.7)), 1, true)
+                .unwrap();
+        }),
+        ("last pane closed", |workspace, ids| {
+            workspace.request_close(ids[4]).unwrap();
+            workspace.commit_close(ids[4]).unwrap();
+        }),
+        ("first pane hidden", |workspace, ids| {
+            workspace.hide_card(ids[0]).unwrap();
+        }),
+    ];
+    for (name, change) in changes {
+        let mut workspace = workspace_with_widths(&[CardWidth::Fraction(0.7); 5], 1_000.0);
+        let ids: Vec<_> = workspace.order().collect();
+        workspace.focus(ids[4]).unwrap();
+        workspace.tick(Duration::from_millis(50));
+        assert!(workspace.camera().is_animating(), "{name}");
+        assert!(
+            workspace.camera().offset() < workspace.resting_offset(),
+            "{name}"
+        );
+
+        change(&mut workspace, &ids);
+        let resting = workspace.resting_offset();
+        let mut returned =
+            Workspace::with_cards(WorkspaceConfig::default(), workspace.cards().to_vec()).unwrap();
+        returned.resize_viewport(workspace.viewport_width());
+        for id in ids.iter().filter(|id| workspace.is_hidden(**id)) {
+            returned.hide_card(*id).unwrap();
+        }
+        returned.rest_at(resting);
+        assert!(!returned.is_animating(), "{name}");
+        assert_eq!(
+            returned.presentation_geometry(),
+            workspace.geometry(),
+            "{name}"
+        );
+
+        for _ in 0..240 {
+            workspace.tick(Duration::from_millis(16));
+        }
+        assert!(!workspace.is_animating(), "{name}");
+        assert_eq!(workspace.camera().offset(), resting, "{name}");
+        assert_eq!(returned.camera().offset(), resting, "{name}");
+    }
+}

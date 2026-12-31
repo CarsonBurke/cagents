@@ -2504,6 +2504,22 @@ pub fn refresh_routing_usage(
     serde_json::from_str(&outcome).map_err(|error| error.to_string())
 }
 
+/// Reads or changes whether a Codex account on the selected device has
+/// settings of its own. `Ok(None)` from a device that can't say.
+#[cfg(feature = "ui")]
+pub fn account_own_settings(
+    request: crate::terminal_ipc::named::AccountOwnSettings,
+) -> Result<Option<crate::account::home::OwnSettings>, String> {
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        reader_message,
+    )?;
+    client.account_own_settings(request).map_err(reader_message)
+}
+
 /// Checks `account` on the selected device. A daemon that predates saying
 /// whether a sign-in finished is told only that the login may have changed,
 /// and leaves a disagreement about whose login it is standing.
@@ -3142,6 +3158,17 @@ pub fn request_for_reader(operation: Operation) -> Result<Reply, String> {
         ready_client,
         reader_message,
     )
+}
+
+/// [`request_for_reader`] for a read whose answer the caller can give up.
+/// Cancellation closes just this connection, even during the handshake.
+#[cfg(feature = "ui")]
+pub fn request_for_reader_unless(
+    operation: Operation,
+    cancel: &crate::process::CancellationToken,
+) -> Result<Reply, String> {
+    let (mut client, _hang_up) = connect_unless(cancel, reader_message)?;
+    client.device_operation(operation).map_err(reader_message)
 }
 
 /// Reads from the selected device using one deadline for connection,

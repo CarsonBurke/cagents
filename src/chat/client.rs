@@ -332,6 +332,7 @@ fn start_failure(error: ipc::ProtocolError) -> StartFailure {
             RetryAdvice::Retry => Recovery::Retry,
             RetryAdvice::AfterStartupRecovery => Recovery::UpdateRecovery,
             RetryAdvice::Reopen => Recovery::UpdateStopped,
+            RetryAdvice::RecheckOwner => Recovery::RecheckOwner,
             RetryAdvice::AfterRestart => Recovery::AfterRestart,
             RetryAdvice::None => Recovery::Blocked,
         },

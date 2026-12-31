@@ -515,6 +515,18 @@ fn close_retained_inner(
         retire_closed_execution(host, source, &pending.owner.record, &proof, require_exact)?;
         Ok(())
     })();
+    // An unattached close can also retire a reader of saved history. It
+    // owns no provider but still pages and publishes. Join it while the
+    // reservation is held, outside HostState. On error release the same
+    // reservation below and keep the record for another attempt.
+    let result = result.and_then(|()| {
+        if let Some(actor) = &actor
+            && actor.handle.is_read_only_history()
+        {
+            actor.handle.close()?;
+        }
+        Ok(())
+    });
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     if closing.is_some_and(|closing| !closing.holds(&state, source.id)) {
         return Err("Native close reservation changed; replacement ownership was retained".into());
@@ -532,9 +544,6 @@ fn close_retained_inner(
         }) {
             return Err("The exact hosted attachment changed during native cleanup; replacement was preserved".into());
         }
-        // `actor` and its record each hold a handle to the actor. Dropping the
-        // last one waits for its worker, whose last update may be waiting for
-        // the host, so both outlive the lock.
         let mut retired = None;
         if let Some(actor) = &actor {
             if state.chats.get(&source.id).is_some_and(|record| {

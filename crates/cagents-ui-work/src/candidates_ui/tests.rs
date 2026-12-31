@@ -5614,8 +5614,8 @@ fn commits_not_pushed_are_yellow_once_they_are_left_for_the_person() {
     use crate::agent::standing::Standing as Doing;
 
     let theme = cosmic::Theme::dark();
-    let yellow = design::warning_text(&theme).color;
-    let quiet = design::muted_text(&theme).color;
+    let yellow = design::warning_color(&theme);
+    let quiet = design::muted_icon_color(&theme);
     let claude = |state, standing| work::Session {
         state,
         standing,
@@ -5668,8 +5668,14 @@ fn commits_not_pushed_are_yellow_once_they_are_left_for_the_person() {
         let calendar = crate::ui_controls::Calendar::at_unix_ms(NOW);
         let said = view.hindered(&state.rows[0], &calendar, &theme);
         let unpushed = "Has commits that aren’t pushed".to_owned();
-        let expected = look.map(|color| (unpushed, color));
-        assert_eq!(said, expected, "{there:?}, draft: {draft}");
+        // The mark has the color, and the words beside it none.
+        let words = design::muted_text(&theme).color;
+        assert_eq!(said, words.map(|color| (unpushed, color)));
+        assert_eq!(
+            view.status_color(&state.rows[0], &theme),
+            Some(look),
+            "{there:?}, draft: {draft}"
+        );
     }
 }
 

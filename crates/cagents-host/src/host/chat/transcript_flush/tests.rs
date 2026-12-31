@@ -33,7 +33,7 @@ fn launch(provider: Provider, home: &Path) -> Launch {
 fn looks(changes: impl IntoIterator<Item = Duration>) -> Vec<Duration> {
     let start = Instant::now();
     let launch = launch(Provider::Claude, Path::new("/project"));
-    let mut conversation = Conversation::new(Some(launch.clone()));
+    let mut conversation = Conversation::default();
     let mut changes = changes.into_iter().peekable();
     let mut looks = Vec::new();
     let mut token = 0u64;
@@ -41,7 +41,7 @@ fn looks(changes: impl IntoIterator<Item = Duration>) -> Vec<Duration> {
         let due = conversation.due.map(|due| due - start);
         if let Some(change) = changes.next_if(|&change| due.is_none_or(|due| change < due)) {
             token += 1;
-            conversation.person_wrote(Some(launch.clone()), token, start + change);
+            conversation.keep(Some(launch.clone()), token, start + change);
         } else if let Some(due) = due {
             looks.push(due);
             conversation.looking(start + due);
@@ -208,9 +208,9 @@ fn a_change_never_waits_for_a_thread_that_is_held_up() {
     let first = TerminalId::new();
     let second = TerminalId::new();
     let third = TerminalId::new();
-    handle.person_wrote(first, Some(launch.clone()));
-    handle.person_wrote(second, Some(launch.clone()));
-    handle.person_wrote(third, Some(launch));
+    handle.keep(first, Some(launch.clone()));
+    handle.keep(second, Some(launch.clone()));
+    handle.keep(third, Some(launch));
     assert_eq!(held.try_iter().count(), 1);
     // Dropped sends must not leave their chats stuck in `pending`.
     assert!(handle.is_pending(first));
@@ -222,8 +222,8 @@ fn a_change_never_waits_for_a_thread_that_is_held_up() {
 fn a_conversation_is_forgotten_long_after_its_last_look() {
     let start = Instant::now();
     let launch = launch(Provider::Claude, Path::new("/project"));
-    let mut conversation = Conversation::new(Some(launch.clone()));
-    conversation.person_wrote(Some(launch), 1, start);
+    let mut conversation = Conversation::default();
+    conversation.keep(Some(launch), 1, start);
     assert!(!conversation.is_forgotten(start + 2 * REMEMBERED));
     while let Some(due) = conversation.due {
         conversation.looking(due);
@@ -245,11 +245,11 @@ fn person_write_flushes_through_looks_window_and_ignores_ongoing_agent_output() 
     let chat = TerminalId::new();
     let start = Instant::now();
 
-    let mut conversation = Conversation::new(None);
+    let mut conversation = Conversation::default();
     // Person starts a brand-new conversation before session_id is assigned.
     let mut pending_launch = launch.clone();
     pending_launch.session_id = None;
-    conversation.person_wrote(Some(pending_launch), 1, start);
+    conversation.keep(Some(pending_launch), 1, start);
     assert!(conversation.due.is_some());
 
     // Provider creates the conversation file and announces the session ID.
@@ -263,7 +263,7 @@ fn person_write_flushes_through_looks_window_and_ignores_ongoing_agent_output() 
     while let Some(due) = conversation.due {
         last_due = due;
         conversation.looking(due);
-        assert!(!conversation.look(chat));
+        conversation.look(chat);
     }
     assert_eq!(flushed_lengths(&path).len(), 1);
 
@@ -278,14 +278,14 @@ fn person_write_flushes_through_looks_window_and_ignores_ongoing_agent_output() 
 
     // Person steers/queues a second prompt while the agent is streaming:
     // agent writes a line before LOOKS[0], then provider writes the user prompt
-    // before LOOKS[1]. Because PersonWrite keeps the full LOOKS window, the
-    // steered user prompt is STILL flushed instead of settling prematurely.
+    // before LOOKS[1]. Because a prompt has the full LOOKS window, the steered
+    // user prompt is STILL flushed instead of settling prematurely.
     let t2 = last_due + ms(30_000);
-    conversation.person_wrote(Some(launch.clone()), 2, t2);
+    conversation.keep(Some(launch.clone()), 2, t2);
     writeln!(file, "{{\"role\":\"assistant\",\"tool\":\"mid-turn\"}}").unwrap();
     let due_0 = conversation.due.expect("LOOKS[0]");
     conversation.looking(due_0);
-    assert!(!conversation.look(chat));
+    conversation.look(chat);
     assert!(
         conversation.due.is_some(),
         "must not settle prematurely on an intervening agent write"
@@ -295,7 +295,7 @@ fn person_write_flushes_through_looks_window_and_ignores_ongoing_agent_output() 
     let expected_len = std::fs::metadata(&path).unwrap().len();
     while let Some(due) = conversation.due {
         conversation.looking(due);
-        assert!(!conversation.look(chat));
+        conversation.look(chat);
     }
     assert_eq!(flushed_lengths(&path).last(), Some(&expected_len));
     let flushes_after_prompt = flushed_lengths(&path).len();
@@ -325,26 +325,34 @@ fn autonomous_updates_do_not_enqueue_or_flush() {
 }
 
 #[test]
-fn reattach_flushes_once_and_settles() {
-    let directory = tempfile::tempdir().unwrap();
-    let home = directory.path().canonicalize().unwrap();
-    let project = home
-        .to_str()
-        .unwrap()
-        .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
-    let path = home.join(format!(".claude/projects/{project}/{THREAD}.jsonl"));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, "{\"role\":\"user\"}\n").unwrap();
-    let launch = launch(Provider::Claude, &home);
-    let chat = TerminalId::new();
-    let start = Instant::now();
-
-    let mut conversation = Conversation::new(None);
-    conversation.reattached(launch, 1, start);
-    let due = conversation.due.expect("reattach schedules look");
-    conversation.looking(due);
-    assert!(conversation.look(chat), "reattach settles on first flush");
-    conversation.settle();
-    assert!(conversation.due.is_none());
-    assert_eq!(flushed_lengths(&path).len(), 1);
+fn an_agent_stops_at_the_end_of_its_turn_or_for_the_person() {
+    use crate::agent::ActivityState;
+    let activity = |state| Update::Activity {
+        state,
+        generation: 1,
+        background: None,
+    };
+    assert!(stops(&Update::PromptAvailable, true));
+    // It takes messages into a turn that goes on.
+    assert!(!stops(&Update::PromptAvailable, false));
+    for state in [
+        ActivityState::Waiting,
+        ActivityState::Approval,
+        ActivityState::Question,
+        ActivityState::Plan,
+    ] {
+        assert!(stops(&activity(state), false), "{state:?}");
+    }
+    // It goes on, or has said already that its turn is over.
+    for state in [
+        ActivityState::Unknown,
+        ActivityState::Working,
+        ActivityState::Background,
+        ActivityState::Idle,
+        ActivityState::LeftRunning,
+        ActivityState::Scheduled,
+    ] {
+        assert!(!stops(&activity(state), true), "{state:?}");
+    }
+    assert!(!stops(&Update::ConversationNameChanged, true));
 }

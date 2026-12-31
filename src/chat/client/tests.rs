@@ -1665,17 +1665,19 @@ fn unproven_owner_recovery_depends_on_the_code() {
     use super::super::Recovery;
     use ipc::{ProtocolError, ProtocolErrorCode};
 
-    let failure = start_failure(ProtocolError::new(
-        ProtocolErrorCode::UnprovenChatOwner,
-        "A prior actor still has unverified ownership.",
-        false,
-    ));
-    assert_eq!(failure.recovery, Recovery::AfterRestart);
-    assert!(failure.recovery.is_blocked());
-    assert_eq!(
-        failure.message,
-        "A prior actor still has unverified ownership."
-    );
+    for (code, recovery) in [
+        (ProtocolErrorCode::UnprovenChatOwner, Recovery::RecheckOwner),
+        (
+            ProtocolErrorCode::UntraceableChatOwner,
+            Recovery::AfterRestart,
+        ),
+    ] {
+        let message = "A prior actor still has unverified ownership.";
+        let failure = start_failure(ProtocolError::new(code, message, false));
+        assert_eq!(failure.recovery, recovery);
+        assert!(failure.recovery.is_blocked());
+        assert_eq!(failure.message, message);
+    }
     assert_eq!(
         start_failure(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
@@ -4296,6 +4298,12 @@ fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
         ),
         (
             ipc::ProtocolErrorCode::UnprovenChatOwner,
+            "An earlier process may still run.",
+            false,
+            Recovery::RecheckOwner,
+        ),
+        (
+            ipc::ProtocolErrorCode::UntraceableChatOwner,
             "An earlier process may still run.",
             false,
             Recovery::AfterRestart,

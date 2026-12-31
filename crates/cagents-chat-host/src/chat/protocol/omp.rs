@@ -1048,6 +1048,15 @@ impl Call {
     }
 }
 impl Omp {
+    /// The row that tells the current round of retries.
+    fn retry_row(&self) -> String {
+        format!(
+            "{}{}:{}",
+            chat::OMP_RETRY_PREFIX,
+            self.process_tag.0,
+            self.retries
+        )
+    }
     fn observe_abort_reply(
         &mut self,
         id: &str,

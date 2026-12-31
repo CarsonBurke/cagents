@@ -687,9 +687,8 @@ async fn an_update_does_not_wait_for_a_choice_made_outside_settings() {
     // Nothing can be written where a directory is.
     std::fs::create_dir(&path).unwrap();
 
-    drop(app.update(Message::AccountUi(account_ui::Action::History(
-        crate::agent::Provider::Claude,
-    ))));
+    app.settings
+        .set_usage_history_shown(crate::agent::Provider::Claude, Some(false));
     assert_ne!(
         app.settings.usage_history,
         app.settings_persistence.base.usage_history

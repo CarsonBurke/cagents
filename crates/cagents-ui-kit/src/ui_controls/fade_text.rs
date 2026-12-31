@@ -1,7 +1,9 @@
 //! One line of text that fades out where it runs out of room.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -99,6 +101,7 @@ pub struct FadeText<'a> {
     continues: bool,
     selectable: bool,
     struck: bool,
+    reports_cut: Option<Rc<Cell<bool>>>,
 }
 
 /// A stretch of a line set apart from the rest: drawn in a colour of its
@@ -217,6 +220,7 @@ pub fn fade_text<'a>(content: impl Into<Cow<'a, str>>) -> FadeText<'a> {
         continues: false,
         selectable: false,
         struck: false,
+        reports_cut: None,
     }
 }
 
@@ -437,6 +441,14 @@ impl<'a> FadeText<'a> {
         self
     }
 
+    /// Sets `cut` once the line is laid out in too little room for all of it,
+    /// for what then says the rest, such as its row's tooltip. A line drawn
+    /// with matches or styled stretches always sets it.
+    pub fn reports_cut(mut self, cut: Rc<Cell<bool>>) -> Self {
+        self.reports_cut = Some(cut);
+        self
+    }
+
     /// Overrides the accessible label read out by assistive technology while
     /// keeping the drawn text unchanged.
     pub fn accessible_name(mut self, name: impl Into<String>) -> Self {
@@ -499,6 +511,7 @@ impl<'a> FadeText<'a> {
             whole: self.whole && !wraps,
             least: if wraps { 0.0 } else { self.least },
             lines: self.lines,
+            reports_cut: self.reports_cut,
         })
     }
 }
@@ -510,6 +523,9 @@ impl<'a, Message: 'a> From<FadeText<'a>> for Element<'a, Message> {
                 !text.selectable && !text.struck,
                 "highlighted text is neither selectable nor struck through"
             );
+            if let Some(cut) = &text.reports_cut {
+                cut.set(true);
+            }
             return highlighted::element(text);
         }
         let content = if text.lines > 1 {
@@ -612,6 +628,7 @@ struct Faded<'a, Message> {
     least: f32,
     /// The most lines the text wraps over; one does not wrap.
     lines: usize,
+    reports_cut: Option<Rc<Cell<bool>>>,
 }
 
 /// A text read out as `name` where `layout` shows it, whatever of it is drawn.
@@ -1097,6 +1114,11 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
             last: None,
         };
         let width = node.size().width;
+        if let Some(cut) = &self.reports_cut
+            && (self.cut || natural > width + 0.5)
+        {
+            cut.set(true);
+        }
         if width < self.least && natural > width + 0.5 {
             return layout::Node::new(Size::new(0.0, node.size().height));
         }

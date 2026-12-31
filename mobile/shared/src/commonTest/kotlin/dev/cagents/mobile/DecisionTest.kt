@@ -7,8 +7,10 @@ import dev.cagents.mobile.client.Stake
 import dev.cagents.mobile.client.buttonRows
 import dev.cagents.mobile.client.choose
 import dev.cagents.mobile.client.initialAnswers
+import dev.cagents.mobile.client.ruleAction
 import dev.cagents.mobile.client.saysMore
 import dev.cagents.mobile.client.stake
+import dev.cagents.mobile.client.termsLabel
 import dev.cagents.mobile.client.type
 import dev.cagents.mobile.protocol.Choice
 import dev.cagents.mobile.protocol.FieldAnswer
@@ -130,6 +132,24 @@ class DecisionTest {
         assertEquals(listOf(listOf(deny), listOf(npm), listOf(stop)), buttonRows(listOf(deny, npm, stop)))
         assertEquals(listOf(listOf(deny, stop), listOf(npm)), buttonRows(listOf(deny, stop, npm)))
         assertEquals(emptyList(), buttonRows(emptyList()))
+    }
+
+    @Test
+    fun rememberedRulesKeepTheirScopeWithoutRepeatingItInTheirTerms() {
+        val host = "registry." + (1..11).joinToString("") { "packages-replica-${it.toString().padStart(2, '0')}." } + "external.example.test"
+        assertEquals(250, host.length)
+        val allow = choice("decision-1", "Allow and remember $host", "Allows network access to $host in this and future chats.")
+        val deny = choice("decision-2", "Deny and remember $host", "Blocks network access to $host.")
+        val command = choice("decision-3", "Allow and remember “npm ci --ignore-scripts”", "For commands starting with npm ci --ignore-scripts")
+        val plain = choice("decision-4", "Allow and remember", "For the named folder")
+        assertEquals(listOf(listOf(allow), listOf(deny), listOf(command), listOf(plain)), buttonRows(listOf(allow, deny, command, plain)))
+        assertEquals("Allow and remember", allow.termsLabel)
+        assertEquals("Deny and remember", deny.termsLabel)
+        assertEquals("Allow and remember", command.termsLabel)
+        assertNull(plain.ruleAction)
+        assertEquals(allow.label, allow.copy(description = "Allows access to registry.example.test").termsLabel)
+        assertEquals(command.label, command.copy(description = "Remembers npm ci").termsLabel)
+        assertEquals("decision-4", plain.copy(label = "").termsLabel)
     }
 
     @Test

@@ -4,8 +4,8 @@ use super::retained_actor::transport::{
     ActorIdentity, RemoteActor, RetirementUnconfirmed, WeakRemote,
 };
 use super::{
-    CourierEntry, IdleCloseOutcome, LocalHandle, Rejection, Store, TitleUnavailable, TurnState,
-    Update, UpdateReadiness, UpgradeRestoreQueueBudget,
+    CourierEntry, IdleCloseOutcome, LocalHandle, LocalWorkers, Rejection, Store, TitleUnavailable,
+    TurnState, Update, UpdateReadiness, UpgradeRestoreQueueBudget,
 };
 use crate::chat::{
     self, Command, Snapshot,
@@ -286,6 +286,7 @@ impl Handle {
             .map(|local| Self(Owner::Local(local)))
     }
     pub fn start_owned(
+        workers: &LocalWorkers,
         spec: ProcessSpec,
         adapter: Box<dyn Adapter>,
         initial: Step,
@@ -296,6 +297,7 @@ impl Handle {
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         LocalHandle::start_owned(
+            workers,
             spec,
             adapter,
             initial,
@@ -308,6 +310,7 @@ impl Handle {
         .map(|local| Self(Owner::Local(local)))
     }
     pub fn start_adopted(
+        workers: &LocalWorkers,
         spec: ProcessSpec,
         adapter: Box<dyn Adapter>,
         initial: Step,
@@ -316,8 +319,10 @@ impl Handle {
         holder: chat::native_holder::Holder,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        LocalHandle::start_adopted(spec, adapter, initial, store, recovery, holder, notify)
-            .map(|local| Self(Owner::Local(local)))
+        LocalHandle::start_adopted(
+            workers, spec, adapter, initial, store, recovery, holder, notify,
+        )
+        .map(|local| Self(Owner::Local(local)))
     }
     pub fn start_remote_owned(
         spec: ProcessSpec,
@@ -411,6 +416,14 @@ impl Handle {
         proof: &crate::model::HostSessionProof,
     ) -> Result<bool, String> {
         RemoteActor::inspect_abandoned(record, proof)
+    }
+    /// [`Self::inspect_abandoned_actor`] for each of `records`, with one look
+    /// at the running processes for all of them.
+    pub fn inspect_abandoned_actors<'a>(
+        records: impl IntoIterator<Item = &'a crate::daemon::holder_registry::Record>,
+        proof: &crate::model::HostSessionProof,
+    ) -> Vec<Result<bool, String>> {
+        RemoteActor::inspect_each_abandoned(records, proof)
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn retired_actor_receipt(
@@ -2522,7 +2535,7 @@ impl Handle {
             panic!("detached Codex holder fixture requires a local actor");
         };
         assert!(local.is_completed());
-        assert!(local.0.worker.lock().unwrap().is_none());
+        assert!(local.0.worker.lock().unwrap().thread.is_none());
         assert!(holder.is_durable());
         let mut detached = local.0.detached_native.lock().unwrap();
         assert!(detached.is_none());

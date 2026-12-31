@@ -1711,23 +1711,42 @@ fn modified(path: PathBuf) -> Event {
     Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any))).add_path(path)
 }
 
-/// Only the worktree whose untracked files are on screen reports paths
-/// the index does not track, and only beside tracked ones: those are
-/// the directories watched, and a deeper path is no event at all.
+/// Every worktree whose files are watched reports paths the index does not
+/// track, and only beside tracked ones: those are the directories watched,
+/// and a deeper path is no event at all. A metadata-only worktree ignores
+/// untracked paths.
 #[test]
-fn an_inspected_worktree_reports_untracked_paths_beside_tracked_ones() {
+fn watched_worktrees_report_untracked_paths_beside_tracked_ones() {
     use notify::event::CreateKind;
 
     let mut project = project(Path::new("/repo"));
     project.worktrees[0].interest = Interest::Inspected;
+    project.worktrees[1].interest = Interest::Active;
+    let mut metadata_only = project.worktrees[1].clone();
+    metadata_only.id = WorktreeId::new();
+    metadata_only.root = PathBuf::from("/repo/metadata");
+    metadata_only.git_dir = PathBuf::from("/repo/.git/worktrees/metadata");
+    metadata_only.interest = Interest::Metadata;
+    project.worktrees.push(metadata_only);
+
     let inspected = &project.worktrees[0];
-    let linked = &project.worktrees[1];
+    let active = &project.worktrees[1];
+    let metadata = &project.worktrees[2];
     for event in [
         Event::new(EventKind::Create(CreateKind::File)).add_path(inspected.root.join("src/new.rs")),
         modified(inspected.root.join("notes.txt")),
     ] {
         let change = project.change(&event).unwrap();
         assert_eq!(change.untracked, BTreeSet::from([inspected.id]));
+        assert!(change.worktrees.is_empty(), "nothing tracked changed");
+        assert!(!change.membership && !change.topology && !change.references);
+    }
+    for event in [
+        Event::new(EventKind::Create(CreateKind::File)).add_path(active.root.join("src/new.rs")),
+        modified(active.root.join("src/untracked.log")),
+    ] {
+        let change = project.change(&event).unwrap();
+        assert_eq!(change.untracked, BTreeSet::from([active.id]));
         assert!(change.worktrees.is_empty(), "nothing tracked changed");
         assert!(!change.membership && !change.topology && !change.references);
     }
@@ -1739,9 +1758,9 @@ fn an_inspected_worktree_reports_untracked_paths_beside_tracked_ones() {
     );
     assert!(
         project
-            .change(&modified(linked.root.join("src/untracked.log")))
+            .change(&modified(metadata.root.join("src/untracked.log")))
             .is_none(),
-        "a worktree not inspected keeps ignoring untracked paths"
+        "a metadata-only worktree ignores untracked paths"
     );
     let change = project
         .change(&modified(inspected.root.join("src/main.rs")))
@@ -1761,11 +1780,11 @@ fn file_changes_are_local_but_shared_refs_invalidate_each_worktree() {
     assert_eq!(change.worktrees, BTreeSet::from([first.id]));
     assert!(!change.membership);
     assert!(!change.topology);
-    assert!(
-        project
-            .change(&modified(first.root.join("src/untracked.log")))
-            .is_none()
-    );
+    let untracked = project
+        .change(&modified(first.root.join("src/untracked.log")))
+        .unwrap();
+    assert!(untracked.untracked_only());
+    assert_eq!(untracked.untracked, BTreeSet::from([first.id]));
     let change = project
         .change(&modified(linked.git_dir.join("index")))
         .unwrap();
@@ -2467,8 +2486,10 @@ fn measure_registration_with_hundreds_of_checkouts() {
             &mut plan.failures,
         );
         step("reconcile");
-        project.watched_files(&registered, false);
-        project.watched_files(&registered, true);
+        let empty = BTreeSet::new();
+        let planned_unwatched = plan.unwatched.get(&project.id).unwrap_or(&empty);
+        project.watched_files(&registered, planned_unwatched, false);
+        project.watched_files(&registered, planned_unwatched, true);
         step("watched files");
         println!(
             "{pass}: {} watches, {:?}",
@@ -4131,4 +4152,376 @@ fn checkout_removed_and_plan_refresh_carry_failed_worktrees() {
     assert!(refresh.plan.is_none());
     assert!(refresh.error.is_some());
     assert_eq!(refresh.retry, BTreeSet::from([prior, newly_changed]));
+}
+
+#[test]
+fn non_inspected_untracked_events_are_paced_without_waking_on_every_write() {
+    use notify::event::CreateKind;
+
+    let mut project = project(Path::new("/repo"));
+    project.worktrees[0].interest = Interest::Inspected;
+    project.worktrees[1].interest = Interest::Active;
+    let project_id = project.id;
+    let inspected_id = project.worktrees[0].id;
+    let inspected_log = project.worktrees[0].root.join("src/app.log");
+    let active_id = project.worktrees[1].id;
+    let active_log = project.worktrees[1].root.join("src/app.log");
+    let active_tracked = project.worktrees[1].root.join("src/main.rs");
+
+    let projects = BTreeMap::from([(project_id, Arc::new(project))]);
+    let roots = Pending::project_roots(&projects);
+    let mut pending = Pending::with_untracked_pace(UNTRACKED_PACE);
+    pending.replace_projects(projects, roots);
+
+    let start = Instant::now();
+    // First untracked write in a quiet Active worktree emits right away.
+    let (notify, wake_loop) = pending.event_at(
+        Ok(Event::new(EventKind::Create(CreateKind::File)).add_path(active_log.clone())),
+        start,
+    );
+    assert!(notify);
+    assert!(!wake_loop);
+    assert_eq!(pending.next_untracked_deadline(), None);
+
+    // A follow-up write before the owner drains joins the pending read without
+    // waking the owner again or arming a trailing timer.
+    let (notify, wake_loop) = pending.event_at(
+        Ok(modified(active_log.clone())),
+        start + Duration::from_millis(10),
+    );
+    assert!(!notify);
+    assert!(!wake_loop);
+    assert_eq!(pending.next_untracked_deadline(), None);
+
+    let drained = std::mem::take(&mut pending.changes);
+    assert_eq!(drained[&project_id].untracked, BTreeSet::from([active_id]));
+
+    // Continuous ignored-log churn within UNTRACKED_PACE arms the trailing
+    // timer once and never wakes the owner.
+    let (notify, wake_loop) = pending.event_at(
+        Ok(modified(active_log.clone())),
+        start + Duration::from_secs(1),
+    );
+    assert!(!notify);
+    assert!(wake_loop);
+    assert_eq!(
+        pending.next_untracked_deadline(),
+        Some(start + Duration::from_millis(10) + UNTRACKED_PACE)
+    );
+    for tick in 2..14 {
+        let (notify, wake_loop) = pending.event_at(
+            Ok(modified(active_log.clone())),
+            start + Duration::from_secs(tick),
+        );
+        assert!(!notify, "must not wake owner at +{tick}s");
+        assert!(!wake_loop, "deadline unchanged at +{tick}s");
+    }
+    assert!(pending.changes.is_empty());
+
+    // Nothing flushes early; flushing at the deadline delivers once and clears.
+    assert!(!pending.flush_untracked(start + Duration::from_secs(14)));
+    assert!(pending.flush_untracked(start + Duration::from_millis(10) + UNTRACKED_PACE));
+    assert_eq!(pending.next_untracked_deadline(), None);
+    let drained = std::mem::take(&mut pending.changes);
+    assert_eq!(drained[&project_id].untracked, BTreeSet::from([active_id]));
+
+    // A tracked edit during cooldown emits immediately and cancels any
+    // deferred untracked timer for that worktree.
+    let after_flush = start + Duration::from_secs(16);
+    let (notify, wake_loop) = pending.event_at(Ok(modified(active_log.clone())), after_flush);
+    assert!(!notify);
+    assert!(wake_loop);
+    assert!(pending.next_untracked_deadline().is_some());
+    let (notify, wake_loop) = pending.event_at(
+        Ok(modified(active_tracked)),
+        after_flush + Duration::from_secs(1),
+    );
+    assert!(notify);
+    assert!(!wake_loop);
+    assert_eq!(pending.next_untracked_deadline(), None);
+    let drained = std::mem::take(&mut pending.changes);
+    assert_eq!(drained[&project_id].worktrees, BTreeSet::from([active_id]));
+    assert!(drained[&project_id].untracked.is_empty());
+
+    // Inspected worktrees stay unpaced so the Changes panel reacts promptly.
+    for tick in 0..3 {
+        let (notify, wake_loop) = pending.event_at(
+            Ok(modified(inspected_log.clone())),
+            after_flush + Duration::from_secs(2 + tick),
+        );
+        assert!(notify);
+        assert!(!wake_loop);
+        let drained = std::mem::take(&mut pending.changes);
+        assert_eq!(
+            drained[&project_id].untracked,
+            BTreeSet::from([inspected_id])
+        );
+    }
+}
+
+#[test]
+fn monitor_paces_non_inspected_untracked_events_and_flushes_trailing_edge() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    struct ManualWatcher;
+
+    impl Watcher for ManualWatcher {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            unreachable!("the test installs its own handler")
+        }
+
+        fn watch(&mut self, _: &Path, _: RecursiveMode) -> notify::Result<()> {
+            Ok(())
+        }
+
+        fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+            Ok(())
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut project = project(directory.path());
+    project.worktrees[0].interest = Interest::Active;
+    project.worktrees[1].interest = Interest::Metadata;
+    for worktree in &project.worktrees {
+        std::fs::create_dir_all(worktree.root.join("src")).unwrap();
+        std::fs::create_dir_all(&worktree.git_dir).unwrap();
+    }
+    let project_id = project.id;
+    let active_id = project.worktrees[0].id;
+    let active_log = project.worktrees[0].root.join("src/ignored.log");
+
+    let handler: Arc<Mutex<Option<Box<dyn FnMut(notify::Result<Event>) + Send>>>> = Arc::default();
+    let handler_slot = handler.clone();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_counter = wakes.clone();
+    let (wake_tx, wake_rx) = mpsc::channel();
+    let pace = Duration::from_millis(80);
+    let monitor = Monitor::with_watcher_and_pace(
+        move || {
+            wakes_counter.fetch_add(1, AtomicOrdering::SeqCst);
+            let _ = wake_tx.send(());
+        },
+        Some(DEFAULT_DIRECTORY_BUDGET),
+        pace,
+        move |callback| {
+            *handler_slot.lock().unwrap() = Some(callback);
+            Ok(ManualWatcher)
+        },
+    )
+    .unwrap();
+
+    monitor.configure(vec![Arc::new(project)]);
+    wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _ = monitor.drain();
+    wakes.store(0, AtomicOrdering::SeqCst);
+
+    let emit = |path: PathBuf| {
+        handler.lock().unwrap().as_mut().unwrap()(Ok(modified(path)));
+    };
+
+    // Leading edge wakes once immediately.
+    emit(active_log.clone());
+    wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let first = monitor.drain();
+    assert_eq!(first[&project_id].untracked, BTreeSet::from([active_id]));
+    assert_eq!(wakes.load(AtomicOrdering::SeqCst), 1);
+
+    // Burst inside the pace window does not wake the owner immediately, then
+    // delivers a single trailing notification once the pace expires.
+    for _ in 0..50 {
+        emit(active_log.clone());
+    }
+    assert_eq!(wakes.load(AtomicOrdering::SeqCst), 1);
+    wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let trailing = monitor.drain();
+    assert_eq!(trailing[&project_id].untracked, BTreeSet::from([active_id]));
+    assert_eq!(wakes.load(AtomicOrdering::SeqCst), 2);
+}
+
+#[test]
+fn retiring_one_watched_directory_recovers_only_that_watched_worktree() {
+    let directory = tempfile::tempdir().unwrap();
+    let files = ["a/f.rs", "b/f.rs", "c/f.rs", "d/f.rs", "e/f.rs"];
+    // 150 active/recent worktrees (3 top-level + 147 nested under the primary
+    // checkout, matching real `.worktrees/<name>` layouts): 30 fit inside the
+    // directory budget and 120 remain beyond the budget.
+    let mut project = nested_checkouts(directory.path(), 147, &files);
+    assert_eq!(project.worktrees.len(), 150);
+    for worktree in &mut project.worktrees {
+        worktree.interest = Interest::Background;
+    }
+    let project_id = project.id;
+    let rebase_dir = project.worktrees[7].git_dir.join("rebase-merge");
+    std::fs::create_dir_all(&rebase_dir).unwrap();
+    project.worktrees[7].metadata = WorktreeMetadata::read(&project.worktrees[7].git_dir).unwrap();
+
+    let project = Arc::new(project);
+    let projects = BTreeMap::from([(project_id, project.clone())]);
+    let metadata_count = project.metadata_paths().len();
+    // Each worktree has 5 tracked subdirectories beyond its root (which is
+    // already registered as metadata), so `metadata_count + 30 * 5` covers
+    // exactly 30 worktrees and leaves 120 beyond the watch budget.
+    let limit = metadata_count + 30 * files.len();
+    let mut registrations = Registrations::within(&projects, limit);
+    assert!(registrations.failures.is_empty());
+    let unwatched = registrations
+        .unwatched
+        .get(&project_id)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        unwatched.len(),
+        120,
+        "120 of 150 worktrees lie beyond the watch budget"
+    );
+
+    let covered = registrations.combine_overlapping_watches();
+    let watches = WatchOwners::new(
+        &registrations.desired,
+        Arc::new(registrations.owners.clone()),
+        covered,
+    );
+    let mut watcher = LimitedWatcher {
+        capacity: usize::MAX,
+        ..LimitedWatcher::default()
+    };
+    let mut registered = BTreeMap::new();
+    reconcile(
+        &mut watcher,
+        &mut registered,
+        &mut BTreeMap::new(),
+        &registrations.desired,
+        &registrations.metadata,
+        &watches.paths,
+        &Rearm::default(),
+        &mut registrations.failures,
+    );
+    assert!(registrations.failures.is_empty());
+
+    let watched = project.watched_files(&registered, &unwatched, false);
+    assert_eq!(
+        watched.len(),
+        30,
+        "only the 30 budget-covered worktrees count as watched, not the 120 unwatched ones"
+    );
+    for id in &unwatched {
+        assert!(!watched.contains(id));
+    }
+
+    let roots = Pending::project_roots(&projects);
+    let mut pending = Pending::default();
+    pending.replace_projects(projects, roots);
+    pending.watches = watches;
+    pending.watched_files.insert(project_id, watched.clone());
+
+    // 1. Retiring a tracked directory in 1 nested watched worktree recovers
+    // ONLY that worktree — 0 unwatched, 0 sibling watched, and not primary.
+    let target_watched = &project.worktrees[5];
+    assert!(watched.contains(&target_watched.id));
+    let event =
+        Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(target_watched.root.join("a"));
+    assert!(pending.retire_watches(&event, Instant::now()));
+    let change = std::mem::take(&mut pending.changes)
+        .remove(&project_id)
+        .unwrap();
+    assert_eq!(change.coverage, Some(false));
+    assert!(change.recoverable);
+    assert_eq!(change.worktrees, BTreeSet::from([target_watched.id]));
+
+    // 2. Retiring a private metadata directory (e.g. rebase-merge) in 1
+    // watched worktree recovers ONLY that worktree.
+    let event = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(rebase_dir);
+    assert!(pending.retire_watches(&event, Instant::now()));
+    let change = std::mem::take(&mut pending.changes)
+        .remove(&project_id)
+        .unwrap();
+    assert_eq!(change.worktrees, BTreeSet::from([project.worktrees[7].id]));
+
+    // 3. Removing an unwatched (beyond-budget) worktree retires its metadata
+    // watches without scheduling recovery reads for any sibling worktree.
+    let target_unwatched = &project.worktrees[100];
+    assert!(unwatched.contains(&target_unwatched.id));
+    let event = Event::new(EventKind::Remove(RemoveKind::Folder))
+        .add_path(target_unwatched.git_dir.clone());
+    assert!(pending.retire_watches(&event, Instant::now()));
+    let change = std::mem::take(&mut pending.changes)
+        .remove(&project_id)
+        .unwrap();
+    assert!(
+        change.worktrees.is_empty(),
+        "retiring a beyond-budget worktree must not rescan any watched sibling"
+    );
+}
+
+#[test]
+fn monitor_retire_and_rearm_reads_only_affected_worktree_not_siblings_or_unwatched() {
+    let directory = tempfile::tempdir().unwrap();
+    let files = ["a/f.rs", "b/f.rs", "c/f.rs"];
+    let mut project = nested_checkouts(directory.path(), 3, &files);
+    assert_eq!(project.worktrees.len(), 6);
+    for worktree in &mut project.worktrees {
+        worktree.interest = Interest::Background;
+    }
+    let project_id = project.id;
+    let target_id = project.worktrees[1].id;
+    let target_dir = project.worktrees[1].root.join("a");
+    let metadata_count = project.metadata_paths().len();
+    // Covers primary + worktree[1] (2 watched); leaves worktrees[2..6] beyond budget.
+    let budget = metadata_count + 2 * files.len();
+
+    let (wake, woken) = mpsc::sync_channel(1);
+    let (handler, incoming) = mpsc::channel();
+    let monitor = (
+        Monitor::with_watcher(
+            move || {
+                let _ = wake.try_send(());
+            },
+            Some(budget),
+            move |emit| {
+                assert!(handler.send(emit).is_ok());
+                Ok(LimitedWatcher {
+                    capacity: usize::MAX,
+                    ..Default::default()
+                })
+            },
+        )
+        .unwrap(),
+        woken,
+    );
+    let mut emit = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+    let project = Arc::new(project);
+    monitor.0.configure(vec![project.clone()]);
+    wait_for(&monitor, project_id, "initial registration", |change| {
+        assert_eq!(change.coverage, Some(false));
+        assert_eq!(change.unwatched.as_ref().map(BTreeSet::len), Some(4));
+        true
+    });
+
+    // Retire worktree[1]'s tracked directory: only worktree[1] is named.
+    let old_dir = std::fs::File::open(&target_dir).unwrap();
+    std::fs::remove_dir_all(&target_dir).unwrap();
+    emit(Ok(
+        Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(target_dir.clone())
+    ));
+    wait_for(&monitor, project_id, "scoped watch retirement", |change| {
+        assert_eq!(change.coverage, Some(false));
+        assert!(change.recoverable);
+        assert_eq!(change.worktrees, BTreeSet::from([target_id]));
+        true
+    });
+
+    // Recreate the directory and reconfigure: re-arm also names only worktree[1].
+    std::fs::create_dir(&target_dir).unwrap();
+    monitor.0.configure(vec![project]);
+    wait_for(&monitor, project_id, "scoped watch rearm", |change| {
+        assert_eq!(change.coverage, Some(false));
+        assert_eq!(change.worktrees, BTreeSet::from([target_id]));
+        true
+    });
+    drop(old_dir);
 }

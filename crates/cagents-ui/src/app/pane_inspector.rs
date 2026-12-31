@@ -1104,11 +1104,30 @@ pub(super) fn all_inspectors_label(open: bool) -> &'static str {
     }
 }
 
+/// What a chat's closed inspector says of the plan its agent keeps: how many
+/// of its steps are done, and the one in hand or next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PlanSign {
+    pub(super) done: usize,
+    pub(super) of: usize,
+    pub(super) step: String,
+}
+
+impl PlanSign {
+    fn progress(&self) -> f32 {
+        self.done as f32 / self.of.max(1) as f32
+    }
+}
+
+/// The toggle of `card`'s inspector. With `plan`, while the inspector is
+/// closed, a quiet line under its glyph shows how far along the plan is, and
+/// its tooltip says the step.
 pub(super) fn pane_inspector_toggle_view(
     card: CardId,
     id: widget::Id,
     open: bool,
     reach: &ToggleReach,
+    plan: Option<PlanSign>,
     modal_open: bool,
 ) -> Element<'static, Message> {
     // The tooltip says what a press does; the name stays put while the
@@ -1126,13 +1145,23 @@ pub(super) fn pane_inspector_toggle_view(
         .label;
         (label, label, Message::TogglePaneInspector(card))
     };
-    let tip = crate::interaction::RichTip::new(label).shortcut_maybe(reach.shortcut.clone());
+    let progress = plan.as_ref().map(PlanSign::progress);
+    let mut tip = crate::interaction::RichTip::new(label).shortcut_maybe(reach.shortcut.clone());
+    if let Some(PlanSign { done, of, step }) = plan {
+        tip = tip
+            .row(crate::interaction::TipRow::new(
+                "Plan",
+                format!("{done} of {of}"),
+            ))
+            .note(step);
+    }
     // A pressed toggle, as the chrome's others are: open, it takes the
     // selected fill with its glyph in the ink, keeps it while a dialog
     // disables it, and is announced as pressed.
     crate::ui_controls::icon_button(Icon::SplitPanel, tip)
         .name(name)
         .pressed(open)
+        .progress(progress)
         .on_press_maybe((!modal_open).then_some(press))
         .id(id)
         .into()
@@ -1197,7 +1226,7 @@ pub(super) fn with_closed_pane_inspector_view(
     let inset = Padding::ZERO
         .top(TOGGLE_INSET)
         .right(trailing_gap + CARD_PADDING);
-    let toggle = pane_inspector_toggle_view(card, props.id.clone(), false, reach, modal_open);
+    let toggle = pane_inspector_toggle_view(card, props.id.clone(), false, reach, None, modal_open);
     let content = pane_corner_actions(
         card,
         content,
@@ -1440,7 +1469,23 @@ impl Cagents {
     /// closing it; toggled there, it closes for good.
     pub(super) fn toggle_pane_inspector(&mut self, card: CardId) -> Task<Message> {
         let open = !self.pane_inspectors.is_open(card);
-        self.set_pane_inspector_open(card, open)
+        let toggled = self.set_pane_inspector_open(card, open);
+        Task::batch([toggled, self.lead_with_plan(card, open)])
+    }
+
+    /// Scrolls `card`'s inspector to its Plan, opened from a toggle that
+    /// said how far along the plan is, wherever the reader stacked it. The
+    /// section stays folded where they folded it.
+    fn lead_with_plan(&self, card: CardId, opened: bool) -> Task<Message> {
+        if !opened || self.plan_sign(card).is_none() {
+            return Task::none();
+        }
+        crate::ui_controls::reveal_at_top(
+            context_sections::section_header_id(card, context_sections::Section::Plan),
+            card_sections_id(card),
+            false,
+        )
+        .map(cosmic::Action::App)
     }
 
     /// Whether the pane's inspector is open beside its content.
@@ -1586,11 +1631,12 @@ impl Cagents {
         }
         let narrow = self.pane_too_narrow(card);
         let every = self.set_every_inspector(true);
-        if narrow {
-            Task::batch([every, self.set_pane_inspector_open(card, true)])
+        let own = if narrow {
+            self.set_pane_inspector_open(card, true)
         } else {
-            every
-        }
+            Task::none()
+        };
+        Task::batch([every, own, self.lead_with_plan(card, true)])
     }
 
     /// Opens or closes every pane's inspector: those in the strip, those of
@@ -1962,8 +2008,17 @@ impl Cagents {
             self.pane_inspector_toggle_id(card),
             open,
             &ToggleReach::of(&self.settings),
+            // Open, it lists the plan itself.
+            (!open).then(|| self.plan_sign(card)).flatten(),
             self.modal_is_open(),
         )
+    }
+
+    /// What `card`'s inspector says while closed of the plan its chat's agent
+    /// keeps, while steps of it are left.
+    fn plan_sign(&self, card: CardId) -> Option<PlanSign> {
+        self.inspected_chat(card)
+            .and_then(chat_ui::Runtime::plan_sign)
     }
 
     /// Owned props for [`with_closed_pane_inspector_view`] when the inspector

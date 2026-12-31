@@ -130,6 +130,12 @@ If you manually installed a debug-key build with the production ID
 Uninstall that build, then install the release and pair again. Uninstalling
 deletes that build's local data.
 
+## Open-source licenses
+
+In **Settings → Open-source licenses**, search by library, module or license.
+Tap a library to read its notices and full terms offline. Before you pair a
+computer, the same entry is on the setup screen.
+
 ## Connect a computer
 
 The computer needs cagents with phone pairing (the phone icon in its status
@@ -213,6 +219,15 @@ app:
   every message, and drive the client against a fake bridge.
 - `androidApp/` is the Android app: SSH (sshj), the phone's key, and the
   screens.
+
+Each APK gets a license index for its own runtime dependencies. When a
+library changes, review the resolved modules (including indirect ones),
+the archive's license and notice files, and the upstream release's notices.
+Update the exact coordinates in [licenses.json](androidApp/licenses.json)
+and put complete texts in [assets/licenses](androidApp/src/main/assets/licenses).
+Use `includedIn` for software inside another library, such as the KaTeX fonts
+in RaTeX. Check those entries when updating the host library, too.
+The APK build rejects unreviewed module versions or missing texts.
 
 Like Rust, it builds on the build host (`CAGENTS_BUILD_REMOTE`, default
 `fw16`): the tasks below mirror `mobile/` there with `scripts/gradle-remote`,

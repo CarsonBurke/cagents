@@ -26,6 +26,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
     operations![
         AccountCheck,
         AccountModels,
+        AccountOwnSettings,
         AccountReport,
         AccountsHistory,
         AgentSchedule,
@@ -72,6 +73,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         DevicePrompts,
         EndCodexForChat,
         HostedChat,
+        RestartHostedChat,
         InterruptAgent,
         LimitWaits,
         MergePullRequest,

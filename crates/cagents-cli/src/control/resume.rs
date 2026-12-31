@@ -183,8 +183,21 @@ fn listed_human(
         count => lines.push(format!("{count} stopped chats can be resumed:")),
     }
     let shown = super::budget::rows(limit).min(found.sessions.len());
-    for stopped in &found.sessions[..shown] {
-        let mut line = format!("  {}  {}", stopped.id, stopped.provider.label());
+    let all_ids: Vec<String> = found
+        .sessions
+        .iter()
+        .map(|stopped| stopped.id.to_string())
+        .collect();
+    let id_len = format::abbreviation_among(
+        all_ids[..shown].iter().map(String::as_str),
+        all_ids.iter().map(String::as_str),
+    );
+    for (stopped, id) in found.sessions[..shown].iter().zip(&all_ids[..shown]) {
+        let mut line = format!(
+            "  {}  {}",
+            format::prefix(id, id_len),
+            stopped.provider.label()
+        );
         if let Some(title) = &stopped.title {
             line.push_str(", ");
             line.push_str(&format::plain(title));
@@ -413,10 +426,16 @@ mod tests {
             crate::control::budget::LINE_WIDTH,
         );
         assert!(text.starts_with("1 stopped chat can be resumed:"), "{text}");
+        let short = &id.to_string()[..8];
         assert!(
-            text.contains(&format!("{id}  Antigravity, Fix the build")),
+            text.contains(&format!("  {short}  Antigravity, Fix the build")),
             "{text}"
         );
+        assert!(
+            !text.contains(&id.to_string()),
+            "human listing should use minimal unique prefix, not raw UUID: {text}"
+        );
+        assert_eq!(output.data["stopped"][0]["session"], id.to_string());
         assert!(
             text.contains("Stopped: Antigravity sign-in needs attention"),
             "{text}"
@@ -470,6 +489,37 @@ mod tests {
             crate::control::budget::LINE_WIDTH,
         );
         assert_eq!(empty, "No stopped chats to resume.");
+
+        // Colliding 8-char prefixes expand past the UUID hyphen.
+        let colliding = StoppedSessions {
+            sessions: vec![
+                Stopped {
+                    id: "abcdef00-0000-4000-8000-000000000001".parse().unwrap(),
+                    provider: Provider::Claude,
+                    title: Some("First".into()),
+                    agent: None,
+                    failure: None,
+                },
+                Stopped {
+                    id: "abcdef00-1000-4000-8000-000000000002".parse().unwrap(),
+                    provider: Provider::Codex,
+                    title: Some("Second".into()),
+                    agent: None,
+                    failure: None,
+                },
+            ],
+            in_app_only: 0,
+        };
+        let text = listed_human(
+            &colliding,
+            "--all",
+            "cagents",
+            None,
+            crate::control::budget::LINE_WIDTH,
+        );
+        assert!(text.contains("  abcdef00-0  Claude Code, First"), "{text}");
+        assert!(text.contains("  abcdef00-1  Codex, Second"), "{text}");
+        assert!(!text.contains("abcdef00-0000-4000"), "{text}");
     }
 
     #[test]

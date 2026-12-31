@@ -232,6 +232,9 @@ impl Handle {
     ) -> Result<TrackedCompaction, String> {
         let pending = {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.stopped {
+                return Err("The conversation courier is unavailable".into());
+            }
             let existing = state.compactions.get(&session).or_else(|| {
                 state
                     .compactions

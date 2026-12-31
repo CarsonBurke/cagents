@@ -74,6 +74,7 @@ impl RepositoryRuntime {
             editor_recovery: None,
             worktree_protection: None,
             standalone: false,
+            named: false,
             note: false,
             git: Arc::new(crate::repository::RepositoryService::system("git")),
             external_editors: Vec::new(),
@@ -311,6 +312,16 @@ impl RepositoryRuntime {
     /// Hides workbench launch controls in an independent editor window.
     pub fn set_standalone(&mut self, standalone: bool) {
         self.standalone = standalone;
+    }
+
+    /// Has the file named over it, for a [standalone](Self::set_standalone)
+    /// shell whose tab says something else.
+    pub fn set_named(&mut self, named: bool) {
+        self.named = named;
+    }
+
+    pub(super) fn is_named(&self) -> bool {
+        self.named || !self.standalone
     }
 
     /// Marks the pane as a note the shell autosaves to a scratch file, so the

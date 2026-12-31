@@ -23,12 +23,13 @@ pub(super) use upgrade::reconcile_reopened_terminal_authority;
 pub(in crate::host) use upgrade::restore_upgrade_with_process_fixture;
 use upgrade::*;
 pub(super) use upgrade::{
-    DeliberateClose, PairedCodex, RestoredUpgrade, confirmed_preparation_refusal, finish_upgrade,
-    forget_deliberate_close, forget_deliberate_close_for_reopened, loses_carried_terminal,
-    prepare_preserving_upgrade, prepare_upgrade, preservation_directory_refusal,
-    restore_orphaned_holders, restore_orphaned_holders_preserving, restore_upgrade_with_digest,
-    retire_recovered_upgrade_chat, retire_stopped_upgrade_chat, retire_unattached_upgrade_chat,
-    stopped_upgrade_reason, terminal_checkpoint, terminal_input_busy, unresolved_checkpoint,
+    DeliberateClose, PairedCodex, RestoredUpgrade, confirmed_preparation_refusal,
+    finish_upgrade_until, forget_deliberate_close, forget_deliberate_close_for_reopened,
+    loses_carried_terminal, prepare_preserving_upgrade, prepare_upgrade,
+    preservation_directory_refusal, restore_orphaned_holders, restore_orphaned_holders_preserving,
+    restore_upgrade_with_digest, retire_recovered_upgrade_chat, retire_stopped_upgrade_chat,
+    retire_unattached_upgrade_chat, stopped_upgrade_reason, terminal_checkpoint,
+    terminal_input_busy, unresolved_checkpoint,
 };
 pub(in crate::host) use upgrade::{adopt_orphaned_holder, adopt_prepared_terminal};
 #[cfg(target_os = "macos")]
@@ -37,7 +38,7 @@ pub(super) use upgrade::{
     stage_installed_carried_terminals,
 };
 #[cfg(test)]
-pub(super) use upgrade::{prepare_upgrade_with, restore_upgrade};
+pub(super) use upgrade::{finish_upgrade, prepare_upgrade_with, restore_upgrade};
 mod removal;
 mod retention;
 pub(super) mod services;
@@ -2549,20 +2550,7 @@ fn canonicalize_with_missing_suffix(path: &std::path::Path) -> PathBuf {
 pub(in crate::host) fn conversation_root_variables(
     provider: crate::agent::Provider,
 ) -> &'static [&'static str] {
-    match provider {
-        crate::agent::Provider::Codex => &["HOME", "CODEX_HOME"],
-        crate::agent::Provider::Claude => &["HOME", "CLAUDE_CONFIG_DIR"],
-        crate::agent::Provider::Omp => &[
-            "HOME",
-            "PI_CONFIG_DIR",
-            "PI_CODING_AGENT_DIR",
-            "OMP_PROFILE",
-            "PI_PROFILE",
-            "XDG_DATA_HOME",
-        ],
-        crate::agent::Provider::Muse => &["HOME", "XDG_DATA_HOME"],
-        crate::agent::Provider::Antigravity => &["HOME"],
-    }
+    provider.ambient_root_env_vars()
 }
 
 fn terminal_conversation_root(
@@ -3210,7 +3198,8 @@ impl HostState {
                     || (record.handle().is_completed()
                         && !record.handle().owns_work()
                         && !record.handle().provider_parked()
-                        && !record.returning_terminal())
+                        && !record.returning_terminal()
+                        && !super::chat::resumes_ended(&record.handle()))
             })
         {
             return Err(not_found(chat));
@@ -3256,9 +3245,9 @@ impl HostState {
 
     /// Takes `id`'s record out of the host.
     ///
-    /// Dropping the last handle to a local actor waits for its worker, and the
-    /// worker's last update locks the host. A record dropped under the lock
-    /// can therefore stop the daemon for good.
+    /// Keep disposal of the record outside the lock. Dropping its last local
+    /// handle schedules a join. Where the caller needs proof of teardown,
+    /// close the exact handle explicitly without holding the host.
     #[must_use = "drop the record only after unlocking the host"]
     pub(super) fn remove_chat(&mut self, id: TerminalId) -> Option<super::chat::Record> {
         let record = self.chats.remove(&id)?;
