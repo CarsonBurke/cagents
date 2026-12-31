@@ -503,6 +503,9 @@ class TortureProviderHookTests(unittest.TestCase):
             self.addCleanup(shutil.rmtree, runtime, True)
             runtime.mkdir(mode=0o700)
             self.assertEqual(torture.filesystem_type(runtime), "tmpfs")
+            for owner, ours in ((f"/tmp/{root.name}", False), (root, True)):
+                (runtime / ".rehearse-update").write_text(f"{owner}\n")
+                self.assertEqual(torture.runtime_directory(root), runtime if ours else root / "rt")
 
             # Known by its runtime directory alone, as it has another HOME.
             peer = subprocess.Popen(["sleep", "600"], env={"XDG_RUNTIME_DIR": str(runtime)})

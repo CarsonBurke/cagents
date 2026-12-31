@@ -171,9 +171,15 @@ user_home=$root/home
 runtime=$root/rt
 # Beside this file, the runtime directory is in memory. It can't be a link in
 # the root, since cagents refuses one on the way to its sockets. The same rule
-# is runtime_directory() in scripts/torture-restart.
+# is runtime_directory() in scripts/torture-restart. After a reboot emptied the
+# memory, a root of the same name elsewhere may have taken it, and names itself.
 runtime_in_memory=$root/runtime-in-memory
-[ ! -f "$runtime_in_memory" ] || runtime=/dev/shm/${root##*/}-rt
+if [ -f "$runtime_in_memory" ]; then
+    runtime=/dev/shm/${root##*/}-rt
+    if [ -f "$runtime/.rehearse-update" ] && [ "$(cat -- "$runtime/.rehearse-update")" != "$root" ]; then
+        runtime=$root/rt
+    fi
+fi
 bin=$root/bin
 logs=$root/logs
 desktop=$root/desktop
@@ -313,7 +319,10 @@ prepare_runtime() {
         die "the runtime directory is not a private directory: $runtime" 2
     fi
     [ -d "$runtime" ] || mkdir -m 700 -- "$runtime"
-    [ ! -f "$runtime_in_memory" ] || mark_fixture_root "$runtime"
+    if [ -f "$runtime_in_memory" ]; then
+        printf '%s\n' "$root" >"$runtime/.rehearse-update"
+        mark_fixture_root "$runtime"
+    fi
 }
 
 cmd_init() {
@@ -347,6 +356,9 @@ cmd_init() {
         [ ! -e "$runtime" ] && [ ! -L "$runtime" ] || die "already in use: $runtime" 2
         # Noted before it is made, so that a cleanup after a kill finds it.
         : >"$runtime_in_memory"
+        mkdir -m 700 -- "$runtime"
+    elif [ -f "$runtime_in_memory" ] && [ "$runtime" = "$root/rt" ]; then
+        die "another root has taken this one's runtime directory since: /dev/shm/${root##*/}-rt" 2
     fi
     prepare_runtime
     require_fixture_environment
