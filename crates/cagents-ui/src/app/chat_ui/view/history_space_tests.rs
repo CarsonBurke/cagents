@@ -86,6 +86,20 @@ impl Conversation {
         conversation
     }
 
+    /// The provider added earlier items to the cache without moving this window.
+    fn read_ahead(&mut self) {
+        let mut older: Vec<_> = (0..100)
+            .map(|n| chat::Item {
+                id: format!("older{n}"),
+                ..ran_command(n)
+            })
+            .collect();
+        older.append(&mut self.items);
+        self.items = older;
+        self.start += 100;
+        self.show();
+    }
+
     /// Publishes the window as it is.
     fn show(&mut self) {
         let (start, end) = (self.start, self.start + WINDOW);
@@ -624,6 +638,217 @@ fn home_stops_after_two_lost_pages() {
         chat.pump();
         assert_eq!(chat.start, 0);
     }
+}
+
+/// A short window has no automatic fill. Losing the page the wheel or
+/// Retry asked for must still leave a way to read on.
+#[test]
+fn a_short_window_watches_the_page_the_reader_asked_for() {
+    for end in ENDS {
+        let mut chat = Conversation::folded(64);
+        chat.start -= WINDOW;
+        chat.show();
+        chat.reader.runtime_mut().history_space = Default::default();
+        let height = chat.reader.frame().read().viewport.height;
+        chat.look_at(end, height * 0.5);
+        let scroll = chat.reader.runtime().parent_scroll();
+        assert!(scroll.loaded() < height && scroll.shows_space(end));
+        chat.time_passes();
+        assert!(!chat.asking() && !chat.offers_retry(), "{}", chat.state());
+        chat.wheel(if end == Page::Earlier { 48.0 } else { -48.0 });
+        for attempt in 0..2 {
+            assert!(chat.asking(), "{end:?} {attempt}: {}", chat.state());
+            assert_eq!(chat.reader.runtime().parent_scroll().unfilled(), None);
+            if attempt == 0 {
+                // The answer can come while a newer layout is still due.
+                chat.items.push(ran_command(chat.items.len()));
+                chat.show();
+            }
+            chat.settle(Ok(()));
+            chat.step();
+            assert!(!chat.offers_retry());
+            if attempt == 1 {
+                // Even new cached history is no answer to Retry until
+                // its rows actually enter the window.
+                chat.read_ahead();
+                chat.step();
+            }
+            chat.time_passes();
+            chat.step();
+            assert!(
+                chat.offers_retry() && !chat.asking(),
+                "{end:?} {attempt}: {}",
+                chat.state()
+            );
+            assert_eq!(chat.reader.runtime().page_failure().unwrap().page, end);
+            chat.press_notice();
+        }
+        let start = chat.start;
+        chat.pump();
+        assert!(!chat.offers_retry() && !chat.asking(), "{}", chat.state());
+        assert!(if end == Page::Earlier {
+            chat.start < start
+        } else {
+            chat.start > start
+        });
+        // The two lost requests do not make another window's next move ours.
+        chat.start = 0;
+        chat.show();
+        assert!(chat.reader.runtime().window_taken(), "{}", chat.state());
+    }
+}
+
+/// Streaming at the live end slides the oldest item out of the window. That
+/// does not answer a short chat's request for earlier history.
+#[test]
+fn a_live_window_slide_does_not_clear_a_short_chats_earlier_page_watch() {
+    let mut chat = Conversation::folded(64);
+    let height = chat.reader.frame().read().viewport.height;
+    chat.look_at(Page::Earlier, height * 0.5);
+    let scroll = chat.reader.runtime().parent_scroll();
+    assert!(scroll.loaded() < height && scroll.shows_space(Page::Earlier));
+    // Leaving the live end first sends a hold-window seek (not a page load);
+    // settle it so the wheel gesture actually requests Page::Earlier.
+    if chat.asking() {
+        chat.settle(Ok(()));
+    }
+    chat.wheel(48.0);
+    assert!(chat.asking(), "{}", chat.state());
+    assert_eq!(
+        chat.reader.runtime().history_space.requested(),
+        Some(Page::Earlier),
+        "{}",
+        chat.state()
+    );
+    // A new message slides the live window forward while the earlier request is in flight.
+    chat.items.push(ran_command(chat.items.len()));
+    chat.start += 1;
+    chat.show();
+    chat.settle(Ok(()));
+    assert!(!chat.asking(), "{}", chat.state());
+    chat.step();
+    assert!(
+        chat.reader.runtime().history_space.watch().is_some(),
+        "live slide must not clear requested page watch: {}",
+        chat.state()
+    );
+    chat.time_passes();
+    chat.step();
+    assert!(chat.offers_retry() && !chat.asking(), "{}", chat.state());
+    assert_eq!(
+        chat.reader.runtime().page_failure().unwrap().page,
+        Page::Earlier
+    );
+}
+
+/// A short chat that was hidden while its page request settled (including after
+/// presentation eviction and same-generation rehydration) restarts its watch
+/// when shown again.
+#[test]
+fn a_hidden_short_chat_restarts_its_page_watch_when_shown_again() {
+    for evicted in [false, true] {
+        let mut chat = Conversation::folded(64);
+        chat.start -= WINDOW;
+        chat.show();
+        chat.reader.runtime_mut().history_space = Default::default();
+        let height = chat.reader.frame().read().viewport.height;
+        chat.look_at(Page::Earlier, height * 0.5);
+        assert!(!chat.asking(), "{evicted}: {}", chat.state());
+        chat.wheel(48.0);
+        assert!(chat.asking(), "{evicted}: {}", chat.state());
+        chat.reader.runtime_mut().set_visible(false).unwrap();
+        if evicted {
+            chat.reader.runtime_mut().release_transcript_presentation();
+        }
+        chat.settle(Ok(()));
+        assert!(!chat.asking(), "{evicted}: {}", chat.state());
+        assert!(
+            chat.reader.runtime().history_space.watch().is_none(),
+            "hidden chat must not start watch"
+        );
+        if evicted {
+            // Rehydrating the same unchanged window must not clear the request.
+            let mut rehydrated = (*chat.reader.runtime().snapshot).clone();
+            rehydrated.items = chat.items[chat.start..chat.start + WINDOW]
+                .iter()
+                .cloned()
+                .map(Arc::new)
+                .collect();
+            chat.reader
+                .runtime_mut()
+                .observe_requested_page(&rehydrated);
+        }
+        chat.reader.runtime_mut().set_visible(true).unwrap();
+        if evicted {
+            chat.show();
+        }
+        let messages = chat.reader.frame().redraw();
+        chat.take(messages);
+        chat.step();
+        assert!(
+            chat.reader.runtime().history_space.watch().is_some(),
+            "shown short chat must restart page watch ({evicted}): {}",
+            chat.state()
+        );
+        chat.time_passes();
+        chat.step();
+        assert!(
+            chat.offers_retry() && !chat.asking(),
+            "{evicted}: {}",
+            chat.state()
+        );
+    }
+}
+
+#[test]
+fn a_joined_answer_still_ends_at_its_last_part() {
+    let answer = "a".repeat(chat::TRANSCRIPT_PART_BYTES + 10);
+    let mut chat = Conversation::folded(64);
+    chat.reader.publish(|snapshot| {
+        snapshot.generation += 1;
+        snapshot.items = logical_prose::parts("answer", &answer, 0..2);
+        snapshot.has_later = true;
+        snapshot.history.after = 10;
+    });
+    assert_eq!(chat.reader.runtime().snapshot.items.len(), 1);
+    chat.reader
+        .runtime_mut()
+        .window_asked(Some(Page::Newer), None);
+    chat.reader.publish(|snapshot| {
+        snapshot.generation += 1;
+        snapshot.items.insert(0, Arc::new(ran_command(0)));
+        snapshot.history.before -= 1;
+    });
+    assert_eq!(
+        chat.reader.runtime().history_space.requested(),
+        Some(Page::Newer)
+    );
+    chat.reader.publish(|snapshot| {
+        snapshot.generation += 1;
+        snapshot.items.push(Arc::new(ran_command(1)));
+        snapshot.history.after -= 1;
+    });
+    assert_eq!(chat.reader.runtime().history_space.requested(), None);
+}
+
+#[test]
+fn a_late_page_cannot_satisfy_a_seek_farther_back() {
+    let mut chat = Conversation::folded(64);
+    let far = (chat.start - 90) as u64;
+    let near = (chat.start - 20) as u64;
+    let runtime = chat.reader.runtime_mut();
+    runtime.window_asked(None, Some(near));
+    runtime.window_asked(None, Some(far));
+    runtime.sought = Some(far);
+    chat.start -= 52;
+    chat.show();
+    assert_eq!(
+        chat.reader.runtime().history_space.requested(),
+        Some(Page::Earlier)
+    );
+    chat.start -= 70;
+    chat.show();
+    assert_eq!(chat.reader.runtime().history_space.requested(), None);
 }
 
 /// A timer can wake just after a new connection has accepted a request for
@@ -1208,16 +1433,7 @@ impl Conversation {
 fn older_messages_read_ahead_are_not_the_page_asked_for() {
     let mut chat = Conversation::asking_for_earlier();
     chat.settle(Ok(()));
-    let mut older: Vec<_> = (0..100)
-        .map(|n| chat::Item {
-            id: format!("older{n}"),
-            ..ran_command(n)
-        })
-        .collect();
-    older.append(&mut chat.items);
-    chat.items = older;
-    chat.start += 100;
-    chat.show();
+    chat.read_ahead();
     chat.start -= WINDOW / 2;
     chat.show();
     assert!(!chat.reader.runtime().window_taken(), "{}", chat.state());
