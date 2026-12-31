@@ -986,6 +986,29 @@ def _run_cagents_no_start_retry(args, *, deadline_sec=60.0):
         time.sleep(0.3)
 
 
+BACKGROUND_AGENTS = ("Map the affected files", "Check the build steps")
+
+
+def background_frames(turn, *, finished):
+    """Claude starts each Agent as a task and later reports how that task ended."""
+    for number, description in enumerate(BACKGROUND_AGENTS, 1):
+        tool = f"agent-{turn}-{number}"
+        task = f"task-{tool}"
+        if finished:
+            yield {"type": "system", "subtype": "task_notification", "uuid": f"{tool}-done",
+                   "task_id": task, "tool_use_id": tool, "status": "completed", "summary": f"{description} done"}
+            continue
+        call = {"type": "tool_use", "id": tool, "name": "Agent",
+                "input": {"description": description, "subagent_type": "Explore", "run_in_background": True}}
+        yield {"type": "assistant", "uuid": f"{tool}-call",
+               "message": {"id": tool, "role": "assistant", "content": [call]}}
+        yield {"type": "system", "subtype": "task_started", "uuid": f"{tool}-started",
+               "task_id": task, "tool_use_id": tool, "task_type": "local_agent", "description": description}
+        yield {"type": "user", "uuid": f"{tool}-ack", "tool_use_result": {"status": "async_launched", "agentId": task},
+               "message": {"role": "user", "content": [
+                   {"type": "tool_result", "tool_use_id": tool, "content": "Launched"}]}}
+
+
 def run_provider_work(history, turn_str, step_str):
     """Fake Claude fixture-work hook executed inside chat-composer-claude.sh."""
     config = require_fixture_home("CLAUDE_CONFIG_DIR")
@@ -1479,6 +1502,10 @@ def run_provider_work(history, turn_str, step_str):
         }))
         print(json.dumps({"_sleep": sleep_sec}))
         return 0
+
+    if kind == "prompt" and opts.get("agents") == "yes" and step in (1, steps_total + 1):
+        for frame in background_frames(turn, finished=step > steps_total):
+            print(json.dumps(frame))
 
     if step <= steps_total:
         call_id = f"work-{turn}-{step}"

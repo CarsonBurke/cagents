@@ -611,6 +611,7 @@ class Runner(unittest.TestCase):
             self.assertEqual("--button --app of/the/commit.py --restart" in (self.state / "arguments").read_text(), bool(walk))
             self.assertIn("--restart --steps --providers", (self.state / "arguments").read_text())
             self.assertEqual("--app" in (self.state / "arguments").read_text(), bool(walk))
+            self.assertIn("--hold 24", (self.state / "arguments").read_text())
 
 
 if __name__ == "__main__":

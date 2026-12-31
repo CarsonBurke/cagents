@@ -940,11 +940,11 @@ class Installers(unittest.TestCase):
 class Switching(unittest.TestCase):
     """What the old service says while nobody serves yet, and what the run makes of it."""
 
-    def run_on(self, said, asks_itself=True, installer=None, rc=None):
+    def run_on(self, said, asks_itself=True, installer=None, rc=None, leg=1):
         """A switch in which another service serves once the old one has said all of `said`."""
         run = proof.Proof.__new__(proof.Proof)
         run.asks_itself, run.patience = asks_itself, 5.0
-        run.legs = [{"leg": 1, "presses": 1}]
+        run.legs = [{"leg": leg, "presses": 1}]
         run.press = lambda target: (time.monotonic(), 1)
         run.gave_up = lambda: rc is not None and not said
         said = list(said)
@@ -959,6 +959,21 @@ class Switching(unittest.TestCase):
     def test_a_command_that_has_not_asked_yet_is_waited_for(self):
         (served, _), leg = self.run_on([(False, None), (False, None), (True, None), None], asks_itself=False)
         self.assertEqual((served, "put_off" in leg), (7.0, False))
+
+    def test_the_service_naming_why_it_refused_is_an_update_failure(self):
+        failures = []
+        run = SimpleNamespace(setup=lambda: None, give_up=lambda: None,
+                              run_kills=lambda: self.run_on([(True, None), (False, "background work")], asks_itself=False),
+                              record_failure=lambda *args: failures.append(args))
+        proof.carry_out(run)
+        self.assertEqual(failures, [("update_failed", "switch", "the old service goes on: background work")])
+
+    def test_a_first_press_can_fail_before_the_first_poll(self):
+        with self.assertRaisesRegex(proof.UpdateRefused, "background work"):
+            self.run_on([(False, "background work")], asks_itself=False)
+        # A previous refusal is still visible when the next command hasn't asked yet.
+        (served, _), _ = self.run_on([(False, "previous failure"), (True, None)], asks_itself=False, leg=2)
+        self.assertEqual(served, 7.0)
 
     def test_a_service_asks_again_by_itself_for_what_a_command_wants(self):
         _, leg = self.run_on([(True, None), (False, None), (True, None)], asks_itself=False)
@@ -1214,6 +1229,110 @@ class Installed(unittest.TestCase):
         self.assertIsInstance(windows.error, OSError)
 
 
+class BackgroundTurn(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.store = Path(folder.name) / "workspace.sqlite3"
+        with closing(sqlite3.connect(self.store)) as db, db:
+            db.execute("CREATE TABLE agent_runs(id, agent, state)")
+            db.execute("INSERT INTO agent_runs VALUES ('original','a','running'),('newer','a','running')")
+        self.events = [{"event": "prompt_start", "token": "held", "at": 1}]
+        self.count = 2
+        self.errors = []
+
+        def cli(*command):
+            if command[:2] == ("agent", "spawn"):
+                self.assertIn("agents=yes", command[-1])
+                return 0, {"data": {"agent": {"id": "a"}, "run": {"id": "original"}}}, "", ""
+            self.assertEqual(command, ("daemon", "restart", "--check"))
+            return 0, {"data": {"background_subagents": self.count}}, "", ""
+
+        run = SimpleNamespace(workspace_db_path=self.store, cli=cli, whole_ledger=lambda: self.events,
+                              project=folder.name, launches_besides=0, next_token=lambda _: "held",
+                              record_failure=lambda kind, area, detail: self.errors.append((kind, area)))
+        self.turn = proof.BackgroundTurn(run)
+        self.turn.run, self.turn.agent = "original", "a"
+        self.leg = {"ended_at": 3}
+
+    def state(self, state):
+        with closing(sqlite3.connect(self.store)) as db, db:
+            db.execute("UPDATE agent_runs SET state = ? WHERE id='original'", (state,))
+
+    def test_an_unavailable_count_is_neither_no_agents_nor_a_stuck_agent(self):
+        for expected in (2, 0):
+            self.count = None
+            with patch.object(proof.time, "sleep", side_effect=lambda _: setattr(self, "count", expected)):
+                self.assertEqual(self.turn.count(), expected)
+        self.count = None
+        with patch.object(proof, "comes_true", side_effect=lambda check, _: check()):
+            with self.assertRaisesRegex(RuntimeError, "couldn't count"):
+                self.turn.count()
+        for malformed in (False, -1, "0"):
+            self.count = malformed
+            with self.assertRaisesRegex(RuntimeError, "couldn't count"):
+                self.turn.count()
+
+    def test_carries_the_original_run_and_does_not_leave_work_running(self):
+        self.turn.start(2, 1)
+        self.turn.carried(self.leg, ())
+        self.count = 0
+        self.state("succeeded")
+        self.events.append({"event": "prompt_done", "token": "held", "at": 4})
+        self.turn.proof.conversation = lambda _: [said("user", self.turn.prompt), said("tool", "step-1-held"),
+                                                   said("tool", "step-2-held"), said("assistant", "Completed held")]
+        self.turn.settled()
+        self.assertEqual(self.errors, [])
+        self.assertEqual(self.leg["background_agents"], {"before": 2, "remaining": 0, "run_after": "running",
+                                                        "stop_announced": False, "final": "succeeded"})
+
+    def test_when_a_chat_is_already_waiting_and_the_other_idle_both_keep_their_work(self):
+        run = object.__new__(proof.Proof)
+        run.options, run.installer_hold = SimpleNamespace(hold=12), 0
+        run.chats, run.pending_approvals, run.idle = {"one": {}, "two": {}}, {"one": {}}, {"two"}
+        run.others = SimpleNamespace(chats={}, hold=lambda *_: None)
+        run.send_all = lambda kind, prompts, kill: self.assertFalse(prompts) or {}
+        run.whole_ledger = lambda: self.events + [{"event": "prompt_start", "token": "ordinary"}]
+        run.background_turn = self.turn
+        run.hold_turns(1)
+        self.assertEqual(run.to_work, 1)
+        self.assertEqual([row["token"] for row in run._read_ledger()], ["ordinary"])
+        self.assertEqual((run.pending_approvals, run.idle), ({"one": {}}, {"two"}))
+
+    def test_a_different_active_run_and_another_chats_warning_do_not_cover_the_loss(self):
+        self.state("interrupted")
+        self.turn.carried(self.leg, ["check-build-2: its current turn stops"])
+        self.assertEqual(self.errors, [("background_turn_lost", "chats")])
+        self.errors.clear()
+        self.turn.carried(self.leg, ["check-build: its current turn does not stop"])
+        self.assertEqual(self.errors, [("background_turn_lost", "chats")])
+        self.errors.clear()
+        for warning in ("its current turn is interrupted", "its current turn will be interrupted",
+                        "its current turn and its 2 background tasks stop",
+                        "its current turn and its 2 background tasks (“Map” and “Check”) stop",
+                        "Updating now stops this agent’s current turn"):
+            with self.subTest(warning=warning):
+                self.turn.carried(self.leg, [f"check-build: {warning}; after the update it carries on."])
+                self.assertFalse(self.errors)
+        self.turn.settled()
+        self.assertEqual(self.errors, [("background_agents_stuck", "chats")])
+
+    def test_ending_before_the_handoff_is_a_missed_case_afterwards_is_allowed(self):
+        self.state("succeeded")
+        self.events.append({"event": "prompt_done", "token": "held", "at": 4})
+        self.turn.carried(self.leg, ())
+        self.assertFalse(self.errors)
+        self.events[-1]["at"] = 2
+        self.turn.carried(self.leg, ())
+        self.assertEqual(self.errors, [("background_turn_missed", "harness")])
+
+    def test_absent_or_unknown_before_the_update_is_not_a_success(self):
+        with patch.object(proof, "comes_true", lambda met, seconds: met()):
+            for self.count in (0, 1, None):
+                with self.subTest(count=self.count), self.assertRaises(RuntimeError):
+                    self.turn.start(2, 1)
+
+
 class WaitingBot(unittest.TestCase):
     """The headless run that asks permission before the first switch."""
 
@@ -1293,6 +1412,7 @@ class WaitingBot(unittest.TestCase):
 
     def test_it_waits_at_the_first_switch_after_preparation_and_never_starts_a_second_run(self):
         run = self.bot.proof
+        run.route = ["0.2.23", "0.2.24"]
         with patch.object(proof.Proof, "hold_turns"), patch.object(proof, "WaitingBot") as waiting:
             run.hold_turns(1)
             waiting.assert_not_called()

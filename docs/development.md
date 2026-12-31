@@ -4737,6 +4737,11 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   shows it, so under those it isn't opened. A second bot waits for permission to run
   a command during the update. Its run must end or let the user approve that same
   command once. The bot must stay enabled with its settings intact through restart.
+  With releases from 0.2.20 on, another Claude chat starts two background agents
+  alongside those turns. Its run has to continue unless the window said before
+  confirmation that the update would stop that chat's turn. No background agent
+  should still appear to be working once the chats finish. Earlier versions have
+  no read-only command for counting running background agents.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 
