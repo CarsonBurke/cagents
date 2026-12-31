@@ -400,15 +400,16 @@ ls "$feed/download" | sed "s|^|feed $feed offers |" >> "$FIXTURE/prove-feed.log"
 ls "$feed/latest/download" | sed "s|^|feed $feed latest |" >> "$FIXTURE/prove-feed.log"
 cat "$feed"/download/*/cagents-*.tar.gz > "$FIXTURE/proved-archive"
 echo "prove-update: at work"
-if [[ -e $FIXTURE/prove-hangs ]]; then
-    trap 'echo stopped >> "$FIXTURE/prove-stopped"; exit 143' TERM
-    echo running > "$FIXTURE/prove-running"
-    sleep 60 & wait
-fi
 if [[ -e $FIXTURE/prove-report ]]; then
     cp "$FIXTURE/prove-report" "$report"
 else
     echo '{"failures": [], "route": ["0.2.3", "0.2.4"], "draft_left": true, "restarted_ms": 1200, "app": [{"part": "window"}], "github_bytes": 9, "legs": [{"way": "by itself"}]}' > "$report"
+fi
+# Even a valid report and a successful exit on TERM must not make an interrupted run pass.
+if [[ -e $FIXTURE/prove-hangs ]]; then
+    trap 'echo stopped >> "$FIXTURE/prove-stopped"; exit 0' TERM
+    echo running > "$FIXTURE/prove-running"
+    sleep 60 & wait
 fi
 exit "$(cat "$FIXTURE/prove-status" 2>/dev/null || echo 0)"
 """
@@ -1228,6 +1229,48 @@ class ReleaseCut(unittest.TestCase):
                 self.assertIn("did not pass", result.stderr)
                 self.assertFalse((self.host / ".cache/cagents-release-rehearsal/passed-0.2.4.txt").exists())
 
+    def test_the_rehearsal_deadline_includes_checking_origin(self):
+        release = self.repo / "scripts/release"
+        release.write_text(release.read_text().replace("REHEARSAL_SECONDS=7200", "REHEARSAL_SECONDS=2"))
+        self.tool(self.bin / "git", r"""#!/bin/bash
+if [[ " $* " == *" ls-remote "* ]]; then
+    # This git holds the output pipe open even after its shell exits on TERM.
+    trap "" TERM
+    touch "$FIXTURE/started-check"
+    sleep 8
+    touch "$FIXTURE/outlived-the-timeout"
+    exit 1
+fi
+exec /usr/bin/git "$@"
+""")
+        result = self.release("rehearse", "0.2.4")
+        self.assertTrue((self.root / "started-check").exists(), result.stderr)
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertIn("rehearsal timed out", result.stderr)
+        self.assertFalse((self.root / "outlived-the-timeout").exists())
+        self.assertFalse((self.root / "ssh.log").exists())
+
+    def test_the_host_times_out_the_draft_download_without_the_clients_help(self):
+        self.drafted()
+        self.tool(self.bin / "timeout", r"""#!/bin/bash
+[[ $1 == --verbose && $2 == --kill-after=120 && $3 -gt 0 && $3 -le 7200 ]] || exit 99
+shift 3
+exec /usr/bin/timeout --verbose --kill-after=2 2 "$@"
+""")
+        self.tool(self.bin / "gh", r"""#!/bin/bash
+if [[ $1 == release && $2 == download && $3 == v0.2.4 ]]; then
+    touch "$FIXTURE/started-download"
+    exec sleep 60
+fi
+""" + GH)
+        result = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertTrue((self.root / "started-download").exists(), result.stderr)
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertIn("rehearsal timed out on", result.stderr)
+        cache = self.host / ".cache/cagents-release-rehearsal"
+        self.assertFalse(any(cache.glob("incoming-*")))
+        self.assertFalse((cache / "passed-0.2.4.txt").exists())
+
     def test_an_interrupt_stops_the_hosts_run_and_frees_its_lock(self):
         self.cut_signed()
         (self.root / "prove-hangs").touch()
@@ -1253,6 +1296,7 @@ class ReleaseCut(unittest.TestCase):
         while any(path.name.startswith("incoming-") for path in cache.iterdir()):
             self.assertLess(time.monotonic(), deadline, "the host kept the interrupted run's files")
             time.sleep(0.1)
+        self.assertFalse((cache / "passed-0.2.4.txt").exists())
         (self.root / "prove-hangs").unlink()
         self.assertEqual(self.release("rehearse", "0.2.4").returncode, 0)
 
