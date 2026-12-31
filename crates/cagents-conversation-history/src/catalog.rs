@@ -956,6 +956,7 @@ mod tests {
         collect(
             root.path(),
             3,
+            None,
             &mut budget,
             &AtomicBool::new(false),
             &mut files,

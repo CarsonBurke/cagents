@@ -2578,46 +2578,40 @@ mod acp_muse_extensions {
         let (turn, _) = driver.confirm_turn_started(&prompt_step);
 
         let sub_id = "01a2c8e9-7777-7000-8000-000000000099";
-        let spawned = driver
-            .adapter_mut()
-            .receive(driver.update_frame(json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "spawn-1",
-                "name": "subagent_spawn",
-                "status": "completed",
-                "rawInput": {"task_name": "checker", "objective": "Check build"},
-                "rawOutput": {"subagent_id": sub_id}
-            })))
-            .unwrap();
+        let spawn_frame = driver.update_frame(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "spawn-1",
+            "name": "subagent_spawn",
+            "status": "completed",
+            "rawInput": {"task_name": "checker", "objective": "Check build"},
+            "rawOutput": {"subagent_id": sub_id}
+        }));
+        let spawned = driver.adapter_mut().receive(spawn_frame).unwrap();
         assert!(spawned.events.iter().any(|event| matches!(
             event,
             Event::Subagent { id, status: Some(chat::ToolStatus::Running), .. } if id == "tool:spawn-1"
         )));
 
-        let usage = driver
-            .adapter_mut()
-            .receive(driver.update_frame(json!({
-                "sessionUpdate": "usage_update",
-                "used": 4200,
-                "size": 128000
-            })))
-            .unwrap();
+        let usage_frame = driver.update_frame(json!({
+            "sessionUpdate": "usage_update",
+            "used": 4200,
+            "size": 128000
+        }));
+        let usage = driver.adapter_mut().receive(usage_frame).unwrap();
         assert!(usage.events.iter().any(|event| matches!(
             event,
             Event::Usage(u) if u.context_tokens == 4200 && u.context_limit == 128000
         )));
 
-        let report = driver
-            .adapter_mut()
-            .receive(driver.update_frame(json!({
-                "sessionUpdate": "user_message_chunk",
-                "content": {
-                    "type": "text",
-                    "text": format!("<subagent_result subagent_id=\"{sub_id}\" task_name=\"checker\"><result>Build is green.</result></subagent_result>")
-                },
-                "_meta": {"dev.muse": {"source": "subagent_result", "subagent_id": sub_id}}
-            })))
-            .unwrap();
+        let report_frame = driver.update_frame(json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": {
+                "type": "text",
+                "text": format!("<subagent_result subagent_id=\"{sub_id}\" task_name=\"checker\"><result>Build is green.</result></subagent_result>")
+            },
+            "_meta": {"dev.muse": {"source": "subagent_result", "subagent_id": sub_id}}
+        }));
+        let report = driver.adapter_mut().receive(report_frame).unwrap();
         assert!(report.events.iter().any(|event| matches!(
             event,
             Event::Item(item) if matches!(
