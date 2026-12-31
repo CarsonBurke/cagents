@@ -1180,6 +1180,10 @@ impl Runtime {
             && !self.followups_go_after(snapshot)
             && !self.update_holds
         {
+            if !waited && let Some(next) = &mut self.next_account {
+                // The reader's stop holds them now, whatever the move did.
+                next.forget_hold();
+            }
             self.followups_stopped = true;
         }
         if self.followups_stopped != waited {
@@ -1675,6 +1679,9 @@ impl Runtime {
             }
             match answer {
                 Some(removal) if removal.removed && !recall.returns => {}
+                Some(removal) if removal.removed && recall.moves.is_some() => {
+                    self.queue_from_provider(recall);
+                }
                 Some(removal) if removal.removed => {
                     let queued = match recall.message.delivery {
                         chat::QueueDelivery::NextStep | chat::QueueDelivery::WithAgent => {

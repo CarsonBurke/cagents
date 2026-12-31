@@ -942,7 +942,9 @@ impl Cagents {
                     Task::none()
                 };
                 let automatic_mode = automatic_submit
-                    .filter(|send| !disconnected && send.cancelled.is_none())
+                    // What waits here goes once connected again, so the
+                    // settings it meets there are compared all the same.
+                    .filter(|send| (send.queue || !disconnected) && send.cancelled.is_none())
                     .and_then(|send| self.automatic_send_after_switch(target, send));
                 let submitted = if let Some(mode) = automatic_mode {
                     self.handle_chat_ui(Action::Submit(target, mode))
