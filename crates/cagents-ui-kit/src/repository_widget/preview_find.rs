@@ -56,14 +56,6 @@ pub(super) fn next_generation() -> u64 {
     GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
-/// What a preview's text was read from: the generation of its text and
-/// parse, and whether it was drawn as Markdown or as plain text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Source {
-    generation: u64,
-    markdown: bool,
-}
-
 /// The rendered text of a preview, every block on its own lines, and where
 /// each block starts in it.
 #[derive(Debug, Default)]
@@ -144,7 +136,8 @@ struct Query {
 
 #[derive(Debug, Default)]
 pub(super) struct PreviewFind {
-    corpus: Option<(Source, Corpus)>,
+    /// The rendered text, and the generation of the parse it was read from.
+    corpus: Option<(u64, Corpus)>,
     query: Option<Query>,
     blocks: HashMap<usize, Block>,
     total: usize,
@@ -156,28 +149,22 @@ pub(super) struct PreviewFind {
 }
 
 impl PreviewFind {
-    /// Searches the preview of `items` (or of `text`, for a document drawn
-    /// as plain text) for `query`, unless it already has. Returns whether
-    /// the query changed, which moves the reader to its first match; a
-    /// document that changed under the same query keeps the reader's place.
+    /// Searches the preview of `items` for `query`, unless it already has.
+    /// Returns whether the query changed, which moves the reader to its first
+    /// match; a document that changed under the same query keeps the reader's
+    /// place.
     pub(super) fn sync(
         &mut self,
         generation: u64,
         items: &[markdown::Item],
-        text: &str,
-        markdown: bool,
         style: markdown::Style,
         query: &str,
         options: FindOptions,
     ) -> bool {
-        let source = Source {
-            generation,
-            markdown,
-        };
         let corpus_current = self
             .corpus
             .as_ref()
-            .is_some_and(|(current, _)| *current == source);
+            .is_some_and(|(current, _)| *current == generation);
         let wanted = Query {
             text: query.to_owned(),
             options,
@@ -189,12 +176,8 @@ impl PreviewFind {
         let place = self.current;
         if !corpus_current {
             let mut corpus = Corpus::default();
-            if markdown {
-                corpus.walk(items, style);
-            } else {
-                corpus.push(text.as_ptr().addr(), text);
-            }
-            self.corpus = Some((source, corpus));
+            corpus.walk(items, style);
+            self.corpus = Some((generation, corpus));
         }
         let (_, corpus) = self.corpus.as_ref().expect("corpus was just read");
         self.blocks.clear();
@@ -529,15 +512,7 @@ mod tests {
     ) -> (Arc<[markdown::Item]>, PreviewFind) {
         let items = crate::code_fence::parse(source);
         let mut find = PreviewFind::default();
-        find.sync(
-            next_generation(),
-            &items,
-            source,
-            true,
-            style(),
-            query,
-            options,
-        );
+        find.sync(next_generation(), &items, style(), query, options);
         (items, find)
     }
 
@@ -667,14 +642,14 @@ mod tests {
         let items = crate::code_fence::parse(source);
         let first = next_generation();
         let mut find = PreviewFind::default();
-        assert!(find.sync(first, &items, source, true, style(), "one", any));
+        assert!(find.sync(first, &items, style(), "one", any));
         assert_eq!(find.total(), 2);
         find.step(true);
-        assert!(!find.sync(first, &items, source, true, style(), "one", any));
+        assert!(!find.sync(first, &items, style(), "one", any));
         assert_eq!(find.current(), 1, "an unchanged search keeps its place");
         let edited = crate::code_fence::parse("one one one");
         let reloaded = next_generation();
-        assert!(!find.sync(reloaded, &edited, "one one one", true, style(), "one", any));
+        assert!(!find.sync(reloaded, &edited, style(), "one", any));
         assert_eq!(
             (find.total(), find.current()),
             (3, 1),
@@ -682,31 +657,9 @@ mod tests {
         );
         let shorter = crate::code_fence::parse("one");
         let shortened = next_generation();
-        find.sync(shortened, &shorter, "one", true, style(), "one", any);
+        find.sync(shortened, &shorter, style(), "one", any);
         assert_eq!((find.total(), find.current()), (1, 0));
-        assert!(find.sync(shortened, &shorter, "one", true, style(), "on", any));
-    }
-
-    #[test]
-    fn plain_text_previews_are_one_block_and_follow_new_text() {
-        let any = FindOptions::default();
-        let text = "fn main() {}\n// main\n";
-        let mut find = PreviewFind::default();
-        find.sync(next_generation(), &[], text, false, style(), "main", any);
-        let target = Id::unique();
-        assert_eq!(
-            find.marks(text.as_ptr().addr(), &target).unwrap().ranges,
-            &[3..7, 16..20]
-        );
-        // Plain text parses to no items at all, so only the generation says
-        // the text was replaced.
-        let edited = "main";
-        find.sync(next_generation(), &[], edited, false, style(), "main", any);
-        assert_eq!(find.total(), 1);
-        assert_eq!(
-            find.marks(edited.as_ptr().addr(), &target).unwrap().ranges,
-            &[0..4]
-        );
+        assert!(find.sync(shortened, &shorter, style(), "on", any));
     }
 
     #[test]

@@ -2791,16 +2791,24 @@ fn a_path_with_a_line_opens_the_file_at_that_line() {
 }
 
 fn completion_find_fixture() -> (Editor, tempfile::TempDir, CardId, LspDocumentId) {
+    completion_find_fixture_at("code.rs")
+}
+
+/// [`completion_find_fixture`] over a file that has a preview as well as a
+/// language server, which hides the buffer.
+fn previewable_completion_find_fixture() -> (Editor, tempfile::TempDir, CardId, LspDocumentId) {
+    completion_find_fixture_at("code.md")
+}
+
+fn completion_find_fixture_at(name: &str) -> (Editor, tempfile::TempDir, CardId, LspDocumentId) {
     let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("code.rs"), "tail tail\n").unwrap();
+    std::fs::write(directory.path().join(name), "tail tail\n").unwrap();
     let mut app = editor();
-    let card = add(
-        &mut app,
-        directory.path().to_str().unwrap(),
-        Some("code.rs"),
-    );
+    let card = add(&mut app, directory.path().to_str().unwrap(), Some(name));
     load_selected(&mut app, card);
-    app.lsp = LspManager::new(AppSettings::default().language_servers);
+    let mut servers = AppSettings::default().language_servers;
+    servers[0].languages[0].extensions.push("md".into());
+    app.lsp = LspManager::new(servers);
     app.language_server_assistance = true;
     app.tab_mut(card).unwrap().runtime.resync_lsp();
     drop(app.drain(card));
@@ -2819,7 +2827,7 @@ fn language_actions_wait_for_the_buffer_and_a_diagnostic_click_shows_it() {
         .build()
         .unwrap();
     let _entered = executor.enter();
-    let (mut app, _directory, card, doc) = completion_find_fixture();
+    let (mut app, _directory, card, doc) = previewable_completion_find_fixture();
     drop(
         app.tab_mut(card)
             .unwrap()
@@ -4069,7 +4077,7 @@ fn standalone_deferred_find_admission_preserves_rejected_callbacks_and_retires_r
         .unwrap();
     let _entered = executor.enter();
     for hidden in [false, true] {
-        let (mut app, _directory, card, doc) = completion_find_fixture();
+        let (mut app, _directory, card, doc) = previewable_completion_find_fixture();
         drop(app.update(Message::Repository(RepositoryAction::OpenFind { card })));
         drop(
             app.update(Message::Repository(RepositoryAction::FindOptionsChanged {

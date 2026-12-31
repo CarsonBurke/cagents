@@ -230,6 +230,67 @@ pub fn view_with_review<'a, R: DiffReviewHost>(
         .into()
 }
 
+/// A view of the open file that the header's switcher offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileView {
+    Preview,
+    Information,
+    Edit,
+    Diff,
+}
+
+/// The views the pane's file has, in the order the header lists them. A
+/// switcher offers a choice, so one view alone is none.
+pub(super) fn file_views(runtime: &RepositoryRuntime) -> Vec<FileView> {
+    let text = |preview| {
+        if preview {
+            vec![FileView::Preview, FileView::Edit]
+        } else {
+            vec![FileView::Edit]
+        }
+    };
+    let mut views = match &runtime.document {
+        DocumentState::None => return Vec::new(),
+        // Not read yet: the name says what it almost always turns out to be.
+        DocumentState::Loading { predecessor: None } => {
+            let Some(selected) = &runtime.selected else {
+                return Vec::new();
+            };
+            let path = selected.path.as_path();
+            if image::ImageFormat::from_path(path).is_ok() {
+                vec![FileView::Preview]
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+            {
+                vec![FileView::Information]
+            } else {
+                text(
+                    crate::editor::language::markdown_by_name(path) == Some(true)
+                        || preview::standalone(path),
+                )
+            }
+        }
+        DocumentState::Editable(document)
+        | DocumentState::Loading {
+            predecessor: Some(document),
+        } => text(document.has_preview()),
+        DocumentState::Image { .. } => vec![FileView::Preview],
+        DocumentState::ReadOnly { .. }
+        | DocumentState::Failed { .. }
+        | DocumentState::Pdf { .. } => vec![FileView::Information],
+    };
+    // A folder without Git has nothing to compare against, ever: an inactive
+    // Diff there would only promise a view this pane can never open.
+    if !runtime.directory_only {
+        views.push(FileView::Diff);
+    }
+    if views.len() < 2 {
+        views.clear();
+    }
+    views
+}
+
 /// The focus target of the card's editable buffer.
 ///
 /// Derived from the card rather than minted, so it is the same id on every
@@ -699,11 +760,6 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
         None,
         space::S,
     );
-    // Noneditable and failed files
-    // still expose file information, so inspecting a binary diff is reversible.
-    // Committed and pull-request diffs hold no document (`DocumentState::None`),
-    // so they have no file-information surface to switch to.
-    //
     // A file still on its way is shown as the text it almost always is, Edit
     // selected and nothing pressable, rather than as file information for a
     // moment.
@@ -711,76 +767,55 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
         runtime.document,
         DocumentState::Loading { predecessor: None }
     );
-    let has_editor_surface = !matches!(runtime.document, DocumentState::None);
-    let modes: Option<Element<'a, RepositoryAction>> = has_editor_surface.then(|| {
-        let file_information = matches!(
-            runtime.document,
-            DocumentState::ReadOnly { .. }
-                | DocumentState::Failed { .. }
-                | DocumentState::Pdf { .. }
-        );
-        let preview = icon_button(
-            Icon::Preview,
-            if file_information {
-                "View file information"
-            } else {
-                "Preview file"
-            },
-        )
-        .selected(
-            runtime.source_surface == SourceSurface::Editor
-                && (!editable || !editing)
-                && (file_information || runtime.offers_markdown_mode(true)),
-        )
-        .on_press_maybe(
-            (if file_information {
-                !runtime.is_saving()
-            } else {
-                runtime.can_apply_markdown_mode(true)
-            })
-            .then(|| {
-                if file_information {
-                    RepositoryAction::ApplySourceSurface { card, diff: false }
-                } else {
-                    RepositoryAction::ApplyMarkdownMode {
-                        card,
-                        preview: true,
-                    }
-                }
-            }),
-        );
-        let preview = if editable {
-            preview
-        } else {
-            preview.id(focus_restore_id(card))
-        };
-        let edit = icon_button(Icon::Edit, "Edit file")
-            .selected((editable || opening) && editing)
-            .on_press_maybe(runtime.can_apply_markdown_mode(false).then(|| {
-                RepositoryAction::ApplyMarkdownMode {
-                    card,
-                    preview: false,
-                }
-            }));
-        let edit = if editable {
-            edit.id(focus_restore_id(card))
-        } else {
-            edit
-        };
-        let mut modes = vec![preview.into(), edit.into()];
-        // A folder without Git has nothing to compare against, ever: an inactive
-        // Diff there would only promise a view this pane can never open.
-        if !runtime.directory_only {
-            modes.push(
-                icon_button(Icon::Diff, "View diff")
+    let views = file_views(runtime);
+    // The keyboard comes back to the buffer's own view, or to the first.
+    let restored = if editable {
+        Some(FileView::Edit)
+    } else {
+        views.first().copied()
+    };
+    let reading = runtime.source_surface == SourceSurface::Editor && !opening;
+    let modes: Option<Element<'a, RepositoryAction>> = (!views.is_empty()).then(|| {
+        let buttons = views.iter().map(|&view| -> Element<'a, RepositoryAction> {
+            let button = match view {
+                FileView::Preview => icon_button(Icon::Preview, "Preview file")
+                    .selected(reading && (!editable || !editing))
+                    .on_press_maybe(runtime.can_apply_markdown_mode(true).then(|| {
+                        RepositoryAction::ApplyMarkdownMode {
+                            card,
+                            preview: true,
+                        }
+                    })),
+                // Committed and pull-request diffs hold no document, so they
+                // have no file information to switch to. This keeps inspecting
+                // a binary diff reversible.
+                FileView::Information => icon_button(Icon::Info, "View file information")
+                    .selected(reading)
+                    .on_press_maybe(
+                        (!opening && !runtime.is_saving())
+                            .then_some(RepositoryAction::ApplySourceSurface { card, diff: false }),
+                    ),
+                FileView::Edit => icon_button(Icon::Edit, "Edit file")
+                    .selected((editable || opening) && editing)
+                    .on_press_maybe(runtime.can_apply_markdown_mode(false).then(|| {
+                        RepositoryAction::ApplyMarkdownMode {
+                            card,
+                            preview: false,
+                        }
+                    })),
+                FileView::Diff => icon_button(Icon::Diff, "View diff")
                     .selected(
                         runtime.source_surface == SourceSurface::Diff && runtime.can_show_diff(),
                     )
-                    .on_press_maybe(show_diff(card, runtime))
-                    .into(),
-            );
-        }
-        crate::ui_controls::segmented_controls(modes)
+                    .on_press_maybe(show_diff(card, runtime)),
+            };
+            if restored == Some(view) {
+                button.id(focus_restore_id(card)).into()
+            } else {
+                button.into()
+            }
+        });
+        crate::ui_controls::segmented_controls(buttons.collect())
     });
     // Saving shows while there is something to save. It takes its room from
     // the name, so it moves none of the controls as it comes and goes.
@@ -3193,19 +3228,6 @@ pub(super) fn editable_document_view<'a>(
                     document.diagram_pending.is_some(),
                     settings.code_size,
                 )
-            } else if !document.markdown {
-                crate::text_selection::rich::<(), RepositoryAction>([
-                    iced::widget::text::Span::new(document.preview_text.as_str()),
-                ])
-                .font(Font::MONOSPACE)
-                .size(settings.code_size)
-                .marks(find.and_then(|find| {
-                    find.marks(
-                        document.preview_text.as_ptr().addr(),
-                        &runtime.preview_find_target,
-                    )
-                }))
-                .into()
             } else {
                 crate::interaction::track_child_y_bounds(
                     widget::column::with_children(
