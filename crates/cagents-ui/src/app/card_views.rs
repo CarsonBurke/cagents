@@ -30,22 +30,72 @@ impl Cagents {
             .map_or(self.workspace.viewport_width(), |card| card.width())
     }
 
-    /// Whether the pull request card shows its side panel, which holds the
-    /// review's header, summary and files: the person's choice, or else
-    /// whether the card is wide enough for it.
+    /// Whether the pull request card shows the list of its files beside the
+    /// one that is open: the person's choice, or else whether the card is wide
+    /// enough for both.
     pub(super) fn pull_request_side_shown(&self, id: CardId, pane: &PullRequestPane) -> bool {
         !review_files_collapsed(pane, self.pull_request_card_width(id))
     }
 
-    /// Whether the pull request card shows its review's summary, in which
-    /// the review asks its questions and from which its popover hangs: in
-    /// the side panel, or else above the description.
-    pub(super) fn review_summary_shown(&self, id: CardId, pane: &PullRequestPane) -> bool {
+    /// Whether the pull request card shows its review's header, in which the
+    /// review asks its questions and from which its popover hangs: always,
+    /// unless a branch is in its place.
+    pub(super) fn review_summary_shown(&self, pane: &PullRequestPane) -> bool {
         pane.branch.is_none()
-            && (pane.review.shows_description() || self.pull_request_side_shown(id, pane))
     }
 
+    /// A pull request pane, which shows one thing at a time over its whole
+    /// width: what it lists, an issue, or a pull request, whose header stays
+    /// over its pages and its files.
     pub(super) fn pull_request_card_layout<'a>(
+        &'a self,
+        id: CardId,
+        pane: &'a PullRequestPane,
+        width: f32,
+    ) -> Element<'a, Message> {
+        let modal_open = self.modal_is_open();
+        let review = &pane.review;
+        let in_review = move |action| Message::PullRequestReview { card: id, action };
+        if !review.is_open() {
+            if let Some(page) = review.issue_page(width, modal_open) {
+                return page.map(in_review);
+            }
+            return review.browser_across(width, modal_open).map(in_review);
+        }
+        let preparing = self.preparing_pr_checkouts.contains_key(&id);
+        let over = widget::column::with_capacity(3)
+            .push(review.page_header(width, modal_open, preparing))
+            .push(design::horizontal_rule())
+            .push(review.notice(modal_open));
+        let over = Element::from(over).map(in_review);
+        let page: Element<'a, Message> = if let Some(opening) = review.opening_page() {
+            opening.map(in_review)
+        } else if review.shows_description() {
+            let answering = self.answering(pane);
+            Element::from(
+                widget::column::with_capacity(2)
+                    .push(
+                        widget::container(review.description_page(width, answering))
+                            .height(Length::Fill),
+                    )
+                    .push_maybe(
+                        review.left_draft_notice(modal_open, review.draft_room(&pane.runtime)),
+                    ),
+            )
+            .map(in_review)
+        } else {
+            self.pull_request_file_page(id, pane, width)
+        };
+        widget::column::with_capacity(2)
+            .push(over)
+            .push(widget::container(page).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// The file open in a review, with the list of all of them beside it.
+    fn pull_request_file_page<'a>(
         &'a self,
         id: CardId,
         pane: &'a PullRequestPane,
@@ -56,86 +106,54 @@ impl Cagents {
         let panel_width = pane.file_panel_width.clamp(120.0, max_width);
         let modal_open = self.modal_is_open();
         let review = &pane.review;
-        let mut side: Vec<Element<'a, pull_request_review::Action>> = Vec::new();
-        if review.is_open() {
-            side.push(review.header(modal_open, self.preparing_pr_checkouts.contains_key(&id)));
-            side.push(design::horizontal_rule());
-            side.push(review.summary(modal_open));
-            side.push(review.notice(modal_open));
-            side.push(review.file_list(
-                modal_open,
-                review.draft_room(&pane.runtime),
-                &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
-            ));
+        let in_review = move |action| Message::PullRequestReview { card: id, action };
+        let chords =
+            crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts);
+        let toggle = crate::ui_controls::icon_button(
+            Icon::Sidebar,
+            if collapsed {
+                "Show review files"
+            } else {
+                "Hide review files"
+            },
+        )
+        .selected(!collapsed)
+        .on_press_maybe((!modal_open).then_some(Message::ReviewFilePanelToggle {
+            card: id,
+            collapsed: !collapsed,
+        }));
+        let mut controls = Vec::with_capacity(2);
+        controls.extend(
+            review
+                .file_comment_control(modal_open, pane.runtime.can_show_file_discussion())
+                .map(|comment| comment.map(in_review)),
+        );
+        controls.push(toggle.into());
+        let mut main = widget::column::with_capacity(4);
+        // A file still to be opened has no toolbar of its own yet.
+        let controls = crate::ui_controls::toolbar_actions(controls);
+        let (trailing, alone) = if pane.runtime.selected_path().is_some() {
+            (Some(controls), None)
         } else {
-            let heading = pane
-                .project(&self.sidebar_model)
-                .and_then(|id| self.sidebar_model.project(id))
-                .map(|project| project.name.clone())
-                .unwrap_or_else(|| "Pull requests".to_owned());
-            side.push(
-                widget::container(
-                    widget::row::with_children(vec![
-                        Icon::PullRequest
-                            .handle()
-                            .icon()
-                            .size(design::ROW_ICON_SIZE)
-                            .into(),
-                        crate::ui_controls::FadeText::heading(heading)
-                            .width(Length::Fill)
-                            .into(),
-                    ])
-                    .spacing(space::S)
-                    .align_y(Alignment::Center),
-                )
-                .height(Length::Fixed(design::HEADER_CONTENT_HEIGHT))
-                .padding([0.0, space::M])
-                .align_y(Alignment::Center)
-                .width(Length::Fill)
-                .into(),
-            );
-            side.push(design::horizontal_rule());
-            side.push(review.browser(modal_open));
-        }
-        let side: Element<'a, pull_request_review::Action> =
-            widget::container(widget::column::with_children(side).height(Length::Fill))
-                .width(Length::Fixed(panel_width))
-                .height(Length::Fill)
-                .into();
-        let side = side.map(move |action| Message::PullRequestReview { card: id, action });
-
-        let mut main: Vec<Element<'a, Message>> = Vec::new();
-        let file_panel_toggle = || {
-            crate::ui_controls::icon_button(
-                Icon::Sidebar,
-                match (collapsed, review.is_open()) {
-                    (true, true) => "Show review files",
-                    (false, true) => "Hide review files",
-                    (true, false) => "Show pull requests",
-                    (false, false) => "Hide pull requests",
-                },
-            )
-            .selected(!collapsed)
-            .on_press_maybe((!modal_open).then(|| Message::ReviewFilePanelToggle {
-                card: id,
-                collapsed: !collapsed,
-            }))
+            (None, Some(controls))
         };
-        let mut review_controls = Vec::new();
-        if let Some(comment) =
-            review.file_comment_control(modal_open, pane.runtime.can_show_file_discussion())
-        {
-            review_controls
-                .push(comment.map(move |action| Message::PullRequestReview { card: id, action }));
+        if let Some(controls) = alone {
+            main = main
+                .push(
+                    widget::container(controls)
+                        .height(Length::Fixed(design::HEADER_CONTENT_HEIGHT))
+                        .padding([0.0, space::M])
+                        .align_x(Alignment::End)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                )
+                .push(design::horizontal_rule());
         }
-        review_controls.push(file_panel_toggle().into());
-        if review.shows_description() {
-            main.push(self.description_toolbar(id, review, collapsed, file_panel_toggle().into()));
-        } else if let Some(toolbar) = repository_widget::selected_file_chrome_mapped_with(
+        if let Some(toolbar) = repository_widget::selected_file_chrome_mapped_with(
             id,
             &pane.runtime,
-            Some(crate::ui_controls::toolbar_actions(review_controls)),
-            &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
+            trailing,
+            &chords,
             self.tab_focus(),
             pane.runtime
                 .shows_diff()
@@ -146,48 +164,10 @@ impl Cagents {
                 }),
             Message::Repository,
         ) {
-            main.push(toolbar);
-        } else {
-            let heading = if review.is_open() {
-                "Changes"
-            } else {
-                "Pull requests"
-            };
-            main.push(
-                widget::container(
-                    widget::row::with_children(vec![
-                        design::heading(heading).width(Length::Fill).into(),
-                        file_panel_toggle().into(),
-                    ])
-                    .align_y(Alignment::Center),
-                )
-                .padding([0.0, design::TOOLBAR_INSET])
-                .height(design::HEADER_CONTENT_HEIGHT)
-                .align_y(Alignment::Center)
-                .into(),
-            );
+            main = main.push(toolbar).push(design::horizontal_rule());
         }
-        main.push(design::horizontal_rule());
-        let in_review = move |action| Message::PullRequestReview { card: id, action };
-        if collapsed && review.is_open() {
-            main.push(review.notice(modal_open).map(in_review));
-        }
-        if let Some(opening) = review.opening_page(collapsed, modal_open) {
-            main.push(opening.map(in_review));
-        } else if review.shows_description() {
-            // Without the side panel, the summary it holds comes before the
-            // description.
-            let (above, page_width) = if collapsed {
-                (Some(review.summary(modal_open)), width)
-            } else {
-                (None, width - panel_width)
-            };
-            let answering = self.answering(pane);
-            let files = collapsed && answering.list.is_some();
-            let page = review.description_page(above, page_width, answering, files);
-            main.push(page.map(in_review));
-        } else if review.selected().is_some() {
-            main.push(
+        main = main.push(
+            widget::container(
                 repository_widget::view_with_review(
                     id,
                     &pane.runtime,
@@ -200,105 +180,45 @@ impl Cagents {
                     }
                     repository_widget::DiffViewAction::Review(action) => in_review(action),
                 }),
-            );
-        } else {
-            let explain = self.review_explained_in_main_area(id, collapsed);
-            let (prompt, link) = review_placeholder(review, explain);
-            let mut placeholder = vec![
-                Icon::PullRequest.handle().icon().size(24).into(),
-                design::caption(prompt)
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .wrapping(iced::widget::text::Wrapping::Word)
-                    .align_x(Alignment::Center)
-                    .width(Length::Fill)
-                    .into(),
-            ];
-            if let Some(link) = link {
-                placeholder.push(
-                    crate::ui_controls::button::secondary("Open on GitHub")
-                        .on_press_maybe((!modal_open).then(|| Message::PullRequestReview {
-                            card: id,
-                            action: pull_request_review::Action::OpenUrl(link.clone()),
-                        }))
-                        .into(),
-                );
-            }
-            main.push(
-                widget::container(
-                    widget::column::with_children(placeholder)
-                        .align_x(Alignment::Center)
-                        .spacing(space::M)
-                        .width(Length::Fill),
-                )
-                .center(Length::Fill)
-                .padding(space::XL)
-                .into(),
+            )
+            .height(Length::Fill),
+        );
+        if collapsed {
+            main = main.push_maybe(
+                review
+                    .left_draft_notice(modal_open, review.draft_room(&pane.runtime))
+                    .map(|left| left.map(in_review)),
             );
         }
-        if collapsed
-            && let Some(left) =
-                review.left_draft_notice(modal_open, review.draft_room(&pane.runtime))
-        {
-            main.push(left.map(in_review));
-        }
-        let main = widget::column::with_children(main)
+        let main = main.width(Length::Fill).height(Length::Fill);
+        let beside = (!collapsed).then(|| {
+            widget::container(
+                review
+                    .file_list(modal_open, review.draft_room(&pane.runtime), &chords)
+                    .map(in_review),
+            )
+            .width(Length::Fixed(panel_width))
+            .height(Length::Fill)
+        });
+        let splitter = (!collapsed).then(|| {
+            crate::splitter::Splitter::new(
+                widget::Id::new(format!("review.files.resize.{id}")),
+                "Review file panel width",
+                panel_width,
+                120.0,
+                max_width,
+                crate::splitter::Edge::Trailing,
+                modal_open,
+                move |width| Message::ReviewFilePanelResize { card: id, width },
+                || Message::ReviewFilePanelResizeFinished,
+            )
+        });
+        widget::row::with_capacity(3)
+            .push_maybe(beside)
+            .push_maybe(splitter)
+            .push(main)
             .width(Length::Fill)
             .height(Length::Fill)
-            .into();
-        let mut children = Vec::with_capacity(3);
-        if !collapsed {
-            children.push(side);
-            children.push(
-                crate::splitter::Splitter::new(
-                    widget::Id::new(format!("review.files.resize.{id}")),
-                    "Review file panel width",
-                    panel_width,
-                    120.0,
-                    max_width,
-                    crate::splitter::Edge::Trailing,
-                    modal_open,
-                    move |width| Message::ReviewFilePanelResize { card: id, width },
-                    || Message::ReviewFilePanelResizeFinished,
-                )
-                .into(),
-            );
-        }
-        children.push(main);
-        widget::row::with_children(children)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    }
-
-    /// The toolbar over a review's description, ending with `toggle`, the
-    /// side panel's own. While the panel is `collapsed` the description is
-    /// the review's whole page and has its header.
-    fn description_toolbar<'a>(
-        &'a self,
-        id: CardId,
-        review: &'a pull_request_review::State,
-        collapsed: bool,
-        toggle: Element<'a, Message>,
-    ) -> Element<'a, Message> {
-        let modal_open = self.modal_is_open();
-        let start: Element<'a, pull_request_review::Action> = if collapsed {
-            let preparing = self.preparing_pr_checkouts.contains_key(&id);
-            review.header_with(true, modal_open, preparing)
-        } else {
-            widget::row::with_capacity(2)
-                .push(design::heading("Description").width(Length::Fill))
-                .push_maybe(review.description_control(modal_open))
-                .align_y(Alignment::Center)
-                .padding(Padding::ZERO.left(design::TOOLBAR_INSET))
-                .into()
-        };
-        let start = start.map(move |action| Message::PullRequestReview { card: id, action });
-        widget::row::with_capacity(2)
-            .push(widget::container(start).width(Length::Fill))
-            .push(toggle)
-            .align_y(Alignment::Center)
-            .padding(Padding::ZERO.right(design::TOOLBAR_INSET))
-            .height(design::HEADER_CONTENT_HEIGHT)
             .into()
     }
 

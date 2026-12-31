@@ -24,7 +24,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
-use super::table_layout::{Face, Measure};
+use super::table_layout::{Face, Measure, Run as TableRun};
 use super::{image_preview, math, pull_request_links};
 use crate::document_link::{EXTENSIONLESS_FILES, file_extension, names_host, written_position};
 use crate::ui_controls::ReferenceState;
@@ -1524,11 +1524,28 @@ impl Text {
 
     /// How much room this text wants as a table's cell.
     pub fn measure(&self) -> Measure {
-        Measure::of_runs(
+        let mut formulas = self
+            .spans
+            .inlines
+            .iter()
+            .flat_map(|inlines| inlines.formulas.iter())
+            .peekable();
+        Measure::of_spans(
             &self.spans.text,
-            self.spans.runs.iter().map(|run| {
-                let Attributes { code, strong, .. } = run.attributes;
-                (run.end, Face { code, strong })
+            self.spans.runs.iter().enumerate().map(|(index, run)| {
+                let width = if let Some((_, formula)) = formulas.next_if(|(at, _)| *at == index) {
+                    // The table can scroll like a display formula, so give
+                    // even inline math the same lower bound on its scale.
+                    let advance = formula.advance() * 100.0;
+                    TableRun::Inline {
+                        advance: advance.ceil() as u32,
+                        minimum: (advance * math::DISPLAY_MIN_SCALE).ceil() as u32,
+                    }
+                } else {
+                    let Attributes { code, strong, .. } = run.attributes;
+                    TableRun::Text(Face { code, strong })
+                };
+                (run.end, width)
             }),
         )
     }
@@ -3101,13 +3118,22 @@ fn parse_with<'a>(
                 let (delimiters, tex) = Delimiters::of(&tex, false);
                 // A closing dollar sign straight before a digit is a price, as
                 // in "from $5 to $10" written "$5-$10" (Pandoc's rule), and one
-                // straight before a letter is a shell variable, as in
-                // "$PATH:$HOME"; math ends a word.
+                // straight before a name is a shell variable, as in
+                // "$PATH:$HOME". Prefer a shell expansion before a brace
+                // or parenthesis, except for a single-letter function
+                // followed by its argument, as in "$f$(x)".
                 let not_math = delimiters == Delimiters::Dollar
                     && markdown[source.end..]
                         .chars()
                         .next()
-                        .is_some_and(char::is_alphanumeric);
+                        .is_some_and(|next| match next {
+                            '{' | '_' => true,
+                            '(' => {
+                                !(tex.starts_with(char::is_alphabetic)
+                                    && tex.chars().nth(1).is_none())
+                            }
+                            _ => next.is_alphanumeric(),
+                        });
                 // Alt text is plain text.
                 if not_math || image.is_some() {
                     spans.push(delimiters.around(&tex).into(), attributes, link.clone());

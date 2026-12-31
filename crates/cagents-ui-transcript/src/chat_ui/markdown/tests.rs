@@ -209,6 +209,37 @@ fn measure_parsing_math() {
 }
 
 #[test]
+fn shell_expansions_keep_their_dollars_beside_function_notation() {
+    for shell in [
+        "${A}/${B}",
+        "$(a)/$(b)",
+        "${root}/$(whoami)",
+        "$HOME/${dir}",
+        "$PATH:$_HOME",
+        "$prefix-$(date)",
+        "$prefix$(date)",
+        "$prefix${suffix}",
+        "$HOME.${ext}",
+        "$(cmd)${suffix}",
+    ] {
+        assert_eq!(
+            answer(shell),
+            [(shell.to_owned(), shell.to_owned(), 0, false)]
+        );
+    }
+    let mixed = "Use ${A}/${B} to calculate $f$(x).";
+    assert_eq!(
+        answer(mixed),
+        [(
+            "Use ${A}/${B} to calculate f(x).".to_owned(),
+            mixed.to_owned(),
+            1,
+            false
+        )]
+    );
+}
+
+#[test]
 fn prices_code_and_unclosed_dollars_are_not_math() {
     for markdown in [
         "It costs $5 and $10.",

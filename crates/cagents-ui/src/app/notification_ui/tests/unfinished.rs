@@ -535,3 +535,42 @@ fn a_chats_row_says_what_its_agent_left_running() {
     observe(&mut window, ActivityState::Idle, None);
     assert_eq!(says(&window), (None, None, None));
 }
+
+/// A chat's row knows when the chat was last at work, from the daemon or from
+/// this window's own watching, and says nothing of it while it is.
+#[test]
+fn a_chats_row_knows_when_it_was_last_active() {
+    use crate::agent::{Activity, ActivityState};
+    let mut window = Window::new();
+    let observe = |window: &mut Window, state| {
+        let card = window.card;
+        window
+            .app
+            .observe_agent_activity_for_card(card, Some(Activity::new(Provider::Codex, state)));
+        window.app.refresh_sidebar_channels();
+    };
+    let says = |window: &Window| {
+        let row = ChatRow::Worktree(window.project, window.checkout);
+        (
+            window.app.sidebar_model.projects[0]
+                .channels
+                .first()
+                .and_then(|row| row.last_active),
+            window.app.sidebar_state.row_last_active(row),
+        )
+    };
+    observe(&mut window, ActivityState::Idle);
+    assert_eq!(says(&window), (None, None), "nobody knows");
+    let session = window.session().id;
+    let told = Action::LastActive(vec![(session, 1_000), (TerminalId::new(), 2_000)]);
+    drop(window.app.update_notifications(told));
+    assert_eq!(says(&window), (Some(1_000), None));
+
+    observe(&mut window, ActivityState::Working);
+    assert_eq!(says(&window), (None, None));
+    Arc::make_mut(&mut window.app.durable).channels.clear();
+    observe(&mut window, ActivityState::Idle);
+    let (channel, checkout) = says(&window);
+    assert_eq!(channel, None);
+    assert!(checkout.is_some_and(|at| at > 1_000), "{checkout:?}");
+}

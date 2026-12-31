@@ -253,7 +253,10 @@ fn prune_history(recovering: Option<&HostSessionProof>) {
     }
 }
 
-fn remember_card_sessions(referenced: &mut BTreeSet<TerminalId>, kind: &crate::model::CardKind) {
+pub(super) fn remember_card_sessions(
+    referenced: &mut BTreeSet<TerminalId>,
+    kind: &crate::model::CardKind,
+) {
     match kind {
         crate::model::CardKind::Chat(session) => {
             referenced.insert(session.id);
@@ -470,37 +473,6 @@ pub(super) fn claimed_transcript_names_from_db(
     Ok((names, complete))
 }
 
-pub(super) fn append_window_database_sessions(
-    referenced: &mut BTreeSet<TerminalId>,
-    include_saved_conversations: bool,
-) -> Result<(), String> {
-    let mut budget = crate::persistence::MigrationInspectionBudget::new(
-        std::time::Instant::now() + std::time::Duration::from_secs(30),
-    );
-    for path in crate::instance::window_database_paths().map_err(|error| error.to_string())? {
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.to_string()),
-        }
-        for pane in
-            crate::persistence::read_labeled_migration_sessions_with_budget(&path, &mut budget)
-                .map_err(|error| error.to_string())?
-        {
-            remember_card_sessions(referenced, &pane.kind);
-        }
-        if include_saved_conversations {
-            // Closed conversations still claim durable history. The
-            // resident reader and attention collectors use open claims.
-            referenced.extend(
-                crate::persistence::read_saved_chat_ids_with_budget(&path, &mut budget)
-                    .map_err(|error| error.to_string())?,
-            );
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn saved_session_inventory_sequence(db: &Connection) -> Result<u64, String> {
     db.query_row("SELECT sequence FROM metadata WHERE key=0", [], |row| {
         row.get(0)
@@ -526,7 +498,7 @@ impl Registry {
         include_saved_conversations: bool,
     ) -> Result<BTreeSet<TerminalId>, String> {
         let mut referenced = session_inventory_from_db(&self.db, include_saved_conversations)?;
-        append_window_database_sessions(&mut referenced, include_saved_conversations)?;
+        super::window_sessions::append(&mut referenced, include_saved_conversations)?;
         Ok(referenced)
     }
 

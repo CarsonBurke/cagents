@@ -1122,6 +1122,7 @@ fn automation_draft_prompt_behind_higher_modal_preserves_covering_focus() {
 /// The heading counts a failed bot, so its row has to be marked too.
 #[test]
 fn a_bot_whose_last_run_failed_says_so_in_its_row() {
+    use cagents_ui_kit::bot::End;
     let mut row = automation().summary(Some(FiringState::Succeeded));
     row.enabled = true;
     assert_eq!(super::bot_warning(&row), None);
@@ -1142,12 +1143,12 @@ fn a_bot_whose_last_run_failed_says_so_in_its_row() {
     row.last_state = Some(FiringState::Failed);
     row.enabled = false;
     assert_eq!(super::bot_warning(&row), None, "the person paused it");
+    assert_eq!(End::of(&row), Some(End::Off));
     row.paused_because = Some("Its project was closed.".into());
     let paused = super::bot_warning(&row).unwrap();
     assert_eq!(paused.reason, "Its project was closed.");
     assert!(!paused.failed);
     // One started by hand since then is what its row tells of.
-    use cagents_ui_kit::bot::End;
     assert_eq!(End::of(&row), Some(End::Paused));
     row.last_state = Some(FiringState::Waiting);
     assert_eq!(End::of(&row), Some(End::WaitsForInput));

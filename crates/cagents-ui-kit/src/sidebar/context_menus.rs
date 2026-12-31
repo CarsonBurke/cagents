@@ -196,24 +196,20 @@ pub(super) fn project_menu_commands(
         ),
     ];
     if git {
-        commands.push((
-            "New worktree…".to_owned(),
-            None,
-            ProjectCommand::NewWorktree,
-        ));
+        commands.push(("New worktree".to_owned(), None, ProjectCommand::NewWorktree));
     }
     commands.push(("Copy path".into(), None, ProjectCommand::CopyPath));
     if worktree_id.is_some() {
         if git {
             commands.push(("Copy branch".into(), None, ProjectCommand::CopyBranch));
             commands.push((
-                "New worktree from this branch…".into(),
+                "New worktree from this branch".into(),
                 None,
                 ProjectCommand::NewWorktreeFromBranch,
             ));
             if github != GitHubOffer::Absent {
                 commands.push((
-                    "Open or create pull request…".into(),
+                    "Open or create pull request".into(),
                     None,
                     ProjectCommand::PullRequest,
                 ));
@@ -291,7 +287,7 @@ pub(super) fn project_menu_commands(
         } else {
             format!("{} {}", row.deletion_verb(), row.noun(1))
         };
-        commands.push((format!("{label}…"), None, command));
+        commands.push((label, None, command));
     }
     commands
 }
@@ -601,9 +597,9 @@ pub(super) fn file_commands(
         None => "Show in file manager".to_owned(),
     };
     [
-        ("Rename…".to_owned(), Icon::Rename, FileCommand::Rename),
+        ("Rename".to_owned(), Icon::Rename, FileCommand::Rename),
         (
-            "Duplicate file…".to_owned(),
+            "Duplicate file".to_owned(),
             Icon::Copy,
             FileCommand::CopyFile,
         ),
@@ -618,7 +614,7 @@ pub(super) fn file_commands(
             FileCommand::CopyRelativePath,
         ),
         (reveal, Icon::OpenFolder, FileCommand::RevealInFileManager),
-        ("Delete…".to_owned(), Icon::Delete, FileCommand::Delete),
+        ("Delete".to_owned(), Icon::Delete, FileCommand::Delete),
     ]
     .into_iter()
     .filter(move |(_, _, command)| match command {
@@ -638,8 +634,8 @@ pub(super) fn new_entry_commands(
     menus: FileMenus<'_>,
 ) -> impl Iterator<Item = (&'static str, Icon, bool)> {
     [
-        ("New file…", Icon::AddedFile, false),
-        ("New folder…", Icon::FolderAdd, true),
+        ("New file", Icon::AddedFile, false),
+        ("New folder", Icon::FolderAdd, true),
     ]
     .into_iter()
     .filter(move |_| directory && menus.file_management)

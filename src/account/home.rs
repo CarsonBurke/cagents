@@ -73,7 +73,7 @@ pub use creation::NewHomeCreationReceipt;
 mod shared;
 use shared::link_shared;
 #[cfg(feature = "host")]
-pub(crate) use shared::{is_shareable, link_each_skill};
+pub(crate) use shared::{is_shareable, link_each_skill, remove_dead_link};
 pub use shared::{share_missing, shared_entries};
 
 // Legacy destructive fixtures only. Product discovery preserves old parked

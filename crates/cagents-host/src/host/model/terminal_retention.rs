@@ -804,68 +804,18 @@ mod tests {
                     rusqlite::types::Value::Integer(prior_sequence + 1);
                 migrated_binding = Some(bindings);
             }
-            // Schema 28 adds private pane chat ownership, schema 29 deletion
-            // history, schema 32 automation attention resolution, schema 33
-            // lineage predecessors, schema 34 project order, schema 35
-            // chat-pane successions, schema 37 agent run continuations,
-            // schema 39 agent browser panes and schema 42 local draft
-            // provenance. Schemas 44 and 46 add saved commands, and schema 47
-            // prepared-resume receipts. Schema 49 adds project-close
-            // sequence stamps, schema 55 automation run panes and schema 56
-            // conversations taken over from automations. These start empty
-            // for this fixture.
-            for table in [
-                "pane_chat_starts",
-                "pane_chat_allocations",
-                "local_pane_chat_drafts",
-                "pane_chat_prepared_resumes",
-                "local_pane_chat_replacements",
-                "deleted_channels",
-                "automation_attention_resolution",
-                "session_lineage_predecessors",
-                "project_order",
-                "chat_pane_successions",
-                "agent_run_continuations",
-                "browser_owners",
-                "browser_closes",
-                "agent_run_update_suspensions",
-                "agent_run_update_resumptions",
-                "agent_run_update_forgone",
-                "agent_run_limits",
-                "chat_limit_waits",
-                "chat_accounts_left",
-                "automation_sign_in_waits",
-                "automation_sign_in_notices",
-                "scope_retired_panes",
-                "detached_view_operations",
-                "project_close_sequences",
-                "automation_auto_panes",
-                "automation_detached_agents",
-                "device_peer_lineages",
-                "device_lineages",
-                "automation_prompt_decisions",
-                "automation_prompt_settled",
-                "automation_prompt_opt_outs",
-                "automation_builtins_added",
-                "automation_merge_arms",
-                "automation_merge_starts",
-                "automation_steward_queue",
-                "holds",
-                "agent_widenings",
-                "automation_prompts_sent",
-            ]
-            .into_iter()
-            .chain(super::super::command_schema::TABLE_NAMES)
-            .chain(super::super::COMMAND_RUNTIME_TABLES.iter().copied())
-            {
-                assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
-            }
             // Schema 68 notes whose permission mode an older store never kept.
             for row in after.remove("chat_owed_modes").unwrap() {
                 assert_eq!(row[1], rusqlite::types::Value::Text(String::new()));
             }
             // The build that opened the store, which none did before.
             assert_eq!(after.remove("last_opened").unwrap().len(), 1);
+            // Every other table added since starts empty.
+            after.retain(|table, held| {
+                let kept = before.contains_key(table);
+                assert!(kept || held.is_empty(), "{table} starts with {held:?}");
+                kept
+            });
             // Schema 60 adds the built-in an automation is and the input an
             // event gave a firing; none of these has either.
             for (table, columns) in [("automations", 1), ("automation_firings", 1)] {

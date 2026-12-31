@@ -10,6 +10,7 @@ pub(super) use viewport::{minimum_width, viewport};
 
 use super::view::Scroll;
 use super::*;
+use crate::input_trace::Press;
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
     widget::{Id, Operation, Tree, operation, tree},
@@ -105,6 +106,9 @@ struct ReaderState {
     restore: bool,
     revealing: bool,
     needs_layout: bool,
+    /// The page whose space was last said to be on screen, and of which
+    /// window.
+    unfilled: Option<(view::HistoryLayout, view::Page)>,
     steady: Option<SteadyLayout>,
     /// When a frame first drew nothing in the transcript's place, and whether
     /// it has waited [`LOADING_LABEL_DELAY`] since and says it is loading.
@@ -293,6 +297,17 @@ impl Memory {
     /// arrive, or the one that brings them back after it.
     pub(super) fn awaits_window(&self) -> bool {
         (self.0.borrow().returning.as_ref()).is_some_and(|bound| bound.awaits.is_some())
+    }
+    /// The transcript is out of sight, where it doesn't hear the primary
+    /// button go up.
+    pub(super) fn let_go(&self) {
+        self.0.borrow_mut().held = None;
+    }
+    /// The transcript is on screen again, so what is there is to be told anew:
+    /// nothing went on with it while it wasn't, and its widgets may have been
+    /// kept.
+    pub(super) fn shown_again(&self) {
+        self.0.borrow_mut().untold = true;
     }
     /// The window asked for before the reader was to go back doesn't come.
     pub(super) fn no_window_comes(&self) {
@@ -833,8 +848,6 @@ pub(super) struct History<'a> {
     /// reader following the end stops at its first line once it is taller
     /// than the pane, see [`Context::rest`].
     pub answer: Option<Cow<'a, str>>,
-    /// The provider extent when a page failure can be retried in its placeholder.
-    pub earlier_failure: Option<crate::chat::HistoryExtent>,
     /// The main history window this viewport presents.
     pub window_layout: Option<view::HistoryLayout>,
     /// A reader's request to hold history can now resume on a new layout.
@@ -2207,15 +2220,18 @@ struct Anchor {
     active: Option<usize>,
     clock: u64,
     reported: Option<Report>,
+    /// Whether the next frame reports where the reader is whatever was
+    /// reported before.
+    untold: bool,
     pending_input: Option<view::Page>,
     modifiers: iced::keyboard::Modifiers,
     seed: Option<Scroll>,
     /// The page a wheel last asked for ahead of the reader, and the item
     /// the window it asked from was to slide around.
     prefetched: Option<(view::Page, String)>,
-    /// The primary button is held down over the transcript, as while its
+    /// The primary button held down over the transcript, as while its
     /// scrollbar thumb is dragged.
-    held: bool,
+    held: Option<Press>,
     landing: Option<Landing>,
     /// Where the reader goes back to, once its rows are laid out.
     returning: Option<Reading>,
@@ -2250,7 +2266,7 @@ impl Anchor {
         items: &[(Id, impl AsRef<str>)],
         pivot: Pivot,
     ) -> Option<view::Kept> {
-        if self.held {
+        if self.held.is_some() {
             return None;
         }
         let context = self
@@ -2280,6 +2296,40 @@ impl Anchor {
             older_end: older_end?,
             newer_start: newer_start?,
         })
+    }
+
+    /// Where the rows start, on the far side, that the `page` for the space
+    /// on screen leaves out, as `subagent`'s transcript last laid them out.
+    /// `items` is the window's ids, in order.
+    ///
+    /// The window before this one leaves out the newest quarter, and the item
+    /// it is asked for by. The one after starts at the item in the middle.
+    fn next_drops(
+        &self,
+        subagent: Option<&str>,
+        items: &[(Id, impl AsRef<str>)],
+        middle: usize,
+        page: view::Page,
+    ) -> Option<f32> {
+        let dropped = match page {
+            view::Page::Earlier => &items[items.len().saturating_sub(items.len() / 4 + 1)..],
+            view::Page::Newer | view::Page::Latest => &items[..middle.min(items.len())],
+        };
+        let context = self
+            .contexts
+            .iter()
+            .find(|context| context.subagent.as_deref() == subagent)?;
+        let dropped: HashSet<&str> = dropped.iter().map(|(_, id)| id.as_ref()).collect();
+        let rows = context
+            .rows
+            .iter()
+            .filter(|row| dropped.contains(row.id.as_str()));
+        match page {
+            view::Page::Earlier => rows.map(|row| row.bounds.y).reduce(f32::min),
+            view::Page::Newer | view::Page::Latest => rows
+                .map(|row| row.bounds.y + row.bounds.height)
+                .reduce(f32::max),
+        }
     }
 
     /// A wheel heading for an edge asks for its page once: further notches
@@ -2857,26 +2907,21 @@ impl Anchored<'_> {
         shell: &mut Shell<'_, Message>,
         scroll: Scroll,
         direction: Option<view::Page>,
-        settled_navigation: bool,
+        settled: bool,
     ) {
         let subagent = self.subagent_str().map(str::to_owned);
-        let retry_changed = self.observations.as_ref().is_some_and(|observations| {
-            let previous = observations.borrow_mut().insert(subagent.clone(), scroll);
-            self.history.earlier_failure.is_some_and(|history| {
-                previous
-                    .and_then(|scroll| scroll.unfetched_target(history))
-                    .is_some()
-                    != scroll.unfetched_target(history).is_some()
-            })
-        });
+        if let Some(observations) = &self.observations {
+            observations.borrow_mut().insert(subagent.clone(), scroll);
+        }
         // Share viewport geometry directly. Notify the model when a gesture requests
-        // history, a retry control changes, or a deferred hold has a new layout.
+        // history, a deferred hold has a new layout, or space for unloaded history
+        // has come on screen.
         if let Some(target) = self.target {
             if self.observations.is_none() || direction.is_some() {
                 shell.publish(action(Action::Scrolled(
                     target, subagent, scroll, direction,
                 )));
-            } else if retry_changed || settled_navigation {
+            } else if settled {
                 shell.publish(action(Action::HistoryViewportChanged(target)));
             }
         }
@@ -2900,7 +2945,15 @@ impl Anchored<'_> {
             .pivot
             .filter(|_| scroll.within_prefetch_reach())
             .and_then(|pivot| anchor.kept(self.subagent_str(), &self.items.items, pivot));
-        scroll.with_kept(kept)
+        let next_drops = scroll.space_shown().and_then(|page| {
+            let pivot = self.history.pivot?;
+            let items = self.items.items.get(..pivot.items)?;
+            anchor.next_drops(self.subagent_str(), items, pivot.index, page)
+        });
+        scroll
+            .with_kept(kept)
+            .with_next_drops(next_drops)
+            .with_held(anchor.held.is_some())
     }
 }
 
@@ -2943,6 +2996,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             restore: true,
             revealing: self.target.is_some(),
             needs_layout: false,
+            unfilled: None,
             steady: None,
             waiting: None,
             says_loading: false,
@@ -3483,6 +3537,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 .borrow_mut()
                 .modifiers = *modifiers;
         }
+        let mut let_go = false;
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
                 if cursor.is_over(layout.bounds()) =>
@@ -3492,15 +3547,29 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     .memory
                     .0
                     .borrow_mut()
-                    .held = true;
+                    .held = Some(Press::begin(mouse::Button::Left));
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                tree.state
-                    .downcast_ref::<ReaderState>()
-                    .memory
-                    .0
-                    .borrow_mut()
-                    .held = false;
+            // The release can happen where this doesn't hear of it. The pointer
+            // stays with the window while a button is down, so one that comes
+            // back holds none.
+            Event::Mouse(
+                mouse::Event::ButtonReleased(mouse::Button::Left) | mouse::Event::CursorEntered,
+            )
+            | Event::Window(iced::window::Event::Unfocused) => {
+                let state = tree.state.downcast_ref::<ReaderState>();
+                let_go = state.memory.0.borrow_mut().held.take().is_some();
+            }
+            // Nor of one that a menu took.
+            Event::Window(iced::window::Event::RedrawRequested(_)) => {
+                let state = tree.state.downcast_mut::<ReaderState>();
+                let mut memory = state.memory.0.borrow_mut();
+                let_go = memory.held.take_if(|press| press.has_ended()).is_some();
+                // Only a frame does: what a pane says to the events it is
+                // given as it comes back is dropped.
+                if std::mem::take(&mut memory.untold) {
+                    memory.reported = None;
+                    state.unfilled = None;
+                }
             }
             _ => {}
         }
@@ -3764,6 +3833,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 .as_ref()
                 .is_none_or(|previous| previous.window_layout != window_layout);
             let changed = window_changed
+                || let_go
                 || anchor.reported.as_ref().is_none_or(|previous| {
                     previous.subagent.as_deref() != self.subagent_str()
                         || previous.top != top
@@ -3853,7 +3923,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 });
                 let settled_navigation =
                     self.history.awaiting_navigation && window_changed && window_layout.is_some();
-                self.report_scroll(shell, scroll, direction, settled_navigation);
+                // Told once for each window. The model goes on from there.
+                let unfilled = window_layout.zip(scroll.unfilled());
+                let shows_space = unfilled.is_some_and(|(window, page)| {
+                    !state
+                        .unfilled
+                        .is_some_and(|(told, side)| side == page && told.same_window(window))
+                });
+                state.unfilled = unfilled;
+                self.report_scroll(shell, scroll, direction, settled_navigation || shows_space);
             }
         }
     }

@@ -2505,7 +2505,10 @@ fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
             .expect("the message's text is drawn");
             assert!(
                 if item.role == chat::Role::User {
-                    copy.y0 as f32 >= body.y + body.height && placed.x > width / 2.0
+                    // Before the bubble, level with its one line.
+                    placed.x + placed.width <= body.x
+                        && ((copy.y0 + copy.y1) as f32 / 2.0 - (body.y + body.height / 2.0)).abs()
+                            <= 2.0
                 } else {
                     // Beneath the last line, its icon where the words start.
                     copy.y0 as f32 >= body.y + body.height
@@ -5921,10 +5924,10 @@ const LATEST_END: &str = "LATEST_END_NATIVE_ATTESTATION";
 
 /// The transcript scroller as one native read finds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Reading {
-    top: f32,
-    travel: f32,
-    viewport: iced::Rectangle,
+pub(super) struct Reading {
+    pub(super) top: f32,
+    pub(super) travel: f32,
+    pub(super) viewport: iced::Rectangle,
     /// Whether the transcript's selectable prose holds [`LATEST_END`].
     latest_end: bool,
 }
@@ -6009,16 +6012,16 @@ fn with_child(snapshot: &mut Snapshot, item: &str, subagent: &str) {
 
 /// A chat mounted in the test app's focused card and drawn 620 by 720, with
 /// one native tree kept across frames as the app keeps it.
-struct NativeReader {
-    app: Cagents,
-    target: Target,
-    handle: Arc<ClientHandle>,
+pub(super) struct NativeReader {
+    pub(super) app: Cagents,
+    pub(super) target: Target,
+    pub(super) handle: Arc<ClientHandle>,
     renderer: cosmic::Renderer,
     tree: iced::advanced::widget::Tree,
 }
 
 /// One laid-out frame of a [`NativeReader`].
-struct ReaderFrame<'a> {
+pub(super) struct ReaderFrame<'a> {
     element: Element<'a, Message>,
     tree: &'a mut iced::advanced::widget::Tree,
     node: iced::advanced::layout::Node,
@@ -6027,7 +6030,7 @@ struct ReaderFrame<'a> {
 }
 
 impl NativeReader {
-    fn new(items: &[chat::Item]) -> Self {
+    pub(super) fn new(items: &[chat::Item]) -> Self {
         let (app, target, handle) = mounted_chat(items);
         Self {
             app,
@@ -6038,21 +6041,21 @@ impl NativeReader {
         }
     }
 
-    fn runtime(&self) -> &Runtime {
+    pub(super) fn runtime(&self) -> &Runtime {
         chat_runtime(&self.app, self.target.card)
     }
 
-    fn runtime_mut(&mut self) -> &mut Runtime {
+    pub(super) fn runtime_mut(&mut self) -> &mut Runtime {
         self.app.chat_runtime_mut(self.target).unwrap()
     }
 
     /// Finishes the chat's pending preparation.
-    fn drain(&mut self) {
+    pub(super) fn drain(&mut self) {
         preparation::drain_fixture(self.runtime_mut());
     }
 
     /// Publishes the client's snapshot as `edit` changes it, and refreshes.
-    fn publish(&mut self, edit: impl FnOnce(&mut Snapshot)) {
+    pub(super) fn publish(&mut self, edit: impl FnOnce(&mut Snapshot)) {
         let mut snapshot = (*self.handle.snapshot()).clone();
         edit(&mut snapshot);
         self.handle.replace_snapshot_for_test(snapshot);
@@ -6060,16 +6063,16 @@ impl NativeReader {
     }
 
     /// The next frame, diffed against the kept tree.
-    fn frame(&mut self) -> ReaderFrame<'_> {
+    pub(super) fn frame(&mut self) -> ReaderFrame<'_> {
         self.draw(false)
     }
 
     /// A frame on a new tree, as a pane mounted afresh draws.
-    fn fresh_frame(&mut self) -> ReaderFrame<'_> {
+    pub(super) fn fresh_frame(&mut self) -> ReaderFrame<'_> {
         self.draw(true)
     }
 
-    fn draw(&mut self, fresh: bool) -> ReaderFrame<'_> {
+    pub(super) fn draw(&mut self, fresh: bool) -> ReaderFrame<'_> {
         let mut element = card_view(&self.app, self.target, 620.0);
         if fresh {
             self.tree = iced::advanced::widget::Tree::new(&element);
@@ -6091,14 +6094,14 @@ impl NativeReader {
     }
 
     /// Lays out one frame and draws nothing from it.
-    fn lay_out(&mut self) {
+    pub(super) fn lay_out(&mut self) {
         drop(self.frame());
     }
 
     /// Scrolls the main transcript to 700, hides and cools the pane until
     /// its cache is empty, and reopens it on a cold placeholder for the same
     /// source. Returns where the reader was.
-    fn cool_and_reopen(&mut self) -> f32 {
+    pub(super) fn cool_and_reopen(&mut self) -> f32 {
         let expected = {
             let mut frame = self.fresh_frame();
             frame.scroll_to(700.0);
@@ -6123,7 +6126,7 @@ impl NativeReader {
 }
 
 impl ReaderFrame<'_> {
-    fn operate(&mut self, operation: &mut dyn iced::advanced::widget::Operation) {
+    pub(super) fn operate(&mut self, operation: &mut dyn iced::advanced::widget::Operation) {
         self.element.as_widget_mut().operate(
             self.tree,
             iced::advanced::Layout::new(&self.node),
@@ -6132,7 +6135,7 @@ impl ReaderFrame<'_> {
         );
     }
 
-    fn probe(&mut self, bottom: Option<f32>) -> Reading {
+    pub(super) fn probe(&mut self, bottom: Option<f32>) -> Reading {
         let mut probe = ReaderProbe {
             id: self.scroll.clone(),
             bottom,
@@ -6146,15 +6149,15 @@ impl ReaderFrame<'_> {
         }
     }
 
-    fn read(&mut self) -> Reading {
+    pub(super) fn read(&mut self) -> Reading {
         self.probe(None)
     }
 
-    fn scroll_to(&mut self, bottom: f32) {
+    pub(super) fn scroll_to(&mut self, bottom: f32) {
         self.probe(Some(bottom));
     }
 
-    fn redraw(&mut self) -> Vec<Message> {
+    pub(super) fn redraw(&mut self) -> Vec<Message> {
         self.update(
             iced::Event::Window(iced::window::Event::RedrawRequested(
                 std::time::Instant::now(),
@@ -6163,7 +6166,7 @@ impl ReaderFrame<'_> {
         )
     }
 
-    fn wheel(&mut self, y: f32) -> Reading {
+    pub(super) fn wheel(&mut self, y: f32) -> Reading {
         let viewport = self.read().viewport;
         drop(self.update(
             iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
@@ -6174,7 +6177,11 @@ impl ReaderFrame<'_> {
         self.read()
     }
 
-    fn update(&mut self, event: iced::Event, cursor: iced::mouse::Cursor) -> Vec<Message> {
+    pub(super) fn update(
+        &mut self,
+        event: iced::Event,
+        cursor: iced::mouse::Cursor,
+    ) -> Vec<Message> {
         let mut messages = Vec::new();
         self.element.as_widget_mut().update(
             self.tree,
@@ -6190,7 +6197,7 @@ impl ReaderFrame<'_> {
     }
 
     /// Applies `task`'s first effect, which must be a widget operation.
-    fn apply(&mut self, task: Task<Message>) {
+    pub(super) fn apply(&mut self, task: Task<Message>) {
         use iced::futures::StreamExt;
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -15873,7 +15880,12 @@ fn the_step_an_approval_is_about_waits_among_those_that_run() {
         snapshot.requests = vec![asks("Claude", "make build")];
     });
     assert_eq!(marks(&runtime), [waits, None]);
-    assert_eq!(runtime.strip_status(&runtime.turns[0]), waits);
+    // The request's card says all that the step would, so only what else runs
+    // is in the group.
+    assert_eq!(
+        runtime.strip_status(&runtime.turns[0]),
+        Some(disclosure::Status::Tool(chat::ToolStatus::Running))
+    );
     let (glyph, label) = runtime
         .timeline_activity(false, None)
         .expect("the agent waits");
@@ -16668,8 +16680,8 @@ fn every_providers_default_names_the_model_it_resolves_to() {
         },
     ];
     let renderer = crate::app::tests::headless_renderer();
-    // Each provider's models are listed as the rail shows them, one
-    // provider at a time under its heading.
+    // Each provider's models are listed as the toolbar over them shows them,
+    // one provider at a time; the toolbar names the provider.
     let texts_for = |browsing: Provider| {
         let (mut list, _) = model_list(
             Target {
@@ -16686,34 +16698,42 @@ fn every_providers_default_names_the_model_it_resolves_to() {
         let texts = operated(&mut list, &mut tree, &node, &renderer, Texts(Vec::new()));
         texts.0
     };
-    let texts: Vec<String> = offers
+    let texts: Vec<Vec<String>> = offers
         .iter()
-        .flat_map(|offer| texts_for(offer.provider))
+        .map(|offer| texts_for(offer.provider))
         .collect();
-    let after = |heading: &str| {
-        let at = texts.iter().position(|text| text == heading).unwrap();
-        texts[at + 1..].iter().take(2).cloned().collect::<Vec<_>>()
+    let first = |provider: Provider| {
+        let at = offers
+            .iter()
+            .position(|offer| offer.provider == provider)
+            .unwrap();
+        texts[at].iter().take(2).cloned().collect::<Vec<_>>()
     };
-    assert_eq!(after("Codex"), ["GPT-5.5", "Default"], "{texts:?}");
-    assert_eq!(after("Claude"), ["Opus 5.5", "Default"], "{texts:?}");
+    assert_eq!(first(Provider::Codex), ["GPT-5.5", "Default"], "{texts:?}");
     assert_eq!(
-        after("Antigravity"),
+        first(Provider::Claude),
+        ["Opus 5.5", "Default"],
+        "{texts:?}"
+    );
+    assert_eq!(
+        first(Provider::Antigravity),
         ["Gemini 4 Neon", "Default"],
         "{texts:?}"
     );
     assert_eq!(
-        after("Other models"),
+        first(Provider::Omp),
         ["Default model", "Whichever its settings choose"],
         "{texts:?}"
     );
     assert_eq!(
-        after("Muse"),
+        first(Provider::Muse),
         ["Default model", "Its models are listed once it has run"],
         "{texts:?}"
     );
     assert!(
         !texts
             .iter()
+            .flatten()
             .any(|text| text.contains("would choose itself")),
         "{texts:?}"
     );
@@ -20366,6 +20386,36 @@ fn repeated_completions_are_distinct_options() {
     assert_eq!(ids, completion_row_ids(card, &rows));
 }
 
+#[test]
+fn a_draft_can_add_a_provider_even_before_it_has_a_second_one() {
+    let (mut runtime, _handle) = furnished_runtime();
+    runtime.connection = Connection::Draft;
+    runtime.model_picker = Some(ModelPicker::default());
+    let card = runtime.target.card;
+    let add = card_control_id(card, "chat-add-provider");
+    for count in [1, MODEL_FAMILIES.len()] {
+        let offers = MODEL_FAMILIES
+            .iter()
+            .take(count)
+            .map(|&provider| Offer {
+                provider,
+                models: &[],
+                catalog: None,
+            })
+            .collect();
+        let mut menu = runtime.model_search(offers, None).unwrap();
+        let (layout, messages) = PickerLayout::with_messages(&mut menu, Some(&add));
+        assert_eq!(
+            layout.mounts(&card_control_id(card, "chat-model-rail-Codex")),
+            count > 1
+        );
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            Message::AccountUi(crate::app::account_ui::Action::OpenAddMenu)
+        )));
+    }
+}
+
 /// A started conversation can switch only among its own provider's models,
 /// so it omits the redundant provider rail and lists only its own models.
 #[test]
@@ -22793,11 +22843,9 @@ fn permissions_popover_anchors_to_its_trigger_and_falls_back_to_footer() {
     assert!(fallback_scroll.width > 0.0 && fallback_scroll.height > 0.0);
 }
 
-/// The default-choice footer gives its caption the full popover width and
-/// stacks the action beneath it so neither the model nor permission menu wraps
-/// a trailing orphan word.
+/// Only the model picker has a short enough caption to share the action row.
 #[test]
-fn default_footer_stacks_caption_above_action_without_orphan_wrap() {
+fn default_footer_keeps_model_action_inline_and_stacks_permission_action() {
     use super::super::make_default::{DefaultPart, Press};
     use iced::advanced::widget::{Operation, operation::Focusable};
 
@@ -22832,7 +22880,7 @@ fn default_footer_stacks_caption_above_action_without_orphan_wrap() {
         (
             design::MODEL_POPUP_WIDTH,
             DefaultPart::Model,
-            "New chats start with what you used last.",
+            "New chats · Last used",
         ),
         (
             crate::ui_controls::scrolling_width(design::PERMISSIONS_POPOVER_WIDTH)
@@ -22878,6 +22926,13 @@ fn default_footer_stacks_caption_above_action_without_orphan_wrap() {
             caption.height <= design::LINE_CAPTION + 1.0,
             "caption should stay on one line at {width}px: {caption:?}"
         );
+        if part == DefaultPart::Model {
+            assert!(button.x >= caption.x + caption.width);
+            assert!(
+                button.y <= caption.y && button.y + button.height >= caption.y + caption.height
+            );
+            continue;
+        }
         assert!(
             button.y >= caption.y + caption.height,
             "action should sit beneath the caption: button={button:?}, caption={caption:?}"

@@ -33,7 +33,7 @@ fi
 # checkout whose gate is older than the installed one runs the installed one,
 # so a worktree that has fallen behind main does not keep main's fixes from its
 # builds.
-gate_version=90
+gate_version=94
 installed=${CAGENTS_BUILD_INSTALLED_GATE-/var/tmp/cagents-cargo-gate}
 # The helpers this gate runs are the ones beside the file it is, so an
 # installed gate keeps its own while a newer installation takes its name.
@@ -81,7 +81,7 @@ fail() {
 usage() {
     cat <<'EOF'
 Usage: scripts/cargo-gate [cargo] SUBCOMMAND [ARGS...]
-       scripts/cargo-gate exec [--hold] COMMAND [ARGS...]
+       scripts/cargo-gate exec [--hold [--checks]] COMMAND [ARGS...]
 
 Rust compiles only on the build host in CAGENTS_BUILD_REMOTE, through
 scripts/cargo-offload: in one of its build slots, with this checkout's
@@ -98,7 +98,9 @@ with the reason.
 `cargo` first on PATH that leads back to this gate, so every Cargo command in
 it builds on that host, each admitted there on its own. With --hold, for a
 script that only builds or tests, one slot there is leased first and held until
-COMMAND exits: its Cargo commands build in that slot one at a time.
+COMMAND exits: its Cargo commands build in that slot one at a time. --checks
+says that COMMAND only checks a lane, failing for its warnings too, as
+scripts/cargo-lane --then does: it goes ahead of longer builds in line.
 
 With CAGENTS_BUILD_REMOTE=local, or on the build host itself, commands build
 here through scripts/build-host. Queries such as `metadata` and `tree` skip
@@ -187,10 +189,16 @@ Environment:
                          shared jobserver
   CAGENTS_BUILD_IDLE=1   Build in the background of every other build and
                          test: only on CPU time nothing else wants, with
-                         Cargo jobs of its own
+                         Cargo jobs of its own. In line for a slot on the
+                         build host, it gives way as with `queued`
   CAGENTS_BUILD_IDLE=queued
-                         Use the shared jobserver while holding shares and
-                         lower the priority of the separate test phase
+                         For a build that can wait. In line for a slot on
+                         the build host, builds without this setting go
+                         first if they come up to 2 hours after it (a merge
+                         train's, up to 3, and a quick one, up to 4); later
+                         ones do not, so its turn always comes. It then uses
+                         the shared jobserver while holding shares, and
+                         lowers the priority of the separate test phase
   CAGENTS_BUILD_YIELD=1  Build at idle priority and exit 124 if shares
                          are busy or another build starts waiting
 
@@ -242,9 +250,14 @@ esac
 hold=false
 if [ "$1" = exec ] && [ "$named" = false ]; then
     shift
+    checks=
     if [ "${1-}" = --hold ]; then
         hold=true
         shift
+        if [ "${1-}" = --checks ]; then
+            checks=--checks
+            shift
+        fi
     fi
     [ "$#" -gt 0 ] || fail 'missing command for exec'
     mode=exec
@@ -513,7 +526,7 @@ if [ "$where" -eq 0 ]; then
     if [ "$hold" = true ]; then
         supervised '' env CAGENTS_BUILD_ADMISSION_DEADLINE="$deadline" \
             CAGENTS_BUILD_OFFLOAD_SUPERVISED=1 \
-            CAGENTS_BUILD_OFFLOAD_HOST="$remote_host" "$offload" --hold "$@" || status=$?
+            CAGENTS_BUILD_OFFLOAD_HOST="$remote_host" "$offload" --hold ${checks:+"$checks"} "$@" || status=$?
     else
         supervised '' "$@" || status=$?
     fi

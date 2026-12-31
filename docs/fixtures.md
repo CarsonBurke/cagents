@@ -527,7 +527,7 @@ its version.
 `localhost` in a device window opens a server you run beside the fixture.
 
 Save a profile whose host is `fixture-device` and whose command is the default
-`cagents`, through **Connect to a device…** or in the fixture's
+`cagents`, through **Connect to a device** or in the fixture's
 `devices.json` (under `cagents-development-NAME` for a session started with
 `--instance NAME`), then choose it from the window's device menu:
 
@@ -561,7 +561,7 @@ session with `--ui-trace`. Seed the folder once inside that session:
 evidence env /usr/bin/python3 -c "$(cat tests/fixtures/device-files-large.py)"
 ```
 
-Open the fixture device's window and choose **Browse device files…** from
+Open the fixture device's window and choose **Browse device files** from
 its device menu. Paste the printed directory into **Directory** and press
 Enter. Use the same viewport and scroll gestures for both revisions, then
 compare the frame work in their `logs/ui-SIDE.log`. Stop the first session
@@ -974,7 +974,9 @@ the project the remote `https://github.com/Octo-Org/Fixture-App` while the
 forge reports `octo-org/fixture-app` as the canonical name. The forge answers
 review context, files, discussion and checkout reads for #57. Git fetches the
 base, pull request head and `fix/cache-key` branch from the fixture's local
-repository.
+repository. Add `--discussed` for comments, a review that asks for changes,
+checks in every state, labels, reviewers, an issue it closes, and other open
+and closed issues to list, read, answer, close and reopen.
 
 ```sh
 scripts/native-evidence env python3 -I "$PWD/tests/fixtures/offline-review-cache.py" --live
@@ -1327,6 +1329,27 @@ started, so a chat opened before the prompt lists none. Create the marker
 before the prompt, as with `evidence env touch
 '{fixture}/home/.codex/fixture-multi-agent-v2'` in a steps file.
 
+To see access that outlasts a permission change, start a native session with
+`--codex tool-rows`. Before opening a fresh chat, set up its private home.
+
+```sh
+evidence env touch '{fixture}/home/.codex/fixture-user-items'
+evidence env sh -c 'echo turn >"$HOME/.codex/fixture-turn-access"'
+```
+
+Start in **Read only** and send “Check the release notes for breaking API
+changes.” While the network request waits, choose **YOLO** in the permission
+menu. Leave the approval card to the app, which answers for that turn once
+Codex confirms the mode. When the chat says it is checking the release notes,
+choose **Workspace write** and reopen the menu. The original turn keeps its
+network access until you stop it. The peer makes no network calls.
+
+Repeat in a new **Read only** chat after changing `echo turn` to `echo child`.
+This time Quinn asks. The parent finishes once the app answers. Choose
+**Workspace write** and inspect the menu while only Quinn runs. Send “Check
+our local changes too.” The new turn asks for nothing and you can stop it
+without ending Quinn’s work. Stop Quinn separately to end the grant.
+
 With `home/.codex/fixture-elicitation.json` present, each prompt to the
 `tool-rows` peer instead asks the app an MCP form, as Codex relays an MCP
 server's elicitation: the file's `"message"` and `"requestedSchema"`. The turn
@@ -1393,7 +1416,7 @@ evidence cli --json agent spawn --provider codex --surface chat \
 evidence drive click 'Open channel Read the budget' >/dev/null
 evidence drive wait 'One sheet.' --timeout 20 >/dev/null
 evidence drive click 'Attach files and more actions' >/dev/null
-evidence drive click 'Attach files or images…' >/dev/null
+evidence drive click 'Attach files or images' >/dev/null
 ```
 
 With `--portal gtk`, `ctrl+l`, the file's path and `Return` choose it in the
@@ -2424,6 +2447,7 @@ These files under `FAKE_ACP_STATE` switch states that last across processes:
 | `signed-out` | every new or loaded session and every prompt answers that sign-in is required |
 | `no-allowance` | every prompt is refused as a login with no usage allowance, and Muse's `usage --json` reports none |
 | `no-images` | `initialize` advertises no inline images, as some ACP agents don't; files still go as links |
+| `permission-options.json` | the array of options for a `permission` prompt. Each option has an `optionId`, a display `name` and a `kind`. Only the kind decides whether the edit goes ahead, even for an `allow_once` named `deny` |
 | `hang-probe` | a session opened by the account probe (`--app-data-dir`) never answers, as one that times out |
 | `keyring-locked` | Antigravity's sign-in is in a desktop keyring left locked by a boot with no graphical login: every new or loaded session and every prompt answers that sign-in is required, unless `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is set and the reported version is 1.5.18 or later |
 | `keyring-only` | Antigravity's sign-in is in the desktop keyring alone, as it was before cagents kept it in a file: an `agy` that keeps it in a file (the variable set, 1.5.18 or later) answers that sign-in is required until `agy acp --login` with the variable set removes the marker |
@@ -2603,7 +2627,7 @@ mobile bridges. In a native-evidence task, a JSON file at
 `home/.cagents-fixture-mobile-host` stands in for all of them; paired phones
 still come from the fixture HOME's `.ssh/authorized_keys`, which pairing also
 writes, and what each may do from the fixture's daemon. A line added while
-that daemon runs shows as not allowed until **Allow…** or
+that daemon runs shows as not allowed until **Allow** or
 `scripts/native-evidence cli mobile allow SHA256:...` allows it, by its key's
 fingerprint as `cli mobile phones` lists it; one already there when it first
 starts is allowed what it says:

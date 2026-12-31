@@ -2694,7 +2694,7 @@ impl Cagents {
             .filter(|project| project.kind == ProjectKind::Git)
         {
             entries.push((
-                "New worktree…".into(),
+                "New worktree".into(),
                 format!("In {}", project.name).into(),
                 Message::Sidebar(SidebarAction::NewWorktree {
                     project_id: project.id,
@@ -2712,7 +2712,7 @@ impl Cagents {
         }
         if self.slots_shown() && !self.slots_full() {
             entries.push((
-                "Add workspace slot\u{2026}".into(),
+                "Add workspace slot".into(),
                 "Choose an open pane for a new slot".into(),
                 Message::Slots(slots::Action::Pick(slots::Pick::Add)),
             ));
@@ -2776,7 +2776,7 @@ impl Cagents {
             )
         }));
         entries.push((
-            "New command…".into(),
+            "New command".into(),
             "Save instructions to run again".into(),
             Message::Palette(Action::SavedCommand(command_run::Action::New)),
         ));
@@ -2883,7 +2883,7 @@ impl Cagents {
         }
         if self.is_workspace_slot(card) {
             entries.push((
-                "Choose another pane for this slot\u{2026}".into(),
+                "Choose another pane for this slot".into(),
                 "Replace this slot in the workspace".into(),
                 Message::Slots(slots::Action::Pick(slots::Pick::Replace(card))),
             ));
@@ -2897,7 +2897,7 @@ impl Cagents {
         }
         if let Some(target) = self.chat_fork_target(card) {
             entries.push((
-                "Fork chat…".into(),
+                "Fork chat".into(),
                 "Choose where to branch off".into(),
                 Message::ChatUi(chat_ui::Action::BranchPicker(target, true)),
             ));
@@ -3228,15 +3228,15 @@ impl Cagents {
             },
         );
         let placeholder: Cow<'_, str> = match self.palette.slot_pick {
-            Some(slots::Pick::Add) => "Filter open panes for a new slot…".into(),
+            Some(slots::Pick::Add) => "Filter open panes for a new slot".into(),
             Some(pick) => match self.picked_slot(pick) {
-                Some(slot) => format!("Filter open panes for slot {}…", slot + 1).into(),
+                Some(slot) => format!("Filter open panes for slot {}", slot + 1).into(),
                 None => "That slot has left the workspace. Press Escape to close.".into(),
             },
             None if self.palette.move_pane.is_some() && self.palette.move_elsewhere => {
-                "Move pane to another project's channel…".into()
+                "Move pane to another project's channel".into()
             }
-            None if self.palette.move_pane.is_some() => "Move pane to channel…".into(),
+            None if self.palette.move_pane.is_some() => "Move pane to channel".into(),
             None if self.line_count_in_front().is_some() => {
                 "Search everything: / commands, > actions, @ panes, # places, : line".into()
             }

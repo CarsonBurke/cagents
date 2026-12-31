@@ -1794,6 +1794,9 @@ fn an_untracked_pane_does_not_wait_for_review_requests() {
         worktree: "/repo".into(),
     });
     let checking = "Checking review requests…".to_owned();
+    // Another list doesn't wait for them, and isn't moved by saying so.
+    assert!(!browser_texts(&state).contains(&checking));
+    state.browser_filter = BrowserFilter::NeedsReview;
     let texts = browser_texts(&state);
     assert!(texts.contains(&checking), "{texts:?}");
     state.set_review_requests_tracked(false);
@@ -1864,7 +1867,9 @@ fn request_only_rows_count_toward_the_matching_caption() {
     assert_eq!(state.request_only_rows().len(), 2);
     // The caption the reader sees counts the two request rows it shows.
     assert!(
-        browser_texts(&state).contains(&"2 matching · 1 loaded".to_owned()),
+        browser_texts(&state)
+            .iter()
+            .any(|text| text.starts_with("2 matching · 1 loaded")),
         "{:?}",
         browser_texts(&state)
     );
@@ -2722,30 +2727,22 @@ fn a_missing_pull_request_says_so_and_offers_no_review() {
     assert!(!notice.contains("Couldn’t load"), "{notice}");
 }
 
-/// With the side panel hidden, the pane's main area is all there is to say
-/// which pull request is opening, and why one didn't.
+/// While one is looked up the pane says which, and why it didn't open.
 #[test]
-fn the_main_area_says_what_is_opening_and_why_it_failed() {
+fn the_pane_says_what_is_opening_and_why_it_failed() {
     let (mut state, _) = state();
     let repository = target(35).repository;
     drop(state.set_source(Some(ReviewSource {
         repository: repository.clone(),
         worktree: "/repo".into(),
     })));
-    let says = |state: &State, hidden| {
-        state
-            .opening_page(hidden, false)
-            .map(element_texts)
-            .unwrap_or_default()
-            .join(" ")
-    };
-    let page = |state: &State, name| press_named(|| state.opening_page(true, false).unwrap(), name);
     let on_github = Url::parse(&repository.pull_request_url(35)).unwrap();
-    assert_eq!(says(&state, true), "");
+    assert!(state.opening_page().is_none());
 
     drop(state.update(Action::OpenNumber(35)));
-    assert!(says(&state, false).contains("Loading #35"));
-    let header = press_named(|| state.header(false, false), "Open on GitHub").unwrap();
+    let page = element_texts(state.opening_page().unwrap());
+    assert_eq!(page, ["Loading #35"]);
+    let header = press_named(|| state.page_header(900.0, false, false), "Open on GitHub").unwrap();
     assert!(
         matches!(header.as_slice(), [Action::OpenUrl(url)] if *url == on_github),
         "{header:?}"
@@ -2755,28 +2752,17 @@ fn the_main_area_says_what_is_opening_and_why_it_failed() {
         number: 35,
         result: Err("Not found.".into()),
     }));
-    assert_eq!(says(&state, false), "", "the side panel says so");
-    let failed = says(&state, true);
+    assert!(state.opening_page().is_none() && !state.is_open());
+    let failed = element_texts(state.browser(false)).join(" ");
     assert!(
         failed.contains("Couldn’t open #35") && failed.contains("Not found."),
         "{failed}"
     );
-    let elsewhere = page(&state, "Open on GitHub").unwrap();
+    let elsewhere = press_named(|| state.browser(false), "Open on GitHub").unwrap();
     assert!(
         matches!(elsewhere.as_slice(), [Action::OpenUrl(url)] if *url == on_github),
         "{elsewhere:?}"
     );
-    for action in page(&state, "Try again").unwrap() {
-        drop(state.update(action));
-    }
-    assert!(state.shows(&repository, 35));
-
-    drop(state.update(Action::TargetLoaded {
-        generation: state.generation,
-        number: 35,
-        result: Ok(target(35)),
-    }));
-    assert_eq!(says(&state, true), "", "its description takes over");
 }
 
 #[test]

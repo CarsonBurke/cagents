@@ -548,3 +548,88 @@ fn the_fixture_forge_answers_pr_status_reads() {
     );
     assert!(missing.retry_at.is_some());
 }
+
+#[test]
+fn the_fixture_forge_answers_a_pull_request_s_activity() {
+    let forge = forge();
+    std::fs::write(
+        &forge.seed,
+        serde_json::json!([{
+            "id":"PR_7","number":7,"title":"Talked about","body":"Closes #9","state":"OPEN","isDraft":false,
+            "headRefName":"talk","headRefOid":"a".repeat(40),"baseRefName":"main","baseRefOid":"b".repeat(40),
+            "headRepository":{"name":"fixture-app"},"headRepositoryOwner":{"login":"Fixture-Owner"},
+            "updatedAt":"2026-10-13T00:00:00Z","url":"https://github.com/Fixture-Owner/fixture-app/pull/7",
+            "labels":[{"name":"bug","color":"d73a4a"}],"fixtureReviewFiles":[],"fixtureUnlistedChecks":3,
+            "statusCheckRollup":[{"__typename":"StatusContext","context":"deploy","state":"PENDING",
+                "targetUrl":null,"createdAt":"2026-10-13T00:00:00Z"}],
+            "fixtureComments":[{"id":"IC_1","author":{"login":"ann"},"body":"Why?",
+                "createdAt":"2026-10-13T01:00:00Z","url":"https://github.com/Fixture-Owner/fixture-app/pull/7#c"}]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let service = GitHubService::system(&forge.gh);
+    let repository =
+        GitHubRepoKey::new("github.com", None, "Fixture-Owner", "fixture-app").unwrap();
+    let key = PullRequestKey::new(repository, 7).unwrap();
+    let activity = service
+        .pull_request_activity(&key, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(activity.labels[0].name, "bug");
+    assert_eq!(activity.checks[0].name, "deploy");
+    assert_eq!(activity.unlisted_checks, 3);
+    assert_eq!(activity.entries[0].by.as_deref(), Some("ann"));
+}
+
+#[test]
+fn the_fixture_forge_answers_for_issues() {
+    let forge = forge();
+    let url = "https://github.com/Fixture-Owner/fixture-app/issues/9";
+    std::fs::write(
+        forge.seed.with_file_name("fixture-forge-issues.json"),
+        serde_json::json!([{
+            "number":9,"title":"It breaks","body":"Steps","state":"OPEN","url":url,
+            "updatedAt":"2026-10-13T00:00:00Z","author":{"login":"ann"}
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let service = GitHubService::system(&forge.gh);
+    let repository =
+        GitHubRepoKey::new("github.com", None, "Fixture-Owner", "fixture-app").unwrap();
+    let cancellation = CancellationToken::new();
+    let page = |open, search: &str| {
+        service
+            .issue_page(&repository, open, search, None, &cancellation)
+            .unwrap()
+            .issues
+            .len()
+    };
+    assert_eq!((page(true, ""), page(false, "")), (1, 0));
+    assert_eq!((page(true, "breaks"), page(true, "@ben")), (1, 0));
+
+    let read = || {
+        service
+            .issue(&repository, 9, &cancellation)
+            .unwrap()
+            .unwrap()
+    };
+    let id = read().id;
+    let commented = service
+        .add_comment(&repository, &id, "On it.", &cancellation)
+        .unwrap();
+    assert!(matches!(commented, ReviewMutationOutcome::Applied(())));
+    let closed = service
+        .set_issue_state(
+            &repository,
+            &id,
+            crate::work::IssueState::NotPlanned,
+            &cancellation,
+        )
+        .unwrap();
+    assert!(matches!(closed, ReviewMutationOutcome::Applied(())));
+    let issue = read();
+    assert_eq!(issue.issue.state, crate::work::IssueState::NotPlanned);
+    assert_eq!(issue.entries.len(), 2);
+    assert_eq!((page(true, ""), page(false, "")), (0, 1));
+}

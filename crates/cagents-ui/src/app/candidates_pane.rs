@@ -351,9 +351,14 @@ impl Cagents {
 
     pub(super) fn candidates_effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
-            Effect::Focus(control) | Effect::Reveal(control) => {
+            Effect::Focus(control) => {
                 iced::widget::operation::focus(control).map(cosmic::Action::App)
             }
+            // End still has to show the last row if it kept the keyboard
+            // while the person scrolled away from it.
+            Effect::Reveal(control) => iced::widget::operation::focus(control)
+                .chain(crate::interaction::reveal_focused())
+                .map(cosmic::Action::App),
             Effect::RevealAfter(control) => {
                 crate::ui_controls::reveal_near_top(control, widget::Id::new(LIST_ID), KEPT_ABOVE)
                     .map(cosmic::Action::App)

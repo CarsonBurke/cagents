@@ -158,10 +158,9 @@ impl Cagents {
             runtime.after_stop = AfterStop::Unasked;
         }
         let snapshot = &runtime.snapshot;
-        if !matches!(
-            runtime.session.launch.provider,
-            Provider::Codex | Provider::Antigravity | Provider::Muse
-        ) || !snapshot.exited
+        let provider = runtime.session.launch.provider;
+        if !(provider == Provider::Codex || provider.is_acp())
+            || !snapshot.exited
             || snapshot.provider_parked
             || snapshot.read_only_reason.is_some()
             || !runtime.connected()

@@ -372,7 +372,7 @@ fn leaving_a_page_returns_the_keyboard_to_its_row() {
     state.update(Action::Query("first".into()));
     state.open_page(id(2));
     state.update(Action::Back);
-    assert_eq!(shown(&state), ["First"]);
+    assert_eq!(shown(&state), ["# atlas", "First"]);
     state.update(Action::Query(String::new()));
     assert!(!state.unfolds(Fold::Old));
 
@@ -391,7 +391,8 @@ fn typing_finds_work_and_enter_opens_the_first() {
     state.update(Action::Step(ListStep::Next));
     // As the project's name does.
     state.update(Action::Query("s".into()));
-    assert_eq!(shown(&state), ["First", "Second", "1 older"]);
+    assert_eq!(shown(&state), ["# atlas", "First", "Second", "1 older"]);
+    assert!(row_name(&state).contains("atlas"));
     let effects = state.update(Action::OpenCurrent);
     let first = CardRef::of(&branch("atlas", "a", "First", 1));
     assert!(
@@ -402,6 +403,15 @@ fn typing_finds_work_and_enter_opens_the_first() {
     // With nothing else to show, the old rows that match are not folded.
     state.update(Action::Query("alone".into()));
     assert_eq!(shown(&state), ["1 older", "Left alone"]);
+    let old = accessible_nodes(&state)
+        .into_iter()
+        .find(|node| {
+            node.node()
+                .label()
+                .is_some_and(|name| name.starts_with("Left alone,"))
+        })
+        .expect("the old row");
+    assert_eq!(old.node().label().unwrap().matches("atlas").count(), 1);
     let effects = state.update(Action::OpenCurrent);
     let old = CardRef::of(&branch("atlas", "old", "Left alone", 24 * 30));
     assert!(
@@ -505,7 +515,7 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     state.show_board(Some(&Arc::new(with_a_pull_request())));
     state.shown_again();
     assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
-    assert_eq!(shown(&state), ["Keep labels upright"]);
+    assert_eq!(shown(&state), ["# comet", "Keep labels upright"]);
 
     // So does each project, and the choice that is kept stays what it was.
     let project = |name: &str| Action::Project(Some(format!("/{name}/.git").into()));
@@ -532,11 +542,11 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     assert!(says(&state, "Look in all projects"));
     let effects = state.update(Action::ShowElsewhere);
     assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
-    assert_eq!(shown(&state), ["Third"]);
+    assert_eq!(shown(&state), ["# comet", "Third"]);
     // The window hands over what the settings keep after every change.
     state.set_pull_request_filter(PullRequestFilter::With);
     state.shown_again();
-    assert_eq!(shown(&state), ["Third"]);
+    assert_eq!(shown(&state), ["# comet", "Third"]);
     state.update(Action::Query(String::new()));
 
     // Someone who asks for the pull requests is shown that there are none.
@@ -598,7 +608,7 @@ fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
     assert!(says(&state, "Nothing matches “third”"));
     assert!(says(&state, "Show 1 branch"));
     state.update(Action::ShowElsewhere);
-    assert_eq!(shown(&state), ["Third"]);
+    assert_eq!(shown(&state), ["# comet", "Third"]);
     assert_eq!(current(&state).as_deref(), Some("Third"));
 
     // It is in another project, which no setting keeps.
@@ -608,7 +618,7 @@ fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
     let effects = state.update(Action::ShowElsewhere);
     assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
     assert_eq!(state.filter.project, None);
-    assert_eq!(shown(&state), ["Third"]);
+    assert_eq!(shown(&state), ["# comet", "Third"]);
 
     let mut state = viewing(two_projects(), Vec::new());
     state.update(Action::PullRequests(PullRequestFilter::Without));
@@ -735,7 +745,7 @@ fn nodes_of<Message>(mut element: Element<'_, Message>) -> Vec<iced_accessibilit
 fn no_project_offers_a_folder_to_open() {
     let nodes = accessible_nodes(&viewing(board(&[], Vec::new()), Vec::new()));
     assert!(nodes.iter().any(|node| {
-        node.node().role() == Role::Button && node.node().label() == Some("Open folder…")
+        node.node().role() == Role::Button && node.node().label() == Some("Open folder")
     }));
 }
 
@@ -4040,7 +4050,7 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         1_200.0,
         &widths,
     );
-    assert_eq!(selection, ["Clear selection", "Select all 4", "Dismiss…"]);
+    assert_eq!(selection, ["Clear selection", "Select all 4", "Dismiss"]);
 
     // With all there is to offer, each says how many it is about.
     state.set_steward(Some(Arc::default()));
@@ -4061,10 +4071,10 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         selection,
         [
             "Clear selection",
-            "Dismiss 1 filed for review…",
+            "Dismiss 1 filed for review",
             "Steward",
             "Steward and merge",
-            "Delete 2 worktrees…",
+            "Delete 2 worktrees",
         ]
     );
 }
@@ -5298,7 +5308,7 @@ fn a_rows_menu_offers_the_places_its_work_has() {
                 "Show in file manager"
             ],
             vec!["Copy branch name", "Copy path"],
-            vec!["Delete worktree…"],
+            vec!["Delete worktree"],
         ]
     );
     assert_eq!(
@@ -5318,7 +5328,7 @@ fn a_rows_menu_offers_the_places_its_work_has() {
     assert!(
         !of(&primary)
             .concat()
-            .contains(&"Delete worktree…".to_owned())
+            .contains(&"Delete worktree".to_owned())
     );
     // Nor is a worktree deleted from under its agent.
     let mut busy = filed.clone();
@@ -5326,7 +5336,7 @@ fn a_rows_menu_offers_the_places_its_work_has() {
     busy.sessions[0].state = ActivityState::Working;
     let of_busy = of(&busy);
     assert_eq!(of_busy[0], ["Open chat"]);
-    assert!(!of_busy.concat().contains(&"Delete worktree…".to_owned()));
+    assert!(!of_busy.concat().contains(&"Delete worktree".to_owned()));
     // Nobody is led into a folder that is going, nor deletes it twice.
     let mut state = one(&filed);
     let path = filed.worktree.as_ref().expect("a worktree").path.clone();

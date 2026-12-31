@@ -1549,6 +1549,41 @@ fn suppressed_helper_commit_succeeds_and_acknowledged_replay_stays_dismissed() {
 }
 
 #[test]
+fn a_request_is_recorded_with_its_kind_and_nothing_quoted() {
+    use crate::notifications::{Content, Evidence, Kind, RequestType};
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("kind.sqlite3")).unwrap();
+    let policy = Preferences {
+        message_previews: false,
+        ..Default::default()
+    };
+    let mut event = Event::session(
+        TerminalId::new(),
+        crate::agent::Provider::Claude,
+        "/repo".into(),
+        Evidence {
+            key: "asked".into(),
+            kind: Kind::Waiting,
+        },
+    );
+    event.content = Some(Content {
+        conversation: "Private conversation".into(),
+        preview: "Private question".into(),
+        request: Some(RequestType::Question),
+    });
+    let notice =
+        record_attention_committed_policy(&mut journal, event, false, None, &policy, false)
+            .unwrap()
+            .unwrap();
+    let kept = Some(Content {
+        request: Some(RequestType::Question),
+        ..Default::default()
+    });
+    assert_eq!(notice.event.content, kept);
+    assert_eq!(journal.list().unwrap()[0].event.content, kept);
+}
+
+#[test]
 fn private_default_strips_ordinary_and_receipted_actor_and_automation_events_before_commit() {
     for previews in [false, true] {
         let directory = tempfile::tempdir().unwrap();

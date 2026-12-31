@@ -1251,6 +1251,12 @@ pub struct RefListing {
     pub local: Vec<LocalRefRecord>,
     pub remote: Vec<RemoteRefRecord>,
     pub remote_heads: Vec<RemoteHead>,
+    /// The refs under `refs/remotes/` that are no branches to offer: names
+    /// that stand for another ref, and those without a remote in them. A
+    /// branch can still have one as its upstream. A listing that came from
+    /// another computer has none.
+    #[serde(skip)]
+    pub unoffered: Vec<(ValidatedRefName, Oid)>,
 }
 
 /// The files one worktree offers, split by whether Git tracks them.

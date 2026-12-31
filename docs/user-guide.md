@@ -37,7 +37,7 @@ just installed it, [Getting started](getting-started.md) goes from an empty
 window to a first finished piece of work.
 
 Until a project is open, the window has the two steps to a first
-chat: **Open folder…**, and the agents with how each stands. An agent
+chat: **Open folder**, and the agents with how each stands. An agent
 is **Ready** only once its CLI has confirmed a sign-in recently. Otherwise its
 row has what gets it there: **Sign in**, **Check again**, or **Install**, which
 runs its maker's own command in a terminal you can watch, then looks for the
@@ -51,7 +51,7 @@ are listed there too, if there are any.
 
 ### Open a project or folder
 
-- **Clone a repository…**, beside **Open folder…** while no project is open, takes
+- **Clone a repository**, beside **Open folder** while no project is open, takes
   an `https://` or SSH address, or `owner/repository` for GitHub, and the folder to
   put the copy in. Git runs in a terminal you can watch and answer. If you are still
   looking at it when it is done, the project opens; otherwise a notice says how it
@@ -165,6 +165,8 @@ What the project forbids still holds where the agent has a way to be told, and c
   terminals launch a separate process, chats start a separate
   chat, and browser and repository panes open at the same location.
   Clones never share the original process or chat.
+- A pull request pane's tab says where it is: the pull request or issue you are
+  reading, or **Pull requests** or **Issues** for a list.
 - **Rename focused pane** (`F2`) gives a pane and its tab a name of your own.
 - Editor tabs use the ceditor mark; recognized agent terminals and chats
   use their agent's mark. Antigravity (`agy`) and Muse run as chats
@@ -181,7 +183,7 @@ What the project forbids still holds where the agent has a way to be told, and c
 - A new chat names its **project** above the message, and its **computer** once
   there is more than one. Either can change until the first message is sent. Choosing a project moves the chat
   to a channel there with its message, model and permissions; **Open
-  folder…** adds a project and moves the chat to it. Choosing another computer opens the
+  folder** adds a project and moves the chat to it. Choosing another computer opens the
   chat in [that computer's window](devices.md#starting-a-chat-on-another-device).
 - **Quick chat** (`Ctrl+Shift+A`) opens the composer of a new chat over what
   you are doing, with the picture on the clipboard already in it. **Enter**
@@ -205,8 +207,8 @@ What the project forbids still holds where the agent has a way to be told, and c
   or browser pane can go to any project's channel; a file or pull request view
   stays among its project's channels. The chat or terminal keeps running.
   The tab's context menu also lists its project's channels; with many,
-  **Move to channel…** opens a searchable picker, and **Move to another
-  project's channel…** opens it on the other projects' channels, named
+  **Move to channel** opens a searchable picker, and **Move to another
+  project's channel** opens it on the other projects' channels, named
   "Channel in Project". The command palette lists the focused pane's channel
   destinations too.
 - A pane moved to another project's channel keeps working where it did: the
@@ -391,8 +393,8 @@ determine which models and permissions are available.
   a channel or worktree, in that order: `commit` goes to the commit message,
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
-  nothing now is left out. **New worktree…** and **New browser** are there, and
-  for the pane in front **Copy path**, **Close other panes** and **Fork chat…**,
+  nothing now is left out. **New worktree** and **New browser** are there, and
+  for the pane in front **Copy path**, **Close other panes** and **Fork chat**,
   as in its tab's menu. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
   or `:42:7` goes to that line and column of it, and so does its path with them, as
@@ -666,10 +668,10 @@ watch the files, as on a network drive, they can be a minute behind.
 
 ### Create a pull request
 
-**Open or create pull request…** on a worktree publishes its branch first when
+**Open or create pull request** on a worktree publishes its branch first when
 GitHub doesn't have it, or pushes its new commits. The dialog says how many, and
 the button says so. It never pushes the branch your work lands on. If you
-committed there, choose **New worktree from this branch…** in the same menu
+committed there, choose **New worktree from this branch** in the same menu
 first: the new branch has your commits. If the branch was published but the pull
 request wasn't created, cagents says so.
 
@@ -688,9 +690,8 @@ Your own open pull requests are in [Candidates](#candidates). For all of a
 GitHub project's, including those with no local worktree, choose **Pull
 requests** in the project's menu in the sidebar, which says how many wait for
 your review, or **Pull requests in** the project in the command palette. The
-**pull request pane** shows open pull requests on the left, and the selected
-one's changed files with their GitHub **viewed** marks under a header that shows
-progress and links to GitHub. To open one that has merged or closed, search for
+**pull request pane** lists the open ones, and the one you choose takes the
+pane's whole width, with a button back to the list. To open one that has merged or closed, search for
 its number, such as `#123`, and choose **Open #123**. **Alt+PageDown** and
 **Alt+PageUp** open the next and the previous one in the list, as it is
 filtered, from anywhere in the pane. Going back to the list returns to the row
@@ -699,17 +700,42 @@ the next one listed there instead, whichever project it is in, and Candidates
 keeps its order meanwhile. There, `Enter` sends what you write to the agent that
 made it.
 
-A pull request opens on its description. Its start is shown whole, and so are the
+**Issues**, above the list, shows the project's issues there instead, open or
+closed, and finds them by title or `@author`. Choosing one shows it with its
+conversation, where you can comment on it, close it as completed or as not
+planned, or reopen it. **Ask an agent** puts what you wrote in a chat instead,
+beneath the issue's address, for you to send. A link to an issue of a project you have open leads here
+too, such as one a pull request closes. A comment you haven't posted is kept
+while cagents runs, and closing or updating it waits until you post or clear it.
+Closing the window also offers to discard it.
+
+A pull request's title, state and branches stay at the top, with **Merge** and
+**Review**, over three tabs: **Conversation**, **Checks** and **Files**.
+
+It opens on **Conversation**: its description, then the comments, reviews and
+commits, oldest first. Comments on lines of the code follow the review they were
+part of. Press a file's name over them to go to that line in **Files**. Beside them, where the pane is wide enough, are its
+reviewers, who it is assigned to, its labels and the issues it closes. The
+description's start is shown whole, and so are the
 section that says what changes, under a heading such as **What changes** or
 **Summary**, and any of a few lines of text. A longer one is a single line, the
 heading and the first sentence, which opens in place when you press it. **Expand
-all sections**, above the description or, with the files hidden, in the **…**
-menu, opens them all, and descriptions you read later start the way you left it. Choosing a
-file shows its diff instead; **Description**, above the files, leads back.
-Pictures are links, and a description with parts written in HTML, which aren't
+all sections** in the **…** menu opens them all, and descriptions you read later start the way you
+left it. Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
 
-The box beneath a description takes a comment, or what an agent should do. Once
+**Checks** says how many are failing or running, and lists them all, those first,
+with how long each took. Press one to open it on GitHub. A GitHub Actions check
+that failed opens in place instead, with the part of its log that says why; when
+it is the only one, it is open already. **Re-run failed jobs** has GitHub try
+them again, and **Ask an agent** takes along what failed, with the logs that are
+open.
+
+**Files** goes to the first change you haven't viewed, with the changed files and
+their GitHub **viewed** marks beside it. Comments on lines of the code are beside
+those lines, in each file's diff.
+
+The box beneath the conversation takes a comment, or what an agent should do. Once
 the pull request has loaded, typing while the pane is focused goes into it, so
 nothing needs pressing first. **Ask an
 agent**, or `Ctrl+Enter` (`Cmd+Enter` on macOS), puts the text in a chat, where you send it, and
@@ -765,12 +791,8 @@ or submit a review until GitHub answers again.
   it on.
 - **Open pull request** in a worktree's menu opens that worktree's pull request
   here.
-- Settings → Browser & links → **Open pull requests in** switches rows and that
-  menu back to plain links.
-
-The header names the pull request and holds its whole-PR controls; the title,
-author, and branches read in full beneath it, with the viewed progress beside
-the review control.
+- Settings → Browser & links → **Open pull requests in** switches rows, links to
+  issues and that menu back to plain links.
 
 ### Comment, approve or request changes
 
@@ -783,7 +805,7 @@ Comment where the feedback belongs:
   which the Menu key or **Shift+F10** opens.
 - **A file:** use the comment button in the file toolbar. The discussion opens
   above the file's first diff row.
-- **The pull request:** open **Review** under the title and write a comment
+- **The pull request:** open **Review** beside the title and write a comment
   there.
 
 **Comment** posts a line or file comment to GitHub at once, and so does
@@ -826,11 +848,10 @@ ceditor's Pull requests panel.
 ### Merge a pull request
 
 Press **Merge** on an open pull request's page, or choose **Merge pull request** in
-its Work row's menu in the inspector. The page shows what stands against merging: a reviewer who asked for
-changes, and whether commits came since, and checks that failed or are still
-running. When GitHub hasn't said whether it can be merged, the page says that.
-**Ask about these** under the failed checks quotes their results and links in
-the same way. It doesn't fetch their logs.
+its Work row's menu in the inspector. What stands against merging is on the page:
+beneath the title, a reviewer who asked for changes and whether commits came
+since, and under **Checks**, those that failed or are still running. When GitHub hasn't said whether it can be
+merged, the page says that.
 
 Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
@@ -881,9 +902,9 @@ linked computer. That covers merging from cagents only. An agent that may run
 `gh` can still merge with it, as one can for work you marked
 [**Steward and merge**](#automations-that-work-through-the-steward-queue).
 
-From your phone, open the pull request under **Work** and press **Merge…**. It
+From your phone, open the pull request under **Work** and press **Merge**. It
 asks the same question and follows the same rules. A phone you paired before it
-could merge has to be allowed first: press **Allow…** beside it in the phone
+could merge has to be allowed first: press **Allow** beside it in the phone
 menu.
 
 ### Work on a pull request's code
@@ -903,10 +924,10 @@ worktree**.
 A worktree is a second checkout of a project, on its own branch. Give each task
 one and its agent can work without touching the files of another.
 
-To create one, right-click the project and choose **New worktree…**. Name it,
+To create one, right-click the project and choose **New worktree**. Name it,
 choose **Create worktree**, and start a chat or terminal there. The project needs
 at least one commit first. To delete one, right-click its row in
-[Candidates](#candidates) and choose **Delete worktree…**. Those with nothing left
+[Candidates](#candidates) and choose **Delete worktree**. Those with nothing left
 to go through are behind one line at the end of the list; select several to
 delete them together. Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).
@@ -965,7 +986,7 @@ in your clone, without a change to `.gitignore`.
 ### If creating a worktree fails or is interrupted
 
 If a worktree can't be created, a notice names the branch and says why, wherever
-you are in the window. **Edit…** in it, or on the failed row, opens the dialog
+you are in the window. **Edit** in it, or on the failed row, opens the dialog
 again with what you typed. When a checkout failed, or **Cancel** stopped it, Git
 removes its folder and keeps the branch it made; the message says so, and
 creating the worktree again uses that branch. If Git couldn't finish that, the
@@ -1223,7 +1244,7 @@ Until it has a pull request, it is among the **Branches**. A worktree
 or chat whose work was filed links to that page. A selection of filed
 work can be dismissed together, and its worktrees deleted with it. A worktree
 that another open candidate was filed from stays. To delete it anyway, choose
-**Delete worktree…** in its row's menu.
+**Delete worktree** in its row's menu.
 
 An agent with Full approvals can review and settle filed work as you can: send
 feedback to the agent that wrote it or to a new chat, change its description,
@@ -1692,7 +1713,7 @@ channel you came from is as you left it. Choose the bot again to go to its lates
 chat.
 
 To make one, choose **+** above the list, say what the agent should do, when, and
-in which project or worktree, then choose **Save and enable**, or **Save** to leave it paused. With
+in which project or worktree, then choose **Save and turn on**, or **Save** to leave it off. With
 **None** as its **Project**, its runs share a folder of their own, and it goes on
 with no project open. It can
 start every hour, day, weekday or week, or on a cron expression. A time can be
@@ -1704,7 +1725,7 @@ Under **Instructions** you can choose a [saved command](#saved-commands) instead
 of writing them. Each run then follows the command as it is when the run starts,
 and the run's page names it. The form shows what the command says now. Only the instructions come from the command: the
 agent, its account and its permissions are the automation's own, so editing the
-command never lets the automation do more. **Enable** and **Run now** agree to
+command never lets the automation do more. Turning it on and **Run now** agree to
 the command as the page shows it: if it was changed since, nothing starts until
 you have read what it says now. That also goes for a run you started that is
 still waiting to begin. An answer to what a command asks counts only for
@@ -1738,45 +1759,48 @@ keeps the account it is on. Choose an account to keep every run on it. A line
 under the account says so where runs may still move, as they can for automations
 saved by an older cagents; choose the account again there to keep every run on it.
 
-A new automation starts with **Save and enable**, or stays paused with **Save**.
-Saving a change to one that is on leaves it on, and one that is paused stays paused
-unless you choose **Save and enable**. When it is saved but can't be turned on, its
+A new automation starts with **Save and turn on**, or stays off with **Save**.
+Saving a change to one that is on leaves it on, and one that is off stays off
+unless you choose **Save and turn on**. When it is saved but can't be turned on, its
 page says why. If another folder is now where it works, the form says so before it
 saves a change to what it runs. If one that is on follows a saved command whose text
-couldn't be read, the form says that saving will pause it.
+couldn't be read, the form says that saving will turn it off.
 
 **Model** lists what the agent offers on its account, as a chat does. To use one that
-isn't listed, choose **Another model…** and type its ID.
+isn't listed, choose **Another model** and type its ID.
 
-A paused automation's page shows what it will do and with which settings, and
-**Enable** or **Run now** there starts it at once. **Duplicate** and **Remove…** are in
-the **⋯** menu beside them. **Duplicate** opens the new bot form filled in from this
+The switch at the top of an automation's page turns it on and off. While it is off, the
+page says above its settings what turning it on lets it do. The play button beside it
+runs it now, unless only something in cagents starts it, such as a permission prompt.
+**Open chat**, **Pin**, **Duplicate** and **Remove** are in the **⋯** menu. **Duplicate** opens the new bot form filled in from this
 one, under a name of its own, and makes nothing until you save.
 
 To give bots to someone, press **Export** at the top of the bot list and choose a
 file. It writes every bot, or only those shown while you search, up to 100 in a file.
-**Export…** in a bot's menu writes that one. The file names your projects and their
+**Export** in a bot's menu writes that one. The file names your projects and their
 Git remotes, and has the instructions and commands as you wrote them, so read it
 before you share it.
 
 **Import** beside it reads such a file and shows, for each bot in it, what starts it,
 every command it would run, what its agent may do, and the project it goes in. Clear
 the ones you don't want, and choose a project where none of yours matches. They are
-added paused; read what each would run before you enable it, above all if someone
+added turned off; read what each would run before you turn it on, above all if someone
 else wrote the file. [Share automations as a
 file](#share-automations-as-a-file) says how projects and saved commands are matched.
 
-Right-click a bot in the sidebar for the same actions, and to pin it. **Enable**
-and **Run now** there, and **Paused** at the end of its row, start it at once if
-you enabled it before and it hasn't been changed since. Otherwise its page opens,
-for you to read and press **Enable** there; one that follows a saved command always
-opens. **Enable** in a bot's inspector starts it at once, except for one that follows a
-saved command. The search button above the list finds a name, a folder, what starts a
+Right-click a bot in the sidebar for the same actions, and to pin it. **Turn on**
+and **Run now** there, and **Off** or **Paused** at the end of its row, start it at once if
+it does what it did when you last saved it or turned it on. If an agent, the command
+line or another device changed that since, its page opens for you to read and turn it
+on there. The same goes for a saved command it follows. A window that hasn't seen you save or
+turn on the bot goes by the bot's history instead, which counts the command line and your
+other devices as you. The switch in the inspector beside a bot's chat does the same, with what turning it on
+allows beside it. The search button above the list finds a name, a folder, what starts a
 bot or a state: try `paused`, `failed` or `waiting`.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
-`cagents automation list` and `show`. Once that is seen to, **Enable** carries on.
+`cagents automation list` and `show`. Once that is seen to, turn it on again to carry on.
 
 ### Where an automation's runs appear
 
@@ -1799,7 +1823,7 @@ Closing the tab while the run waits only puts the tab away; **End chat** ends it
 
 ### When runs start, wait or are skipped
 
-Enabled automations run with every window closed, but only while the computer is
+Automations that are on run with every window closed, but only while the computer is
 on and cagents' background service is running: see
 [Starting at boot](daemon.md#starting-at-boot). When it starts, it makes up for a
 run it missed in the last 15 minutes and skips older ones. An automation has one
@@ -1815,9 +1839,16 @@ as ever, and the status bar says that a run was skipped, with **See why** to the
 bot's page.
 
 **A command succeeds** runs a shell command of yours again and again,
-outside the agent's permissions. Each time it exits with zero, a run starts and is
+outside the agent's permissions. Time asleep counts toward the interval. If a
+check comes due while the computer sleeps, cagents checks once after it wakes,
+usually within a minute. When the command exits with zero, a run starts and is
 given its output. The same output starts another run no sooner than 5 minutes after
 the last one ended, and waits longer each time it comes again, up to an hour.
+
+If a run can't start yet, the bot holds the output and waits before checking
+that command again. Choose **Discard what it found** to give up this item.
+The command keeps checking at its usual interval. Until a successful check
+prints something different, the bot ignores that output, even after a restart.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory. If it exits with zero, the prompt is sent; any other exit skips the
@@ -1862,13 +1893,13 @@ long, fails and pauses the automation.
 
 If the automation's folder or account is gone, the run fails without a new agent or
 channel, and the automation pauses until you fix it. After a folder was moved or
-deleted, choose where it runs under **Edit** and save it before you enable it.
+deleted, choose where it runs under **Edit** and save it before you turn it on.
 
 An automation runs only in the folder it was saved with. If a different folder is at
 that path, or a restart leaves cagents unable to tell that it is the same one, the
 automation pauses and its page says which. If the folder there is the right one,
 press **Use this folder and resume**. If it was paused for another reason, such as
-by you, press **Enable**: the button there is **Use this folder**, which leaves it
+by you, turn it on at the top: the button there is **Use this folder**, which leaves it
 paused. An automation that answers permission prompts stays on, but its runs fail
 until you press **Use this folder**. Agents can't confirm a folder.
 
@@ -1886,11 +1917,11 @@ resuming the automation doesn't bring it back. A run that is working goes on, bu
 something stops it before it is done, it ends there instead of waiting, even if you
 have resumed the automation by then. A run you start with
 **Run now** while the automation is paused still goes on after its wait,
-also when you enable the automation meanwhile.
+also when you turn the automation on meanwhile.
 
 If the waiting run was cut off in the middle of its work, such as by a restart, it
 may have left something half done. Pausing the automation then ends that run with an
-uncertain outcome, and the automation can't be enabled again until you have ended
+uncertain outcome, and the automation can't be turned on again until you have ended
 the run's agent. One that answers permission prompts, or works through the steward
 queue, can.
 
@@ -1934,8 +1965,8 @@ A fork of the chat is always yours, and the automation goes on in the original.
 If the chat's agent crashes in the middle of a run, that run fails, its prompt
 isn't sent again, and the automation stays on. The next run opens the same chat
 again in the same way. After two such runs in a row the automation pauses, since
-the chat itself may be what makes its agent crash. End that chat, then enable the
-automation again: its next run starts a new chat.
+the chat itself may be what makes its agent crash. End that chat, then turn the
+automation on again: its next run starts a new chat.
 
 Subagents that a run with a chat of its own leaves at work when it ends may go on for
 up to six hours. Until they are done, the run says that its subagents are still at
@@ -2018,7 +2049,10 @@ paused copy.
 
 #### Change what starts a bot
 
-A bot can have several triggers, of any kinds: up to 17, counting the first.
+A bot can have several triggers, of any kinds: up to 17, counting the first. Its page
+lists them. Add one there on a schedule, when a command succeeds, or when a script
+starts it, and remove any but the last. In a terminal you can add every kind, and
+change one:
 
 ```sh
 cagents bot triggers BOT_ID
@@ -2032,8 +2066,10 @@ shows a trigger of each kind to write in the file. This works for the bots that 
 with cagents too, and an update of cagents leaves the triggers you gave them alone.
 
 Changing one leaves the others as they are: each keeps its ID, is due when it was
-due, and still waits for what it waited for. The bot is then paused until you enable
-it. A run under way goes on; one that hasn't begun is called off. A bot's only trigger
+due, and still waits for what it waited for. Editing triggers in a terminal turns the bot
+off. On the bot’s page, a bot that is on stays on, so a command you add there can
+run right away, outside the agent’s permissions. A run under way goes on; one that
+hasn't begun is called off. A bot's only trigger
 can't be removed: edit it, or pause the bot.
 
 Each run is told only what the trigger that started it found, and `cagents bot run`
@@ -2060,7 +2096,7 @@ someone. If one can't be exported, the others are, and `export` says which it wa
 and exits 4.
 
 `import` adds every automation in the file, paused, and shows all that each would
-run. Read that before you enable one, above all if someone else wrote the file.
+run. Read that before you turn one on, above all if someone else wrote the file.
 Each automation works in the open project that has its Git remote, or else in the
 only open project of its name. If there is none, nothing is imported, and
 `--project FOLDER` chooses a folder. With it, only a Git remote decides that an
@@ -2091,7 +2127,7 @@ notification, unless you turned those off. **Review request** opens **Approve
 scheduled work?** with the prompt, schedule, directory, channel, account, model,
 permissions and any command it runs first. It also says when runs won't show in
 the window by themselves. Hidden characters are written out, such as `\u{200b}`.
-**Approve and enable** creates the automation; **Decline** creates nothing. The agent
+**Approve and turn on** creates the automation; **Decline** creates nothing. The agent
 is told which you chose.
 
 You can also answer from a terminal:
@@ -2183,9 +2219,10 @@ you are notified of the first failure only. Each decision appears in the chat's
 transcript, such as "Allowed by Permission reviewer: …", or "Permission reviewer
 couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
 **Decisions** on the automation's page, where selecting one opens its chat. Runs that
-decided nothing, such as failed ones, are under **Unfinished runs**; **Run history** has
-them all. **Run now** has it answer what is waiting, including prompts it left for you
-or that waited before you turned it on. A waiting prompt says whether an automation will
+decided nothing, such as failed ones, are under **Runs**; **Run history** has
+them all. On the bot’s page, choose **⋯** then **Answer waiting prompts** to have it
+answer prompts it left for you or that waited before you turned it on. In a terminal,
+use `cagents automation run-now`. A waiting prompt says whether an automation will
 decide it or has left it for you, and offers **Turn off for this chat**, which also
 holds when you resume it; when no prompt is waiting, use
 `cagents automation session SESSION_ID off` (or `on`). Only you can change these
@@ -2218,7 +2255,7 @@ Each merge starts an automation once, and only one from after you turned it on
 counts. A merge that arrives while its last run is still going waits for that run to
 finish. With no window open, a run may start up to about ten minutes after the
 merge. If the automation stops by itself, for example because its account was
-removed, it catches up once you enable it again. The merge it stopped at is tried
+removed, it catches up once you turn it on again. The merge it stopped at is tried
 again only if nothing had been sent for it and its first command wasn't cut off. If
 you pause the automation yourself, or move one that counts only its own project's
 merges to another project, merges meanwhile don't count. A merge whose run couldn't
@@ -2308,11 +2345,13 @@ Codex, which has to be installed and signed in.
   files worth keeping, such as `.env`. It runs read-only on Codex, in any project in
   your sidebar, also with no window open.
 
-A built-in you haven't edited is improved by later versions of cagents. Once you
-edit anything but its triggers, its account, where its runs are shown or its reuse
-time, it stays as you left it; its page notes when a newer default exists, and **Restore default…** in its **⋯**
-menu opens the editor with the default filled in and those three kept, to review and
-save. Saving it removes the triggers you added. A removed built-in isn't added back on its own: the Automations list offers
+A built-in you haven't edited is improved by later versions of cagents, also with
+another account, reuse time or place to show its runs. So is one with other triggers,
+unless the new version lets its agent do more. Edit anything else and it stays as you
+left it. Its page notes when a newer default exists, and **Restore default** in its
+**⋯** menu opens the editor with the default filled in, to review and save. That keeps
+the account, the reuse time and where its runs are shown, and removes the triggers you
+added. A removed built-in isn't added back on its own: the Automations list offers
 **Add Permission reviewer** or **Add Merged worktree check**. The Permission
 reviewer answers in one chat until that has been idle for 30 minutes, then starts a
 new one; change that under **Keep the same chat for**.
@@ -2340,7 +2379,7 @@ interrupted runs hold the slots. A command the background service cannot start s
 the way out it offers: open the project it needs, wait for the run already
 going, sign in, or run on the account whose usage resets soonest.
 
-**New command…** and **Manage commands** in the palette open **Commands**,
+**New command** and **Manage commands** in the palette open **Commands**,
 which is also below the bots in the sidebar. There you write a command's name, instructions
 and what it runs on, and choose its agents in order of preference, each
 with its own model, reasoning effort and permissions. The instructions can be
@@ -2479,7 +2518,8 @@ hold credentials. cagents doesn't delete it.
 and requests for attention. Alerts are suppressed while their pane is focused,
 unless **Also for the chat I’m looking at** is enabled; a pane the pointer only rests on
 does not count as focused. By default, they name the agent and
-folder without copying prompts or output. **Show what was said** optionally
+folder, and whether it has a question, a plan or an approval for you, without
+copying prompts or output. **Show what was said** optionally
 adds bounded message context. **Send**, beside **Test notification**, reports
 whether cagents could send it to your desktop (on macOS it is handed to Script
 Editor, which does not report if System Settings hid it); your desktop's
@@ -2533,6 +2573,9 @@ the moment an alert is sent can lose or repeat it.
 - **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.
+- Lines longer than 2,048 bytes stay editable in plain text. The editor skips
+  syntax coloring on those lines, so a comment or code block that starts or
+  ends there can also affect how the next lines look.
 - Editor settings can override the terminal font family and size. **Ctrl+=**,
   **Ctrl+-**, and **Ctrl+0** zoom or reset the focused editor, diff, or terminal.
 
@@ -2989,7 +3032,7 @@ the tab's menu to end the agent, which can take half a minute.
 
 ### Branches and child agents
 
-In a Codex or OMP chat, choose **Fork chat…** in the message box's **+** menu to
+In a Codex or OMP chat, choose **Fork chat** in the message box's **+** menu to
 go on from an earlier point in a separate chat. With Codex, pick a completed
 turn or **Fork entire chat**. With OMP, pick one of your messages: the new chat
 starts before it, with that message as a draft to edit. A long one from further
@@ -3005,7 +3048,7 @@ it to change that.
 In a Claude or Codex chat, point at a message you sent and press **Edit in new
 chat** beside **Copy**. A new chat opens with everything that came before that
 message, and with the message, its images and files in its message box, to change
-and send. (Codex's **Fork chat…** instead goes on after a turn, with an empty
+and send. (Codex's **Fork chat** instead goes on after a turn, with an empty
 message box.) The chat you were in stays as it is, and files the agent changed
 since are not changed back. The new chat has the model and permission mode this
 chat has now, but not the permission rules you added for this chat only. Wait

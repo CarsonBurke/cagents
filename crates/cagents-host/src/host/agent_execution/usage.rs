@@ -250,6 +250,8 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
     let mut swept: Option<Instant> = None;
     // The latest turn taken of each chat.
     let mut taken: HashMap<(TerminalId, String), i64> = HashMap::new();
+    // Sessions already marked hosted in the usage store during this daemon run.
+    let mut hosted_seen: HashSet<(Provider, String)> = HashSet::new();
     let mut lowered = false;
     let mut pass = move |stopping: &AtomicBool| -> Result<Duration, String> {
         if !std::mem::replace(&mut lowered, true) {
@@ -270,9 +272,18 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
             (watched.chats.clone(), watched.ran.take())
         };
         if let Some(ran) = ran {
-            counter
-                .store()
-                .hosted(ran.iter().map(|ran| (ran.provider, ran.session.as_str())))?;
+            let pending_hosted: Vec<_> = ran
+                .into_iter()
+                .filter(|ran| !hosted_seen.contains(&(ran.provider, ran.session.clone())))
+                .collect();
+            if !pending_hosted.is_empty() {
+                let confirmed = counter.store().mark_hosted(
+                    pending_hosted
+                        .iter()
+                        .map(|ran| (ran.provider, ran.session.as_str())),
+                )?;
+                hosted_seen.extend(confirmed);
+            }
         }
         if swept.is_none_or(|at| at.elapsed() >= SWEEP) {
             match find_roots(homes.as_ref()) {
@@ -347,7 +358,7 @@ fn settle(
             account: &chat.account,
             directory: &chat.launch.recipe.working_directory,
             model: &chat.model,
-            counted: !matches!(provider, Provider::Antigravity | Provider::Muse),
+            counted: !provider.is_acp(),
             since: first.then(|| Live {
                 at_ms: chat.seen.at_ms - SETTLING_MS,
                 ..Live::default()

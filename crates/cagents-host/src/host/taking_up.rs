@@ -22,6 +22,7 @@
 //! is refused as before, what it was doing is left alone, and [`again`] asks
 //! its helper until it answers or has ended.
 
+mod adoptions;
 pub(super) mod again;
 
 use std::{
@@ -141,6 +142,7 @@ pub(super) struct TakingUp {
 struct Progress {
     phase: Phase,
     silence: Silence,
+    adoptions: adoptions::Adoptions,
     taken_up: BTreeSet<(Kind, TerminalId)>,
     /// What could not be taken up and was still with its helper.
     left: BTreeMap<(Kind, TerminalId), Left>,
@@ -284,7 +286,10 @@ impl TakingUp {
     fn leave(&self, progress: &mut Progress, kind: Kind, id: TerminalId, left: Option<Left>) {
         match left {
             Some(left) => progress.left.insert((kind, id), left),
-            None => progress.left.remove(&(kind, id)),
+            None => {
+                progress.adoptions.recovered(id);
+                progress.left.remove(&(kind, id))
+            }
         };
         let returning = progress
             .left

@@ -1881,6 +1881,16 @@ impl Cagents {
                 self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
+            Message::DiscardIssueCommentsAndClose(generation) => {
+                if generation != self.dialogs.automation_close_generation {
+                    return Task::none();
+                }
+                let Some(window) = self.dialogs.transient_work_close.take() else {
+                    return Task::none();
+                };
+                pull_request_review::issues::discard_unposted();
+                cosmic::task::message(Message::WindowCloseRequested(window))
+            }
             Message::DiscardUnsentChangesAndClose(generation) => {
                 if generation != self.dialogs.automation_close_generation {
                     return Task::none();
@@ -2212,10 +2222,13 @@ impl Cagents {
             Message::NavigationSaveDue(generation) => {
                 // A stale timer already projects nothing.
                 if let Some(save) = self.navigation_save_due(generation) {
+                    let durable = self.navigation_save_durable;
                     let before = SavedProjectionInputs::capture(self);
-                    match save {
-                        DeferredSave::Views => self.persist(),
-                        DeferredSave::Snapshot => self.save_snapshot(),
+                    match (save, durable) {
+                        (DeferredSave::Views, true) => self.persist(),
+                        (DeferredSave::Views, false) => self.persist_reconstructible(),
+                        (DeferredSave::Snapshot, true) => self.save_snapshot(),
+                        (DeferredSave::Snapshot, false) => self.save_snapshot_reconstructible(),
                     }
                     if before.unchanged(self) && !self.update_tail_may_close_or_commit() {
                         projection = Projection::Unchanged;
@@ -2251,7 +2264,7 @@ impl Cagents {
             Message::ReportedTitleSaveDue => {
                 self.reported_title_save.scheduled = false;
                 if !self.reported_title_save.cards.is_empty() || self.reported_title_save.scroll {
-                    self.persist();
+                    self.persist_reconstructible();
                 }
                 Task::none()
             }

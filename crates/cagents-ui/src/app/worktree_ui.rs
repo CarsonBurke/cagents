@@ -2838,6 +2838,24 @@ impl Cagents {
         found
     }
 
+    /// The first project listing this exact checkout. A project folder
+    /// takes precedence over its own row, but not an earlier project's row
+    /// at the same path. A relocated Git directory is not a checkout.
+    pub(super) fn checkout_project(
+        &self,
+        path: &Path,
+    ) -> Option<(&SidebarProject, Option<&SidebarWorktree>)> {
+        let listed = self.first_worktree_at(path);
+        self.sidebar_model.projects.iter().find_map(|project| {
+            if project.kind == ProjectKind::Folder && project.repository == path {
+                return Some((project, None));
+            }
+            listed
+                .filter(|(owner, _)| owner.id == project.id)
+                .map(|(_, row)| (project, Some(row)))
+        })
+    }
+
     /// The first worktree at exactly `path` in Projects' order, and its
     /// project.
     pub(super) fn first_worktree_at(

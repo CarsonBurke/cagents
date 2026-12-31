@@ -91,9 +91,9 @@ impl<E: ProcessExecutor> GitQuery<'_, E> {
     }
 
     /// Read through this process's private copy of `worktree`'s index, if it
-    /// has one, instead of `.git/index`. With `refresh`, Git may also rewrite
-    /// the copy's stale stat data under the copy's own lock, which a read of
-    /// the real index must never do.
+    /// has one, instead of `.git/index`. With `refresh`, one is made where that
+    /// pays, and Git may rewrite its stale stat data under the copy's own lock,
+    /// which a read of the real index must never do.
     pub fn private_index(mut self, worktree: &Path, refresh: bool) -> Self {
         let (command, copy) = self
             .service
@@ -214,8 +214,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// finishes. Without a copy the command reads the real index unchanged.
     ///
     /// With `refresh`, Git may rewrite the copy, so the command gets its
-    /// optional locks back, unless Git would also read submodules' status. It writes the copy whole: a split index would
-    /// otherwise put a new shared index file in the checkout's Git directory.
+    /// optional locks back, unless Git would also read submodules' status. It
+    /// writes the copy whole: a split index would otherwise put a new shared
+    /// index file in the checkout's Git directory.
     /// The copy keeps the real index's mtime, which Git's racy-entry check
     /// compares file times against, so the output is the real index's.
     pub(super) fn through_private_index(
@@ -224,23 +225,24 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         mut command: CommandSpec,
         refresh: bool,
     ) -> (CommandSpec, Option<Arc<IndexCopy>>) {
-        let Some(copy) = self
-            .indexes
-            .as_ref()
-            .and_then(|indexes| indexes.copy(worktree))
-        else {
-            return (command, None);
-        };
-        command = command.env("GIT_INDEX_FILE", copy.path());
         // The status Git runs in each populated submodule or other nested
         // repository inherits the optional locks, but not the index file,
         // and would refresh that repository's real index under its lock.
-        let refresh = refresh
-            && (!copy.may_have_gitlinks()
-                || command.arguments.iter().any(|argument| {
-                    argument == "--ignore-submodules=dirty" || argument == "--ignore-submodules=all"
-                }));
-        if refresh {
+        let skips_nested = command.arguments.iter().any(|argument| {
+            argument == "--ignore-submodules=dirty" || argument == "--ignore-submodules=all"
+        });
+        let copy = self.indexes.as_ref().and_then(|indexes| {
+            if refresh {
+                indexes.copy_to_refresh(worktree, skips_nested)
+            } else {
+                indexes.copy(worktree)
+            }
+        });
+        let Some(copy) = copy else {
+            return (command, None);
+        };
+        command = command.env("GIT_INDEX_FILE", copy.path());
+        if refresh && (skips_nested || !copy.may_have_gitlinks()) {
             let arguments = &mut command.arguments;
             if let Some(at) = arguments
                 .iter()

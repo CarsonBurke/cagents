@@ -211,6 +211,79 @@ class OfflineReviewCache(unittest.TestCase):
         context = self.graphql(self.refresh_query())
         self.assertIn("PR_fixture57", context.stdout)
 
+    def test_a_discussed_review_has_a_conversation_checks_and_links(self):
+        self.helper("--live", "--discussed")
+        reply = self.graphql("query CagentsPullRequestActivity($owner:String!){repository{pullRequest(number:$number)}}")
+        pr = json.loads(reply.stdout[reply.stdout.index("{"):])["data"]["repository"]["pullRequest"]
+        # The timeline is in the order it happened.
+        self.assertEqual([node["__typename"] for node in pr["timelineItems"]["nodes"]],
+                         ["PullRequestCommit"] * 2 + ["ReviewRequestedEvent"] * 2 + ["IssueComment"] * 2
+                         + ["PullRequestReview", "HeadRefForcePushedEvent"])
+        checks = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+        self.assertEqual((checks["totalCount"], len(checks["nodes"])), (5, 5))
+        self.assertEqual([issue["number"] for issue in pr["closingIssuesReferences"]["nodes"]], [41])
+        self.assertEqual(pr["latestOpinionatedReviews"]["nodes"][0]["state"], "CHANGES_REQUESTED")
+
+    def test_a_failed_job_has_a_log_and_runs_again_as_another_job(self):
+        self.helper("--live", "--discussed")
+        job = "repos/octo-org/fixture-app/actions/jobs/"
+        log = self.gh_run("api", "--allow-escape-sequences", job + "1/logs").stdout
+        self.assertIn("2026-11-18T10:17:02.1234567Z thread 'cache::", log)
+        self.assertIn("terminal escape sequences", self.gh_run("api", job + "1/logs", check=False).stderr)
+        failed = [step for step in self.gh("api", job + "1")["steps"] if step["conclusion"] == "failure"]
+        self.assertEqual([(step["name"], step["started_at"]) for step in failed], [("Run tests", "2026-11-18T10:17:02Z")])
+        self.assertIn("(HTTP 404)", self.gh_run("api", job + "3/logs", check=False).stderr)
+        again = ("api", "--method", "POST", "repos/octo-org/fixture-app/actions/runs/570/rerun-failed-jobs")
+        config = self.fixture / "home" / ".config"
+        refusal = config / "fixture-forge-rerun-error"
+        refusal.write_text("This workflow run cannot be retried")
+        refused = self.gh_run(*again, check=False)
+        self.assertEqual((refused.returncode, refused.stderr),
+                         (1, "gh: This workflow run cannot be retried (HTTP 403)\n"))
+        refusal.unlink()
+        self.gh_run(*again)
+        checks = json.loads((config / "fixture-forge-prs.json").read_text())[0]["statusCheckRollup"]
+        again = next(check for check in checks if check["name"] == "test (ubuntu-latest)")
+        self.assertEqual((again["status"], again["detailsUrl"].rsplit("/", 1)[1]), ("IN_PROGRESS", "1001"))
+        self.assertFalse([check for check in checks if check["conclusion"] == "FAILURE"])
+
+    def test_issues_are_listed_read_answered_closed_and_reopened(self):
+        self.helper("--live", "--discussed")
+
+        def ask(query, *fields, check=True):
+            fields = [part for field in ("owner=OCTO-ORG", "name=Fixture-App", *fields) for part in ("-f", field)]
+            return self.gh_run("api", "graphql", "-f", f"query={query}", *fields, check=check)
+
+        def numbers(reply, connection):
+            return [node["number"] for node in connection(json.loads(reply.stdout)["data"])["nodes"]]
+
+        def read(number):
+            reply = ask("query CagentsIssue($owner:String!)", f"number={number}")
+            return json.loads(reply.stdout)["data"]["repository"]["issueOrPullRequest"]
+
+        def issues(data):
+            return data["repository"]["issues"]
+
+        self.assertEqual(numbers(ask("query CagentsIssues($owner:String!){states:OPEN}"), issues), [46, 44, 41])
+        self.assertEqual(numbers(ask("query CagentsIssues($owner:String!){states:CLOSED}"), issues), [38, 35])
+        for terms, found in (('is:open sort:created-desc "FRENCH" in:title', [41]),
+                             ("is:closed sort:created-desc author:sam-w", [35])):
+            reply = ask("query CagentsIssueSearch($searchText:String!){search(type:ISSUE,query:$searchText,",
+                        f"searchText=repo:octo-org/fixture-app is:issue {terms}")
+            self.assertEqual(numbers(reply, lambda data: data["search"]), found)
+        self.assertEqual(read(57), {"__typename": "PullRequest"})
+        self.assertEqual(ask("query CagentsIssue($owner:String!)", "number=999", check=False).returncode, 1)
+
+        ask("mutation($pullRequest:ID!,$body:String!){addComment(", "pullRequest=I_fixture41", "body=On it.")
+        ask("mutation($issue:ID!){closeIssue(input:{stateReason:NOT_PLANNED", "issue=I_fixture41")
+        issue = read(41)
+        self.assertEqual((issue["state"], issue["stateReason"], issue["comments"]["totalCount"]),
+                         ("CLOSED", "NOT_PLANNED", 3))
+        self.assertEqual([node["__typename"] for node in issue["timelineItems"]["nodes"]][-2:],
+                         ["IssueComment", "ClosedEvent"])
+        ask("mutation($issue:ID!){reopenIssue(", "issue=I_fixture41")
+        self.assertEqual((read(41)["state"], read(41)["stateReason"]), ("OPEN", None))
+
     def test_live_checkout_query_matches_the_existing_worktree_and_remote_branch(self):
         seed = json.loads(self.helper("--live").stdout)
         source = (GITHUB_SOURCE / "github/checkout.rs").read_text()

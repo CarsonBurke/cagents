@@ -8,7 +8,7 @@ use std::{
 /// The session as the next program has it: written down, and read again from
 /// the same descriptors.
 fn handed_on(session: Bridged) -> Bridged {
-    let file = session.write_down().unwrap();
+    let file = session.write_down(None).unwrap();
     let Bridged {
         input,
         output,
@@ -20,7 +20,9 @@ fn handed_on(session: Bridged) -> Bridged {
         let _ = relay.socket.into_raw_fd();
     }
     // SAFETY: the relays gave their descriptors up.
-    unsafe { Bridged::read_back(file, input, output) }.unwrap()
+    unsafe { Bridged::read_back(file, input, output) }
+        .unwrap()
+        .0
 }
 
 /// A device that hands its session on at every `nth` ping.
@@ -215,6 +217,7 @@ fn a_note_that_describes_no_session_is_refused() {
     assert!(
         read(&note(r#"{"greeted":true,"later":[1]}"#))
             .unwrap()
+            .0
             .greeted
     );
     for refused in [
@@ -251,7 +254,7 @@ fn a_session_is_handed_on_once_it_has_little_left_to_send() {
     let null = || File::options().read(true).write(true).open("/dev/null");
     let mut session = Bridged::new(null().unwrap(), null().unwrap());
     session.outbound.bytes.extend(vec![0; NOTE_LIMIT + 1]);
-    assert!(session.write_down().is_err());
+    assert!(session.write_down(None).is_err());
 }
 
 /// A program at the end of a link, as an update repoints it.
@@ -270,7 +273,7 @@ impl Updated {
     }
 
     fn at(link: PathBuf, directory: tempfile::TempDir, script: &str) -> Self {
-        let installed = Arc::new(Installed::new(link));
+        let installed = Arc::new(Installed::new(link.clone(), identity(&link).ok()));
         Self {
             directory,
             successor: Successor::new(installed, vec!["-c".into(), script.into()]),
@@ -337,4 +340,36 @@ fn only_a_program_that_can_go_on_with_a_session_is_handed_one() {
     assert!(!missing.successor.ready());
     missing.update_to("/bin/sh");
     assert!(missing.answer());
+}
+
+#[test]
+fn an_update_before_the_first_look_is_tried_only_once_even_for_a_launcher() {
+    let directory = tempfile::tempdir().unwrap();
+    let link = directory.path().join("cagents");
+    symlink("/bin/sh", &link).unwrap();
+    let installed = Installed::new(link.clone(), None);
+    let tried = installed.other().expect("already replaced before startup");
+    assert_eq!(tried, identity(&link).unwrap());
+
+    let null = || {
+        File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .unwrap()
+    };
+    let file = Bridged::new(null(), null())
+        .write_down(Some(tried))
+        .unwrap();
+    // SAFETY: the session holds no stream descriptors.
+    let (_, carried) = unsafe { Bridged::read_back(file, null(), null()) }.unwrap();
+    assert_eq!(Installed::new(link.clone(), carried).other(), None);
+
+    // Even an update while the launcher was starting is noticed.
+    fs::remove_file(&link).unwrap();
+    symlink("/bin/cat", &link).unwrap();
+    assert_eq!(
+        Installed::new(link.clone(), carried).other(),
+        Some(identity(&link).unwrap())
+    );
 }

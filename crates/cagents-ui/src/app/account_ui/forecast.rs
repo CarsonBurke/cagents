@@ -697,6 +697,78 @@ fn basis(forecast: &WindowForecast) -> String {
     }
 }
 
+/// The figure a picker row shows. A forecast can arrive after the next
+/// reading, or remain from the last time the picker was open.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Reading {
+    kind: WindowKind,
+    observed_at: u64,
+    left: f64,
+}
+
+impl Reading {
+    pub(super) fn of(snapshot: &UsageSnapshot, window: &account::UsageWindow) -> Option<Self> {
+        (account::model_pool(window).is_none() && window.used < 1.0).then(|| Self {
+            kind: window.kind,
+            observed_at: snapshot.window_observed_at(window) / 1_000,
+            left: f64::from(window.left()),
+        })
+    }
+
+    pub(super) fn forecast(self, account: &AccountForecast) -> Option<&WindowForecast> {
+        let forecast = match self.kind {
+            WindowKind::Session => account.session.as_ref()?,
+            WindowKind::Weekly => account.weekly.as_ref()?,
+            _ => return None,
+        };
+        (forecast.observed_at == self.observed_at && forecast.left == self.left).then_some(forecast)
+    }
+}
+
+/// Where a limit is heading, beside an account to choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::app) struct Outlook {
+    /// When it runs out, if it does before its reset: `out in ≈ 3 h`.
+    pub runs_out: Option<String>,
+    /// Whether that time belongs beside the shorter limit's figure.
+    pub shorter: bool,
+    pub detail: String,
+}
+
+/// The first limit to run out, or what the leading one has left where
+/// neither will. Never describe the previous period while waiting for a
+/// fresh forecast.
+pub(super) fn outlook(windows: [Option<&WindowForecast>; 2], now: u64) -> Option<Outlook> {
+    let [lead, short] = windows.map(|window| {
+        window.filter(|window| {
+            window.resets_at.is_none_or(|reset| reset > now)
+                && now.saturating_sub(window.observed_at)
+                    <= account::schedule::DISPLAY_STALE_AFTER / 1_000
+        })
+    });
+    let runs_out_at = |window: Option<&WindowForecast>| match window?.verdict {
+        Verdict::RunsOut { at, .. } => Some(at),
+        _ => None,
+    };
+    let shorter =
+        runs_out_at(short).is_some_and(|at| runs_out_at(lead).is_none_or(|later| at < later));
+    let forecast = if shorter { short? } else { lead? };
+    let runs_out = match forecast.verdict {
+        Verdict::Unknown { .. } | Verdict::Exhausted { .. } => return None,
+        Verdict::RunsOut { at, .. } if at <= now => Some("out now".to_owned()),
+        Verdict::RunsOut { at, .. } => Some(format!(
+            "out {}",
+            cagents_ui_accounts::forecast::approximate_moment(at, now)
+        )),
+        _ => None,
+    };
+    Some(Outlook {
+        runs_out,
+        shorter,
+        detail: verdict_words(forecast, now)?.detail,
+    })
+}
+
 /// `forecast`'s verdict in words as of `now`, Unix seconds, or `None` when
 /// it has none worth stating, such as for an old reading, whose age the
 /// table states.
@@ -1094,6 +1166,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unread.detail, "Not enough readings yet for a forecast.");
+    }
+
+    #[test]
+    fn the_first_limit_to_run_out_is_the_one_the_picker_names() {
+        let running_out = |in_seconds| Verdict::RunsOut {
+            at: NOW + in_seconds,
+            earliest: NOW + in_seconds,
+            latest: None,
+            resets_at: Some(NOW + 4 * 3_600),
+        };
+        let mut week = weekly(Pace::Rough(0.2), running_out(3_600));
+        let mut session = WindowForecast {
+            kind: WindowKind::Session,
+            verdict: running_out(1_800),
+            ..week.clone()
+        };
+        let earliest = |week: &WindowForecast, session: &WindowForecast| {
+            outlook([Some(week), Some(session)], NOW).unwrap()
+        };
+        assert!(earliest(&week, &session).shorter);
+        week.verdict = running_out(300);
+        assert!(!earliest(&week, &session).shorter);
+        week.verdict = Verdict::LastsUntilReset { resets_at: None };
+        assert!(earliest(&week, &session).shorter);
+        session.resets_at = Some(NOW);
+        assert_eq!(earliest(&week, &session).runs_out, None);
+        session.resets_at = None;
+        session.observed_at = NOW - account::schedule::DISPLAY_STALE_AFTER / 1_000 - 1;
+        assert_eq!(earliest(&week, &session).runs_out, None);
     }
 
     const NOW_MS: u64 = NOW * 1_000;

@@ -518,8 +518,8 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Col
 /**
  * A pipe table: each column as wide as its widest cell, up to a limit past
  * which its cells wrap. Wider than the screen, columns give up their room
- * down to their longest words before the whole scrolls sideways; a [whole]
- * one breaks those words instead.
+ * down to their longest words and formulas before the table scrolls sideways.
+ * A [whole] one shows the source and breaks long words instead.
  */
 @Composable
 private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier, whole: Boolean) {
@@ -565,9 +565,8 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier, whole:
                 .padding(bottom = 8.dp),
         ) { measurables, room ->
             val columns = table.header.size
-            val limit = TABLE_COLUMN_LIMIT.roundToPx()
             fun widest(column: Int, width: (Measurable) -> Int) =
-                (column until measurables.size step columns).maxOf { width(measurables[it]) }.coerceAtMost(limit)
+                (column until measurables.size step columns).maxOf { width(measurables[it]) }
             val wanted = IntArray(columns) { column -> widest(column) { it.maxIntrinsicWidth(Constraints.Infinity) } }
             val least = IntArray(columns) { column ->
                 widest(column) { it.minIntrinsicWidth(Constraints.Infinity) }.let { if (whole) minOf(it, available / columns) else it }
@@ -577,7 +576,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier, whole:
                 row.maxOf { measurables[it].minIntrinsicHeight(widths[it % columns]) }
             }
             val placeables = measurables.mapIndexed { i, measurable ->
-                measurable.measure(Constraints.fixed(widths[i % columns], heights[i / columns]))
+                measurable.measure(cellConstraints(widths[i % columns], heights[i / columns]))
             }
             // As wide as it has to be: narrower, it would be set in the middle rather than where the text starts.
             layout(widths.sum().coerceAtLeast(room.minWidth), heights.sum()) {
@@ -594,6 +593,12 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier, whole:
         }
     }
 }
+
+// A long formula and a tall, wrapped neighbor can exceed what Compose can
+// encode together. Keep the formula's width and the full row height in the
+// layout, limiting only the height assigned to the wide cell.
+internal fun cellConstraints(width: Int, height: Int): Constraints =
+    Constraints.fitPrioritizingWidth(width, width, height, height)
 
 private val TABLE_COLUMN_LIMIT = 240.dp
 private val CELL_MARGIN = 10.dp

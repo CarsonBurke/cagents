@@ -397,13 +397,26 @@ impl Serialize for RequestType {
     }
 }
 
-/// Opt-in semantic context; the broker removes this before notification-journal
-/// persistence when previews are disabled. Producers bound and sanitize it.
+/// What a notice is about. While previews are off, the broker keeps only what
+/// [`Content::unquoted`] does, on screen and in the notification journal.
+/// Producers bound and sanitize it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Content {
     pub conversation: String,
     pub preview: String,
     pub request: Option<RequestType>,
+}
+
+impl Content {
+    /// What a notice still says while previews are off: what kind of answer an
+    /// agent waits for, and nothing from the conversation.
+    pub fn unquoted(self) -> Option<Self> {
+        let kept = Self {
+            request: self.request,
+            ..Self::default()
+        };
+        (kept != Self::default()).then_some(kept)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +435,16 @@ pub struct Event {
 }
 
 impl Event {
+    /// Whether it says more than it may while previews are off.
+    pub fn quotes(&self) -> bool {
+        self.content.clone().and_then(Content::unquoted) != self.content
+    }
+
+    /// Leaves out what it may not say while previews are off.
+    pub fn stop_quoting(&mut self) {
+        self.content = self.content.take().and_then(Content::unquoted);
+    }
+
     pub fn review_requested(request: review::ReviewRequest, destination: Destination) -> Self {
         Self {
             content: None,

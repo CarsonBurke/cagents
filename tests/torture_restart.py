@@ -361,6 +361,26 @@ class TortureProviderHookTests(unittest.TestCase):
             self.assertEqual([row["event"] for row in ledger], ["prompt_start", "prompt_done"])
             self.assertEqual([row["token"] for row in ledger], ["tok-42", "tok-42"])
 
+            self.assertFalse(any(frame.get("task_id") for frame in frames1 + frames2))
+
+            def with_agents(step):
+                got = subprocess.run(
+                    [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_work", str(cfg / "sess.jsonl"), "2", str(step)],
+                    input="Check [torture-prompt: T-1 steps=2 sleep=1 agents=yes]", env=env, text=True,
+                    timeout=15, capture_output=True, check=True)
+                return [json.loads(line) for line in got.stdout.splitlines()]
+
+            first, middle, last = map(with_agents, (1, 2, 3))
+            starts = {f["task_id"]: f["tool_use_id"] for f in first if f.get("subtype") == "task_started"}
+            self.assertEqual(len(starts), 2)
+            self.assertEqual(set(starts.values()), {call["id"] for f in first if f.get("type") == "assistant"
+                                                    for call in f["message"]["content"]
+                                                    if call["input"].get("run_in_background")})
+            self.assertFalse(any(f.get("task_id") for f in middle))
+            self.assertEqual(starts, {f["task_id"]: f["tool_use_id"] for f in last
+                                      if f.get("subtype") == "task_notification" and f["status"] == "completed"})
+            self.assertEqual([f["_sleep"] for f in first + middle + last if "_sleep" in f], [1, 1])
+
     def test_work_hook_approval_roundtrip_and_cron_create(self):
         with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as tmp:
             root = Path(tmp)
@@ -421,6 +441,22 @@ class TortureProviderHookTests(unittest.TestCase):
             self.assertEqual(cron_step.returncode, 0, cron_step.stderr)
             cframes = [json.loads(l) for l in cron_step.stdout.splitlines() if l.strip()]
             self.assertEqual(cframes[0]["message"]["content"][0]["name"], "mcp__cagents__CronCreate")
+
+            # A scheduled run uses the same hook but must stay out of the chat's prompt counts.
+            prompt = "Check [torture-sched: T-1 approve=bash]"
+            work = [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_work", str(cfg / "bot.jsonl"), "1"]
+            asked = subprocess.run([*work, "1"], input=prompt, env=base_env, text=True, timeout=15,
+                                   capture_output=True, check=True)
+            frames = [json.loads(line) for line in asked.stdout.splitlines()]
+            request, = [f for f in frames if f.get("type") == "control_request"]
+            self.assertEqual(request["request"]["tool_name"], "Bash")
+            approval = json.loads(answer)
+            approval["response"]["request_id"] = request["request_id"]
+            subprocess.run([*work, "2"], input=prompt, env={**base_env, "FIXTURE_ANSWER": json.dumps(approval)},
+                           capture_output=True, text=True, timeout=15, check=True)
+            entries = (json.loads(line) for line in (root / "ledger.jsonl").read_text().splitlines())
+            self.assertEqual([e["event"] for e in entries if e["token"] == "T-1"],
+                             ["sched_start", "approval_asked", "approval_answered", "sched_done"])
 
     def test_steer_hook_refuses_unmarked_claude_config_dir(self):
         with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as tmp:

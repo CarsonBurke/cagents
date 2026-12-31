@@ -42,7 +42,7 @@ impl OnPage for BotAction {
         if !matches!(self, Self::Run | Self::Enable) {
             Agreement::Given
         } else if automation.definition.command.is_some() {
-            // Nothing on record says how the command read then.
+            // The daemon's record doesn't say how the command read then.
             Agreement::Wanted
         } else if automation.enabled {
             Agreement::Given
@@ -70,9 +70,16 @@ pub(super) struct Asked {
 }
 
 impl Asked {
-    pub(super) fn agreement(self, automation: &Automation) -> Agreement {
+    /// `agreed` is what the automation did as the person last agreed to it here.
+    /// Without a `seen` revision, its page was asked for to be read.
+    pub(super) fn agreement(self, automation: &Automation, agreed: Option<&str>) -> Agreement {
         let starts = matches!(self.action, BotAction::Run | BotAction::Enable);
-        if starts && self.seen != Some(automation.revision) {
+        if starts && self.seen.is_some() && does_as_agreed(automation, agreed) {
+            Agreement::Given
+        } else if starts && self.seen.is_some() && agreed.is_some() && !automation.enabled {
+            // It does something else since, which its page says.
+            Agreement::OnRecord
+        } else if starts && self.seen != Some(automation.revision) {
             Agreement::Wanted
         } else {
             self.action.agreement(automation)
@@ -80,42 +87,123 @@ impl Asked {
     }
 }
 
-/// Whether `automation` runs when asked to: `None` where only what starts it
-/// says what a run is about, else whether it can now, or why not.
+/// Whether a run of `automation` makes sense when a person asks for one:
+/// `None` where only an event says what a run is about, else whether it can
+/// now, or why not.
 pub fn run_by_hand(
     automation: &Automation,
     paused_by: Option<crate::automations::LifecycleCause>,
 ) -> Option<Result<(), &'static str>> {
-    let blocked = automation.blocked.is_some();
-    let held = held_reason(
-        blocked,
-        automation.active_firing.is_some(),
-        paused_by.or_else(|| interrupted(automation.paused_because.as_deref())),
-    );
-    let refused = if automation.definition.answers_when_run() {
-        held.filter(|_| blocked)
-            .or((!automation.enabled).then_some("Enable it first"))
-    } else if automation.definition.can_run_manually() {
-        held
-    } else {
-        return None;
+    automation.definition.starts_without_app_event().then(|| {
+        held_reason(
+            automation.blocked.is_some(),
+            automation.active_firing.is_some(),
+            paused_by.or_else(|| interrupted(automation.paused_because.as_deref())),
+        )
+        .map_or(Ok(()), Err)
+    })
+}
+
+/// The menu can ask a reviewer to take another look at prompts that already
+/// wait. This starts no separate run, even if the reviewer is at work.
+pub(super) fn answer_waiting(automation: &Automation) -> Option<Result<(), &'static str>> {
+    automation.definition.answers_when_run().then(|| {
+        let blocked = held_reason(
+            automation.blocked.is_some(),
+            false,
+            interrupted(automation.paused_because.as_deref()),
+        );
+        blocked
+            .or((!automation.enabled).then_some("Turn it on first"))
+            .map_or(Ok(()), Err)
+    })
+}
+
+/// Why a bot's page opened where a press away from it was to start the bot: the
+/// person is to read it first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReadFirst {
+    automation: Uuid,
+    /// What it did as the page said so, once the page shows it.
+    does: Option<String>,
+    action: BotAction,
+    /// It changed since they last turned it on.
+    changed: bool,
+}
+
+impl ReadFirst {
+    /// Whether it is still so of `shown`.
+    pub(super) fn of(&self, shown: &Automation) -> bool {
+        self.automation == shown.id && (self.action == BotAction::Run || !shown.enabled)
+    }
+
+    pub(super) fn says(&self) -> &'static str {
+        match (self.changed, self.action) {
+            (true, BotAction::Run) => {
+                "This bot changed since you last turned it on. Read it, then run it."
+            }
+            (false, BotAction::Run) => "Read what it does, then run it.",
+            (true, _) => "This bot changed since you last turned it on. Read it, then turn it on.",
+            (false, _) => "Read what it does, then turn it on.",
+        }
+    }
+}
+
+/// Whether `automation`, which doesn't do what the person `agreed` to here,
+/// changed since they last turned it on, as far as its newest lifecycle
+/// `events` tell.
+pub fn changed_since_on(
+    automation: &Automation,
+    agreed: Option<&str>,
+    events: &[crate::automations::LifecycleEvent],
+) -> bool {
+    use crate::automations::{LifecycleActor, LifecycleCause as Cause};
+    let last_on = events.iter().position(|event| {
+        event.automation == automation.id
+            && event.cause == Cause::Enabled
+            && event.actor == LifecycleActor::UserManagement
+    });
+    last_on.is_some_and(|last_on| {
+        agreed.is_some_and(|agreed| agreed != automation.what_it_does())
+            || events[..last_on].iter().any(|event| match event.cause {
+                Cause::Edited => !event.enabled,
+                cause => cause == Cause::Moved,
+            })
+    })
+}
+
+/// Whether `automation`, as it is shown, does what it did as the person last
+/// `agreed` to it. A new name or model is no change to that.
+fn does_as_agreed(automation: &Automation, agreed: Option<&str>) -> bool {
+    agreed.is_some_and(|agreed| agreed == automation.what_it_does())
+}
+
+/// Whether `saved`, which was `before`, still runs in the folder it ran in. The
+/// device's number tells nothing, as the same folder gets another at a restart.
+pub(super) fn in_same_folder(before: &Automation, saved: &Automation) -> bool {
+    before.target_identity.inode == saved.target_identity.inode
+}
+
+/// Whether `automation` can be turned on wherever the person is, because it
+/// does what they last [`agreed`](State::agreed_to) to.
+pub fn enables_as_agreed(automation: &Automation, agreed: Option<&str>) -> bool {
+    BotAction::Enable.on_page(automation).is_some() && does_as_agreed(automation, agreed)
+}
+
+/// Whether `automation`, which the person `saw` at that revision, can be run
+/// wherever they are: it is on, so it starts by itself as it is.
+pub fn runs_as_agreed(automation: &Automation, saw: u64, agreed: Option<&str>) -> bool {
+    let asked = Asked {
+        action: BotAction::Run,
+        seen: Some(saw),
     };
-    Some(refused.map_or(Ok(()), Err))
+    automation.enabled
+        && BotAction::Run.on_page(automation).is_some()
+        && asked.agreement(automation, agreed) == Agreement::Given
 }
 
 /// How many of the newest lifecycle events say whether something was agreed to.
 pub const AGREEMENT_EVENTS: usize = PAUSE_CAUSE_EVENTS;
-
-/// Whether pressing Enable is enough to turn `automation` on, where the person
-/// `saw` what it runs: it is still that, and it says all of it.
-pub fn enables_as_shown(automation: &Automation, saw: u64) -> bool {
-    let asked = Asked {
-        action: BotAction::Enable,
-        seen: Some(saw),
-    };
-    BotAction::Enable.on_page(automation).is_some()
-        && asked.agreement(automation) == Agreement::OnRecord
-}
 
 /// Whether `automation` can be turned on where little of it is shown: it is
 /// what the person `saw`, and by its newest `events` they agreed to just that
@@ -125,7 +213,13 @@ pub fn enables_unread(
     saw: u64,
     events: &[crate::automations::LifecycleEvent],
 ) -> bool {
-    enables_as_shown(automation, saw) && agreed_before(automation, events)
+    let asked = Asked {
+        action: BotAction::Enable,
+        seen: Some(saw),
+    };
+    BotAction::Enable.on_page(automation).is_some()
+        && asked.agreement(automation, None) == Agreement::OnRecord
+        && agreed_before(automation, events)
 }
 
 /// Whether pressing for it away from the automation's page is enough to do it.
@@ -133,7 +227,8 @@ pub fn enables_unread(
 pub(super) enum Agreement {
     /// It starts nothing, or what already runs unattended.
     Given,
-    /// The person may have agreed to exactly this before.
+    /// The daemon's record says whether the person agreed to exactly this
+    /// before, where nothing is remembered here, or since when it changed.
     OnRecord,
     /// The person has to see it first.
     Wanted,
@@ -184,24 +279,118 @@ impl Seen {
 }
 
 impl State {
+    /// Whether the reply to `pending` is what the person made of the automation
+    /// here, or turned on. One whose saved command changed since they read it
+    /// says something they haven't seen.
+    pub(super) fn agrees_by(&self, pending: &Pending, reply: &Automation) -> bool {
+        let shown = match pending {
+            Pending::Save => self
+                .draft
+                .as_ref()
+                .and_then(|draft| draft.agreed_command.clone().ok()),
+            Pending::EditTriggers { .. } => self
+                .selected
+                .as_ref()
+                .filter(|shown| shown.id == reply.id && in_same_folder(shown, reply))
+                .map(shown_command),
+            Pending::Mutate
+            | Pending::Turn { on: true }
+            | Pending::SaveFolder(_)
+            | Pending::ResumeFolder(_) => self
+                .selected
+                .as_ref()
+                .filter(|shown| shown.id == reply.id)
+                .map(shown_command),
+            _ => None,
+        };
+        shown == Some(shown_command(reply))
+    }
+
+    /// The person saved `automation` or turned it on, as it is here. Until it
+    /// does something else, turning it on again takes one press anywhere.
+    pub fn agree_to(&mut self, automation: &Automation) {
+        // What its page had them read before gives way to this.
+        self.read_first
+            .take_if(|read| read.automation == automation.id);
+        self.agreed.insert(automation.id, automation.what_it_does());
+    }
+
+    /// Has the page of the automation `id` say why it opened instead of doing
+    /// `action`, until that is done or another is chosen.
+    pub fn say_read_first(&mut self, id: Uuid, action: BotAction, changed: bool) {
+        self.read_first = Some(ReadFirst {
+            automation: id,
+            does: None,
+            action,
+            changed,
+        });
+        self.show_read_first();
+    }
+
+    /// What the page shows beneath why it opened is what the person reads.
+    pub(super) fn show_read_first(&mut self) {
+        if let Some(read) = &mut self.read_first
+            && read.does.is_none()
+            && let Some(shown) = &self.selected
+            && shown.id == read.automation
+        {
+            read.does = Some(shown.what_it_does());
+        }
+    }
+
+    /// What the automation `id` did as its page last had the person read it,
+    /// or else as they last agreed to it here. Another press agrees to that.
+    pub fn read_or_agreed(&self, id: Uuid) -> Option<&str> {
+        self.read_first
+            .as_ref()
+            .filter(|read| read.automation == id)
+            .and_then(|read| read.does.as_deref())
+            .or_else(|| self.agreed_to(id))
+    }
+
+    /// What the automation `id` did as the person last agreed to it here.
+    pub fn agreed_to(&self, id: Uuid) -> Option<&str> {
+        self.agreed.get(&id).map(String::as_str)
+    }
+
+    pub fn agreed_bots(&self) -> &BTreeMap<Uuid, String> {
+        &self.agreed
+    }
+
+    pub fn restore_agreed(&mut self, agreed: BTreeMap<Uuid, String>) {
+        self.agreed = agreed;
+    }
+
     /// Does `action` with the automation `id` at once where its page is
-    /// open, and otherwise opens that and does it once it is read.
+    /// open, and otherwise opens that and does it once it is read. A page may
+    /// be open behind a chat, so one that is off and does something else than
+    /// the person agreed to is read again first, until its page has said so.
     pub(super) fn act_on(&mut self, id: Uuid, revision: u64, action: BotAction) -> Option<Effect> {
+        let starts = matches!(action, BotAction::Run | BotAction::Enable);
+        let agreed = self.read_or_agreed(id);
         let open = self
             .selected
             .as_ref()
             .filter(|open| open.id == id)
+            .filter(|open| {
+                !starts || open.enabled || agreed.is_none() || does_as_agreed(open, agreed)
+            })
             .filter(|_| self.draft.is_none() && self.run.is_none() && !self.selected_unconfirmed());
         let Some(open) = open else {
+            // Choosing the page that is open waits for what it is reading,
+            // which this press can't.
+            if self.pending.is_some() && self.can_open_run() {
+                self.make_way();
+            }
             let read = self.apply(Action::Select(id));
             self.do_once_read(id, action, Some(revision));
             return read;
         };
         let pressed = action.on_page(open)?;
-        let starts = matches!(action, BotAction::Run | BotAction::Enable);
-        if starts && open.revision != revision {
+        if starts && open.revision != revision && !does_as_agreed(open, agreed) {
             // The page may show what the menu was drawn too early to know of.
             self.focus = action.button_id();
+            self.say_read_first(id, action, false);
             return None;
         }
         self.apply(pressed)
@@ -217,10 +406,14 @@ impl State {
         let automation = self
             .selected
             .as_ref()
-            .filter(|open| open.id == shown.automation)
-            .filter(|open| action.on_page(open).is_some())?;
+            .filter(|open| open.id == shown.automation)?;
+        let answers = !enable && matches!(answer_waiting(automation), Some(Ok(())));
+        if !answers {
+            action.on_page(automation)?;
+        }
         // It is about what the person has gone on from.
         self.notice = None;
+        self.read_first = None;
         if Seen::of(automation) != shown {
             self.set_error(CHANGED_MEANWHILE.into(), true);
             return None;
@@ -233,24 +426,17 @@ impl State {
                 confirmed: true,
                 shown_command: shown.command,
             };
-            return self.request(Pending::Mutate, request);
+            return self.request(Pending::Turn { on: true }, request);
         }
         let (id, execution_revision) = (automation.id, automation.execution_revision);
-        let request = if automation.definition.answers_when_run() {
-            Uuid::new_v4()
+        let (pending, request) = if answers {
+            self.focus = Some(remove_opener_id());
+            (Pending::AnswerWaiting, Uuid::new_v4())
         } else {
-            // One whose reply was lost is asked for again rather than twice.
-            let request = self
-                .manual_requests
-                .get(&id)
-                .filter(|(revision, _)| *revision == execution_revision)
-                .map_or_else(Uuid::new_v4, |(_, request)| *request);
-            self.manual_requests
-                .insert(id, (execution_revision, request));
-            request
+            (Pending::Mutate, self.manual_request(id, execution_revision))
         };
         self.request(
-            Pending::Mutate,
+            pending,
             Request::RunNow {
                 id,
                 execution_revision,
@@ -278,7 +464,7 @@ impl State {
 }
 
 /// Said where a press agreed to something other than what the page shows now.
-const CHANGED_MEANWHILE: &str =
+pub(super) const CHANGED_MEANWHILE: &str =
     "It changed as you pressed that, so nothing was done. Read what it says now, then try again.";
 
 #[cfg(test)]
@@ -328,7 +514,8 @@ mod tests {
                 automation.active_firing = active.then(Uuid::new_v4);
                 automation.blocked = blocked.then(|| "Its run may still go on".into());
                 let offered: Vec<_> = Offers::of(&automation.summary(None)).listed().collect();
-                assert_eq!(offered.len(), 6, "{offered:?}");
+                let by_hand = usize::from(automation.definition.starts_without_app_event());
+                assert_eq!(offered.len(), 5 + by_hand, "{offered:?}");
                 for action in actions {
                     let listed = offered.iter().find(|(listed, _)| *listed == action);
                     let page = action.on_page(&automation).is_some();

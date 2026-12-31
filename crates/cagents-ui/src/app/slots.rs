@@ -1738,24 +1738,6 @@ impl Cagents {
             .map(HomePlace::Checkout)
     }
 
-    /// The project holding checkout `path`, with the worktree it is, or
-    /// `None` for the project's own folder.
-    fn checkout_project(
-        &self,
-        path: &Path,
-    ) -> Option<(&SidebarProject, Option<&sidebar::SidebarWorktree>)> {
-        self.sidebar_model.projects.iter().find_map(|project| {
-            if project.kind == ProjectKind::Folder && project.repository == path {
-                return Some((project, None));
-            }
-            project
-                .worktrees
-                .iter()
-                .find(|worktree| worktree.path == path)
-                .map(|worktree| (project, Some(worktree)))
-        })
-    }
-
     /// The pane menu's way out of the workspace to the slot's own place,
     /// named for that place; `None` for a pane with no channel and no
     /// checkout the sidebar lists, which leaving would not show.

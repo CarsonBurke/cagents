@@ -242,11 +242,18 @@ const TABLE_PICTURES: usize = 24;
 /// Whether a table is only a way to put pictures beside each other: a heading
 /// over each, and one picture in every cell that isn't empty. A picture with a
 /// title has text of its own, whose place among the headings is a table's.
-fn holds_pictures(columns: &[markdown::Column], rows: &[markdown::Row]) -> bool {
+fn holds_pictures(
+    columns: &[markdown::Column],
+    rows: &[markdown::Row],
+    measures: &[table_layout::Measure],
+) -> bool {
     use markdown::Item;
     let is_picture = |cell: &Vec<Item>| matches!(cell.as_slice(), [Item::Image { title, .. }] if title.is_empty());
     columns.len() > 1
         && columns.len().saturating_mul(rows.len()) <= TABLE_PICTURES
+        // A formula in the heading needs the table's minimum column
+        // width, which a grid of pictures would discard.
+        && !measures.iter().any(|measure| measure.minimum > 0)
         && !columns
             .iter()
             .any(|column| column.header.iter().any(markdown::shows_image))
@@ -841,7 +848,8 @@ impl Renderer {
             matches!(item, markdown::Item::Image { url, .. }
                 if self.figures.look(url) != images::figure::Look::Absent)
         };
-        if holds_pictures(columns, rows)
+        let measured = self.document.columns(&self.path[self.root_path..]);
+        if holds_pictures(columns, rows, measured)
             && rows.iter().flat_map(|row| &row.cells).flatten().any(shows)
         {
             return self.picture_table(settings, columns, rows);
@@ -850,7 +858,6 @@ impl Renderer {
         // independently mounted rows agree without shaping every hidden cell,
         // and fitted to the table's width as it is laid out.
         let padding = [settings.spacing.0 / 2.0, settings.spacing.0];
-        let measured = self.document.columns(&self.path[self.root_path..]);
         let unmeasured;
         let measures = if measured.len() == columns.len() {
             measured
@@ -860,7 +867,8 @@ impl Renderer {
             unmeasured = vec![
                 table_layout::Measure {
                     line: 1_800,
-                    word: 720
+                    word: 720,
+                    minimum: 0,
                 };
                 columns.len()
             ];
@@ -3029,6 +3037,24 @@ mod tests {
                 matches!(captured, Message::ChatUi(Action::OpenDocumentFrom(found, Some(path), raw))
                 if found == target && path == Path::new("/producing/worktree/.chat") && raw == uri),
                 "the native source action must retain its rendered origin across later selection changes"
+            );
+        }
+    }
+
+    #[test]
+    fn pictures_with_a_formula_above_them_keep_the_measured_columns() {
+        for (label, grid) in [("Before", true), ("$x^2 + y^2$", false)] {
+            let source =
+                format!("| {label} | After |\n| --- | --- |\n| ![Old](/b.png) | ![New](/a.png) |");
+            let content = markdown::Content::parse(&source);
+            let document = prose_document::Document::snapshot(&content, drop);
+            let markdown::Item::Table { columns, rows } = &document.items()[0] else {
+                panic!("picture table")
+            };
+            assert_eq!(
+                holds_pictures(columns, rows, document.columns(&[0])),
+                grid,
+                "{label}"
             );
         }
     }

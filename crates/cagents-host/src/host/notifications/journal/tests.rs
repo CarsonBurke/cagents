@@ -294,6 +294,39 @@ fn disabling_previews_clears_retained_text_without_changing_acknowledgement() {
 }
 
 #[test]
+fn a_request_keeps_its_kind_when_previews_go() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("notifications.sqlite3")).unwrap();
+    let mut asked = event(TerminalId::new(), "one");
+    asked.evidence.kind = Kind::Waiting;
+    asked.content = Some(Content {
+        conversation: "Private conversation".into(),
+        preview: "Private question".into(),
+        request: Some(crate::notifications::RequestType::Question),
+    });
+    let notice = journal.record(asked, false).unwrap().unwrap();
+    journal.clear_content().unwrap();
+    let kept = journal.list().unwrap()[0].event.content.clone();
+    assert_eq!(
+        kept,
+        notice.event.content.clone().and_then(Content::unquoted)
+    );
+    assert_eq!(
+        kept.unwrap().request,
+        Some(crate::notifications::RequestType::Question)
+    );
+    let withdrawn = journal.group_withdrawals().unwrap();
+    assert!(withdrawn.contains(&notice.id));
+
+    // What says no more than that isn't withdrawn again.
+    for id in withdrawn {
+        journal.finish_group_withdrawal(id).unwrap();
+    }
+    journal.clear_content().unwrap();
+    assert!(journal.group_withdrawals().unwrap().is_empty());
+}
+
+#[test]
 fn an_acknowledged_or_evicted_notice_keeps_its_portal_cleanup_after_reopening() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("attention.sqlite");
@@ -802,6 +835,76 @@ fn an_arrival_told_again_writes_only_what_changed() {
 }
 
 #[test]
+fn a_window_that_shows_the_same_chat_again_writes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
+    let written = || {
+        std::fs::metadata(directory.path().join("attention.sqlite3-wal"))
+            .unwrap()
+            .len()
+    };
+    let session = TerminalId::new();
+    journal.remember_window([session], "window").unwrap();
+    let before = written();
+    journal.remember_window([session], "window").unwrap();
+    assert_eq!(written(), before);
+    journal.remember_window([session], "another").unwrap();
+    assert!(written() > before);
+}
+
+#[test]
+fn only_what_has_to_outlast_a_power_cut_waits_for_the_disk() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
+    let flushed = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::clone(&flushed);
+    journal.0.authorizer(Some(move |context: AuthContext<'_>| {
+        if let AuthAction::Pragma {
+            pragma_name: "synchronous",
+            pragma_value: Some("FULL"),
+        } = context.action
+        {
+            asked.fetch_add(1, Ordering::Relaxed);
+        }
+        Authorization::Allow
+    }));
+    let session = TerminalId::new();
+
+    let notice = journal
+        .record(event(session, "turn"), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(flushed.load(Ordering::Relaxed), 1);
+    journal.clear_content().unwrap();
+    assert_eq!(flushed.load(Ordering::Relaxed), 2);
+
+    journal.remember_window([session], "window").unwrap();
+    journal.delivered(notice.id).unwrap();
+    journal.acknowledge(notice.id).unwrap();
+    for group in journal.group_withdrawals().unwrap() {
+        journal.finish_group_withdrawal(group).unwrap();
+    }
+    journal
+        .acknowledge_retained_turn(session, Uuid::new_v4(), 1, 1, &Default::default())
+        .unwrap();
+    journal.retire(Target::Session(session)).unwrap();
+    assert_eq!(flushed.load(Ordering::Relaxed), 2);
+    let synchronous: i64 = journal
+        .0
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .unwrap();
+    let normal = 1;
+    assert_eq!(synchronous, normal);
+}
+
+#[test]
 fn failed_notice_write_rolls_back_replay_and_owner_changes() {
     let directory = tempfile::tempdir().unwrap();
     let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
@@ -918,13 +1021,6 @@ fn typed_schema_matches_existing_sqlite_columns_and_durability() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("attention.sqlite3");
     let mut journal = Journal::open(&path).unwrap();
-    assert_eq!(
-        journal
-            .0
-            .pragma_query_value(None, "synchronous", |row| row.get::<_, i32>(0))
-            .unwrap(),
-        2
-    );
     assert_eq!(
         journal
             .0

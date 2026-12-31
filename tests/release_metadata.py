@@ -562,6 +562,28 @@ class ReleaseMetadata(unittest.TestCase):
         with patch.object(metadata, "changes", return_value=[]):
             self.assertEqual(metadata.notes(repository, "v1.0.0", "v1.0.1", "1.0.1"), lead)
 
+    def test_notes_take_the_summaries_from_the_commit_that_is_named_for_them(self):
+        repository, git = self.repository()
+        self.commit(git, repository, "Start", "src/main.rs")
+        git("tag", "v1.0.0")
+        self.commit(git, repository, "Attach any file to a chat (#3)", "src/attach.rs")
+        git("tag", "-a", "v1.0.1", "-m", "v1.0.1", "-m", "Notes-since: v1.0.0")
+        git("branch", "-M", "main")
+        # Main corrected the summary after the commit was built, and went on with the next version.
+        entry = {"tag": "v1.0.1", "date": "2026-01-02", "headline": "Attach files.", "new": ["Attach any file."]}
+        self.curated(repository).write_text(json.dumps(
+            [{"tag": "v1.0.2", "date": "2026-01-03", "headline": "Search chats.", "new": ["Search."]}, entry]))
+        git("add", "website/releases.json")
+        self.commit(git, repository, "Search chats (#4)", "src/search.rs")
+        changes = "### Changed\n- Attach any file to a chat (#3)\n"
+        lead = run("summary", "--releases", str(self.summaries([entry])), "--version", "1.0.1").stdout
+        options = ("notes", "--repository", str(repository), "--to", "v1.0.1")
+        self.assertEqual(run(*options, "--version", "1.0.1").stdout, changes)
+        self.assertEqual(run(*options, "--version", "1.0.1", "--summaries-at", "main").stdout,
+                         f"{lead}\n## Every change\n\n{changes}")
+        # They need a version to look for.
+        self.assertNotEqual(run(*options, "--from", "v1.0.0", "--summaries-at", "main", check=False).returncode, 0)
+
     def test_notes_without_a_valid_summary_warn_and_list_the_changes(self):
         repository, git = self.repository()
         self.commit(git, repository, "Start", "src/main.rs")
@@ -579,6 +601,39 @@ class ReleaseMetadata(unittest.TestCase):
                 self.assertEqual(result.stdout, "### Changed\n- Attach any file to a chat (#3)\n")
                 self.assertIn(f"\n{prefix}the notes leave out the curated summary of v1.0.1: "
                               "v1.0.1 needs a YYYY-MM-DD date\n", "\n" + result.stderr)
+
+    def test_a_summary_nobody_can_read_or_sign_neither_breaks_the_notes_nor_commands_the_runner(self):
+        repository, git = self.repository()
+        self.commit(git, repository, "Start", "src/main.rs")
+        path = self.curated(repository)
+        for text, warned in ((b'[{"tag": "\xff"}]', "can't decode byte 0xff"),
+                             (json.dumps([{"tag": "v1\n::error::100%"}]).encode(), "v1%0A::error::100%25 is not a stable")):
+            path.write_bytes(text)
+            git("add", "website/releases.json")
+            self.commit(git, repository, "Attach any file to a chat (#3)", "src/attach.rs")
+            result = subprocess.run(
+                ["python3", "-I", str(SCRIPT), "notes", "--repository", str(repository), "--to", "HEAD", "--version", "1.0.1"],
+                text=True, capture_output=True, check=True, env={**os.environ, "GITHUB_ACTIONS": "true"})
+            self.assertIn("- Attach any file to a chat (#3)\n", result.stdout)
+            self.assertIn(warned, result.stderr)
+            self.assertEqual([line for line in result.stderr.splitlines() if line.startswith("::")], result.stderr.splitlines())
+            self.assertEqual(len(result.stderr.splitlines()), 1)
+            strict = run("notes", "--repository", str(repository), "--to", "HEAD", "--version", "1.0.1", "--strict", check=False)
+            self.assertEqual((strict.returncode != 0, strict.stdout), (True, ""))
+            self.assertIn("cannot have their curated summary", strict.stderr)
+            # The publish job reads the list by itself, and prints why it can't.
+            alone = subprocess.run(
+                ["python3", "-I", str(SCRIPT), "summary", "--releases", str(path), "--version", "1.0.1"],
+                text=True, capture_output=True, check=False, env={**os.environ, "GITHUB_ACTIONS": "true"})
+            self.assertEqual((alone.returncode, alone.stdout), (1, ""))
+            self.assertEqual(len(alone.stderr.splitlines()), 1, alone.stderr)
+        # One that leaves no room for the changes is refused before anything is tagged.
+        path.write_text(json.dumps([{"tag": "v1.0.1", "date": "2026-01-02", "headline": "x" * metadata.NOTES_LIMIT, "new": ["One."]}]))
+        git("add", "website/releases.json")
+        self.commit(git, repository, "Search chats (#4)", "src/search.rs")
+        refused = run("notes", "--repository", str(repository), "--to", "HEAD", "--version", "1.0.1", check=False)
+        self.assertEqual((refused.returncode != 0, refused.stdout), (True, ""))
+        self.assertIn("the curated summary of v1.0.1 is too long", refused.stderr)
 
     def test_notes_stay_within_the_limit_the_installed_updater_accepts(self):
         # A short change after a long one that no longer fits is left out too:

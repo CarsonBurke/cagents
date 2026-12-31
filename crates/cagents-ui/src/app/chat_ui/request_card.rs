@@ -7,7 +7,7 @@
 //! opened, read or half pressed on the old one says anything about it.
 
 use super::*;
-use crate::chat::subject::spelled_out;
+use crate::chat::subject::{Answered, spelled_out};
 use crate::settings::SyntaxTheme;
 use std::path::Path;
 
@@ -39,6 +39,79 @@ pub(super) struct Cards {
     order: Vec<u64>,
     /// When the answers take a press again; see [`SETTLING`].
     settles_at: Option<Instant>,
+    /// The other answers shown.
+    open: Option<OpenChoices>,
+}
+
+/// The other answers a card shows: the ones that go with `answered`. They
+/// belong to the card `serial`, and are gone with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenChoices {
+    pub(super) serial: u64,
+    pub(super) answered: Answered,
+}
+
+/// An answer on a button of its own, and the ones behind the chevron beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Face<'a> {
+    pub(super) choice: &'a chat::Choice,
+    /// The answers that go the same way and cover something else.
+    pub(super) others: Option<(Answered, Vec<&'a chat::Choice>)>,
+}
+
+/// The narrowest yes to lay out first. Keep its disabled split button in
+/// place while a patch is read, so a tall list of terms doesn't flash and
+/// disappear. Only [`Card::main_answer`] can recommend it, after reading.
+pub(super) fn leading_button<'a>(
+    request: &'a chat::Request,
+    card: Option<&Card>,
+) -> Option<&'a chat::Choice> {
+    request.main_answer().filter(|_| {
+        matches!(
+            request.kind,
+            chat::RequestKind::Approval | chat::RequestKind::Plan
+        ) && card.is_some_and(|card| card.read().is_none() || card.shows_whole())
+    })
+}
+
+/// How a card sets out the answers to `request`: a yes and a no, each with the
+/// others that go its way behind a chevron.
+///
+/// Only one this version knows is put behind one. Any other keeps its own
+/// button, with its terms under it. So do all of them where the card can't
+/// show the request whole, or names no narrowest yes: putting the rest away
+/// would recommend what is left.
+pub(super) fn set_out<'a>(request: &'a chat::Request, card: Option<&Card>) -> Vec<Face<'a>> {
+    let ordered = view::ordered_answers(request);
+    let alone = |choice| Face {
+        choice,
+        others: None,
+    };
+    let Some(allow) = leading_button(request, card) else {
+        return ordered.into_iter().map(alone).collect();
+    };
+    let deny = refusal(request);
+    let (mut allowed, mut refused) = (Vec::new(), Vec::new());
+    let mut faces = Vec::new();
+    for choice in ordered {
+        let own = choice.id == allow.id || deny.is_some_and(|deny| deny.id == choice.id);
+        match request.answered_by(choice) {
+            Some(Answered::Allowed) if !own => allowed.push(choice),
+            Some(Answered::Refused) if !own && deny.is_some() => refused.push(choice),
+            _ => faces.push(alone(choice)),
+        }
+    }
+    for face in &mut faces {
+        face.others = if face.choice.id == allow.id {
+            Some((Answered::Allowed, std::mem::take(&mut allowed)))
+        } else if deny.is_some_and(|deny| deny.id == face.choice.id) {
+            Some((Answered::Refused, std::mem::take(&mut refused)))
+        } else {
+            None
+        }
+        .filter(|(_, others)| !others.is_empty());
+    }
+    faces
 }
 
 /// One pending request's card.
@@ -215,8 +288,12 @@ pub(super) fn refusal(request: &chat::Request) -> Option<&chat::Choice> {
         .and_then(|subject| subject.refuses.as_ref());
     request.actions.iter().find(|choice| match named {
         Some(named) => &choice.id == named,
-        // A provider that offers to cancel stops the turn with it.
-        None => chat::declines(&choice.id) && !matches!(choice.id.as_str(), "cancel" | "abort"),
+        // A provider that offers to cancel stops the turn with it. An ACP
+        // option can have any ID, even "deny" for an affirmative answer.
+        None => {
+            matches!(choice.id.as_str(), "deny" | "decline" | "reject")
+                && request.declined_by(choice) == Some(true)
+        }
     })
 }
 
@@ -390,11 +467,27 @@ impl Cards {
             .filter_map(|request| self.get(&request.id))
             .map(|card| card.serial)
             .collect();
+        self.open.take_if(|open| !order.contains(&open.serial));
         if order != self.order {
             if !order.is_empty() {
                 self.settle(SETTLING);
             }
             self.order = order;
+        }
+    }
+
+    /// The other answers shown.
+    pub(super) fn open_choices(&self) -> Option<OpenChoices> {
+        self.open
+    }
+
+    /// Shows the other answers `open`, or none, which moves what stands above
+    /// them.
+    pub(super) fn show_choices(&mut self, open: Option<OpenChoices>) {
+        let open = open.filter(|open| self.made(open.serial).is_some());
+        if self.open != open {
+            self.open = open;
+            self.moved();
         }
     }
 

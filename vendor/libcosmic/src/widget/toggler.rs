@@ -24,8 +24,8 @@ pub struct Toggler<'a, Message> {
     is_toggled: bool,
     on_toggle: Option<Box<dyn Fn(bool) -> Message + 'a>>,
     label: Option<String>,
+    name: Option<String>,
     width: Length,
-    size: f32,
     text_size: Option<f32>,
     text_line_height: text::LineHeight,
     text_alignment: text::Alignment,
@@ -37,8 +37,11 @@ pub struct Toggler<'a, Message> {
 }
 
 impl<'a, Message> Toggler<'a, Message> {
-    /// The default size of a [`Toggler`].
-    pub const DEFAULT_SIZE: f32 = 24.0;
+    /// The size the switch is drawn at.
+    pub const TRACK: Size = Size::new(30.0, 16.0);
+    /// How tall the switch is to the pointer and to the row it is in, with its
+    /// track in the middle.
+    pub const HEIGHT: f32 = 24.0;
 
     /// Creates a new [`Toggler`].
     ///
@@ -54,8 +57,8 @@ impl<'a, Message> Toggler<'a, Message> {
             is_toggled,
             on_toggle: None,
             label: None,
+            name: None,
             width: Length::Shrink,
-            size: Self::DEFAULT_SIZE,
             text_size: None,
             text_line_height: text::LineHeight::default(),
             text_alignment: text::Alignment::Left,
@@ -65,12 +68,6 @@ impl<'a, Message> Toggler<'a, Message> {
             duration: Duration::from_millis(200),
             ellipsize: text::Ellipsize::None,
         }
-    }
-
-    /// Sets the size of the [`Toggler`].
-    pub fn size(mut self, size: impl Into<Pixels>) -> Self {
-        self.size = size.into().0;
-        self
     }
 
     /// Sets the width of the [`Toggler`].
@@ -148,6 +145,12 @@ impl<'a, Message> Toggler<'a, Message> {
         self.label = label.into();
         self
     }
+
+    /// What assistive technology calls the switch, where it has no label.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
 }
 
 impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a, Message> {
@@ -184,7 +187,12 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
 
         let res = next_to_each_other(
             &limits,
-            self.spacing,
+            // A switch with no label has nothing to stand apart from.
+            if self.label.is_some() {
+                self.spacing
+            } else {
+                0.0
+            },
             |limits| {
                 if let Some(label) = self.label.as_deref() {
                     let state = tree.state.downcast_mut::<State>();
@@ -220,7 +228,7 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
                     layout::Node::new(iced_core::Size::ZERO)
                 }
             },
-            |_| layout::Node::new(Size::new(48., 24.)),
+            |_| layout::Node::new(Size::new(Self::TRACK.width, Self::HEIGHT)),
         );
         res
     }
@@ -429,9 +437,12 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
         }
 
         let toggler_layout = children.next().unwrap();
-        let bounds = toggler_layout.bounds();
-
-        let is_mouse_over = cursor_position.is_over(bounds);
+        let is_mouse_over = cursor_position.is_over(toggler_layout.bounds());
+        let bounds = Rectangle {
+            y: toggler_layout.bounds().center_y() - Self::TRACK.height / 2.0,
+            height: Self::TRACK.height,
+            ..toggler_layout.bounds()
+        };
 
         // let style = blend_appearances(
         //     theme.style(
@@ -514,7 +525,8 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
                 bounds: toggler_background_bounds,
                 border: Border {
                     radius: style.border_radius,
-                    ..Default::default()
+                    width: style.background_border_width,
+                    color: style.background_border_color,
                 },
                 ..renderer::Quad::default()
             },
@@ -558,8 +570,8 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
 
         let bounds = layout.bounds() - layout.virtual_offset();
         let mut node = Node::new(Role::Switch);
-        if let Some(label) = &self.label {
-            node.set_label(label.clone());
+        if let Some(name) = self.name.as_ref().or(self.label.as_ref()) {
+            node.set_label(name.clone());
         }
         node.set_toggled(if self.is_toggled {
             Toggled::True

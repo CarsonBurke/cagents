@@ -36,6 +36,9 @@ cagents follows the XDG base-directory convention. Production paths are:
 - Diagnostics, the GitHub status cache and the
   [log of worktrees deleted by themselves](user-guide.md#delete-finished-worktrees-by-themselves):
   `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/`
+- What GitHub last answered about pull requests, issues and branches, shared by
+  every cagents process for a day at most: `$XDG_RUNTIME_DIR/cagents-github/`
+  on Linux, and beside the GitHub status cache on macOS
 - Daemon socket and lock: `$XDG_RUNTIME_DIR/cagents/` (protocol
   changes do not create a second owner)
 - Claims on the saved data, which keep a daemon or window from another runtime
@@ -701,7 +704,7 @@ ignored-file check cannot finish, the notice says so instead of reporting
 nothing. Each merged worktree is noticed once per app launch.
 
 The notice never deletes anything. To remove a worktree, choose **Delete
-worktree…** from its row's right-click menu in Candidates and confirm; the branch is
+worktree** from its row's right-click menu in Candidates and confirm; the branch is
 retained. To have finished ones deleted without being asked, turn on
 [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves).
 The option is saved as

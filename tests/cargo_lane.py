@@ -260,8 +260,8 @@ class Lane(unittest.TestCase):
         # The gate leases one slot and runs this again within it, naming itself.
         self.assertEqual(self.lane("--allow-warnings", "--then", then, "check", "--all-targets").returncode, 0)
         own = str(self.root / "scripts/cargo-gate")
-        self.assertEqual(self.recorded(), [["exec", "--hold", str(self.root / "scripts/cargo-lane"), "--gate", own,
-                                            "--allow-warnings", "--then", then, "check", "--all-targets"]])
+        self.assertEqual(self.recorded(), [["exec", "--hold", "--checks", str(self.root / "scripts/cargo-lane"),
+                                            "--gate", own, "--allow-warnings", "--then", then, "check", "--all-targets"]])
         first = ["check", "--message-format=json", "--all-targets"]
         second = ["check", "--message-format=json", "--package", "cagents", "--bin", "cagents"]
         warned = [diagnostic(OWN_LIB, "warning", "unused")]

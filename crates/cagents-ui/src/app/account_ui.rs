@@ -30,6 +30,7 @@ static NEXT_ACCOUNT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 use super::*;
 
+use cagents_ui_accounts::forecast::WindowForecast;
 #[cfg(test)]
 use cagents_ui_accounts::probe::Request;
 use cagents_ui_accounts::probe::{
@@ -1088,6 +1089,12 @@ impl State {
     /// Whether new work of `provider` goes to whichever account has room.
     pub(super) fn chooses_automatically(&self, provider: Provider) -> bool {
         self.registry.automatic(provider)
+    }
+
+    pub(super) fn can_add_account(&self) -> bool {
+        Account::PROVIDERS
+            .into_iter()
+            .any(|provider| self.uses(provider))
     }
 
     /// Whether `provider` is in use, rather than turned off in the settings.
@@ -2531,6 +2538,7 @@ pub enum Action {
     /// Show or hide the status-bar pinning checkboxes inside account details.
     ToggleBarChoices,
     OpenPane,
+    OpenAddMenu,
     SignIn(AccountId),
     UseReportedLogin {
         id: AccountId,
@@ -2714,6 +2722,7 @@ impl Action {
                 | Self::Popover(Some(_))
                 | Self::AccountList(_)
                 | Self::OpenPane
+                | Self::OpenAddMenu
                 | Self::UseReportedLogin { .. }
                 | Self::SignIn(_)
                 | Self::SignInWithCode(_)
@@ -3072,11 +3081,20 @@ pub(super) struct ShorterSummary {
     /// e.g. `"5-hour: 80% left"`, `"5-hour: 6% left · 55m"`, or
     /// `"5-hour: out until 11:56"`.
     pub text: String,
+    /// Where the figure ends, before a possible reset countdown.
+    figure_end: usize,
     /// Quiet muted ink (`Stale`) when calm or stale, warning (`Low`) past
     /// `BUDGET_CRITICAL`, and destructive (`Exhausted`) when used up.
     pub tone: ChipTone,
     /// Current and next to its end (`> BUDGET_CRITICAL`) or used up.
     pub warns: bool,
+}
+
+impl ShorterSummary {
+    /// The limit and its figure, when a forecast takes the countdown's place.
+    pub(super) fn figure(&self) -> &str {
+        &self.text[..self.figure_end]
+    }
 }
 
 fn shorter_summary(
@@ -3099,7 +3117,8 @@ fn shorter_summary_from(
     let stale = account.usage().failure.is_some() || window_is_stale(snapshot, shorter, now);
     let name = account::window_name(shorter);
     let now_seconds = unix_seconds(now);
-    let (text, tone, warns) = match state {
+    let mut countdown = None;
+    let (mut text, tone, warns) = match state {
         account::ShorterState::Out if !stale => {
             let text = match shorter.resets_at.filter(|at| *at > now_seconds) {
                 Some(at) => format!(
@@ -3112,13 +3131,9 @@ fn shorter_summary_from(
         }
         account::ShorterState::Critical if !stale => {
             let figure = usage_figure(shorter.used, mode);
-            let text = match reset_countdown(shorter, now)
-                .filter(|_| shorter.resets_at.is_some_and(|at| at > now_seconds))
-            {
-                Some(countdown) => format!("{name}: {} · {countdown}", figure.text),
-                None => format!("{name}: {}", figure.text),
-            };
-            (text, ChipTone::Low, true)
+            countdown = reset_countdown(shorter, now)
+                .filter(|_| shorter.resets_at.is_some_and(|at| at > now_seconds));
+            (format!("{name}: {}", figure.text), ChipTone::Low, true)
         }
         _ => (
             format!("{name}: {}", usage_figure(shorter.used, mode).text),
@@ -3126,9 +3141,15 @@ fn shorter_summary_from(
             false,
         ),
     };
+    let figure_end = text.len();
+    if let Some(countdown) = countdown {
+        text.push_str(" · ");
+        text.push_str(&countdown);
+    }
     Some(ShorterSummary {
         preview_key: preview_window_key(account.account.provider, shorter),
         text,
+        figure_end,
         tone,
         warns,
     })
@@ -3163,6 +3184,29 @@ fn unread_limits(provider: Provider, snapshot: &UsageSnapshot) -> Option<String>
         }
         _ => format!("{name} didn't return any usage limits for this account."),
     })
+}
+
+/// Why no usage of `account` can be drawn, in a tooltip of its own.
+fn unread_usage(account: &AccountState, now: Millis) -> String {
+    let provider = account.account.provider;
+    let name = provider.label();
+    let usage = account.usage();
+    let Some(snapshot) = &usage.snapshot else {
+        return match &usage.failure {
+            Some(failure) => format!("Couldn't check its usage: {failure}"),
+            None => "Its usage hasn't been checked yet".into(),
+        };
+    };
+    let said = || snapshot.detail.clone().filter(|detail| !detail.is_empty());
+    match snapshot.status {
+        UsageStatus::NeedsLogin => "Sign in to see its usage".into(),
+        UsageStatus::Unavailable => said().unwrap_or_else(|| format!("{name} reports no usage")),
+        _ if snapshot.limited_beyond(snapshot.summary(now).lead, now) => {
+            said().unwrap_or_else(|| format!("{name} reports usage is limited"))
+        }
+        _ => unread_limits(provider, snapshot)
+            .unwrap_or_else(|| format!("{name} reports no usage limits for this account")),
+    }
 }
 
 /// The status-bar row `window` is saved as: `window:` and its key, under the
@@ -4337,6 +4381,11 @@ struct Choice {
     /// when already.
     resets_in: Option<ResetCountdown>,
     usage_fraction: Option<f32>,
+    /// The readings on the row, leading window first, so an older forecast
+    /// isn't shown beside a new figure.
+    readings: [Option<forecast::Reading>; 2],
+    /// Why there is no `usage_fraction`.
+    unread: Option<String>,
     tone: ChipTone,
     /// What a conversation running on the account shows of it.
     gauge: Option<AccountGauge>,
@@ -4430,6 +4479,17 @@ impl ProviderChoices {
                         text: if age.is_some() { sentence } else { left },
                     })
                 });
+            let readings = match (snapshot, summary) {
+                (Some(snapshot), Some(summary))
+                    if !limited
+                        && out.is_none()
+                        && !matches!(summary.shorter, Some((_, account::ShorterState::Out))) =>
+                {
+                    [window, summary.shorter.map(|(window, _)| window)]
+                        .map(|window| forecast::Reading::of(snapshot, window?))
+                }
+                _ => [None; 2],
+            };
             match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
                     detail.push("No usage available".into())
@@ -4462,13 +4522,18 @@ impl ProviderChoices {
                 )
             })
             .flatten();
+            let usage_fraction = usage.filter(|_| !limited).map(|figure| figure.fraction);
             choices.accounts.push(Choice {
                 id: account.id.clone(),
                 label: state.display_name(account),
                 detail: detail.join(" · "),
                 shorter,
                 resets_in,
-                usage_fraction: usage.filter(|_| !limited).map(|figure| figure.fraction),
+                usage_fraction,
+                readings,
+                unread: usage_fraction
+                    .is_none()
+                    .then(|| unread_usage(account, state.now_ms)),
                 tone,
                 gauge: account_gauge(account, state.now_ms, display),
                 third_party_gauge,
@@ -4508,7 +4573,18 @@ pub(super) struct ChatAccount<'a> {
     pub selected: bool,
     /// The displayed usage fraction of the leading window, for its ring.
     pub usage_fraction: Option<f32>,
+    /// Why there is no `usage_fraction`.
+    pub unread: Option<&'a str>,
+    /// The leading and shorter limits, once forecast.
+    forecasts: [Option<&'a WindowForecast>; 2],
     pub tone: ChipTone,
+}
+
+impl ChatAccount<'_> {
+    /// When the first limit will run out at the current pace.
+    pub(super) fn outlook(&self) -> Option<forecast::Outlook> {
+        forecast::outlook(self.forecasts, now_ms() / 1_000)
+    }
 }
 
 /// The accounts a conversation's composer offers: its provider's present
@@ -4519,14 +4595,21 @@ pub(super) struct AccountChoices<'a> {
     current: Option<usize>,
     /// Whether each says how long it has until its limit resets.
     says_reset: bool,
+    forecasts: Option<&'a forecast::Forecasts>,
 }
 
 impl<'a> AccountChoices<'a> {
+    /// Why the current account has no usage, unless its home isn't known.
+    pub(super) fn current_unread(self) -> Option<&'a str> {
+        self.accounts.get(self.current?)?.unread.as_deref()
+    }
+
     pub(super) fn iter(self) -> AccountChoicesIter<'a> {
         AccountChoicesIter {
             accounts: self.accounts.iter().enumerate(),
             current: self.current,
             says_reset: self.says_reset,
+            forecasts: self.forecasts,
         }
     }
 
@@ -4548,6 +4631,7 @@ pub(super) struct AccountChoicesIter<'a> {
     accounts: std::iter::Enumerate<std::slice::Iter<'a, Choice>>,
     current: Option<usize>,
     says_reset: bool,
+    forecasts: Option<&'a forecast::Forecasts>,
 }
 
 impl<'a> Iterator for AccountChoicesIter<'a> {
@@ -4555,6 +4639,7 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let (current, says_reset) = (self.current, self.says_reset);
+        let forecasts = self.forecasts;
         self.accounts
             .find(|(index, choice)| choice.listed && (choice.present || current == Some(*index)))
             .map(|(index, choice)| ChatAccount {
@@ -4565,6 +4650,12 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
                 resets_in: choice.resets_in.as_ref().filter(|_| says_reset),
                 selected: current == Some(index),
                 usage_fraction: choice.usage_fraction,
+                unread: choice.unread.as_deref(),
+                forecasts: forecasts
+                    .and_then(|forecasts| forecasts.accounts.get(&choice.id))
+                    .map_or([None; 2], |forecast| {
+                        choice.readings.map(|reading| reading?.forecast(forecast))
+                    }),
                 tone: choice.tone,
             })
     }

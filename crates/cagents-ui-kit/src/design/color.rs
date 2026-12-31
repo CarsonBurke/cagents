@@ -161,14 +161,8 @@ pub fn selected_option_fill(theme: &Theme) -> Color {
     } else {
         (0.10, 0.03)
     };
-    let alpha = 1.0 - (1.0 - ink_alpha) * (1.0 - accent_alpha);
-    let blend = |u: f32, o: f32| (u * ink_alpha * (1.0 - accent_alpha) + o * accent_alpha) / alpha;
-    let rgb = Color {
-        r: blend(on.r, accent.r),
-        g: blend(on.g, accent.g),
-        b: blend(on.b, accent.b),
-        a: 1.0,
-    };
+    let wash = layered(tint(on, ink_alpha), tint(accent, accent_alpha));
+    let (rgb, alpha) = (Color { a: 1.0, ..wash }, wash.a);
     let floating = super::floating_fill(theme);
     let legible = |a: f32| contrast(on, mix(floating, rgb, a)) >= TEXT_CONTRAST;
     let safe_alpha = if legible(alpha) {
@@ -491,9 +485,7 @@ pub fn focus_edge(theme: &Theme) -> Color {
 /// light surface and lightens a dark one by the same share whichever surface
 /// it is laid over.
 pub fn ink_tint(theme: &Theme, share: f32) -> Color {
-    let mut ink: Color = theme.current_container().on.into();
-    ink.a *= share;
-    ink
+    tint(theme.current_container().on.into(), share)
 }
 
 /// How far a [`raised`] surface leans from its own toward the ink.
@@ -504,42 +496,36 @@ pub fn raised(theme: &Theme) -> Color {
     mix(base(theme), theme.current_container().on.into(), RAISED)
 }
 
-/// How far a [`soft_lift`] leans from the composer's surface toward the ink.
-const SOFT_LIFT: f32 = 0.07;
-/// A [`soft_lift`] under the pointer.
-const SOFT_LIFT_HOVERED: f32 = 0.11;
-/// A [`soft_lift`] held down by the pointer.
-const SOFT_LIFT_PRESSED: f32 = 0.15;
+/// How strongly an ordinary control is tinted with its surface's ink.
+const LIFT: f32 = 0.07;
+/// A [`lift`] under the pointer.
+const LIFT_HOVERED: f32 = 0.11;
+/// A [`lift`] held down by the pointer.
+const LIFT_PRESSED: f32 = 0.15;
+/// A [`lift`] that can't be used now: still there, but flatter.
+const LIFT_DISABLED: f32 = 0.05;
 
-/// The soft neutral fill that lifts a borderless control or chip off the
-/// [`raised`] surface it sits on, such as the composer's: its Send, the
-/// queue's Send now and the images in the draft share it, so they read as
-/// one family without an edge each. A tint toward the ink, it reads the same
-/// way on light and dark themes.
-pub fn soft_lift(theme: &Theme) -> Color {
-    mix(
-        raised(theme),
-        theme.current_container().on.into(),
-        SOFT_LIFT,
-    )
+/// The fill of an ordinary control without an edge, such as a button, a
+/// select, the composer's Send or an image in its draft. Translucent, so a
+/// control stands off a pane, a card, a dialog or a popover by the same step
+/// without being told which it is on.
+pub fn lift(theme: &Theme) -> Color {
+    ink_tint(theme, LIFT)
 }
 
-/// [`soft_lift`] under the pointer.
-pub fn soft_lift_hovered(theme: &Theme) -> Color {
-    mix(
-        raised(theme),
-        theme.current_container().on.into(),
-        SOFT_LIFT_HOVERED,
-    )
+/// [`lift`] under the pointer.
+pub fn lift_hovered(theme: &Theme) -> Color {
+    ink_tint(theme, LIFT_HOVERED)
 }
 
-/// [`soft_lift`] held down by the pointer.
-pub fn soft_lift_pressed(theme: &Theme) -> Color {
-    mix(
-        raised(theme),
-        theme.current_container().on.into(),
-        SOFT_LIFT_PRESSED,
-    )
+/// [`lift`] held down by the pointer.
+pub fn lift_pressed(theme: &Theme) -> Color {
+    ink_tint(theme, LIFT_PRESSED)
+}
+
+/// [`lift`] on a control that can't be used now.
+pub fn lift_disabled(theme: &Theme) -> Color {
+    ink_tint(theme, LIFT_DISABLED)
 }
 
 /// How strongly a checkbox's empty tile is tinted with its surface's ink. The
@@ -667,18 +653,34 @@ pub const CURRENT_ROW_ACCENT: f32 = 0.12;
 /// under the accent at [`CURRENT_ROW_ACCENT`]. Translucent, the two layers
 /// as one, so it reads the same over whichever surface the row is on.
 pub fn current_row_fill(theme: &Theme, more: f32) -> Color {
-    let ink: Color = theme.current_container().on.into();
-    let accent = accent_color(theme);
-    let (under, over) = (
-        ink.a * (SELECTED_TINT + more),
-        accent.a * CURRENT_ROW_ACCENT,
-    );
-    let alpha = 1.0 - (1.0 - under) * (1.0 - over);
-    let blend = |ink: f32, accent: f32| (ink * under * (1.0 - over) + accent * over) / alpha;
+    layered(
+        ink_tint(theme, SELECTED_TINT + more),
+        tint(accent_color(theme), CURRENT_ROW_ACCENT),
+    )
+}
+
+/// `color` at `share` of its strength.
+fn tint(color: Color, share: f32) -> Color {
     Color {
-        r: blend(ink.r, accent.r),
-        g: blend(ink.g, accent.g),
-        b: blend(ink.b, accent.b),
+        a: color.a * share,
+        ..color
+    }
+}
+
+/// Two translucent fills as one: what `over` on `under` looks like, whichever
+/// surface they are laid on.
+pub(crate) fn layered(under: Color, over: Color) -> Color {
+    let alpha = over.a + under.a * (1.0 - over.a);
+    if alpha == 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let blend = |under_part: f32, over_part: f32| {
+        (under_part * under.a * (1.0 - over.a) + over_part * over.a) / alpha
+    };
+    Color {
+        r: blend(under.r, over.r),
+        g: blend(under.g, over.g),
+        b: blend(under.b, over.b),
         a: alpha,
     }
 }
@@ -1288,6 +1290,36 @@ mod tests {
                 "{name}: primary text on control_surface_fill: {}",
                 contrast(ink, trigger)
             );
+        }
+    }
+
+    /// An ordinary control has no edge, so its fill alone has to show it, by
+    /// the same step on whatever it lies on: on a card as on the pane (#12058).
+    #[test]
+    fn a_control_stands_off_every_surface_by_the_same_step() {
+        let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
+        for (name, theme) in every_theme() {
+            for (place, surface) in [
+                ("the pane", base(&theme)),
+                ("a card", raised(&theme)),
+                ("a component", component_base(&theme)),
+                ("a dialog", dialog_base(&theme)),
+                ("a popover", crate::design::floating_fill(&theme)),
+            ] {
+                let shown = [
+                    lift_disabled(&theme),
+                    lift(&theme),
+                    lift_hovered(&theme),
+                    lift_pressed(&theme),
+                ]
+                .map(|fill| contrast(over(surface, fill), surface));
+                let [disabled, rest, hovered, pressed] = shown;
+                assert!(rest >= 1.12, "{name} on {place}: {shown:?}");
+                assert!(
+                    disabled < rest && rest < hovered && hovered < pressed,
+                    "{name} on {place}: {shown:?}"
+                );
+            }
         }
     }
 

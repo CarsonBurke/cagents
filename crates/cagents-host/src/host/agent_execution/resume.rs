@@ -557,6 +557,30 @@ pub(super) fn resume(
     authority: &Authority,
     handle: &str,
 ) -> Result<Resumed, String> {
+    resume_selected(host, authority, handle, None)
+}
+
+/// An ID used as a CLI handle can name a whole lineage. A phone message is
+/// addressed to one provider conversation and must never start a sibling.
+pub(super) fn resume_for_phone(
+    host: &SharedHost,
+    id: TerminalId,
+    conversation: &str,
+) -> Result<Resumed, String> {
+    resume_selected(
+        host,
+        &Authority::default(),
+        &id.to_string(),
+        Some((id, conversation)),
+    )
+}
+
+fn resume_selected(
+    host: &SharedHost,
+    authority: &Authority,
+    handle: &str,
+    exact: Option<(TerminalId, &str)>,
+) -> Result<Resumed, String> {
     let (origin, caller_origin) = resume_caller(host, authority)?;
     let asker = Asker::of(host, authority, origin);
     let listing = directory::list(
@@ -655,6 +679,9 @@ pub(super) fn resume(
         }
         found => found?,
     };
+    if let Some((expected, _)) = exact {
+        found.require_exact(expected)?;
+    }
     let named = match found {
         Resolved::Running(member) => {
             let repaired = retry_codex_pair(host, &registry, authority, &asker, &agents, member)?;
@@ -736,6 +763,11 @@ pub(super) fn resume(
             )),
         };
     };
+    if let Some((_, conversation)) = exact
+        && source.launch.session_id.as_deref() != Some(conversation)
+    {
+        return Err("This chat's agent now runs another conversation.".into());
+    }
     // This request already holds the shared control admission; taking it
     // again could wait behind a queued exclusive request that waits on it.
     open_for_work(host)?;
@@ -2232,6 +2264,19 @@ pub(super) enum Resolved<'a> {
     Running(&'a Member),
     /// This stopped chat, with its title.
     Stopped(TerminalId, Option<String>),
+}
+
+impl Resolved<'_> {
+    fn require_exact(&self, expected: TerminalId) -> Result<(), String> {
+        let id = match self {
+            Self::Running(member) => member.session.id,
+            Self::Stopped(id, _) => *id,
+        };
+        if id != expected {
+            return Err("This chat's agent now runs another conversation.".into());
+        }
+        Ok(())
+    }
 }
 
 /// Whether `member` truly has a provider process running (or starting) now.
@@ -4049,6 +4094,8 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(resolved_lineage, Resolved::Stopped(id, _) if id == paned));
+        assert!(resolved_lineage.require_exact(older).is_err());
+        resolved_lineage.require_exact(paned).unwrap();
 
         // Once a provider actually runs on one half, `resolve` reports
         // `Resolved::Running` for that running half.
@@ -4068,5 +4115,7 @@ mod tests {
         assert!(
             matches!(resolved_running, Resolved::Running(member) if member.session.id == paned)
         );
+        assert!(resolved_running.require_exact(older).is_err());
+        resolved_running.require_exact(paned).unwrap();
     }
 }

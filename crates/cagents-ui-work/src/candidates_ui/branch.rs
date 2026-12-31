@@ -51,6 +51,13 @@ impl BranchPage {
         &self.card
     }
 
+    /// What the branch is about, or its name where nothing says.
+    pub fn title(&self) -> &str {
+        self.page
+            .candidate()
+            .map_or("Branch", |described| &described.title)
+    }
+
     /// What the answers to its reads name, so that none reaches another.
     pub fn visit(&self) -> u64 {
         self.visit

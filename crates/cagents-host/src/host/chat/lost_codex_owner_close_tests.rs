@@ -1189,25 +1189,69 @@ fn a_resident_whose_last_update_waits_for_the_host_closes() {
     let fixture = Fixture::new(&root);
     let id = fixture.source.id;
     let installed = Arc::new(AtomicBool::new(false));
-    let told_after_removal = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(AtomicBool::new(false));
     let handle = history_actor(&root, {
         let host = Arc::downgrade(&fixture.host);
-        let (installed, told) = (installed.clone(), told_after_removal.clone());
-        move |_| {
+        let (installed, observed) = (installed.clone(), observed.clone());
+        move |update| {
             if installed.load(Ordering::Acquire)
+                && matches!(update, chat::runtime::Update::Observed { .. })
                 && let Some(host) = host.upgrade()
-                && !host.lock().unwrap().chats.contains_key(&id)
             {
-                told.store(true, Ordering::Release);
+                observed.store(
+                    host.lock().unwrap().chats.contains_key(&id),
+                    Ordering::Release,
+                );
+            }
+        }
+    });
+    install(&fixture, handle.clone());
+    installed.store(true, Ordering::Release);
+    close_retained_from_pane(&fixture.host, &fixture.source).unwrap();
+    // Close joins the reader while the exact record is still fenced. A
+    // handle on another thread cannot defer that proof to its own drop.
+    assert!(observed.load(Ordering::Acquire));
+    assert!(handle.is_completed());
+    fixture.assert_settled();
+}
+
+/// Even dropping the only handle under HostState must let the worker's
+/// last callback acquire that same lock. The isolated deadline catches the
+/// original deadlock without leaving either thread behind in the test suite.
+#[cfg(target_os = "linux")]
+#[test]
+fn dropping_a_chats_last_handle_under_the_host_lock_does_not_wait() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Some(root) = isolated("dropping_a_chats_last_handle_under_the_host_lock_does_not_wait")
+    else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let dropping = Arc::new(AtomicBool::new(false));
+    let (enter, entered) = crossbeam_channel::bounded(1);
+    let (finish, finished) = crossbeam_channel::bounded(1);
+    let handle = history_actor(&root, {
+        let host = Arc::downgrade(&fixture.host);
+        let dropping = dropping.clone();
+        move |update| {
+            if matches!(update, chat::runtime::Update::Observed { .. })
+                && dropping.swap(false, Ordering::AcqRel)
+            {
+                enter.send(()).unwrap();
+                let host = host.upgrade().unwrap();
+                drop(host.lock().unwrap());
+                finish.send(()).unwrap();
             }
         }
     });
     install(&fixture, handle);
-    installed.store(true, Ordering::Release);
-    close_retained_from_pane(&fixture.host, &fixture.source).unwrap();
-    // Dropping the record joined the worker, so its last update has been told.
-    assert!(told_after_removal.load(Ordering::Acquire));
-    fixture.assert_settled();
+    let mut host = fixture.host.lock().unwrap();
+    dropping.store(true, Ordering::Release);
+    drop(host.remove_chat(fixture.source.id).unwrap());
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(finished.is_empty());
+    drop(host);
+    finished.recv_timeout(Duration::from_secs(5)).unwrap();
 }
 
 /// An open agent bound to `fixture`'s conversation, with its capability, as

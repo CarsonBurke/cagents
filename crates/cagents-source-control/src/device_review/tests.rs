@@ -146,6 +146,44 @@ fn hanging_up_a_read_is_cancellation_and_leaves_the_device_ready() {
     assert!(review.polling_ready(host, false));
 }
 
+/// Issues, activity and logs are reads as well, so a pane that no longer
+/// wants one doesn't hold the device's connection until it answers.
+#[test]
+fn issue_and_check_reads_can_be_hung_up() {
+    let host = "device-cancel-issues.invalid";
+    let key = PullRequestKey::new(GitHubRepoKey::new(host, None, "o", "r").unwrap(), 7).unwrap();
+    let repository = &key.repository;
+    type Read<'a> = &'a dyn Fn(&DeviceReview, &CancellationToken) -> Option<GitHubError>;
+    let reads: [(&str, Read); 4] = [
+        ("activity", &|review, cancel| {
+            review.activity(&key, cancel).err()
+        }),
+        ("failed log", &|review, cancel| {
+            review.failed_log(repository, 11, cancel).err()
+        }),
+        ("issues", &|review, cancel| {
+            review.issue_page(repository, true, "", None, cancel).err()
+        }),
+        ("issue", &|review, cancel| {
+            review.issue(repository, 7, cancel).err()
+        }),
+    ];
+    for (name, read) in reads {
+        let cancel = CancellationToken::new();
+        let caller = cancel.clone();
+        let review = device(Arc::new(move |_, token| {
+            caller.cancel();
+            assert!(token.is_some_and(CancellationToken::is_cancelled));
+            Err("connection closed".into())
+        }));
+        let Some(GitHubError::Process(failure)) = read(&review, &cancel) else {
+            panic!("expected the {name} read to be cancelled");
+        };
+        assert_eq!(failure.kind, ProcessFailureKind::Cancelled, "{name}");
+        assert!(review.polling_ready(host, false), "{name}");
+    }
+}
+
 #[test]
 fn a_review_diff_uses_the_same_cancellation_as_the_review() {
     use cagents::repository::{DiffBasis, RepoPath};
@@ -258,6 +296,13 @@ fn a_lost_answer_to_a_change_is_not_reported_as_unmade() {
             review.delete_comment(&repository, "PRRC_1", &cancellation),
             review.discard_review(&repository, "PRR_1", &cancellation),
             review.set_thread_resolved(&repository, "PRRT_1", true, &cancellation),
+            review.rerun_failed_jobs(&repository, 11, &cancellation),
+            review.set_issue_state(
+                &repository,
+                "I_1",
+                cagents::work::IssueState::Completed,
+                &cancellation,
+            ),
         ]
     };
     let checkout_missing = device(Arc::new(|_, _| {
