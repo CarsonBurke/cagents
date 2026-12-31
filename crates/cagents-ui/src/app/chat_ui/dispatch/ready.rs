@@ -765,12 +765,12 @@ impl Cagents {
                     self.restore_completed_chat_queues(target.card, completed, true);
                 // The draft that now holds them and the queue saved
                 // without them are written together.
-                if title.is_some_and(|title| self.adopt_conversation_title(target, title))
-                    || restored_waiting
-                    || draft_echo_settled
-                    || accepted_changed
-                {
+                let title_changed =
+                    title.is_some_and(|title| self.adopt_conversation_title(target, title));
+                if restored_waiting || draft_echo_settled {
                     self.persist();
+                } else if title_changed || accepted_changed {
+                    self.persist_reconstructible();
                 }
                 if let Some((name, source)) = channel_name {
                     self.publish_observed_channel_name(target, name, source);
@@ -1307,6 +1307,7 @@ impl Cagents {
                     chat::Recovery::Retry
                         | chat::Recovery::DaemonLost
                         | chat::Recovery::UpdateStopped
+                        | chat::Recovery::RecheckOwner
                         | chat::Recovery::AfterRestart
                         | chat::Recovery::Account(_)
                 ) && account_source.is_none()
@@ -1365,6 +1366,7 @@ impl Cagents {
                             failure.recovery,
                             chat::Recovery::Fresh
                                 | chat::Recovery::Blocked
+                                | chat::Recovery::RecheckOwner
                                 | chat::Recovery::AfterRestart
                                 | chat::Recovery::Account(_)
                                 | chat::Recovery::AccountSwitchSourceClosed
@@ -1409,7 +1411,11 @@ impl Cagents {
                             message: failure.message.clone(),
                         },
                     );
-                    if update_refused || blocked.is_some_and(blocked_recovery::Reopen::reopens) {
+                    let elsewhere =
+                        self.card_elsewhere(target.card) || crate::device::selected().is_some();
+                    if update_refused
+                        || blocked.is_some_and(|reopen| reopen.reopens_from(elsewhere))
+                    {
                         // The pane says what the update did to it and
                         // offers what works now, so an error that it
                         // could not reopen would only alarm.

@@ -105,6 +105,7 @@ pub enum Capability {
     ChatContinueOn,
     ChatClaudeSettings,
     HostedChat,
+    RestartHostedChat,
     DeviceFileReplace,
     WorktreeRestore,
     AgentsLost,
@@ -229,6 +230,7 @@ impl Capability {
         Self::ChatContinueOn,
         Self::ChatClaudeSettings,
         Self::HostedChat,
+        Self::RestartHostedChat,
         Self::DeviceFileReplace,
         Self::WorktreeRestore,
         Self::AgentsLost,
@@ -348,6 +350,7 @@ impl Capability {
             // names one of `agent_recovery::documented_claude_setting`.
             Self::ChatClaudeSettings => "chat.claude_settings.v1",
             Self::HostedChat => "chat.hosted.v1",
+            Self::RestartHostedChat => "chat.restart_hosted.v1",
             Self::DeviceFileReplace => "device.file.replace.v1",
             Self::WorktreeRestore => "worktree.restore.v1",
             Self::AgentsLost => "agent.lost.v1",

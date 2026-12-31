@@ -16,11 +16,12 @@
 use super::{Profile, Settings, Startup, auth_required};
 use crate::agent::muse::{SESSION_MODES, approval_meaning};
 use crate::chat::Launch;
-use crate::model::LaunchRecipe;
 
 pub static PROFILE: Profile = Profile {
     provider: crate::agent::Provider::Muse,
     label: "Muse",
+    acp_program: None,
+    acp_args: &["acp", "--contributor-mode", "off"],
     launch,
     max_image_bytes: crate::chat::ACP_MAX_IMAGE_BYTES,
     // By what each does, in Muse's words: "Ask for approval when no
@@ -51,25 +52,10 @@ pub static PROFILE: Profile = Profile {
     // As recorded from 1.4.24: Muse puts a skill's instructions before a
     // message that opens with it, and leaves one named later as words.
     skill_reach: crate::chat::SkillReach::Leading,
+    tracks_timers: false,
+    prefer_loaded_model: true,
+    logs: Some(crate::agent::muse::data_root),
 };
-
-pub(crate) fn create(
-    launch: &Launch,
-    prefer_loaded_model: bool,
-) -> Result<(super::ProcessSpec, Box<dyn super::Adapter>), String> {
-    create_prepared(launch, (PROFILE.launch)(launch)?, prefer_loaded_model)
-}
-
-pub(super) fn create_prepared(
-    launch: &Launch,
-    startup: Startup,
-    prefer_loaded_model: bool,
-) -> Result<(super::ProcessSpec, Box<dyn super::Adapter>), String> {
-    let (spec, mut adapter) = super::prepare_startup(&PROFILE, launch, startup, None)?;
-    adapter.prefer_loaded_model = prefer_loaded_model;
-    adapter.logs = crate::agent::muse::data_root(&launch.recipe);
-    Ok((spec, Box::new(adapter)))
-}
 
 /// `muse acp` options that set up the server and mean the same there.
 const SERVER_VALUES: [&str; 5] = [
@@ -88,9 +74,11 @@ const SERVER_SWITCHES: [&str; 5] = [
 ];
 
 fn launch(launch: &Launch) -> Result<Startup, String> {
-    let mut arguments: Vec<String> = ["acp", "--contributor-mode", "off"]
-        .map(String::from)
-        .into();
+    let mut arguments: Vec<String> = PROFILE
+        .acp_args
+        .iter()
+        .map(|&argument| argument.to_owned())
+        .collect();
     let mut settings = Settings::default();
     // An explicit `--approval-mode` outranks a switch that implies one.
     let mut implied_mode = None;
@@ -176,7 +164,7 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
     }
     Ok(Startup {
         bypass: false,
-        program: program(&launch.recipe),
+        program: PROFILE.resolve_program(&launch.recipe),
         arguments,
         settings,
     })
@@ -196,24 +184,10 @@ fn mode(approval: &str) -> Result<String, String> {
     Ok(PROFILE.own_mode(meaning).to_owned())
 }
 
-/// The executable to serve ACP with: `muse-upstream` where the launch's
-/// `muse` has one beside it or its `PATH` has one, else the launch's own.
-fn program(recipe: &LaunchRecipe) -> String {
-    // The runtime's own default when the launch has no PATH.
-    let path = recipe
-        .environment
-        .get("PATH")
-        .map_or("/usr/bin:/bin", String::as_str);
-    crate::agent::Provider::Muse.subcommand_program(
-        &recipe.program,
-        &recipe.working_directory,
-        path,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::LaunchRecipe;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 

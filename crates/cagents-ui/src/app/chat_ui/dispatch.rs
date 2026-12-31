@@ -224,7 +224,7 @@ impl Cagents {
             && self.chat_runtime_mut(target).is_some()
             && self.checkpoint_card_recovered_prompts(target.card)
         {
-            Task::batch([task, self.save_snapshot_soon()])
+            Task::batch([task, self.save_durable_snapshot_soon()])
         } else {
             task
         };
@@ -238,9 +238,9 @@ impl Cagents {
                 } else if self.chat_ui.default_chats.contains(&target.card)
                     && !self.chat_is_unused(target.card)
                 {
-                    self.save_navigation_soon()
+                    self.save_durable_navigation_soon()
                 } else {
-                    self.save_snapshot_soon()
+                    self.save_durable_snapshot_soon()
                 };
                 Task::batch([task, save])
             }
@@ -1591,10 +1591,14 @@ impl Cagents {
                 });
             }
             Action::Reconnect(target)
-                if self
-                    .chat_runtime(target)
-                    .and_then(|runtime| runtime.start_blocked)
-                    .is_some_and(blocked_recovery::Reopen::reopens_on_send) =>
+                if self.chat_runtime(target).is_some_and(|runtime| {
+                    runtime.start_blocked.is_some_and(|reopen| {
+                        reopen.reopens_on_send_from(
+                            runtime.files_elsewhere.is_some()
+                                || crate::device::selected().is_some(),
+                        )
+                    })
+                }) =>
             {
                 return self.reopen_stopped(target.card);
             }
@@ -2940,6 +2944,11 @@ impl Cagents {
                     let after_divider =
                         runtime.composer_menu_row_after_divider(row, transitioning, waiting);
                     return view::reveal_composer_row(target, row, after_divider);
+                }
+            }
+            Action::ComposerActionsPoint(target, control) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.composer_marked = Some(control);
                 }
             }
             Action::ComposerActionsSubmit(target) => {
@@ -4880,7 +4889,7 @@ impl Cagents {
                         self.remember_chat_model(provider, Some(model), reasoning)
                     });
                     self.replace_chat_conversation(target.card, session);
-                    return Task::batch([self.save_snapshot_soon(), remember, refocus]);
+                    return Task::batch([self.save_durable_snapshot_soon(), remember, refocus]);
                 }
                 let command = Command::SetModel { model, reasoning };
                 if let Some(refusal) = self.chat_choice_refusal(target, &command) {

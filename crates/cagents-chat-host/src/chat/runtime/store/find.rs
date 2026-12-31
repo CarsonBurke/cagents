@@ -680,19 +680,15 @@ mod tests {
     }
     /// An answer that no slow machine cuts short.
     fn unhurried(store: &Store, request: &Request, bytes: usize) -> Found {
-        store
-            .reader()
-            .read(|db| {
-                super::find(
-                    db,
-                    request,
-                    Budget {
-                        bytes,
-                        until: Instant::now() + Duration::from_secs(60),
-                    },
-                )
-            })
-            .unwrap()
+        super::find(
+            &store.db,
+            request,
+            Budget {
+                bytes,
+                until: Instant::now() + Duration::from_secs(60),
+            },
+        )
+        .unwrap()
     }
     fn ids(found: &Found) -> Vec<(&str, u64)> {
         found
@@ -716,12 +712,13 @@ mod tests {
                 )
             })
             .collect();
-        let store = store(items, false);
+        let mut store = store(items, false);
         let whole = unhurried(&store, &request("bold word", Start::Newest), ANSWER_BYTES);
         assert!(whole.done);
         // A person's search gets as much of this as its time allows.
         let hurried = store
             .reader()
+            .unwrap()
             .find(&request("bold word", Start::Newest))
             .unwrap();
         assert!(ids(&whole).starts_with(&ids(&hurried)));
@@ -769,7 +766,8 @@ mod tests {
         let mut items = vec![text("greeting", "hello"), asked("first")];
         items.extend((0..5).map(|index| tool(&format!("step-{index}"), "ran")));
         items.extend([asked("second"), asked("attached"), text("answer", "done")]);
-        let store = store(items, false);
+        let mut store = store(items, false);
+        let reader = store.reader().unwrap();
         let beside = |known: &str, side, from, bytes| {
             let request = Request {
                 known: Some(known.into()),
@@ -792,8 +790,7 @@ mod tests {
             assert!(none.matches.is_empty() && none.done);
         }
         assert!(
-            store
-                .reader()
+            reader
                 .find(&Request {
                     known: Some("gone".into()),
                     message: Some(Side::Earlier),

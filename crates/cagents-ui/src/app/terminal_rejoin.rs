@@ -389,11 +389,11 @@ fn terminal_rejoin_card<'a>(
                 .into(),
         );
     }
-    widget::container(widget::column::with_children(rows).spacing(space::M))
-        .class(cosmic::theme::Container::Card)
-        .max_width(STATUS_SURFACE_MAX_WIDTH)
-        .padding(space::XL)
-        .into()
+    super::notices::pane_card(
+        widget::column::with_children(rows).spacing(space::M),
+        super::notices::STATUS_SURFACE_MAX_WIDTH,
+    )
+    .into()
 }
 
 /// What a rejoin card naming `device` says in `state`.

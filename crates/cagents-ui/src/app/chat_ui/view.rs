@@ -3068,14 +3068,9 @@ fn turn_state_row<'a>(
     elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let ink = if glyph == TurnStateGlyph::Icon(Icon::Error) {
-        design::destructive_text
-    } else {
-        design::timeline_text
-    };
     let text_cell = |text: String| -> Element<'a, Message> {
         design::transcript(text.replace(['\n', '\r'], " "))
-            .class(cosmic::theme::Text::Custom(ink))
+            .class(cosmic::theme::Text::Custom(design::timeline_text))
             .wrapping(iced::widget::text::Wrapping::None)
             .into()
     };
@@ -3147,11 +3142,12 @@ enum RowCurrent {
     /// it types in the draft: the row the arrow keys are on is filled.
     Highlighted(bool),
     /// A row of the `+` menu, which the keyboard moves through: filled
-    /// where the keyboard or the pointer is, as every menu's row is. While
-    /// the keyboard is in the menu's search instead, `enter` is the row the
-    /// arrows marked for Enter to take: it is filled as the command palette's
-    /// is, and shows the key.
-    Menu { enter: bool },
+    /// where the keyboard or the pointer is, as every menu's row is.
+    Menu,
+    /// A row of the `+` menu while the keyboard is in its search: the one the
+    /// arrows or the pointer marked for Enter to take is filled as the
+    /// command palette's is, and shows the key.
+    Searched { enter: bool },
 }
 
 /// A one-line row of a composer list: optional leading icon, a name, what it
@@ -3215,7 +3211,7 @@ fn menu_row_with_edges<'a>(
                 .into(),
         );
     }
-    if let RowCurrent::Menu { enter: true } = current {
+    if let RowCurrent::Searched { enter: true } = current {
         trail_cells.push(crate::interaction::key_caps(
             &crate::interaction::KeyChord::new("Enter"),
         ));
@@ -3232,13 +3228,10 @@ fn menu_row_with_edges<'a>(
     };
     widget::button::custom(content)
         .class(match current {
-            // The control surface rings keyboard focus, so a row Tab reached
-            // does not read as the highlighted one.
-            RowCurrent::Highlighted(highlighted) => {
-                crate::ui_controls::control_style(highlighted, None)
+            RowCurrent::Highlighted(current) | RowCurrent::Searched { enter: current } => {
+                crate::sidebar::navigation_row_style(current)
             }
-            RowCurrent::Menu { enter: true } => crate::sidebar::highlighted_row_style(true),
-            RowCurrent::Menu { enter: false } => crate::sidebar::menu_row_style(),
+            RowCurrent::Menu => crate::sidebar::menu_row_style(),
         })
         .padding(iced::Padding::from([0.0, design::list::INSET]))
         .height(Length::Fixed(COMPLETION_ROW))
@@ -4566,13 +4559,8 @@ fn reasoning_elapsed(
 /// The providers a draft offers, in the order its picker lists them after
 /// its own.
 /// A provider without native chat is never offered.
-pub(super) const MODEL_FAMILIES: [Provider; 5] = [
-    Provider::Codex,
-    Provider::Claude,
-    Provider::Antigravity,
-    Provider::Muse,
-    Provider::Omp,
-];
+pub(super) const MODEL_FAMILIES: [Provider; Provider::MODEL_FAMILY_ORDER.len()] =
+    Provider::MODEL_FAMILY_ORDER;
 
 /// One provider's models, as a draft's picker offers them.
 struct Offer<'a> {
@@ -4585,13 +4573,7 @@ struct Offer<'a> {
 
 /// What a provider is called where its models are listed.
 pub(super) fn family_label(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Codex => "Codex",
-        Provider::Claude => "Claude",
-        Provider::Omp => "Other models",
-        Provider::Antigravity => "Antigravity",
-        Provider::Muse => "Muse",
-    }
+    provider.family_label()
 }
 
 /// Where a conversation runs, as its footer names it.

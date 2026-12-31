@@ -289,11 +289,7 @@ impl Cagents {
             // Text, so on the title's column; the field and the reach
             // control keep the edge they share with the rows' highlights.
             header = header.push(
-                widget::container(
-                    design::caption(unlisted)
-                        .class(cosmic::theme::Text::Custom(design::warning_text)),
-                )
-                .padding([0.0, design::list::INSET]),
+                widget::container(design::caption(unlisted)).padding([0.0, design::list::INSET]),
             );
         }
         if let Some(transcript) = &state.withdrawn {
@@ -388,13 +384,22 @@ impl Cagents {
         let state = &self.resume_ui;
         let search = Search::of(state);
         let selected = state.selected_index();
+        let calendar = u64::try_from(now)
+            .ok()
+            .map(crate::ui_controls::Calendar::at_unix_ms);
         let rows = ROWS.options(
             state.results.offset(),
             state.results.view_or(FIRST_VIEW),
             state.visible.len(),
             |index| {
                 let row = &state.rows[state.visible[index]];
-                self.resume_row(index, row, selected == Some(index), now, search.as_ref())
+                self.resume_row(
+                    index,
+                    row,
+                    selected == Some(index),
+                    calendar.as_ref(),
+                    search.as_ref(),
+                )
             },
         );
         let rows = crate::ui_controls::listbox::listbox(rows, listbox_id(), "Conversations");
@@ -423,10 +428,10 @@ impl Cagents {
         index: usize,
         row: &'a Row,
         selected: bool,
-        now: i64,
+        calendar: Option<&crate::ui_controls::Calendar>,
         search: Option<&Search<'_>>,
     ) -> Element<'a, Message> {
-        let content = self.resume_row_content(row, now, search, selected);
+        let content = self.resume_row_content(row, calendar, search, selected);
         let button = widget::button::custom(content)
             .id(row_id(row.card))
             .name(choosing_name(row))
@@ -464,8 +469,10 @@ impl Cagents {
             button.into()
         };
         crate::ui_controls::listbox::option_of(
-            iced::widget::mouse_area(row_view)
-                .on_enter(Message::ResumeConversation(Action::Point(index, row.card))),
+            crate::ui_controls::pointed(
+                row_view,
+                (!selected).then_some(Message::ResumeConversation(Action::Point(index, row.card))),
+            ),
             selected,
             index,
             self.resume_ui.visible.len(),
@@ -477,13 +484,16 @@ impl Cagents {
     pub(in crate::app) fn latest_conversations(&self, count: usize) -> Vec<Element<'_, Message>> {
         let state = &self.resume_ui;
         let now = chat::now_ms().map_or(0, |now| now as i64);
+        let calendar = u64::try_from(now)
+            .ok()
+            .map(crate::ui_controls::Calendar::at_unix_ms);
         state
             .visible
             .iter()
             .take(count)
             .filter_map(|&index| state.rows.get(index))
             .map(|row| {
-                widget::button::custom(self.resume_row_content(row, now, None, false))
+                widget::button::custom(self.resume_row_content(row, calendar.as_ref(), None, false))
                     .id(widget::Id::new(format!("start.resume.{}", row.card)))
                     .name(choosing_name(row))
                     .class(sidebar::navigation_row_style(false))
@@ -504,7 +514,7 @@ impl Cagents {
     fn resume_row_content<'a>(
         &'a self,
         row: &'a Row,
-        now: i64,
+        calendar: Option<&crate::ui_controls::Calendar>,
         search: Option<&Search<'_>>,
         selected: bool,
     ) -> Element<'a, Message> {
@@ -535,8 +545,7 @@ impl Cagents {
             .then(|| {
                 let at =
                     crate::ui_controls::timestamp_ms(u64::try_from(row.updated_at_unix_ms).ok()?)?;
-                let calendar = crate::ui_controls::Calendar::at_unix_ms(u64::try_from(now).ok()?);
-                Some(crate::ui_controls::time_caption(&calendar, at))
+                Some(crate::ui_controls::time_caption(calendar?, at))
             })
             .flatten()
             .map(|when| {
@@ -635,7 +644,7 @@ impl Cagents {
                     "Open in another window. Continue it there."
                 }
                 .to_owned(),
-                design::warning_text,
+                design::muted_text,
             ));
         }
         if row.open {
@@ -655,7 +664,15 @@ impl Cagents {
             .flatten()
             .map(str::to_owned)
             .or_else(|| resume_warning(row, now, missing, self.last_ran_here(row)))
-            .map(|text| (text, design::warning_text as fn(&_) -> _))
+            .map(|text| {
+                // Only a missing folder needs the person before it goes on.
+                let style: fn(&_) -> _ = if missing {
+                    design::warning_text
+                } else {
+                    design::muted_text
+                };
+                (text, style)
+            })
     }
 
     /// The preview's account of the chosen conversation, a line each, for a
@@ -686,7 +703,7 @@ impl Cagents {
         // started has it as its title, just above.
         let unsent: Option<Element<'a, Message>> = row
             .unsent
-            .as_ref()
+            .as_deref()
             .and_then(unsent::Unsent::beginning)
             .filter(|beginning| *beginning != row.title)
             .map(|beginning| {
@@ -817,7 +834,7 @@ impl Cagents {
         // just below.
         let named_by_message = row
             .unsent
-            .as_ref()
+            .as_deref()
             .and_then(unsent::Unsent::beginning)
             .is_some_and(|beginning| row.never_started() && beginning == row.title);
         let title = if named_by_message {
@@ -1107,7 +1124,7 @@ impl<'a> Search<'a> {
 
     fn fit(&self, row: &Row) -> Option<Fit> {
         self.query
-            .fit_told(&row.keys, self.heard.told(row, &self.query))
+            .fit_with(&row.keys, || self.heard.told(row, &self.query))
     }
 
     /// What was said in `row` that it was found by and the messages `beside`
@@ -1195,6 +1212,9 @@ impl<'a> Search<'a> {
         row: &Row,
         accounts: Option<&account_ui::State>,
     ) -> Option<String> {
+        if self.query.named_by(&row.keys) {
+            return None;
+        }
         let passage = |texts: &[&str]| self.query.passage(&row.keys, texts, &[], ROW_LEAD);
         let summary = row.summary.as_deref();
         let (messages, _) = self.messages(row);

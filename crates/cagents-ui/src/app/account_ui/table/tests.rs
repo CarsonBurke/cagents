@@ -3235,21 +3235,24 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         let state = &app.account_ui;
         state.short_name_with_dispute(state.account(&id).unwrap(), false)
     };
-    // With no history to chart, there is no control for it.
-    let shown = texts(&app, 1_400.0);
-    assert!(shown.contains(&account_name(&app)), "{shown:?}");
-    let (_, layout) = table_layout(&app.account_ui, 1_400.0);
-    assert!(
-        !accessible(
-            group(&app, Provider::Claude, &layout, None),
-            iced::Size::new(room(1_400.0), 2_000.0),
-        )
-        .iter()
-        .any(|(name, _, _)| *name == toggle)
-    );
+    // With no history to show, it takes no room, and its control offers none.
+    for width in [1_400.0, 560.0] {
+        let shown = texts(&app, width);
+        assert!(shown.contains(&account_name(&app)), "{shown:?}");
+        assert!(
+            !shown.iter().any(|text| text.contains("istory")
+                || text.contains("Nothing")
+                || text.contains("No pace yet")
+                || text == "7 days"),
+            "width {width}: {shown:?}"
+        );
+    }
+    app.settings
+        .set_usage_history_shown(Provider::Claude, Some(true));
+    assert!(!app.shows_usage_history(Provider::Claude));
     let forecasts = Arc::get_mut(&mut app.account_ui.forecasts).unwrap();
     for forecast in forecasts.providers.values_mut() {
-        forecast.latest_reading = Some(unix_seconds(now) as u64 - 5 * 86_400);
+        forecast.charts_further_back = true;
     }
     // The heading's controls, its history toggle among them, all fit in
     // the heading, apart.
@@ -3482,7 +3485,7 @@ fn usage_history_shows_by_default_until_hidden() {
     );
     for forecast in forecasts.providers.values_mut() {
         forecast.chart = None;
-        forecast.latest_reading = Some(unix_seconds(now) as u64 - 5 * 86_400);
+        forecast.charts_further_back = true;
     }
     app.account_ui.forecasts = Arc::new(forecasts);
     let shows = |app: &Cagents, provider| {
@@ -3495,7 +3498,7 @@ fn usage_history_shows_by_default_until_hidden() {
         );
         texts
             .iter()
-            .any(|text| text.contains("Nothing to chart from the last"))
+            .any(|text| text == "Nothing from the last 3 days")
     };
     assert!(shows(&app, Provider::Claude));
     assert!(shows(&app, Provider::Codex));

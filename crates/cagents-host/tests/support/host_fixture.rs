@@ -40,6 +40,10 @@ impl PrivateHostFixture {
         let parent = Path::new("/tmp").canonicalize().unwrap();
         #[cfg(not(target_os = "macos"))]
         let parent = std::env::temp_dir().canonicalize().unwrap();
+        Self::new_unstarted_in(&parent, options)
+    }
+
+    pub fn new_unstarted_in(parent: &Path, options: Options) -> Self {
         let root = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)

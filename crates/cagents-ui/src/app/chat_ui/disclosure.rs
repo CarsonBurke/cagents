@@ -797,24 +797,18 @@ pub(super) struct Outcome {
 
 impl Outcome {
     fn view(&self) -> Element<'static, Message> {
-        let style: fn(&cosmic::Theme) -> iced::widget::text::Style = if self.error {
-            design::destructive_text
-        } else {
-            design::timeline_text
-        };
         let label = design::caption(self.text.clone())
-            .class(cosmic::theme::Text::Custom(style))
+            .class(cosmic::theme::Text::Custom(design::timeline_text))
             .wrapping(iced::widget::text::Wrapping::None);
         if self.error {
             // Subtle pill separates a non-zero exit code cleanly from a
-            // faded truncated command without adding vertical height.
+            // faded truncated command without adding vertical height. The row's
+            // leading mark has the color.
             widget::container(label)
                 .padding([0.0, space::XS])
                 .class(cosmic::theme::Container::custom(|theme| {
-                    let mut bg = design::destructive_color(theme);
-                    bg.a = 0.14;
                     widget::container::Style {
-                        background: Some(iced::Background::Color(bg)),
+                        background: Some(iced::Background::Color(design::track(theme))),
                         border: iced::Border {
                             radius: theme.cosmic().corner_radii.radius_xs.into(),
                             ..Default::default()

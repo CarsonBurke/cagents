@@ -652,6 +652,25 @@ class FixtureDevice(Home):
         self.assertIn(f"to the device: {len(sent)} bytes", read)
         self.assertRegex(read, r" 2 x probe \(largest 20, 1 distinct\)")
 
+    def test_a_recorded_link_counts_the_words_that_opened_a_stream_once(self):
+        frame = lambda kind, stream, body: bytes([kind]) + struct.pack(">II", stream, len(body)) + body
+        ask = lambda request: b"\0\1" + bytes([request]) + b"\0\0\0\5probe" + b"body"
+        message = lambda body: struct.pack(">I", len(body)) + body
+        opening, rest = message(ask(1)), message(ask(2))
+        # A device that takes the words, and an older one that is sent them
+        # again. It says what it opened before anything else arrives there.
+        for taken, again in ((struct.pack(">I", len(opening)), b""), (b"", opening)):
+            hello = frame(1, 0, b"cagents-multiplex\1")
+            recording = self.base / "one-recording"
+            pieces = ((1.0, 0, hello + frame(2, 1, opening)), (1.1, 1, hello + frame(3, 1, taken)),
+                      (1.2, 0, frame(5, 1, again + rest)))
+            recording.write_bytes(b"".join(struct.pack(">dBI", when, direction, len(data)) + data
+                                           for when, direction, data in pieces))
+            read = subprocess.run([sys.executable, "-I", "-B", ROOT / "scripts/device-traffic", recording],
+                                  capture_output=True, text=True, timeout=30, check=True).stdout
+            self.assertRegex(read, r" 40 bytes +2 x probe \(largest 20, 1 distinct\)")
+            self.assertRegex(read, r" 9 bytes +1 x stream open ")
+
     @unittest.skipIf(sys.version_info < (3, 14), "zstd came with Python 3.14")
     def test_a_recorded_link_says_what_a_device_packed(self):
         from compression import zstd

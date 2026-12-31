@@ -478,6 +478,10 @@ pub enum Recovery {
     /// The daemon refused this start and reported that repeating it cannot help.
     /// Keep the saved conversation and diagnostic without offering a retry.
     Blocked,
+    /// The daemon couldn't rule out an earlier owner. It can check again
+    /// after that process ends. Older daemons also report this when they
+    /// cannot check until the computer restarts.
+    RecheckOwner,
     /// A [`Self::Blocked`] refusal that a restart of this computer lifts: the
     /// daemon cannot prove that an earlier process of this boot no longer
     /// holds the conversation, and a new boot proves every such process gone.
@@ -526,6 +530,7 @@ impl Recovery {
         matches!(
             self,
             Self::Blocked
+                | Self::RecheckOwner
                 | Self::AfterRestart
                 | Self::UpdateRecovery
                 | Self::UpdateStopped
@@ -2954,10 +2959,7 @@ impl SideQuestion {
     /// [capabilities](Capabilities::side_questions).
     pub fn native(provider: crate::agent::Provider) -> bool {
         use crate::agent::Provider;
-        match provider {
-            Provider::Claude | Provider::Codex => true,
-            Provider::Antigravity | Provider::Muse | Provider::Omp => false,
-        }
+        matches!(provider, Provider::Claude | Provider::Codex)
     }
 
     /// Why `provider` can't answer one here, for a person who asked.

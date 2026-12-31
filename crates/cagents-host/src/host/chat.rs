@@ -191,6 +191,16 @@ impl Availability {
     }
 }
 
+/// Whether the agent of `handle` ended and a message can start it again in the
+/// conversation its provider confirmed.
+pub(super) fn resumes_ended(handle: &Handle) -> bool {
+    handle.is_completed()
+        && !handle.is_read_only_history()
+        && !handle.is_close_only()
+        && !handle.lost_helper()
+        && handle.confirmed_session_id().is_some()
+}
+
 /// Snapshot the identities of running actors, paging readers and pending transitions.
 pub(super) fn hosted_transcript_sessions(
     host: &SharedHost,
@@ -976,11 +986,17 @@ fn changed_for_instance(
         }
         if matches!(
             &update,
-            Update::Activity { .. } | Update::Latest(_) | Update::ConversationNameChanged
+            Update::Activity { .. }
+                | Update::PromptAvailable
+                | Update::Latest(_)
+                | Update::ConversationNameChanged
         ) && let Some(flush) = host.services().transcript_flush()
-            && flush.is_pending(id)
         {
-            flush.launch_known(id, stream.current_session().launch);
+            if transcript_flush::stops(&update, stream.handle.is_idle()) {
+                flush.keep(id, Some(stream.current_session().launch));
+            } else if flush.is_pending(id) {
+                flush.launch_known(id, stream.current_session().launch);
+            }
         }
         match &update {
             Update::Activity { state, .. } if !stream.handle.is_ending() => {
@@ -1271,9 +1287,11 @@ fn changed_for_instance(
         }
     }
     let released = completed && !record.handle().owns_work();
-    // A phone goes on showing a conversation whose idle provider was let go,
-    // which its next message resumes.
-    let mobile_ended = released && !record.returning_terminal() && !handle.provider_parked();
+    // A phone goes on showing a conversation that its next message resumes.
+    let mobile_ended = released
+        && !record.returning_terminal()
+        && !handle.provider_parked()
+        && !resumes_ended(&handle);
     let archive = host.exited_queue_archive();
     let queue_ended = (completed
         && !record.returning_terminal()
@@ -1717,17 +1735,15 @@ fn resolve_source(
         Provider::Codex => "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the conversation from Resume conversation.",
         Provider::Claude => "Claude has not published an exact live conversation yet. Retry once its live session is available; the terminal has not been stopped.",
         Provider::Omp => "OMP has not published an exact live conversation or fresh-session boundary for this terminal. The terminal has not been stopped; no recent history will be selected.",
-        // Neither leaves anything but its command line to go by there, and
-        // that may name a conversation since left.
-        Provider::Antigravity | Provider::Muse if cfg!(target_os = "macos") => "On a Mac, cagents can't tell which conversation this agent is in, so its terminal can't switch to chat.",
+        // ACP agents leave only their command line to go by there, and that
+        // may name a conversation since left.
+        provider if provider.is_acp() && cfg!(target_os = "macos") => "On a Mac, cagents can't tell which conversation this agent is in, so its terminal can't switch to chat.",
         // Antigravity holds its conversation from the first message on.
         Provider::Antigravity => "Antigravity hasn't started a conversation in this terminal yet. Send it a message, then switch.",
-        // Muse publishes no live conversation of its own.
-        Provider::Muse => "This terminal does not name its conversation, so it cannot switch to chat. Resume a conversation by its ID in the terminal, then retry.",
+        // Other ACP agents publish no live conversation of their own.
+        _ => "This terminal does not name its conversation, so it cannot switch to chat. Resume a conversation by its ID in the terminal, then retry.",
         };
-        let settled = provider == Provider::Codex
-            || cfg!(target_os = "macos")
-                && matches!(provider, Provider::Antigravity | Provider::Muse);
+        let settled = provider == Provider::Codex || (cfg!(target_os = "macos") && provider.is_acp());
         if settled { unavailable(message) } else { retryable_unavailable(message) }
     })?;
     let mut recipe = bind_session(&process.recovery, &id).ok_or_else(|| error(

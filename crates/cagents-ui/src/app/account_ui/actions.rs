@@ -3013,6 +3013,7 @@ impl Cagents {
             }
             Action::History(provider) => {
                 let shown = !self.shows_usage_history(provider);
+                // Shown is how it starts, so only hiding it is a choice to keep.
                 let chosen = (!shown).then_some(false);
                 self.settings.set_usage_history_shown(provider, chosen);
                 self.save_settings_task(false)
@@ -3096,7 +3097,7 @@ impl Cagents {
     /// accounts: once there is some, unless the person hid it.
     pub(super) fn shows_usage_history(&self, provider: Provider) -> bool {
         self.has_usage_history(provider)
-            && self.settings.usage_history_shown(provider) != Some(false)
+            && self.settings.usage_history_shown(provider).unwrap_or(true)
     }
 
     pub(super) fn has_usage_history(&self, provider: Provider) -> bool {

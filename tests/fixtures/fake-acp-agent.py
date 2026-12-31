@@ -224,36 +224,6 @@ from fixture_home import (
     unlink_fixture_file,
 )
 
-SHAPE = os.environ.get("FAKE_ACP_SHAPE") or (
-    "muse" if os.path.basename(sys.argv[0]).startswith("muse") else "agy"
-)
-ARGS = sys.argv[1:]
-AGY_HOME = None
-if SHAPE == "agy":
-    for index, argument in enumerate(ARGS):
-        flag, separator, value = argument.partition("=")
-        if flag in ("--gemini_dir", "--gemini-dir"):
-            AGY_HOME = value if separator else ARGS[index + 1]
-            del ARGS[index:index + (1 if separator else 2)]
-            break
-STATE = os.path.join(AGY_HOME, "fixture") if AGY_HOME else os.environ.get("FAKE_ACP_STATE", "")
-# Sign-in and switches are shared by this account's ACP and usage processes.
-MARKS = STATE
-APP_DATA = "antigravity-cli"
-if SHAPE == "agy":
-    for index, argument in enumerate(ARGS):
-        if argument == "--app-data-dir" and index + 1 < len(ARGS):
-            APP_DATA = ARGS[index + 1]
-        elif argument.startswith("--app-data-dir="):
-            APP_DATA = argument.split("=", 1)[1]
-if APP_DATA != "antigravity-cli":
-    STATE = os.path.join(STATE, "app-data", APP_DATA.replace("/", "_"))
-AUTH = os.environ.get("FAKE_ACP_AUTH", "")
-LOG = os.path.join(MARKS, "frames.log") if AGY_HOME else os.environ.get("FAKE_ACP_LOG")
-WORK = os.environ.get("FAKE_ACP_WORK")
-AGY_DATA = (Path(AGY_HOME) if AGY_HOME else Path.home() / ".gemini") / APP_DATA
-# A probe adds mock session files to the directory it uses for scratch data.
-PROBE_DATA = AGY_DATA if APP_DATA != "antigravity-cli" else None
 # The tokens Antigravity reports in each prompt's reply.
 USAGE = {"totalTokens": 30, "inputTokens": 20, "outputTokens": 10}
 BROKEN_PIPE_PROMPT = [{"type": "text", "text": "Reproduce a broken ACP pipe."}]
@@ -328,11 +298,110 @@ OWN_COMMANDS = {
          "input": {"hint": "what to review"}},
     ],
 }
-COMMANDS = OWN_COMMANDS["muse" if SHAPE == "muse" else "agy"] + [
+SHARED_SKILLS = [
     {"name": "commits", "description": "Create Conventional Commit commit(s) from all current changes."},
     {"name": "solve-task", "description": "Solve a discrete ticket."},
     {"name": "writing-copy", "description": "Use when writing prose that people will read."},
 ]
+
+# Declarative per-provider ACP fixture shapes. Adding a new ACP provider
+# (such as OpenCode or Mistral Vibe) adds one entry here with its modes,
+# models, reasoning configOption id/levels, commands, and capabilities.
+SHAPES = {
+    "agy": {
+        "program_prefixes": ("agy",),
+        "agent_name": "Antigravity ACP Server",
+        "default_version": "1.5.22",
+        "auth_methods": [{"id": "oauth-personal", "name": "Log in with Google"}],
+        "signed_out_message": "Authentication required: sign in to the fake agent",
+        "modes": AGY_MODES,
+        "default_mode": "default",
+        "models": AGY_MODELS,
+        "default_model": "gemini-3.8-flash",
+        "default_level": "low",
+        "reasoning_option_id": "thought_level",
+        "reasoning_option_name": "Thinking Level",
+        "all_levels": AGY_LEVELS,
+        "model_levels": AGY_MODEL_LEVELS,
+        "combined_models": True,
+        "resets_level_on_model_change": False,
+        "steers": True,
+        "auto_approve_modes": set(),
+        "own_commands": OWN_COMMANDS["agy"],
+        "session_meta": {"antigravity": {"tier": {"name": "Google AI Pro", "id": "g1-pro-tier"}}},
+        "usage": {"used": 1200, "size": 200000},
+        "prompt_usage": USAGE,
+        "picks_names": False,
+    },
+    "muse": {
+        "program_prefixes": ("muse",),
+        "agent_name": "muse",
+        "default_version": "fixture",
+        "auth_methods": [{"id": "muse-login", "name": "Log in to Muse"}],
+        "signed_out_message": "log in to Muse before opening a session",
+        "modes": MUSE_MODES,
+        "default_mode": "onRequest",
+        "models": MUSE_MODELS,
+        "default_model": "muse-spark-1.2",
+        "default_level": None,
+        "reasoning_option_id": "thought_level",
+        "reasoning_option_name": "Reasoning effort",
+        "all_levels": None,
+        "model_levels": MUSE_LEVELS,
+        "combined_models": False,
+        "resets_level_on_model_change": True,
+        "steers": False,
+        "auto_approve_modes": {"allowAll"},
+        "own_commands": OWN_COMMANDS["muse"],
+        "session_meta": None,
+        "usage": {"used": 0, "size": 0, "_meta": {"dev.muse": {"contextSizeUnknown": True}}},
+        "prompt_usage": None,
+        "picks_names": True,
+    },
+}
+
+
+def detect_shape():
+    if explicit := os.environ.get("FAKE_ACP_SHAPE"):
+        return explicit if explicit in SHAPES else "agy"
+    program = os.path.basename(sys.argv[0])
+    for name, spec in SHAPES.items():
+        if any(program.startswith(prefix) for prefix in spec["program_prefixes"]):
+            return name
+    return "agy"
+
+
+SHAPE = detect_shape()
+PROFILE = SHAPES[SHAPE]
+COMMANDS = PROFILE["own_commands"] + SHARED_SKILLS
+
+ARGS = sys.argv[1:]
+AGY_HOME = None
+if SHAPE == "agy":
+    for index, argument in enumerate(ARGS):
+        flag, separator, value = argument.partition("=")
+        if flag in ("--gemini_dir", "--gemini-dir"):
+            AGY_HOME = value if separator else ARGS[index + 1]
+            del ARGS[index:index + (1 if separator else 2)]
+            break
+STATE = os.path.join(AGY_HOME, "fixture") if AGY_HOME else os.environ.get("FAKE_ACP_STATE", "")
+# Sign-in and switches are shared by this account's ACP and usage processes.
+MARKS = STATE
+APP_DATA = "antigravity-cli"
+if SHAPE == "agy":
+    for index, argument in enumerate(ARGS):
+        if argument == "--app-data-dir" and index + 1 < len(ARGS):
+            APP_DATA = ARGS[index + 1]
+        elif argument.startswith("--app-data-dir="):
+            APP_DATA = argument.split("=", 1)[1]
+if APP_DATA != "antigravity-cli":
+    STATE = os.path.join(STATE, "app-data", APP_DATA.replace("/", "_"))
+AUTH = os.environ.get("FAKE_ACP_AUTH", "")
+LOG = os.path.join(MARKS, "frames.log") if AGY_HOME else os.environ.get("FAKE_ACP_LOG")
+WORK = os.environ.get("FAKE_ACP_WORK")
+AGY_DATA = (Path(AGY_HOME) if AGY_HOME else Path.home() / ".gemini") / APP_DATA
+# A probe adds mock session files to the directory it uses for scratch data.
+PROBE_DATA = AGY_DATA if APP_DATA != "antigravity-cli" else None
 
 out_lock = threading.Lock()
 
@@ -365,10 +434,7 @@ def fail(id, code, message):
 
 
 def signed_out(id):
-    if SHAPE == "muse":
-        fail(id, -32000, "log in to Muse before opening a session")
-    else:
-        fail(id, -32000, "Authentication required: sign in to the fake agent")
+    fail(id, -32000, PROFILE["signed_out_message"])
 
 
 def logged_out():
@@ -382,7 +448,7 @@ def logged_out():
 def version():
     """The version `initialize` reports: Antigravity's `version` state file,
     else FAKE_ACP_VERSION, else a current version for the fixture's shape."""
-    current = "1.5.22" if SHAPE == "agy" else "fixture"
+    current = PROFILE["default_version"]
     if SHAPE == "agy" and marked("version"):
         with open(os.path.join(MARKS, "version")) as recorded:
             return recorded.read().strip() or current
@@ -505,12 +571,11 @@ class Session:
     def __init__(self, id, cwd):
         self.id = id
         self.cwd = cwd
-        if SHAPE == "muse":
-            self.mode, self.model, self.level = "onRequest", "muse-spark-1.2", None
-            if marked("initial-model"):
-                self.model = (Path(MARKS) / "initial-model").read_text().strip()
-        else:
-            self.mode, self.model, self.level = "default", "gemini-3.8-flash", "low"
+        self.mode = PROFILE["default_mode"]
+        self.model = PROFILE["default_model"]
+        self.level = PROFILE["default_level"]
+        if SHAPE != "agy" and marked("initial-model"):
+            self.model = (Path(MARKS) / "initial-model").read_text().strip()
         if marked("initial-mode"):
             self.mode = (Path(MARKS) / "initial-mode").read_text().strip()
         self.title = None
@@ -578,7 +643,7 @@ class Session:
                 keep(saved)
 
     def modes(self):
-        modes = AGY_MODES if SHAPE == "agy" else MUSE_MODES
+        modes = PROFILE["modes"]
         if marked("unavailable-mode"):
             omitted = (Path(MARKS) / "unavailable-mode").read_text().strip()
             return [mode for mode in modes if mode[0] != omitted]
@@ -588,32 +653,34 @@ class Session:
         mode = {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
                 "currentValue": self.mode,
                 "options": [{"value": v, "name": n, "description": d} for v, n, d in self.modes()]}
-        models = AGY_MODELS if SHAPE == "agy" else MUSE_MODELS
+        models = PROFILE["models"]
         model = {"id": "model", "name": "Model", "category": "model", "type": "select",
                  "currentValue": self.model,
                  "options": [{"value": v, "name": n} for v, n in models]}
-        if SHAPE == "muse":
+        reasoning_id = PROFILE["reasoning_option_id"]
+        reasoning_name = PROFILE["reasoning_option_name"]
+        if PROFILE["all_levels"] is None:
             options = [mode] if marked("legacy-models") else [mode, model]
-            levels = MUSE_LEVELS.get(self.model)
+            levels = PROFILE["model_levels"].get(self.model)
             if not levels:
                 return options
             if self.model == "muse-spark-1.2" and marked("spark-low-reasoning"):
                 levels = [("low", "Use this for quick replies."), *levels]
             if self.level not in [v for v, _ in levels]:
                 self.level = levels[0][0]
-            return [*options, {"id": "thought_level", "name": "Reasoning effort",
+            return [*options, {"id": reasoning_id, "name": reasoning_name,
                      "category": "thought_level", "type": "select", "currentValue": self.level,
                      "options": [{"value": v, "name": n} for v, n in levels]}]
-        level = {"id": "thought_level", "name": "Thinking Level", "category": "thought_level",
+        level = {"id": reasoning_id, "name": reasoning_name, "category": "thought_level",
                  "type": "select", "currentValue": self.level,
-                 "options": [{"value": v, "name": n} for v, n in AGY_LEVELS]}
+                 "options": [{"value": v, "name": n} for v, n in PROFILE["all_levels"]]}
         return [model, level, mode]
 
     def agy_combined_models(self):
-        names = dict(AGY_LEVELS)
+        names = dict(PROFILE["all_levels"])
         combined = []
-        for v, n in AGY_MODELS:
-            levels = AGY_MODEL_LEVELS.get(v)
+        for v, n in PROFILE["models"]:
+            levels = PROFILE["model_levels"].get(v)
             if not levels:
                 combined.append({"modelId": v, "name": n})
             combined.extend({"modelId": f"{v}-{level}", "name": f"{n} ({names[level]})"}
@@ -627,21 +694,20 @@ class Session:
                                          for v, n, d in self.modes()]},
             "configOptions": self.config_options(),
         }
-        if SHAPE == "agy":
+        if PROFILE["combined_models"]:
             result["models"] = {
                 "availableModels": self.agy_combined_models(),
                 "currentModelId": (f"{self.model}-{self.level}"
-                                   if self.level in AGY_MODEL_LEVELS.get(self.model, [])
+                                   if self.level in PROFILE["model_levels"].get(self.model, [])
                                    else self.model),
             }
-            # The tier a paid Antigravity login reports, so its plan badge
-            # reads as it does for a real reader.
-            result["_meta"] = {"antigravity": {"tier": {"name": "Google AI Pro", "id": "g1-pro-tier"}}}
         elif marked("legacy-models"):
             result["models"] = {
                 "currentModelId": self.model,
-                "availableModels": [{"modelId": v, "name": n} for v, n in MUSE_MODELS],
+                "availableModels": [{"modelId": v, "name": n} for v, n in PROFILE["models"]],
             }
+        if PROFILE["session_meta"]:
+            result["_meta"] = PROFILE["session_meta"]
         if session_id:
             result["sessionId"] = self.id
         return result
@@ -767,7 +833,7 @@ class Agent:
         """A prompt sent into the running turn: Antigravity answers the
         prompt it was running and carries on under this one."""
         session = self.sessions.get(params.get("sessionId"))
-        if SHAPE != "agy" or session is None or session.id not in self.owed:
+        if not PROFILE["steers"] or session is None or session.id not in self.owed:
             return fail(id, -32600, "A prompt is already running")
         blocks = params.get("prompt") or []
         text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
@@ -793,14 +859,7 @@ class Agent:
             self.usage(session)
 
     def usage(self, session):
-        if SHAPE == "muse":
-            # Muse reports no context window size.
-            session.update({"sessionUpdate": "usage_update", "used": 0, "size": 0,
-                            "_meta": {"dev.muse": {"contextSizeUnknown": True}}}, record=False)
-        else:
-            # Antigravity reports its context window, never a cost.
-            session.update({"sessionUpdate": "usage_update", "used": 1200, "size": 200000},
-                           record=False)
+        session.update({"sessionUpdate": "usage_update", **PROFILE["usage"]}, record=False)
 
     def on_initialize(self, id, params):
         elicitation = (params.get("clientCapabilities") or {}).get("elicitation") or {}
@@ -816,14 +875,9 @@ class Agent:
                                    "embeddedContext": True},
             "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
         }
-        if SHAPE == "agy":
-            reply(id, {"protocolVersion": 1, "agentCapabilities": capabilities,
-                       "agentInfo": {"name": "Antigravity ACP Server", "version": version()},
-                       "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"}]})
-        else:
-            reply(id, {"protocolVersion": 1, "agentCapabilities": capabilities,
-                       "agentInfo": {"name": "muse", "version": version()},
-                       "authMethods": [{"id": "muse-login", "name": "Log in to Muse"}]})
+        reply(id, {"protocolVersion": 1, "agentCapabilities": capabilities,
+                   "agentInfo": {"name": PROFILE["agent_name"], "version": version()},
+                   "authMethods": PROFILE["auth_methods"]})
 
     def on_session_new(self, id, params):
         if AUTH == "new" or logged_out():
@@ -915,7 +969,13 @@ class Agent:
         known = {o["id"]: [c["value"] for c in o["options"]] for o in session.config_options()}
         if option not in known or value not in known[option]:
             return fail(id, -32602, f"Invalid value {value!r} for {option!r}")
-        setting = {"model": "model", "thought_level": "reasoning"}.get(option)
+        setting = {
+            "model": "model",
+            PROFILE["reasoning_option_id"]: "reasoning",
+            "thought_level": "reasoning",
+            "effort": "reasoning",
+            "thinking": "reasoning",
+        }.get(option)
         if setting:
             behavior = setting_reply(setting)
             if behavior == "reject":
@@ -935,7 +995,7 @@ class Agent:
             session.model = value
         else:
             session.level = value
-        if SHAPE == "muse" and option == "model":
+        if PROFILE["resets_level_on_model_change"] and option == "model":
             # The options a model offers change with it.
             session.level = None
         reply(id, {"configOptions": session.config_options()})
@@ -945,7 +1005,7 @@ class Agent:
         if session is None:
             return fail(id, -32002, "Unknown session")
         value = params["modelId"]
-        if SHAPE != "muse" or not marked("legacy-models") or value not in dict(MUSE_MODELS):
+        if PROFILE["combined_models"] or not marked("legacy-models") or value not in dict(PROFILE["models"]):
             return fail(id, -32602, f"Invalid legacy model {value!r}")
         behavior = setting_reply("model")
         if behavior == "reject":
@@ -1116,8 +1176,8 @@ class Agent:
                                 "currentModeId": session.mode}, record=False)
             time.sleep(float(os.environ.get("FAKE_ACP_CANCEL_SECONDS") or 0))
         result = {"stopReason": stop}
-        if SHAPE == "agy":
-            result["usage"] = USAGE
+        if PROFILE["prompt_usage"] is not None:
+            result["usage"] = PROFILE["prompt_usage"]
         reply(self.owed[session.id], result)
         return after if stop == "end_turn" else None
 
@@ -1330,7 +1390,7 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", "toolCallId": edit,
                         "title": "Edit config.toml", "kind": "edit", "status": "pending",
                         "content": diff, "locations": [{"path": path}]})
-        if SHAPE == "muse" and session.mode == "allowAll" or SHAPE == "agy" and (
+        if session.mode in PROFILE["auto_approve_modes"] or SHAPE == "agy" and (
             marked("permission-follows-switch") and "--dangerously-skip-permissions" in ARGS
             or marked("permission-follows-settings") and agy_proceeds_without_asking()
         ) and (session.mode == "accept-edits" or not marked("organisation-account")):

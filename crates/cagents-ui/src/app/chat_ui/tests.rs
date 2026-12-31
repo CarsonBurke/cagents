@@ -38658,11 +38658,11 @@ fn nonretryable_start_refusal_keeps_the_saved_card_until_explicit_recovery() {
     assert!(!app.chat_retry_blocked(card));
 }
 
-/// A refusal a restart lifts reads the same at the message box of a chat
-/// being restored and of one being resumed.
+/// A refusal only a restart lifts reads the same at the message box of
+/// a chat being restored and of one being resumed.
 #[test]
 fn a_refusal_a_restart_lifts_says_so_at_the_message_box() {
-    let reason = chat::unproven_owner_refusal(Provider::Codex, chat::Unproven::Unread);
+    let reason = chat::unproven_owner_refusal(Provider::Codex, chat::Unproven::Untraceable);
     for intent in [chat::Intent::Restore, chat::Intent::Resume] {
         let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
         let source = chat_runtime(&app, card).session.clone();
@@ -38691,13 +38691,7 @@ fn a_refusal_a_restart_lifts_says_so_at_the_message_box() {
             "{intent:?}: {labels:?}"
         );
         assert!(
-            ["Retry", "Send again"].iter().any(|again| {
-                labels.contains(&blocked_recovery::unproven_guidance(
-                    again,
-                    true,
-                    "this computer",
-                ))
-            }),
+            labels.contains(&"Restart this computer to continue this chat, or start a new chat, which won't know this conversation.".to_owned()),
             "{intent:?}: {labels:?}"
         );
         assert!(
@@ -41204,6 +41198,18 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
     // Typing there, however the keyboard came back, gives it the key again.
     drop(app.handle_chat_ui(Action::ComposerActionsQuery(target, String::new())));
     assert!(chat_runtime(&app, card).composer_search_focused);
+
+    // The pointer moves the row Enter takes, so one row is highlighted.
+    let choice = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        let entries = runtime.composer_menu(false, false);
+        let controls = runtime.composer_menu_controls(&entries);
+        let choice = runtime.composer_menu_choice(&entries, &controls);
+        (choice, controls)
+    };
+    let (_, controls) = choice(&app);
+    drop(app.handle_chat_ui(Action::ComposerActionsPoint(target, controls[2].clone())));
+    assert_eq!(choice(&app).0, Some(2));
 
     // Enter in the search chooses the first entry it lists: an empty
     // draft takes the command at its head.

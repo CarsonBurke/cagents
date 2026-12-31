@@ -1064,6 +1064,16 @@ impl Cagents {
         crate::device::is_remote() || self.card_elsewhere_device(card).is_some()
     }
 
+    /// What the name heading `card`'s Environment section is of: another
+    /// computer, with the device menu's icon, or a folder on this one.
+    fn environment_icon(&self, card: CardId) -> Icon {
+        if self.names_device(card) {
+            Icon::computer(false)
+        } else {
+            Icon::Folder
+        }
+    }
+
     /// Whether the worktree `card`'s inspector shows for `scope` is the one
     /// the pane itself is in, so its branch names both. A chat may show the
     /// worktree its work is in instead.
@@ -1303,11 +1313,7 @@ impl Cagents {
         open: bool,
         toggle: Option<Element<'a, Message>>,
     ) -> Element<'a, Message> {
-        let icon = if self.names_device(card) {
-            Icon::Display
-        } else {
-            Icon::Folder
-        };
+        let icon = self.environment_icon(card);
         let name = format!(
             "{title}, environment, {}",
             if open { "expanded" } else { "collapsed" }
@@ -2716,6 +2722,18 @@ pub(super) mod tests {
             ],
             "a section put before Environment goes just after it"
         );
+    }
+
+    #[test]
+    fn a_pane_on_another_computer_is_headed_by_that_computer() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        assert_eq!(app.environment_icon(card), Icon::Folder);
+
+        let studio = crate::app::device_keys::studio();
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+        assert_eq!(app.environment_icon(card), Icon::Server);
+        assert_eq!(app.environment_pane(card).title, "studio");
     }
 
     #[test]

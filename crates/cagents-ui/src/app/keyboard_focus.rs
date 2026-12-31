@@ -979,8 +979,14 @@ impl Cagents {
             self.handoff_pane_keyboard(card, widget::Id::new(TOOLBAR_FOCUS_ID))
         } else {
             let entered = if self.pane_opens_on_its_controls(card) {
+                // A list is there to be searched, whatever is drawn before that.
+                let search = match self.cards.get(&card) {
+                    Some(CardRuntime::PullRequests(pane)) => pane.review.list_search(),
+                    _ => None,
+                };
                 workspace_widget::focus_first_within(
                     self.card_container_id(card),
+                    search,
                     self.card_keyboard_focus(card),
                 )
             } else {

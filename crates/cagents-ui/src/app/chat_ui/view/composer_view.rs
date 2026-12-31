@@ -954,6 +954,12 @@ impl Runtime {
                 );
                 divided = true;
             }
+            let current = chosen.map_or(RowCurrent::Menu, |chosen| RowCurrent::Searched {
+                enter: chosen == index,
+            });
+            // The pointer moves the row Enter takes, as the arrows do.
+            let marks = (enabled && chosen.is_some_and(|chosen| chosen != index))
+                .then(|| action(Action::ComposerActionsPoint(target, control.clone())));
             let row_element: Element<'_, Message> = match entry {
                 MenuEntry::Row(row) => {
                     saw_action = true;
@@ -1026,9 +1032,6 @@ impl Runtime {
                                 Some("Compact the chat: summarize earlier turns to free context"),
                             ),
                         };
-                    let current = RowCurrent::Menu {
-                        enter: chosen == Some(index),
-                    };
                     let mut button = menu_row(
                         Some(icon),
                         label.clone(),
@@ -1055,9 +1058,7 @@ impl Runtime {
                         name.description,
                         crate::ui_controls::FadeEdge::End,
                         badge,
-                        RowCurrent::Menu {
-                            enter: chosen == Some(index),
-                        },
+                        current,
                     )
                     .name(format!("{kind}: {}", name.label()))
                     .id(control)
@@ -1068,7 +1069,7 @@ impl Runtime {
                 }
             };
             rows.push(crate::ui_controls::listbox::option(
-                row_element,
+                crate::ui_controls::pointed(row_element, marks),
                 chosen == Some(index),
             ));
         }

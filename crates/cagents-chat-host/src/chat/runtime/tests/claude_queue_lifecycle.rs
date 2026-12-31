@@ -296,6 +296,7 @@ fn start_fixture(
     let store = preflight(&spec, &mut initial).unwrap();
     let handle = if let Some(observer) = retained {
         LocalHandle::start_with_scope(
+            None,
             spec,
             adapter,
             initial,

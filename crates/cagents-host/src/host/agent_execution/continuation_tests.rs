@@ -7024,6 +7024,34 @@ fn what_a_turn_wrote_is_flushed() {
     });
 }
 
+/// What an agent said last is as well, though a subagent of it works on. Whoever
+/// reads it may write nothing back for hours.
+#[test]
+fn what_an_agent_said_last_is_flushed() {
+    if isolated("host::agent_execution::continuation::tests::what_an_agent_said_last_is_flushed")
+        .is_some()
+    {
+        return;
+    }
+    let chat = Limited::worked();
+    let id = chat.chat.id;
+    let history = chat.history(&chat.accounts.default).canonicalize().unwrap();
+    let handle = chat.handle(id);
+    chat.prompt(id, "COURIER_BACKGROUND");
+    let subagents = || handle.background_stops().subagents;
+    eventually("the turn starting a subagent", || {
+        !subagents().is_empty() && handle.turn_state().running
+    });
+    // It is told nothing of the prompt, so what it flushes is for the turn's end.
+    let services = chat.host.services();
+    services.set_transcript_flush(Some(transcript_flush::start().unwrap()));
+    std::fs::write(chat.root.join("courier-release"), "").unwrap();
+    eventually("the conversation being flushed", || {
+        !flushed_lengths(&history).is_empty()
+    });
+    assert_eq!(subagents(), ["courier-child"]);
+}
+
 /// The daemon that heard of the last answer may have gone before it flushed it.
 #[test]
 fn a_chat_that_outlived_a_daemon_is_flushed_by_the_next() {

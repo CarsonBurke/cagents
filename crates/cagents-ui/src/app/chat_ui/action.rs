@@ -622,6 +622,9 @@ pub enum Action {
     /// Down or, when true, Up in the `+` menu's search: marks another row for
     /// Enter to take.
     ComposerActionsStep(Target, bool),
+    /// The pointer came over a row of the `+` menu while its search has the
+    /// keyboard: marks that row for Enter to take.
+    ComposerActionsPoint(Target, widget::Id),
     /// Enter in the `+` menu's search: the row it marks.
     ComposerActionsSubmit(Target),
     /// The `+` menu's search took the keyboard or lost it.
@@ -1333,6 +1336,7 @@ impl Action {
             Self::ComposerActions(..) => "ComposerActions",
             Self::ComposerActionsQuery(..) => "ComposerActionsQuery",
             Self::ComposerActionsStep(..) => "ComposerActionsStep",
+            Self::ComposerActionsPoint(..) => "ComposerActionsPoint",
             Self::ComposerActionsSubmit(..) => "ComposerActionsSubmit",
             Self::ComposerSearchFocus(..) => "ComposerSearchFocus",
             Self::ComposerName(..) => "ComposerName",
@@ -1624,6 +1628,7 @@ impl Action {
             | Self::ComposerActions(..)
             | Self::ComposerActionsQuery(..)
             | Self::ComposerActionsStep(..)
+            | Self::ComposerActionsPoint(..)
             | Self::ComposerActionsSubmit(..)
             | Self::ComposerName(..)
             | Self::BranchPicker(..)

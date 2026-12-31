@@ -969,7 +969,7 @@ impl Page {
                     Some(MailboxState::Pending) => ("Queued", design::muted_color),
                     Some(MailboxState::Delivered) => ("Delivered", design::success_color),
                     Some(MailboxState::Read) => ("Read", design::success_color),
-                    None => ("Message unavailable", design::warning_color),
+                    None => ("Message unavailable", design::muted_color),
                 };
                 (label.to_owned(), tone, None)
             }
@@ -1488,11 +1488,10 @@ impl Page {
             .align_y(Alignment::Center)
             .wrap();
         let gaps = self.comparison.ready().into_iter().flat_map(|comparison| {
-            comparison.gaps.iter().map(|gap| {
-                design::caption(gap.words())
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into()
-            })
+            comparison
+                .gaps
+                .iter()
+                .map(|gap| design::caption(gap.words()).into())
         });
         let summary = widget::container(
             widget::column::with_children(std::iter::once(summary.into()).chain(gaps))

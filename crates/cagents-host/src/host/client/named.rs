@@ -25,13 +25,14 @@ use crate::terminal_ipc::named::{
     ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
     PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply,
     PromptDevices, PromptDevicesReply, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
-    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
-    WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RestartHostedChat,
+    RestartHostedChatReply, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
+    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
+    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
+    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    WorktreeCreation,
 };
 
 mod accounts;
@@ -347,6 +348,7 @@ fn dispatch(
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
         Some(ChatOwnWindow::CAPABILITY) => chats::own_window(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
+        Some(RestartHostedChat::CAPABILITY) => chats::restart_hosted(host, client_id, frame, proof),
         Some(terminals::EndCodexForChat::CAPABILITY) => {
             terminals::end_codex_for_chat(host, client_id, frame, proof)
         }
@@ -845,24 +847,20 @@ fn mobile_members(
     authority: crate::agent_execution::Authority,
 ) -> Result<Vec<crate::agent_execution::directory::Member>, ProtocolError> {
     let listing = ClientRequest::Agent {
-        authority,
+        authority: authority.clone(),
         operation: crate::agent_execution::Operation::Context {
             scope: crate::agent_execution::directory::Scope::All,
             standing: false,
         },
     };
-    let (listed, _, _) = process_wire_request(host, client_id, listing, Some(stream), None)
+    let gate = control_gate(host);
+    let mut shared = Some(gate.shared());
+    admit_shared_request_or_ask(host, client_id, &gate, &mut shared, &listing, Some(stream))
         .map_err(WireFailure::reply)?;
-    match listed {
-        crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Agent(
-            crate::agent_execution::Reply::Context(context),
-        )) => Ok(context.sessions.sessions),
-        _ => Err(ProtocolError::new(
-            ProtocolErrorCode::Internal,
-            "the session listing returned an unexpected reply",
-            false,
-        )),
-    }
+    host.watchers()
+        .mobile_snapshot_started(client_id, crate::terminal_ipc::MobileWatch::Sessions);
+    crate::host::agent_execution::sessions_for_phone(host, &authority)
+        .map_err(|message| agent_acceptance_refusal(message.into()))
 }
 
 fn reply<R: Operation>(

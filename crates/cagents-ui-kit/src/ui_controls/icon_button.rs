@@ -722,14 +722,14 @@ pub fn floating_control_style() -> cosmic::theme::Button {
 /// matches COSMIC's; on a dark pane it is quieter than COSMIC's was, as the
 /// sidebar's selected rows are.
 pub fn selected_fill(theme: &cosmic::Theme) -> iced::Color {
-    design::ink_tint(theme, design::SELECTED_TINT)
+    design::chosen_fill(theme)
 }
 
-/// The fill of a hovered control that is not selected: half the selected
-/// fill, which still answers the pointer while a hovered peer never reads as
+/// The fill of a hovered control that is not selected: about half the
+/// selected fill, which still answers the pointer while a hovered peer never reads as
 /// a second selection.
 pub fn hover_fill(theme: &cosmic::Theme) -> iced::Color {
-    design::ink_tint(theme, design::HOVERED_TINT)
+    design::ink_tint(theme, design::pointed_tint(theme))
 }
 
 /// The track of a segmented control: recessed into the surface it sits on
@@ -739,12 +739,12 @@ pub fn hover_fill(theme: &cosmic::Theme) -> iced::Color {
 /// selected segment's ink tint brought it back to the pane's own shade.
 #[cfg(test)]
 pub fn segment_track_fill(theme: &cosmic::Theme) -> iced::Color {
-    design::ink_tint(theme, design::HOVERED_TINT)
+    design::ink_tint(theme, design::pointed_tint(theme))
 }
 
 /// The fill of a control held down by the pointer.
 pub fn pressed_fill(theme: &cosmic::Theme) -> iced::Color {
-    design::ink_tint(theme, design::PRESSED_TINT)
+    design::ink_tint(theme, design::pressed_tint(theme))
 }
 
 /// How far a [`focus_ring`] reaches outside its control's bounds: the
@@ -788,6 +788,32 @@ pub fn focus_ring(
         widget::button::Style {
             outline_width: design::BORDER_WIDTH,
             outline_color: design::focus_edge(theme),
+            ..style
+        }
+    }
+}
+
+/// `style`, a chosen row's, with the line around it a high-contrast theme
+/// asks for ([`design::chosen_edge`]), inside the row if it can sit flush with
+/// the edge of its scroll area. The keyboard's ring replaces it.
+pub(crate) fn chosen_ring(
+    style: widget::button::Style,
+    inside: bool,
+    theme: &cosmic::Theme,
+) -> widget::button::Style {
+    let Some(edge) = design::chosen_edge(theme) else {
+        return style;
+    };
+    if inside {
+        widget::button::Style {
+            border_width: design::BORDER_WIDTH,
+            border_color: edge,
+            ..style
+        }
+    } else {
+        widget::button::Style {
+            outline_width: design::BORDER_WIDTH,
+            outline_color: edge,
             ..style
         }
     }

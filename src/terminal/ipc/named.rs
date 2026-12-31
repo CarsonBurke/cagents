@@ -1852,6 +1852,31 @@ impl Operation for HostedChat {
     }
 }
 
+/// Restarts an ended provider for a reader allowed to start work. A reader
+/// that may only wake an idle provider must use [`HostedChat`] instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartHostedChat {
+    pub chat: TerminalId,
+    /// The provider conversation the reader is still looking at.
+    pub conversation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestartHostedChatReply {
+    pub session: crate::chat::Session,
+    /// What changed on the computer, such as messages moved to its draft.
+    pub note: Option<String>,
+}
+
+impl Operation for RestartHostedChat {
+    const CAPABILITY: Capability = Capability::RestartHostedChat;
+    type Reply = RestartHostedChatReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
+}
+
 /// Reopen a project only through the close this window observed at selection.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReopenObservedProject {
@@ -3489,36 +3514,46 @@ mod tests {
         let version = 330;
         super::super::peer_encoding::encoding_for(version, || {
             super::super::peer_encoding::decoding_from(version, || {
+                let session = crate::chat::Session {
+                    id: TerminalId::from_uuid(uuid::Uuid::from_u128(2)),
+                    launch: crate::chat::Launch {
+                        provider: crate::agent::Provider::Codex,
+                        recipe: crate::model::LaunchRecipe {
+                            program: "codex".into(),
+                            arguments: vec!["--remote".into(), "unix://".into()],
+                            working_directory: "/saved".into(),
+                            environment: Default::default(),
+                            unset_environment: Default::default(),
+                        },
+                        session_id: Some("abcdabcd-abcd-4abc-8abc-abcdabcdabcd".into()),
+                        draft_model: None,
+                    },
+                    proof: Some(HostSessionProof {
+                        host_session_id: "session".into(),
+                        boot_id: "boot".into(),
+                        host_incarnation: "incarnation".into(),
+                    }),
+                    terminal: None,
+                    owned_codex_listener: None,
+                    native_continuity: crate::chat::NativeContinuity::Durable {
+                        provider_version: "0.166.0".into(),
+                    },
+                };
+                let chat = TerminalId::from_uuid(uuid::Uuid::from_u128(1));
                 exchange_matches_its_recording(
                     version,
-                    &HostedChat {
-                        chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
-                        resume: true,
+                    &HostedChat { chat, resume: true },
+                    &session,
+                );
+                exchange_matches_its_recording(
+                    version,
+                    &RestartHostedChat {
+                        chat,
+                        conversation: session.launch.session_id.clone().unwrap(),
                     },
-                    &crate::chat::Session {
-                        id: TerminalId::from_uuid(uuid::Uuid::from_u128(2)),
-                        launch: crate::chat::Launch {
-                            provider: crate::agent::Provider::Codex,
-                            recipe: crate::model::LaunchRecipe {
-                                program: "codex".into(),
-                                arguments: vec!["--remote".into(), "unix://".into()],
-                                working_directory: "/saved".into(),
-                                environment: Default::default(),
-                                unset_environment: Default::default(),
-                            },
-                            session_id: Some("abcdabcd-abcd-4abc-8abc-abcdabcdabcd".into()),
-                            draft_model: None,
-                        },
-                        proof: Some(HostSessionProof {
-                            host_session_id: "session".into(),
-                            boot_id: "boot".into(),
-                            host_incarnation: "incarnation".into(),
-                        }),
-                        terminal: None,
-                        owned_codex_listener: None,
-                        native_continuity: crate::chat::NativeContinuity::Durable {
-                            provider_version: "0.166.0".into(),
-                        },
+                    &RestartHostedChatReply {
+                        session,
+                        note: Some("Moved to the draft.".into()),
                     },
                 );
             });

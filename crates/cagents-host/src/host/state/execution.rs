@@ -30,12 +30,36 @@ const REOPENING_WAITS: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
 const REOPENING_WAITS: [u64; 4] = [20; 4];
 
 /// How long, in milliseconds, after one run that was cut off the next goes on.
-/// A computer that has just started would otherwise open every conversation it
-/// was cut off in at once.
+/// Starts slower right after a restart so a computer that has just booted
+/// doesn't open every conversation at once and a run that takes the computer
+/// down again is isolated with few others, then speeds up so a long list of
+/// cut-off conversations still catches up quickly.
 #[cfg(not(test))]
-const BETWEEN_CUT_RUNS: u64 = 5_000;
+const CUT_RUN_GAPS: [u64; 3] = [2_000, 1_000, 500];
 #[cfg(test)]
-const BETWEEN_CUT_RUNS: u64 = 20;
+const CUT_RUN_GAPS: [u64; 3] = [20, 10, 5];
+
+/// How many cut-off runs go on at each step of [`CUT_RUN_GAPS`] before
+/// stepping down to the next shorter gap.
+const CUT_RUN_SLOW_COUNT: u32 = 3;
+const CUT_RUN_MEDIUM_COUNT: u32 = 10;
+
+/// Quiet period past `next_cut_run` before a later cut-off run starts a fresh
+/// recovery wave from the slowest gap again, in milliseconds.
+#[cfg(not(test))]
+const CUT_RUN_WAVE_RESET_MS: u64 = 60_000;
+#[cfg(test)]
+const CUT_RUN_WAVE_RESET_MS: u64 = 200;
+
+fn cut_run_gap(started_in_wave: u32) -> u64 {
+    if started_in_wave < CUT_RUN_SLOW_COUNT {
+        CUT_RUN_GAPS[0]
+    } else if started_in_wave < CUT_RUN_MEDIUM_COUNT {
+        CUT_RUN_GAPS[1]
+    } else {
+        CUT_RUN_GAPS[2]
+    }
+}
 
 /// A run whose conversation could not be opened again yet.
 struct Reopening {
@@ -75,6 +99,11 @@ struct Inner {
     /// When the next run that was cut off may go on, in milliseconds since the
     /// epoch, where one did.
     next_cut_run: u64,
+    /// When the latest cut-off run went on, and the gap scheduled after it.
+    last_cut_run: u64,
+    last_cut_gap: u64,
+    /// How many cut-off runs have gone on in the current recovery wave.
+    cut_runs_in_wave: u32,
     /// The latest runs that went out once their agent's conversation was
     /// reopened for them, so a retry or a racing delivery still reports the
     /// reopening. Bounded, and lost with the daemon.
@@ -200,15 +229,21 @@ impl ExecutionCoordination {
         inner
             .next_cut_run
             .checked_sub(now)
-            .is_some_and(|left| (1..=BETWEEN_CUT_RUNS).contains(&left))
+            .is_some_and(|left| (1..=inner.last_cut_gap).contains(&left))
     }
 
     /// A run that was cut off goes on `now`.
     pub(in crate::host) fn cut_run_goes_on(&self, now: u64) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .next_cut_run = now.saturating_add(BETWEEN_CUT_RUNS);
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let new_wave = inner.next_cut_run == 0
+            || now < inner.last_cut_run
+            || now.saturating_sub(inner.next_cut_run) >= CUT_RUN_WAVE_RESET_MS;
+        let started = if new_wave { 0 } else { inner.cut_runs_in_wave };
+        let gap = cut_run_gap(started);
+        inner.cut_runs_in_wave = started.saturating_add(1);
+        inner.last_cut_run = now;
+        inner.last_cut_gap = gap;
+        inner.next_cut_run = now.saturating_add(gap);
     }
 
     /// The conversation of `agent` is open again, or need not be.
@@ -477,16 +512,42 @@ mod tests {
     #[test]
     fn runs_that_were_cut_off_go_on_one_after_another() {
         let coordination = super::ExecutionCoordination::default();
-        let gap = super::BETWEEN_CUT_RUNS;
-        let now = 1_000_000;
+        let slow = super::CUT_RUN_GAPS[0];
+        let medium = super::CUT_RUN_GAPS[1];
+        let fast = super::CUT_RUN_GAPS[2];
+        let mut now = 1_000_000;
         assert!(!coordination.cut_run_waits(now));
         coordination.cut_run_goes_on(now);
         assert!(coordination.cut_run_waits(now));
-        assert_eq!(coordination.next_reopening(now), Some(now + gap));
-        assert!(!coordination.cut_run_waits(now + gap));
-        assert_eq!(coordination.next_reopening(now + gap), None);
+        assert_eq!(coordination.next_reopening(now), Some(now + slow));
+        assert!(!coordination.cut_run_waits(now + slow));
+        assert_eq!(coordination.next_reopening(now + slow), None);
         // The clock was set back since.
         assert!(!coordination.cut_run_waits(1));
+
+        // Walk an 80-run recovery wave: starts at `slow`, steps to `medium`,
+        // then `fast`, catching up ~8.3x faster than a flat 5 s gap while
+        // still keeping the first runs spaced out.
+        let coordination = super::ExecutionCoordination::default();
+        let start = 2_000_000;
+        now = start;
+        for index in 0..80u32 {
+            assert!(!coordination.cut_run_waits(now), "run {index}");
+            coordination.cut_run_goes_on(now);
+            let expected = super::cut_run_gap(index);
+            assert!(coordination.cut_run_waits(now));
+            assert_eq!(coordination.next_reopening(now), Some(now + expected));
+            if index + 1 < 80 {
+                now += expected;
+            }
+        }
+        let elapsed = now - start;
+        assert_eq!(elapsed, 3 * slow + 7 * medium + 69 * fast);
+
+        // After a quiet period, a new wave starts from the slowest gap again.
+        let later = now + fast + super::CUT_RUN_WAVE_RESET_MS;
+        coordination.cut_run_goes_on(later);
+        assert_eq!(coordination.next_reopening(later), Some(later + slow));
     }
 
     #[test]

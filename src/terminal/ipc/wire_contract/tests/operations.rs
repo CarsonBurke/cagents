@@ -73,6 +73,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         DevicePrompts,
         EndCodexForChat,
         HostedChat,
+        RestartHostedChat,
         InterruptAgent,
         LimitWaits,
         MergePullRequest,

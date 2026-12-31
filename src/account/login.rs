@@ -31,21 +31,8 @@ pub fn is_codex_browser(recipe: &LaunchRecipe) -> bool {
 /// How a provider's CLI signs in: through the browser by default, or, for
 /// Codex, with a device code a reader can finish on another machine.
 pub fn login_arguments(provider: Provider, device: bool) -> Option<&'static [&'static str]> {
-    Some(match (provider, device) {
-        (Provider::Claude, _) => &["auth", "login", "--claudeai"],
-        (Provider::Codex, false) => &["login"],
-        (Provider::Codex, true) => &["login", "--device-auth"],
-        (Provider::Antigravity, _) => ANTIGRAVITY_LOGIN,
-        // A device code shown in the terminal, approved in any browser.
-        (Provider::Muse, _) => &["login"],
-        (Provider::Omp, _) => return None,
-    })
+    provider.login_args(device)
 }
-
-/// Antigravity's sign-in, which its ACP server offers a client to run in a
-/// terminal: Google's, in the browser, after which `agy` exits. The account's
-/// home is bound into it as an option (see [`crate::account::Account::bind_home`]).
-const ANTIGRAVITY_LOGIN: &[&str] = &["acp", "--login", "--disable-telemetry"];
 
 /// Whether `recipe` runs a provider's sign-in, using the standard CLI arguments.
 pub fn is_sign_in(recipe: &LaunchRecipe) -> bool {

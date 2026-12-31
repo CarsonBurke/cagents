@@ -1566,8 +1566,8 @@ pub(super) fn runs_out_first<'a>(
 
 /// How fast a provider's accounts drain together, and the chart of what they
 /// have `left`, which it leads with where no row beneath says it. Shown above
-/// the accounts while the heading's history control is on, as
-/// [`Cagents::shows_usage_history`] says.
+/// the accounts while the heading's history control is on and there is
+/// something to chart, as [`Cagents::shows_usage_history`] says.
 pub(super) fn pool_summary<'a>(
     app: &'a Cagents,
     provider: Provider,
@@ -1594,8 +1594,7 @@ pub(super) fn pool_summary<'a>(
     {
         headline.push(crate::ui_controls::FadeText::caption(pace).into());
     }
-    // Older readings may fall within the other range, so the choice stays
-    // with the chart or without it.
+    // Older readings may fall within the other range.
     headline.push(iced::widget::Space::new().width(Length::Fill).into());
     headline.push(chart_range(state.table.range));
     let mut parts: Vec<Element<'a, Message>> = vec![
@@ -1613,19 +1612,14 @@ pub(super) fn pool_summary<'a>(
             .padding([space::S, 0.0, 0.0, 0.0])
             .into(),
         ),
-        // An old history is not a new one: only its chart is empty.
-        None => {
-            let caption = format!(
-                "Nothing to chart from the last {} days yet. The chart fills in as cagents checks these accounts.",
+        // A longer range has some, or nothing of this would show.
+        None => parts.push(
+            design::caption(format!(
+                "Nothing from the last {} days",
                 state.forecasts.range.days(),
-            );
-            parts.push(
-                design::caption(caption)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                    .width(Length::Fill)
-                    .into(),
-            );
-        }
+            ))
+            .into(),
+        ),
     }
     Some(
         widget::container(widget::column::with_children(parts).spacing(space::S))

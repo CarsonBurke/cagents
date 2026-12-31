@@ -5,7 +5,7 @@ use crate::chat::{
     FileChangeSource, FileChangeSummary, FileChangesCoverage, FileChangesSummary, FilePatchCursor,
     Item, ItemContent, LineOrigin, Role, Snapshot, ToolStatus,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 const FILES: usize = 128;
 const PATCHES: usize = 32;
@@ -54,10 +54,10 @@ fn kind_bytes(kind: &crate::chat::ChangeKind) -> usize {
     }
 }
 
-/// Stop the file projection in the transcript cleanup transaction. Waiting
+/// Stop the file projection in the savepoint of the transcript cleanup. Waiting
 /// edits already count as unsuccessful; only Running edits move out of pending.
 pub(super) fn stop_running_edits(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     revision: u64,
 ) -> Result<bool, StoreError> {
     let running = postcard::to_stdvec(&ToolStatus::Running)?;
@@ -77,6 +77,38 @@ pub(super) fn stop_running_edits(
         "UPDATE file_edits SET status=?3 WHERE status IN (?1,?2)",
         params![running, waiting, postcard::to_stdvec(&ToolStatus::Stopped)?],
     )? > 0)
+}
+
+/// Moves the edits of the owner `old` to `new`, and says whether there were any.
+fn give_files_to(db: &Connection, old: &str, new: &str, revision: u64) -> Result<bool, StoreError> {
+    // Unresolved paths are counted under their owner. Resolved paths share a
+    // pathname key across owners and keep that key.
+    let mut paths = db.prepare(
+        "SELECT path FROM file_totals WHERE source=?1 AND resolved IS NULL AND succeeded>0",
+    )?;
+    for path in paths.query_map([old], |row| row.get::<_, String>(0))? {
+        let path = path?;
+        db.execute(
+            "UPDATE file_paths SET identity=?1 WHERE identity=?2",
+            params![
+                unresolved_file_identity(new, &path),
+                unresolved_file_identity(old, &path),
+            ],
+        )?;
+    }
+    let moved = db.execute(
+        "UPDATE file_edits SET source=?1 WHERE source=?2",
+        params![new, old],
+    )?;
+    db.execute(
+        "UPDATE file_patch_chunks SET source=?1 WHERE source=?2",
+        params![new, old],
+    )?;
+    db.execute(
+        "UPDATE file_totals SET source=?1, revision=?3 WHERE source=?2",
+        params![new, old, revision],
+    )?;
+    Ok(moved > 0)
 }
 
 type FileEditTotals = (String, Vec<u8>, bool, Option<u64>, Option<u64>, bool);
@@ -304,12 +336,14 @@ impl Store {
         }
         Ok(!rows.is_empty())
     }
-    /// Keep the file index and the transcript chunks it refers to in the
-    /// same committed view for readers on another SQLite connection.
+    /// Keep the file index and the transcript chunks it refers to in one
+    /// savepoint, so that no commit, and no reader on another SQLite
+    /// connection, finds one without the other.
     pub(super) fn with_file_index<T>(
         &mut self,
         write: impl FnOnce(&mut Self) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        self.gather()?;
         let before = self.file_metadata();
         self.db.execute_batch("SAVEPOINT file_index")?;
         let result = write(self).and_then(|value| {
@@ -467,43 +501,20 @@ impl Store {
         }
         match event {
             Event::SubagentMerged { from, into } => {
-                let old = format!("c:{from}");
-                let new = format!("c:{into}");
-                // The file index savepoint commits the owner, patch chunks,
-                // and published revision together.
-                let db = &self.db;
-                db.execute_batch("PRAGMA defer_foreign_keys=ON")?;
-                // Unresolved paths are counted under their owner. Resolved
-                // paths share a pathname key across owners and keep that key.
-                {
-                    let mut paths = db.prepare(
-                        "SELECT path FROM file_totals WHERE source=?1 AND resolved IS NULL AND succeeded>0",
-                    )?;
-                    for path in paths.query_map([&old], |row| row.get::<_, String>(0))? {
-                        let path = path?;
-                        db.execute(
-                            "UPDATE file_paths SET identity=?1 WHERE identity=?2",
-                            params![
-                                unresolved_file_identity(&new, &path),
-                                unresolved_file_identity(&old, &path),
-                            ],
-                        )?;
-                    }
-                }
-                let moved = db.execute(
-                    "UPDATE file_edits SET source=?1 WHERE source=?2",
-                    params![new, old],
-                )?;
-                db.execute(
-                    "UPDATE file_patch_chunks SET source=?1 WHERE source=?2",
-                    params![new, old],
-                )?;
-                db.execute(
-                    "UPDATE file_totals SET source=?1, revision=?3 WHERE source=?2",
-                    params![new, old, self.file_revision.saturating_add(1)],
-                )?;
-                if moved > 0 {
-                    self.file_revision = self.file_revision.saturating_add(1);
+                let revision = self.file_revision.saturating_add(1);
+                // Patch chunks follow their edits to the new owner one
+                // statement later. A commit would end this by itself, but the
+                // file index savepoint is part of a longer transaction.
+                self.db.execute_batch("PRAGMA defer_foreign_keys=ON")?;
+                let moved = give_files_to(
+                    &self.db,
+                    &format!("c:{from}"),
+                    &format!("c:{into}"),
+                    revision,
+                );
+                self.db.execute_batch("PRAGMA defer_foreign_keys=OFF")?;
+                if moved? {
+                    self.file_revision = revision;
                 }
             }
             Event::SubagentItemsRemoved { id, ids } => {
@@ -981,53 +992,59 @@ mod tests {
     }
     const DIFF: &str = "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n-old\n+new\n+another\n";
     #[test]
-    fn retained_reader_sees_partial_coverage_between_history_item_commits() {
-        for event in [
-            Event::History {
-                items: history_edits(),
-                has_earlier: false,
-                unfetched: None,
-            },
-            Event::LatestHistory {
-                items: history_edits(),
-                has_earlier: false,
-                unfetched: None,
-            },
-        ] {
-            let mut store = Store::new().unwrap();
-            let reader = store.reader();
-            store
-                .apply(Event::Item(item(
-                    "existing",
-                    "existing.rs",
-                    DIFF,
-                    ToolStatus::Succeeded,
-                    ChangeKind::Updated,
-                )))
-                .unwrap();
-            let before = retained_summary(&reader);
-            assert_eq!(before.total_files, 1);
-            assert!(!before.coverage.has_unloaded_history);
+    fn a_reader_sees_a_page_of_history_whole_unless_it_is_long() {
+        use std::sync::{Arc, Mutex};
+        let edit =
+            |id: &str, diff: &str| item(id, id, diff, ToolStatus::Succeeded, ChangeKind::Updated);
+        let long = format!(
+            "--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+{}\n",
+            "x".repeat(4 * super::super::WAL_LIMIT as usize)
+        );
+        // What a reader sees when the page's second and last edit is written:
+        // the number of files, and whether more are said to be missing.
+        for (first, seen) in [(DIFF, (1, false)), (long.as_str(), (2, true))] {
+            for latest in [false, true] {
+                let mut store = Store::new().unwrap();
+                store.apply(Event::Item(edit("existing.rs", DIFF))).unwrap();
+                let reader = store.reader().unwrap();
+                let during = Arc::new(Mutex::new(Vec::new()));
+                store.after_history_item = Some(Box::new({
+                    let (reader, during) = (reader.clone(), during.clone());
+                    move || {
+                        let files = retained_summary(&reader);
+                        let missing = files.coverage.has_unloaded_history;
+                        during.lock().unwrap().push((files.total_files, missing));
+                    }
+                }));
+                let items = vec![edit("a.rs", first), edit("b.rs", DIFF)];
+                let (has_earlier, unfetched) = (false, None);
+                let page = if latest {
+                    Event::LatestHistory {
+                        items,
+                        has_earlier,
+                        unfetched,
+                    }
+                } else {
+                    Event::History {
+                        items,
+                        has_earlier,
+                        unfetched,
+                    }
+                };
+                store.apply(page).unwrap();
+                assert_eq!(*during.lock().unwrap(), [(1, false), seen]);
 
-            let during = reader.clone();
-            store.after_history_item_commit = Some(Box::new(move || {
-                let partial = retained_summary(&during);
-                assert_eq!(partial.total_files, 2);
-                assert!(partial.coverage.has_unloaded_history);
-            }));
-            store.apply(event).unwrap();
-            assert!(store.after_history_item_commit.is_none());
-
-            let after = retained_summary(&reader);
-            assert_eq!(after.total_files, 3);
-            assert!(!after.coverage.has_unloaded_history);
+                let after = retained_summary(&reader);
+                assert_eq!(after.total_files, 3);
+                assert!(!after.coverage.has_unloaded_history);
+            }
         }
     }
 
     #[test]
     fn failed_history_merge_keeps_coverage_partial_until_retried() {
         let mut store = Store::new().unwrap();
-        let reader = store.reader();
+        let reader = store.reader().unwrap();
         let page = || Event::LatestHistory {
             items: history_edits(),
             has_earlier: false,
@@ -1061,7 +1078,7 @@ mod tests {
     #[test]
     fn reader_keeps_file_revision_and_patch_bytes_in_one_committed_view() {
         let mut store = Store::new().unwrap();
-        let reader = store.reader();
+        let reader = store.reader().unwrap();
         let edit = |diff: &str| {
             item(
                 "edit",
@@ -1099,17 +1116,17 @@ mod tests {
             page
         };
         store.apply(Event::Item(edit(DIFF))).unwrap();
+        store.commit().unwrap();
         let old = read_summary();
         let replacement = "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+replacement λ\n";
 
-        store.db.execute_batch("SAVEPOINT staged_write").unwrap();
         store.apply(Event::Item(edit(replacement))).unwrap();
         assert_eq!(read_summary(), old);
         let old_patch = read_patch(old.files[0].revision);
         assert_eq!(old_patch.revision, old.files[0].revision);
         assert_eq!(old_patch.patches[0].diff, DIFF);
 
-        store.db.execute_batch("RELEASE staged_write").unwrap();
+        store.commit().unwrap();
         let new = read_summary();
         assert!(new.revision > old.revision);
         assert_eq!(new.total_files, 1);
@@ -1125,6 +1142,7 @@ mod tests {
             .unwrap();
         let error = store.apply(Event::Item(edit(DIFF))).unwrap_err();
         assert!(error.contains("injected edit failure"), "{error}");
+        store.commit().unwrap();
         assert_eq!(
             reader.file_query(&summary_query).unwrap_err(),
             "The cached file edit index could not be updated"
@@ -1367,6 +1385,11 @@ mod tests {
                 into: "tool:invocation".into(),
             })
             .unwrap();
+        let deferred: bool = store
+            .db
+            .pragma_query_value(None, "defer_foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert!(!deferred, "later changes are held to their references");
         let result = summary(&mut store);
         assert!(result.revision > previous_revision);
         assert_eq!(result.total_files, 1);

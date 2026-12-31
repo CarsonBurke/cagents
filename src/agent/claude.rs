@@ -217,6 +217,22 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     permission_sandboxes: &[],
     approves_through_questions: false,
     acp: None,
+    chat_title: "Claude chat",
+    family_label: "Claude",
+    search_aliases: &["claude", "anthropic"],
+    login_args: Some(&["auth", "login", "--claudeai"]),
+    device_login_args: None,
+    home_variable: Some("CLAUDE_CONFIG_DIR"),
+    preserved_env_prefixes: &[
+        "ANTHROPIC",
+        "CLAUDE",
+        "AWS_",
+        "GOOGLE_",
+        "GCLOUD",
+        "FOUNDRY",
+        "AZURE",
+    ],
+    ambient_root_env_vars: &["HOME", "CLAUDE_CONFIG_DIR"],
     #[cfg(feature = "host")]
     forwards_to_native_child: false,
 };

@@ -21,9 +21,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-KaTeX's fonts, which it draws math in (assets/fonts/KaTeX_*.ttf)
-
-Copyright (c) 2009-2010, Design Science, Inc. (<www.mathjax.org>)
-Copyright (c) 2014-2018 Khan Academy (<www.khanacademy.org>)
-Licensed under the SIL Open Font License, Version 1.1: https://openfontlicense.org

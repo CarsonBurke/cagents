@@ -166,6 +166,7 @@ fn open(host: &SharedHost, session: &Session, ending: Option<(PathBuf, PathBuf)>
     };
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
     let handle = Handle::start_owned(
+        &host.services().chat_workers(),
         spec,
         Box::new(Idle {
             conversation,

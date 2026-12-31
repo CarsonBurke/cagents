@@ -221,8 +221,8 @@ pub fn message_key(provider: Provider, item_id: &str) -> Option<&str> {
     let (message, index) = match provider {
         Provider::Codex => item_id.rsplit_once("/input/")?,
         Provider::Claude | Provider::Omp => item_id.rsplit_once(':')?,
-        // No native chat decodes their messages yet.
-        Provider::Antigravity | Provider::Muse => return None,
+        // ACP conversations do not use provider-decoder block IDs.
+        _ => return None,
     };
     if message.is_empty()
         || index.is_empty()

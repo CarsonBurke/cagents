@@ -1385,10 +1385,7 @@ mod tests {
                 ),
                 ("accounts card", crate::design::raised(&theme)),
                 ("popup", popup),
-                (
-                    "popup row",
-                    over(popup, crate::design::current_row_fill(&theme, 0.0)),
-                ),
+                ("popup row", over(popup, crate::design::chosen_fill(&theme))),
             ];
 
             for (state, ground) in fills {

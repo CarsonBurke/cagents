@@ -1838,9 +1838,15 @@ fn still_allowed<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element<
         }))
         .into();
         let mut said = vec![
-            design::body(title)
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .into(),
+            // One the person removed may still get in, and one allowed less
+            // asks what to do. The rest waits for the device alone.
+            if left.what == Unsettled::Removal || less.is_some() {
+                design::body(title)
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .into()
+            } else {
+                design::body(title).into()
+            },
             muted(caption),
         ];
         let mut beside: Option<Element<'_, Message>> = None;
@@ -1973,9 +1979,8 @@ fn muted<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Mes
 /// beside "Connection details".
 fn reach(network: &host::Network) -> Element<'static, Message> {
     if unreachable(network) {
-        return design::caption("Unreachable")
-            .class(cosmic::theme::Text::Custom(design::warning_text))
-            .into();
+        // What to do about it is said above.
+        return muted("Unreachable");
     }
     let tailscale = network.hosts().len() > network.lan.len();
     muted(match (tailscale, network.lan.is_empty()) {
@@ -2146,11 +2151,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                 .class(cosmic::theme::Text::Custom(design::warning_text))
                 .into(),
             // Set up by hand, or by something else, and not by the person here.
-            None if known && allowed.is_none() => {
-                design::caption("Not allowed yet, so it can't connect")
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into()
-            }
+            None if known && allowed.is_none() => muted("Not allowed yet, so it can't connect"),
             None if lacks => muted(cannot(allowed.as_ref())),
             None => short_fingerprint(fingerprint.clone()),
         };
@@ -2306,27 +2307,14 @@ fn connect_section(network: &host::Network) -> Element<'_, Message> {
                         if !network.maybe_blocked.contains(address) {
                             return value(address.clone());
                         }
-                        let note = format!("{address} · firewall may block SSH");
-                        // Only a note while another way in works.
-                        if network.may_be_blocked() {
-                            design::caption(note)
-                                .class(cosmic::theme::Text::Custom(design::warning_text))
-                                .into()
-                        } else {
-                            muted(note)
-                        }
+                        muted(format!("{address} · firewall may block SSH"))
                     })
-                    .chain(network.blocked.iter().map(|address| {
-                        let note = format!("{address} · firewall blocks SSH");
-                        // Only a note while another way in works.
-                        if network.hosts().is_empty() {
-                            design::caption(note)
-                                .class(cosmic::theme::Text::Custom(design::warning_text))
-                                .into()
-                        } else {
-                            muted(note)
-                        }
-                    }))
+                    .chain(
+                        network
+                            .blocked
+                            .iter()
+                            .map(|address| muted(format!("{address} · firewall blocks SSH"))),
+                    )
                     .collect(),
             )
         },
@@ -2336,9 +2324,7 @@ fn connect_section(network: &host::Network) -> Element<'_, Message> {
         if network.listening {
             value(format!("{} · port {}", network.user, network.port))
         } else {
-            design::caption(format!("Not running on port {}", network.port))
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .into()
+            muted(format!("Not running on port {}", network.port))
         },
     ));
     if let Some(host_key) = &network.host_key {
@@ -2358,12 +2344,7 @@ fn connect_section(network: &host::Network) -> Element<'_, Message> {
             .into(),
         ));
     } else {
-        rows.push(fact(
-            "Host key",
-            design::caption("Couldn't read")
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .into(),
-        ));
+        rows.push(fact("Host key", muted("Couldn't read")));
     }
     if !matches!(network.tailscale, host::Tailscale::Connected { .. }) && !network.lan.is_empty() {
         rows.push(muted(

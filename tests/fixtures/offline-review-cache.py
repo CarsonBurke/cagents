@@ -14,6 +14,9 @@ Add --pictures, with --live, for a pull request whose description shows
 pictures of the page before and after, from a branch of the project's own
 history, as this repository's pull requests do.
 
+Add --discussed, with --live, for a pull request with comments, a review that
+asks for changes, checks in every state, labels and an issue it closes.
+
 Add --device NAME, with --live, to review it in a window on the fixture
 device NAME instead: the project is devices/NAME/home/project, made if
 missing, and the device's gh and Git load the review there. The forge is the
@@ -443,8 +446,8 @@ def write(path, content):
 
 
 def arguments(given):
-    """(live, website, pictures, device) from the command line, or a usage failure."""
-    usage = f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live [--website | --pictures] [--device NAME]]"
+    """(live, website, pictures, discussed, device) from the command line, or a usage failure."""
+    usage = f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live [--website | --pictures | --discussed] [--device NAME]]"
     device = None
     if "--device" in given:
         at = given.index("--device")
@@ -453,13 +456,143 @@ def arguments(given):
             fail(usage)
         device = given[at + 1]
         given = given[:at] + given[at + 2:]
-    if given not in ([], ["--live"], ["--live", "--website"], ["--live", "--pictures"]) or (device and not given):
+    if given not in ([], ["--live"], *(["--live", extra] for extra in ("--website", "--pictures", "--discussed"))) or (device and not given):
         fail(usage)
-    return bool(given), "--website" in given, "--pictures" in given, device
+    return bool(given), "--website" in given, "--pictures" in given, "--discussed" in given, device
+
+
+def talk_about(pr, config):
+    """Give #57 a conversation, checks in every state, labels, reviewers and
+    an issue it closes."""
+    def at(minute, second=0):
+        return f"2026-11-18T10:{minute:02}:{second:02}Z"
+
+    # Each workflow is a run of its own, so that the failed jobs of one can
+    # run again while another is still under way.
+    runs = {"CI": 570, "Documentation": 571, "macOS": 572}
+
+    def run(name, conclusion, seconds, workflow="CI"):
+        done = conclusion is not None
+        number = len(pr["statusCheckRollup"]) + 1
+        pr["statusCheckRollup"].append({
+            "__typename": "CheckRun", "name": name, "status": "COMPLETED" if done else "IN_PROGRESS",
+            "conclusion": conclusion, "workflowName": workflow, "event": "pull_request",
+            "detailsUrl": f"{REMOTE}/actions/runs/{runs[workflow]}/job/{number}", "startedAt": at(12),
+            "completedAt": at(12 + seconds // 60, seconds % 60) if done else None})
+
+    run("test (ubuntu-latest)", "FAILURE", 318)
+    run("test", None, 0, "macOS")
+    run("lint", "SUCCESS", 48)
+    run("build", "SUCCESS", 185)
+    run("docs", "SKIPPED", 0, "Documentation")
+    logs = config / "fixture-forge-job-logs"
+    logs.mkdir(exist_ok=True)
+    said_by_tests = ["##[group]Run cargo test --locked", "cargo test --locked", "##[endgroup]", "", "running 212 tests"]
+    said_by_tests += [f"test handler::tests::serves_{number:03} ... ok" for number in range(140)]
+    said_by_tests += ["test cache::tests::a_region_shares_its_language ... \x1b[31mFAILED\x1b[m", "",
+                      "---- cache::tests::a_region_shares_its_language stdout ----",
+                      "thread 'cache::tests::a_region_shares_its_language' panicked at src/cache.rs:48:9:",
+                      "assertion `left == right` failed", '  left: "/index:fr-CA"', ' right: "/index:fr"', ""]
+    said_by_tests += [f"test server::tests::answers_{number:03} ... ok" for number in range(71)]
+    said_by_tests += ["", "test result: FAILED. 211 passed; 1 failed; 0 ignored; finished in 4.02s", "",
+                      "##[error]Process completed with exit code 101."]
+    steps = [("Set up job", ["Current runner version: '2.331.0'"], 1, "success"),
+             ("Run tests", said_by_tests, 2, "failure"),
+             ("Complete job", ["Cleaning up orphan processes"], 3, "success")]
+    write(logs / "1.log", "".join(f"2026-11-18T10:17:{second:02}.1234567Z {line}\n"
+                                  for _, said, second, _ in steps for line in said))
+    write(logs / "1.json", json.dumps({"id": 1, "status": "completed", "conclusion": "failure", "steps": [
+        {"number": number, "name": name, "status": "completed", "conclusion": conclusion,
+         "started_at": f"2026-11-18T10:17:{second:02}Z", "completed_at": f"2026-11-18T10:17:{second:02}Z"}
+        for number, (name, _, second, conclusion) in enumerate(steps, 1)]}) + "\n")
+    pr["labels"] = [{"name": "bug", "color": "d73a4a", "description": "Something isn't working"},
+                    {"name": "area: cache", "color": "0e8a16", "description": None}]
+    pr["fixtureAssignees"] = ["octocat"]
+    pr["fixtureRequested"] = ["hubot"]
+    pr["body"] = pr["body"].replace("Fixes #52.", "Fixes #41.")
+    pr["reviewDecision"] = "CHANGES_REQUESTED"
+
+    def said(number, login, minute, body, on=pr["url"]):
+        return {"id": f"IC_fixture{number}", "author": {"login": login}, "body": body, "createdAt": at(minute),
+                "url": f"{on}#issuecomment-{number}"}
+
+    def issue(number, title, login, minute, **more):
+        return {"id": f"I_fixture{number}", "number": number, "url": f"{REMOTE}/issues/{number}", "title": title,
+                "state": "OPEN", "createdAt": at(minute), "updatedAt": at(minute), "author": {"login": login}, **more}
+
+    page = f"{REMOTE}/issues/41"
+    write(config / "fixture-forge-issues.json", json.dumps([
+        issue(41, "French visitors see the English page", "marie-l", 0, labels=pr["labels"],
+              fixtureAssignees=["octocat"],
+              body="Opening the home page with `Accept-Language: fr` shows English when someone English came first.\n\n"
+                   "1. Clear the cache\n2. Open `/` in English\n3. Open `/` in French\n\n"
+                   "The third step should be **Bonjour**.",
+              fixtureComments=[
+                  said(11, "octocat", 1, "The cache key leaves out the locale. #57 adds it.", page),
+                  said(12, "marie-l", 3, "Thanks! It happens for `de` too.", page)],
+              fixtureTimeline=[
+                  {"__typename": "ClosedEvent", "actor": {"login": "hubot"}, "createdAt": at(4), "stateReason": "COMPLETED"},
+                  {"__typename": "ReopenedEvent", "actor": {"login": "marie-l"}, "createdAt": at(5)}]),
+        issue(44, "Say how long an entry is kept", "hubot", 6, labels=pr["labels"][1:]),
+        issue(46, "Cached pages keep a header that names the visitor's own region, even after they choose another "
+                  "language in the settings", "sam-w", 8),
+        issue(38, "Clear the cache from the command line", "octocat", 0, state="CLOSED", stateReason="COMPLETED"),
+        issue(35, "Keep the cache in Redis", "sam-w", 0, state="CLOSED", stateReason="NOT_PLANNED"),
+    ], indent=1) + "\n")
+
+    pr["fixtureComments"] = [
+        said(1, "marie-l", 20, "I can still get the English page when the header is `fr-CA`. Does the key hold "
+                               "the whole tag, or only the language?"),
+        said(2, "octocat", 24, "Only the language, which is what `Accept-Language` is matched on:\n\n"
+                               "```rust\nlet language = tag.split('-').next();\n```\n\n"
+                               "I'll add a test for `fr-CA`."),
+    ]
+    pr["fixtureReviews"] = [{
+        "id": "PRR_fixture1", "author": {"login": "fixture-reviewer"}, "state": "CHANGES_REQUESTED",
+        "commit": {"oid": pr["headRefOid"]}, "submittedAt": at(31), "url": pr["url"] + "#pullrequestreview-1",
+        "body": "Close. The old entries have no locale, so they would be served to everyone until they expire.",
+        "comments": {"totalCount": 1}}]
+
+    def commit(oid, headline, minute):
+        return {"__typename": "PullRequestCommit", "commit": {
+            "oid": oid * 40, "messageHeadline": headline, "committedDate": at(minute),
+            "author": {"name": "Octo Cat", "user": {"login": "octocat"}}}}
+
+    pr["fixtureTimeline"] = [
+        commit("c", "Key the response cache by locale", 2), commit("d", "Say so in the docs", 4),
+        {"__typename": "ReviewRequestedEvent", "actor": {"login": "octocat"}, "createdAt": at(6),
+         "requestedReviewer": {"login": "fixture-reviewer"}},
+        {"__typename": "ReviewRequestedEvent", "actor": {"login": "octocat"}, "createdAt": at(6),
+         "requestedReviewer": {"login": "hubot"}},
+        {"__typename": "HeadRefForcePushedEvent", "actor": {"login": "octocat"}, "createdAt": at(35)},
+    ]
+
+
+def discuss_changes(pr):
+    """Have the discussion of src/cache.rs be of a line, and add a resolved one."""
+    [thread] = pr["fixtureReviewThreads"]
+    line = CACHE_KEYED.splitlines().index(ANCHORED) + 1
+    thread |= {"line": line, "originalLine": line, "diffSide": "RIGHT"}
+    [first] = thread["comments"]["nodes"]
+
+    def said(number, login, minute, body):
+        return first | {"id": f"PRRC_fixture{number}", "author": {"login": login}, "body": body,
+                        "createdAt": f"2026-11-18T10:{minute}:00Z", "url": f"{pr['url']}#discussion_r{number}"}
+
+    def thread_of(comments):
+        return {"nodes": comments, "pageInfo": {"hasNextPage": False, "endCursor": None}}
+
+    thread["comments"] = thread_of([
+        said(57, "fixture-reviewer", 28, "An empty `locale` makes this `:/path`. Should it fall back to the default?"),
+        said(58, "octocat", 33, "It should. I'll do that before this goes in.")])
+    pr["fixtureReviewThreads"].append(thread | {
+        "id": "PRRT_fixture58", "path": "docs/caching.md", "line": 3, "originalLine": 3, "isResolved": True,
+        "comments": thread_of([said(59, "fixture-reviewer", 29, "Say that it is per path too.")])})
+    pr["fixtureReviews"][0]["comments"]["totalCount"] = 2
 
 
 def main():
-    live, website, pictures, device = arguments(sys.argv[1:])
+    live, website, pictures, discussed, device = arguments(sys.argv[1:])
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
@@ -515,6 +648,8 @@ def main():
             pr["title"] = "Show overdue invoices first"
             pr["body"] = PICTURED.format(before=f"{at}/invoices-before.png?raw=true",
                                          after=f"{at}/invoices-after.png?raw=true")
+        if discussed:
+            talk_about(pr, config)
         if not website:
             pr["fixtureReviewThreads"] = [{
                 "id": "PRRT_fixture57",
@@ -535,6 +670,8 @@ def main():
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
                 },
             }]
+        if discussed:
+            discuss_changes(pr)
     else:
         pr = pull_request(oids)
         write_cache(database, oids, entries)

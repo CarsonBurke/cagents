@@ -348,8 +348,8 @@ pub fn candidates(seeds: &[chat::Launch], cancel: &AtomicBool) -> Vec<Candidate>
             Provider::Claude => (root.join("projects"), 2),
             Provider::Codex => (root.join("sessions"), 4),
             Provider::Omp => (root.join("sessions"), 3),
-            // They keep no transcript files this list reads.
-            Provider::Antigravity | Provider::Muse => continue,
+            // ACP agents keep no transcript files this list reads.
+            _ => continue,
         };
         let root = root.canonicalize().unwrap_or(root);
         if !roots.insert((provider, root.clone())) {
@@ -823,7 +823,7 @@ mod tests {
                     json!({"type":"session","id":id,"cwd":root.path()}),
                     json!({"type":"message","message":{"role":"user","content":"Restore me"}}),
                 ],
-                Provider::Antigravity | Provider::Muse => unreachable!("not listed"),
+                _ => unreachable!("not listed"),
             };
             std::fs::write(
                 directory.join(format!("{id}.jsonl")),

@@ -478,7 +478,7 @@ impl Codex {
         }
         let shown = self.mode_shown().map(str::to_owned);
         self.ahead = None;
-        self.given.clear();
+        self.clear_given_at_exit(&mut step);
         if shown != self.permission_mode {
             step.events
                 .push(Event::PermissionMode(self.permission_mode.clone()));

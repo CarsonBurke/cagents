@@ -317,13 +317,14 @@ before it does anything again. Prompts queued behind the run still follow it.
 
 Claude Code, Codex, Oh My Pi and Antigravity leave it to the operating system
 when the disk gets what they write of a conversation, which can take half a
-minute. cagents has that file written out once after each prompt or answer a
-person sends, and once when reattaching to a chat after a restart, so that a
-power cut keeps what the person wrote. Ongoing agent turns, tool calls and
-automated runs are left to the operating system. If an agent or automation
-prompt was lost all the same, the agent is given it again. Oh My Pi,
-Antigravity and Muse don't let cagents check that, so after a power cut their
-agents get it again.
+minute. cagents has that file written out within seconds after each prompt or
+answer a person sends, and when the agent's turn ends or waits for the person,
+so that a power cut keeps what was asked and what was answered. It does so once
+more when it reattaches to a chat after a restart. What an agent does in the
+middle of a turn is left to the operating system, and so is a prompt from an
+agent or automation. If such a prompt was lost, the agent is given it again.
+Oh My Pi, Antigravity and Muse don't let cagents check that, so after a power
+cut their agents get it again.
 
 cagents never prompts an idle or finished agent, or a chat of your own, by
 itself. Only a run that was handed over with `cagents agent` or an automation
@@ -352,8 +353,9 @@ These runs don't go on by themselves:
   and says which. One you started while the automation was paused goes on, also
   when you resume it
 
-After a restart they go on one after another, a few seconds apart, so that a
-computer that has just started doesn't open every conversation at once.
+After a restart they go on one after another, a couple of seconds apart at first
+and then faster, so that a computer that has just started doesn't open every
+conversation at once while a long list still catches up within a minute.
 
 Until the computer restarts, some agents can't go on because cagents can't tell
 whether their provider still runs.

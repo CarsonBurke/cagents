@@ -359,18 +359,20 @@ impl Acp {
                 if !failure.starts_with(SIGN_IN_PREFIX) {
                     return Err("This conversation has no recognized sign-in failure".into());
                 }
-                if chat::sign_in_needs_update(crate::agent::Provider::Antigravity, &failure) {
-                    return Err("Update Antigravity before resuming this conversation".into());
+                if chat::sign_in_needs_update(self.profile.provider, &failure) {
+                    return Err(format!("Update {label} before resuming this conversation"));
                 }
                 if self.login_version().is_none() {
-                    return Err("The running Antigravity version could not be verified".into());
+                    return Err(format!("The running {label} version could not be verified"));
                 }
                 if expected.is_some_and(|identity| {
                     identity.email.is_some()
                         || identity.organization.is_some()
                         || identity.disputed_by.is_some()
                 }) {
-                    return Err("Antigravity does not report which login opened its session".into());
+                    return Err(format!(
+                        "{label} does not report which login opened its session"
+                    ));
                 }
                 // The runtime checks the exact launch account before clearing the failure.
                 Ok(Step::default())
@@ -513,11 +515,7 @@ impl Acp {
 
 impl Adapter for Acp {
     fn provider(&self) -> Option<crate::agent::Provider> {
-        Some(if self.profile.label == muse::PROFILE.label {
-            crate::agent::Provider::Muse
-        } else {
-            crate::agent::Provider::Antigravity
-        })
+        Some(self.profile.provider)
     }
 
     fn project_is_on(&mut self) {
@@ -532,7 +530,7 @@ impl Adapter for Acp {
     }
 
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
-        super::super::ProviderMetadata::Antigravity {
+        super::super::ProviderMetadata::Acp {
             transcript_home: self
                 .antigravity_records
                 .as_ref()

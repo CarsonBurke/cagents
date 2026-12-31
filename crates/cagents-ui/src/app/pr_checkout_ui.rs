@@ -286,7 +286,7 @@ impl Cagents {
                 if self.workspace.focused() != Some(card)
                     || self.pane_content_inputs_blocked(card)
                     || !matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane))
-                        if self.review_summary_shown(card, pane)
+                        if self.review_summary_shown(pane)
                             && pane.review.review_escape().is_none())
                 {
                     return Task::none();
