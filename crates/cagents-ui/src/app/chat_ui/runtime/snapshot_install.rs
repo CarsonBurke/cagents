@@ -901,6 +901,12 @@ impl Runtime {
                 }
             }
         }
+        // Told only now that its agent ended, the chat says why at its end.
+        let why_it_ended =
+            snapshot.exited && self.page_refusal.is_some() && self.page_refusal == snapshot.error;
+        if why_it_ended {
+            self.page_refusal = None;
+        }
         if self.page_refusal.is_some()
             && self.page_refusal != snapshot.error
             && (self.page_refusal == self.snapshot.error
@@ -908,7 +914,7 @@ impl Runtime {
         {
             self.page_refusal = None;
         }
-        if snapshot.error != self.snapshot.error
+        if (snapshot.error != self.snapshot.error || why_it_ended)
             && let Some(error) = &snapshot.error
             && self.page_refusal.as_ref() != Some(error)
         {

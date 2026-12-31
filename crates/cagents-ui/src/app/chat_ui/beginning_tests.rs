@@ -254,6 +254,41 @@ fn earlier_messages_the_provider_refuses_are_missed_where_they_would_stand() {
     assert!(says(&lines, "overloaded"), "{lines:?}");
 }
 
+/// An agent that ends while earlier messages load ends the wait for them with
+/// the reason it ended, which belongs at the chat's end.
+#[test]
+fn an_agent_that_ends_while_earlier_messages_load_says_why_at_the_end() {
+    let ended = format!("{}exit status: 3", chat::failure::PROVIDER_EXITED);
+    // What a fatal error says can also be told before the agent has ended.
+    for (error, exits_later) in [(ended.as_str(), false), ("the session broke", true)] {
+        let (mut app, target, handle) =
+            test_support::mounted_chat(&[asked("second", "And here"), answered("two", "Done.")]);
+        let card = target.card;
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = true
+        });
+        drop(app.handle_chat_ui(Action::Command(target, Command::LoadEarlier)));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.history_loading = true
+        });
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.history_loading = false;
+            snapshot.error = Some(error.into());
+        });
+        if exits_later {
+            publish(&mut app, target, &handle, |snapshot| snapshot.exited = true);
+        }
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.provider_error(), Some(error));
+        assert!(
+            runtime.failures.iter().any(|note| note.text == error),
+            "{error}: {:?}",
+            runtime.failures.len()
+        );
+    }
+}
+
 /// Reported before the request was answered, it has already been put at the
 /// end, which is no longer where it is said.
 #[test]

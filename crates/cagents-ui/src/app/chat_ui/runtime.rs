@@ -4202,6 +4202,7 @@ impl Runtime {
     /// reached the daemon, so the same one is sent again rather than awaited.
     pub(super) fn forget_history_requests(&mut self) {
         self.page_request = None;
+        self.page_refusal = None;
         self.history_space.connection_ended();
         self.earlier_asked = None;
         self.later_asked = None;

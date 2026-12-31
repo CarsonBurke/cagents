@@ -80,6 +80,12 @@ pub(super) struct AskedOver {
     first: Option<String>,
 }
 
+/// Whether `error` may be why the agent ended. That it did can be published
+/// after the error itself.
+pub(super) fn ends_agent(snapshot: &Snapshot, error: &str) -> bool {
+    snapshot.exited || failure::says_agent_ended(error)
+}
+
 fn first_item(snapshot: &Snapshot) -> Option<String> {
     snapshot.items.first().map(|item| item.id.clone())
 }
@@ -463,12 +469,14 @@ impl Runtime {
     /// Why the provider sent no earlier messages, where `snapshot` ends the
     /// wait for them. Codex and Oh My Pi take the request, and refuse it only
     /// later, as an error of the chat: one that is new, or the same again,
-    /// with nothing loaded.
+    /// with nothing loaded. An agent that ended meanwhile says why at the
+    /// chat's end.
     pub(super) fn refusal_in(&self, snapshot: &Snapshot) -> Option<String> {
         let error = snapshot.error.as_ref()?;
         let earlier = snapshot.has_earlier || snapshot.history.unfetched.unwrap_or(0) > 0;
         let asked = &self.page_asked_over;
         (earlier
+            && !ends_agent(snapshot, error)
             && asked.first.is_some()
             && asked.first == first_item(snapshot)
             && (asked.error.as_ref() != Some(error) || self.page_refusal.as_ref() == Some(error)))
@@ -486,7 +494,7 @@ impl Runtime {
     /// Takes `error`, which stands in place of the earlier messages, from the
     /// chat's end, also where the chat has still to report it.
     pub(super) fn said_above(&mut self, error: String) {
-        if self.page_refusal.as_ref() == Some(&error) {
+        if self.page_refusal.as_ref() == Some(&error) || ends_agent(&self.snapshot, &error) {
             return;
         }
         if self.snapshot.error.as_ref() == Some(&error)
