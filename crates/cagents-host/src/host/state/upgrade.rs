@@ -318,6 +318,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
         state
             .validate_upgrade_capability(&capability, Instant::now())
             .map_err(upgrade_error)?;
+        confirm_ended_providers(&state).map_err(upgrade_error)?;
         // A receipt is retained so a window that has not saved its replacement
         // can still replay it, which is worth refusing an upgrade for while the
         // window can still act. Nothing ever released a receipt whose window
@@ -623,6 +624,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
     state
         .validate_upgrade_capability(&capability, Instant::now())
         .map_err(upgrade_error)?;
+    confirm_ended_providers(&state).map_err(upgrade_error)?;
     let continuing = if require_continuity {
         checkpoint
             .carried
@@ -826,6 +828,16 @@ pub(super) fn upgrade_recipe(
         });
     }
     crate::upgrade::checkpoint_recipe(source, relaunches).map(Some)
+}
+
+/// Refuses an update after a chat's worker failed to prove that its provider
+/// stopped. Handing over would fail on it, but only once this daemon can no
+/// longer go on, with its terminals ending for it.
+pub(super) fn confirm_ended_providers(state: &HostState) -> Result<(), String> {
+    state.services.chat_workers().confirmed().map_err(|error| {
+        tracing::warn!(%error, "an update cannot hand over this daemon's chats");
+        "A chat's agent could not be confirmed stopped, so no update can hand its conversation over. Nothing was changed. The update can install once the background service has stopped, which ends its running terminals".into()
+    })
 }
 
 /// Refuses `store` holding a checkpoint an earlier update left unresolved,

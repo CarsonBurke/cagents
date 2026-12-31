@@ -202,7 +202,10 @@ impl LocalHandle {
         }
         // Admit cleanup before a holder or a child can be spawned. A helper
         // with its own retained observer owns its worker until process exit.
-        let ready = workers.map(LocalWorkers::reserve).transpose()?;
+        let reads_only = matches!(spec.transport, TransportSpec::History);
+        let ready = workers
+            .map(|workers| workers.reserve(reads_only))
+            .transpose()?;
         let mut owned_socket = None;
         if let TransportSpec::OwnedUnixWebSocket { socket } = &spec.transport {
             use std::os::unix::fs::DirBuilderExt;
@@ -456,7 +459,7 @@ impl LocalHandle {
             #[cfg(any(test, feature = "test-support"))]
             idle_frame_buffer_capacity: idle_frame_buffer_capacity.clone(),
         });
-        let body = ready.clone();
+        let ending = ready.clone().map(joins::Body);
         let inner = Arc::new(Inner {
             actor: Some(actor),
             ready,
@@ -473,7 +476,7 @@ impl LocalHandle {
             .name("cagents-chat".into())
             .spawn(move || {
                 // First local, so this also signals after the actor unwinds.
-                let _body = body;
+                let body = ending;
                 let _owned_socket = owned_socket;
                 let mut actor = Actor {
                     mode_refused,
@@ -1004,6 +1007,13 @@ impl LocalHandle {
                 *unanswered_mode.lock().unwrap_or_else(|p| p.into_inner()) =
                     actor.adapter.unanswered_permission_mode();
                 completed.store(native_closed && direct_closed, Ordering::Release);
+                // A holder that remains can still prove its provider's end.
+                if native_closed
+                    && !direct_closed
+                    && let Some(body) = &body
+                {
+                    body.unconfirmed();
+                }
                 if native_closed && direct_closed {
                     // Completion can leave a detached daemon with no other
                     // event. Publish once after the ownership flag, even when
@@ -3055,15 +3065,17 @@ impl LocalHandle {
             return Err("This native provider has no verified durable owner".into());
         }
         if self.0.completed.load(Ordering::Acquire)
-            && self
+            && (self
                 .0
                 .state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .provider_parked
+                || self.0.release_native.load(Ordering::Acquire))
         {
-            // A timed park settled the provider, but the worker can still be
-            // publishing that fact. Join it before handing the chat over.
+            // A timed park or an explicit close settled the provider, but the
+            // worker can still be publishing that fact. Join it before handing
+            // the chat over.
             return self.close_inner(true);
         }
         if self.0.release_native.load(Ordering::Acquire) {
@@ -3153,10 +3165,16 @@ impl LocalHandle {
             .take()
             .is_some_and(|worker| worker.join().is_err())
         {
-            worker.panicked = true;
-            self.0.provider_stopped.store(false, Ordering::Release);
-            self.0.completed.store(false, Ordering::Release);
-            *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(PANICKED.into());
+            if self.0.history_only {
+                // It had no provider to be unsure of, and it has ended. Its
+                // body reported the panic.
+                self.0.completed.store(true, Ordering::Release);
+            } else {
+                worker.panicked = true;
+                self.0.provider_stopped.store(false, Ordering::Release);
+                self.0.completed.store(false, Ordering::Release);
+                *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(PANICKED.into());
+            }
         }
         // A final callback can panic even after the worker put back a holder
         // for Close. Still close that exact holder, but a receipt can never

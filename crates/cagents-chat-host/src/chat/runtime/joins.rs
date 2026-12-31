@@ -21,6 +21,8 @@ use std::{
 const CAPACITY: usize =
     crate::native_chat_capacity::MAX_LIMIT as usize + crate::terminal_ipc::MAX_CHAT_CAPACITY_ROWS;
 
+const UNCONFIRMED: &str = "A local chat worker ended without confirming provider cleanup";
+
 /// All local workers of one daemon, including any no longer in its inventory.
 #[derive(Clone, Default)]
 pub struct LocalWorkers(Arc<Group>);
@@ -38,6 +40,8 @@ struct State {
     reserved: usize,
     pending: usize,
     sealed: bool,
+    /// A worker that had a provider failed, so that provider may still run.
+    /// Nothing here can prove otherwise later.
     unconfirmed: bool,
 }
 
@@ -46,7 +50,9 @@ impl LocalWorkers {
         self.0.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub(super) fn reserve(&self) -> Result<Arc<Ready>, String> {
+    /// A place for one worker. One that `reads_only` has no provider to leave
+    /// running, so however it ends, it is done.
+    pub(super) fn reserve(&self, reads_only: bool) -> Result<Arc<Ready>, String> {
         let mut state = self.state();
         if state.sealed {
             return Err("The daemon is shutting down. No new chat can start.".into());
@@ -76,6 +82,7 @@ impl LocalWorkers {
         Ok(Arc::new(Ready {
             permit: Some(Permit {
                 workers: self.clone(),
+                reads_only,
                 joined: AtomicBool::new(false),
             }),
             actor: OnceLock::new(),
@@ -90,6 +97,23 @@ impl LocalWorkers {
 
     pub fn pending(&self) -> usize {
         self.state().pending
+    }
+
+    /// Fails once a provider's worker ended without proof that the provider
+    /// did. Only another daemon starts without that doubt, so an update asks
+    /// while it can still be refused.
+    pub fn confirmed(&self) -> Result<(), String> {
+        if self.state().unconfirmed {
+            Err(UNCONFIRMED.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A worker that never settles while this is held.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_unsettled(&self) -> Box<dyn std::any::Any> {
+        Box::new(self.reserve(true).unwrap())
     }
 
     /// An elapsed deadline never takes custody from the original join.
@@ -112,10 +136,27 @@ impl LocalWorkers {
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
-        if state.unconfirmed {
-            return Err("A local chat worker ended without confirming provider cleanup".into());
+        drop(state);
+        self.confirmed()
+    }
+}
+
+/// Held by the worker's body, whose end it shares in.
+pub(super) struct Body(pub(super) Arc<Ready>);
+
+impl Body {
+    /// Said by the worker itself, so that an update knows it even while
+    /// somebody holds the chat and nobody has joined its worker.
+    pub(super) fn unconfirmed(&self) {
+        self.0.permit.as_ref().unwrap().failed();
+    }
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.unconfirmed();
         }
-        Ok(())
     }
 }
 
@@ -163,15 +204,26 @@ impl Drop for Ready {
 
 struct Permit {
     workers: LocalWorkers,
+    reads_only: bool,
     joined: AtomicBool,
 }
 
 impl Permit {
-    fn settled(&self, confirmed: bool) {
-        let mut state = self.workers.state();
-        if !confirmed {
-            state.unconfirmed = true;
+    /// The worker ended without saying that all of it did.
+    fn failed(&self) {
+        if self.reads_only {
+            tracing::error!("A reader of a saved chat failed");
+        } else {
+            tracing::error!("A chat worker did not confirm provider cleanup");
+            self.workers.state().unconfirmed = true;
         }
+    }
+
+    fn settled(&self, confirmed: bool) {
+        if !confirmed {
+            self.failed();
+        }
+        let mut state = self.workers.state();
         if !self.joined.swap(true, Ordering::AcqRel) {
             state.pending -= 1;
             self.workers.0.changed.notify_all();
@@ -215,7 +267,6 @@ impl Job {
         }));
         if !matches!(finished, Ok(true)) {
             permit.settled(false);
-            tracing::error!("A dropped chat worker did not confirm provider cleanup");
         }
     }
 }
@@ -229,12 +280,12 @@ mod tests {
         let workers = LocalWorkers::default();
         // Model the other residents without creating thousands of chats.
         workers.state().reserved = CAPACITY - 1;
-        let reservation = workers.reserve().unwrap();
-        assert!(workers.reserve().is_err());
+        let reservation = workers.reserve(false).unwrap();
+        assert!(workers.reserve(false).is_err());
         assert_eq!(workers.pending(), 1);
         drop(reservation);
         workers.wait_until(Instant::now()).unwrap();
-        let retry = workers.reserve().unwrap();
+        let retry = workers.reserve(false).unwrap();
         assert_eq!(workers.state().reserved, CAPACITY);
         drop(retry);
         assert_eq!(workers.state().reserved, CAPACITY - 1);

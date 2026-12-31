@@ -300,6 +300,12 @@ pub(in crate::host) fn inspect_fenced(
             ));
         }
     }
+    if let Err(reason) =
+        super::confirm_ended_providers(&host.lock().unwrap_or_else(|p| p.into_inner()))
+    {
+        tracing::debug!(%reason, "only a service stop can install an update");
+        blockers.push(crate::update::impact::PROVIDER_UNCONFIRMED.into());
+    }
     // A preserving update needs this as well; a service stop does not.
     if let Err(reason) = super::preservation_directory_refusal() {
         tracing::debug!(%reason, "only a service stop can install an update");
