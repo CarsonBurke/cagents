@@ -95,7 +95,7 @@ impl Runtime {
             });
             if in_view {
                 // A group shown anew among those of a kept fold, as one whose
-                // first step was in the pinned plan, joins them. One above
+                // first step was in the plan shown, joins them. One above
                 // the fold's line was only now loaded, and has no state to
                 // keep.
                 let mut around: Option<turn::Fold> = None;

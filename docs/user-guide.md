@@ -504,6 +504,10 @@ floats over the side. The sidebar's edge works the same way.
   terminal or an editor the section opens by default, and folding it there folds
   it in that pane until cagents restarts. A folder that is not a Git worktree
   lists its files without tabs, and a window of another computer has no search.
+- **Plan** leads a chat's inspector while its agent works to a plan: the step in
+  hand, what is left, and one line that shows the finished steps. While the
+  inspector is closed, a line under the inspector button fills as steps finish,
+  and its tooltip names the step in hand.
 - **Work** lists what the focused chat worked on (see
   [A chat's work](#a-chats-work)). It appears once there is
   something to list.

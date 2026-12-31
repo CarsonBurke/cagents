@@ -75,6 +75,9 @@ pub struct IconButton<'a, Message> {
     /// Shared opacity handle for hover-revealed corner controls so their
     /// symbolic SVG glyphs fade smoothly on the GPU.
     fade: Option<super::Fade>,
+    /// How far along what the control leads to is, from 0 to 1, drawn
+    /// beneath the glyph.
+    progress: Option<f32>,
     on_press: Option<Message>,
     id: Option<widget::Id>,
 }
@@ -120,6 +123,7 @@ fn control<'a, Message>(glyph: Glyph, label: TipBody<'a>) -> IconButton<'a, Mess
         soft: false,
         tip_above: false,
         fade: None,
+        progress: None,
         on_press: None,
         id: None,
     }
@@ -242,6 +246,15 @@ impl<'a, Message> IconButton<'a, Message> {
         self
     }
 
+    /// Draws a short muted line beneath the glyph, filled as far as
+    /// `progress`, from 0 to 1, goes: for a control that leads to work under
+    /// way, whose tooltip says what that is. The control's size, its glyph's
+    /// place and its state stay as they are while the line comes and goes.
+    pub fn progress(mut self, progress: Option<f32>) -> Self {
+        self.progress = progress;
+        self
+    }
+
     /// Shows the chord bound to `action` beside the tooltip's title, read
     /// from the user's bindings, so the tooltip follows a rebind and says
     /// nothing for an action left unbound.
@@ -278,6 +291,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             soft,
             tip_above,
             fade,
+            progress,
             on_press,
             id,
         } = control;
@@ -303,9 +317,14 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             ),
         };
         let name = name.unwrap_or_else(|| Cow::Owned(label.title().to_owned()));
-        let content = widget::container(glyph)
+        let content: Element<'a, Message> = widget::container(glyph)
             .class(design::transparent())
-            .center(Length::Fill);
+            .center(Length::Fill)
+            .into();
+        let content = match progress {
+            Some(progress) => iced::widget::stack([content, progress_line(progress)]).into(),
+            None => content,
+        };
         let mut button = widget::button::custom(content)
             .name(name.clone())
             .selected(selected)
@@ -354,6 +373,44 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             }
         })
     }
+}
+
+/// How long and how thick the line under a control's glyph is, and how far
+/// above the control's edge.
+const PROGRESS_LENGTH: f32 = 14.0;
+const PROGRESS_THICKNESS: f32 = 2.0;
+const PROGRESS_INSET: f32 = 3.0;
+
+/// The line [`IconButton::progress`] draws at the foot of its control.
+fn progress_line<'a, Message: 'a>(progress: f32) -> Element<'a, Message> {
+    let line = |length: f32, color: fn(&cosmic::Theme) -> iced::Color| {
+        widget::container(widget::Space::new())
+            .width(length)
+            .height(PROGRESS_THICKNESS)
+            .class(cosmic::theme::Container::custom(move |theme| {
+                widget::container::Style {
+                    background: Some(iced::Background::Color(color(theme))),
+                    border: iced::Border {
+                        radius: (PROGRESS_THICKNESS / 2.0).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }))
+    };
+    let track = line(PROGRESS_LENGTH, |theme| {
+        design::faint_color(theme).scale_alpha(0.4)
+    });
+    let filled = line(
+        PROGRESS_LENGTH * progress.clamp(0.0, 1.0),
+        design::muted_icon_color,
+    );
+    widget::container(iced::widget::stack![track, filled])
+        .center_x(Length::Fill)
+        .align_y(iced::Alignment::End)
+        .height(Length::Fill)
+        .padding(iced::Padding::ZERO.bottom(PROGRESS_INSET))
+        .into()
 }
 
 /// Whether `name` is `title` said in full: every word of the title in its

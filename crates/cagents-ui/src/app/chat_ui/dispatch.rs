@@ -3820,9 +3820,9 @@ impl Cagents {
                     runtime.toggle_fold(&key);
                 }
             }
-            Action::TogglePlan(target) => {
+            Action::PlanFinished(target, shown) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.plan_collapsed = !runtime.plan_collapsed;
+                    runtime.plan_finished_shown = shown;
                 }
             }
             Action::ToggleFailure(target, key) => {
