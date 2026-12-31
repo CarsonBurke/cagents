@@ -7028,37 +7028,54 @@ impl Registry {
         ended_turn: Option<EndedTurn>,
     ) -> Result<(bool, bool), ExecutionError> {
         let stopping = self.stopping;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let run = read_agent_run(&tx, id)?;
-        let agent = read_agent(&tx, run.agent)?;
-        if run.id != id || agent.id != run.agent {
-            return Err(ExecutionError::Reject(
-                "Stored agent execution IDs disagree".into(),
-            ));
-        }
-        if agent.closed
-            || !matches!(&agent.session, Some(HostedSession::Chat(bound))
-                if crate::agent_execution::same_chat_process(bound, source))
-        {
-            return Ok((false, false));
-        }
-        let mut recorded = false;
-        if !run.state.is_terminal() && !waits_to_go_on(&tx, id)? {
-            if let Err(reason) = validate_run_update(&run, update) {
-                tracing::warn!(%id, reason, "provider observation does not match the run");
-            } else {
-                let settler = Settler::Provider { stopping };
-                apply_run_update(&tx, run, update.clone(), now_ms, settler, ended_turn)?;
-                recorded = true;
+        // Toggling a live run between Running and Waiting while a provider
+        // pauses for user input changes only same-boot status: on power loss
+        // the provider process is dead regardless. Started, Finished, and
+        // provider_ended transitions stay under WAL PRAGMA synchronous=FULL.
+        let normal_sync = !provider_ended && matches!(update, Update::Waiting | Update::Resumed);
+        let run_in_tx = |db: &mut Connection| -> Result<(bool, bool), ExecutionError> {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let run = read_agent_run(&tx, id)?;
+            let agent = read_agent(&tx, run.agent)?;
+            if run.id != id || agent.id != run.agent {
+                return Err(ExecutionError::Reject(
+                    "Stored agent execution IDs disagree".into(),
+                ));
             }
+            if agent.closed
+                || !matches!(&agent.session, Some(HostedSession::Chat(bound))
+                    if crate::agent_execution::same_chat_process(bound, source))
+            {
+                return Ok((false, false));
+            }
+            let mut recorded = false;
+            if !run.state.is_terminal() && !waits_to_go_on(&tx, id)? {
+                if let Err(reason) = validate_run_update(&run, update) {
+                    tracing::warn!(%id, reason, "provider observation does not match the run");
+                } else {
+                    let settler = Settler::Provider { stopping };
+                    apply_run_update(&tx, run, update.clone(), now_ms, settler, ended_turn)?;
+                    recorded = true;
+                }
+            }
+            let freed_slot = provider_ended && note_interrupted_process_gone_sql(&tx, agent.id)?;
+            if recorded || freed_slot {
+                tx.commit()?;
+            }
+            Ok((recorded, freed_slot))
+        };
+        if normal_sync {
+            let mut db = super::PragmaOverride::set(&mut self.db, "synchronous", "NORMAL")?;
+            let result = run_in_tx(&mut db);
+            let restored = db.restore();
+            match (result, restored) {
+                (Ok(outcome), Ok(())) => Ok(outcome),
+                (Err(error), _) => Err(error),
+                (Ok(_), Err(error)) => Err(error.into()),
+            }
+        } else {
+            run_in_tx(&mut self.db)
         }
-        let freed_slot = provider_ended && note_interrupted_process_gone_sql(&tx, agent.id)?;
-        if recorded || freed_slot {
-            tx.commit()?;
-        }
-        Ok((recorded, freed_slot))
     }
 
     /// Marks any unacknowledged interruption of the open agent bound to

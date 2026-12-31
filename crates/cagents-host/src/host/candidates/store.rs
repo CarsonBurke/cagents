@@ -20,6 +20,7 @@ use crate::{
 };
 
 use super::{Reviewer, git::Observation};
+use crate::host::model::PragmaOverride;
 
 const SCHEMA_VERSION: u32 = 1;
 const OPEN: &str = "json_extract(record, '$.state') = 'Open'";
@@ -566,38 +567,54 @@ impl Store {
         previous: Option<&(String, String)>,
         observed: Observation,
     ) -> Result<bool> {
-        let tx = write_tx(&mut self.0)?;
-        if branch_tips(&tx, id)?.as_ref() != previous {
-            return Ok(false);
+        // When no timeline commit events are being recorded, this write only
+        // refreshes cached branch tips and/or diff stats, both of which are
+        // reconstructible from Git. Commits stay under WAL synchronous=FULL.
+        let normal_sync = observed.commits.is_empty();
+        let revision = &mut self.1;
+        let run = |db: &mut Connection| {
+            let tx = write_tx(db)?;
+            if branch_tips(&tx, id)?.as_ref() != previous {
+                return Ok(false);
+            }
+            let mut candidate = candidate(&tx, id)?;
+            touch(&mut candidate);
+            let mut changed = false;
+            for oid in observed.commits {
+                let kind = EventKind::Commit { oid: oid.clone() };
+                changed |= event(&tx, &candidate, &kind, Some(&oid), None)?.is_some();
+            }
+            if changed {
+                save(&tx, &candidate)?;
+            }
+            let tips = (observed.head, observed.base);
+            if previous != Some(&tips) {
+                changed = true;
+                tx.execute(
+                    "UPDATE candidates SET head=?2, base=?3 WHERE id=?1",
+                    params![id.to_string(), tips.0, tips.1],
+                )
+                .map_err(database)?;
+            }
+            // Active comparisons are retried at the next observation if Git
+            // timed out or an object was temporarily unavailable.
+            if let Some(stat) = observed.diff_stat {
+                changed |= write_diff_stat(&tx, id, Some(&tips), Some(stat))?;
+            }
+            if changed {
+                commit_change(tx, revision)?;
+            }
+            Ok(changed)
+        };
+        if normal_sync {
+            let mut db =
+                PragmaOverride::set(&mut self.0, "synchronous", "NORMAL").map_err(database)?;
+            let result = run(&mut db);
+            let restored = db.restore().map_err(database);
+            result.and_then(|changed| restored.map(|()| changed))
+        } else {
+            run(&mut self.0)
         }
-        let mut candidate = candidate(&tx, id)?;
-        touch(&mut candidate);
-        let mut changed = false;
-        for oid in observed.commits {
-            let kind = EventKind::Commit { oid: oid.clone() };
-            changed |= event(&tx, &candidate, &kind, Some(&oid), None)?.is_some();
-        }
-        if changed {
-            save(&tx, &candidate)?;
-        }
-        let tips = (observed.head, observed.base);
-        if previous != Some(&tips) {
-            changed = true;
-            tx.execute(
-                "UPDATE candidates SET head=?2, base=?3 WHERE id=?1",
-                params![id.to_string(), tips.0, tips.1],
-            )
-            .map_err(database)?;
-        }
-        // Active comparisons are retried at the next observation if Git
-        // timed out or an object was temporarily unavailable.
-        if let Some(stat) = observed.diff_stat {
-            changed |= write_diff_stat(&tx, id, Some(&tips), Some(stat))?;
-        }
-        if changed {
-            commit_change(tx, &mut self.1)?;
-        }
-        Ok(changed)
     }
 
     pub(super) fn cache_diff_stat(
@@ -606,15 +623,21 @@ impl Store {
         tips: Option<&(String, String)>,
         stat: Option<DiffStat>,
     ) -> Result<bool> {
-        let tx = write_tx(&mut self.0)?;
-        if branch_tips(&tx, id)?.as_ref() != tips {
-            return Ok(false);
-        }
-        let changed = write_diff_stat(&tx, id, tips, stat)?;
-        if changed {
-            commit_change(tx, &mut self.1)?;
-        }
-        Ok(changed)
+        let mut db = PragmaOverride::set(&mut self.0, "synchronous", "NORMAL").map_err(database)?;
+        let revision = &mut self.1;
+        let result = (|| {
+            let tx = write_tx(&mut db)?;
+            if branch_tips(&tx, id)?.as_ref() != tips {
+                return Ok(false);
+            }
+            let changed = write_diff_stat(&tx, id, tips, stat)?;
+            if changed {
+                commit_change(tx, revision)?;
+            }
+            Ok(changed)
+        })();
+        let restored = db.restore().map_err(database);
+        result.and_then(|changed| restored.map(|()| changed))
     }
 
     pub(super) fn by_channel(&self, channel: ChannelId) -> Result<Option<Candidate>> {
@@ -1182,5 +1205,163 @@ mod tests {
             assert_eq!(edited.title, "from store");
             assert_eq!(edited.description, "from other");
         });
+    }
+
+    #[test]
+    fn reconstructible_candidate_caches_use_normal_sync_and_restore_full() {
+        let temp = tempfile::Builder::new()
+            .prefix("cagents-candidate-sync-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let path = temp.path().join("candidates.sqlite3");
+        let mut store = Store::open(&path).unwrap();
+        let id = Uuid::new_v4();
+
+        let sync_level = |store: &Store| -> i64 {
+            store
+                .connection()
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap()
+        };
+
+        // Durable creation stays FULL.
+        let before = crate::host::model::normal_sync_overrides();
+        store.create(sample_candidate(id), "initial").unwrap();
+        assert_eq!(crate::host::model::normal_sync_overrides(), before);
+        assert_eq!(sync_level(&store), 2);
+
+        // Tip-only observation (no timeline commits) uses NORMAL and restores FULL.
+        let before = crate::host::model::normal_sync_overrides();
+        let changed = store
+            .observe(
+                id,
+                None,
+                Observation {
+                    head: "head-1".into(),
+                    base: "base-1".into(),
+                    commits: Vec::new(),
+                    diff_stat: Some(DiffStat {
+                        files: 2,
+                        additions: 10,
+                        deletions: 3,
+                    }),
+                },
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(crate::host::model::normal_sync_overrides(), before + 1);
+        assert_eq!(sync_level(&store), 2);
+
+        // Diff-stat caching uses NORMAL and restores FULL.
+        let tips = ("head-1".to_owned(), "base-1".to_owned());
+        let before = crate::host::model::normal_sync_overrides();
+        let changed = store
+            .cache_diff_stat(
+                id,
+                Some(&tips),
+                Some(DiffStat {
+                    files: 3,
+                    additions: 12,
+                    deletions: 4,
+                }),
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(crate::host::model::normal_sync_overrides(), before + 1);
+        assert_eq!(sync_level(&store), 2);
+
+        // Observation recording a timeline commit stays strictly FULL.
+        let before = crate::host::model::normal_sync_overrides();
+        let changed = store
+            .observe(
+                id,
+                Some(&tips),
+                Observation {
+                    head: "head-2".into(),
+                    base: "base-1".into(),
+                    commits: vec!["commit-2".into()],
+                    diff_stat: None,
+                },
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(crate::host::model::normal_sync_overrides(), before);
+        assert_eq!(sync_level(&store), 2);
+
+        // Durable edits stay strictly FULL.
+        let before = crate::host::model::normal_sync_overrides();
+        store
+            .edit(id, |candidate| {
+                candidate.title = "updated".into();
+                Ok(vec![EventKind::Edited])
+            })
+            .unwrap();
+        assert_eq!(crate::host::model::normal_sync_overrides(), before);
+        assert_eq!(sync_level(&store), 2);
+    }
+
+    #[test]
+    #[ignore = "measurement benchmark for #12118 candidate WAL NORMAL vs FULL commits"]
+    fn measure_candidate_cache_diff_stat_full_vs_normal() {
+        let temp = tempfile::Builder::new()
+            .prefix("cagents-measure-candidates-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let path = temp.path().join("candidates.sqlite3");
+        let mut store = Store::open(&path).unwrap();
+        let id = Uuid::new_v4();
+        store.create(sample_candidate(id), "initial").unwrap();
+        let tips = ("head-1".to_owned(), "base-1".to_owned());
+        store
+            .observe(
+                id,
+                None,
+                Observation {
+                    head: tips.0.clone(),
+                    base: tips.1.clone(),
+                    commits: Vec::new(),
+                    diff_stat: None,
+                },
+            )
+            .unwrap();
+
+        let full_start = std::time::Instant::now();
+        for i in 0..40u64 {
+            let tx = write_tx(&mut store.0).unwrap();
+            write_diff_stat(
+                &tx,
+                id,
+                Some(&tips),
+                Some(DiffStat {
+                    files: i + 1,
+                    additions: i,
+                    deletions: 0,
+                }),
+            )
+            .unwrap();
+            commit_change(tx, &mut store.1).unwrap();
+        }
+        let full_ms = full_start.elapsed().as_secs_f64() * 1000.0;
+
+        let normal_start = std::time::Instant::now();
+        for i in 40..80u64 {
+            store
+                .cache_diff_stat(
+                    id,
+                    Some(&tips),
+                    Some(DiffStat {
+                        files: i + 1,
+                        additions: i,
+                        deletions: 0,
+                    }),
+                )
+                .unwrap();
+        }
+        let normal_ms = normal_start.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "candidates cache_diff_stat x40 (WAL on /var/tmp): FULL={full_ms:.1}ms | NORMAL={normal_ms:.1}ms ({:.1}x)",
+            full_ms / normal_ms
+        );
     }
 }
