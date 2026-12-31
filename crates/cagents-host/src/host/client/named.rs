@@ -37,7 +37,7 @@ use crate::terminal_ipc::named::{
 
 mod accounts;
 mod agents;
-mod automations;
+pub(super) mod automations;
 mod candidates;
 mod chats;
 mod device;

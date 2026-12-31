@@ -177,6 +177,7 @@ pub(super) fn with_visibility(
     })?;
     crate::host::automations::service::keep_what_older_peers_lack(host, &mut operation);
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
+    let response = changes_known_to(Capabilities::empty(), response)?;
     if carries_event_definition(&response) {
         return Err(needs_newer_peer());
     }
@@ -228,7 +229,7 @@ fn needs_newer_for_change() -> ProtocolError {
 
 /// Refuses an approval of a change of a saved bot by a peer that takes every
 /// request to be for a new one.
-fn refuse_unknown_change(
+pub(in crate::host::client) fn refuse_unknown_change(
     host: &SharedHost,
     operation: &crate::automations::Request,
     negotiated: Capabilities,
@@ -257,7 +258,7 @@ fn refuse_unknown_change(
 
 /// `response` as a peer reads it that may not know that an agent can ask to
 /// change a saved bot: a list without those requests, and none alone.
-fn changes_known_to(
+pub(in crate::host::client) fn changes_known_to(
     negotiated: Capabilities,
     mut response: Response,
 ) -> Result<Response, ProtocolError> {

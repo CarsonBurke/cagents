@@ -305,10 +305,11 @@ fn account(bot: &Definition, names: &Names<'_>) -> String {
 }
 
 fn folder(bot: &Definition, names: &Names<'_>) -> String {
+    let path = (names.path)(&bot.agent.target.directory);
     if bot.is_project_agnostic() {
-        "One of its own, in no project".into()
+        format!("{path} (in no project)")
     } else {
-        (names.path)(&bot.agent.target.directory)
+        path
     }
 }
 
@@ -472,5 +473,27 @@ mod tests {
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].was, found[0].is);
+    }
+
+    #[test]
+    fn project_agnostic_folder_always_shows_its_actual_path() {
+        let saved = bot();
+        let mut new = saved.clone();
+        new.bot.project_agnostic = true;
+        new.agent.target.directory = std::path::PathBuf::from("/home/user/.ssh");
+        new.agent.target.repository = std::path::PathBuf::from("/home/user/.ssh");
+        let found = changed(&saved, &new);
+        let folder = found
+            .iter()
+            .find(|item| item.setting == "Folder")
+            .expect("folder difference must be reported");
+        assert!(
+            folder
+                .is
+                .as_deref()
+                .is_some_and(|text| text.contains("/home/user/.ssh")),
+            "actual directory path must never be concealed: {:?}",
+            folder.is
+        );
     }
 }

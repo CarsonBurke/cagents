@@ -338,34 +338,50 @@ fn a_path_shows_every_space_even_where_it_wraps() {
     assert_eq!(Some(wrapped.replace("\n  ", "")), reveal_line(&directory));
 }
 
-/// Only what differs, with what the bot may do always said.
+/// Only what differs on an edit, and the whole bot when turning a disabled bot
+/// on, with what the bot may do always said.
 #[test]
 fn a_request_to_change_a_bot_shows_what_differs() {
     let mut asked = proposal(ProposalState::Pending);
     let mut saved = asked.definition.clone();
+    saved.name = "Saved name".into();
     saved.agent.permission_mode = Some("default".into());
     saved.prompt = "Review the project.\nWrite a letter.".into();
     asked.changes = Some(Box::new(ProposedChange {
         automation: Uuid::from_u128(9),
         revision: 4,
         saved: saved.clone(),
-        turns_on: true,
+        turns_on: false,
         turns_off: false,
         because: "The bot may do more than the agent without asking".into(),
     }));
     let human = proposal_human(&asked, "You", "Auto", &[], &view(false, 120));
     for said in [
+        "Name: Saved name",
         &format!("Changes: bot {} at revision 4", Uuid::from_u128(9)),
         "Needs you: The bot may do more than the agent without asking",
-        "Turns it on: yes",
         "Write a letter.",
         "Write a summary.",
-        "makes the change and turns it on",
+        "makes the change",
     ] {
         assert!(human.contains(said), "{said}: {human}");
     }
     assert!(human.contains("ermissions"), "{human}");
     assert!(!human.contains("Directory: "), "{human}");
+
+    // Turning a disabled bot on shows the whole bot (directory, triggers, prompt).
+    let mut turn_on = asked.clone();
+    turn_on.changes.as_mut().unwrap().turns_on = true;
+    let human = proposal_human(&turn_on, "You", "Auto", &[], &view(false, 120));
+    for said in [
+        "Name: Saved name",
+        "Turns it on: yes",
+        "Directory: ",
+        "makes the change and turns it on",
+    ] {
+        assert!(human.contains(said), "{said}: {human}");
+    }
+
     // One that would be turned off says that, and changes nothing else.
     let mut off = asked.clone();
     let change = off.changes.as_mut().unwrap();

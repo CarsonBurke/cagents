@@ -837,6 +837,16 @@ fn serve_connection_inner<R: Into<Answer>>(
             continue;
         }
 
+        if let ClientRequest::Automation { operation, .. } = &envelope.request
+            && let Err(error) =
+                named::automations::refuse_unknown_change(&host, operation, Capabilities::empty())
+        {
+            if push_error(&delivery, &host, envelope.request_id, error).is_err() {
+                break;
+            }
+            continue;
+        }
+
         let request_id = envelope.request_id;
         // A request that panics has released every guard it held by the time
         // it is caught here, so it costs its sender one failed request rather
@@ -983,6 +993,23 @@ fn serve_connection_inner<R: Into<Answer>>(
                             continue;
                         }
                     },
+                    crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Automation(
+                        reply,
+                    )) => {
+                        match named::automations::changes_known_to(Capabilities::empty(), reply) {
+                            Ok(reply) => ServerResponse::Automation(reply).into(),
+                            Err(error) => {
+                                if push_error(&delivery, &host, request_id, error).is_err()
+                                    || peer_request
+                                        .take()
+                                        .is_some_and(super::device_trust::InFlightRequest::finish)
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     response => response,
                 };
                 if shutdown {

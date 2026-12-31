@@ -456,7 +456,10 @@ fn process_hosted(
                         revision: change.revision,
                         turns_on: change.turns_on,
                     });
-                if previous.requested != *definition || asked != *changes {
+                if previous.changes.as_ref().is_some_and(|c| c.turns_off)
+                    || previous.requested != *definition
+                    || asked != *changes
+                {
                     return Err(
                         "This request ID belongs to another saved definition; use a new request ID"
                             .into(),
@@ -582,6 +585,12 @@ pub(in crate::host) fn create(
     create_as(host, Uuid::new_v4(), definition)
 }
 
+fn own_folder(id: Uuid) -> Result<std::path::PathBuf, String> {
+    let dirs = crate::instance::project_dirs()
+        .ok_or("Cannot determine data directory for project-agnostic bot workspace")?;
+    Ok(crate::automations::bot_workspace_dir(dirs.data_dir(), id))
+}
+
 /// Gives a bot of no project that names no folder the one it has to itself.
 fn fill_own_folder(definition: &mut Definition, id: Uuid) -> Result<(), String> {
     if !definition.is_project_agnostic()
@@ -589,9 +598,7 @@ fn fill_own_folder(definition: &mut Definition, id: Uuid) -> Result<(), String> 
     {
         return Ok(());
     }
-    let dirs = crate::instance::project_dirs()
-        .ok_or("Cannot determine data directory for project-agnostic bot workspace")?;
-    let folder = crate::automations::bot_workspace_dir(dirs.data_dir(), id);
+    let folder = own_folder(id)?;
     definition.agent.target = crate::agent_execution::Target {
         directory: folder.clone(),
         repository: folder,
@@ -1046,14 +1053,45 @@ impl ChangingAgent<'_> {
         let (definition, identity) = if unchanged {
             (saved.clone(), folder.clone())
         } else if definition.only_looks_unlike(&saved) {
+            definition.validate()?;
             (definition, folder.clone())
         } else {
+            // Check project-agnostic directory restriction BEFORE `prepare()` so
+            // rejected paths never trigger mkdir or probe host filesystem existence.
+            if definition.is_project_agnostic()
+                && definition.agent.target != saved.agent.target
+                && !definition.agent.target.directory.as_os_str().is_empty()
+            {
+                let dedicated = own_folder(wanted.id)?;
+                let dedicated_canonical =
+                    std::fs::canonicalize(&dedicated).unwrap_or_else(|_| dedicated.clone());
+                let dir = &definition.agent.target.directory;
+                let repo = &definition.agent.target.repository;
+                let matches_own = |p: &std::path::Path| p == dedicated || p == dedicated_canonical;
+                if !matches_own(dir) || (!repo.as_os_str().is_empty() && !matches_own(repo)) {
+                    return Err(Error::PermissionDenied(
+                        "A bot in no project may work only in its own folder".into(),
+                    ));
+                }
+            }
             fill_own_folder(&mut definition, wanted.id)?;
             prepare(host, definition, Some(&saved.agent.target))?
         };
         let target = &definition.agent.target;
-        if !definition.is_project_agnostic() && *target != saved.agent.target {
-            self.require_own_project(&target.repository)?;
+        if *target != saved.agent.target {
+            if definition.is_project_agnostic() {
+                let dedicated = own_folder(wanted.id)?;
+                let dedicated_canonical = std::fs::canonicalize(&dedicated).unwrap_or(dedicated);
+                if target.directory != dedicated_canonical
+                    || target.repository != dedicated_canonical
+                {
+                    return Err(Error::PermissionDenied(
+                        "A bot in no project may work only in its own folder".into(),
+                    ));
+                }
+            } else {
+                self.require_own_project(&target.repository)?;
+            }
         }
         let channel_title = self.channel_title(target)?;
         let because = if turns_on {

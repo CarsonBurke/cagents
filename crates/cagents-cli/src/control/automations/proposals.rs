@@ -137,6 +137,8 @@ fn list_from(daemon: &mut impl Daemon) -> Result<CommandOutput, AppError> {
     let mut proposals = Vec::new();
     let mut places = daemon.projects().map_err(protocol_error)?;
     places.extend(own_folders(daemon)?);
+    let mut seen = std::collections::HashSet::new();
+    places.retain(|place| seen.insert(place.clone()));
     for repository in places {
         let mut after = None;
         loop {
@@ -418,7 +420,13 @@ fn proposal_human(
         format!("{} · revision {} · {state}", proposal.id, proposal.revision),
         view.width,
     );
-    facts.fact("Name", &definition.name);
+    let shown_name = proposal
+        .changes
+        .as_ref()
+        .map_or(definition.name.as_str(), |change| {
+            change.saved.name.as_str()
+        });
+    facts.fact("Name", shown_name);
     facts.fact(
         "Asked by",
         &format!(
@@ -427,7 +435,7 @@ fn proposal_human(
         ),
     );
     if let Some(change) = &proposal.changes {
-        changes(&mut facts, proposal, change, accounts);
+        changes(&mut facts, proposal, change, accounts, account, &place);
     } else {
         facts.starts(definition);
         facts.agent(agent);
@@ -478,6 +486,8 @@ fn changes(
     proposal: &Proposal,
     change: &ProposedChange,
     accounts: &[(AccountId, String)],
+    account: &str,
+    place: &str,
 ) {
     let definition = &proposal.definition;
     facts.fact(
@@ -512,11 +522,31 @@ fn changes(
         },
     );
     let (agent, was) = (&definition.agent, &change.saved.agent);
-    if (agent.provider, &agent.permission_mode) == (was.provider, &was.permission_mode) {
+    if !change.turns_on
+        && (agent.provider, &agent.permission_mode) == (was.provider, &was.permission_mode)
+    {
         facts.permissions(agent);
     }
     for difference in &differences {
         facts.change(difference);
+    }
+    if change.turns_on {
+        // Approving a turn-on enables the whole bot, so show every trigger,
+        // command, precheck, folder, and prompt that will run (matching the GUI).
+        facts.starts(definition);
+        facts.agent(agent);
+        facts.fact("Account", account);
+        facts.settings(agent);
+        facts.fact(
+            "Project",
+            &super::super::format::project_location(&agent.target.repository),
+        );
+        facts.fact(
+            "Directory",
+            &super::super::format::location(&agent.target.directory, None),
+        );
+        facts.fact("Shown in", place);
+        facts.runs(definition);
     }
 }
 
