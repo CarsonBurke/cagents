@@ -17,6 +17,7 @@ for _fixture_parent in Path(__file__).resolve().parents:
         break
 from fixture_home import require_fixture_home
 
+import copy
 import hashlib
 import importlib.util
 import json
@@ -32,6 +33,10 @@ sys.dont_write_bytecode = True
 
 FIXTURE_VERSION = "0.162.0"
 
+
+# What a client asks the agent to work with, by the names Codex gives it.
+SETTINGS = ("model", "modelProvider", "effort", "approvalPolicy", "approvalsReviewer", "sandbox", "sandboxPolicy",
+            "permissions", "config")
 
 def private_directory(path):
     """Validate the named directory itself, rather than following a symlink."""
@@ -245,6 +250,16 @@ def scenario_class(peer, storage, listener):
                         self.load(path)
                         self.unresumed = asks_goal
             responses = super().request(frame, codex_home)
+            if frame.get("method") == "thread/start":
+                # The peer reports the same permissions whatever a thread was started with.
+                params = frame.get("params", {})
+                self.permissions.update({name: params[name] for name in ("approvalPolicy", "approvalsReviewer")
+                                         if params.get(name)})
+                if params.get("sandbox"):
+                    self.permissions["sandbox"] = peer.resumed_sandbox(params, {})
+                for response in responses:
+                    if response.get("id") == frame.get("id") and "result" in response:
+                        response["result"].update(copy.deepcopy(self.permissions))
             self.save()
             return responses
 
@@ -384,6 +399,7 @@ def main():
                 record("request", method=frame.get("method"), request_id=frame.get("id"),
                        socket=str(path), parent=params.get("threadId") == self.thread,
                        thread_id=params.get("threadId"), turn_id=params.get("turnId"),
+                       settings={name: params[name] for name in SETTINGS if name in params},
                        errors=[response["error"] for response in responses if "error" in response])
                 return responses
 

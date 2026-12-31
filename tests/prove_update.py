@@ -1821,9 +1821,9 @@ class StoppedChats(unittest.TestCase):
     def setUp(self):
         self.failures, self.running, self.woken = [], set(), []
         rows = [{"event": "prompt_start", "token": f"claude-{how}", "session": how, "ppid": agent, "pid": 1}
-                for how, agent in (("ended", 11), ("idle", 12))]
+                for how, agent in (("ended", 11), ("idle", 12), ("killed", 13))]
         rows += [{"event": "prompt_start", "token": f"codex-{how}", "session": f"c-{how}", "ppid": 1, "pid": agent}
-                 for how, agent in (("ended", 21), ("idle", 22))]
+                 for how, agent in (("ended", 21), ("idle", 22), ("killed", 23))]
         self.proof = SimpleNamespace(
             whole_ledger=lambda: rows, resumed=lambda chat: chat["session"] in self.woken, project="/p", launches_besides=0, spawned=[], opened="chat-1",
             next_token=lambda name: name.removesuffix("-1"), chat_choice=lambda _: (), codex_chat_choice=lambda _: (),
@@ -1831,39 +1831,78 @@ class StoppedChats(unittest.TestCase):
             record_failure=lambda *failure, kill_index=None: self.failures.append(failure[:2]))
         self.stopped = proof.StoppedChats(self.proof, ["claude", "codex"])
         self.stopped.seed()
-        for name, value in (("is_running", lambda pid: pid in self.running), ("comes_true", lambda met, _: met())):
+        self.stopped.note_stopped = lambda: None
+        for name, value in (("helper_of", lambda pid: pid + 100), ("is_running", lambda pid: pid in self.running), ("comes_true", lambda met, _: met())):
             patched = patch.object(proof, name, value)
             patched.start()
             self.addCleanup(patched.stop)
 
     def test_waits_for_the_agent_itself(self):
         self.assertEqual([re.search(r"\S+(?=\]$)", prompt)[0] for prompt in self.proof.spawned],
-                         ["then=exit", "cache=5m"] * 2)
-        self.assertEqual(self.proof.launches_besides, 2)
+                         ["then=exit", "cache=5m", "sleep=0.1"] * 2)
+        self.assertEqual(self.proof.launches_besides, 3)
+        self.running = {13, 23}  # until they are killed
         self.stopped.wait()
         self.assertEqual({chat["session"]: chat["agent"] for chat in self.stopped.chats.values()},
-                         {"ended": 11, "idle": 12, "c-ended": 21, "c-idle": 22})
+                         {"ended": 11, "idle": 12, "killed": 13, "c-ended": 21, "c-idle": 22, "c-killed": 23})
         self.assertEqual(self.failures, [])
 
     def test_one_that_still_runs_says_nothing_of_the_version(self):
         self.running, self.woken = {22}, ["ended"]
         self.stopped.wait()
         self.assertEqual(self.failures, [("agents_not_stopped", "harness")])
-        self.assertEqual(list(self.stopped.chats), ["claude-idle-1", "codex-ended-1"])
+        self.assertEqual(list(self.stopped.chats), ["claude-idle-1", "claude-killed-1", "codex-ended-1", "codex-killed-1"])
         # Its prompt is still none of the chats that torture-restart counts.
         self.assertTrue(self.stopped.ran({"token": "codex-idle", "session": "c-idle"}))
         self.assertTrue(self.stopped.ran({"token": "written", "session": "idle"}))
         self.assertFalse(self.stopped.ran({"token": "written", "session": "other"}))
 
+    def test_a_stopped_codex_chat_goes_on_with_the_model_and_permissions_it_had(self):
+        run = object.__new__(proof.InstalledProof)
+        first = {"model": "m", "approvalPolicy": "never", "sandbox": "danger-full-access"}
+        policy = {"approvalPolicy": "never", "sandboxPolicy": {"type": "dangerFullAccess"}}
+        for later, says in (([first], None), ([{"model": "m"}, policy], None),
+                            ([{"model": "m"}], "went on with"),
+                            ([first, {"sandboxPolicy": {"type": "readOnly"}}], "'sandbox': 'readonly'")):
+            with self.subTest(later), tempfile.TemporaryDirectory(dir="/var/tmp") as root:
+                run.root = Path(root)
+                (run.root / "logs").mkdir()
+                rows = [{"pid": 1, "method": "thread/start", "settings": first}, {"pid": 1, "method": "initialize"},
+                        *({"pid": 2, "method": "turn/start", "settings": settings} for settings in later),
+                        {"pid": 3, "method": "thread/start", "settings": {"model": "of another chat"}}]
+                (run.root / "logs/codex-provider.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+                chat = {"provider": "codex", "agent": 1}
+                said = run.went_on_with(chat, {"pid": 2})
+                self.assertIn(says, said) if says else self.assertIsNone(said)
+                self.assertEqual(len(chat["asked"]), 1 + len(later))
+
     def test_what_a_look_finds_wrong_fails_the_update_and_so_does_one_that_never_ends(self):
         self.proof.resumed = lambda chat: 1
-        for wrong, failures in (({}, 0), ({"claude-idle-1": "shows nothing"}, 1), (None, 1)):
+        for wrong, ended, failures in (({}, True, 0), ({"claude-idle-1": "shows nothing"}, True, 1), ({}, False, 1),
+                                       ({"claude-idle-1": "shows nothing"}, False, 2)):
             self.failures.clear()
-            self.stopped.thread, self.stopped.wrong = SimpleNamespace(join=lambda timeout: None), wrong
+            self.stopped.thread = SimpleNamespace(join=lambda timeout: None, is_alive=lambda: not ended)
+            self.stopped.wrong = dict(wrong)
             self.stopped.finish()
             self.stopped.finish()
             self.assertEqual(self.failures, [("app_stopped", "windows")] * failures)
-        self.assertEqual(self.proof.launches_besides, 2 + 3 * 2)
+        self.assertEqual(self.proof.launches_besides, 3 + 4 * 3)
+
+    def test_a_killed_agents_helper_has_to_be_there_when_the_update_comes(self):
+        self.running = {13, 23, 113}  # not that of Codex, which ends with it
+        self.proof.kill_own = lambda pid: self.running.discard(pid) or True
+        self.stopped.wait()
+        self.stopped.kill()
+        self.assertEqual(self.running, {113})
+        self.stopped.expect_helpers()
+        self.assertEqual(self.failures, [])
+        self.running.clear()
+        self.stopped.expect_helpers()
+        self.assertEqual(self.failures, [("helpers_gone", "harness")])
+        self.proof.kill_own = lambda pid: False
+        self.stopped.kill()
+        self.assertEqual(self.failures[1:], [("agents_not_stopped", "harness")] * 2)
+        self.assertNotIn("claude-killed-1", self.stopped.chats)
 
 
 def twice(look, said, patience=0):
@@ -1964,11 +2003,14 @@ class AppPass(unittest.TestCase):
         self.assertEqual(self.stop(obeys=True, withdraws=False),
                          [("app_stop", "app", "a prompt that was taken back ran")])
 
-    def look_at_stopped(self, opens=lambda name: "Completed prompt a", settings="Haiku", starts=0, answers=1, session=None):
+    def look_at_stopped(self, opens=lambda name: "Completed prompt a", settings="Haiku", starts=0, answers=1, session=None,
+                        went_on=None):
         """What is wrong with two chats whose agents had stopped, one of which, `bad`, is as it is said here."""
         service, shown = self.Service(), []
         service.agents, service.whole_ledger = {"good": 0, "bad": 0}, lambda: service.ledger
-        service.picture = lambda *_: None
+        # As `rehearse-update shot` takes them.
+        service.picture = lambda name, _: self.assertRegex(name, r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+        service.went_on_with = lambda chat, ran: went_on if chat["session"] == "bad" else None
 
         def open_chat(name):
             service.agents[name] += starts if name == "bad" and name not in shown else 0
@@ -1987,7 +2029,9 @@ class AppPass(unittest.TestCase):
         run = proof.app.App(service, kill=None)
         run.write, run.settings = write, lambda: [settings if shown[-1] == "bad" else "Haiku"]
         with patch.object(proof.app, "until", twice), patch.object(proof.app.time, "sleep"):
-            return run.stopped({name: {"session": name, "settings": ["Haiku"]} for name in ("bad", "good")}), shown
+            wrong = {}
+            run.stopped({name: {"session": name, "settings": ["Haiku"]} for name in ("bad", "good")}, wrong)
+            return wrong, shown
 
     def test_a_chat_whose_agent_had_stopped_opens_and_goes_on_with_one_agent(self):
         wrong, shown = self.look_at_stopped()
@@ -2000,6 +2044,9 @@ class AppPass(unittest.TestCase):
             ("2 agents were started", {"answers": 2}),
             ("2 agents were started", {"starts": 1}),
             ("went to another conversation", {"session": "other"}),
+            ("went on with another model", {"went_on": "it went on with another model"}),
+            # A chat that lost its settings is written to all the same.
+            (r"are \['Opus'\]; then it went on with", {"settings": "Opus", "went_on": "it went on with another model"}),
         ):
             with self.subTest(says):
                 wrong, _ = self.look_at_stopped(**kept)

@@ -284,6 +284,25 @@ def is_running(pid):
     return status is not None and status[0] not in ("Z", "X")
 
 
+def in_codex_words(settings):
+    """The model and permissions in a request to Codex, which names a sandbox one way for a thread and another for a
+    turn."""
+    kept = {name: settings[name] for name in ("model", "approvalPolicy", "permissions") if settings.get(name)}
+    if sandbox := settings.get("sandbox") or (settings.get("sandboxPolicy") or {}).get("type"):
+        kept["sandbox"] = sandbox.replace("-", "").lower()
+    return kept
+
+
+def helper_of(pid):
+    """The helper that keeps this agent, or None."""
+    while pid and pid > 1:
+        if {b"--cagents-native-actor", b"--cagents-native-holder"} & set(torture.proc_cmdline(pid)):
+            return pid
+        status = torture.read_proc_stat(pid)
+        pid = status[1] if status else None
+    return None
+
+
 def is_service(words):
     """Whether this command line is a service's, and not that of a helper that the same program is."""
     return b"--supervised" in words or os.path.basename(words[0]) == b"cagentsd" and not any(
@@ -1481,7 +1500,11 @@ class Proof(torture.TortureRun):
         self.before_switch = (wait_for_quiet(self.options.quiet - self.waited)
                               if self.options.quiet and self.has_limits() else None)
         self.waited = 0.0
+        if self.stopped and kill_index == 1:
+            self.stopped.kill()
         self.hold_turns(kill_index)
+        if self.stopped and kill_index == 1:
+            self.stopped.expect_helpers()
         if self.options.way == "kill":
             # Not right before it, where torture-restart sends a prompt for the kill to meet.
             self.type_across(kill_index, "before")
@@ -2220,18 +2243,19 @@ class WaitingBot:
 
 
 class StoppedChats:
-    """Two chats of each provider whose agent is gone when the update comes: one's ended by itself, the other's was
-    stopped by the service for being idle. They are opened and written to right after the update."""
+    """Three chats of each provider whose agent is gone when the update comes: one's ended by itself, the service
+    stopped another's for being idle, and the third's is killed right before the update, which its helper outlives.
+    They are opened and written to right after the update."""
 
     PAUSED_WITHIN = 480.0  # five minutes idle, a look each minute, and some for a busy computer
 
     def __init__(self, proof, providers):
         self.proof = proof
         self.chats = {f"{provider}-{how}-1": {"provider": provider, "how": how}
-                      for provider in providers for how in ("ended", "idle")}
+                      for provider in providers for how in ("ended", "idle", "killed")}
         self.seeds = []
         self.report = {}
-        self.wrong = None  # what the look after the update found, by chat, once it is over
+        self.wrong = {}  # what the look after the update has found so far, by chat
         self.thread = None
 
     def seed(self):
@@ -2239,10 +2263,10 @@ class StoppedChats:
         for name, chat in self.chats.items():
             chat["token"] = self.proof.next_token(name)
             self.seeds.append(chat["token"])
-            does = "then=exit" if chat["how"] == "ended" else "cache=5m"
+            does = {"ended": "then=exit", "idle": "cache=5m", "killed": ""}[chat["how"]]
             self.proof.cli("agent", "spawn", *choices[chat["provider"]](1), "--surface", "chat",
                            "--project", str(self.proof.project), "--name", name, "--idempotency-key", f"ik-{chat['token']}",
-                           f"Work of {name} [torture-prompt: {chat['token']} steps=1 sleep=0.1 {does}]")
+                           f"Work of {name} [torture-prompt: {chat['token']} steps=1 sleep=0.1 {does}".rstrip() + "]")
             self.proof.launches_besides += chat["provider"] == "claude"
         self.seeded = time.monotonic()
 
@@ -2269,7 +2293,7 @@ class StoppedChats:
                     # Claude's turns are played by a program of the agent's.
                     chat["session"] = row["session"]
                     chat["agent"] = row["ppid" if chat["provider"] == "claude" else "pid"]
-                    if not is_running(chat["agent"]) and not self.proof.resumed(chat):
+                    if chat["how"] == "killed" or not is_running(chat["agent"]) and not self.proof.resumed(chat):
                         continue
                 yield name
         left = []
@@ -2282,7 +2306,40 @@ class StoppedChats:
                                       f"{self.PAUSED_WITHIN:.0f} s after they began", kill_index=1)
             self.chats = {name: chat for name, chat in self.chats.items() if name not in left}
         self.report["waited_s"] = round(time.monotonic() - began)
+        self.note_stopped()
         return time.monotonic() - began
+
+    def note_stopped(self):
+        """What the bar says of a stopped chat before the update. Not of Claude Code's: opening one starts its agent."""
+        window = self.proof.options.app.App(self.proof, self.proof.kill_own)
+        for name, chat in self.chats.items():
+            if chat["provider"] == "codex" and chat["how"] != "killed":
+                self.proof.open_chat(name)
+                comes_true(lambda: window.controls("Choose a model, now .*"), 10.0)
+                chat["stopped_settings"] = [control["text"] for control in window.controls("Choose .*, now .*")]
+                self.proof.picture(f"before-{name}", None)
+        self.proof.open_chat(self.proof.opened)  # with its draft, as before
+        self.report["before"] = {name: chat["stopped_settings"] for name, chat in self.chats.items()
+                                 if "stopped_settings" in chat}
+
+    def kill(self):
+        """Kill the agents of those that are to end so, as late as can be."""
+        for name, chat in list(self.chats.items()):
+            if chat["how"] != "killed":
+                continue
+            chat["helper"] = helper_of(chat["agent"])
+            if not chat["helper"] or not self.proof.kill_own(chat["agent"]) or not comes_true(
+                    lambda: not is_running(chat["agent"]), 10.0):
+                self.proof.record_failure("agents_not_stopped", "harness", f"that of {name} was not killed", kill_index=1)
+                del self.chats[name]
+
+    def expect_helpers(self):
+        """Without the helper of a killed agent, nothing of what an update does with one is tried. Codex's ends with it."""
+        gone = [name for name, chat in self.chats.items()
+                if chat["how"] == "killed" and chat["provider"] == "claude" and not is_running(chat["helper"])]
+        if gone:
+            self.proof.record_failure("helpers_gone", "harness",
+                                      f"those of {', '.join(gone)} ended before the update", kill_index=1)
 
     def look(self):
         """Begin to look at them after the update, beside the turns that go on."""
@@ -2292,26 +2349,29 @@ class StoppedChats:
     def _look(self):
         began = time.monotonic()
         try:
-            wrong = self.proof.options.app.App(self.proof, self.proof.kill_own).stopped(self.chats)
+            self.proof.options.app.App(self.proof, self.proof.kill_own).stopped(self.chats, self.wrong)
             self.proof.open_chat(self.proof.opened)
             # The sidebar has room for so many.
             for row in self.proof.cli("channel", "list")[1]["data"]["channels"]:
                 if any((row.get("title") or "").startswith(f"Work of {name} ") for name in self.chats):
                     self.proof.cli("channel", "close", row["id"], "--yes")
         except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-            wrong = {"the look at them": repr(error)}
+            self.wrong["the look at them"] = repr(error)
         self.report["took_s"] = round(time.monotonic() - began)
-        self.wrong = wrong
+        self.report["asked"] = {name: chat["asked"] for name, chat in self.chats.items() if "asked" in chat}
 
     def finish(self):
         """Wait until that is over, and say what was wrong."""
         if not self.thread:
             return
-        self.thread.join(timeout=300.0)
+        # Each part that fails has waited for as long as it may.
+        self.thread.join(timeout=600.0)
+        if self.thread.is_alive():
+            self.wrong["the look at them"] = "it never ended"
         self.thread = None
         self.proof.launches_besides += sum(self.proof.resumed(chat) for chat in self.chats.values()
                                            if chat["provider"] == "claude")
-        for name, said in ({"the look at them": "it never ended"} if self.wrong is None else self.wrong).items():
+        for name, said in list(self.wrong.items()):
             self.proof.record_failure("app_stopped", "windows", f"{name}: {said}")
 
 
@@ -2632,7 +2692,10 @@ class InstalledProof(Proof):
         try:
             if not comes_true(lambda: shows_draft(self.seen().values()), 20.0):
                 self.picture("draft-lost", kill_index)
-                self.record_failure("draft_lost", "windows", f"the window no longer shows {DRAFT!r}",
+                # Text that is still there can come back, so say so.
+                saved = stores_with(self.data_home / "cagents", DRAFT)
+                self.record_failure("draft_lost", "windows", f"the window no longer shows {DRAFT!r}, left in "
+                                    f"{self.opened}; it is saved in {', '.join(saved) or 'no file'}",
                                     kill_index=kill_index)
         except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
             self.record_failure("window_unread", "harness", str(error), kill_index=kill_index)
@@ -2745,6 +2808,25 @@ class InstalledProof(Proof):
         said = map(json.loads, (self.root / "logs/codex-provider.jsonl").read_text(encoding="utf-8").splitlines())
         return len({row["pid"] for row in said if row.get("method") == "thread/resume"
                     and row.get("thread_id") == chat["session"]} - {chat["agent"]})
+
+    def went_on_with(self, chat, ran):
+        """What the agent that ran a message in a stopped chat was told to work with, when that isn't what its first
+        agent was: the model and the permissions. None if it is."""
+        if chat["provider"] == "claude":
+            words = b" ".join(torture.proc_cmdline(ran["ppid"])).decode()
+            chat["asked"] = [words]
+            asked = [" ".join(pair) for pair in zip(self.chat_choice(1)[2::2], self.chat_choice(1)[3::2])]
+            missing = [pair for pair in asked if pair not in words]
+            return f"it went on without {', '.join(missing)}" if missing else None
+        said = [row for line in (self.root / "logs/codex-provider.jsonl").read_text(encoding="utf-8").splitlines()
+                if (row := json.loads(line)).get("settings")]
+        before, after = {}, {}
+        for asked, pid in ((before, chat["agent"]), (after, ran["pid"])):
+            for row in said:
+                if row["pid"] == pid:
+                    asked.update(in_codex_words(row["settings"]))
+        chat["asked"] = [[row["method"], row["settings"]] for row in said if row["pid"] in (chat["agent"], ran["pid"])]
+        return None if before == after else f"it went on with {after}, and was begun with {before}"
 
     def hold_turns(self, kill_index):
         # Start it after preparation and the wait for quiet, with the other work

@@ -4739,11 +4739,12 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   became of it: in the service's answers, the provider's ledger, on disk or in the window.
   `--app FILE` takes that script from another commit, whose app is the one updated to.
   With `--windows` it also starts, for Claude and for Codex if `--providers` names it, a
-  chat whose agent ends by itself and one that the service stops for being idle, and
-  updates once all are stopped. That takes five to six minutes from their start, taken
-  off what the update may wait for a quiet computer. Right after the update the window
-  opens each, which must show its messages and settings as before. A message sent there
-  must go on in the same conversation with exactly one agent.
+  chat whose agent ends by itself, one that the service stops for being idle and one whose
+  agent is killed right before the update. The update begins once all are stopped. That
+  takes five to six minutes from their start, taken off what the update may wait for a
+  quiet computer. Right after the update the window opens each, which must show its
+  messages and settings as before. A message sent there must go on in the same
+  conversation with exactly one agent, told to use the same model and permissions.
 - `--restart` closes the window in the end, stops the service and starts both again, as
   after a reboot. The bots and channels from before must all be there and every chat's
   conversation whole. Terminals end with a service that is stopped, so a new one must

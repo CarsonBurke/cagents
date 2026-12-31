@@ -432,22 +432,19 @@ class App:
         return [control["text"] for found in (self.shown("Choose a model, now .*"), self.shown("Choose permissions, now .*"))
                 for control in found]
 
-    def stopped(self, chats):
+    def stopped(self, chats, wrong):
         """Chats whose agent had stopped before the update open as any other: with their messages and settings, and a
-        message goes on in the same conversation, with one agent, which may start once the chat is open. Returns what
-        is wrong, by chat."""
-        wrong = {}
+        message goes on in the same conversation, with one agent, which may start once the chat is open. Puts what is
+        wrong into `wrong`, by chat, as it is found."""
         # A new service puts away what ended before it within a minute, so each is opened before any is written to.
         for part in (self.opens_stopped, self.continues_stopped):
             for name, chat in chats.items():
-                if name in wrong:
-                    continue
                 try:
                     part(name, chat)
                 except FAILED as error:
-                    wrong[name] = str(error) if isinstance(error, Unexpected) else repr(error)
-                    self.proof.picture(f"stopped-{name}", None)
-        return wrong
+                    said = str(error) if isinstance(error, Unexpected) else repr(error)
+                    self.proof.picture(f"{part.__name__.replace('_', '-')}-{name}", None)
+                    wrong[name] = f"{wrong[name]}; then {said}" if name in wrong else said
 
     def opens_stopped(self, name, chat):
         self.proof.open_chat(name)
@@ -461,6 +458,8 @@ class App:
         until(lambda: ran_once(self.proof.whole_ledger(), token), "a message sent in it didn't run exactly once")
         ran = next(row for row in self.proof.whole_ledger() if row.get("token") == token)
         expect(ran["session"] == chat["session"], "the message went to another conversation")
+        changed = self.proof.went_on_with(chat, ran)
+        expect(not changed, changed)
         # One that was started twice may come a moment later.
         time.sleep(1.0)
         agents = self.proof.resumed(chat)
