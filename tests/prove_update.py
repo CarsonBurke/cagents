@@ -214,6 +214,28 @@ class Commands(unittest.TestCase):
             failures, _ = self.traffic(None, 0.0)
         self.assertEqual([kind for kind, *_ in failures], ["nothing_asked"] * 3)
 
+    def test_slow_commands_keep_the_intervals_of_their_neighbors(self):
+        traffic = proof.Traffic(None, 1)
+        traffic.fail = lambda *_a, **_kw: None
+        traffic.done = [(kind, 7, 7.02, 0, "private reply") for kind in traffic.KINDS]
+        normal = {}
+        traffic.check_waits(10, 300, normal, (10, 10.2))
+        self.assertNotIn("commands_ms", normal)
+        steps = {"steps": {}}
+        traffic.check_waits(10, 300, steps, (10, 10.2))
+        self.assertEqual(steps["commands_ms"]["send"], [[-3000, -2980]])
+
+        # The list began later. Both calls ended together, after measurement stopped.
+        traffic.done += [("type", 10.1, 10.2, 0, ""), ("look", 10.3, 10.6, 0, "private"),
+                         ("send", 9.9, 10.6, 0, "private")]
+        leg = {}
+        traffic.check_waits(10, 300, leg, (10, 10.2))
+        self.assertEqual(leg["commands_ms"], {
+            "type": [[-3000, -2980], [100, 200]],
+            "look": [[-3000, -2980], [300, 600]],
+            "send": [[-3000, -2980], [-100, 600]],
+        })
+
     def test_a_command_may_not_wait_much_longer_than_before_the_switch(self):
         traffic, leg = proof.Traffic(None, 1), {
             "measured_ms": 1000, "cpu_stalled": 0.5, "cpu_s": 10.0, "others_cpu_s": 8.0}

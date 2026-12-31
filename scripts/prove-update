@@ -679,6 +679,7 @@ class Traffic:
             began += pressed
             known = max(min(began + took / 1000.0, measured[1]) - max(began, measured[0]), 0.0)
             return only_too_busy(leg, took, limit, known * 1000.0)
+        keep_times = "steps" in leg
         for what in self.KINDS:
             before, since = [], []
             for kind, started, ended, *_ in self.done:
@@ -687,11 +688,20 @@ class Traffic:
             if not before:
                 self.fail("nothing_asked", f"no {what} ended before the switch, so none shows what it usually takes")
             elif since and max(since)[0] > (limit := 2 * max(before)[0] + limit_ms):
+                keep_times = True
                 took, began = max(since)
                 self.fail("command_waited_too_long",
                           f"one {what} took {took:.0f} ms, and {max(before)[0]:.0f} ms before the switch; "
                           f"it began {began * 1000.0:+.0f} ms from the press",
                           too_busy=all(explained(*command) for command in since if command[0] > limit))
+
+        if keep_times:
+            # A maximum alone cannot tell which calls were waiting together.
+            # Keep the times of neighboring calls too, without their replies.
+            intervals = leg["commands_ms"] = {}
+            for what, started, ended, *_ in self.done:
+                intervals.setdefault(what, []).append(
+                    [round((started - pressed) * 1000.0, 1), round((ended - pressed) * 1000.0, 1)])
 
     def first_success(self, after):
         """When a command that began after `after` was first answered well."""
