@@ -459,6 +459,7 @@ impl Cagents {
                     | Message::Frame(_)
                     | Message::Viewport { .. }
                     | Message::Lsp(_)
+                    | Message::Sidebar(SidebarAction::SearchChanged(_))
                     | Message::ContextInspector(inspector::InspectorAction::Resize { .. })
                     | Message::Palette(
                         palette_ui::Action::Open

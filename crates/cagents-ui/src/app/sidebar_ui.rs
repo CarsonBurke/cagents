@@ -1411,11 +1411,14 @@ impl Cagents {
                 iced::widget::operation::focus(sidebar::attention_filter_focus_id())
                     .map(cosmic::Action::App)
             }
-            SidebarAction::SearchChanged(query) => Task::batch([
-                self.save_window_view_soon(),
-                self.settle_device_statuses_search(&query),
-                self.load_searched_bots(),
-            ]),
+            SidebarAction::SearchChanged(query) => {
+                self.prune_sidebar_row_selection();
+                Task::batch([
+                    self.save_window_view_soon(),
+                    self.settle_device_statuses_search(&query),
+                    self.load_searched_bots(),
+                ])
+            }
             SidebarAction::SetFilter(_)
             | SidebarAction::ToggleProject(_)
             | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),
