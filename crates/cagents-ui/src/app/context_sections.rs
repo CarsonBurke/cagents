@@ -1055,7 +1055,7 @@ impl Cagents {
     /// computer, with the device menu's icon, or a folder on this one.
     fn environment_icon(&self, card: CardId) -> Icon {
         if self.names_device(card) {
-            Icon::Server
+            Icon::computer(false)
         } else {
             Icon::Folder
         }

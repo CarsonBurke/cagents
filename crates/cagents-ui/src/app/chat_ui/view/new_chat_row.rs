@@ -24,7 +24,7 @@ impl Runtime {
             local,
             rows,
         } = scope;
-        let device_icon = if local { Icon::Display } else { Icon::Server };
+        let device_icon = Icon::computer(local);
         if let Some(opening) = &self.placing {
             let label = crate::app::device_ui::device_label(&opening.device);
             let opens = footer_cell(
@@ -195,8 +195,7 @@ impl Runtime {
         let listed = found.into_iter().map(|(index, row)| {
             let icon = match &row.choice {
                 ScopeChoice::Project(_) => Icon::Folder,
-                ScopeChoice::Device(name) if name == "local" => Icon::Display,
-                ScopeChoice::Device(_) => Icon::Server,
+                ScopeChoice::Device(name) => Icon::computer(name == "local"),
             };
             let mut item = crate::ui_controls::list_row(Some(icon), row.label.clone());
             if let Some(avatar) = &row.avatar {
