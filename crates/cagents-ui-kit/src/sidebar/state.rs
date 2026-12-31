@@ -2090,14 +2090,33 @@ impl SidebarState {
         self.worktree_view.expanded_directories.contains(path)
     }
 
-    /// Opens the folder at `path` in the file tree, and each it is in. Says
-    /// whether any was closed.
-    pub fn expand_directories_to(&mut self, path: &RepoPath) -> bool {
+    /// Opens the folder at `path` in the file tree of the checkout at
+    /// `worktree`, and each it is in: now, or as that checkout's files are
+    /// next shown. Says whether any was closed.
+    pub fn expand_directories_to(&mut self, worktree: &Path, path: &RepoPath) -> bool {
+        let shown = self
+            .active_worktree
+            .as_ref()
+            .is_some_and(|key| key.canonical_path == worktree);
+        let view = if shown {
+            &mut self.worktree_view
+        } else {
+            let parked = &mut self.parked_views;
+            let index = parked.iter().position(|(path, _)| path == worktree);
+            let index = index.unwrap_or_else(|| {
+                if parked.len() == PARKED_VIEWS {
+                    parked.pop_front();
+                }
+                parked.push_back((worktree.to_path_buf(), WorktreeView::default()));
+                parked.len() - 1
+            });
+            &mut parked[index].1
+        };
         let mut opened = false;
         for folder in path.as_path().ancestors() {
             // The last ancestor is the tree's own root, which is no path.
             if let Ok(folder) = RepoPath::parse(folder) {
-                opened |= self.worktree_view.expanded_directories.insert(folder);
+                opened |= view.expanded_directories.insert(folder);
             }
         }
         opened

@@ -1075,7 +1075,10 @@ impl Cagents {
             self.show_worktree_beside(card, &checkout, view)
         };
         // A folder's rows are read as each opens; a worktree's all at once.
-        let opened = within.is_some_and(|path| self.sidebar_state.expand_directories_to(&path));
+        let opened = within.is_some_and(|path| {
+            self.sidebar_state
+                .expand_directories_to(&checkout.canonical_path, &path)
+        });
         let read = if opened && self.folder_scope(&checkout) {
             self.reload_source_control(&checkout)
         } else {
