@@ -354,33 +354,27 @@ impl RemoteActor {
     }
     /// See [`Handle::show_end`](crate::chat::runtime::Handle::show_end).
     pub(in crate::chat::runtime) fn show_end(&self) {
-        {
+        let awaited = {
             let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
             let Some(mut newest) = self.final_newest() else {
                 return;
             };
             // A page on its way would move the window off the end again.
             self.0.saved.moved_on();
-            let mut shown = self
+            // Who has another page stays at it, as that isn't sent anew. Only
+            // who waits for the page that won't come now is told.
+            let awaited = std::mem::take(&mut newest.history_loading);
+            newest.generation += u64::from(awaited);
+            *self
                 .0
                 .final_snapshot
                 .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let there = shown.as_ref().is_some_and(|shown| {
-                !shown.has_later
-                    && !shown.history_loading
-                    && shown.items.len() == newest.items.len()
-                    && (shown.items.iter().zip(&newest.items))
-                        .all(|(one, other)| one.id == other.id)
-            });
-            if there {
-                return;
-            }
-            newest.generation += 1;
-            newest.history_loading = false;
-            *shown = Some(Arc::new(newest));
+                .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(newest));
+            awaited
+        };
+        if awaited {
+            (self.0.notify)(Update::Presentation);
         }
-        (self.0.notify)(Update::Presentation);
     }
     /// Make a read-only request until it is answered or `deadline` passes.
     /// `attempt` keeps the helper's refusal, which is returned at once, apart

@@ -744,7 +744,18 @@ fn a_page_moves_only_which_messages_are_shown() {
     let slow = page();
     chat.actor.show_end();
     slow.answer(Ok(earlier));
-    assert_eq!(chat.shown().items, end.items);
+    let shown = chat.shown();
+    assert_eq!(shown.items, end.items);
+    // Another reader isn't moved by it, unless they wait for a page.
+    chat.actor.show_end();
+    assert!(chat.actor.snapshot(Some(shown.generation)).is_none());
+    {
+        let mut shown = chat.actor.0.final_snapshot.lock().unwrap();
+        Arc::make_mut(shown.as_mut().unwrap()).history_loading = true;
+    }
+    chat.actor.show_end();
+    let told = chat.actor.snapshot(Some(shown.generation)).unwrap();
+    assert!(!told.history_loading);
 }
 
 /// A phone asks again for what is read slowly.
