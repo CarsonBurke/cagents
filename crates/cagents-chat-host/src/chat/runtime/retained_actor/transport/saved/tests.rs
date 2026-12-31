@@ -761,6 +761,40 @@ fn a_chat_paused_at_its_end_keeps_it_once_its_reader_scrolls_back() {
     }
 }
 
+/// The one saved after it has the same length and stands in its place.
+#[test]
+fn a_refused_message_is_not_copied_as_the_next_one() {
+    let saved = Saved::antigravity(200);
+    let (kind, payload) = saved_antigravity::asks("Go up");
+    let agent = saved_antigravity::agent(&saved.file);
+    saved_antigravity::write(&agent, [(800, kind, payload)]);
+    drop(agent);
+    let mut end = newest(&mut saved.agent(1));
+    counted_otherwise(&mut end);
+    let last = end.items.len() - 1;
+    let mut refused = end.items[last].as_ref().clone();
+    refused.id = "acp:refused".into();
+    refused.content = chat::ItemContent::Text {
+        text: "Go on".into(),
+        thinking: false,
+        phase: chat::Phase::Final,
+    };
+    let sources = &mut end.text_copy_sources.conversation;
+    let next = sources[last].clone().unwrap();
+    let source = TextCopySource {
+        token: next.token + 1,
+        ..next.clone()
+    };
+    sources.insert(last, Some(source.clone()));
+    end.items.insert(last, Arc::new(refused));
+    let chat = saved.ended(end, None);
+    assert_eq!(chat.actor.text_copy(&next, 0).unwrap().text, "Go up");
+    assert_eq!(
+        chat.actor.text_copy(&source, 0).unwrap_err(),
+        chat::TEXT_COPY_UNAVAILABLE
+    );
+}
+
 /// Its last message was refused, and counted otherwise than in the file.
 #[test]
 fn an_antigravity_chat_paused_after_a_refused_message_keeps_its_end() {

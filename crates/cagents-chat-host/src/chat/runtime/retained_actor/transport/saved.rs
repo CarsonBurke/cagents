@@ -1400,7 +1400,7 @@ const PICTURE: &str = "acp-image:";
 
 /// The IDs of what the person wrote in `window`, each with the one it has in
 /// the saved conversation. They are told by their order between the rows that
-/// have the same ID in both, and by their length.
+/// have the same ID in both, and by their text.
 fn saved_as(window: &Snapshot, store: &Store) -> Result<Vec<(String, String)>, Failure> {
     let sources = &window.text_copy_sources.conversation;
     let rows: Vec<_> = item_starts(&window.items)
@@ -1449,9 +1449,8 @@ fn saved_as(window: &Snapshot, store: &Store) -> Result<Vec<(String, String)>, F
                 break;
             };
             // One that was refused may not be saved.
-            let own = store.copy_source_of(id)?;
-            if let (Some(source), Some(own)) = (source, own)
-                && source.bytes != own.bytes
+            if let (Some(source), Some(own)) = (source, store.copy_source_of(id)?)
+                && (source.bytes != own.bytes || !begin_alike(item, store, &own)?)
             {
                 continue;
             }
@@ -1460,6 +1459,16 @@ fn saved_as(window: &Snapshot, store: &Store) -> Result<Vec<(String, String)>, F
         }
     }
     Ok(pairs)
+}
+/// Whether the text that `row` shows and the one of `saved` begin alike, as far
+/// as a page of each goes.
+fn begin_alike(row: &Item, store: &Store, saved: &TextCopySource) -> Result<bool, Failure> {
+    let chat::ItemContent::Text { text, .. } = &row.content else {
+        return Ok(false);
+    };
+    let page = store.copy_page(saved, 0, false)?.text;
+    let most = text.len().min(page.len());
+    Ok(text.as_bytes()[..most] == page.as_bytes()[..most])
 }
 /// The ID `row` has in the saved conversation.
 fn saved_row(rows: &[(String, String)], row: &str) -> Option<String> {
