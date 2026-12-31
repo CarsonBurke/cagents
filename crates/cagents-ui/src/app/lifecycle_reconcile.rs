@@ -1429,7 +1429,17 @@ impl Cagents {
             }
             BrowserEvent::Unreached { reason } => {
                 // Its pane says why; nothing the person had running stopped,
-                // so a notice would add nothing.
+                // so a notice would add nothing — unless the helper is from a
+                // different version, where reopening the window resolves it.
+                if reason == crate::browser::HOST_VERSION_MISMATCH {
+                    self.status = Some(
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            "The browser is from a different version of cagents.",
+                        )
+                        .with_key(NoticeKey::WindowVersionMismatch),
+                    );
+                }
                 let failure = terminal_failure::Failure::Browser(reason.clone());
                 self.fail_runtime_with(id, reason, failure);
                 durable_changed = true;

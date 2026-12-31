@@ -314,6 +314,15 @@ impl State {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::app) fn set_uses_for_test(&mut self, provider: Provider, uses: bool) {
+        if uses {
+            self.turned_off.remove(&provider);
+        } else {
+            self.turned_off.insert(provider);
+        }
+    }
+
     /// Whether the startup read of the account registry is still running.
     pub(in crate::app) fn reading_registry(&self) -> bool {
         !self.registry_ready && self.discovery_running

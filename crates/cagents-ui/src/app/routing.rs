@@ -238,6 +238,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
+        | Message::ReopenWindow
         | Message::DismissStatus => true,
         Message::SettingsFontPicker(action) => {
             !matches!(action, cagents_ui_settings::FontPickerAction::Close)

@@ -1756,9 +1756,13 @@ impl Cagents {
             Message::WindowCloseSaved { attempt, result } => {
                 self.window_close_saved(attempt, result)
             }
+            Message::ReopenWindow => self.reopen_window(),
             // A session manager can end the process regardless of any close
             // question. Persist through the usual exit while it can finish.
-            Message::TerminationRequested => self.commit_application_exit(None),
+            Message::TerminationRequested => {
+                self.window_exit.reopen_on_exit = false;
+                self.commit_application_exit(None)
+            }
             Message::CloseWithoutSaving => {
                 let Some(window) = self
                     .dialogs
@@ -1780,6 +1784,7 @@ impl Cagents {
                 self.close_application(None)
             }
             Message::CancelTransientWorkClose => {
+                self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 self.dialogs.update_losing_changes = None;
                 self.keep_unsent_changes(LeavingBy::Close);
@@ -1805,6 +1810,7 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 if let Some(action) = self.automation_ui.keep_draft_action() {
                     self.automation_ui.update(action);
@@ -1837,6 +1843,7 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 Task::batch([
                     self.show_commands(),
@@ -1865,6 +1872,7 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 self.return_to_feedback()
             }
@@ -1907,6 +1915,7 @@ impl Cagents {
                 if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {
                     return Task::none();
                 }
+                self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 if let Some(action) = self.automation_ui.keep_draft_action() {
                     self.automation_ui.update(action);
@@ -3674,7 +3683,7 @@ impl Cagents {
                 } else {
                     rejoin
                 };
-                let confirmation = if !self.daemon_health_ui.health.unavailable()
+                let confirmation = if !daemon_health_ui::can_restart_daemon(&self.daemon_health_ui.health)
                     && self.daemon_health_ui.confirmation
                 {
                     self.update_daemon_health_ui(daemon_health_ui::Action::Cancel)

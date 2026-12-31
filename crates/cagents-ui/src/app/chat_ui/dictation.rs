@@ -1808,11 +1808,19 @@ impl Cagents {
                     return Task::none();
                 }
                 self.chat_ui.dictation.client.release();
-                self.dictation_lost(
-                    problem
-                        .as_deref()
-                        .unwrap_or("Dictation stopped unexpectedly."),
-                );
+                let problem = problem
+                    .as_deref()
+                    .unwrap_or("Dictation stopped unexpectedly.");
+                if problem == crate::dictation::VERSION_MISMATCH {
+                    self.status = Some(
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            "Dictation is from a different version of cagents.",
+                        )
+                        .with_key(NoticeKey::WindowVersionMismatch),
+                    );
+                }
+                self.dictation_lost(problem);
                 Task::none()
             }
             Update::Install { model, event } => {

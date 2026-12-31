@@ -203,6 +203,47 @@ pub enum Operation {
     RepositorySave(editor_save::Request),
 }
 
+impl Operation {
+    /// Variant name for diagnostic logs without file contents or secrets.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::RemoveMergedWorktree { .. } => "RemoveMergedWorktree",
+            Self::ProjectNavigation { .. } => "ProjectNavigation",
+            Self::AccountsRead => "AccountsRead",
+            Self::AccountLifecycle { .. } => "AccountLifecycle",
+            Self::AccountsCache { .. } => "AccountsCache",
+            Self::Skills { .. } => "Skills",
+            Self::AccountsUpdate { .. } => "AccountsUpdate",
+            Self::AccountLogin { .. } => "AccountLogin",
+            Self::AccountProbe { .. } => "AccountProbe",
+            Self::Discover { .. } => "Discover",
+            Self::List { .. } => "List",
+            Self::Read { .. } => "Read",
+            Self::Write { .. } => "Write",
+            Self::Git { .. } => "Git",
+            Self::AccountDefault { .. } => "AccountDefault",
+            Self::ReadImage { .. } => "ReadImage",
+            Self::ReadImageAsset { .. } => "ReadImageAsset",
+            Self::AccountReset { .. } => "AccountReset",
+            Self::AccountProbeAfterLogin { .. } => "AccountProbeAfterLogin",
+            Self::Repository(_) => "Repository",
+            Self::CloseSessions(_) => "CloseSessions",
+            Self::AccountsRefresh => "AccountsRefresh",
+            Self::StageImagePart(_) => "StageImagePart",
+            Self::CloseTerminalProof(_) => "CloseTerminalProof",
+            Self::CloseTerminalRetained(_) => "CloseTerminalRetained",
+            Self::ImageAssetSizes(_) => "ImageAssetSizes",
+            Self::ConversationHistory(_) => "ConversationHistory",
+            Self::StageFilePart(_) => "StageFilePart",
+            Self::ReadFilePart(_) => "ReadFilePart",
+            Self::ListPage { .. } => "ListPage",
+            Self::ImageStamps { .. } => "ImageStamps",
+            Self::RepositorySave(_) => "RepositorySave",
+        }
+    }
+}
+
 /// The most entries one [`Operation::ListPage`] answers with. Names are at
 /// most 255 bytes, so a page stays well inside one reply frame.
 pub const LIST_PAGE_ENTRIES: usize = 4096;
@@ -500,6 +541,43 @@ pub enum Reply {
     ImageStamps(Vec<Option<FileStamp>>),
     /// The save's metadata or part was accepted. Finish returns Repository.
     RepositorySavePending,
+}
+
+impl Reply {
+    /// Variant name for diagnostic logs without file contents or secrets.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Home { .. } => "Home",
+            Self::Accounts(_) => "Accounts",
+            Self::Skills(_) => "Skills",
+            Self::AccountProbe(_) => "AccountProbe",
+            Self::AccountRegistry(_) => "AccountRegistry",
+            Self::AccountLifecycle(_) => "AccountLifecycle",
+            Self::Login(_) => "Login",
+            Self::Project { .. } => "Project",
+            Self::Directory { .. } => "Directory",
+            Self::Text(_) => "Text",
+            Self::Saved => "Saved",
+            Self::MergedWorktreeRemoved(_) => "MergedWorktreeRemoved",
+            Self::ProjectNavigation(_) => "ProjectNavigation",
+            Self::SavedUnconfirmed { .. } => "SavedUnconfirmed",
+            Self::Image(_) => "Image",
+            Self::AccountReset(_) => "AccountReset",
+            Self::Repository(_) => "Repository",
+            Self::SessionsClosed(_) => "SessionsClosed",
+            Self::WorktreeCreated { .. } => "WorktreeCreated",
+            Self::ImageStaging { .. } => "ImageStaging",
+            Self::TerminalCloseProof(_) => "TerminalCloseProof",
+            Self::TerminalRetainedClosed => "TerminalRetainedClosed",
+            Self::ImageAssetSizes(_) => "ImageAssetSizes",
+            Self::ConversationHistory(_) => "ConversationHistory",
+            Self::FileStaging { .. } => "FileStaging",
+            Self::FilePart(_) => "FilePart",
+            Self::DirectoryPage { .. } => "DirectoryPage",
+            Self::ImageStamps(_) => "ImageStamps",
+            Self::RepositorySavePending => "RepositorySavePending",
+        }
+    }
 }
 
 /// The most paths one [`Operation::ImageStamps`] asks about.
@@ -2606,6 +2684,12 @@ pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loade
 }
 
 #[cfg(feature = "ui")]
+const UNEXPECTED_EDITOR_READ_REPLY: &str = "Couldn't read the file because the other computer sent an unreadable reply. Try again, or update cagents there.";
+
+#[cfg(feature = "ui")]
+const UNEXPECTED_EDITOR_SAVE_REPLY: &str = "Couldn't confirm whether the file was saved because the other computer sent an unreadable reply. Reload the file to check, or update cagents there.";
+
+#[cfg(feature = "ui")]
 fn editor_read_on(
     client: &mut crate::control::ControlClient,
     root: PathBuf,
@@ -2619,7 +2703,10 @@ fn editor_read_on(
         .map_err(reader_message)?;
     match reply {
         Some(editor::Reply::Read(loaded)) => Ok(loaded),
-        Some(editor::Reply::Saved(_)) => Err("Unexpected device editor reply".into()),
+        Some(editor::Reply::Saved(_)) => {
+            tracing::warn!("unexpected device editor reply: received Saved for Read");
+            Err(UNEXPECTED_EDITOR_READ_REPLY.into())
+        }
         None => match client
             .device_operation(Operation::Read { root, path })
             .map_err(reader_message)?
@@ -2628,7 +2715,13 @@ fn editor_read_on(
                 text,
                 revision: None,
             }),
-            _ => Err("Unexpected device editor reply".into()),
+            other => {
+                tracing::warn!(
+                    reply = other.kind_name(),
+                    "unexpected device reply for editor read"
+                );
+                Err(UNEXPECTED_EDITOR_READ_REPLY.into())
+            }
         },
     }
 }
@@ -2755,10 +2848,13 @@ pub fn request_editor_write(request: editor::Request) -> Result<editor::Saved, F
         Ok(None) => Err(unasked(
             "This device does not support versioned file saves.".into(),
         )),
-        Ok(Some(_)) => Err(FileSaveFailure {
-            message: "Unexpected device editor reply".into(),
-            outcome_unknown: true,
-        }),
+        Ok(Some(_)) => {
+            tracing::warn!("unexpected device editor reply: received Read for Write");
+            Err(FileSaveFailure {
+                message: UNEXPECTED_EDITOR_SAVE_REPLY.into(),
+                outcome_unknown: true,
+            })
+        }
         Err(error) => Err(editor_save_failure(error)),
     }
 }
