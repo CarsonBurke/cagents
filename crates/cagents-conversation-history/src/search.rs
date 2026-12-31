@@ -47,31 +47,98 @@ impl Keys {
         directory: &Path,
         summary: Option<&Summary>,
     ) -> Self {
-        Self {
-            title: title.to_lowercase(),
-            place: place.to_lowercase(),
-            said: summary
-                .into_iter()
-                .flat_map(said)
-                // On one line, as a query of several words is.
-                .map(one_line)
-                .collect::<Vec<_>>()
-                .join("\n")
-                .to_lowercase(),
-            facts: [
-                provider.label(),
-                summary
-                    .and_then(|summary| summary.model.as_deref())
-                    .unwrap_or_default(),
-                summary
-                    .and_then(|summary| summary.branch.as_deref())
-                    .unwrap_or_default(),
-                account,
-                &directory.to_string_lossy(),
-            ]
-            .join("\n")
-            .to_lowercase(),
+        let mut keys = Self::without_place(title, provider, account, directory, summary);
+        keys.set_place(place);
+        keys
+    }
+
+    /// Builds keys for everything known from a conversation's transcript and
+    /// launch, without `place`, so a background thread or cached index can do
+    /// the heavy lowercasing once and attach a place later.
+    pub fn without_place(
+        title: &str,
+        provider: Provider,
+        account: &str,
+        directory: &Path,
+        summary: Option<&Summary>,
+    ) -> Self {
+        let mut title_lower = String::with_capacity(title.len());
+        push_lowercase(&mut title_lower, title);
+
+        let mut said_lower = String::new();
+        if let Some(summary) = summary {
+            let cap = summary.asked.len()
+                + summary
+                    .last_reply
+                    .as_deref()
+                    .map_or(0, |reply| reply.len() + 1);
+            said_lower.reserve(cap);
+            let mut first = true;
+            for line in said(summary) {
+                if !first {
+                    said_lower.push('\n');
+                }
+                first = false;
+                push_one_line_lowercase(&mut said_lower, line);
+            }
         }
+
+        let provider_label = provider.label();
+        let model = summary
+            .and_then(|summary| summary.model.as_deref())
+            .unwrap_or_default();
+        let branch = summary
+            .and_then(|summary| summary.branch.as_deref())
+            .unwrap_or_default();
+        let directory_str = directory.to_string_lossy();
+        let mut facts = String::with_capacity(
+            provider_label.len()
+                + model.len()
+                + branch.len()
+                + account.len()
+                + directory_str.len()
+                + 4,
+        );
+        for (index, part) in [
+            provider_label,
+            model,
+            branch,
+            account,
+            directory_str.as_ref(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                facts.push('\n');
+            }
+            push_lowercase(&mut facts, part);
+        }
+
+        Self {
+            title: title_lower,
+            place: String::new(),
+            said: said_lower,
+            facts,
+        }
+    }
+
+    /// Sets the lowercased place on keys built with [`Self::without_place`].
+    pub fn set_place(&mut self, place: &str) {
+        self.place.clear();
+        push_lowercase(&mut self.place, place);
+    }
+
+    /// Appends an account name to the facts of keys built before the account
+    /// label was known.
+    pub fn add_fact(&mut self, fact: &str) {
+        if fact.is_empty() {
+            return;
+        }
+        if !self.facts.is_empty() {
+            self.facts.push('\n');
+        }
+        push_lowercase(&mut self.facts, fact);
     }
 
     /// Also finds the conversation by `message`, which its summary lacks.
@@ -79,12 +146,65 @@ impl Keys {
         if !self.said.is_empty() {
             self.said.push('\n');
         }
-        self.said.push_str(&one_line(message).to_lowercase());
+        push_one_line_lowercase(&mut self.said, message);
     }
+}
 
-    /// Whether the title or the place has `word` as typed.
-    fn name(&self, word: &str) -> bool {
-        self.title.contains(word) || self.place.contains(word)
+/// Lowercases `text`, taking an ASCII byte path when possible.
+pub fn lowercase(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    push_lowercase(&mut out, text);
+    out
+}
+
+fn push_lowercase(out: &mut String, text: &str) {
+    if text.is_ascii() {
+        out.reserve(text.len());
+        for byte in text.bytes() {
+            out.push(byte.to_ascii_lowercase() as char);
+        }
+    } else {
+        for ch in text.chars() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+}
+
+fn push_one_line_lowercase(out: &mut String, text: &str) {
+    if text.is_ascii() {
+        out.reserve(text.len());
+        let mut in_word = false;
+        let mut need_space = false;
+        for byte in text.bytes() {
+            if byte == b' ' || (0x09..=0x0d).contains(&byte) {
+                if in_word {
+                    need_space = true;
+                    in_word = false;
+                }
+            } else {
+                if need_space {
+                    out.push(' ');
+                    need_space = false;
+                }
+                out.push(byte.to_ascii_lowercase() as char);
+                in_word = true;
+            }
+        }
+    } else {
+        let mut first = true;
+        for word in text.split_whitespace() {
+            if !first {
+                out.push(' ');
+            }
+            first = false;
+            for ch in word.chars() {
+                for lower in ch.to_lowercase() {
+                    out.push(lower);
+                }
+            }
+        }
     }
 }
 
@@ -118,18 +238,34 @@ pub struct Query {
     /// Its words, one space between them.
     whole: String,
     words: Vec<String>,
+    whole_finder: memmem::Finder<'static>,
+    word_finders: Vec<memmem::Finder<'static>>,
 }
 
 impl Query {
     pub fn new(text: &str) -> Self {
-        let words: Vec<_> = text
-            .to_lowercase()
-            .split_whitespace()
-            .map(str::to_owned)
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Self {
+                whole: String::new(),
+                words: Vec::new(),
+                whole_finder: memmem::Finder::new(b"").into_owned(),
+                word_finders: Vec::new(),
+            };
+        }
+        let lower = lowercase(trimmed);
+        let words: Vec<String> = lower.split_whitespace().map(str::to_owned).collect();
+        let whole = words.join(" ");
+        let whole_finder = memmem::Finder::new(whole.as_bytes()).into_owned();
+        let word_finders = words
+            .iter()
+            .map(|word| memmem::Finder::new(word.as_bytes()).into_owned())
             .collect();
         Self {
-            whole: words.join(" "),
+            whole,
             words,
+            whole_finder,
+            word_finders,
         }
     }
 
@@ -144,69 +280,265 @@ impl Query {
         &self.whole
     }
 
+    /// Whether the title and place of `keys` already hold every word of the
+    /// query.
+    pub fn named_by(&self, keys: &Keys) -> bool {
+        self.named_with(keys, &keys.place)
+    }
+
+    fn named_with(&self, keys: &Keys, place: &str) -> bool {
+        let title = keys.title.as_bytes();
+        let place = place.as_bytes();
+        self.word_finders
+            .iter()
+            .all(|finder| finder.find(title).is_some() || finder.find(place).is_some())
+    }
+
     /// What of it is in `passages` of a conversation's messages.
     pub fn told<'a>(&self, passages: impl IntoIterator<Item = &'a str>) -> Told {
+        let mut lower = String::new();
         let mut told = Told::default();
+        let single = self.words.len() == 1;
+        let all_words_mask = if self.words.len() < 64 {
+            (1u64 << self.words.len()) - 1
+        } else {
+            u64::MAX
+        };
         for passage in passages {
-            let passage = passage.to_lowercase();
-            told.whole |= passage.contains(&self.whole);
-            told.together |= self.words.iter().all(|word| passage.contains(word));
-            for (index, word) in self.words.iter().enumerate().take(64) {
-                told.words |= u64::from(passage.contains(word.as_str())) << index;
+            lower.clear();
+            push_lowercase(&mut lower, passage);
+            self.accumulate_told(&mut told, lower.as_bytes(), single);
+            if told.whole && told.together && told.words == all_words_mask && self.words.len() <= 64
+            {
+                break;
             }
         }
         told
     }
 
+    /// What of it is in already-lowercased `passages` of a conversation's
+    /// messages.
+    pub fn told_lower<'a>(&self, passages: impl IntoIterator<Item = &'a str>) -> Told {
+        let mut told = Told::default();
+        let single = self.words.len() == 1;
+        let all_words_mask = if self.words.len() < 64 {
+            (1u64 << self.words.len()) - 1
+        } else {
+            u64::MAX
+        };
+        for passage in passages {
+            self.accumulate_told(&mut told, passage.as_bytes(), single);
+            if told.whole && told.together && told.words == all_words_mask && self.words.len() <= 64
+            {
+                break;
+            }
+        }
+        told
+    }
+
+    fn accumulate_told(&self, told: &mut Told, bytes: &[u8], single: bool) {
+        let mut all = true;
+        for (index, finder) in self.word_finders.iter().enumerate() {
+            let found = finder.find(bytes).is_some();
+            if found && index < 64 {
+                told.words |= 1u64 << index;
+            }
+            all &= found;
+        }
+        if all {
+            told.together = true;
+            if !told.whole {
+                told.whole = single || self.whole_finder.find(bytes).is_some();
+            }
+        }
+    }
+
     /// How `keys` fit, or `None` when some word is nowhere in them.
     pub fn fit(&self, keys: &Keys) -> Option<Fit> {
-        self.fit_told(keys, Told::default())
+        self.fit_parts(keys, &keys.place, Told::default)
     }
 
     /// How a conversation fits by its `keys` and by `more` that was said in it
     /// than they keep.
     pub fn fit_told(&self, keys: &Keys, more: Told) -> Option<Fit> {
+        self.fit_parts(keys, &keys.place, || more)
+    }
+
+    /// Like [`Self::fit_told`], computing `more` only when `keys`'s title,
+    /// place and kept messages do not already rank the conversation higher.
+    pub fn fit_with(&self, keys: &Keys, more: impl FnOnce() -> Told) -> Option<Fit> {
+        self.fit_parts(keys, &keys.place, more)
+    }
+
+    fn title_fit(&self, title: &str) -> Option<Fit> {
+        if title == self.whole {
+            return Some(Fit::Title);
+        }
+        if title.starts_with(&self.whole) {
+            return Some(Fit::TitleWord);
+        }
+        if self.whole.len() > title.len() {
+            return None;
+        }
+        let bytes = title.as_bytes();
+        let mut offset = 0;
+        let mut found = false;
+        while let Some(rel) = self.whole_finder.find(&bytes[offset..]) {
+            let pos = offset + rel;
+            if crate::search_match::starts_at_boundary(title, pos) {
+                return Some(Fit::TitleWord);
+            }
+            found = true;
+            offset = pos + 1;
+            if offset + self.whole.len() > bytes.len() {
+                break;
+            }
+        }
+        found.then_some(Fit::InTitle)
+    }
+
+    fn fit_parts(&self, keys: &Keys, place: &str, more: impl FnOnce() -> Told) -> Option<Fit> {
         if self.words.is_empty() {
             return Some(Fit::Title);
         }
-        match crate::search_match::score(&keys.title, &self.whole) {
-            Some(0) => return Some(Fit::Title),
-            Some(..3_000) => return Some(Fit::TitleWord),
-            Some(..LOOSE) => return Some(Fit::InTitle),
-            _ => {}
+        if let Some(fit) = self.title_fit(&keys.title) {
+            return Some(fit);
         }
-        if self.words.iter().all(|word| keys.name(word)) {
+        let title_bytes = keys.title.as_bytes();
+        let place_bytes = place.as_bytes();
+        let said_bytes = keys.said.as_bytes();
+        let facts_bytes = keys.facts.as_bytes();
+
+        if self.words.len() == 1 {
+            // Already known not to be in `keys.title`.
+            if self.whole_finder.find(place_bytes).is_some() {
+                return Some(Fit::Named);
+            }
+            if self.whole_finder.find(said_bytes).is_some() {
+                return Some(Fit::Said);
+            }
+            let more = more();
+            if more.whole {
+                return Some(Fit::Said);
+            }
+            if more.together {
+                return Some(Fit::Together);
+            }
+            if more.has(0) {
+                return Some(Fit::Words);
+            }
+            if self.whole_finder.find(facts_bytes).is_some() {
+                return Some(Fit::Facts);
+            }
+            return (is_subsequence(&keys.title, &self.whole)
+                || is_subsequence(place, &self.whole))
+            .then_some(Fit::Loose);
+        }
+
+        // Multi-word query (`words.len() >= 2`): `Fit::Loose` never applies.
+        let mut in_name_mask = 0u64;
+        let mut in_name_extra = Vec::new();
+        let mut all_in_name = true;
+        for (index, finder) in self.word_finders.iter().enumerate() {
+            let in_name = finder.find(title_bytes).is_some() || finder.find(place_bytes).is_some();
+            if in_name {
+                if index < 64 {
+                    in_name_mask |= 1u64 << index;
+                } else {
+                    in_name_extra.push(index);
+                }
+            } else {
+                all_in_name = false;
+            }
+        }
+        if all_in_name {
             return Some(Fit::Named);
         }
-        let has = |key: &str, text: &str| memmem::find(key.as_bytes(), text.as_bytes()).is_some();
-        if more.whole || has(&keys.said, &self.whole) {
+
+        let is_in_name = |index: usize| {
+            if index < 64 {
+                (in_name_mask >> index) & 1 == 1
+            } else {
+                in_name_extra.binary_search(&index).is_ok()
+            }
+        };
+
+        // Check words absent from title/place against `keys.said` once before
+        // running the whole-phrase search on `keys.said` or checking lines:
+        // if any word is absent from `keys.said`, neither `whole` nor any
+        // single line of `keys.said` can match.
+        let mut missing_said_mask = 0u64;
+        let mut missing_said_extra = Vec::new();
+        let mut all_in_said = true;
+        for (index, finder) in self.word_finders.iter().enumerate() {
+            if is_in_name(index) {
+                continue;
+            }
+            if finder.find(said_bytes).is_none() {
+                all_in_said = false;
+                if index < 64 {
+                    missing_said_mask |= 1u64 << index;
+                } else {
+                    missing_said_extra.push(index);
+                }
+            }
+        }
+        if all_in_said && self.whole_finder.find(said_bytes).is_some() {
             return Some(Fit::Said);
         }
-        let together = |message: &str| self.words.iter().all(|word| has(message, word));
-        if more.together || keys.said.lines().any(together) {
+        let more = more();
+        if more.whole {
+            return Some(Fit::Said);
+        }
+        if more.together {
             return Some(Fit::Together);
         }
-        let told = |(index, word): (usize, &String)| {
-            keys.name(word) || has(&keys.said, word) || more.has(index)
-        };
-        if self.words.iter().enumerate().all(told) {
-            return Some(Fit::Words);
+
+        let mut all_in_words = true;
+        if !all_in_said {
+            let mut check_missing = |index: usize| -> Option<()> {
+                if more.has(index) {
+                    return Some(());
+                }
+                all_in_words = false;
+                self.word_finders[index].find(facts_bytes)?;
+                Some(())
+            };
+            let mut bits = missing_said_mask;
+            while bits != 0 {
+                let index = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                check_missing(index)?;
+            }
+            for index in missing_said_extra {
+                check_missing(index)?;
+            }
         }
-        if self
-            .words
-            .iter()
-            .enumerate()
-            .all(|word| told(word) || has(&keys.facts, word.1))
-        {
-            return Some(Fit::Facts);
+
+        if all_in_said {
+            let name_words_in_said = self
+                .word_finders
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| is_in_name(*index))
+                .all(|(_, finder)| finder.find(said_bytes).is_some());
+            if name_words_in_said
+                && keys.said.lines().any(|line| {
+                    let line_bytes = line.as_bytes();
+                    self.word_finders
+                        .iter()
+                        .all(|finder| finder.find(line_bytes).is_some())
+                })
+            {
+                return Some(Fit::Together);
+            }
         }
-        let [word] = self.words.as_slice() else {
-            return None;
-        };
-        [&keys.title, &keys.place]
-            .into_iter()
-            .any(|key| crate::search_match::score(key, word).is_some())
-            .then_some(Fit::Loose)
+
+        if all_in_words {
+            Some(Fit::Words)
+        } else {
+            Some(Fit::Facts)
+        }
     }
 
     /// What one of the messages in `said` holds around what the title, the
@@ -233,15 +565,34 @@ impl Query {
         shown: &[&str],
         lead: usize,
     ) -> Option<(usize, String)> {
-        if self.words.iter().all(|word| keys.name(word)) {
+        self.passage_of_with_place(keys, &keys.place, said, shown, lead)
+    }
+
+    fn passage_of_with_place(
+        &self,
+        keys: &Keys,
+        place: &str,
+        said: &[&str],
+        shown: &[&str],
+        lead: usize,
+    ) -> Option<(usize, String)> {
+        if self.named_with(keys, place) {
             return None;
         }
         let shown: Vec<_> = shown
             .iter()
-            .map(|text| one_line(text).to_lowercase())
+            .map(|text| {
+                let mut line = String::with_capacity(text.len());
+                push_one_line_lowercase(&mut line, text);
+                line
+            })
             .collect();
-        let seen = |text: &String| shown.iter().any(|shown| shown.contains(text.as_str()));
-        if seen(&self.whole) {
+        let seen = |finder: &memmem::Finder<'static>| {
+            shown
+                .iter()
+                .any(|shown| finder.find(shown.as_bytes()).is_some())
+        };
+        if seen(&self.whole_finder) {
             return None;
         }
         let mut messages = said.iter().enumerate();
@@ -250,15 +601,23 @@ impl Query {
         if whole.is_some() {
             return whole;
         }
+        let title_bytes = keys.title.as_bytes();
+        let place_bytes = place.as_bytes();
         let lacking: Vec<_> = self
             .words
             .iter()
-            .filter(|word| !keys.name(word) && !seen(word))
+            .zip(&self.word_finders)
+            .filter(|(_, finder)| {
+                finder.find(title_bytes).is_none()
+                    && finder.find(place_bytes).is_none()
+                    && !seen(finder)
+            })
             .collect();
         // How many of them `text` has, and the first it has before a later one.
         let has = |text: &str| {
-            let text = text.to_lowercase();
-            let mut has = (0..lacking.len()).filter(|&word| text.contains(lacking[word].as_str()));
+            let text = lowercase(text);
+            let bytes = text.as_bytes();
+            let mut has = (0..lacking.len()).filter(|&word| lacking[word].1.find(bytes).is_some());
             let first = has.next();
             (usize::from(first.is_some()) + has.count(), Reverse(first))
         };
@@ -271,9 +630,32 @@ impl Query {
         let passages = lacking
             .iter()
             .rev()
-            .filter_map(|word| around(said, word, lead));
+            .filter_map(|(word, _)| around(said, word, lead));
         Some((index, passages.max_by_key(|passage| has(passage))?))
     }
+}
+
+fn is_subsequence(candidate: &str, needle: &str) -> bool {
+    if needle.len() > candidate.len() {
+        return false;
+    }
+    if needle.is_ascii() {
+        let mut haystack = candidate.as_bytes();
+        for &byte in needle.as_bytes() {
+            let Some(pos) = memchr::memchr(byte, haystack) else {
+                return false;
+            };
+            haystack = &haystack[pos + 1..];
+        }
+        return true;
+    }
+    let mut remaining = candidate.chars();
+    for expected in needle.chars() {
+        if !remaining.any(|actual| actual == expected) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Leaves out of `found` what has only the letters of the query's word, unless
@@ -311,10 +693,6 @@ impl Told {
         word < 64 && (self.words >> word) & 1 == 1
     }
 }
-
-/// Where [`crate::search_match::score`] starts scoring a match of only the
-/// letters, in order.
-const LOOSE: usize = 4_000;
 
 /// Characters of a [`Query::passage`] before its match, where there is room
 /// to read them, and in all.
@@ -394,7 +772,7 @@ struct Index {
     labels: Vec<String>,
     listing: Listing,
     read: usize,
-    found: Vec<Found>,
+    found: Vec<(Found, Keys)>,
     seen: std::collections::HashSet<(Provider, String)>,
     opened: Instant,
     used: Instant,
@@ -469,7 +847,14 @@ impl Index {
                 };
                 // Accounts that share a history list it once.
                 if self.seen.insert((account.provider, found.id().to_owned())) {
-                    self.found.push(found);
+                    let keys = Keys::without_place(
+                        &found.title,
+                        account.provider,
+                        &self.labels[found.seed],
+                        found.directory(),
+                        Some(&found.summary),
+                    );
+                    self.found.push((found, keys));
                 }
             }
         }
@@ -486,30 +871,31 @@ impl Index {
             let provider = self.accounts.get(found.seed)?.provider;
             heard.get(&(provider, found.id())).copied()
         };
-        let mut ranked: Vec<(Fit, &Found, Option<usize>, Keys)> = self
+        let place_names: Vec<String> = search
+            .places
+            .iter()
+            .map(|place| lowercase(&place.name))
+            .collect();
+        let mut places = PlaceLookup::new(search);
+        let mut ranked: Vec<(Fit, &Found, Option<usize>, &Keys)> = self
             .found
             .iter()
-            .filter_map(|found| {
+            .filter_map(|(found, keys)| {
                 let account = self.accounts.get(found.seed)?;
                 if let Some((id, conversation)) = &search.exact
                     && (account.id() != *id || found.id() != conversation)
                 {
                     return None;
                 }
-                let place = place(search, found.directory());
+                let place = places.find(found.directory());
                 if search.placed_only && place.is_none() {
                     return None;
                 }
-                let keys = Keys::new(
-                    &found.title,
-                    place.map_or("", |place| &search.places[place].name),
-                    account.provider,
-                    &self.labels[found.seed],
-                    found.directory(),
-                    Some(&found.summary),
-                );
-                let told = heard(found).map(Told::from).unwrap_or_default();
-                Some((query.fit_told(&keys, told)?, found, place, keys))
+                let place_name = place.map_or("", |place| place_names[place].as_str());
+                let fit = query.fit_parts(keys, place_name, || {
+                    heard(found).map(Told::from).unwrap_or_default()
+                })?;
+                Some((fit, found, place, keys))
             })
             .collect();
         keep_written(&mut ranked, |(fit, ..)| *fit);
@@ -522,7 +908,8 @@ impl Index {
             .take(search.limit.min(wire::MAX_HITS))
             .map(|(_, found, place, keys)| {
                 let passages = heard(found).map_or(&[][..], |heard| heard.passages.as_slice());
-                self.hit(found, *place, keys, &query, passages)
+                let place_name = place.map_or("", |place| place_names[place].as_str());
+                self.hit(found, *place, keys, place_name, &query, passages)
             })
             .collect();
         wire::Found {
@@ -538,6 +925,7 @@ impl Index {
         found: &Found,
         place: Option<usize>,
         keys: &Keys,
+        place_name: &str,
         query: &Query,
         heard: &[Passage],
     ) -> Hit {
@@ -561,7 +949,9 @@ impl Index {
             messages: summary.messages(),
             last_prompt: shown(summary.last_prompt.as_deref()),
             last_reply: shown(summary.last_reply.as_deref()),
-            passage: query.passage(keys, &said, &[], LEAD),
+            passage: query
+                .passage_of_with_place(keys, place_name, &said, &[], LEAD)
+                .map(|(_, passage)| passage),
         }
     }
 }
@@ -577,24 +967,66 @@ fn shown(excerpt: Option<&str>) -> Option<String> {
     Some(shown)
 }
 
-/// The innermost of the search's places that holds `directory`, unless a
-/// directory elsewhere holds it further in.
+/// Looks up the innermost of a search's places that holds each folder, unless
+/// a directory elsewhere holds it further in, memoized by folder.
 #[cfg(feature = "host")]
-fn place(search: &Search, directory: &Path) -> Option<usize> {
-    let depth = |root: &Path| {
-        directory
-            .starts_with(root)
-            .then(|| root.components().count())
-    };
-    let elsewhere = search.elsewhere.iter().filter_map(|root| depth(root)).max();
-    search
-        .places
-        .iter()
-        .enumerate()
-        .filter_map(|(index, place)| Some((depth(&place.root)?, index)))
-        .max()
-        .filter(|(place, _)| elsewhere.is_none_or(|elsewhere| *place >= elsewhere))
-        .map(|(_, index)| index)
+struct PlaceLookup<'a> {
+    places: HashMap<&'a Path, (usize, usize)>,
+    elsewhere: HashMap<&'a Path, usize>,
+    folders: HashMap<&'a Path, Option<usize>>,
+}
+
+#[cfg(feature = "host")]
+impl<'a> PlaceLookup<'a> {
+    fn new(search: &'a Search) -> Self {
+        let mut places: HashMap<&'a Path, (usize, usize)> =
+            HashMap::with_capacity(search.places.len());
+        for (index, place) in search.places.iter().enumerate() {
+            let depth = place.root.components().count();
+            places
+                .entry(place.root.as_path())
+                .and_modify(|entry| *entry = (*entry).max((depth, index)))
+                .or_insert((depth, index));
+        }
+        let mut elsewhere: HashMap<&'a Path, usize> =
+            HashMap::with_capacity(search.elsewhere.len());
+        for root in &search.elsewhere {
+            let depth = root.components().count();
+            elsewhere
+                .entry(root.as_path())
+                .and_modify(|entry| *entry = (*entry).max(depth))
+                .or_insert(depth);
+        }
+        Self {
+            places,
+            elsewhere,
+            folders: HashMap::new(),
+        }
+    }
+
+    fn find(&mut self, directory: &'a Path) -> Option<usize> {
+        if self.places.is_empty() {
+            return None;
+        }
+        if let Some(&cached) = self.folders.get(directory) {
+            return cached;
+        }
+        let mut best_place: Option<(usize, usize)> = None;
+        let mut best_elsewhere: Option<usize> = None;
+        for ancestor in directory.ancestors() {
+            if let Some(&entry) = self.places.get(ancestor) {
+                best_place = Some(best_place.map_or(entry, |best| best.max(entry)));
+            }
+            if let Some(&depth) = self.elsewhere.get(ancestor) {
+                best_elsewhere = Some(best_elsewhere.map_or(depth, |best| best.max(depth)));
+            }
+        }
+        let found = best_place
+            .filter(|(place, _)| best_elsewhere.is_none_or(|elsewhere| *place >= elsewhere))
+            .map(|(_, index)| index);
+        self.folders.insert(directory, found);
+        found
+    }
 }
 
 /// A reading kept for the next search, and the cache it holds with it.
@@ -1253,6 +1685,84 @@ mod tests {
         assert_eq!(
             found.hits[0].passage.as_deref(),
             Some("It is the marmalade clause")
+        );
+    }
+
+    #[test]
+    fn prebuilt_keys_and_lazy_fit_match_direct_keys_across_tiers() {
+        let summary = Summary {
+            id: "s1".into(),
+            directory: PathBuf::from("/w/Shop"),
+            model: Some("Claude-Sonnet".into()),
+            branch: Some("Feat/Rounding".into()),
+            asked: "Check\tthe  Invoice\x0bline\nSend LEDGER to ZÜRICH".into(),
+            last_reply: Some("All   DONE\nin İzmir".into()),
+            ..Default::default()
+        };
+        let direct = Keys::new(
+            "Fix xa-a-a xå-å-å",
+            "Shop › Main",
+            Provider::Claude,
+            "Work",
+            Path::new("/w/Shop"),
+            Some(&summary),
+        );
+        let mut prebuilt = Keys::without_place(
+            "Fix xa-a-a xå-å-å",
+            Provider::Claude,
+            "",
+            Path::new("/w/Shop"),
+            Some(&summary),
+        );
+        prebuilt.set_place("Shop › Main");
+        prebuilt.add_fact("Work");
+
+        for text in [
+            "",
+            "fix xa-a-a xå-å-å",
+            "a-a",
+            "å-å",
+            "xa-a",
+            "fix main",
+            "check the invoice line",
+            "ledger zürich",
+            "invoice zürich",
+            "invoice work",
+            "invoice claude-sonnet",
+            "invoice feat/rounding",
+            "izmir",
+            "fxa",
+            "xåå",
+            "missing",
+            "invoice missing",
+        ] {
+            let query = Query::new(text);
+            assert_eq!(
+                query.fit(&prebuilt),
+                query.fit(&direct),
+                "fit mismatch for query={text:?}"
+            );
+        }
+
+        // `fit_with` skips computing `more` when title, place, or kept `said`
+        // already ranks the conversation at least as high as `Fit::Said`.
+        let mut called = false;
+        let query = Query::new("fix main");
+        assert_eq!(
+            query.fit_with(&direct, || {
+                called = true;
+                Told::default()
+            }),
+            Some(Fit::Named)
+        );
+        assert!(!called, "Named hit should not compute `more`");
+
+        let query = Query::new("invoice rounding");
+        let passages = ["The INVOICE was sent", "rounding is off"];
+        let lower: Vec<String> = passages.iter().map(|p| lowercase(p)).collect();
+        assert_eq!(
+            query.told_lower(lower.iter().map(String::as_str)),
+            query.told(passages)
         );
     }
 }

@@ -3377,10 +3377,10 @@ impl Cagents {
                 task
             }
             Message::ResumeConversation(action) => {
-                // The picker's search, what was heard of it, its scope, the
-                // row under the pointer and how far its list is scrolled are
-                // its own: the pointer crossing rows must not rebuild every
-                // card's chrome.
+                // The picker's search, what was heard of it, its indexed and
+                // listed rows, its scope, the row under the pointer and how far
+                // its list is scrolled are its own: indexing batches and moving
+                // the pointer must not rebuild every card's chrome.
                 if matches!(
                     action,
                     resume_ui::Action::Query(_)
@@ -3388,6 +3388,8 @@ impl Cagents {
                         | resume_ui::Action::Point(..)
                         | resume_ui::Action::Scrolled { .. }
                         | resume_ui::Action::Heard(..)
+                        | resume_ui::Action::Indexed(..)
+                        | resume_ui::Action::Listed(..)
                 ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
