@@ -225,6 +225,69 @@ pub(super) fn models(
     reply::<AccountModels>(frame, proof, encoded, Vec::new())
 }
 
+/// Reads or changes whether a Codex account has settings of its own. Only the
+/// person may, as for adding and removing accounts.
+pub(super) fn own_settings(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::{
+        account::{
+            Account,
+            home::Homes,
+            registry::{LIST_PATIENCE, Store, patiently},
+        },
+        agent::Provider,
+    };
+
+    let AccountOwnSettings { key, own, discard } = payload(frame)?;
+    let gate = control_gate(host);
+    let shared = gate.try_shared().ok_or_else(control_gate::busy)?;
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::DeviceOperation {
+            operation: device_service::Operation::AccountLifecycle {
+                operation: crate::account::remote::Operation::Abandon {
+                    provider: Provider::Codex,
+                    key,
+                },
+            },
+        },
+    )?;
+    drop(shared);
+    let invalid =
+        |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    let homes = Homes::installation()
+        .ok_or_else(|| invalid("The device has no account data directory".into()))?;
+    let system = Account::system(Provider::Codex)
+        .resolved_home()
+        .ok_or_else(|| invalid("Codex has no home folder on this device".into()))?;
+    let listed = Store::installation()
+        .ok_or_else(|| invalid("The account registry is unavailable".into()))?
+        .load()
+        .map_err(|error| invalid(error.to_string()))?
+        .contains_managed_home(&homes, Provider::Codex, key);
+    if !listed {
+        return Err(invalid("This account is no longer on the device".into()));
+    }
+    let settings = patiently(LIST_PATIENCE, || {
+        let _changing = own
+            .is_some()
+            .then(|| homes.try_lifecycle_lock())
+            .transpose()?;
+        match own {
+            None => homes.own_settings(key, &system),
+            Some(true) => homes.keep_own_settings(key, &system),
+            Some(false) => homes.share_settings(key, &system, discard),
+        }
+    })
+    .map_err(|error| invalid(error.to_string()))?;
+    reply::<AccountOwnSettings>(frame, proof, settings, Vec::new())
+}
+
 /// Non-secret model catalog across configured providers and accounts, admitted
 /// under the same baseline read permission as [`report`].
 pub(super) fn model_catalog(

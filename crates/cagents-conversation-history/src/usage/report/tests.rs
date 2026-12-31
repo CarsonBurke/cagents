@@ -314,6 +314,7 @@ fn chats_without_figures_are_counted_as_missing() {
         began: began(&[
             (Provider::Claude, "one"),
             (Provider::Claude, "gone"),
+            (Provider::Muse, "muse-missing"),
             (Provider::Antigravity, "a"),
             (Provider::Antigravity, "b"),
         ]),
@@ -357,11 +358,16 @@ fn chats_without_figures_are_counted_as_missing() {
         [
             (Provider::Antigravity, MissingReason::NotKept, 3),
             (Provider::Claude, MissingReason::NoRecord, 1),
+            (Provider::Muse, MissingReason::NoRecord, 1),
         ]
     );
     assert_eq!(
         missing_on(&record, Some("claude:/home")),
         [(Provider::Claude, MissingReason::NoRecord, 1)]
+    );
+    assert_eq!(
+        missing_on(&record, Some("muse:/home")),
+        [(Provider::Muse, MissingReason::NoRecord, 1)]
     );
     // Its record may be one of those still to be read.
     record.0.progress.left = 1;

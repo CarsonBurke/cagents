@@ -619,3 +619,114 @@ fn a_window_remembers_which_chats_have_no_tab() {
     press(&mut app, Command::ReopenPane);
     assert!(has_tab(&app, working));
 }
+
+/// A channel's row shows the icon and number of the tabs the channel shows.
+/// A chat whose tab was closed still marks the row as at work, and is who the
+/// row shows once no tab is left.
+#[test]
+fn a_row_counts_the_tabs_its_channel_shows() {
+    use crate::agent::{Activity, Provider};
+    use crate::sidebar::ChannelMember;
+    let mut app = context_inspector_test_app(false);
+    let working = working_chat(&mut app, "working");
+    let kept = live_chat(&mut app, Some("kept"));
+    let beside = live_chat(&mut app, Some("beside"));
+    let [tokens, _] = in_channels(&mut app, &[working, kept], &[beside]);
+    for (card, provider, state) in [
+        (working, Provider::Claude, ActivityState::Working),
+        (kept, Provider::Codex, ActivityState::Idle),
+    ] {
+        app.sidebar_state
+            .set_card_activity(card, Activity::new(provider, state));
+    }
+    app.refresh_sidebar_channels();
+    let row = |app: &Cagents| {
+        let row = app.sidebar_model.projects[0]
+            .channels
+            .iter()
+            .find(|row| row.id == tokens)
+            .unwrap();
+        let Some(ChannelMember::Agent(lead, _)) = row.members.lead() else {
+            panic!("an agent leads the row");
+        };
+        (lead, row.members.len(), row.chats)
+    };
+    assert_eq!(row(&app), (Provider::Claude, 2, 2));
+
+    drop(app.focus_workspace_card(kept));
+    drop(app.update(Message::CloseCard(working)));
+    assert!(app.is_put_away(working));
+    assert_eq!(row(&app), (Provider::Codex, 1, 1));
+    assert_eq!(
+        app.sidebar_model.projects[0].channels[0].activity,
+        Some(ActivityState::Working),
+        "the chat still marks the row"
+    );
+    assert!(app.sidebar_state.offers_closed_tabs(tokens));
+
+    drop(app.update(Message::Sidebar(SidebarAction::ReopenTabs(tokens))));
+    assert_eq!(row(&app), (Provider::Claude, 2, 2));
+
+    // With no tab left, the row shows the chat that pressing it brings back.
+    drop(app.focus_workspace_card(working));
+    drop(app.update(Message::CloseCard(working)));
+    Arc::make_mut(&mut app.durable).channels[0].cards = vec![working];
+    drop(app.navigate_to_channel(app.durable.channels[1].id));
+    app.refresh_sidebar_channels();
+    assert_eq!(row(&app), (Provider::Claude, 1, 1));
+}
+
+/// A channel with one tab shows it where it belongs on every visit. A closed
+/// tab whose chat works on, on either side of it, makes no difference.
+#[test]
+fn a_channel_with_one_tab_is_at_rest_on_every_visit() {
+    enum Closed {
+        None,
+        Before,
+        After,
+    }
+    for closed in [Closed::None, Closed::Before, Closed::After] {
+        let mut app = context_inspector_test_app(false);
+        app.workspace.resize_viewport(1_000.0);
+        let (kept, cards) = match closed {
+            Closed::None => {
+                let kept = live_chat(&mut app, Some("kept"));
+                (kept, vec![kept])
+            }
+            Closed::Before => {
+                let working = working_chat(&mut app, "working");
+                let kept = live_chat(&mut app, Some("kept"));
+                (kept, vec![working, kept])
+            }
+            Closed::After => {
+                let kept = live_chat(&mut app, Some("kept"));
+                (kept, vec![kept, working_chat(&mut app, "working")])
+            }
+        };
+        let beside = live_chat(&mut app, Some("beside"));
+        let [tokens, orders] = in_channels(&mut app, &cards, &[beside]);
+        drop(app.focus_workspace_card(kept));
+        for card in cards.iter().copied().filter(|card| *card != kept) {
+            drop(app.update(Message::CloseCard(card)));
+            assert!(!has_tab(&app, card) && app.workspace.is_hidden(card));
+        }
+
+        for visit in ["first", "second", "third"] {
+            press_row(&mut app, orders);
+            assert_eq!(app.workspace.focused(), Some(beside));
+            assert!(!app.workspace.is_animating(), "{visit}");
+            if visit == "first" {
+                app.channel_offsets.clear();
+            }
+            press_row(&mut app, tokens);
+            assert_eq!(app.workspace.focused(), Some(kept));
+            assert!(!app.workspace.is_animating(), "{visit}");
+            assert_eq!(app.workspace.camera().offset(), 0.0);
+            assert_eq!(
+                app.workspace.presentation_geometry(),
+                app.workspace.geometry(),
+                "{visit}"
+            );
+        }
+    }
+}

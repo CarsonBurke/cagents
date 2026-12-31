@@ -1030,6 +1030,7 @@ fn public_classification_and_staged_routing_preserve_reads_and_users() {
     for args in [
         vec!["project".into(), "list".into()],
         vec!["channel".into(), "list".into()],
+        vec!["pane".into(), "list".into()],
     ] {
         let cli = parse(&args);
         assert!(!legacy_model_command_mutates(&cli.command));
@@ -1040,6 +1041,7 @@ fn public_classification_and_staged_routing_preserve_reads_and_users() {
         match cli.command {
             TopCommand::Project { command } => assert!(!project_command_mutates(&command)),
             TopCommand::Channel { command } => assert!(!channel_command_mutates(&command)),
+            TopCommand::Pane { command } => assert!(!pane_command_mutates(&command)),
             _ => unreachable!(),
         }
     }

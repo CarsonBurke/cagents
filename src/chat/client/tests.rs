@@ -3837,6 +3837,93 @@ fn negotiate_with_restore_intent(
     (outcome, worker.join().unwrap(), recovery)
 }
 
+/// Asks to join `saved`, which the daemon refuses for good, and answers the
+/// look at its chats that follows with `hosted`.
+fn join_refused_for_good(
+    live: &HostSessionProof,
+    saved: Session,
+    hosted: Vec<Session>,
+) -> (
+    Result<ClientRequest, StartFailure>,
+    Option<(Session, Session)>,
+) {
+    let (mut client, mut server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let proof = live.clone();
+    let worker = thread::spawn(move || {
+        let request = read_existing_only_request(&mut server);
+        let refusal = ServerMessage::Error(ipc::ProtocolError::new(
+            ipc::ProtocolErrorCode::InvalidRequest,
+            "fixture: not the exact former conversation",
+            false,
+        ));
+        write_recovery_reply(&mut server, &request, &proof, refusal, true);
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        let inventory: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        assert!(matches!(inventory.request, ClientRequest::ChatList));
+        let answer = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(inventory.request_id),
+            proof,
+            message: ServerMessage::Response {
+                response: ServerResponse::ChatListed { sessions: hosted },
+            },
+        };
+        codec.write(&mut server, &answer).unwrap();
+        // Nothing else is asked, and least of all a start.
+        let more: Option<ClientEnvelope> = codec.read(&mut server).ok().flatten();
+        assert!(more.is_none());
+    });
+    let mut recovery = None;
+    let outcome = restore(
+        &mut client,
+        &mut FrameCodec::new(ipc::MAX_FRAME_BYTES),
+        &mut 2,
+        live,
+        saved,
+        &mut recovery,
+        &mut None,
+        Intent::RestoreExisting,
+        Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
+        None,
+        &|_| {},
+    );
+    drop(client);
+    worker.join().unwrap();
+    (outcome, recovery)
+}
+
+#[test]
+fn a_chat_refused_for_good_is_joined_as_the_daemon_describes_it() {
+    let live = host_proof("successor");
+    let saved = omp_card(Some(CONVERSATION), Some(host_proof("former")));
+    let mut hosted = saved.clone();
+    hosted.proof = Some(live.clone());
+    let (outcome, recovery) = join_refused_for_good(&live, saved.clone(), vec![hosted.clone()]);
+    assert!(
+        matches!(&outcome, Ok(ClientRequest::ChatAttach { session }) if *session == hosted),
+        "{outcome:?}"
+    );
+    assert_eq!(recovery, Some((saved.clone(), hosted.clone())));
+
+    let mut other = hosted.clone();
+    other.id = TerminalId::new();
+    let mut elsewhere = hosted.clone();
+    elsewhere.launch.session_id = Some("another-conversation".into());
+    for sessions in [vec![], vec![other], vec![elsewhere]] {
+        let (outcome, recovery) = join_refused_for_good(&live, saved.clone(), sessions);
+        let refusal = outcome.expect_err("another chat is not joined in its place");
+        assert_eq!(refusal.recovery, super::super::Recovery::Blocked);
+        assert_eq!(
+            refusal.message,
+            "fixture: not the exact former conversation"
+        );
+        assert_eq!(recovery, None);
+    }
+}
+
 #[test]
 fn a_missing_daemon_owned_chat_reopens_only_on_an_explicit_retry() {
     use ipc::ProtocolErrorCode::TerminalNotFound;
@@ -4044,7 +4131,8 @@ fn recovery_restore_missing_claude_and_codex_never_prepare_or_start_a_provider()
                     server
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
-                    for step in 0..2 {
+                    // A lasting refusal is checked once against what runs.
+                    for step in 0..if proofless { 2 } else { 3 } {
                         let envelope = read_existing_only_request(&mut server);
                         let message = match (step, envelope.request.clone()) {
                             (0, ClientRequest::Connect { .. }) => ServerMessage::Response {
@@ -4054,6 +4142,9 @@ fn recovery_restore_missing_claude_and_codex_never_prepare_or_start_a_provider()
                                 },
                             },
                             (1, ClientRequest::ChatList) if proofless => ServerMessage::Response {
+                                response: ServerResponse::ChatListed { sessions: vec![] },
+                            },
+                            (2, ClientRequest::ChatList) => ServerMessage::Response {
                                 response: ServerResponse::ChatListed { sessions: vec![] },
                             },
                             (1, ClientRequest::ResolveUpgradeChat { source })
@@ -4136,11 +4227,13 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
         let expected = source.clone();
         let live = host_proof("recovery");
         let (stream, mut server) = UnixStream::pair().unwrap();
+        // A lasting refusal is checked once against what runs.
+        let blocked = recovery == super::super::Recovery::Blocked;
         let worker = thread::spawn(move || {
             server
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            for step in 0..2 {
+            for step in 0..if blocked { 3 } else { 2 } {
                 let envelope = read_existing_only_request(&mut server);
                 let message = match (step, envelope.request.clone()) {
                     (0, ClientRequest::Connect { .. }) => ServerMessage::Response {
@@ -4156,6 +4249,9 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
                             retryable,
                         ))
                     }
+                    (2, ClientRequest::ChatList) => ServerMessage::Response {
+                        response: ServerResponse::ChatListed { sessions: vec![] },
+                    },
                     other => {
                         panic!("read-only restore must not prepare or start a provider: {other:?}")
                     }

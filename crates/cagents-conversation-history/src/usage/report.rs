@@ -264,10 +264,13 @@ pub fn report(
     };
     for ((provider, _), ran_ms) in &ran {
         let reason = match *provider {
-            provider if provider.is_acp() => MissingReason::NotKept,
-            Provider::Claude | Provider::Codex | Provider::Omp if looked(*ran_ms) => {
+            Provider::Claude | Provider::Codex | Provider::Omp | Provider::Muse => {
+                if !looked(*ran_ms) {
+                    continue;
+                }
                 MissingReason::NoRecord
             }
+            provider if provider.is_acp() => MissingReason::NotKept,
             _ => continue,
         };
         *missing.entry((*provider, reason)).or_default() += 1;

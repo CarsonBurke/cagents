@@ -521,10 +521,7 @@ impl Cagents {
             && (runtime.resume_failed
                 || (runtime.disconnected
                     && runtime.connect == saved_view::Connect::Failed
-                    && matches!(
-                        runtime.rejoin,
-                        reattach::Rejoin::Left | reattach::Rejoin::Lingering
-                    )))
+                    && runtime.rejoin.is_for_the_reader()))
         {
             // The line that says it didn't start again says this too, and its
             // Retry sends the message.

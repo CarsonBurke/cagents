@@ -2538,10 +2538,7 @@ impl Application for Cagents {
                 widget::Id::new("device.switch.advice.said"),
                 switch_advice,
             ),
-            crate::interaction::said(
-                widget::Id::new("worktree.deletion.said"),
-                self.project_ui.failure_said(),
-            ),
+            self.project_ui.deletion_announcements(),
         ])
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2721,6 +2718,7 @@ impl Application for Cagents {
         let places_page = (self.dispatching == 0 && !moves_only_camera)
             .then(|| self.places_page_if_owed())
             .flatten();
+        let strip = self.workspace_view_generation;
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
@@ -2742,6 +2740,11 @@ impl Application for Cagents {
                 Task::batch([task, slots])
             }
             None => task,
+        };
+        let task = if self.dispatching == 0 && self.workspace_view_generation != strip {
+            Task::batch([task, self.rest_new_strip()])
+        } else {
+            task
         };
         if let Some(before) = places_page
             && self

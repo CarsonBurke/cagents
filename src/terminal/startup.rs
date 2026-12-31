@@ -5,7 +5,7 @@ use std::{
     os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Mutex, PoisonError, mpsc},
+    sync::{Arc, Mutex, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -45,6 +45,9 @@ const DAEMON_STOPPING_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// newer version saved what it opens. Open windows ask every two seconds, and
 /// only a newer version or an older store changes the answer.
 const NEWER_STORE_PAUSE: Duration = Duration::from_secs(60);
+/// How long the chats a window brings back start no daemon after a start
+/// failed: as long as they go on asking for it by themselves.
+const RESTORE_START_PAUSE: Duration = Duration::from_secs(60);
 
 /// Why the daemon couldn't be started or reached. Apps show this text to the
 /// person, so a variant they can meet leads with what happened and what to do,
@@ -335,7 +338,6 @@ fn prove_daemon_ready(
     if endpoint.is_remote() {
         return Ok((socket, None));
     }
-    static NEWER_STORE: NewerStorePause = NewerStorePause(Mutex::new(None));
     let client = ensure_daemon_ready_at(&socket, application, Some(&NEWER_STORE))?;
     Ok((socket, Some(client)))
 }
@@ -344,7 +346,14 @@ fn prove_daemon_ready(
 /// what it opens.
 struct NewerStorePause(Mutex<Option<Instant>>);
 
+/// Shared by every start that nobody asked for.
+static NEWER_STORE: NewerStorePause = NewerStorePause(Mutex::new(None));
+
 impl NewerStorePause {
+    fn allow(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// What `launch` returns, unless a launch within [`NEWER_STORE_PAUSE`] of
     /// `now` already ended for that reason.
     fn launch<T>(
@@ -388,6 +397,95 @@ pub fn connect_ready_daemon_for_explicit_action_at(
     }
     let client = ensure_daemon_ready_at(&socket, crate::notifications::Application::Cagents, None)?;
     Ok(ReadyDaemon { socket, client })
+}
+
+/// [`connect_ready_daemon_at`] for a chat that a window brings back by itself.
+/// All of its chats share one start of this computer's daemon: whichever comes
+/// first makes it while the others wait for what it comes to, and none starts
+/// another for [`RESTORE_START_PAUSE`] after one failed. Each still connects to
+/// a daemon that something else started.
+pub fn connect_ready_daemon_for_restore_at(
+    endpoint: crate::device::DeviceEndpoint,
+) -> Result<ReadyDaemon, Arc<HostedTerminalStartError>> {
+    if endpoint.is_remote() {
+        return connect_ready_daemon_for_explicit_action_at(endpoint).map_err(Arc::new);
+    }
+    let socket = endpoint
+        .socket_path_for_explicit_action()
+        .map_err(HostedTerminalStartError::SocketPath)?;
+    let client = RESTORE_START.connect(
+        || connect_remaining_daemon(&socket),
+        || {
+            ensure_daemon_ready_at(
+                &socket,
+                crate::notifications::Application::Cagents,
+                Some(&NEWER_STORE),
+            )
+        },
+    )?;
+    Ok(ReadyDaemon { socket, client })
+}
+
+/// A person pressed Retry or Reconnect, or sent a message: what an earlier start
+/// failed for may be over, so the next one is made afresh.
+pub fn allow_restore_start() {
+    RESTORE_START.allow();
+    NEWER_STORE.allow();
+}
+
+static RESTORE_START: RestoreStart = RestoreStart::new();
+
+/// The start of the daemon that a window's chats share as they come back.
+struct RestoreStart {
+    /// Held while one of them starts it.
+    starting: Mutex<()>,
+    /// When the last start failed, and why.
+    failed: Mutex<Option<(Instant, Arc<HostedTerminalStartError>)>>,
+}
+
+impl RestoreStart {
+    const fn new() -> Self {
+        Self {
+            starting: Mutex::new(()),
+            failed: Mutex::new(None),
+        }
+    }
+
+    fn allow(&self) {
+        *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// What `running` connects to, or else `start`, which only one caller makes
+    /// at a time and none within [`RESTORE_START_PAUSE`] of one that failed.
+    fn connect<T>(
+        &self,
+        running: impl Fn() -> Result<Option<T>, HostedTerminalStartError>,
+        start: impl FnOnce() -> Result<T, HostedTerminalStartError>,
+    ) -> Result<T, Arc<HostedTerminalStartError>> {
+        match running() {
+            Ok(Some(client)) => return Ok(client),
+            // `start` finishes a package's upgrade over an older daemon.
+            Ok(None) | Err(HostedTerminalStartError::HostIncompatible { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let _starting = self.starting.lock().unwrap_or_else(PoisonError::into_inner);
+        let failed = || self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = failed().clone();
+        if let Some((at, reason)) = last
+            && at.elapsed() < RESTORE_START_PAUSE
+        {
+            return running()?.ok_or(reason);
+        }
+        start().map_err(|error| {
+            let error = Arc::new(error);
+            // An update that is under way brings the daemon back itself, and
+            // nothing was started.
+            if !matches!(*error, HostedTerminalStartError::UpdateInProgress(_)) {
+                *failed() = Some((Instant::now(), Arc::clone(&error)));
+            }
+            error
+        })
+    }
 }
 
 /// Proves the daemon at `socket` ready, starting it if nothing listens there,

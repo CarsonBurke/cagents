@@ -311,8 +311,8 @@ struct Row {
     keys: Keys,
     /// Cached scope membership for the `PlacesTable` with this ID.
     within: Cell<(u64, Within)>,
-    /// What makes it the conversation it is, for one cagents saved, so a
-    /// listing of the same conversation is matched to it.
+    /// What makes it the conversation it is, for one cagents saved or found on
+    /// disk, so a listing of the same conversation is matched to it.
     identity: Option<Identity>,
     source: Source,
 }
@@ -2733,6 +2733,17 @@ impl Cagents {
                         row.index();
                     }
                 }
+                let mut listed_rows: HashMap<(usize, String), usize> = self
+                    .resume_ui
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, row)| match &row.source {
+                        Source::Listed { seed, id } => Some(((*seed, id.clone()), index)),
+                        _ => None,
+                    })
+                    .collect();
+                let mut replaced_listed = HashSet::new();
                 let mut rows = Vec::with_capacity(conversations.len());
                 let mut prebuilt = keys.into_iter();
                 for found in conversations {
@@ -2747,23 +2758,43 @@ impl Cagents {
                         found.directory(),
                         found.summary.branch.as_deref(),
                     );
+                    let found_seed = found.seed;
+                    let found_id = found.id().to_owned();
+                    let identity = (
+                        provider,
+                        Some(found_id.clone()),
+                        self.resume_ui.seed_homes[found_seed].1.clone(),
+                    );
+                    if self.resume_ui.hidden.as_ref() == Some(&identity) {
+                        continue;
+                    }
                     let open = !self.resume_ui.in_terminals.is_empty()
-                        && self.open_in_terminal(
-                            &(
-                                provider,
-                                Some(found.id().to_owned()),
-                                self.resume_ui.seed_homes[found.seed].1.clone(),
-                            ),
-                            found.directory(),
-                        );
+                        && self.open_in_terminal(&identity, found.directory());
                     let mut row = match prebuilt_keys {
                         Some(keys) => Row::found_with_keys(found, provider, account, place, keys),
                         None => Row::found(found, provider, account, place),
                     };
+                    row.identity = Some(identity);
                     row.open = open;
+                    if let Some(index) = listed_rows.remove(&(found_seed, found_id)) {
+                        let existing = &self.resume_ui.rows[index];
+                        row.card = existing.card;
+                        row.held = existing.held;
+                        row.updated_at_unix_ms =
+                            row.updated_at_unix_ms.max(existing.updated_at_unix_ms);
+                        replaced_listed.insert(index);
+                    }
                     rows.push(row);
                 }
                 let state = &mut self.resume_ui;
+                if !replaced_listed.is_empty() {
+                    let mut index = 0;
+                    state.rows.retain(|_| {
+                        let keep = !replaced_listed.contains(&index);
+                        index += 1;
+                        keep
+                    });
+                }
                 state.rows.extend(rows);
                 state.indexing = state
                     .indexing

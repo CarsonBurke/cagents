@@ -5706,6 +5706,109 @@ fn an_agent_lists_its_conversations_and_says_which_are_held() {
     assert_eq!(session.launch.provider, Provider::Antigravity);
 }
 
+#[test]
+fn muse_found_and_listed_conversations_deduplicate_in_either_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let seed = chat::fresh_session(
+        Provider::Muse,
+        TerminalId::new(),
+        directory.path().into(),
+        &Account::system(Provider::Muse),
+    )
+    .unwrap();
+    let muse_account = Account::system(Provider::Muse).id();
+    let muse_found = |id: &str, title: &str, updated_at_unix_ms: i64| catalog::Found {
+        seed: 0,
+        path: directory.path().join("session.jsonl"),
+        summary: Arc::new(scan::Summary {
+            id: id.into(),
+            directory: directory.path().into(),
+            ..Default::default()
+        }),
+        title: title.into(),
+        bytes: 128,
+        titled: true,
+        named: true,
+        updated_at_unix_ms,
+    };
+
+    // Order 1: disk catalog finds the Muse session first, then ACP `session/list` arrives.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(Vec::new(), vec![seed.clone()]),
+    ));
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: vec![muse_found(OUTSIDE, "Refactor Muse parser", 1_000)],
+            keys: Vec::new(),
+            titles: Vec::new(),
+            matched: Vec::new(),
+            read: 1,
+        },
+    ));
+    let card_before = app.resume_ui.rows[0].card;
+    let _ = app.update_resume(Action::Listed(Box::new(Listened {
+        account: muse_account.clone(),
+        listed: Some(Ok(Some(vec![conversation(
+            OUTSIDE,
+            directory.path(),
+            "Refactor Muse parser",
+            2_000,
+        )]))),
+        held: HashSet::from([OUTSIDE.to_owned()]),
+        missing: Vec::new(),
+        unreached: None,
+    })));
+    assert_eq!(app.resume_ui.rows.len(), 1);
+    assert!(matches!(app.resume_ui.rows[0].source, Source::Found(_)));
+    assert_eq!(app.resume_ui.rows[0].card, card_before);
+    assert!(app.resume_ui.rows[0].held);
+    assert_eq!(app.resume_ui.rows[0].updated_at_unix_ms, 2_000);
+
+    // Order 2: cached ACP `session/list` arrives first, then disk catalog `Progress::Found` arrives.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(Vec::new(), vec![seed]),
+    ));
+    let _ = app.update_resume(Action::Listed(Box::new(Listened {
+        account: muse_account,
+        listed: Some(Ok(Some(vec![conversation(
+            OUTSIDE,
+            directory.path(),
+            "Refactor Muse parser",
+            2_000,
+        )]))),
+        held: HashSet::from([OUTSIDE.to_owned()]),
+        missing: Vec::new(),
+        unreached: None,
+    })));
+    let listed_card = app.resume_ui.rows[0].card;
+    assert!(matches!(
+        app.resume_ui.rows[0].source,
+        Source::Listed { .. }
+    ));
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: vec![muse_found(OUTSIDE, "Refactor Muse parser", 1_500)],
+            keys: Vec::new(),
+            titles: Vec::new(),
+            matched: Vec::new(),
+            read: 1,
+        },
+    ));
+    assert_eq!(app.resume_ui.rows.len(), 1);
+    assert!(matches!(app.resume_ui.rows[0].source, Source::Found(_)));
+    assert_eq!(app.resume_ui.rows[0].card, listed_card);
+    assert!(app.resume_ui.rows[0].held);
+    assert_eq!(app.resume_ui.rows[0].updated_at_unix_ms, 2_000);
+}
+
 /// Opening the picker again while the agent is still being asked asks
 /// no second one, and lists its answer when it comes; opening it again
 /// soon after lists at once what it answered, asking only whether

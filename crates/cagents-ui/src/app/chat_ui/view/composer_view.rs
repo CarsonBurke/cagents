@@ -1384,7 +1384,7 @@ impl Runtime {
             }
             let (words, tone) = gauge?.shorter_warning.as_ref()?;
             let text =
-                crate::ui_controls::FadeText::caption(words.as_str()).class(tone.alert_class());
+                crate::ui_controls::FadeText::caption(words.as_str()).class(tone.text_class());
             Some(if fit == FooterFit::Wide {
                 text.into()
             } else {
@@ -1597,7 +1597,7 @@ impl Runtime {
                             match shorter.take_if(|_| outlook.shorter) {
                                 Some(limit) => widget::row::with_children(vec![
                                     design::caption(limit.figure())
-                                        .class(limit.tone.alert_class())
+                                        .class(limit.tone.text_class())
                                         .into(),
                                     time.into(),
                                 ])
@@ -1620,7 +1620,7 @@ impl Runtime {
                     if let Some(shorter) = shorter {
                         captions.push(
                             design::caption(shorter.text.as_str())
-                                .class(shorter.tone.alert_class())
+                                .class(shorter.tone.text_class())
                                 .into(),
                         );
                     }

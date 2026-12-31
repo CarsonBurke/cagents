@@ -4604,8 +4604,17 @@ fn recover_claims_settles_deferred_sending_retained_runs() {
     }));
 
     // 1. While pending on the helper, courier defers and keeps SendingRetained intact.
+    //    It asks again soon, and then less and less often.
     helper.script.lock().unwrap().pending_names = vec![once_name.clone()];
-    assert!(courier.recover_claims(&host).is_some());
+    let asks_again_in = || {
+        let before = super::super::now();
+        courier.recover_claims(&host).unwrap() - before
+    };
+    let first = asks_again_in();
+    let second = asks_again_in();
+    let soon = UNDECIDED_SEND_RETRY.as_millis() as u64;
+    assert!((soon..RETRY.as_millis() as u64).contains(&first), "{first}");
+    assert!(second >= soon * 2, "{second}");
     assert!(
         !registry
             .lock()

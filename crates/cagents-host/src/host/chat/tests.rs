@@ -6931,6 +6931,17 @@ fn reconcile_retired_actors_forgets_abandoned_pending_and_isolates_corrupt_recei
 
     let fault = rusqlite::Connection::open(&db_path).unwrap();
     // Write-only SQLite failures must propagate without deadlocking or being swallowed.
+    fault
+        .execute_batch(
+            "CREATE TRIGGER reject_retirement_commit BEFORE INSERT ON native_actor_retirements
+             BEGIN SELECT RAISE(ABORT, 'fixture commit storage failure'); END;",
+        )
+        .unwrap();
+    let error = retained_actor::reconcile_retired_actors(&host).unwrap_err();
+    assert!(error.contains("fixture commit storage failure"), "{error}");
+    fault
+        .execute_batch("DROP TRIGGER reject_retirement_commit;")
+        .unwrap();
     #[cfg(target_os = "linux")]
     {
         fault
@@ -6945,18 +6956,6 @@ fn reconcile_retired_actors_forgets_abandoned_pending_and_isolates_corrupt_recei
             .execute_batch("DROP TRIGGER reject_pending_forget;")
             .unwrap();
     }
-
-    fault
-        .execute_batch(
-            "CREATE TRIGGER reject_retirement_commit BEFORE INSERT ON native_actor_retirements
-             BEGIN SELECT RAISE(ABORT, 'fixture commit storage failure'); END;",
-        )
-        .unwrap();
-    let error = retained_actor::reconcile_retired_actors(&host).unwrap_err();
-    assert!(error.contains("fixture commit storage failure"), "{error}");
-    fault
-        .execute_batch("DROP TRIGGER reject_retirement_commit;")
-        .unwrap();
     drop(fault);
 
     retained_actor::reconcile_retired_actors(&host).unwrap();

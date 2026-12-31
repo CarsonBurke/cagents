@@ -1501,6 +1501,16 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", "toolCallId": edit,
                         "title": "Edit config.toml", "kind": "edit", "status": "pending",
                         "content": diff, "locations": [{"path": path}]})
+        if SHAPE == "muse" and (session.mode == "denyUnmatched" or "--disable-write" in ARGS):
+            reason = ("Writes are disabled in this session"
+                      if "--disable-write" in ARGS
+                      else "Denied by denyUnmatched mode")
+            session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit,
+                            "status": "failed",
+                            "content": [{"type": "content",
+                                         "content": {"type": "text", "text": reason}}]})
+            self.say(session, f"Could not edit config.toml ({reason}).")
+            return "end_turn"
         if session.mode in PROFILE["auto_approve_modes"] or SHAPE == "agy" and (
             marked("permission-follows-switch") and "--dangerously-skip-permissions" in ARGS
             or marked("permission-follows-settings") and agy_proceeds_without_asking()
@@ -1816,7 +1826,11 @@ class Agent:
     def subagent(self, session, parallel, late_identity, recorded_identity):
         """Antigravity 1.5.17 completes the invocation when the child starts.
         Only steps needing approval reach the parent, with a child session
-        prefix on the tool call ID. Loading replays only the invocations."""
+        prefix on the tool call ID. Loading replays only the invocations.
+        In Muse shape, uses Muse 1.5.5's `subagent_spawn` + pushed
+        `subagent_result` report delivery."""
+        if SHAPE == "muse":
+            return self.muse_subagent(session)
         two_agents = parallel or late_identity or recorded_identity
         if two_agents:
             self.invoke_subagent(session, "Diff Reviewer", "Review the changes and report.")
@@ -1853,6 +1867,75 @@ class Agent:
                        record=False)
         session.update({"sessionUpdate": "tool_call", **invoke, "status": "completed"})
         return invoke["toolCallId"]
+
+    def muse_subagent(self, session):
+        """Muse 1.5.5 subagent lifecycle: `subagent_spawn` returning
+        `subagent_id`/`agent_path`, child step prefixed with `<subagent_id>:`,
+        and pushed `<subagent_result>` report delivery."""
+        child = str(uuid.uuid4())
+        spawn_id = "call_" + uuid.uuid4().hex[:16]
+        args = {
+            "task_name": "release-checker",
+            "subagent_type": "reviewer",
+            "objective": "Run `make check` in the project and report whether it passes.",
+        }
+        session.update({
+            "sessionUpdate": "tool_call",
+            "toolCallId": spawn_id,
+            "name": "subagent_spawn",
+            "kind": "other",
+            "title": "Run subagent_spawn",
+            "status": "in_progress",
+            "rawInput": args,
+        }, record=False)
+        session.update({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": spawn_id,
+            "name": "subagent_spawn",
+            "status": "completed",
+            "rawInput": args,
+            "rawOutput": {"subagent_id": child, "agent_path": "/root/release-checker"},
+        })
+        self.say(session, "Started release-checker to run `make check`.")
+        session.update({
+            "sessionUpdate": "tool_call",
+            "toolCallId": f"{child}:call_check",
+            "name": "bash",
+            "kind": "execute",
+            "title": "make check",
+            "status": "completed",
+            "rawInput": {"command": "make check"},
+            "rawOutput": {"exit_code": 0, "output": "All 214 checks passed.\n"},
+        }, record=False)
+        session.update({
+            "sessionUpdate": "user_message_chunk",
+            "content": {
+                "type": "text",
+                "text": (
+                    f'<subagent_result subagent_id="{child}" task_name="release-checker">'
+                    "<summary>All 214 checks passed</summary>"
+                    "<result>make check passed with 0 failures.</result>"
+                    "</subagent_result>"
+                ),
+            },
+            "_meta": {"dev.muse": {"source": "subagent_result", "subagent_id": child}},
+        })
+        session.log_muse("runtime.session", {
+            "kind": "run",
+            "run_id": str(uuid.uuid4()),
+            "event": {
+                "kind": "model_completed",
+                "usage": {
+                    "input_tokens": 2400,
+                    "output_tokens": 180,
+                    "cached_tokens": 1200,
+                    "reasoning_tokens": 40,
+                },
+                "duration_ms": 120,
+            },
+        })
+        self.say(session, "\n\nThe subagent reports that `make check` passes: all 214 checks.")
+        return "end_turn"
 
     def record_subagent(self, session, child, call):
         """Write agy 1.5.22's child snapshot and generic invocation result."""

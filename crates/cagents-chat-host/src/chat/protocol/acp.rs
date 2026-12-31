@@ -437,6 +437,11 @@ fn prepare_startup(
     let mut spec = ProcessSpec::from(&launch.recipe);
     spec.program = startup.program;
     spec.arguments = startup.arguments;
+    if launch.provider == crate::agent::Provider::Muse {
+        spec.environment
+            .insert("MUSE_NO_AUTO_UPDATE".into(), "1".into());
+        spec.unset_environment.remove("MUSE_NO_AUTO_UPDATE");
+    }
     let bypass = startup.bypass;
     let permission_arguments = if bypass {
         vec![crate::agent::antigravity::BYPASS_SWITCH.to_owned()]

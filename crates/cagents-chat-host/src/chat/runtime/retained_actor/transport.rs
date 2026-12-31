@@ -1580,6 +1580,19 @@ impl RemoteActor {
         validate_evidence_record(record, proof)?;
         super::execution_exit::abandoned(&record.holder, &record.root)
     }
+    /// [`Self::inspect_abandoned`] for each of `records`, with one look at the
+    /// running processes for all of them.
+    pub fn inspect_each_abandoned<'a>(
+        records: impl IntoIterator<Item = &'a Record>,
+        proof: &HostSessionProof,
+    ) -> Vec<Result<bool, String>> {
+        let authorized = authorize_reader(proof);
+        super::execution_exit::each_abandoned(records.into_iter().map(|record| {
+            authorized.clone()?;
+            validate_evidence_record(record, proof)?;
+            Ok((&record.holder, &record.root))
+        }))
+    }
     /// Release the transcript a verified retirement's final receipt no longer
     /// needs. Returns the bytes released; anything not yet retired is kept.
     pub fn compact_retired_receipt(
