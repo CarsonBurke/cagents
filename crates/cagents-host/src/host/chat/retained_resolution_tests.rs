@@ -1579,8 +1579,17 @@ fn ended_before_updates(root: PathBuf, how: Ended, updates: usize) -> (Fixture, 
     assert_eq!(handle.provider_parked(), how == Ended::PausedForIdleness);
     drop(handle);
     for _ in 0..updates {
-        fixture.rotate_host();
-        assert!(fixture.handle().is_completed());
+        if how == Ended::Killed {
+            fixture.rotate_host();
+            assert!(fixture.handle().is_completed());
+        } else {
+            // Nothing is left to answer for, so the daemon finishes the helper
+            // as it starts.
+            fixture.rotate_host_without_discovery();
+            restore_orphaned_native(&fixture.host, &[]).unwrap();
+            assert!(fixture.host.lock().unwrap().chats.is_empty(), "{how:?}");
+            assert!(!fixture.identity.record.holder.is_current(), "{how:?}");
+        }
     }
     (fixture, saved)
 }
@@ -1604,12 +1613,38 @@ fn prepare_resume(fixture: &Fixture, source: &Session) -> Session {
 fn opens_and_continues_after(how: Ended, updates: usize) {
     let Some(root) = isolated() else { return };
     let (fixture, saved) = ended_before_updates(root, how, updates);
+    let shown = if how == Ended::Killed {
+        opens_from_its_helper(&fixture, &saved)
+    } else {
+        // Its window shows the saved conversation once it hears this.
+        let refusal = super::upgrade_resolution::resolve_existing(&fixture.host, 11, &saved)
+            .expect_err("no helper has the chat");
+        assert_eq!(
+            refusal.code,
+            ProtocolErrorCode::TerminalNotFound,
+            "{refusal:?}"
+        );
+        saved.clone()
+    };
+    continues_once(&fixture, how, &saved, &shown);
+}
+
+fn launches(fixture: &Fixture) -> Vec<String> {
+    fs::read_to_string(fixture.root.join("launches"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The chat as the helper of its killed agent still has it.
+fn opens_from_its_helper(fixture: &Fixture, saved: &Session) -> Session {
     // A window asks again whenever it is shown, and gets the same each time.
-    let resolved = fixture.resolve(11, &saved).unwrap();
-    assert_eq!(fixture.resolve(11, &saved).unwrap(), resolved);
+    let resolved = fixture.resolve(11, saved).unwrap();
+    assert_eq!(fixture.resolve(11, saved).unwrap(), resolved);
     assert!(
-        chat::is_upgrade_recovery(&saved, &resolved),
-        "{how:?}: a window takes only this for the chat it saved"
+        chat::is_upgrade_recovery(saved, &resolved),
+        "a window takes only this for the chat it saved"
     );
     let ServerResponse::ChatAttached { session, snapshot } = fixture.attach(11, &resolved).unwrap()
     else {
@@ -1620,24 +1655,26 @@ fn opens_and_continues_after(how: Ended, updates: usize) {
         serde_json::to_string(&snapshot.items)
             .unwrap()
             .contains("FRAME_000|"),
-        "{how:?}: its messages are shown"
+        "its messages are shown"
     );
     let mut foreign = saved.clone();
     foreign.launch.recipe.arguments.push("--foreign".into());
     assert!(fixture.resolve(12, &foreign).is_err());
-    let launches = || {
-        fs::read_to_string(fixture.root.join("launches"))
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(launches().len(), 1, "{how:?}: opening it starts no agent");
+    session
+}
 
-    let next = prepare_resume(&fixture, &session);
+/// A message in the opened chat, `shown`, starts one agent on its conversation.
+fn continues_once(fixture: &Fixture, how: Ended, saved: &Session, shown: &Session) {
+    assert_eq!(
+        launches(fixture).len(),
+        1,
+        "{how:?}: opening it starts no agent"
+    );
+
+    let next = prepare_resume(fixture, shown);
     assert_ne!(next.id, saved.id, "{how:?}: a message starts a new agent");
     assert_eq!(next.launch.session_id, saved.launch.session_id);
-    assert!(chat::is_retained_resume_successor(&session, &next));
+    assert!(chat::is_retained_resume_successor(shown, &next));
     assert!(!fixture.identity.record.holder.is_current());
     assert!(
         super::super::agent_execution::registry(&fixture.host)
@@ -1671,7 +1708,7 @@ fn opens_and_continues_after(how: Ended, updates: usize) {
     // Whatever a repeated request is answered, it starts nothing.
     let _ = start();
     assert_eq!(
-        launches()[1..],
+        launches(fixture)[1..],
         [saved.launch.session_id.clone().unwrap()],
         "{how:?}: one agent resumes the conversation"
     );
