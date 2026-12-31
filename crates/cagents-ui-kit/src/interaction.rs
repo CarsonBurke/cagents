@@ -60,7 +60,7 @@ pub use reveal_focus::{
     reveal_group, reveal_group_in_view,
 };
 mod row_focus;
-pub(crate) use row_focus::{Passing, passing_control};
+pub(crate) use row_focus::{Passing, RowLookup, passing_control};
 pub use row_focus::{
     RowKind, RowMark, focus_row, mark_hash, marked_control, retain_row_focus, row_content,
 };
@@ -613,8 +613,8 @@ pub fn keyboard_list_entry<'a, Message: 'a>(
     .into()
 }
 
-struct ListRowMarker {
-    entry: bool,
+pub(crate) struct ListRowMarker {
+    pub(crate) entry: bool,
 }
 
 #[derive(Default)]
@@ -646,6 +646,10 @@ impl Operation for ListFocus {
         self.views.scrollable(bounds);
     }
     fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if let Some(lookup) = state.downcast_mut::<RowLookup>() {
+            lookup.list_step = true;
+            return;
+        }
         if let Some(marker) = state.downcast_ref::<ListRowMarker>() {
             self.active_entry = marker.entry;
             self.active = Some(self.rows.len());
@@ -711,6 +715,10 @@ impl Operation for MoveListFocus {
         operate(self);
     }
     fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if let Some(lookup) = state.downcast_mut::<RowLookup>() {
+            lookup.list_step = true;
+            return;
+        }
         if state.is::<ListRowMarker>() {
             self.active = Some(self.index);
             self.index += 1;

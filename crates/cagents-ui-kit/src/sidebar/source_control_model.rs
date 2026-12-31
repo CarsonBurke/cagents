@@ -247,12 +247,48 @@ pub(super) struct ChangeRowChrome {
     pub(super) discard_name: Box<str>,
 }
 
+/// Stable widget-state key for a row in a change or branch tree.
+pub(super) fn change_tree_row_key(directory: bool, path: &RepoPath) -> u64 {
+    crate::interaction::mark_hash((directory, path))
+}
+
+/// Precomputed full-tree and flat-list virtualized indices built once from a
+/// `FileRow` tree so steady `view()` rebuilds allocate nothing.
+fn build_change_tree_indices(
+    tree: &[FileRow],
+) -> (
+    crate::sticky_tree::TreeIndex,
+    Vec<usize>,
+    crate::sticky_tree::TreeIndex,
+) {
+    let tree_index = crate::sticky_tree::TreeIndex::from_entries(tree.iter().map(|row| {
+        crate::sticky_tree::TreeEntry {
+            key: change_tree_row_key(row.directory, &row.path),
+            depth: row.depth,
+            directory: row.directory,
+        }
+    }));
+    let mut flat_indices = Vec::new();
+    let mut flat_keys = Vec::new();
+    for (index, row) in tree.iter().enumerate() {
+        if !row.directory {
+            flat_indices.push(index);
+            flat_keys.push(change_tree_row_key(false, &row.path));
+        }
+    }
+    let flat_index = crate::sticky_tree::TreeIndex::flat(flat_keys);
+    (tree_index, flat_indices, flat_index)
+}
+
 /// One `Changes` group: conflicts, staged, unstaged, or untracked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeGroup {
     pub area: ChangeArea,
     pub(super) rows: Vec<ChangeRow>,
     pub(super) tree: Vec<FileRow>,
+    pub(super) tree_index: crate::sticky_tree::TreeIndex,
+    pub(super) flat_indices: Vec<usize>,
+    pub(super) flat_index: crate::sticky_tree::TreeIndex,
     pub(super) path_order: Vec<usize>,
     pub(super) chrome: ChangeGroupChrome,
 }
@@ -292,12 +328,16 @@ impl ChangeGroup {
             .map(|row| row.entry.path.clone())
             .collect::<Vec<_>>();
         let tree = change_rows(&paths);
+        let (tree_index, flat_indices, flat_index) = build_change_tree_indices(&tree);
         let mut path_order: Vec<usize> = (0..paths.len()).collect();
         path_order.sort_unstable_by(|left, right| paths[*left].cmp(&paths[*right]));
         Self {
             area,
             rows,
             tree,
+            tree_index,
+            flat_indices,
+            flat_index,
             path_order,
             chrome,
         }
@@ -592,6 +632,9 @@ pub struct BranchChangesModel {
     pub merge_base: Oid,
     pub rows: Vec<BranchChangeRow>,
     pub(super) tree: Vec<FileRow>,
+    pub(super) tree_index: crate::sticky_tree::TreeIndex,
+    pub(super) flat_indices: Vec<usize>,
+    pub(super) flat_index: crate::sticky_tree::TreeIndex,
     /// The row count the Branch tab states beside its name.
     pub(super) count_label: Box<str>,
     pub(super) base_label: Box<str>,
@@ -655,6 +698,8 @@ impl BranchChangesModel {
             .collect();
         rows.sort_unstable_by(|left, right| left.entry.path.cmp(&right.entry.path));
         let paths: Vec<_> = rows.iter().map(|row| row.entry.path.clone()).collect();
+        let tree = change_rows(&paths);
+        let (tree_index, flat_indices, flat_index) = build_change_tree_indices(&tree);
         Self {
             count_label: tab_count_label(rows.len()),
             base_label: format!("Since branching from {}", comparison.base_ref.short_name())
@@ -663,7 +708,10 @@ impl BranchChangesModel {
             head: comparison.head,
             merge_base: comparison.merge_base,
             rows,
-            tree: change_rows(&paths),
+            tree,
+            tree_index,
+            flat_indices,
+            flat_index,
         }
     }
 }

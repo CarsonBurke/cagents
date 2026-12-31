@@ -135,9 +135,9 @@ use worktree_panel::{
 };
 #[cfg(test)]
 use worktree_panel::{
-    change_row_mark, change_row_page, file_row_page, group_commands, history_notice,
-    history_section, push_label, row_commands, source_control_header, source_control_header_parts,
-    tree_git_mark, upload_control, visible_change_rows, visible_file_rows,
+    change_row_mark, file_row_page, group_commands, history_notice, history_section, push_label,
+    row_commands, source_control_header, source_control_header_parts, tree_git_mark,
+    upload_control, visible_change_rows, visible_file_rows,
 };
 pub use worktree_panel::{is_folded, toggle_folded};
 
@@ -233,10 +233,6 @@ const PANEL_ROW_HEIGHT: f32 = design::DENSE_ROW_HEIGHT;
 /// is explicit - the section says how many rows it withheld and the quick
 /// filter narrows to them - rather than a silent truncation.
 pub(crate) const MAX_VISIBLE_FILE_ROWS: usize = 400;
-/// How many change rows one `Changes` group renders at once, bounded for the
-/// same reason as the file tree. "Stage all" and "Unstage all" act on exactly
-/// the rows that are visible, so the bound is never a hidden side effect.
-const MAX_VISIBLE_CHANGE_ROWS: usize = 200;
 /// How many open pull requests one listing asks `gh` for.
 ///
 /// Defined here, beside the only surfaces that render a number out of the
@@ -4683,7 +4679,6 @@ struct WorktreeView {
     changes_tab_chosen: bool,
     /// Change review starts open; only folders the user folded are stored.
     collapsed_change_directories: BTreeMap<ChangeTreeScope, BTreeSet<RepoPath>>,
-    change_pages: BTreeMap<ChangeTreeScope, usize>,
     panel_selection: Option<PanelSelection>,
 }
 
@@ -4864,11 +4859,6 @@ pub enum SidebarAction {
     ChangePicked {
         key: ActiveWorktreeKey,
         command: ChangeGroupCommand,
-    },
-    ChangePage {
-        key: ActiveWorktreeKey,
-        scope: ChangeTreeScope,
-        page: usize,
     },
     ActivateRow(navigation::Activation),
     ActivatePaletteWorkspace(navigation::Activation),
