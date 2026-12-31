@@ -7,7 +7,7 @@ use cosmic::iced::advanced::Renderer as _;
 #[cfg(target_os = "linux")]
 use cosmic::iced::event::{PlatformSpecific, wayland};
 use cosmic::iced::{
-    Event, Length, Point, Rectangle, Size, Vector,
+    Color, Event, Length, Point, Rectangle, Size, Vector,
     advanced::{
         Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
         widget::{Id, Operation, Tree, operation, tree},
