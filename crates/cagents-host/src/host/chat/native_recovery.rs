@@ -1425,7 +1425,7 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
     taking_up.expect(records.len());
     let begun = Begun::default();
     let slowest = AtomicU64::new(0);
-    let reattach = |record, first: &dyn Fn(&Orphan) -> bool| {
+    let reattach = |record: &registry::Record, first: &dyn Fn(&Orphan) -> bool| {
         let began = Instant::now();
         let reattached = reattach_orphan(host, record, &proof, &stopped, preserved, first);
         slowest.fetch_max(began.elapsed().as_micros() as u64, Ordering::Relaxed);

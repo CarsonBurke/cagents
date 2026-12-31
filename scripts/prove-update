@@ -557,7 +557,8 @@ def change_steps(parting, lines, start):
 
     The new one says how long before a line of its own each step was, whichever version the old one is, and the
     time of day in both logs is the same computer's. `ended` is when the old process was gone, `placed` when the
-    new one was given its place, `first_line` its first line in the log. Empty if it doesn't say so."""
+    new one was given its place, `first_line` its first line in the log. `disk_faults` leaves out the wait
+    for a page already being read ahead, so 0 doesn't say that nothing waited. Empty if it doesn't say so."""
     def at(line):
         return datetime.fromisoformat(line.split(maxsplit=1)[0].replace("Z", "+00:00")).timestamp() * 1000
 
@@ -566,12 +567,16 @@ def change_steps(parting, lines, start):
     if not told or start not in since:
         return {}
     first = [line for line in since if ": starting cagentsd" in line]
-    let_go, said = at(parting), at(told[-1])
+    try:
+        let_go, said, ready = at(parting), at(told[-1]), at(start)
+        first_line = at(first[-1]) if first else None
+    except ValueError:  # a line without a time
+        return {}
     return {
         **{name: round(said - int(ago) - let_go)
            for name, ago in re.findall(r"\b(began|waiting|asked|ended|placed)_ms=(\d+)", told[-1])},
-        **({"first_line": round(at(first[-1]) - let_go)} if first else {}),
-        "ready": round(at(start) - let_go),
+        **({"first_line": round(first_line - let_go)} if first else {}),
+        "ready": round(ready - let_go),
         **{name: int(it) for name, it in re.findall(r"\b(disk_faults)=(\d+)", told[-1])},
     }
 

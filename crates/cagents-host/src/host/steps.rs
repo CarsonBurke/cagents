@@ -22,7 +22,8 @@ struct Start {
     helpers: Helpers,
 }
 
-/// The helpers of an earlier daemon's chats that a start took up again.
+/// The helpers of an earlier daemon's chats that a start tried to take up again,
+/// whether or not it could.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Helpers {
     pub(super) count: usize,
@@ -67,7 +68,7 @@ pub(super) fn done(part: &str) {
     });
 }
 
-/// These helpers were taken up again.
+/// These helpers were tried.
 pub(super) fn took_up(helpers: Helpers) {
     START.with_borrow_mut(|start| {
         if let Some(start) = start {

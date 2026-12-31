@@ -783,6 +783,7 @@ class Steps(unittest.TestCase):
         self.assertEqual(proof.start_steps(said + parting + change)["change_ms"],
                          {"began": -1000, "waiting": -790, "asked": -90, "ended": 1650, "placed": 1660,
                           "first_line": 1700, "ready": 2200, "disk_faults": 7})
+        self.assertNotIn("change_ms", proof.start_steps(said + parting + change.replace("2026-12-25T13:24:14.71", "?")))
         for half in ("", "starting cagentsd\n", "cagents daemon is ready ready_ms=5\n", said.rstrip()[:-3]):
             self.assertIsNone(proof.start_steps(half.splitlines(keepends=True)[-1] if half else half))
 

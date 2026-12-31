@@ -1742,7 +1742,9 @@ struct Change {
     ended: Option<Instant>,
     /// This one was given the place.
     placed: Instant,
-    /// Pages this process had read from the disk by then.
+    /// Pages this process had read from the disk when it was ready. A page that
+    /// is already on its way isn't counted, though it is waited for: that none
+    /// were added since doesn't show that the disk was quick.
     disk_faults: Option<u64>,
 }
 
@@ -1765,7 +1767,7 @@ impl Change {
     }
 }
 
-/// How many pages this process has had to wait for the disk for.
+/// How many pages this process has had read from the disk. See [`Change`].
 fn disk_faults() -> Option<u64> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: the call fills the whole struct when it succeeds.
@@ -1814,6 +1816,7 @@ impl Supervision {
             ..Word::default()
         })?;
         let ready = Instant::now();
+        let faults_when_ready = disk_faults();
         let (mut asked_at, mut ended_at) = (None, None);
         let mut stands_by = false;
         let mut stand_by: Option<(Go, io::Result<Service>, Option<Kept>)> = None;
@@ -1863,7 +1866,7 @@ impl Supervision {
             asked: asked_at,
             ended: ended_at,
             placed: Instant::now(),
-            disk_faults: disk_faults(),
+            disk_faults: faults_when_ready,
         };
         // From here on, being told to stop also means that no other is started.
         daemon::install_signal_handlers()?;
