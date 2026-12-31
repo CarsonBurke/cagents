@@ -1,7 +1,7 @@
 use super::super::tests::{
     KNOWN_THREAD, account_commit_reply, answer_start, chat_runtime, chat_runtime_attempt,
-    chat_runtime_mut, draft_chat, fixture_handle, flush_session, live_chat, open_session,
-    report_codex_quota, retired, write,
+    draft_chat, fixture_handle, flush_session, live_chat, open_session, provider_message, publish,
+    report_codex_quota, retired, settle, write,
 };
 use super::*;
 use crate::account::routing::Hold;
@@ -41,10 +41,6 @@ impl Healthy {
         chat_runtime(&self.app, self.card).target
     }
 
-    fn snapshot(&mut self) -> &mut Snapshot {
-        Arc::make_mut(&mut chat_runtime_mut(&mut self.app, self.card).snapshot)
-    }
-
     fn pick(&mut self, id: &AccountId) {
         let target = self.target();
         drop(
@@ -78,10 +74,11 @@ impl Healthy {
 
     /// Has the agent work on a turn that began before anything was picked.
     fn work(&mut self) {
-        let snapshot = self.snapshot();
-        snapshot.ready = true;
-        snapshot.busy = true;
-        snapshot.capabilities.queue = true;
+        self.report(|snapshot| {
+            snapshot.ready = true;
+            snapshot.busy = true;
+            snapshot.capabilities.queue = true;
+        });
     }
 
     fn queue(&mut self, text: &str) {
@@ -93,23 +90,54 @@ impl Healthy {
         );
     }
 
-    /// Changes what the agent reports, and has what waits look again.
+    fn end_turn(&mut self) {
+        self.report(|snapshot| snapshot.busy = false);
+    }
+
+    /// Has the provider hold `texts` in its own queue, each under its text.
+    fn provider_holds(&mut self, texts: &[&str]) {
+        self.report(|snapshot| {
+            snapshot.capabilities.queue_remove = true;
+            snapshot.queued_messages = texts
+                .iter()
+                .map(|text| provider_message(text, text))
+                .collect();
+        });
+    }
+
+    /// Publishes a change as the daemon would, and has what waits look again.
     fn report(&mut self, change: impl FnOnce(&mut Snapshot)) {
-        let runtime = chat_runtime_mut(&mut self.app, self.card);
-        let mut snapshot = Snapshot::clone(&runtime.snapshot);
-        change(&mut snapshot);
-        let handle = runtime.handle().unwrap().clone();
-        handle.replace_snapshot_for_test(snapshot.clone());
-        runtime.snapshot = Arc::new(snapshot);
         let target = self.target();
+        let handle = chat_runtime(&self.app, self.card).handle().unwrap().clone();
+        publish(&mut self.app, target, &handle, change);
         drop(
             self.app
                 .update(Message::ChatUi(Action::DispatchQueued(target))),
         );
     }
 
-    fn end_turn(&mut self) {
-        self.report(|snapshot| snapshot.busy = false);
+    /// Has the provider let go of `text`, asked for just before, or refuse.
+    fn lets_go(&mut self, text: &str, removed: bool) {
+        settle(&mut self.app, self.card, Ok(()));
+        self.report(|snapshot| {
+            if removed {
+                snapshot
+                    .queued_messages
+                    .retain(|message| message.id != text);
+            }
+            snapshot.queue_removals.push(chat::QueueRemoval {
+                id: text.into(),
+                removed,
+            });
+        });
+    }
+
+    fn waiting(&self) -> Vec<&str> {
+        chat_runtime(&self.app, self.card)
+            .followups
+            .iter()
+            .map(|followup| followup.text.as_str())
+            .collect()
     }
 
     /// Answers the move that was asked for.
@@ -213,7 +241,7 @@ fn picking_the_account_a_chat_runs_on_takes_the_choice_back() {
 fn a_running_turn_ends_before_the_chat_moves() {
     let mut chat = Healthy::new();
     let other = chat.other.clone();
-    chat.snapshot().busy = true;
+    chat.report(|snapshot| snapshot.busy = true);
     chat.pick(&other);
     assert_eq!(chat.shown().as_ref(), Some(&other));
     write(&mut chat.app, chat.card, "One more thing");
@@ -253,10 +281,12 @@ fn a_draft_or_a_queued_command_doesnt_keep_the_queue_on_the_old_account() {
         let mut chat = Healthy::new();
         let other = chat.other.clone();
         chat.work();
-        chat.snapshot().commands = vec![chat::SlashCommand {
-            name: "/triage".into(),
-            description: "Sort what is new".into(),
-        }];
+        chat.report(|snapshot| {
+            snapshot.commands = vec![chat::SlashCommand {
+                name: "/triage".into(),
+                description: "Sort what is new".into(),
+            }]
+        });
         chat.pick(&other);
         chat.queue(queued);
         chat.queue("And this");
@@ -279,7 +309,7 @@ fn a_queue_for_another_account_doesnt_wait_for_the_spent_one() {
     let other = chat.other.clone();
     let now = chat::now_ms().unwrap();
     chat.work();
-    chat.snapshot().capabilities.queue = false;
+    chat.report(|snapshot| snapshot.capabilities.queue = false);
     chat.queue("Then do this");
     chat.report(|snapshot| {
         snapshot.busy = false;
@@ -432,7 +462,9 @@ fn commands_left_running_are_ended_only_once_the_person_was_told() {
     use crate::agent::background::{Task as Left, Tasks};
     let mut chat = Healthy::new();
     let other = chat.other.clone();
-    chat.snapshot().left_running = Tasks::new([Left::new(None, "npm run dev", true)]);
+    chat.report(|snapshot| {
+        snapshot.left_running = Tasks::new([Left::new(None, "npm run dev", true)])
+    });
     chat.pick(&other);
     write(&mut chat.app, chat.card, "Carry on there");
     chat.send();
@@ -445,10 +477,12 @@ fn commands_left_running_are_ended_only_once_the_person_was_told() {
     );
 
     // One it wasn't told of asks again.
-    chat.snapshot().left_running = Tasks::new([
-        Left::new(None, "npm run dev", true),
-        Left::new(None, "npm test", true),
-    ]);
+    chat.report(|snapshot| {
+        snapshot.left_running = Tasks::new([
+            Left::new(None, "npm run dev", true),
+            Left::new(None, "npm test", true),
+        ])
+    });
     chat.send();
     assert!(!chat.moving());
     assert!(
@@ -466,16 +500,18 @@ fn a_chat_with_something_scheduled_by_its_provider_stays() {
     let mut chat = Healthy::new();
     let (own, other) = (chat.own.clone(), chat.other.clone());
     let at = chat::now_ms().unwrap() + 60 * 60 * 1000;
-    chat.snapshot().schedule.wakeup = Some(chat::Wakeup {
-        at,
-        ..Default::default()
+    chat.report(|snapshot| {
+        snapshot.schedule.wakeup = Some(chat::Wakeup {
+            at,
+            ..Default::default()
+        })
     });
     chat.pick(&other);
     assert_eq!(chat.shown().as_ref(), Some(&own));
     assert!(chat.note().is_some_and(|note| note.contains("scheduled")));
 
     // cagents takes along what it keeps itself.
-    chat.snapshot().capabilities.stops_schedule = true;
+    chat.report(|snapshot| snapshot.capabilities.stops_schedule = true);
     chat.pick(&other);
     assert_eq!(chat.shown().as_ref(), Some(&other));
 }
@@ -488,15 +524,155 @@ fn rereading_is_told_only_while_the_own_account_remembers() {
     let now = chat::now_ms().unwrap();
     let minutes = |count: u64| Some(now - count * 60 * 1000);
     let told = |chat: &Healthy| chat_runtime(&chat.app, chat.card).reread_on_move();
-    chat.snapshot().usage.context_tokens = 180_000;
-    chat.snapshot().finished_at = minutes(10);
+    chat.report(|snapshot| snapshot.usage.context_tokens = 180_000);
+    chat.report(|snapshot| snapshot.finished_at = minutes(10));
     assert_eq!(told(&chat), Some(180_000));
-    chat.snapshot().finished_at = minutes(40);
+    chat.report(|snapshot| snapshot.finished_at = minutes(40));
     assert_eq!(told(&chat), None);
-    chat.snapshot().busy = true;
+    chat.report(|snapshot| snapshot.busy = true);
     assert_eq!(told(&chat), Some(180_000));
-    chat.snapshot().usage.context_tokens = 9_000;
+    chat.report(|snapshot| snapshot.usage.context_tokens = 9_000);
     assert_eq!(told(&chat), None);
+}
+
+/// The provider would send what it queued before the pick on the account it
+/// runs on, so that comes along, ahead of what was written since.
+#[test]
+fn messages_queued_before_the_pick_go_to_the_picked_account() {
+    let mut chat = Healthy::new();
+    let other = chat.other.clone();
+    chat.work();
+    chat.provider_holds(&["First", "Second"]);
+    chat.pick(&other);
+    assert!(chat_runtime(&chat.app, chat.card).is_recalling("First"));
+    chat.lets_go("First", true);
+    chat.queue("Third");
+    chat.lets_go("Second", true);
+    assert_eq!(chat.waiting(), ["First", "Second", "Third"]);
+    assert_eq!(chat.note(), None);
+    assert!(!chat.moving());
+
+    chat.report(|snapshot| snapshot.busy = false);
+    assert!(chat.moving() && !chat.sends_queue());
+    chat.arrive();
+    assert!(chat.sends_queue());
+}
+
+/// After a stop the provider keeps its queue for the reader. The next message
+/// takes it along to the picked account.
+#[test]
+fn a_message_sent_after_a_stop_takes_the_held_queue_along() {
+    let mut chat = Healthy::new();
+    let other = chat.other.clone();
+    chat.report(|snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = false;
+        snapshot.capabilities.queue = true;
+        snapshot.capabilities.queue_holds = true;
+        snapshot.unknown_turn_stopped_by_reader = true;
+    });
+    chat.provider_holds(&["Held"]);
+    chat.pick(&other);
+    chat.lets_go("Held", true);
+    assert_eq!(chat.waiting(), ["Held"]);
+    assert!(!chat.moving(), "a stop leaves it to the reader");
+    assert!(chat_runtime(&chat.app, chat.card).followups_wait_for_reader());
+
+    write(&mut chat.app, chat.card, "Go on");
+    chat.send();
+    assert_eq!(chat.waiting(), ["Held", "Go on"]);
+    assert!(chat.moving() && !chat.sends_queue());
+}
+
+/// What the provider doesn't give back is said, and so is why a message sent
+/// after it waits.
+#[test]
+fn a_message_the_provider_keeps_is_said_to_go_first() {
+    let mut chat = Healthy::new();
+    let other = chat.other.clone();
+    let label = chat.app.account_label(&other).unwrap();
+    chat.work();
+    chat.provider_holds(&["Kept"]);
+    chat.pick(&other);
+    chat.lets_go("Kept", false);
+    let stays = format!("A queued message can't move to {label}, so it goes first");
+    assert!(
+        chat.note().is_some_and(|note| note.starts_with(&stays)),
+        "{:?}",
+        chat.note()
+    );
+    assert!(!chat_runtime(&chat.app, chat.card).is_recalling("Kept"));
+
+    chat.report(|snapshot| {
+        snapshot.busy = false;
+        snapshot.capabilities.queue_holds = true;
+    });
+    write(&mut chat.app, chat.card, "Go on");
+    chat.send();
+    assert!(!chat.moving() && !chat.sends_queue());
+    assert_eq!(chat.waiting(), ["Go on"]);
+    assert!(
+        chat.note()
+            .is_some_and(|note| note.contains("Press Send now")),
+        "{:?}",
+        chat.note()
+    );
+
+    // Send now asks for it once more rather than send it on the old account.
+    let target = chat.target();
+    drop(
+        chat.app
+            .update(Message::ChatUi(Action::SendQueuedNow(target))),
+    );
+    assert!(chat_runtime(&chat.app, chat.card).is_recalling("Kept"));
+    chat.lets_go("Kept", true);
+    assert_eq!(chat.waiting(), ["Kept", "Go on"]);
+    assert!(chat.moving() && !chat.sends_queue());
+}
+
+/// A refused move leaves the queue to the person. Picking where it goes
+/// instead is their answer.
+#[test]
+fn picking_another_account_after_a_refused_move_sends_the_queue_there() {
+    for back in [false, true] {
+        let mut chat = Healthy::new();
+        let (own, other) = (chat.own.clone(), chat.other.clone());
+        let third = chat
+            .app
+            .account_ui
+            .add_managed_fixture(Provider::Codex, 106);
+        report_codex_quota(&mut chat.app, &third, true);
+        chat.work();
+        chat.pick(&other);
+        chat.queue("Carry on there");
+        chat.end_turn();
+        chat.answer(Err(chat::StartFailure {
+            message: "The conversation changed and can't move now.".into(),
+            recovery: chat::Recovery::NotAdmitted,
+        }));
+        assert!(!chat.moving());
+        chat.pick(if back { &own } else { &third });
+        assert_eq!(chat.moving(), !back);
+        assert_eq!(chat.sends_queue(), back);
+        assert_eq!(chat.note(), None);
+    }
+}
+
+/// A turn that began since the queue was looked at keeps it here: it doesn't
+/// slip onto the old account.
+#[test]
+fn a_turn_that_begins_meanwhile_keeps_the_queue_here() {
+    let mut chat = Healthy::new();
+    let other = chat.other.clone();
+    chat.work();
+    chat.pick(&other);
+    chat.queue("Then do this");
+    let target = chat.target();
+    assert!(
+        chat.app.send_queue_on_next_account(target, false).is_some(),
+        "the caller sends nothing itself"
+    );
+    assert!(!chat.sends_queue() && !chat.moving());
 }
 
 /// A saved chat whose own account was removed since, opened again.

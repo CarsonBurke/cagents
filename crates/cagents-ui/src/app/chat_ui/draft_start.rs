@@ -2107,6 +2107,9 @@ impl Cagents {
         let picked = self
             .chat_runtime(target)
             .is_some_and(|runtime| runtime.next_account.is_some());
+        if let Some(leaving) = self.take_provider_queue_along(target) {
+            return leaving;
+        }
         if !picked
             && self.queue_leaves_spent_account(target)
             && !self.chat_submit_blocked(&Action::Submit(target, PromptMode::Send))

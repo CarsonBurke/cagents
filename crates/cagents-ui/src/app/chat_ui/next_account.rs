@@ -20,9 +20,68 @@ pub(super) struct NextAccount {
     chosen: bool,
     /// The commands the person was told the move ends, and went on.
     ends: Option<crate::agent::background::Tasks>,
-    /// Messages wait here until nothing of the chat is lost by the move, as
-    /// the composer says.
-    holds_queue: bool,
+    /// Why the messages that wait here don't go there by themselves.
+    hold: Option<QueueHold>,
+    /// The provider's own queued messages that were asked back, or can't be.
+    seen: Vec<String>,
+}
+
+/// What keeps the queue from going to the account picked for it. The composer
+/// says it in full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueHold {
+    /// Something of the chat the move would end. They go once it is over.
+    UntilClear,
+    /// Messages the provider keeps, which go first. They go after those.
+    ProviderKeeps,
+    /// The move was refused, and would be again.
+    Refused,
+}
+
+/// Where a message the provider held goes on, and where it would have gone.
+#[derive(Debug, Clone)]
+pub(super) struct QueueMove {
+    to: String,
+    from: String,
+}
+
+impl QueueMove {
+    /// What the composer says of `count` messages that stay with the provider.
+    pub(super) fn stays(&self, count: usize) -> String {
+        let Self { to, from } = self;
+        if count == 1 {
+            format!("A queued message can't move to {to}, so it goes first, on {from}.")
+        } else {
+            format!("{count} queued messages can't move to {to}, so they go first, on {from}.")
+        }
+    }
+
+    /// The same once the provider waits for the reader to send them.
+    fn held(&self, count: usize) -> String {
+        let Self { to, from } = self;
+        let (what, them) = if count == 1 {
+            ("A queued message".to_owned(), "it")
+        } else {
+            (format!("{count} queued messages"), "them")
+        };
+        format!(
+            "{what} can't move to {to}. Press Send now to send {them} on {from}, or remove {them}."
+        )
+    }
+
+    pub(super) fn already_started(&self, provider: &str) -> String {
+        format!(
+            "{provider} had already started on a queued message, on {}.",
+            self.from
+        )
+    }
+
+    pub(super) fn unanswered(&self, provider: &str) -> String {
+        format!(
+            "{provider} didn't answer, so a queued message may still go on {}.",
+            self.from
+        )
+    }
 }
 
 impl NextAccount {
@@ -54,7 +113,8 @@ impl NextAccount {
             session,
             chosen,
             ends: None,
-            holds_queue: false,
+            hold: None,
+            seen: Vec::new(),
         })
     }
 
@@ -71,6 +131,11 @@ impl NextAccount {
 
     pub(super) fn label(&self) -> &str {
         &self.label
+    }
+
+    /// The move no longer holds the queue.
+    pub(super) fn forget_hold(&mut self) {
+        self.hold = None;
     }
 }
 
@@ -158,6 +223,13 @@ impl Runtime {
     /// Holds what waits here back from the account picked for it until the
     /// person sends it, saying `why`.
     pub(super) fn hold_queue_from_move(&mut self, why: impl Into<String>) {
+        self.hold_queue(QueueHold::Refused, why);
+    }
+
+    fn hold_queue(&mut self, hold: QueueHold, why: impl Into<String>) {
+        if let Some(next) = &mut self.next_account {
+            next.hold = Some(hold);
+        }
         self.followups_stopped = true;
         self.note_waiting_message(why);
         let _ = self.present();
@@ -167,12 +239,65 @@ impl Runtime {
     /// move goes on by itself again.
     fn forget_next_account(&mut self) -> Option<NextAccount> {
         let next = self.next_account.take()?;
-        if next.holds_queue && self.followups_stopped {
+        if next.hold.is_some() && self.followups_stopped {
             self.followups_stopped = false;
             self.drop_waiting_message_note();
             let _ = self.present();
         }
         Some(next)
+    }
+
+    /// The provider's own queued messages, where it holds them for the reader
+    /// and none is on its way here.
+    fn kept_by_provider(&self) -> usize {
+        if self.snapshot.busy || !self.snapshot.capabilities.queue_holds || self.awaits_recall() {
+            return 0;
+        }
+        self.snapshot
+            .queued_messages
+            .iter()
+            .filter(|message| !self.queue_taken_back(&message.id))
+            .count()
+    }
+
+    /// Whether Send now asks once more for what the provider wouldn't let go
+    /// of, rather than send it on the account the chat is leaving.
+    pub(super) fn asks_again_to_move_queue(&mut self) -> bool {
+        if self.snapshot.busy
+            || !self
+                .snapshot
+                .queued_messages
+                .iter()
+                .any(|message| self.provider_take_back(message))
+        {
+            return false;
+        }
+        let Some(next) = &mut self.next_account else {
+            return false;
+        };
+        next.seen.clear();
+        true
+    }
+
+    /// Queues here the message the provider let go of for the move, behind
+    /// those that left it before and ahead of what was written here.
+    pub(super) fn queue_from_provider(&mut self, recall: Recall) {
+        let text = recall
+            .message
+            .persons_text()
+            .map_or_else(|| recall.message.text.clone(), Cow::into_owned);
+        let id = self.next_written;
+        self.next_written += 1;
+        let anchor = self.held_prompt_anchor();
+        let mut followup = Followup::new(id, text, recall.message.attachments, anchor);
+        followup.left_provider = true;
+        let place = self
+            .followups
+            .iter()
+            .take_while(|followup| followup.left_provider)
+            .count();
+        self.followups.insert(place, followup);
+        self.taken_back.push(recall.message.id);
     }
 
     /// The tokens another account would have to read again that this one still
@@ -222,6 +347,7 @@ impl Cagents {
                 runtime.forget_next_account();
                 runtime.next_account = next;
                 runtime.drop_attempt_note();
+                runtime.drop_waiting_message_note();
                 // What waits here goes where the footer now says.
                 return self.dispatch_queued(target);
             }
@@ -478,12 +604,96 @@ impl Cagents {
         Some(self.decline_send(target, SendRefusal::AccountUnavailable, refusal))
     }
 
+    /// What the composer calls the accounts `target`'s queue moves between.
+    fn queue_move(&self, target: Target) -> Option<QueueMove> {
+        let runtime = self.chat_runtime(target)?;
+        let launch = &runtime.session.launch;
+        Some(QueueMove {
+            to: runtime.next_account.as_ref()?.label.clone(),
+            from: self
+                .chat_account(launch.provider, &launch.recipe)
+                .and_then(|own| self.account_label(&own))
+                .unwrap_or_else(|| "the last account".into()),
+        })
+    }
+
+    /// Asks the provider for what it queued itself, so that it goes to the
+    /// account picked for `target` from here. The provider would send it on
+    /// the one the chat is leaving. What can't come is said.
+    ///
+    /// A message for the turn under way belongs to it, and stays.
+    pub(super) fn take_provider_queue_along(&mut self, target: Target) -> Option<Task<Message>> {
+        let names = self.queue_move(target)?;
+        let runtime = self.chat_card_runtime_mut(target)?;
+        runtime.refresh_if_published();
+        if runtime.provider_stopped() {
+            return None;
+        }
+        let busy = runtime.snapshot.busy;
+        let seen = &runtime.next_account.as_ref()?.seen;
+        let waiting: Vec<chat::QueuedMessage> = runtime
+            .snapshot
+            .queued_messages
+            .iter()
+            .filter(|message| match message.delivery {
+                chat::QueueDelivery::WithAgent => false,
+                chat::QueueDelivery::NextStep => !busy,
+                chat::QueueDelivery::NextTurn => true,
+            })
+            .filter(|message| {
+                !seen.contains(&message.id)
+                    && !runtime.queue_taken_back(&message.id)
+                    && !runtime.is_recalling(&message.id)
+            })
+            .cloned()
+            .collect();
+        if waiting.is_empty() {
+            return None;
+        }
+        let (coming, staying): (Vec<_>, Vec<_>) = waiting
+            .into_iter()
+            .partition(|message| runtime.provider_take_back(message));
+        let mut stays = staying.len();
+        let seen = coming
+            .iter()
+            .chain(&staying)
+            .map(|message| message.id.clone());
+        runtime.next_account.as_mut()?.seen.extend(seen);
+        let mut tasks = Vec::new();
+        for message in coming {
+            let id = message.id.clone();
+            tasks.push(self.recall_queued(target, message, true, None));
+            let asked = self.chat_card_runtime_mut(target).and_then(|runtime| {
+                runtime
+                    .recalling
+                    .iter_mut()
+                    .find(|recall| recall.message.id == id)
+            });
+            match asked {
+                Some(recall) => recall.moves = Some(names.clone()),
+                None => stays += 1,
+            }
+        }
+        if stays > 0
+            && let Some(runtime) = self.chat_card_runtime_mut(target)
+        {
+            let why = if runtime.kept_by_provider() > 0 {
+                names.held(stays)
+            } else {
+                names.stays(stays)
+            };
+            runtime.note_waiting_message(why);
+        }
+        (!tasks.is_empty()).then(|| Task::batch(tasks))
+    }
+
     /// Takes what waits in `target`'s window to the account picked for it.
     /// The chat moves first and they go once it has, so what is being written
     /// meanwhile stays as it is. What can't go there yet waits here and says
     /// why: it never goes to an account the footer doesn't show.
     ///
-    /// `None` where no account is picked or nothing here is due.
+    /// `None` where no account is picked, or it has yet to be looked up
+    /// whether what waits still has to go.
     pub(super) fn send_queue_on_next_account(
         &mut self,
         target: Target,
@@ -492,28 +702,41 @@ impl Cagents {
         let starting = starting
             || self.shared_views.reopening.is_some()
             || self.chat_has_reopening_attachment(target.card);
+        let names = self.queue_move(target)?;
         let runtime = self.chat_card_runtime_mut(target)?;
         let latest = runtime.handle()?.snapshot();
         let next = runtime.next_account.as_ref()?;
-        let holds = next.holds_queue && runtime.followups_stopped;
+        let hold = next.hold.filter(|_| runtime.followups_stopped);
+        let looks_again = matches!(hold, Some(QueueHold::UntilClear | QueueHold::ProviderKeeps));
+        let holds = hold == Some(QueueHold::UntilClear);
+        // Whether these still have to go is looked up first.
+        if runtime
+            .resume_guards
+            .iter()
+            .any(|guard| guard.checked != Some((target, latest.turn_generation, true)))
+        {
+            return None;
+        }
+        // The caller may have looked before a turn began, and would send
+        // them on the old account.
         if latest.busy
             || latest.exited
             || !latest.ready
-            || runtime.followups_stopped && !holds
+            || runtime.followups_stopped && !looks_again
             || runtime.going_followups().next().is_none()
-            // Whether these still have to go is looked up first.
-            || runtime
-                .resume_guards
-                .iter()
-                .any(|guard| guard.checked != Some((target, latest.turn_generation, true)))
         {
-            return None;
+            return Some(Task::none());
         }
         // A chat out of sight may not have been read since its turn.
         runtime.refresh_if_published();
         let next = runtime.next_account.as_ref()?;
         // Its next snapshot, or the end of what is in the way, looks again.
         if starting || !runtime.rests_between_turns() {
+            let left = runtime.kept_by_provider();
+            if left > 0 && hold != Some(QueueHold::ProviderKeeps) {
+                let why = names.held(left);
+                runtime.hold_queue(QueueHold::ProviderKeeps, why);
+            }
             return Some(Task::none());
         }
         let held = account_switch_subagents(&runtime.snapshot, &next.label);
@@ -531,13 +754,13 @@ impl Cagents {
         };
         let (account, chosen) = (next.account.id(), next.chosen);
         if let Some(next) = &mut runtime.next_account {
-            next.holds_queue = why.is_some();
+            next.hold = None;
             if ends.is_some() {
                 next.ends = ends;
             }
         }
         if let Some(why) = why {
-            runtime.hold_queue_from_move(why);
+            runtime.hold_queue(QueueHold::UntilClear, why);
             return Some(Task::none());
         }
         runtime.followups_stopped = false;

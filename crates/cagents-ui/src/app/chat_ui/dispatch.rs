@@ -439,6 +439,10 @@ impl Cagents {
             self.say_in_chat(target.card, why);
             return Task::none();
         }
+        if runtime.asks_again_to_move_queue() {
+            runtime.send_followups();
+            return self.dispatch_queued(target);
+        }
         if runtime.send_now_skips_usage() {
             return self.send_queue_before_usage(target);
         }
@@ -473,7 +477,7 @@ impl Cagents {
     /// Asks the provider to let go of its queued `message`, whose text comes
     /// back to the composer once it has if `returns`. Asking again for one
     /// whose answer was lost takes the place of having asked before.
-    fn recall_queued(
+    pub(super) fn recall_queued(
         &mut self,
         target: Target,
         message: chat::QueuedMessage,
@@ -505,6 +509,7 @@ impl Cagents {
                 answered,
                 returns,
                 batch,
+                moves: None,
                 doubtful: false,
                 again,
                 asked: Instant::now(),
