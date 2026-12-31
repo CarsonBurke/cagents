@@ -442,6 +442,7 @@ fn scan_with<E: ProcessExecutor>(
         };
         let reread = full
             || change.worktrees.contains(&record.id)
+            || change.untracked.contains(&record.id)
             || old.is_none_or(|old| old.error.is_some() || moved(old))
             || (change.rescan && git_watch::StatusRead::needs_rescan(prior_status, &record.path));
         if !reread && let Some(read) = prior_status {
