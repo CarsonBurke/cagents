@@ -1000,9 +1000,13 @@ impl Runtime {
             return false;
         }
 
+        let mut session = self.session.clone();
+        if session.launch.session_id.is_none() {
+            session.launch.session_id = snapshot.session_id.clone();
+        }
         self.restore_confirmed_queue(
             &snapshot,
-            &[QueueForDraft::of(&self.session, &snapshot.queued_messages)],
+            &[QueueForDraft::of(&session, &snapshot.queued_messages)],
             RecoveredDelivery::for_provider_exit(self.session.launch.provider),
             returned,
         )
@@ -1150,10 +1154,17 @@ impl Runtime {
     /// Returns to the composer the messages a provider that did not come back
     /// was holding. They are never sent from here: the provider may have
     /// started on any of them before it went, so the reader decides.
-    pub(in crate::app) fn restore_waiting(&mut self, messages: Vec<chat::QueuedMessage>) {
-        if let Some((text, attachments, notice)) =
-            RestoredWaiting::collect(&messages, RecoveredDelivery::Uncertain)
-        {
+    pub(super) fn restore_waiting(
+        &mut self,
+        messages: Vec<chat::QueuedMessage>,
+        returned: &mut ReturnedQueueMessages,
+    ) {
+        if let Some((text, attachments, notice)) = RestoredWaiting::collect_queues(
+            &[QueueForDraft::of(&self.session, &messages)],
+            RecoveredDelivery::Uncertain,
+            returned,
+            |_| true,
+        ) {
             if !text.is_empty() || !attachments.is_empty() {
                 self.prepend_to_draft_with_selection(&text, attachments, true);
             }

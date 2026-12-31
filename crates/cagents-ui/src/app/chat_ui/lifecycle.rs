@@ -2039,7 +2039,7 @@ impl Cagents {
             && let Some(queue) = self.chat_ui.waiting.remove(&card)
         {
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
-                runtime.restore_waiting(queue.messages);
+                runtime.restore_waiting(queue.messages, &mut self.chat_ui.returned_queue_messages);
             } else {
                 self.restore_saved_exit_queue(
                     card,

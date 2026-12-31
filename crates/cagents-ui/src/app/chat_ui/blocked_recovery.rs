@@ -1386,7 +1386,7 @@ impl Cagents {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             let returning =
                 runtime.unanswered_take_backs(&mut self.chat_ui.returned_queue_messages);
-            runtime.restore_waiting(returning);
+            runtime.restore_waiting(returning, &mut self.chat_ui.returned_queue_messages);
         }
         // The text was written to a different conversation, so it is never
         // mistaken for a repeat of the new conversation's first message.

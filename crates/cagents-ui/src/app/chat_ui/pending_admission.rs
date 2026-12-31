@@ -1240,7 +1240,7 @@ impl Cagents {
                     &mut self.chat_ui.returned_queue_messages,
                 );
             } else {
-                runtime.restore_waiting(waiting);
+                runtime.restore_waiting(waiting, &mut self.chat_ui.returned_queue_messages);
             }
         }
         runtime.restore_exited_queue(&mut self.chat_ui.returned_queue_messages);

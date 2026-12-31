@@ -1737,11 +1737,15 @@ impl State {
         }
         self
     }
-    /// Settles what is saved of `card`'s queue against the one its chat ended
-    /// with; see [`SavedQueue::settle`].
-    fn settle_waiting(&mut self, card: CardId, named: impl Fn(&str) -> bool) {
+    /// Only the final queue of the current actor can settle messages it
+    /// doesn't name. An earlier archive says nothing about those.
+    fn settle_waiting(&mut self, card: CardId, current: bool, named: impl Fn(&str) -> bool) {
         if let Some(queue) = self.waiting.get_mut(&card) {
-            queue.settle(named);
+            if current {
+                queue.settle(named);
+            } else {
+                queue.messages.retain(|message| !named(&message.id));
+            }
             if queue.messages.is_empty() {
                 self.waiting.remove(&card);
             }
@@ -4527,6 +4531,7 @@ impl<'a> QueueForDraft<'a> {
 }
 
 impl RestoredWaiting {
+    #[cfg(test)]
     fn collect(
         messages: &[chat::QueuedMessage],
         delivery: RecoveredDelivery,

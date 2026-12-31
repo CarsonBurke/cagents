@@ -28968,6 +28968,126 @@ fn what_a_crashed_codex_had_queued_returns_to_the_draft_once() {
     );
 }
 
+/// After an account move, an earlier archive can still be offered just
+/// before restarting Codex. It doesn't describe what this process lost.
+#[test]
+fn a_pre_resume_archive_does_not_settle_the_next_crashed_codex_queue() {
+    for replay in [false, true] {
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        let source = chat_runtime(&app, card).session.clone();
+        assert!(source.owned_codex_listener.is_some());
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+        let first = provider_message("earlier", "Check the links");
+        let next = provider_message("new", "List broken examples");
+        if replay {
+            drop(app.handle_chat_ui(Action::Wake(
+                target,
+                Wake::CompletedQueue {
+                    source: Box::new(source.clone()),
+                    messages: vec![first.clone()],
+                    current: false,
+                },
+            )));
+            let runtime = chat_runtime_mut(&mut app, card);
+            assert_eq!(runtime.composer.text().trim(), first.text);
+            runtime.replace_draft(text_editor::Content::new());
+            // The successor may have only the window's record of what
+            // reached the draft, without the original actor's receipt.
+            runtime.restored_queue = None;
+        }
+        republish(&handle, |snapshot| {
+            snapshot.queued_messages = vec![next.clone()];
+            if replay {
+                snapshot.queued_messages.insert(0, first.clone());
+            }
+            snapshot.exited = true;
+        });
+        chat_runtime_mut(&mut app, card).refresh();
+        drop(app.start_chat(card, source.clone(), chat::Intent::Resume, None, false));
+        let target = chat_runtime_attempt(&app, card);
+        let session = app.chat_ui.attempt(card).unwrap().session.clone();
+        let resumed = Snapshot {
+            ready: true,
+            session_id: Some(KNOWN_THREAD.into()),
+            ..Snapshot::default()
+        };
+        let ready = Ok(Arc::new(ClientHandle::fixture(session.clone(), resumed)));
+        drop(app.handle_chat_ui(Action::ReadyAfterExitedQueue(
+            target,
+            source.id,
+            Arc::new(vec![first.clone()]),
+            Ready(Arc::new(Mutex::new(Some(ready)))),
+        )));
+        let draft = chat_runtime(&app, card).composer.text();
+        assert_eq!(draft.matches(&next.text).count(), 1, "{draft}");
+        assert_eq!(
+            draft.matches(&first.text).count(),
+            usize::from(!replay),
+            "{draft}"
+        );
+
+        let messages = vec![first, next];
+        let key = completed_queue_key(session.id, &messages).unwrap();
+        drop(app.handle_chat_ui(Action::Wake(
+            target,
+            Wake::CompletedQueue {
+                source: Box::new(session),
+                messages,
+                current: false,
+            },
+        )));
+        assert!(app.returned_chat_queue(card, key));
+        assert_eq!(chat_runtime(&app, card).composer.text(), draft);
+    }
+}
+
+#[test]
+fn a_codex_archive_settles_only_its_own_ids_in_a_saved_queue() {
+    let (mut app, card, _) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
+    let source = chat_runtime(&app, card).session.clone();
+    app.cards.remove(&card);
+    let first = provider_message("earlier", "Check the links");
+    let next = provider_message("new", "List broken examples");
+    app.chat_ui.waiting.insert(
+        card,
+        SavedQueue {
+            messages: vec![first.clone(), next.clone()],
+            stopped: true,
+            ..SavedQueue::default()
+        },
+    );
+    app.restore_authenticated_chat_exit_queue(card, &source, std::slice::from_ref(&first));
+    assert_eq!(app.held_chat_draft(card), Some(first.text.as_str()));
+    assert_eq!(
+        app.chat_waiting_to_save(card).messages,
+        std::slice::from_ref(&next)
+    );
+
+    // A checkpoint of the whole receipt can include an ID the replacement
+    // still had queued. Its replay doesn't settle that message either.
+    let earlier = [first, next.clone()];
+    app.acknowledge_returned_chat_queue(card, completed_queue_key(source.id, &earlier).unwrap());
+    app.restore_authenticated_chat_exit_queue(card, &source, &earlier);
+    assert_eq!(app.chat_waiting_to_save(card).messages, [next]);
+}
+
+/// Messages restored through `restore_waiting` are recorded in
+/// `returned_queue_messages` so a subsequent completed-queue receipt for the
+/// same conversation cannot put them into the draft a second time.
+#[test]
+fn restore_waiting_records_returned_ids_against_later_completed_queue() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = chat_runtime(&app, card).session.clone();
+    let msg = provider_message("msg-1", "Check the links");
+    if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) {
+        runtime.restore_waiting(vec![msg.clone()], &mut app.chat_ui.returned_queue_messages);
+    }
+    assert_eq!(chat_runtime(&app, card).composer.text().trim(), msg.text);
+    // A later exit receipt carrying the same ID must not duplicate it.
+    app.restore_authenticated_chat_exit_queue(card, &source, std::slice::from_ref(&msg));
+    assert_eq!(chat_runtime(&app, card).composer.text().trim(), msg.text);
+}
+
 /// A copy was saved, but Codex kept its queue. It is offered once Codex no
 /// longer has the messages.
 #[test]
