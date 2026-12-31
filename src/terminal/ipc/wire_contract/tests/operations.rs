@@ -145,6 +145,7 @@ const NOT_OPERATIONS: &[Capability] = &[
     Capability::BotAutomations,
     Capability::BotTriggers,
     Capability::NewCandidates,
+    Capability::BotChanges,
 ];
 
 fn recording(capability: Capability) -> PathBuf {

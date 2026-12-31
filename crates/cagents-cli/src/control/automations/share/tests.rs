@@ -139,6 +139,7 @@ fn automation(id: Uuid, definition: Definition) -> Automation {
         paused_because: None,
         trigger_notes: Vec::new(),
         requested_by: None,
+        changed_by: None,
     }
 }
 

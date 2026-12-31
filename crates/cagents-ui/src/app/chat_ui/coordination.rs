@@ -21,8 +21,8 @@ use super::*;
 use crate::agent_execution::State;
 use crate::chat::ToolStatus;
 use crate::chat::coordination::{
-    Act, Arrival, Artifact, Coordination, Delivery, Kind, Outbound, OutboundKind, Plan, PlanAnswer,
-    Progress, Run, Spawn, Text,
+    Act, Arrival, Artifact, ChangedBot, Coordination, Delivery, Kind, Outbound, OutboundKind, Plan,
+    PlanAnswer, Progress, Run, Spawn, Text,
 };
 
 #[cfg(test)]
@@ -272,6 +272,12 @@ impl Step {
     /// conversation lists, by its listed ID or its provider's address for it.
     pub(super) fn line(&self, listed: &dyn Fn(&str) -> Option<String>) -> (String, String) {
         let reading = &self.reading;
+        if let Some(bot) = &reading.outcome.bot {
+            return (
+                bot.did.clone(),
+                crate::hidden_text::shown_line(&bot.name).into_owned(),
+            );
+        }
         let names = |agents: &[String]| agents_phrase(agents, listed);
         let name = |agent: &String| names(std::slice::from_ref(agent));
         let (verb, label): (&str, String) = match &reading.kind {
@@ -1999,6 +2005,8 @@ enum Opens {
     Session(String),
     /// An agent the CLI started, by its ID.
     Agent(String),
+    /// A bot that was changed, by its ID.
+    Bot(uuid::Uuid),
 }
 
 impl Opens {
@@ -2007,6 +2015,7 @@ impl Opens {
             Self::Subagent(id) => Action::SelectSubagent(target, Some(id.clone())),
             Self::Session(id) => Action::OpenSession(id.clone()),
             Self::Agent(id) => Action::OpenAgent(id.clone()),
+            Self::Bot(id) => Action::OpenChangedBot(*id),
         }
     }
 
@@ -2015,6 +2024,7 @@ impl Opens {
         match self {
             Self::Subagent(_) | Self::Agent(_) => "Open agent",
             Self::Session(_) => "Open chat",
+            Self::Bot(_) => "Show what changed",
         }
     }
 }
@@ -2726,8 +2736,10 @@ impl Runtime {
                 (Kind::Artifact(artifact), None) => {
                     Some(Self::artifact_row(step, artifact, status, output))
                 }
-                (Kind::Act(_), _) if several => Some(self.act_row(step, status, output)),
-                (Kind::Act(_), _) => None,
+                (Kind::Act(_), _) => match &step.reading.outcome.bot {
+                    Some(bot) => Some(self.bot_row(step, bot, status, output)),
+                    None => several.then(|| self.act_row(step, status, output)),
+                },
             };
             let row = row.map(|row| match unreached {
                 Some(state) => Row { state, ..row },
@@ -2858,6 +2870,23 @@ impl Runtime {
             } else {
                 "Copy plan"
             },
+        }
+    }
+
+    /// A bot the agent changed, and what about it. Pressing it shows the
+    /// difference, on the bot's page.
+    fn bot_row(&self, step: &Step, bot: &ChangedBot, status: ToolStatus, output: &str) -> Row {
+        let name = crate::hidden_text::shown_line(&bot.name).into_owned();
+        Row {
+            glyph: Icon::Edit,
+            verb: bot.did.clone().into(),
+            shown: row_name(&name),
+            label: name,
+            preview: bot.settings.clone(),
+            quoted: true,
+            // A chat on another computer changed a bot that this one lacks.
+            open: self.files_elsewhere.is_none().then_some(Opens::Bot(bot.id)),
+            ..self.act_row(step, status, output)
         }
     }
 
@@ -3517,14 +3546,19 @@ impl Runtime {
             None => name,
         };
         let owner = self.row_target(item);
+        // What a bot's row is about is on the bot's page.
+        let pressed = match &row.open {
+            Some(opens @ Opens::Bot(_)) if !expanded => Some(opens.action(self.target)),
+            _ => None,
+        };
         let line = disclosure::row_named(
             row.headline(),
             name,
             row.glyph,
             (row.state.tone == Tone::Error).then_some(ToolStatus::Failed.into()),
             trailing,
-            Some(expanded),
-            Some(self.step_toggle(item, row.place)),
+            pressed.is_none().then_some(expanded),
+            Some(pressed.unwrap_or_else(|| self.step_toggle(item, row.place))),
         );
         let line = crate::interaction::tooltip(line, tip);
         let source = if expanded {

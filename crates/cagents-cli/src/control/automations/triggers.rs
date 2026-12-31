@@ -114,10 +114,6 @@ fn change(
     context: &ServiceRequestContext,
     apply: impl FnOnce(&mut Definition) -> Result<(TriggerId, &'static str), AppError>,
 ) -> Result<CommandOutput, AppError> {
-    person_only(
-        context,
-        "An inherited agent capability cannot change what starts a bot",
-    )?;
     let mut client = context.connect()?;
     let before = saved(&mut client, id, context)?;
     let mut definition = before.definition;
@@ -133,10 +129,17 @@ fn change(
             },
         )
         .map_err(protocol_error)?;
+    if let Response::Proposal(proposal) = reply {
+        return Ok(CommandOutput {
+            command,
+            human: format!("{}\t{}", proposal.id, asked_human(&proposal)),
+            data: json!({"proposal": proposal, "trigger": trigger}),
+        });
+    }
     let after = automation(reply)?;
     let mut said = format!("Trigger {trigger} {done}.");
     if before.enabled && !after.enabled {
-        said.push_str(" The bot is paused until you turn it on.");
+        said.push_str(" The bot is now paused.");
     }
     if after.held().next().is_some() {
         said.push_str(" Its run under way goes on.");

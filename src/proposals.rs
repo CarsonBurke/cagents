@@ -102,9 +102,7 @@ impl Proposal {
 
     pub fn repository(&self) -> Option<&Path> {
         match self {
-            Self::Automation(proposal) => {
-                Some(proposal.definition.agent.target.repository.as_path())
-            }
+            Self::Automation(proposal) => Some(proposal.repository()),
             Self::Command(_) => None,
         }
     }
@@ -193,6 +191,7 @@ mod tests {
                 inode: 2,
             },
             channel_title: None,
+            changes: None,
             created_ms: 1,
             state: ProposalState::Approved {
                 target,

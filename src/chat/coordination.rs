@@ -304,6 +304,8 @@ pub struct Outcome {
     pub run: Option<Run>,
     /// The page the daemon kept, as the CLI reported it.
     pub artifact: Option<crate::artifact::Shown>,
+    /// The bot that the command changed or turned off.
+    pub bot: Option<ChangedBot>,
     /// What the CLI said went wrong, which a pipeline such as `| tail -1`
     /// can print while the step itself reports success.
     pub error: Option<String>,
@@ -316,6 +318,18 @@ pub struct Outcome {
     /// it does not make a step that went through a failure: an agent can
     /// have failed before a message reached it.
     pub agent_error: Option<String>,
+}
+
+/// A saved bot after an agent changed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedBot {
+    pub id: uuid::Uuid,
+    pub name: String,
+    /// What was done to it, as `Changed`.
+    pub did: String,
+    /// The settings that were changed, as `instructions, model`. Empty where
+    /// it was only turned off.
+    pub settings: String,
 }
 
 /// The CLI's confirmation that a message was accepted for delivery.
@@ -453,10 +467,11 @@ impl Coordination {
     /// Whether the step is drawn as a card of its own, for the words it
     /// carries, rather than as one line among the others.
     pub fn is_card(&self) -> bool {
-        matches!(
-            self.kind,
-            Kind::Message(_) | Kind::Spawn(_) | Kind::Plan(_) | Kind::Artifact(_)
-        )
+        self.outcome.bot.is_some()
+            || matches!(
+                self.kind,
+                Kind::Message(_) | Kind::Spawn(_) | Kind::Plan(_) | Kind::Artifact(_)
+            )
     }
 
     /// Whether the step's output is the provider's record of the agents it
@@ -486,6 +501,7 @@ impl Coordination {
             || outcome.delivery.is_some()
             || outcome.run.is_some()
             || outcome.artifact.is_some()
+            || outcome.bot.is_some()
             || !outcome.messages.is_empty();
         // An ask that was sent but answered nothing timed out waiting, as it
         // prints its receipt only once its wait ends.

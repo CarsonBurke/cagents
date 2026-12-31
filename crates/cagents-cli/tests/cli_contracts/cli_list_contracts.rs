@@ -528,6 +528,14 @@ impl Listing {
                     .into_iter()
                     .collect(),
             }),
+            // None of the bots has a folder to itself, with requests of its own.
+            (
+                Self::AutomationProposals,
+                ClientRequest::Automation {
+                    operation: automations::Request::List { .. },
+                    ..
+                },
+            ) => ServerResponse::Automation(automations::Response::Listed(vec![])),
             (
                 Self::AutomationProposals,
                 ClientRequest::Automation {
@@ -545,6 +553,7 @@ impl Listing {
                     revision: 1,
                     repository,
                     name: "Fixture request".into(),
+                    changes: None,
                 },
             ])),
             (
@@ -751,9 +760,17 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
                 // populated session listing with the model, to mark a chat no
                 // pane shows. A field selection does not need that metadata.
                 let preliminary = match listing {
-                    Listing::Work | Listing::AutomationProposals => {
+                    Listing::Work => {
                         matches!(request.request, ClientRequest::ReadWorkspaceMetadata { .. })
                     }
+                    Listing::AutomationProposals => matches!(
+                        request.request,
+                        ClientRequest::ReadWorkspaceMetadata { .. }
+                            | ClientRequest::Automation {
+                                operation: automations::Request::List { .. },
+                                ..
+                            }
+                    ),
                     Listing::Agents => {
                         populated
                             && matches!(
@@ -1503,7 +1520,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
         (
             Listing::AutomationProposals,
             "PROPOSAL",
-            "No requests to schedule work",
+            "No agent waits for your answer about a bot",
             "Fixture request  /fixture\nhint: `cagents --device local automation proposals ",
         ),
         (

@@ -2941,6 +2941,10 @@ impl Registry {
             .ok_or("Automation revision overflow")?;
         automation.execution_revision = automation.revision;
         automation.channel = definition.agent.target.channel();
+        // Undoing what an agent changed doesn't move the bot back.
+        if let Some(change) = &mut automation.changed_by {
+            change.saved.agent.target = definition.agent.target.clone();
+        }
         automation.definition = definition;
         automation.target_identity = target_identity.raw().clone();
         automation.reuse_agent = None;
@@ -2960,8 +2964,10 @@ impl Registry {
         active_firing_waits(&self.db, automation)
     }
 
-    /// Every material edit pauses execution until the user reviews it again.
+    /// Every material edit pauses execution here. Whoever asked for one of a
+    /// bot that was on turns it on again as it is now, or is told why not.
     /// Changing only name or visibility preserves consent and the existing deadline.
+    #[cfg(test)]
     pub(crate) fn edit_automation(
         &mut self,
         id: Uuid,
@@ -2976,8 +2982,52 @@ impl Registry {
             definition,
             now_ms,
             target_identity.into(),
-            false,
+            By::Person,
         )
+    }
+
+    /// As the person's edit, for `by`.
+    pub(in crate::host) fn edit_automation_by(
+        &mut self,
+        id: Uuid,
+        expected_revision: u64,
+        definition: Definition,
+        now_ms: u64,
+        target_identity: TargetIdentity,
+        by: By<'_>,
+    ) -> Result<Automation, String> {
+        self.save_edit(
+            id,
+            expected_revision,
+            definition,
+            now_ms,
+            target_identity,
+            by,
+        )
+    }
+
+    /// Records that the agent `by` turned `automation` off, for the person to
+    /// see and undo. One that changed since says so itself.
+    pub(in crate::host) fn turned_off_by(
+        &mut self,
+        automation: &mut Automation,
+        by: &Author,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut saved = read_automation(&tx, automation.id)?;
+        if saved.revision != automation.revision || saved.enabled {
+            return Ok(());
+        }
+        let definition = saved.definition.clone();
+        let change = by.change(&mut saved, definition);
+        change.turned_off = true;
+        write_automation(&tx, &saved)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        automation.changed_by = saved.changed_by;
+        Ok(())
     }
 
     /// Brings a built-in the person never edited to `definition`, its newer
@@ -2997,7 +3047,7 @@ impl Registry {
             definition,
             now_ms,
             target_identity.into(),
-            true,
+            By::Upgrade,
         )
     }
 
@@ -3005,128 +3055,24 @@ impl Registry {
         &mut self,
         id: Uuid,
         expected_revision: u64,
-        mut definition: Definition,
+        definition: Definition,
         now_ms: u64,
         target_identity: TargetIdentity,
-        upgrades: bool,
+        by: By<'_>,
     ) -> Result<Automation, String> {
-        definition.validate()?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let mut automation = read_automation(&tx, id)?;
-        require_revision(&automation, expected_revision)?;
-        definition.visibility = definition.visibility.or(automation.definition.visibility);
-        definition.settle_account(Some(&automation.definition));
-        definition.settle_triggers(Some(&automation.definition));
-        definition.settle_chat(Some(&automation.definition));
-        settle_question(&tx, &mut definition, Some(&automation.definition));
-        fill_in_command(&tx, &mut definition, Some(&automation.definition))?;
-        // What only looks different runs nothing, so it needs no open project.
-        let looks_only = definition.only_looks_unlike(&automation.definition);
-        // A place saved earlier may have closed since; the next run replaces it.
-        let (chosen, saved) = (
-            &definition.agent.target,
-            &automation.definition.agent.target,
-        );
-        if (&chosen.repository, &chosen.placement) != (&saved.repository, &saved.placement) {
-            require_project(&tx, &definition)?;
-        } else if !looks_only {
-            require_open_project(&tx, &definition)?;
-        }
-        let previous_target = read_target_identity(&tx, id, automation.execution_revision)?;
-        // What starts the next run is nothing to one under way, which goes on
-        // as it was started, just as when its bot is paused.
-        let only_starts = definition.only_starts_unlike(&automation.definition);
-        // Nor does it say anything of a folder that took the place of the one
-        // agreed to: it stays the one its runs are for, so that they, and
-        // turning it on, are refused in the other.
-        let target_identity = if only_starts && !previous_target.matches(&target_identity) {
-            previous_target.clone()
-        } else {
-            target_identity
-        };
-        let target_changed = !previous_target.matches(&target_identity);
-        // Saving the unchanged target after its directory was replaced is an
-        // explicit refresh of that definition; it must pause for new consent.
-        // A presentation edit never refreshes filesystem authority.
-        let material = definition.needs_consent_again(&automation.definition, target_changed);
-        let scope_changed =
-            definition.is_project_agnostic() != automation.definition.is_project_agnostic();
-        let new_agent = !definition.same_launch_as(&automation.definition)
-            || (material && target_changed)
-            || scope_changed;
-        let new_target = definition.agent.target != automation.definition.agent.target;
-        if material
-            && !only_starts
-            && (automation.active_firing.is_some() || automation.blocked.is_some())
-        {
-            return Err(match active_firing_waits(&tx, &automation)? {
-                true => CANCEL_WAITING.into(),
-                false => {
-                    "Resolve the active or interrupted run before changing its execution definition"
-                        .into()
-                }
-            });
-        }
-        if new_agent {
-            require_closed_reuse(&tx, &automation)?;
-        }
-        automation.revision = automation
-            .revision
-            .checked_add(1)
-            .ok_or("Automation revision overflow")?;
-        // A legacy record can gain boot evidence while its exact device
-        // and inode still match. The execution revision and consent stay put.
-        let upgrade_identity = definition.saved_as(&automation.definition)
-            && !target_changed
-            && !previous_target.has_fingerprint()
-            && target_identity.has_fingerprint();
-        // Told from the triggers as they are now saved, with their IDs.
-        let stays_on = upgrades
-            && !target_changed
-            && crate::automations::builtin::stays_on(&automation.definition, &definition);
-        let previous = std::mem::replace(&mut automation.definition, definition);
-        automation.updated_ms = now_ms;
-        if material {
-            automation.target_identity = target_identity.raw().clone();
-            automation.execution_revision = automation.revision;
-            automation.enabled &= stays_on;
-            automation.next = None;
-            if new_agent {
-                // A changed provider/account/target/scope must not resume a
-                // conversation accepted under a different session contract.
-                automation.reuse_agent = None;
-            }
-            if new_target || scope_changed || automation.definition.is_project_agnostic() {
-                automation.channel = if automation.definition.is_project_agnostic() {
-                    None
-                } else {
-                    automation.definition.agent.target.channel()
-                };
-            }
-        }
-        if upgrade_identity {
-            tx.execute(
-                "UPDATE automation_revisions SET target_identity=?3 WHERE automation=?1 AND revision=?2",
-                params![id.to_string(), automation.execution_revision, encode(&target_identity)?],
-            )
-            .map_err(|error| error.to_string())?;
-            if let Some(agent) = automation.reuse_agent {
-                super::execution::enrich_legacy_agent_directory(&tx, agent, &target_identity)?;
-            }
-        }
-        let saved_target = if material || upgrade_identity {
-            &target_identity
-        } else {
-            &previous_target
-        };
-        write_revision(&tx, &automation, saved_target)?;
-        write_automation(&tx, &automation)?;
-        automation_merges::edited(&tx, &automation, &previous)?;
-        automation_candidates::edited(&tx, &automation, &previous)?;
-        automation_audit::record(&tx, &automation, LifecycleCause::Edited, None)?;
+        let automation = save_edit_in(
+            &tx,
+            id,
+            expected_revision,
+            definition,
+            now_ms,
+            target_identity,
+            by,
+        )?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
     }
@@ -3514,6 +3460,202 @@ fn made_as(
     Ok(Some(made))
 }
 
+/// Who changes a saved bot.
+#[derive(Clone, Copy)]
+pub(in crate::host) enum By<'a> {
+    Person,
+    /// An agent that asked, once the person agreed.
+    Approved,
+    Upgrade,
+    Agent(&'a Author),
+}
+
+/// The agent that changes a saved bot, as the person is told of it.
+pub(in crate::host) struct Author {
+    pub(in crate::host) lineage: crate::agent_execution::Lineage,
+    pub(in crate::host) name: String,
+    pub(in crate::host) at_ms: u64,
+}
+
+impl Author {
+    /// Notes that it changes `automation`, which was `saved` until now. What
+    /// agents changed before stays part of it, whichever they were, so that
+    /// none can hide it and undoing it undoes all of it.
+    fn change<'a>(
+        &self,
+        automation: &'a mut Automation,
+        saved: Definition,
+    ) -> &'a mut crate::automations::AgentChange {
+        let change = automation
+            .changed_by
+            .get_or_insert_with(|| crate::automations::AgentChange {
+                by: self.lineage,
+                name: String::new(),
+                at_ms: 0,
+                with_others: false,
+                with_approved: false,
+                saved: Box::new(saved),
+                turned_off: false,
+            });
+        change.with_others |= change.by != self.lineage;
+        change.by = self.lineage;
+        change.name.clone_from(&self.name);
+        change.at_ms = self.at_ms;
+        change
+    }
+}
+
+/// [`Registry::edit_automation_by`] inside `tx`.
+pub(super) fn save_edit_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    expected_revision: u64,
+    mut definition: Definition,
+    now_ms: u64,
+    target_identity: TargetIdentity,
+    by: By<'_>,
+) -> Result<Automation, String> {
+    definition.validate()?;
+    let mut automation = read_automation(tx, id)?;
+    require_revision(&automation, expected_revision)?;
+    definition.visibility = definition.visibility.or(automation.definition.visibility);
+    definition.settle_account(Some(&automation.definition));
+    definition.settle_triggers(Some(&automation.definition));
+    definition.settle_chat(Some(&automation.definition));
+    settle_question(tx, &mut definition, Some(&automation.definition));
+    fill_in_command(tx, &mut definition, Some(&automation.definition))?;
+    // What only looks different runs nothing, so it needs no open project.
+    let looks_only = definition.only_looks_unlike(&automation.definition);
+    // A place saved earlier may have closed since; the next run replaces it.
+    let (chosen, saved) = (
+        &definition.agent.target,
+        &automation.definition.agent.target,
+    );
+    if (&chosen.repository, &chosen.placement) != (&saved.repository, &saved.placement) {
+        require_project(tx, &definition)?;
+    } else if !looks_only {
+        require_open_project(tx, &definition)?;
+    }
+    let previous_target = read_target_identity(tx, id, automation.execution_revision)?;
+    // What starts the next run is nothing to one under way, which goes on
+    // as it was started, just as when its bot is paused.
+    let only_starts = definition.only_starts_unlike(&automation.definition);
+    // Nor does it say anything of a folder that took the place of the one
+    // agreed to: it stays the one its runs are for, so that they, and
+    // turning it on, are refused in the other.
+    let target_identity = if only_starts && !previous_target.matches(&target_identity) {
+        previous_target.clone()
+    } else {
+        target_identity
+    };
+    let target_changed = !previous_target.matches(&target_identity);
+    // Saving the unchanged target after its directory was replaced is an
+    // explicit refresh of that definition; it must pause for new consent.
+    // A presentation edit never refreshes filesystem authority.
+    let material = definition.needs_consent_again(&automation.definition, target_changed);
+    let scope_changed =
+        definition.is_project_agnostic() != automation.definition.is_project_agnostic();
+    let new_agent = !definition.same_launch_as(&automation.definition)
+        || (material && target_changed)
+        || scope_changed;
+    let new_target = definition.agent.target != automation.definition.agent.target;
+    // A run under way goes on as it was started, too, where only what it is
+    // told changes, so that a bot can change its own instructions.
+    if (new_agent && automation.active_firing.is_some())
+        || (material && !only_starts && automation.blocked.is_some())
+    {
+        return Err(match active_firing_waits(tx, &automation)? {
+            true => CANCEL_WAITING.into(),
+            false => {
+                "Resolve the active or interrupted run before changing its execution definition"
+                    .into()
+            }
+        });
+    }
+    if new_agent {
+        require_closed_reuse(tx, &automation)?;
+    }
+    automation.revision = automation
+        .revision
+        .checked_add(1)
+        .ok_or("Automation revision overflow")?;
+    // A legacy record can gain boot evidence while its exact device
+    // and inode still match. The execution revision and consent stay put.
+    let upgrade_identity = definition.saved_as(&automation.definition)
+        && !target_changed
+        && !previous_target.has_fingerprint()
+        && target_identity.has_fingerprint();
+    // Told from the triggers as they are now saved, with their IDs.
+    let stays_on = matches!(by, By::Upgrade)
+        && !target_changed
+        && crate::automations::builtin::stays_on(&automation.definition, &definition);
+    let previous = std::mem::replace(&mut automation.definition, definition);
+    automation.updated_ms = now_ms;
+    match by {
+        // Saving it as it is only agrees to the folder at its path.
+        By::Person if automation.definition == previous => {}
+        By::Person => automation.changed_by = None,
+        By::Upgrade => {}
+        // The person agreed to this change, not to those agents made before.
+        By::Approved => {
+            if let Some(change) = &mut automation.changed_by {
+                change.with_approved = true;
+            }
+        }
+        By::Agent(author) => {
+            author.change(&mut automation, previous.clone());
+        }
+    }
+    // What agents had changed is put back.
+    if !matches!(by, By::Upgrade)
+        && automation
+            .changed_by
+            .as_ref()
+            .is_some_and(|change| !change.turned_off && *change.saved == automation.definition)
+    {
+        automation.changed_by = None;
+    }
+    if material {
+        automation.target_identity = target_identity.raw().clone();
+        automation.execution_revision = automation.revision;
+        automation.enabled &= stays_on;
+        automation.next = None;
+        if new_agent {
+            // A changed provider/account/target/scope must not resume a
+            // conversation accepted under a different session contract.
+            automation.reuse_agent = None;
+        }
+        if new_target || scope_changed || automation.definition.is_project_agnostic() {
+            automation.channel = if automation.definition.is_project_agnostic() {
+                None
+            } else {
+                automation.definition.agent.target.channel()
+            };
+        }
+    }
+    if upgrade_identity {
+        tx.execute(
+            "UPDATE automation_revisions SET target_identity=?3 WHERE automation=?1 AND revision=?2",
+            params![id.to_string(), automation.execution_revision, encode(&target_identity)?],
+        )
+        .map_err(|error| error.to_string())?;
+        if let Some(agent) = automation.reuse_agent {
+            super::execution::enrich_legacy_agent_directory(tx, agent, &target_identity)?;
+        }
+    }
+    let saved_target = if material || upgrade_identity {
+        &target_identity
+    } else {
+        &previous_target
+    };
+    write_revision(tx, &automation, saved_target)?;
+    write_automation(tx, &automation)?;
+    automation_merges::edited(tx, &automation, &previous)?;
+    automation_candidates::edited(tx, &automation, &previous)?;
+    automation_audit::record(tx, &automation, LifecycleCause::Edited, None)?;
+    Ok(automation)
+}
+
 #[cfg(test)]
 pub(super) fn create_automation_in(
     tx: &Transaction<'_>,
@@ -3571,6 +3713,11 @@ pub(super) fn set_enabled_in(
         // Kept with it for what can't follow a command, such as an older
         // version. `require_shown_command` held it to what the person read.
         fill_in_command(tx, &mut automation.definition, None)?;
+        if let Some(mut change) = automation.changed_by.take() {
+            change.turned_off = false;
+            automation.changed_by =
+                Some(change).filter(|change| !automation.definition.saved_as(&change.saved));
+        }
     }
     // A start claimed while it was last enabled is void. A run started by hand
     // meanwhile isn't: what it may do is what is being enabled.
@@ -3660,6 +3807,7 @@ pub(super) fn create_automation_with_id(
         channel,
         blocked: None,
         requested_by,
+        changed_by: None,
         also_active: Vec::new(),
         paused_because: None,
         trigger_notes: Vec::new(),

@@ -417,6 +417,8 @@ pub enum Action {
     /// Brings forward the tab of the agent whose ID starts with the given
     /// one, as the CLI printed it when a conversation started the agent.
     OpenAgent(String),
+    /// Opens the page of a bot that a chat changed, with what changed.
+    OpenChangedBot(uuid::Uuid),
     /// What was asked of an agent in the list of the conversation at `target`,
     /// if all of it ended without being sent.
     UnstartedAgentRead {
@@ -1248,6 +1250,7 @@ impl Action {
             Self::Unfold(..) => "Unfold",
             Self::OpenSession(..) => "OpenSession",
             Self::OpenAgent(..) => "OpenAgent",
+            Self::OpenChangedBot(..) => "OpenChangedBot",
             Self::UnstartedAgentRead { .. } => "UnstartedAgentRead",
             Self::SessionResolved(..) => "SessionResolved",
             Self::SessionLinkOpened(..) => "SessionLinkOpened",
@@ -1579,6 +1582,7 @@ impl Action {
             | Self::Unfold(..)
             | Self::OpenSession(..)
             | Self::OpenAgent(..)
+            | Self::OpenChangedBot(..)
             | Self::Copy(..)
             | Self::CopyMessage(..)
             | Self::EditInNewChat(..)

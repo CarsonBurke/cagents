@@ -285,6 +285,7 @@ impl State {
                 .filter(|draft| !matches!(draft.folder_look(), Some(Err(_))))
                 .and_then(|draft| draft.agreed_command.clone().ok()),
             Pending::SaveChange(_)
+            | Pending::UndoChange { .. }
             | Pending::Mutate
             | Pending::Turn { on: true }
             | Pending::SaveFolder(_)

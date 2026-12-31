@@ -389,8 +389,9 @@ impl State {
         busy: bool,
     ) -> Vec<Element<'a, Action>> {
         let waits = (busy && !self.fills_page()) || self.selected_unconfirmed();
-        let mut page = Vec::with_capacity(7);
+        let mut page = Vec::with_capacity(8);
         page.extend(self.standing(selected, waits));
+        page.extend(self.agent_change(selected, calendar, waits));
         let triggers = self.triggers(selected, calendar);
         page.push(self.triggers_section(selected, triggers, waits));
         page.push(facts_card(self.fact_rows(selected, waits)));

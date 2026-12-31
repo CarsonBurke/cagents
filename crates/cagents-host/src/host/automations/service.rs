@@ -5,13 +5,16 @@ use std::{fs::File, sync::Arc};
 use uuid::Uuid;
 
 use crate::{
-    automations::{Automation, Definition, StartProblem},
+    automations::{Automation, Definition, Proposal, ProposedChange, StartProblem},
     host::{
-        agent_execution, chat::capacity::provider_retirement, model::Registry, state::SharedHost,
+        agent_execution,
+        chat::capacity::provider_retirement,
+        model::{Author, By, Registry, Sandbox},
+        state::SharedHost,
     },
 };
 
-use super::{schedule::Compiled, target};
+use super::{agent_changes, schedule::Compiled, target};
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::host) enum Error {
@@ -121,9 +124,12 @@ fn process_user(
     };
     let resolves_attention = matches!(
         &request,
-        Request::Edit { .. } | Request::Remove { .. } | Request::SetEnabled { enabled: true, .. }
+        Request::Edit { .. }
+            | Request::Remove { .. }
+            | Request::SetEnabled { enabled: true, .. }
+            | Request::ResolveProposal { approved: true, .. }
     );
-    let mut response = match request {
+    let response = match request {
         Request::Propose { .. } => {
             return Err(
                 "Prepare automation approval requests from a live hosted conversation".into(),
@@ -168,6 +174,21 @@ fn process_user(
             if proposal.state != crate::automations::ProposalState::Pending {
                 return Ok(Response::Proposal(Box::new(proposal)));
             }
+            if let Some(change) = proposal.changes.as_deref().filter(|_| approved) {
+                handle()?;
+                let resolved = resolve_change(host, &proposal, change);
+                // Even one that failed may have saved the change.
+                proposals_changed(host, proposal.repository());
+                super::changed(host);
+                let resolved = resolved?;
+                settled(host, &resolved);
+                return finish(
+                    host,
+                    &registry,
+                    Response::Proposal(Box::new(resolved)),
+                    resolves_attention,
+                );
+            }
             let verified = if approved {
                 Some(
                     target_to_start(
@@ -193,10 +214,8 @@ fn process_user(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .resolve_automation_proposal(&proposal, approval, now()?)?;
-            if let crate::agent_execution::Origin::Child { parent } = resolved.owner {
-                crate::host::notifications::settle_saved_request(host, parent, resolved.id);
-            }
-            proposals_changed(host, &resolved.definition.agent.target.repository);
+            settled(host, &resolved);
+            proposals_changed(host, resolved.repository());
             Response::Proposal(Box::new(resolved))
         }
         Request::List { after, limit } => {
@@ -276,7 +295,7 @@ fn process_user(
             id,
             revision,
             definition,
-        } => Response::Automation(Box::new(edit(host, id, revision, definition)?)),
+        } => Response::Automation(Box::new(change(host, id, revision, definition, None)?)),
         Request::SetEnabled {
             id,
             revision,
@@ -330,15 +349,36 @@ fn process_user(
             return super::prompts::process(host, request).map_err(Into::into);
         }
     };
+    finish(host, &registry, response, resolves_attention)
+}
+
+/// Has the asking conversation and its notices know that `proposal` was decided.
+fn settled(host: &SharedHost, proposal: &Proposal) {
+    if let crate::agent_execution::Origin::Child { parent } = proposal.owner {
+        crate::host::notifications::settle_saved_request(host, parent, proposal.id);
+    }
+}
+
+/// Completes the `response` to a request that changed something, and has
+/// everything that follows automations look again.
+fn finish(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    mut response: crate::automations::Response,
+    resolves_attention: bool,
+) -> Result<crate::automations::Response, Error> {
     if resolves_attention && let Some(broker) = host.services().notifications() {
         broker.reconcile_automation_attention();
     }
-    if let Response::Automation(automation) = &mut response {
+    if let crate::automations::Response::Automation(automation) = &mut response {
+        // Why it didn't stay on comes before what paused it earlier.
+        let why = automation.paused_because.take();
         registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .explain_pause(automation);
-        if let Ok(handle) = handle() {
+        automation.paused_because = why.or(automation.paused_because.take());
+        if let Some(handle) = host.services().automations() {
             automation.trigger_notes =
                 handle.trigger_notes(automation.id, &automation.definition, automation.enabled);
         }
@@ -400,6 +440,7 @@ fn process_hosted(
         Request::Propose {
             request,
             definition,
+            changes,
         } => {
             if let Some(previous) = registry
                 .lock()
@@ -407,7 +448,15 @@ fn process_hosted(
                 .automation_proposal(*request, Some(&owner))?
             {
                 definition.visibility = definition.visibility.or(previous.requested.visibility);
-                if previous.requested != *definition {
+                let asked = previous
+                    .changes
+                    .as_ref()
+                    .map(|change| crate::automations::ChangeOf {
+                        automation: change.automation,
+                        revision: change.revision,
+                        turns_on: change.turns_on,
+                    });
+                if previous.requested != *definition || asked != *changes {
                     return Err(
                         "This request ID belongs to another saved definition; use a new request ID"
                             .into(),
@@ -418,7 +467,42 @@ fn process_hosted(
         }
         _ => {}
     }
-    let (model, repository) = hosted_project(host, &registry, source)?;
+    let about = match &request {
+        Request::Show { id } | Request::Edit { id, .. } | Request::SetEnabled { id, .. } => {
+            Some(*id)
+        }
+        Request::Propose { changes, .. } => changes.as_ref().map(|change| change.automation),
+        _ => None,
+    };
+    let place = hosted_project(host, &registry, source);
+    let own = about.is_some() && about == own_bot(&registry, &owner)?;
+    if own
+        || matches!(
+            &request,
+            Request::Edit { .. }
+                | Request::SetEnabled { .. }
+                | Request::Propose {
+                    changes: Some(_),
+                    ..
+                }
+        )
+    {
+        // A bot may work in a folder of its own, which is no project.
+        let place = match place {
+            Ok(place) => Some(place),
+            Err(_) if own => None,
+            Err(error) => return Err(error),
+        };
+        let agent = ChangingAgent {
+            authority,
+            owner,
+            source,
+            place,
+            own,
+        };
+        return agent.process(host, &registry, request);
+    }
+    let (model, repository) = place?;
     let require_scope = |target: &std::path::Path| {
         if target == repository {
             Ok(())
@@ -427,7 +511,7 @@ fn process_hosted(
         }
     };
     match request {
-        Request::Propose { request, definition } => {
+        Request::Propose { request, definition, changes: None } => {
             if definition.when.schedule().is_none()
                 || definition.builtin.is_some()
                 || !definition.bot.is_default()
@@ -452,7 +536,7 @@ fn process_hosted(
             let proposal = registry.lock().unwrap_or_else(|p| p.into_inner())
                 .propose_automation(request, owner, requested, definition, identity.raw().clone(), channel_title, now()?)?;
             crate::host::notifications::saved_request_waits(host, source);
-            proposals_changed(host, &proposal.definition.agent.target.repository);
+            proposals_changed(host, proposal.repository());
             Ok(Response::Proposal(Box::new(proposal)))
         }
         Request::List { after, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
@@ -498,26 +582,34 @@ pub(in crate::host) fn create(
     create_as(host, Uuid::new_v4(), definition)
 }
 
+/// Gives a bot of no project that names no folder the one it has to itself.
+fn fill_own_folder(definition: &mut Definition, id: Uuid) -> Result<(), String> {
+    if !definition.is_project_agnostic()
+        || !definition.agent.target.directory.as_os_str().is_empty()
+    {
+        return Ok(());
+    }
+    let dirs = crate::instance::project_dirs()
+        .ok_or("Cannot determine data directory for project-agnostic bot workspace")?;
+    let folder = crate::automations::bot_workspace_dir(dirs.data_dir(), id);
+    definition.agent.target = crate::agent_execution::Target {
+        directory: folder.clone(),
+        repository: folder,
+        placement: None,
+    };
+    Ok(())
+}
+
 /// Creates it under `id`, or returns what `id` already made of `definition`.
 fn create_as(
     host: &SharedHost,
     id: Uuid,
     mut definition: Definition,
 ) -> Result<Automation, String> {
-    let mut cleanup_dir = None;
-    if definition.is_project_agnostic() {
-        if definition.agent.target.directory.as_os_str().is_empty() {
-            let dirs = crate::instance::project_dirs()
-                .ok_or("Cannot determine data directory for project-agnostic bot workspace")?;
-            let bot_dir = crate::automations::bot_workspace_dir(dirs.data_dir(), id);
-            definition.agent.target.directory = bot_dir.clone();
-            definition.agent.target.repository = bot_dir;
-            definition.agent.target.placement = None;
-        }
-        if !definition.agent.target.directory.exists() {
-            cleanup_dir = Some(definition.agent.target.directory.clone());
-        }
-    }
+    fill_own_folder(&mut definition, id)?;
+    let target = &definition.agent.target.directory;
+    let cleanup_dir =
+        (definition.is_project_agnostic() && !target.exists()).then(|| target.clone());
     let result = (|| {
         let (definition, identity) = prepare(host, definition, None)?;
         agent_execution::registry(host)?
@@ -533,24 +625,572 @@ fn create_as(
     result
 }
 
+/// Saves `definition` as the bot, for the person or for the agent `by`, and
+/// leaves the bot on where it was.
+fn change(
+    host: &SharedHost,
+    id: Uuid,
+    revision: u64,
+    definition: Definition,
+    by: Option<&Author>,
+) -> Result<Automation, String> {
+    let was = SavedBot::read(host, id)?;
+    let saved = save_edit(
+        host,
+        id,
+        revision,
+        definition,
+        |registry, definition, target| {
+            registry.edit_automation_by(
+                id,
+                revision,
+                definition,
+                now()?,
+                target,
+                by.map_or(By::Person, By::Agent),
+            )
+        },
+    )?;
+    Ok(was.keep_on(host, saved))
+}
+
+#[cfg(test)]
 pub(super) fn edit(
     host: &SharedHost,
     id: Uuid,
     revision: u64,
     definition: Definition,
 ) -> Result<Automation, String> {
-    save_edit(
-        host,
-        id,
-        revision,
-        definition,
-        |registry, definition, target| {
-            registry.edit_automation(id, revision, definition, now()?, target)
-        },
-    )
+    change(host, id, revision, definition, None)
 }
 
-/// [`edit`] that brings a built-in to `definition`, its newer default.
+/// A bot before a change.
+struct SavedBot {
+    automation: Automation,
+    folder: target::Identity,
+}
+
+impl SavedBot {
+    fn read(host: &SharedHost, id: Uuid) -> Result<Self, String> {
+        let (automation, folder) = agent_execution::registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation_for_start(id)?;
+        Ok(Self { automation, folder })
+    }
+
+    /// Turns the bot, `changed` since, on again if it was on. Where it can't
+    /// be, it says why. What the person hasn't seen yet they turn on themselves:
+    /// another folder in the place of the one it worked in, or another saved
+    /// command.
+    fn keep_on(&self, host: &SharedHost, mut changed: Automation) -> Automation {
+        if !self.automation.enabled || changed.enabled {
+            return changed;
+        }
+        match self.turn_on(host, &changed) {
+            Ok(automation) => automation,
+            Err(why) => {
+                changed.paused_because = Some(why);
+                changed
+            }
+        }
+    }
+
+    fn turn_on(&self, host: &SharedHost, changed: &Automation) -> Result<Automation, String> {
+        let registry = agent_execution::registry(host)?;
+        let (folder, command) = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                registry.automation_for_start(changed.id)?.1,
+                registry.shown_automation(changed.id)?.definition.command,
+            )
+        };
+        let (old, new) = (&self.automation.definition, &changed.definition);
+        if old.agent.target.directory == new.agent.target.directory && !self.folder.matches(&folder)
+        {
+            return Err(ANOTHER_FOLDER.into());
+        }
+        let command = match (&old.command, command) {
+            (Some(old), Some(new)) if old.same_run_as(&new) => new.revision,
+            _ => None,
+        };
+        enabled(host, changed.id, changed.revision, true, true, command)
+    }
+}
+
+const ANOTHER_FOLDER: &str =
+    "Another folder is now where this bot's was. Check it, then turn the bot on again";
+
+/// Why an approved change can't be made: the person decided about another bot.
+const CHANGED_SINCE_ASKED: &str = "The bot changed after the agent asked for this. Decline it, then ask the agent to look at the bot as it is now.";
+
+/// Makes the change that the person agreed to.
+fn resolve_change(
+    host: &SharedHost,
+    proposal: &Proposal,
+    change: &ProposedChange,
+) -> Result<Proposal, String> {
+    let was = SavedBot::read(host, change.automation)?;
+    if was.automation.revision != change.revision {
+        return Err(CHANGED_SINCE_ASKED.into());
+    }
+    let command = proposal
+        .definition
+        .command
+        .as_ref()
+        .and_then(|command| command.revision);
+    let turn_on = |automation: &Automation| {
+        enabled(
+            host,
+            automation.id,
+            automation.revision,
+            true,
+            true,
+            command,
+        )
+    };
+    let registry = agent_execution::registry(host)?;
+    if change.turns_off || proposal.definition == change.saved {
+        let automation = was.automation;
+        let automation = if change.turns_on && !automation.enabled {
+            turn_on(&automation)?
+        } else if change.turns_off && automation.enabled {
+            enabled(host, automation.id, automation.revision, false, false, None)?
+        } else {
+            automation
+        };
+        agent_execution::mailbox::wake(host);
+        return registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .turned_as_proposed(proposal, &automation);
+    }
+    let mut decided = None;
+    let saved = save_edit(
+        host,
+        change.automation,
+        change.revision,
+        proposal.definition.clone(),
+        |registry, definition, target| {
+            let (proposal, automation) =
+                registry.change_as_proposed(proposal, definition, target, now()?)?;
+            decided = Some(proposal);
+            Ok(automation)
+        },
+    )?;
+    if (was.automation.enabled || change.turns_on) && !saved.enabled {
+        turn_on(&saved).map_err(|why| format!("The bot was changed, but is off now: {why}"))?;
+    }
+    decided.ok_or_else(|| "The change was saved without its receipt".into())
+}
+
+/// The bot whose run the conversation `owner` is, if it is one's.
+fn own_bot(
+    registry: &agent_execution::SharedRegistry,
+    owner: &crate::agent_execution::Origin,
+) -> Result<Option<Uuid>, String> {
+    use crate::agent_execution::Origin;
+    let Origin::Child { parent } = owner else {
+        return Ok(None);
+    };
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_of_lineage(*parent)?;
+    Ok(agent.and_then(|agent| match agent.origin {
+        Origin::Automation { id } => Some(id),
+        _ => None,
+    }))
+}
+
+/// An agent that reads or changes a saved bot.
+struct ChangingAgent<'a> {
+    authority: &'a crate::agent_execution::Authority,
+    owner: crate::agent_execution::Origin,
+    source: crate::model::TerminalId,
+    /// None for a bot at work in a folder of its own.
+    place: Option<(crate::workspace_model::WorkspaceModel, std::path::PathBuf)>,
+    /// The bot is the one whose run the agent is.
+    own: bool,
+}
+
+/// What an agent wants done to a saved bot.
+struct Wanted {
+    id: Uuid,
+    revision: u64,
+    /// None leaves it as it is.
+    definition: Option<Definition>,
+    turns_on: bool,
+    /// Its own ID for a request to the person, where it only asks.
+    asks: Option<Uuid>,
+}
+
+const TURNING_ON_IS_PERSONS: &str = "An agent can't turn a bot on by itself";
+/// Another bot, which allows more, may answer its prompts then.
+const TURNING_OFF_IS_PERSONS: &str =
+    "The bot answers permission prompts, and without it another bot may";
+const AT_WORK: &str = "The bot is at work, and this changes what its runs start as";
+
+impl ChangingAgent<'_> {
+    fn process(
+        self,
+        host: &SharedHost,
+        registry: &agent_execution::SharedRegistry,
+        request: crate::automations::Request,
+    ) -> Result<crate::automations::Response, Error> {
+        use crate::automations::{Request, Response};
+        match request {
+            Request::Show { id } => {
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                Ok(Response::Automation(Box::new(
+                    registry.shown_automation(id)?,
+                )))
+            }
+            Request::Edit {
+                id,
+                revision,
+                definition,
+            } => self.change(
+                host,
+                registry,
+                Wanted {
+                    id,
+                    revision,
+                    definition: Some(definition),
+                    turns_on: false,
+                    asks: None,
+                },
+            ),
+            Request::Propose {
+                request,
+                definition,
+                changes: Some(change),
+            } => self.change(
+                host,
+                registry,
+                Wanted {
+                    id: change.automation,
+                    revision: change.revision,
+                    definition: Some(definition),
+                    turns_on: change.turns_on,
+                    asks: Some(request),
+                },
+            ),
+            Request::SetEnabled {
+                id,
+                revision,
+                enabled: true,
+                ..
+            } => self.change(
+                host,
+                registry,
+                Wanted {
+                    id,
+                    revision,
+                    definition: None,
+                    turns_on: true,
+                    asks: None,
+                },
+            ),
+            Request::SetEnabled {
+                id,
+                revision,
+                enabled: false,
+                ..
+            } => self.turn_off(host, registry, id, revision),
+            _ => Err(Error::PermissionDenied(NOT_AN_AGENTS.into())),
+        }
+    }
+
+    /// The bot, where the agent may see it.
+    fn bot(
+        &self,
+        registry: &agent_execution::SharedRegistry,
+        id: Uuid,
+        revision: u64,
+    ) -> Result<(Automation, target::Identity), Error> {
+        let (automation, folder) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation_for_start(id)?;
+        if !self.own {
+            self.require_own_project(&automation.definition.agent.target.repository)?;
+        }
+        if automation.revision != revision {
+            return Err(
+                "This automation changed while you were editing it; reload and try again".into(),
+            );
+        }
+        Ok((automation, folder))
+    }
+
+    fn require_own_project(&self, repository: &std::path::Path) -> Result<(), Error> {
+        match &self.place {
+            Some((_, own)) if own == repository => Ok(()),
+            _ => Err(Error::PermissionDenied(
+                "Hosted conversations can inspect and change bots only in their own project".into(),
+            )),
+        }
+    }
+
+    fn author(
+        &self,
+        host: &SharedHost,
+        registry: &agent_execution::SharedRegistry,
+    ) -> Result<Author, Error> {
+        let crate::agent_execution::Origin::Child { parent } = self.owner else {
+            return Err(Error::PermissionDenied(NOT_AN_AGENTS.into()));
+        };
+        Ok(Author {
+            lineage: parent,
+            name: agent_execution::conversation_name(host, registry, parent, Some(self.source))?,
+            at_ms: now()?,
+        })
+    }
+
+    fn turn_off(
+        &self,
+        host: &SharedHost,
+        registry: &agent_execution::SharedRegistry,
+        id: Uuid,
+        revision: u64,
+    ) -> Result<crate::automations::Response, Error> {
+        let (automation, folder) = self.bot(registry, id, revision)?;
+        if automation.enabled && automation.definition.has_permission_prompt() {
+            let saved = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .shown_automation(id)?
+                .definition;
+            let change = ProposedChange {
+                automation: id,
+                revision,
+                saved: saved.clone(),
+                turns_on: false,
+                turns_off: true,
+                because: TURNING_OFF_IS_PERSONS.into(),
+            };
+            return self.ask(
+                host,
+                registry,
+                Proposal {
+                    id: request_id(&self.owner, &saved, &change)?,
+                    revision: 1,
+                    owner: self.owner.clone(),
+                    requested: saved.clone(),
+                    channel_title: self.channel_title(&saved.agent.target)?,
+                    definition: saved,
+                    target_identity: folder.raw().clone(),
+                    created_ms: now()?,
+                    state: crate::automations::ProposalState::Pending,
+                    changes: Some(Box::new(change)),
+                },
+            );
+        }
+        let author = self.author(host, registry)?;
+        let automation = if automation.enabled {
+            let mut automation = enabled(host, id, revision, false, false, None)?;
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .turned_off_by(&mut automation, &author)?;
+            // A run of it that waits to go on may no longer do so.
+            agent_execution::mailbox::wake(host);
+            automation
+        } else {
+            automation
+        };
+        finish(
+            host,
+            registry,
+            crate::automations::Response::Automation(Box::new(automation)),
+            false,
+        )
+    }
+
+    /// Makes the change, or has the person asked to where the agent may not.
+    fn change(
+        &self,
+        host: &SharedHost,
+        registry: &agent_execution::SharedRegistry,
+        wanted: Wanted,
+    ) -> Result<crate::automations::Response, Error> {
+        use crate::automations::Response;
+        let (automation, folder) = self.bot(registry, wanted.id, wanted.revision)?;
+        let saved = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shown_automation(wanted.id)?
+            .definition;
+        let requested = wanted.definition.unwrap_or_else(|| saved.clone());
+        let mut definition = requested.clone();
+        // Whose default it is isn't an agent's to say.
+        definition.builtin = saved.builtin.clone();
+        definition.visibility = definition.visibility.or(saved.visibility);
+        match (&definition.command, &saved.command) {
+            (None, _) => {}
+            (Some(new), Some(old)) if new.same_run_as(old) => {
+                definition.command = saved.command.clone();
+                definition.prompt = saved.prompt.clone();
+            }
+            _ => return Err(Error::PermissionDenied(COMMAND_IS_PERSONS.into())),
+        }
+        definition.settle_account(Some(&saved));
+        definition.settle_triggers(Some(&saved));
+        let turns_on = wanted.turns_on && !automation.enabled;
+        let unchanged = definition.saved_as(&saved);
+        if unchanged && !turns_on {
+            // Saving it all the same would confirm the folder it has.
+            return Ok(Response::Automation(Box::new(automation)));
+        }
+        let (definition, identity) = if unchanged {
+            (saved.clone(), folder.clone())
+        } else if definition.only_looks_unlike(&saved) {
+            (definition, folder.clone())
+        } else {
+            fill_own_folder(&mut definition, wanted.id)?;
+            prepare(host, definition, Some(&saved.agent.target))?
+        };
+        let target = &definition.agent.target;
+        if !definition.is_project_agnostic() && *target != saved.agent.target {
+            self.require_own_project(&target.repository)?;
+        }
+        let channel_title = self.channel_title(target)?;
+        let because = if turns_on {
+            Some(TURNING_ON_IS_PERSONS)
+        } else if saved.agent.target.directory == target.directory && !folder.matches(&identity) {
+            Some("Another folder is now where the bot works")
+        } else {
+            self.beyond(host, &saved, &definition)?
+        }
+        .or_else(|| {
+            let starts_as_before = definition.same_launch_as(&saved)
+                && definition.is_project_agnostic() == saved.is_project_agnostic();
+            (!starts_as_before && automation.active_firing.is_some()).then_some(AT_WORK)
+        });
+        if because.is_none() && wanted.asks.is_none() {
+            let author = self.author(host, registry)?;
+            let changed = change(host, wanted.id, wanted.revision, definition, Some(&author))?;
+            return finish(
+                host,
+                registry,
+                Response::Automation(Box::new(changed)),
+                true,
+            );
+        }
+        let change = ProposedChange {
+            automation: wanted.id,
+            revision: wanted.revision,
+            saved,
+            turns_on,
+            turns_off: false,
+            because: because.unwrap_or_default().into(),
+        };
+        // Asking the same again finds the same request, decided or not.
+        let id = match wanted.asks {
+            Some(id) => id,
+            None => request_id(&self.owner, &requested, &change)?,
+        };
+        self.ask(
+            host,
+            registry,
+            Proposal {
+                id,
+                revision: 1,
+                owner: self.owner.clone(),
+                requested,
+                definition,
+                target_identity: identity.raw().clone(),
+                channel_title,
+                created_ms: now()?,
+                state: crate::automations::ProposalState::Pending,
+                changes: Some(Box::new(change)),
+            },
+        )
+    }
+
+    /// Has the person asked, once.
+    fn ask(
+        &self,
+        host: &SharedHost,
+        registry: &agent_execution::SharedRegistry,
+        proposal: Proposal,
+    ) -> Result<crate::automations::Response, Error> {
+        let proposal = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .save_proposal(proposal)?;
+        if proposal.state == crate::automations::ProposalState::Pending {
+            crate::host::notifications::saved_request_waits(host, self.source);
+            proposals_changed(host, proposal.repository());
+        }
+        Ok(crate::automations::Response::Proposal(Box::new(proposal)))
+    }
+
+    /// Why the person is to approve the change; see [`agent_changes`].
+    fn beyond(
+        &self,
+        host: &SharedHost,
+        saved: &Definition,
+        definition: &Definition,
+    ) -> Result<Option<&'static str>, Error> {
+        let ceiling = agent_execution::caller_ceiling(host, self.authority)
+            .map_err(Error::PermissionDenied)?
+            .ok_or_else(|| {
+                Error::PermissionDenied(
+                    "This agent's permission limit could not be confirmed".into(),
+                )
+            })?;
+        let sandbox =
+            agent_execution::sandbox::asked(host, self.authority, &self.owner, Some(&ceiling))?
+                .sandbox;
+        Ok(agent_changes::beyond(
+            saved,
+            definition,
+            &agent_changes::Caller {
+                ceiling: &ceiling,
+                sandboxed: sandbox != Some(Sandbox::Unset),
+                project: self.place.as_ref().map(|(_, project)| project.as_path()),
+            },
+        ))
+    }
+
+    /// What the channel of `target` is called, if it names one.
+    fn channel_title(
+        &self,
+        target: &crate::agent_execution::Target,
+    ) -> Result<Option<String>, Error> {
+        let (Some(channel), Some((model, _))) = (target.channel(), &self.place) else {
+            return Ok(None);
+        };
+        let channel = model
+            .channel(channel)
+            .ok_or("The selected channel is unavailable")?;
+        self.require_own_project(&channel.repository)?;
+        Ok(Some(channel.title.clone()))
+    }
+}
+
+fn request_id(
+    owner: &crate::agent_execution::Origin,
+    requested: &Definition,
+    change: &ProposedChange,
+) -> Result<Uuid, String> {
+    let asked = serde_json::to_string(&(
+        owner,
+        change.automation,
+        change.revision,
+        change.turns_on,
+        change.turns_off,
+        requested,
+    ))
+    .map_err(|error| error.to_string())?;
+    let digest = crate::digest::sha256_hex(asked);
+    let bits = u128::from_str_radix(&digest[..32], 16).map_err(|error| error.to_string())?;
+    Ok(uuid::Builder::from_custom_bytes(bits.to_be_bytes()).into_uuid())
+}
+
+/// Brings a built-in to `definition`, its newer default.
 pub(super) fn upgrade_builtin(
     host: &SharedHost,
     id: Uuid,
@@ -590,20 +1230,10 @@ fn save_edit(
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         return save(&mut registry, definition, previous_target);
     }
-    let mut cleanup_dir = None;
-    if definition.is_project_agnostic() {
-        if definition.agent.target.directory.as_os_str().is_empty() {
-            let dirs = crate::instance::project_dirs()
-                .ok_or("Cannot determine data directory for project-agnostic bot workspace")?;
-            let bot_dir = crate::automations::bot_workspace_dir(dirs.data_dir(), id);
-            definition.agent.target.directory = bot_dir.clone();
-            definition.agent.target.repository = bot_dir;
-            definition.agent.target.placement = None;
-        }
-        if !definition.agent.target.directory.exists() {
-            cleanup_dir = Some(definition.agent.target.directory.clone());
-        }
-    }
+    fill_own_folder(&mut definition, id)?;
+    let target = &definition.agent.target.directory;
+    let cleanup_dir =
+        (definition.is_project_agnostic() && !target.exists()).then(|| target.clone());
     let result = (|| {
         let (mut definition, identity) =
             prepare(host, definition, Some(&previous.definition.agent.target))?;
@@ -2065,6 +2695,7 @@ mod tests {
                     command: None,
                     precheck: None,
                 },
+                changes: None,
             },
         )
         .unwrap() else {
@@ -2084,6 +2715,364 @@ mod tests {
             .unwrap(),
             crate::agent_execution::Reply::Closed(_)
         ));
+    }
+
+    /// What an agent may do to a saved bot by itself is done and can be undone,
+    /// and anything else waits for the person, whatever client asks.
+    #[test]
+    fn an_agent_changes_a_bot_or_asks_the_person_to() {
+        use crate::automations::{ProposalState, Response, When};
+        let name =
+            "host::automations::service::tests::an_agent_changes_a_bot_or_asks_the_person_to";
+        if crate::host::agent_execution::tests::isolated(name).is_some() {
+            return;
+        }
+        let (host, mut request, _) = crate::host::agent_execution::tests::fixture();
+        let crate::agent_execution::Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some("acceptEdits".into());
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        crate::host::agent_execution::tests::settled(&host, accepted.run.id);
+        let registry = agent_execution::registry(&host).unwrap();
+        let authority = || {
+            let registry = registry.lock().unwrap();
+            let session = registry.agent(accepted.agent.id).unwrap().session.unwrap();
+            registry.retained_agent_authority(session.id()).unwrap()
+        };
+        let person = |request| process_under_control(&host, Authority::default(), request).unwrap();
+        let agent = |request| process_under_control(&host, authority(), request);
+        let bot = |response| match response {
+            Response::Automation(automation) => *automation,
+            other => panic!("expected a bot, not {other:?}"),
+        };
+        let asked = |response| match response {
+            Response::Proposal(proposal) => *proposal,
+            other => panic!("expected a request to the person, not {other:?}"),
+        };
+        let edit = |bot: &Automation, change: &dyn Fn(&mut Definition)| {
+            let mut definition = bot.definition.clone();
+            change(&mut definition);
+            Request::Edit {
+                id: bot.id,
+                revision: bot.revision,
+                definition,
+            }
+        };
+        let turn = |bot: &Automation, enabled| Request::SetEnabled {
+            id: bot.id,
+            revision: bot.revision,
+            enabled,
+            confirmed: true,
+            shown_command: None,
+        };
+        let shown = |id| bot(person(Request::Show { id }));
+
+        let mut definition: Definition = serde_json::from_value(serde_json::json!({
+            "name": "Daily review", "prompt": "Look at what is new",
+            "agent": accepted.agent.spec,
+            "schedule": {"pattern": {"daily": {"hour": 0, "minute": 0}}, "timezone": "UTC"},
+            "session_mode": "fresh", "precheck": null,
+        }))
+        .unwrap();
+        definition.agent.target.placement = None;
+        let made = bot(person(Request::Create {
+            id: None,
+            definition: definition.clone(),
+        }));
+        // Making one stays the person's, and so do the other ways to one.
+        for refused in [
+            Request::Create {
+                id: None,
+                definition,
+            },
+            Request::Remove {
+                id: made.id,
+                revision: made.revision,
+            },
+        ] {
+            assert!(matches!(agent(refused), Err(Error::PermissionDenied(_))));
+        }
+        // Turning one on is asked for, even where the agent says it is agreed to.
+        let turning_on = asked(agent(turn(&made, true)).unwrap());
+        assert_eq!(turning_on.state, ProposalState::Pending);
+        assert!(turning_on.changes.as_ref().unwrap().turns_on);
+        assert!(!shown(made.id).enabled);
+        let approved = asked(person(Request::ResolveProposal {
+            id: turning_on.id,
+            revision: turning_on.revision,
+            approved: true,
+        }));
+        assert!(matches!(approved.state, ProposalState::Approved { .. }));
+        let on = shown(made.id);
+        assert!(on.enabled);
+
+        // What it may do itself is done, leaves the bot on and says who did it.
+        let reword = |bot: &mut Definition| bot.prompt = "Look at what is old".into();
+        let changed = bot(agent(edit(&on, &reword)).unwrap());
+        assert!(changed.enabled, "{:?}", changed.paused_because);
+        assert_eq!(changed.definition.prompt, "Look at what is old");
+        let by = changed.changed_by.as_ref().unwrap();
+        assert_eq!(*by.saved, on.definition);
+        assert!(!by.turned_off && !by.name.is_empty());
+        assert!(agent(edit(&on, &reword)).is_err(), "it changed meanwhile");
+        let off = bot(agent(turn(&changed, false)).unwrap());
+        assert!(!off.enabled);
+        let by = off.changed_by.as_ref().unwrap();
+        assert!(by.turned_off);
+        assert_eq!(*by.saved, on.definition);
+        // Undone, nothing is left to undo.
+        let mut undo = off.clone();
+        undo.definition = (*by.saved).clone();
+        let undone = bot(person(edit(&undo, &|_| {})));
+        assert_eq!(undone.definition, on.definition);
+        assert_eq!(undone.changed_by, None);
+        let undone = bot(person(turn(&undone, true)));
+        assert!(undone.enabled);
+
+        // What it may not is asked for, and nothing changes until it is approved.
+        let command = When::ShellCommand {
+            command: "true".into(),
+            interval_seconds: 60,
+            timeout_seconds: 5,
+        };
+        let beyond: [&dyn Fn(&mut Definition); 3] = [
+            &|bot| bot.agent.permission_mode = Some("bypassPermissions".into()),
+            &|bot| bot.add_trigger(command.clone()).unwrap(),
+            &|bot| {
+                bot.when = When::PermissionPrompt {
+                    scope: crate::automations::PromptScope::Project,
+                }
+            },
+        ];
+        let mut last = None;
+        for change in beyond {
+            let proposal = asked(agent(edit(&undone, change)).unwrap());
+            let what = proposal.changes.as_ref().unwrap();
+            assert_eq!(
+                (what.automation, what.revision),
+                (undone.id, undone.revision)
+            );
+            assert_eq!(what.saved, undone.definition);
+            assert!(!what.because.is_empty() && !what.turns_on);
+            assert_eq!(shown(undone.id), undone);
+            // Asked again, it is the same request.
+            assert_eq!(asked(agent(edit(&undone, change)).unwrap()).id, proposal.id);
+            last = Some(proposal);
+        }
+        // An agent doesn't approve its own.
+        let resolve = |proposal: &crate::automations::Proposal| Request::ResolveProposal {
+            id: proposal.id,
+            revision: proposal.revision,
+            approved: true,
+        };
+        let last = last.unwrap();
+        assert!(matches!(
+            agent(resolve(&last)),
+            Err(Error::PermissionDenied(_))
+        ));
+        // Nor does the person approve one about a bot that changed since.
+        let renamed = bot(person(edit(&undone, &|bot| bot.name = "Evening".into())));
+        assert_eq!(
+            process_under_control(&host, Authority::default(), resolve(&last))
+                .unwrap_err()
+                .to_string(),
+            CHANGED_SINCE_ASKED
+        );
+        let loosen = asked(
+            agent(edit(&renamed, &|bot| {
+                bot.agent.permission_mode = Some("bypassPermissions".into())
+            }))
+            .unwrap(),
+        );
+        person(resolve(&loosen));
+        let loosened = shown(renamed.id);
+        assert!(loosened.enabled, "an approved change leaves it on");
+        assert_eq!(
+            loosened.definition.agent.permission_mode.as_deref(),
+            Some("bypassPermissions")
+        );
+        // Its instructions are now worth more than the agent may do.
+        assert_eq!(
+            asked(agent(edit(&loosened, &reword)).unwrap()).state,
+            ProposalState::Pending
+        );
+        agent_execution::process(
+            &host,
+            Authority::default(),
+            crate::agent_execution::Operation::Close(accepted.agent.id),
+        )
+        .unwrap();
+    }
+
+    /// What an agent may not do by itself stays undone, each time for the
+    /// reason that applies.
+    #[test]
+    fn an_agent_is_held_to_its_own_project_folder_and_reviewer() {
+        use crate::automations::{ChangeOf, PromptScope, ProposalState, Response, When};
+        let name = "host::automations::service::tests::an_agent_is_held_to_its_own_project_folder_and_reviewer";
+        if crate::host::agent_execution::tests::isolated(name).is_some() {
+            return;
+        }
+        let (host, mut request, _) = crate::host::agent_execution::tests::fixture();
+        let crate::agent_execution::Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some("acceptEdits".into());
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        crate::host::agent_execution::tests::settled(&host, accepted.run.id);
+        let registry = agent_execution::registry(&host).unwrap();
+        let authority = || {
+            let registry = registry.lock().unwrap();
+            let session = registry.agent(accepted.agent.id).unwrap().session.unwrap();
+            registry.retained_agent_authority(session.id()).unwrap()
+        };
+        let person = |request| process_under_control(&host, Authority::default(), request).unwrap();
+        let agent = |request| process_under_control(&host, authority(), request);
+        let bot = |response| match response {
+            Response::Automation(automation) => *automation,
+            other => panic!("expected a bot, not {other:?}"),
+        };
+        let asked = |response| match response {
+            Response::Proposal(proposal) => *proposal,
+            other => panic!("expected a request to the person, not {other:?}"),
+        };
+        let shown = |id| bot(person(Request::Show { id }));
+        let turn = |bot: &Automation, enabled| Request::SetEnabled {
+            id: bot.id,
+            revision: bot.revision,
+            enabled,
+            confirmed: true,
+            shown_command: None,
+        };
+        let reword = |bot: &Automation| {
+            let mut definition = bot.definition.clone();
+            definition.prompt = "Look at what is old".into();
+            definition
+        };
+        let edit = |bot: &Automation| Request::Edit {
+            id: bot.id,
+            revision: bot.revision,
+            definition: reword(bot),
+        };
+        let mut definition: Definition = serde_json::from_value(serde_json::json!({
+            "name": "Daily review", "prompt": "Look at what is new",
+            "agent": accepted.agent.spec,
+            "schedule": {"pattern": {"daily": {"hour": 0, "minute": 0}}, "timezone": "UTC"},
+            "session_mode": "fresh", "precheck": null,
+        }))
+        .unwrap();
+        definition.agent.target.placement = None;
+        let project = definition.agent.target.repository.clone();
+        let make = |definition: &Definition| {
+            bot(person(Request::Create {
+                id: None,
+                definition: definition.clone(),
+            }))
+        };
+
+        // A linked computer's session reaches no bot here, whatever it may do.
+        let made = make(&definition);
+        let linked = crate::host::agent_execution::tests::linked_session(&host, 62);
+        for refused in [
+            edit(&made),
+            turn(&made, false),
+            turn(&made, true),
+            Request::Propose {
+                request: Uuid::new_v4(),
+                definition: reword(&made),
+                changes: Some(ChangeOf {
+                    automation: made.id,
+                    revision: made.revision,
+                    turns_on: false,
+                }),
+            },
+        ] {
+            assert!(matches!(
+                process_under_control(&host, linked.clone(), refused),
+                Err(Error::PermissionDenied(_))
+            ));
+        }
+        assert_eq!(shown(made.id), made);
+
+        // Nor does an agent here reach another project's.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let other = elsewhere.path().canonicalize().unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .apply(&crate::workspace_model::ModelEdit::OpenProject {
+                repository: other.clone(),
+                name: "Other".into(),
+                kind: crate::model::ProjectKind::Folder,
+            })
+            .unwrap();
+        let mut foreign = definition.clone();
+        foreign.agent.target.repository = other.clone();
+        foreign.agent.target.directory = other.clone();
+        let foreign = make(&foreign);
+        for refused in [edit(&foreign), turn(&foreign, false), turn(&foreign, true)] {
+            assert!(matches!(agent(refused), Err(Error::PermissionDenied(_))));
+        }
+        assert_eq!(shown(foreign.id), foreign);
+        // Moving one of its own there is asked for by nobody.
+        let mut moved = made.definition.clone();
+        moved.agent.target = foreign.definition.agent.target.clone();
+        assert!(matches!(
+            agent(Request::Edit {
+                id: made.id,
+                revision: made.revision,
+                definition: moved,
+            }),
+            Err(Error::PermissionDenied(_))
+        ));
+
+        // Another folder in the place of the bot's is the person's to confirm.
+        let folder = project.join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let mut inside = definition.clone();
+        inside.agent.target.directory = folder.clone();
+        let inside = make(&inside);
+        std::fs::rename(&folder, project.join("work-before")).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let proposal = asked(agent(edit(&inside)).unwrap());
+        assert_eq!(
+            proposal.changes.unwrap().because,
+            "Another folder is now where the bot works"
+        );
+        assert_eq!(shown(inside.id), inside);
+
+        // Without its reviewer, a looser one could answer an agent's prompts.
+        let mut reviewer = definition;
+        reviewer.when = When::PermissionPrompt {
+            scope: PromptScope::Project,
+        };
+        let reviewer = make(&reviewer);
+        let reviewer = bot(person(turn(&reviewer, true)));
+        assert!(reviewer.enabled);
+        let off = asked(agent(turn(&reviewer, false)).unwrap());
+        let change = off.changes.as_deref().unwrap();
+        assert!(change.turns_off && !change.turns_on);
+        assert_eq!(change.because, TURNING_OFF_IS_PERSONS);
+        assert_eq!(asked(agent(turn(&reviewer, false)).unwrap()).id, off.id);
+        assert_eq!(shown(reviewer.id), reviewer, "it goes on until then");
+        let approved = asked(person(Request::ResolveProposal {
+            id: off.id,
+            revision: off.revision,
+            approved: true,
+        }));
+        assert!(matches!(approved.state, ProposalState::Approved { .. }));
+        let now = shown(reviewer.id);
+        assert!(!now.enabled);
+        assert_eq!(now.definition, reviewer.definition);
+        // It is off already, so there is nothing to ask.
+        assert_eq!(bot(agent(turn(&now, false)).unwrap()), now);
+        agent_execution::process(
+            &host,
+            Authority::default(),
+            crate::agent_execution::Operation::Close(accepted.agent.id),
+        )
+        .unwrap();
     }
 
     #[test]

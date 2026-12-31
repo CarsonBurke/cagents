@@ -150,6 +150,9 @@ pub enum Capability {
     BotTriggers,
     /// Reads `When::NewCandidates` over `AutomationJson`. No request of its own.
     NewCandidates,
+    /// Knows proposals that change a saved bot, and takes
+    /// `Request::Propose { changes }` over `AutomationJson`. No request of its own.
+    BotChanges,
     AutomationDiscardFound,
     DevicePrompts,
     PromptDevices,
@@ -269,6 +272,7 @@ impl Capability {
         Self::BotAutomations,
         Self::BotTriggers,
         Self::NewCandidates,
+        Self::BotChanges,
         Self::AutomationDiscardFound,
         Self::DevicePrompts,
         Self::PromptDevices,
@@ -392,6 +396,7 @@ impl Capability {
             Self::BotAutomations => "automation.bots.v1",
             Self::BotTriggers => "automation.triggers.v1",
             Self::NewCandidates => "automation.new_candidates.v1",
+            Self::BotChanges => "automation.changes.v1",
             Self::AutomationDiscardFound => "automation.discard_found.v1",
             Self::DevicePrompts => "device.prompts.v3",
             Self::PromptDevices => "automation.prompt_devices.v1",

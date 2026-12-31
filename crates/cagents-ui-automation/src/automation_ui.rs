@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 mod bot_action;
 mod bot_page;
+mod changes;
 mod devices_row;
 mod draft_view;
 mod duplicate;
@@ -56,6 +57,7 @@ use bot_action::{Agreement, Asked, OnPage, ReadFirst};
 use bot_page::{remove_trigger_id, undo_removal_id};
 pub use cagents_ui_kit::bot::BotAction;
 use cagents_ui_kit::bot::{held_reason, interrupted};
+pub use changes::{Changes, Extent, Lines, line_changes, line_changes_view};
 pub use devices_row::DevicesRead;
 use draft_view::*;
 use formatting::*;
@@ -283,6 +285,14 @@ pub enum Action {
     /// Shows all of a long command of the selected automation, or only its
     /// start: that of the trigger, or the one that runs first.
     ToggleCommand(Option<TriggerId>),
+    /// Shows or hides what an agent changed about the open automation.
+    ToggleChange,
+    /// Gives the automation back what it was before that, as it read when the
+    /// button was drawn.
+    UndoChange {
+        id: Uuid,
+        revision: u64,
+    },
     /// Shows or hides the prompt the open run's agent was sent.
     ToggleRunPrompt,
     /// Has its runs follow this saved command, or the instructions written
@@ -613,6 +623,16 @@ enum Pending {
     CheckChange(PageChange),
     /// Saves the open automation with that change.
     SaveChange(PageChange),
+    /// Has the daemon look at the folder of the open automation at that
+    /// revision before [`Self::UndoChange`], which is to turn it on.
+    CheckUndo {
+        revision: u64,
+    },
+    /// Saves the open automation as it was before an agent changed it, and
+    /// turns it on where the agent had turned it off.
+    UndoChange {
+        turns_on: bool,
+    },
     /// Has the daemon look at the folder of the automation being edited, which
     /// saving it to be on would agree to.
     CheckSave,
@@ -693,6 +713,8 @@ impl Pending {
                 | Self::Turn { .. }
                 | Self::CheckChange(_)
                 | Self::SaveChange(_)
+                | Self::CheckUndo { .. }
+                | Self::UndoChange { .. }
                 | Self::OpenRun
         ) || self.folder_press().is_some()
     }
@@ -1887,6 +1909,10 @@ pub struct State {
     /// The automation whose instructions are all shown. Any other opens with
     /// long ones cut short.
     instructions_open: Option<Uuid>,
+    /// The automation whose page shows what an agent changed about it, and that
+    /// once compared.
+    change_open: Option<Uuid>,
+    compared: Option<changes::Compared>,
     /// The bots' commands all of which show, as [`Action::ToggleCommand`] names
     /// them.
     whole_commands: BTreeSet<(Uuid, Option<TriggerId>)>,
@@ -2738,6 +2764,15 @@ impl State {
         });
     }
 
+    /// The folders that bots of no project have to themselves, whose requests
+    /// belong to no project either.
+    pub fn own_folders(&self) -> impl Iterator<Item = &std::path::Path> {
+        self.rows
+            .iter()
+            .filter(|row| row.project_agnostic)
+            .map(|row| row.directory.as_path())
+    }
+
     pub fn set_choices(
         &mut self,
         targets: Vec<TargetChoice>,
@@ -2857,6 +2892,7 @@ impl State {
             | Action::RemoveTrigger { .. }
             | Action::RestoreTrigger
             | Action::AllowReading { .. }
+            | Action::UndoChange { .. }
             | Action::Remove
             | Action::RestoreDefault => self.selected.is_some(),
             Action::Pause(id) => self.selected.as_ref().is_some_and(|it| it.id == *id),
@@ -4081,6 +4117,7 @@ impl State {
             self.rest();
         }
         self.show_read_first();
+        self.compare_change();
         effect
     }
 
@@ -4274,6 +4311,11 @@ impl State {
     }
 
     fn apply(&mut self, action: Action) -> Option<Effect> {
+        // It only folds what is read already.
+        if matches!(action, Action::ToggleChange) {
+            self.toggle_change();
+            return None;
+        }
         if matches!(action, Action::ShowCommands) {
             self.show_commands();
             return None;
@@ -4583,6 +4625,10 @@ impl State {
                     Ok(saves) => return saves,
                     Err(refusal) => Err(refusal),
                 },
+                Pending::CheckUndo { revision } => match self.undo_checked(revision, result) {
+                    Ok(saves) => return saves,
+                    Err(refusal) => Err(refusal),
+                },
                 _ => result,
             };
             let pending = match pending {
@@ -4661,6 +4707,12 @@ impl State {
                             PageChange::Permission => Some(allow_reading_id()),
                         };
                     }
+                    if matches!(
+                        pending,
+                        Pending::CheckUndo { .. } | Pending::UndoChange { .. }
+                    ) {
+                        self.focus = Some(changes::undo_change_id());
+                    }
                     // It may be refused because it changed since it was read
                     // here, which is read again before anything else is done.
                     if matches!(
@@ -4670,6 +4722,8 @@ impl State {
                             | Pending::Turn { .. }
                             | Pending::CheckChange(_)
                             | Pending::SaveChange(_)
+                            | Pending::CheckUndo { .. }
+                            | Pending::UndoChange { .. }
                     ) {
                         self.unconfirmed = self.selected.as_ref().map(|open| open.id);
                         self.changed = true;
@@ -4820,6 +4874,12 @@ impl State {
                                 dropped_devices: false,
                             };
                             return self.request(pending, request);
+                        }
+                    } else if let Pending::UndoChange { turns_on } = pending {
+                        // The button that undid it is gone.
+                        self.focus = Some(enable_button_id());
+                        if turns_on && self.selected.as_ref().is_some_and(|it| !it.enabled) {
+                            return self.undo_turning_off();
                         }
                     } else if let (Pending::SaveFolder(press), Some(saved)) =
                         (pending, &self.selected)
@@ -5155,6 +5215,7 @@ impl State {
                 | Action::RemoveTrigger { .. }
                 | Action::RestoreTrigger
                 | Action::AllowReading { .. }
+                | Action::UndoChange { .. }
                 | Action::Remove
                     if self.selected.is_some() && self.fills_page() =>
                 {
@@ -5709,6 +5770,7 @@ impl State {
                 });
                 return self.save_change(definition, PageChange::RemoveTrigger { trigger });
             }
+            Action::UndoChange { id, revision } => return self.undo_change(id, revision),
             Action::RestoreTrigger => {
                 let selected = self.selected.as_ref()?;
                 let removed = self.removed_from(selected)?;
@@ -6426,6 +6488,7 @@ pub mod test_support {
             channel: None,
             blocked: None,
             requested_by: None,
+            changed_by: None,
         }
     }
 }

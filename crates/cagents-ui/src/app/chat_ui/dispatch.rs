@@ -4104,6 +4104,10 @@ impl Cagents {
             Action::OpenSession(prefix) => {
                 return self.open_session_link(prefix);
             }
+            Action::OpenChangedBot(id) => {
+                self.automation_ui.show_change(id);
+                return self.open_automation(id);
+            }
             Action::OpenAgent(prefix) => {
                 return self.open_agent_tab(&prefix);
             }

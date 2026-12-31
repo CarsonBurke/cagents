@@ -179,6 +179,7 @@ const AGENT_SANDBOX_SCHEMA: u32 = 72;
 /// A release leaves the tables it doesn't know as they are, so that a later one
 /// can add its own and still be followed by this one.
 const ADDITIONS_SCHEMA: u32 = 73;
+pub(in crate::host) use automations::{Author, By};
 pub(in crate::host) use execution::live_agent_source;
 pub(in crate::host) use execution::sandbox::{Led, Sandbox, started_by_person};
 pub(in crate::host) use execution::widening::Widening;

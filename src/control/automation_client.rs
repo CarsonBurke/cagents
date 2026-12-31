@@ -117,6 +117,10 @@ impl ControlClient {
             {
                 return Err(service_too_old("start a bot when there are new candidates"));
             }
+            // It would add a bot instead.
+            if operation.proposed_change().is_some() && !self.supports(Capability::BotChanges) {
+                return Err(service_too_old(CHANGING_A_BOT));
+            }
             let request = self.for_device_with(
                 ClientRequest::Automation {
                     authority,
@@ -145,6 +149,9 @@ impl ControlClient {
                     expected: "named automation reply",
                     actual: "no negotiated capability",
                 });
+        }
+        if operation.proposed_change().is_some() {
+            return Err(service_too_old(CHANGING_A_BOT));
         }
         if let Some(feature) = baseline_lacks(&operation) {
             return Err(service_too_old(&format!("use {feature}")));
@@ -307,6 +314,8 @@ impl ControlClient {
         }
     }
 }
+
+const CHANGING_A_BOT: &str = "let an agent ask for a change to a bot";
 
 /// Refuses what the connected service was released before.
 fn service_too_old(to: &str) -> ControlError {
@@ -577,6 +586,7 @@ mod tests {
                 inode: 2,
             },
             channel_title: None,
+            changes: None,
             created_ms: 1,
             state: ProposalState::Declined,
         };

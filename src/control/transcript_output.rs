@@ -33,6 +33,57 @@ fn read_placed_in(named: &str) -> Option<PlacedIn> {
         title: Some(serde_json::from_str(title).ok()?),
     })
 }
+/// What follows what an agent did to a bot, on the line that says so.
+const BY_AN_AGENT: &str = " by the agent “";
+
+/// The line that says what agents changed about a bot, which is `now`, as in
+/// `Changed by the agent “Fix the sidebar” 5 min ago: instructions, model`.
+pub fn changed_bot_line(
+    change: &crate::automations::AgentChange,
+    now: &crate::automations::Definition,
+    ago: &str,
+) -> String {
+    let mut line = format!(
+        "{}{BY_AN_AGENT}{}”{} {ago}",
+        change.did(now),
+        crate::hidden_text::shown_line(&change.name),
+        change.others(),
+    );
+    let settings = crate::automations::difference::changed_settings(&change.saved, now);
+    if !settings.is_empty() {
+        line.push_str(": ");
+        line.push_str(&settings);
+    }
+    line
+}
+
+/// The bot that a command's `output` says an agent changed: its ID heads the
+/// first line, its name is the second, and a later one is a
+/// [`changed_bot_line`].
+#[cfg(any(test, feature = "ui", feature = "test-support"))]
+pub fn read_changed_bot(output: &str) -> Option<crate::chat::coordination::ChangedBot> {
+    let mut lines = output.trim_start().lines();
+    let id = lines.next()?.split_once('\t')?.0.parse().ok()?;
+    let name = lines.next()?.to_owned();
+    lines.find_map(|line| {
+        let (did, rest) = line.split_once(BY_AN_AGENT)?;
+        if did.contains(' ') && !did.ends_with("urned off") {
+            return None;
+        }
+        // The agent's name may hold anything, and what follows it can't.
+        let (_, after) = rest.rsplit_once('”')?;
+        Some(crate::chat::coordination::ChangedBot {
+            id,
+            name: name.clone(),
+            did: did.to_owned(),
+            settings: after
+                .split_once(": ")
+                .map(|(_, settings)| settings.to_owned())
+                .unwrap_or_default(),
+        })
+    })
+}
+
 /// What a sent line's recipient needed first, on a line of its own after it.
 pub const CHAT_REOPENED: &str = "Its chat had stopped, so cagents reopened it to take the message.";
 /// The heading of the messages that ended a wait early.

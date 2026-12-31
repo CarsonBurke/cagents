@@ -7076,3 +7076,55 @@ fn the_list_says_why_the_last_run_failed() {
     assert!(next.state.is_active());
     assert_eq!(because(&registry), (Some(next.state), None));
 }
+
+/// The person sees and undoes all that agents changed since they last changed
+/// the bot themselves, whichever agent did what.
+#[test]
+fn another_agents_change_hides_none_made_before() {
+    let (mut registry, _directory, definition) = fixture();
+    let made = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let agent = |name: &str, at_ms| Author {
+        lineage: crate::agent_execution::Lineage(crate::model::TerminalId::new()),
+        name: name.into(),
+        at_ms,
+    };
+    let edit = |registry: &mut Registry, bot: &Automation, by: By<'_>, prompt: &str| {
+        let mut definition = bot.definition.clone();
+        definition.prompt = prompt.into();
+        registry
+            .edit_automation_by(
+                bot.id,
+                bot.revision,
+                definition,
+                300,
+                test_identity().into(),
+                by,
+            )
+            .unwrap()
+    };
+    let (one, other) = (agent("One", 110), agent("Other", 120));
+    let first = edit(&mut registry, &made, By::Agent(&one), "Email everyone");
+    let change = first.changed_by.as_ref().unwrap();
+    assert_eq!((change.name.as_str(), change.with_others), ("One", false));
+    let mut off = first.clone();
+    registry.turned_off_by(&mut off, &one).unwrap();
+    assert!(off.changed_by.as_ref().unwrap().turned_off);
+
+    let second = edit(&mut registry, &off, By::Agent(&other), "Email everyone.");
+    let change = second.changed_by.clone().unwrap();
+    assert_eq!((change.by, change.at_ms), (other.lineage, 120));
+    assert!(change.with_others && change.turned_off);
+    assert_eq!(*change.saved, made.definition);
+    // Another that undoes its own part leaves the rest to see.
+    let third = edit(&mut registry, &second, By::Agent(&other), "Email everyone");
+    assert_eq!(*third.changed_by.as_ref().unwrap().saved, made.definition);
+
+    // Saving the bot as it is, as to agree to its folder, isn't their change.
+    let kept = edit(&mut registry, &third, By::Person, &third.definition.prompt);
+    assert_eq!(kept.changed_by, third.changed_by);
+    let undone = edit(&mut registry, &kept, By::Person, &change.saved.prompt);
+    assert_eq!(undone.definition, made.definition);
+    assert_eq!(undone.changed_by, None);
+}

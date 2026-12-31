@@ -5,12 +5,18 @@ use super::super::budget::folded;
 use super::*;
 use cagents::{
     agent_execution::{Spec, Surface},
-    automations::{PromptScope, When, cadence},
+    automations::{
+        PromptScope, When, cadence,
+        difference::{Difference, Text},
+    },
     chat::permission_mode,
     hidden_text::{NOTE, reveal, reveal_command, reveal_line},
 };
 
 const DEFAULT: &str = "The agent's default";
+
+/// The most text that is compared line by line.
+const COMPARED: usize = 256 * 1024;
 
 pub(super) struct Facts {
     lines: Vec<String>,
@@ -84,6 +90,10 @@ impl Facts {
             "Reasoning effort",
             agent.reasoning_effort.as_deref().unwrap_or(DEFAULT),
         );
+        self.permissions(agent);
+    }
+
+    pub(super) fn permissions(&mut self, agent: &Spec) {
         let permissions = agent.permission_mode.as_deref().map_or_else(
             || DEFAULT.to_owned(),
             |mode| {
@@ -132,6 +142,36 @@ impl Facts {
             &definition.prompt,
             reveal(&definition.prompt),
         );
+    }
+
+    /// What a setting was and is to be, its lines as `diff -u` compares them.
+    pub(super) fn change(&mut self, change: &Difference) {
+        let setting = change.setting;
+        let (heading, only) = match (&change.was, &change.is) {
+            (Some(was), Some(is)) if change.text == Text::Words => {
+                self.fact(setting, is);
+                self.fact("  was", was);
+                return;
+            }
+            (Some(was), Some(is)) => {
+                let lines = cagents::unified_diff::unified(was, is, "", COMPARED);
+                if lines.is_empty() {
+                    self.say(format!("{setting}: only the line break at the end changes"));
+                } else {
+                    let shown = change.reveal(&lines);
+                    self.quote(format!("{setting}, what changes:"), &lines, shown);
+                }
+                return;
+            }
+            (None, Some(is)) => ("new", is),
+            (Some(was), None) => ("taken away", was),
+            (None, None) => return,
+        };
+        if change.text == Text::Words {
+            self.fact(&format!("{setting}, {heading}"), only);
+        } else {
+            self.quote(format!("{setting}, {heading}:"), only, change.reveal(only));
+        }
     }
 
     pub(super) fn finish(mut self) -> String {

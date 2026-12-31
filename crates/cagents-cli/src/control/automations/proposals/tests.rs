@@ -9,14 +9,19 @@ use cagents::{
     model::TerminalId,
 };
 
-/// A daemon with `projects` open that answers each request with `reply`.
+/// A daemon with `projects` open and the saved `bots`, that
+/// answers each other request with `reply`.
 struct Stub<F> {
     projects: Vec<PathBuf>,
+    bots: Vec<cagents::automations::Summary>,
     reply: F,
 }
 
 impl<F: FnMut(Request) -> Result<Response, ControlError>> Daemon for Stub<F> {
     fn send(&mut self, request: Request) -> Result<Response, ControlError> {
+        if matches!(request, Request::List { .. }) {
+            return Ok(Response::Listed(self.bots.clone()));
+        }
         (self.reply)(request)
     }
 
@@ -36,6 +41,7 @@ impl<F: FnMut(Request) -> Result<Response, ControlError>> Daemon for Stub<F> {
 fn stub<F: FnMut(Request) -> Result<Response, ControlError>>(reply: F) -> Stub<F> {
     Stub {
         projects: Vec::new(),
+        bots: Vec::new(),
         reply,
     }
 }
@@ -97,6 +103,7 @@ fn proposal(state: ProposalState) -> Proposal {
             inode: 2,
         },
         channel_title: Some("Releases".into()),
+        changes: None,
         created_ms: 60_000,
         state,
     }
@@ -182,7 +189,7 @@ fn a_request_cannot_redraw_the_terminal_and_an_answered_one_offers_no_answer() {
     proposal.definition.prompt = "Safe\u{1b}[2K\rhidden\u{202e}".into();
     proposal.definition.agent.account = None;
     proposal.definition.agent.permission_mode = None;
-    let human = proposal_human(&proposal, "You", "Auto", &view(false, 120));
+    let human = proposal_human(&proposal, "You", "Auto", &[], &view(false, 120));
     assert!(
         human.contains(r"  Safe\u{1b}[2K\u{d}hidden\u{202e}"),
         "{human}"
@@ -199,7 +206,8 @@ fn a_request_cannot_redraw_the_terminal_and_an_answered_one_offers_no_answer() {
 #[test]
 fn a_request_writes_out_what_does_not_show_and_says_so_once_above_it() {
     let mut proposal = proposal(ProposalState::Pending);
-    let shown = |proposal: &Proposal| proposal_human(proposal, "You", "Auto", &view(false, 120));
+    let shown =
+        |proposal: &Proposal| proposal_human(proposal, "You", "Auto", &[], &view(false, 120));
     assert!(!shown(&proposal).contains(NOTE));
     proposal.definition.name = "Recap\u{200b}\nPermissions: Ask".into();
     proposal.definition.prompt = "Read.\u{e0041}\n\tThen stop.\r\n".into();
@@ -237,6 +245,7 @@ fn the_listing_writes_out_names_and_keeps_json_raw() {
                     revision: 1,
                     repository: "/work/project/.git".into(),
                     name: name.into(),
+                    changes: None,
                 })
                 .collect(),
         ))
@@ -287,7 +296,7 @@ fn padded_text_cannot_pass_for_a_fact() {
     let padding = " ".repeat(200);
     proposal.definition.name = format!("Recap{padding}Permissions: Ask");
     proposal.definition.prompt = format!("Review.{padding}Permissions: Ask");
-    let human = proposal_human(&proposal, "You", "Auto", &view(false, 80));
+    let human = proposal_human(&proposal, "You", "Auto", &[], &view(false, 80));
     assert!(human.contains("Name: Recap \n  \\u{20}\\u{20}"), "{human}");
     let facts: Vec<_> = human
         .lines()
@@ -312,7 +321,7 @@ fn a_path_shows_every_space_even_where_it_wraps() {
         repository: "/work/a  b/.git".into(),
         path: "/work/c   d".into(),
     });
-    let human = proposal_human(&proposal, "You", "Auto", &view(false, 120));
+    let human = proposal_human(&proposal, "You", "Auto", &[], &view(false, 120));
     for line in [
         r"Project: /work/a \u{20}b",
         r"Directory: /work/a \u{20}b/docs",
@@ -322,11 +331,54 @@ fn a_path_shows_every_space_even_where_it_wraps() {
     }
     let directory = format!("/work/{}  end", "a   b ".repeat(20));
     proposal.definition.agent.target.directory = directory.clone().into();
-    let human = proposal_human(&proposal, "You", "Auto", &view(false, 60));
+    let human = proposal_human(&proposal, "You", "Auto", &[], &view(false, 60));
     let (_, wrapped) = human.split_once("Directory: ").unwrap();
     let (wrapped, _) = wrapped.split_once("\nShown in: ").unwrap();
     assert!(wrapped.contains('\n'), "{human}");
     assert_eq!(Some(wrapped.replace("\n  ", "")), reveal_line(&directory));
+}
+
+/// Only what differs, with what the bot may do always said.
+#[test]
+fn a_request_to_change_a_bot_shows_what_differs() {
+    let mut asked = proposal(ProposalState::Pending);
+    let mut saved = asked.definition.clone();
+    saved.agent.permission_mode = Some("default".into());
+    saved.prompt = "Review the project.\nWrite a letter.".into();
+    asked.changes = Some(Box::new(ProposedChange {
+        automation: Uuid::from_u128(9),
+        revision: 4,
+        saved: saved.clone(),
+        turns_on: true,
+        turns_off: false,
+        because: "The bot may do more than the agent without asking".into(),
+    }));
+    let human = proposal_human(&asked, "You", "Auto", &[], &view(false, 120));
+    for said in [
+        &format!("Changes: bot {} at revision 4", Uuid::from_u128(9)),
+        "Needs you: The bot may do more than the agent without asking",
+        "Turns it on: yes",
+        "Write a letter.",
+        "Write a summary.",
+        "makes the change and turns it on",
+    ] {
+        assert!(human.contains(said), "{said}: {human}");
+    }
+    assert!(human.contains("ermissions"), "{human}");
+    assert!(!human.contains("Directory: "), "{human}");
+    // One that would be turned off says that, and changes nothing else.
+    let mut off = asked.clone();
+    let change = off.changes.as_mut().unwrap();
+    (change.turns_on, change.turns_off) = (false, true);
+    change.saved = off.definition.clone();
+    let human = proposal_human(&off, "You", "Auto", &[], &view(false, 120));
+    assert!(human.contains("Turns it off: yes"), "{human}");
+    assert!(human.contains("--revision 1  turns it off"), "{human}");
+    assert!(!human.contains("Turns it on"), "{human}");
+    // What it may do is said even where that stays as it was.
+    asked.changes.as_mut().unwrap().saved.agent = asked.definition.agent.clone();
+    let human = proposal_human(&asked, "You", "Auto", &[], &view(false, 120));
+    assert!(human.contains("ermissions"), "{human}");
 }
 
 #[test]
@@ -335,6 +387,7 @@ fn an_agent_reads_its_own_request_without_being_asked_to_answer() {
         &proposal(ProposalState::Pending),
         "Chat",
         "Auto",
+        &[],
         &view(true, 120),
     );
     assert!(human.contains("Waiting for the user's answer"), "{human}");
@@ -383,12 +436,13 @@ fn what_starts_the_runs_is_said_for_every_kind() {
 }
 
 #[test]
-fn the_listing_reads_every_page_of_every_open_project() {
+fn the_listing_reads_every_page_of_every_open_project_and_bots_own_folder() {
     let summary = |id: u128, repository: &Path| ProposalSummary {
         id: Uuid::from_u128(id),
         revision: 1,
         repository: repository.into(),
         name: format!("Request {id}"),
+        changes: None,
     };
     let first = PathBuf::from("/work/first/.git");
     let second = PathBuf::from("/work/second/.git");
@@ -413,6 +467,17 @@ fn the_listing_reads_every_page_of_every_open_project() {
         Ok(Response::Proposals(page))
     });
     daemon.projects = vec![first.clone(), second.clone()];
+    daemon.bots = [true, false]
+        .into_iter()
+        .map(|own| {
+            serde_json::from_value(json!({
+                "id": Uuid::from_u128(7), "revision": 1, "name": "Own", "provider": "Claude",
+                "directory": "/bots/own", "enabled": true, "next": null, "active_firing": null,
+                "last_state": null, "blocked": null, "project_agnostic": own,
+            }))
+            .unwrap()
+        })
+        .collect();
     let output = list_from(&mut daemon).unwrap();
     assert_eq!(
         asked,
@@ -420,11 +485,12 @@ fn the_listing_reads_every_page_of_every_open_project() {
             (first.clone(), None),
             (first.clone(), Some(Uuid::from_u128(full))),
             (second.clone(), None),
+            (PathBuf::from("/bots/own"), None),
         ]
     );
     assert_eq!(
         output.data["proposals"].as_array().unwrap().len(),
-        MAX_HISTORY_PAGE + 2
+        MAX_HISTORY_PAGE + 3
     );
     let mut lines = output.human.lines();
     assert_eq!(
@@ -434,7 +500,7 @@ fn the_listing_reads_every_page_of_every_open_project() {
     assert!(lines.next().unwrap().ends_with("Request 1    /work/first"));
     assert!(
         output.human.ends_with(&format!(
-            "automation proposals {}` shows what the first would run",
+            "automation proposals {}` shows what the first asks for",
             Uuid::from_u128(1)
         )),
         "{}",

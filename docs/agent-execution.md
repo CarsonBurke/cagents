@@ -1215,6 +1215,14 @@ steward queue. Their `--help` shows the shortest definition. With `--device`, na
 the target. `automation edit` replaces the saved definition, so it fills in nothing. A field
 automations don't have is refused, as in a saved command.
 
+An agent may use `edit`, `disable`, `add-trigger`, `edit-trigger` and
+`remove-trigger` on a bot in its own project, or on itself, as long as the bot
+can then do no more than the agent. Anything beyond that becomes a request to
+the person, and the command says so and exits 0. `automation propose --bot ID
+--revision N --definition FILE` asks right away, `--turn-on` also to turn the bot
+on. Creating a bot, turning one on, and changing or turning off one that answers
+permission prompts always need the person.
+
 With `"session_mode": "reuse"`, `"reuse_minutes": 45` starts a new
 chat once the last run finished 45 minutes ago, from 1 minute to 30
 days; leave it out to keep the chat for as long as it stays open.

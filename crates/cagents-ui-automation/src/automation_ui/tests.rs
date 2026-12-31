@@ -1805,6 +1805,7 @@ fn a_proposal_is_reviewed_by_what_was_listed() {
         revision: 4,
         repository: std::path::PathBuf::from("/fixture"),
         name: "Weekday recap".into(),
+        changes: None,
     };
     state.set_proposals(std::slice::from_ref(&proposal));
     assert!(matches!(
@@ -8988,7 +8989,7 @@ fn rewrite(state: &mut State) {
     )));
 }
 
-fn read(automation: &Automation) -> Result<Response, String> {
+pub(super) fn read(automation: &Automation) -> Result<Response, String> {
     Ok(Response::Automation(Box::new(automation.clone())))
 }
 
@@ -9771,7 +9772,7 @@ fn use_folder(state: &mut State) -> Option<Request> {
 }
 
 /// Answers the request in flight.
-fn answer(state: &mut State, result: Result<Response, String>) -> Option<Request> {
+pub(super) fn answer(state: &mut State, result: Result<Response, String>) -> Option<Request> {
     let sequence = state.sequence;
     sent(state.update(Action::Received {
         sequence,
@@ -9779,7 +9780,7 @@ fn answer(state: &mut State, result: Result<Response, String>) -> Option<Request
     }))
 }
 
-fn sent(effect: Option<Effect>) -> Option<Request> {
+pub(super) fn sent(effect: Option<Effect>) -> Option<Request> {
     match effect? {
         Effect::Request { request, .. } => Some(request),
         _ => panic!("only the daemon is asked"),

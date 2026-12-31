@@ -18,7 +18,7 @@ macro_rules! trigger_help {
 {"new_candidates": {"scope": "project"}}
 {"new_candidates": {"scope": "everywhere", "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "America/Vancouver"}}}
 
-The other triggers stay as they are: when each is next due, and what each waits for. A run under way goes on, though one that hasn't begun is called off. The bot is then paused until you turn it on, since it would start on its own in another way than you agreed to."#
+The other triggers stay as they are: when each is next due, and what each waits for. A run under way goes on, though one that hasn't begun is called off. The bot stays on or off as it was."#
     };
 }
 
@@ -50,18 +50,27 @@ Its agent works in the current folder, in one chat until its cache expires, unle
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
 pub enum AutomationCommand {
-    /// Propose launch settings for approval in cagents.
+    /// Ask the user to approve a new bot, or a change to one.
     #[command(after_help = concat!(
-        "Saves the exact settings for approval without creating a schedule.\n\n",
+        "Saves the exact settings for approval without creating a schedule. With --bot, asks to change that bot instead, for which the definition replaces the saved one: start from the one `show` prints with --json.\n\n",
         definition_help!()
     ))]
     Propose {
         #[arg(long)]
         #[arg(help = "Reuse this ID if you retry a proposal.")]
         request_id: Option<Uuid>,
-        #[arg(long)]
+        #[arg(long, required_unless_present = "turn_on")]
         #[arg(help = "JSON definition file; use - for standard input.")]
-        definition: PathBuf,
+        definition: Option<PathBuf>,
+        /// The saved bot to change, instead of adding one.
+        #[arg(long, value_name = "ID", requires = "revision")]
+        bot: Option<Uuid>,
+        /// The bot's exact revision returned by show.
+        #[arg(long, requires = "bot")]
+        revision: Option<u64>,
+        /// Ask to turn the bot on, too. Without --definition, only that.
+        #[arg(long, requires = "bot")]
+        turn_on: bool,
         /// Wait for the decision. Exit: 0 approved, 3 timeout, 4 declined.
         #[arg(long)]
         wait: bool,
@@ -81,13 +90,13 @@ pub enum AutomationCommand {
         #[arg(help = "Maximum seconds to wait (1 through 3600).")]
         wait_seconds: u64,
     },
-    /// List what agents ask to schedule, or show all that one request would run.
+    /// List what agents ask to have done to bots, or show all that one request is for.
     #[command(after_help = "Lists the unanswered requests of every open project.")]
     Proposals {
         /// Show this request.
         id: Option<Uuid>,
     },
-    /// Approve a request to schedule work, and turn its schedule on.
+    /// Approve a request, which adds the bot and turns it on, or changes the one it names.
     Approve {
         /// Request UUID from automation proposals.
         id: Uuid,
@@ -95,7 +104,7 @@ pub enum AutomationCommand {
         #[arg(long)]
         revision: u64,
     },
-    /// Decline a request to schedule work.
+    /// Decline a request to add or change a bot.
     Decline {
         /// Request UUID from automation proposals.
         id: Uuid,
@@ -160,7 +169,7 @@ pub enum AutomationCommand {
     },
     /// Replace a definition at the exact revision shown by `show`, or save it unchanged.
     #[command(
-        after_help = "Without --definition, saves the automation as it is with the folder now at its path, which confirms that folder. If the folder is not the one saved before, the automation is paused until you turn it on.\n\nA definition replaces the saved one: start from the one `show` prints with --json."
+        after_help = "Without --definition, saves the automation as it is with the folder now at its path, which confirms that folder.\n\nA definition replaces the saved one: start from the one `show` prints with --json. The bot stays on or off as it was, but is paused if another folder is now where its own was.\n\nWhere an agent may not make a change itself, the user is asked to approve it."
     )]
     Edit {
         #[arg(help = "The stable resource ID.")]
@@ -210,7 +219,7 @@ pub enum AutomationCommand {
     },
     /// Remove one of a bot's triggers.
     #[command(
-        after_help = "The other triggers stay as they are. A run under way goes on, though one that hasn't begun is called off. The bot is then paused until you turn it on. A bot's only trigger can't be removed: edit it, or pause the bot."
+        after_help = "The other triggers stay as they are. A run under way goes on, though one that hasn't begun is called off. The bot stays on or off as it was. A bot's only trigger can't be removed: edit it, or pause the bot."
     )]
     RemoveTrigger {
         /// The stable bot ID.
@@ -395,7 +404,10 @@ impl AutomationCommand {
     #[cfg(any(test, feature = "ui", feature = "test-support"))]
     pub fn reads_stdin(&self) -> bool {
         match self {
-            Self::Propose { definition, .. }
+            Self::Propose {
+                definition: Some(definition),
+                ..
+            }
             | Self::Create { definition }
             | Self::AddTrigger { definition, .. }
             | Self::EditTrigger { definition, .. }

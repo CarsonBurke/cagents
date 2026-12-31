@@ -3,8 +3,8 @@
 use super::*;
 use cagents::agent_execution::Surface;
 use cagents::automations::{
-    Automation, CACHE_FALLBACK_MINUTES, Definition, HistoryCursor, KeepsChat, Request, Response,
-    SessionMode, StartProblem, Visibility,
+    Automation, CACHE_FALLBACK_MINUTES, ChangeOf, Definition, HistoryCursor, KeepsChat, Request,
+    Response, SessionMode, StartProblem, Visibility,
 };
 use cagents::hidden_text;
 use std::borrow::Cow;
@@ -100,13 +100,30 @@ pub(super) fn execute_with_context(
         _ => None,
     };
     let (again, page) = again(&command, &super::format::program());
-    // Saved as it is, an automation is read first for the definition to send.
+    // Sent as it is, a saved automation is read first for its definition.
     let unchanged = match &command {
         AutomationCommand::Edit {
             revision,
             definition: None,
             ..
         } => Some(*revision),
+        _ => None,
+    };
+    let turned_on = match &command {
+        AutomationCommand::Propose {
+            request_id,
+            definition: None,
+            bot: Some(automation),
+            revision: Some(revision),
+            ..
+        } => Some((
+            request_id.unwrap_or_else(Uuid::new_v4),
+            ChangeOf {
+                automation: *automation,
+                revision: *revision,
+                turns_on: true,
+            },
+        )),
         _ => None,
     };
     let starts = match &command {
@@ -116,7 +133,7 @@ pub(super) fn execute_with_context(
     let (name, request) = request(command)?;
     let proposed = match &request {
         Request::Propose { request, .. } => Some(*request),
-        _ => None,
+        _ => turned_on.map(|(request, _)| request),
     };
     // The request may have arrived, and its ID have been made up here.
     let retryable = |error| match proposed {
@@ -130,7 +147,7 @@ pub(super) fn execute_with_context(
     if unchanged.is_some() || !request.allowed_from_hosted_conversation() {
         person_only(
             context,
-            "An inherited agent capability cannot alter unattended schedules; use automation propose for user approval",
+            "An agent can't do this to a bot. It can edit one, turn one off, or ask with `cagents bot propose`",
         )?;
     }
     let mut client = context.connect()?;
@@ -166,6 +183,25 @@ pub(super) fn execute_with_context(
                 },
             )
             .map_err(protocol_error)?;
+    }
+    if let Some((request, change)) = turned_on {
+        let Response::Automation(saved) = reply else {
+            return Err(AppError::new(
+                "protocol",
+                "The background service did not return the saved automation",
+            ));
+        };
+        reply = client
+            .automation_with_visibility(
+                authority.clone(),
+                Request::Propose {
+                    request,
+                    definition: saved.definition,
+                    changes: Some(change),
+                },
+            )
+            .map_err(protocol_error)
+            .map_err(retryable)?;
     }
     if let Some(seconds) = wait {
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -231,22 +267,7 @@ fn response_output(
     };
     let (mut data, human) = match reply {
         Response::Proposal(proposal) => {
-            let human = match &proposal.state {
-                cagents::automations::ProposalState::Pending => format!(
-                    "{}\tAwaiting user approval in cagents. No schedule is enabled.",
-                    proposal.id
-                ),
-                cagents::automations::ProposalState::Approved {
-                    target: automation,
-                    revision: execution_revision,
-                } => format!(
-                    "{}\tApproved automation {automation}, execution revision {execution_revision}",
-                    proposal.id
-                ),
-                cagents::automations::ProposalState::Declined => {
-                    format!("{}\tUser declined. No schedule was created.", proposal.id)
-                }
-            };
+            let human = format!("{}\t{}", proposal.id, asked_human(&proposal));
             (json!({"proposal":proposal}), human)
         }
         Response::Proposals(proposals) => (
@@ -301,6 +322,34 @@ fn response_output(
         command,
         data,
         human,
+    }
+}
+
+/// How a request that an agent made to the person stands.
+fn asked_human(proposal: &cagents::automations::Proposal) -> String {
+    use cagents::automations::ProposalState;
+    match (proposal.changes.as_deref(), &proposal.state) {
+        (None, ProposalState::Pending) => {
+            "Awaiting user approval in cagents. No schedule is enabled.".into()
+        }
+        (None, ProposalState::Approved { target, revision }) => {
+            format!("Approved automation {target}, execution revision {revision}")
+        }
+        (None, ProposalState::Declined) => "User declined. No schedule was created.".into(),
+        (Some(change), ProposalState::Pending) => {
+            let because = match change.because.as_str() {
+                "" => String::new(),
+                because => format!("{because}. "),
+            };
+            format!(
+                "{because}The user was asked to approve this in cagents. The bot stays as it is until then."
+            )
+        }
+        (Some(change), ProposalState::Approved { .. }) => format!(
+            "The user approved this, and bot {} was changed.",
+            change.automation
+        ),
+        (Some(_), ProposalState::Declined) => "The user declined. The bot stays as it was.".into(),
     }
 }
 
@@ -533,6 +582,13 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
         [] => {}
         [only] => lines.push(format!("Active run: {only}")),
         several => lines.push(format!("Active runs: {}", several.join(", "))),
+    }
+    if let Some(change) = &automation.changed_by {
+        lines.push(transcript_output::changed_bot_line(
+            change,
+            &automation.definition,
+            &super::format::relative_time(change.at_ms, now_ms),
+        ));
     }
     let why = automation.paused_because.as_deref();
     if let Some(why) = why.or(automation.blocked.as_deref()) {
@@ -1241,12 +1297,33 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
         AutomationCommand::Propose {
             request_id,
             definition,
+            bot,
+            revision,
+            turn_on,
             ..
         } => (
             "automation.propose",
-            Request::Propose {
-                request: request_id.unwrap_or_else(Uuid::new_v4),
-                definition: read_new_definition(&definition)?,
+            match (definition, bot.zip(revision)) {
+                (Some(definition), changed) => Request::Propose {
+                    request: request_id.unwrap_or_else(Uuid::new_v4),
+                    definition: match changed {
+                        Some(_) => read_definition(&definition, |_| {})?,
+                        None => read_new_definition(&definition)?,
+                    },
+                    changes: changed.map(|(automation, revision)| ChangeOf {
+                        automation,
+                        revision,
+                        turns_on: turn_on,
+                    }),
+                },
+                // The definition to send on; see `execute_with_context`.
+                (None, Some((id, _))) => Request::Show { id },
+                (None, None) => {
+                    return Err(AppError::new(
+                        "invalid_request",
+                        "Give a --definition, or the --bot to turn on",
+                    ));
+                }
             },
         ),
         AutomationCommand::Proposal { id, .. } => ("automation.proposal", Request::Proposal { id }),
@@ -2690,6 +2767,7 @@ mod tests {
             paused_because: None,
             trigger_notes: Vec::new(),
             requested_by: None,
+            changed_by: None,
         };
         let confirm = "\nhint: `cagents automation edit 00000000-0000-0000-0000-000000000001 --revision 5` confirms the folder now at /repo";
         let plain = automation_human(&automation, false, false, 120_000);
@@ -2958,6 +3036,7 @@ mod tests {
             paused_because: None,
             trigger_notes: Vec::new(),
             requested_by: None,
+            changed_by: None,
         };
         assert_eq!(
             automation_human(&automation, false, false, 120_000),
@@ -3438,6 +3517,7 @@ mod tests {
             paused_because: None,
             trigger_notes: Vec::new(),
             requested_by: None,
+            changed_by: None,
         };
         let shown = automation_human(&automation, false, false, 120_000);
         assert!(!shown.contains('\x1b') && !shown.contains('\r'), "{shown}");

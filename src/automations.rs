@@ -12,6 +12,7 @@ use crate::{
 
 pub mod builtin;
 mod cadence;
+pub mod difference;
 mod duplicate;
 pub mod merges;
 pub mod new_candidates;
@@ -271,6 +272,14 @@ pub enum Request {
     Propose {
         request: Uuid,
         definition: Definition,
+        /// The saved bot to change to `definition`, instead of adding one. The
+        /// daemon makes the same request of an agent's [`Self::Edit`] or
+        /// [`Self::SetEnabled`] that the agent may not make itself. Carried only
+        /// by [`crate::terminal_ipc::named::AutomationJson`], to a daemon with
+        /// [`BotChanges`](crate::terminal_ipc::capabilities::Capability::BotChanges),
+        /// as another would add a bot.
+        #[serde(skip)]
+        changes: Option<ChangeOf>,
     },
     Proposal {
         id: Uuid,
@@ -350,6 +359,14 @@ impl Request {
         }
     }
 
+    /// The saved bot that a proposal is to change.
+    pub fn proposed_change(&self) -> Option<&ChangeOf> {
+        match self {
+            Self::Propose { changes, .. } => changes.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Whether asking twice does no more than asking once.
     pub fn only_reads(&self) -> bool {
         matches!(
@@ -375,6 +392,8 @@ impl Request {
         }
     }
 
+    /// Whether the daemon takes this from an agent, which it then holds to what
+    /// the agent itself may do.
     pub fn allowed_from_hosted_conversation(&self) -> bool {
         matches!(
             self,
@@ -385,6 +404,8 @@ impl Request {
                 | Self::ShowFiring { .. }
                 | Self::ShowRun { .. }
                 | Self::Propose { .. }
+                | Self::Edit { .. }
+                | Self::SetEnabled { .. }
                 | Self::Proposal { .. }
         )
     }
@@ -705,6 +726,7 @@ pub struct LifecyclePage {
 /// Its request ID is immutable: changed settings require another proposal,
 /// never reuse the approval of the previous configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Proposal {
     pub id: Uuid,
     pub revision: u64,
@@ -716,6 +738,94 @@ pub struct Proposal {
     pub created_ms: u64,
     #[serde(with = "proposal_state_wire")]
     pub state: ProposalState,
+    /// The saved bot it would change. None asks for a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Box<ProposedChange>>,
+}
+
+impl Proposal {
+    /// The project it is listed under: that of the bot as it is now, or of the
+    /// one to be added. For a bot of no project, the folder it has to itself.
+    pub fn repository(&self) -> &std::path::Path {
+        let bot = match &self.changes {
+            Some(change) => &change.saved,
+            None => &self.definition,
+        };
+        let target = &bot.agent.target;
+        if bot.is_project_agnostic() {
+            &target.directory
+        } else {
+            &target.repository
+        }
+    }
+}
+
+/// What an agent asks to have done to a saved bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeOf {
+    pub automation: Uuid,
+    /// The bot's revision that the agent read.
+    pub revision: u64,
+    /// Whether to turn it on as well.
+    #[serde(default)]
+    pub turns_on: bool,
+}
+
+/// What a [`Proposal`] to change a saved bot starts from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedChange {
+    pub automation: Uuid,
+    /// The bot's revision that it would change, and no other.
+    pub revision: u64,
+    /// What the bot was at that revision.
+    pub saved: Definition,
+    /// It is also to be turned on.
+    pub turns_on: bool,
+    /// It is to be turned off, and nothing else about it changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turns_off: bool,
+    /// Why the agent couldn't do it itself, as a sentence without its stop.
+    /// Empty where it only asked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub because: String,
+}
+
+/// What agents changed about a saved bot since the person last changed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChange {
+    /// The conversation that did last.
+    pub by: agent_execution::Lineage,
+    /// What it was called.
+    pub name: String,
+    pub at_ms: u64,
+    /// Whether other conversations changed it before that one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_others: bool,
+    /// Whether the person approved a change since the first of them, which
+    /// undoing takes back too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_approved: bool,
+    /// What the bot was before the first of them did.
+    pub saved: Box<Definition>,
+    /// Whether an agent turned the bot off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turned_off: bool,
+}
+
+impl AgentChange {
+    /// What the agent did to the bot, which is `now`.
+    pub fn did(&self, now: &Definition) -> &'static str {
+        match (*self.saved != *now, self.turned_off) {
+            (true, true) => "Changed and turned off",
+            (_, true) => "Turned off",
+            _ => "Changed",
+        }
+    }
+
+    /// Follows the name of the conversation, where it wasn't the only one.
+    pub fn others(&self) -> &'static str {
+        if self.with_others { " and others" } else { "" }
+    }
 }
 
 pub use crate::proposals::ProposalState;
@@ -769,11 +879,17 @@ mod proposal_state_wire {
 
 /// Pending lists do not load or transfer every saved prompt and precheck.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct ProposalSummary {
     pub id: Uuid,
     pub revision: u64,
     pub repository: std::path::PathBuf,
+    /// What the bot is called, which for a saved one is its name as it is now:
+    /// the one that an agent would give it could be another bot's.
     pub name: String,
+    /// The bot that it would change, if it isn't to be a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Uuid>,
 }
 
 impl From<&Proposal> for ProposalSummary {
@@ -781,8 +897,14 @@ impl From<&Proposal> for ProposalSummary {
         Self {
             id: proposal.id,
             revision: proposal.revision,
-            repository: proposal.definition.agent.target.repository.clone(),
-            name: proposal.definition.name.clone(),
+            repository: proposal.repository().to_path_buf(),
+            name: match &proposal.changes {
+                Some(change) => &change.saved,
+                None => &proposal.definition,
+            }
+            .name
+            .clone(),
+            changes: proposal.changes.as_ref().map(|change| change.automation),
         }
     }
 }
@@ -2197,6 +2319,10 @@ pub struct Automation {
     /// so older peers read the same bytes as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<agent_execution::Lineage>,
+    /// What an agent changed, until the person changes the bot. Carried as
+    /// [`Self::requested_by`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_by: Option<AgentChange>,
 }
 
 /// Why a trigger command starts nothing, where its bot being on doesn't say.
@@ -3357,6 +3483,7 @@ mod tests {
             channel: None,
             blocked: None,
             requested_by: None,
+            changed_by: None,
             also_active: Vec::new(),
             paused_because: None,
             trigger_notes: Vec::new(),
@@ -3874,4 +4001,4 @@ pub struct HistoryPage {
 mod history_wire_tests;
 
 mod visibility_wire;
-pub use visibility_wire::NEEDS_NEWER_PEER;
+pub use visibility_wire::{NEEDS_NEWER_FOR_CHANGE, NEEDS_NEWER_PEER};

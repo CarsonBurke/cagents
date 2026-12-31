@@ -2080,9 +2080,8 @@ shows a trigger of each kind to write in the file. This works for the bots that 
 with cagents too, and an update of cagents leaves the triggers you gave them alone.
 
 Changing one leaves the others as they are: each keeps its ID, is due when it was
-due, and still waits for what it waited for. Editing triggers in a terminal turns the bot
-off. On the bot’s page, a bot that is on stays on, so a command you add there can
-run right away, outside the agent’s permissions. A run under way goes on; one that
+due, and still waits for what it waited for. A bot that is on stays on, so a command you
+add can run right away, outside the agent’s permissions. A run under way goes on; one that
 hasn't begun is called off. A bot's only trigger
 can't be removed: edit it, or pause the bot.
 
@@ -2126,14 +2125,32 @@ folder: with another, its `--request-id` is refused. Importing a file anew adds 
 automations a second time. An agent can export the automations it can list,
 but it can't import or duplicate any.
 
-An agent can't create or change an automation. It can ask you to:
+#### Let an agent change a bot
+
+An agent can change a bot of its project, and the one it is itself, with the commands
+above: its name, instructions, triggers, model, effort, schedule and chat reuse. It can also
+turn a bot off. It does so by itself only where the bot can then do no more than the agent
+can. Otherwise you are asked first, and the bot stays as it is until you approve. You are
+always asked about:
+
+- a new bot, and turning one on
+- a bot that answers permission prompts, also to turn it off
+- permissions that go further than the agent's own
+- a command that starts or precedes a run, unless the agent runs commands without asking
+- another folder or project, or a trigger for every project
+
+The bot's page says which agent changed it last and when, and **Undo** puts back what the
+bot was before any agent changed it, also where you approved a change since. The page says so then.
+An agent can also ask for what it could do itself, or for a new bot:
 
 ```sh
 cagents automation propose --definition automation.json --wait
+cagents automation propose --bot AUTOMATION_ID --revision REVISION --definition automation.json
+cagents automation propose --bot AUTOMATION_ID --revision REVISION --turn-on
 ```
 
 `cagents automation propose --help` shows what a definition looks like. Unless
-it says otherwise, the automation works in the folder the agent asked from.
+it says otherwise, a new automation works in the folder the agent asked from.
 
 The request appears in the chat that asked, above its message box, or above the
 terminal for an agent in one. The sidebar marks that chat as waiting for you. If the
@@ -2141,8 +2158,11 @@ chat isn't open, the request has its own row under its project. You get one
 notification, unless you turned those off. **Review request** opens **Approve
 scheduled work?** with the prompt, schedule, directory, channel, account, model,
 permissions and any command it runs first. It also says when runs won't show in
-the window by themselves. Hidden characters are written out, such as `\u{200b}`.
-**Approve and turn on** creates the automation; **Decline** creates nothing. The agent
+the window by themselves. For a change to a bot it opens **Change this bot?**, which
+has what the bot may do, and each setting that differs as it was and as it would be.
+Hidden characters are written out, such as `\u{200b}`.
+**Approve and turn on** creates the automation; **Decline** creates nothing, and leaves
+a bot that was to change as it is. The agent
 is told which you chose.
 
 You can also answer from a terminal:

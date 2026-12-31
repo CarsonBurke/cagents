@@ -2424,6 +2424,27 @@ fn only_row(runtime: &Runtime, item: &chat::Item, reading: Vec<Coordination>) ->
         .expect("a launch is a row")
 }
 
+/// A bot that a command changed has a row that says what about it, and opens
+/// the difference on its page.
+#[test]
+fn a_changed_bot_is_a_row_that_opens_what_changed() {
+    let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let id = uuid::Uuid::from_u128(3);
+    let output = format!(
+        "{id}\t2\tOn\nDaily review\nChanged by the agent “Tidy” just now: instructions, model\n"
+    );
+    let input = r#"{"command":"cagents automation edit 3 --definition edit.json"}"#;
+    let item = tool("Bash", input, &output, ToolStatus::Succeeded);
+    let reading = chat::coordination::recognize(&item, Provider::Claude);
+    let row = only_row(&runtime, &item, reading);
+    assert_eq!(
+        (row.verb.as_ref(), row.label.as_str()),
+        ("Changed", "Daily review")
+    );
+    assert_eq!(row.preview, "instructions, model");
+    assert!(matches!(row.open, Some(Opens::Bot(bot)) if bot == id));
+}
+
 /// An unnamed CLI spawn whose prompt came from a file has no inline text on
 /// its tool call, so the row borrows the daemon's task label from the live
 /// child listing instead of falling back to `"an agent"`.

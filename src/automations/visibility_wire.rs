@@ -30,6 +30,11 @@ struct BaselineDefinition {
 pub const NEEDS_NEWER_PEER: &str =
     "This automation starts on an event this version of cagents can't show; update cagents";
 
+/// What an older peer is told of a request to change a saved bot, which it
+/// would show as one for a new bot.
+pub const NEEDS_NEWER_FOR_CHANGE: &str =
+    "An agent asks to change a bot, which this version of cagents can't show; update cagents";
+
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Summary", rename = "Summary")]
 struct BaselineSummary {
@@ -127,6 +132,39 @@ struct BaselineFiring {
     trigger_id: Option<TriggerId>,
 }
 
+/// One that changes a saved bot isn't sent to a peer that reads this, which
+/// would show it as a new one.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Proposal", rename = "Proposal")]
+struct BaselineProposal {
+    id: Uuid,
+    revision: u64,
+    owner: agent_execution::Origin,
+    requested: Definition,
+    definition: Definition,
+    target_identity: DirectoryIdentity,
+    channel_title: Option<String>,
+    created_ms: u64,
+    #[serde(with = "proposal_state_wire")]
+    state: ProposalState,
+    #[serde(skip)]
+    changes: Option<Box<ProposedChange>>,
+}
+
+/// One that changes a saved bot looks like any other here. Asking for the
+/// request itself says that it needs a newer peer, and one that couldn't be
+/// listed would take the others with it.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ProposalSummary", rename = "ProposalSummary")]
+struct BaselineProposalSummary {
+    id: Uuid,
+    revision: u64,
+    repository: std::path::PathBuf,
+    name: String,
+    #[serde(skip)]
+    changes: Option<Uuid>,
+}
+
 fn baseline_visibility() -> Visibility {
     Visibility::Headless
 }
@@ -149,6 +187,8 @@ struct BaselineAutomation {
     blocked: Option<String>,
     #[serde(skip)]
     requested_by: Option<agent_execution::Lineage>,
+    #[serde(skip)]
+    changed_by: Option<AgentChange>,
     #[serde(skip)]
     also_active: Vec<Uuid>,
     #[serde(skip)]
@@ -173,6 +213,48 @@ impl<'de> Deserialize<'de> for Automation {
             Automation::deserialize(deserializer)
         } else {
             BaselineAutomation::deserialize(deserializer)
+        }
+    }
+}
+
+impl Serialize for Proposal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            Proposal::serialize(self, serializer)
+        } else if self.changes.is_some() {
+            Err(serde::ser::Error::custom(NEEDS_NEWER_FOR_CHANGE))
+        } else {
+            BaselineProposal::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Proposal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            Proposal::deserialize(deserializer)
+        } else {
+            BaselineProposal::deserialize(deserializer)
+        }
+    }
+}
+
+impl Serialize for ProposalSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            ProposalSummary::serialize(self, serializer)
+        } else {
+            BaselineProposalSummary::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProposalSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            ProposalSummary::deserialize(deserializer)
+        } else {
+            BaselineProposalSummary::deserialize(deserializer)
         }
     }
 }

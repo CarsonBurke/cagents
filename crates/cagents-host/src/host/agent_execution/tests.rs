@@ -3903,7 +3903,10 @@ fn a_linked_sessions_follow_up_names_its_computer() {
 
 /// A linked computer's session that may do here what one that asks nothing
 /// may, as `client`'s connection proved it.
-fn linked_session(host: &SharedHost, client: crate::host::state::ClientId) -> Authority {
+pub(in crate::host) fn linked_session(
+    host: &SharedHost,
+    client: crate::host::state::ClientId,
+) -> Authority {
     let (peer, there) = (uuid::Uuid::new_v4(), Lineage(TerminalId::new()));
     let linked = crate::device_trust::peer_lineage(peer, there);
     let ceiling = crate::agent_execution::permission::Ceiling::confirmed(

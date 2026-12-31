@@ -110,6 +110,29 @@ pub(in crate::host) fn slot_occupancy(
     store.slot_occupancy(&origin)
 }
 
+/// What the person is told that the conversation `owner` is called, whose live
+/// session is `session`.
+pub(super) fn conversation_name(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    owner: crate::agent_execution::Lineage,
+    session: Option<TerminalId>,
+) -> Result<String, String> {
+    let stored = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .lineage_agent(owner)?;
+    Ok(stored
+        .and_then(|agent| agent.name)
+        .or_else(|| {
+            let session = session?;
+            live_session(host, session)?
+                .shown_name(&registry.lock().unwrap_or_else(|p| p.into_inner()))
+        })
+        .and_then(|name| crate::names::normalize_card_name(&name))
+        .unwrap_or_else(|| "Agent conversation".into()))
+}
+
 /// The caller's origin, keyed by its lineage, and the exact live session its
 /// authority was issued to, if any.
 pub(super) fn caller(

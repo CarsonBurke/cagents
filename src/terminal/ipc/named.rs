@@ -668,7 +668,7 @@ mod automation_reply_json {
 
 /// [`automation_reply_json`] for a request, carrying fields the positional
 /// layout has no place for: the ID to create an automation under, and the
-/// command revision the person was shown.
+/// command revision the person was shown, say.
 mod automation_request_json {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
     use serde_json::Value;
@@ -678,6 +678,7 @@ mod automation_request_json {
 
     const SHOWN_COMMAND: &str = "shown_command";
     const EXTERNAL_TRIGGER: &str = "external";
+    const CHANGES: &str = "changes";
 
     #[derive(Serialize)]
     enum WithId<'a> {
@@ -719,13 +720,20 @@ mod automation_request_json {
         }
         let shown = request.shown_command();
         let external = request.external_trigger();
-        if shown.is_none() && external.is_none() {
+        let changes = request.proposed_change();
+        if shown.is_none() && external.is_none() && changes.is_none() {
             return super::automation_reply_json::serialize(request, serializer);
         }
         let mut json = serde_json::to_value(request).map_err(ser::Error::custom)?;
         if let Some(fields) = fields(&mut json) {
             if let Some(shown) = shown {
                 fields.insert(SHOWN_COMMAND.into(), shown.into());
+            }
+            if let Some(changes) = changes {
+                fields.insert(
+                    CHANGES.into(),
+                    serde_json::to_value(changes).map_err(ser::Error::custom)?,
+                );
             }
             if let Some(external) = external {
                 fields.insert(
@@ -746,6 +754,14 @@ mod automation_request_json {
             let IdOf::Create { id: sent } =
                 serde_json::from_str(&json).map_err(de::Error::custom)?;
             *id = sent;
+        }
+        if let Request::Propose { changes, .. } = &mut request {
+            let mut value: Value = serde_json::from_str(&json).map_err(de::Error::custom)?;
+            *changes = fields(&mut value)
+                .and_then(|fields| fields.remove(CHANGES))
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(de::Error::custom)?;
         }
         let needs_extra =
             request.shown_command_mut().is_some() || request.external_trigger_mut().is_some();

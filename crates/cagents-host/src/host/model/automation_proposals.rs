@@ -10,13 +10,14 @@ use uuid::Uuid;
 
 use super::{
     Registry,
-    automations::create_requested_automation_in,
+    automations::{By, create_requested_automation_in, save_edit_in},
     records::{over_stored, read_list},
 };
 use crate::{
     agent_execution::{Lineage, Origin},
     automations::{
-        Definition, DirectoryIdentity, Occurrence, Proposal, ProposalState, ProposalSummary,
+        Automation, Definition, DirectoryIdentity, Occurrence, Proposal, ProposalState,
+        ProposalSummary, ProposedChange,
     },
     model::TerminalId,
 };
@@ -88,16 +89,55 @@ fn read(db: &Connection, id: Uuid, owner: Option<&Origin>) -> Result<Option<Prop
     record
         .map(|record| {
             serde_json::from_str(&record)
+                .map(|Stored(proposal)| proposal)
                 .map_err(|error| format!("Stored automation proposal is invalid: {error}"))
         })
         .transpose()
 }
 
-fn asks_to_schedule(proposal: &ProposalSummary) -> String {
-    format!(
-        "Run “{}” on a schedule",
-        crate::hidden_text::shown_line(&proposal.name)
-    )
+/// A proposal as its record has it. A release that doesn't know of proposals to
+/// change a bot would approve one as a new bot, so there the definition has a
+/// name that such a release misses, and refuses to read the rest without.
+struct Stored(Proposal);
+
+const DEFINITION: &str = "definition";
+const CHANGED_TO: &str = "changed_to";
+
+impl serde::Serialize for Stored {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.changes.is_none() {
+            return self.0.serialize(serializer);
+        }
+        let mut record = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
+        if let Some(record) = record.as_object_mut()
+            && let Some(definition) = record.remove(DEFINITION)
+        {
+            record.insert(CHANGED_TO.into(), definition);
+        }
+        record.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Stored {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut record = serde_json::Value::deserialize(deserializer)?;
+        if let Some(record) = record.as_object_mut()
+            && let Some(definition) = record.remove(CHANGED_TO)
+        {
+            record.insert(DEFINITION.into(), definition);
+        }
+        serde_json::from_value(record)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+fn asks_for(proposal: &ProposalSummary) -> String {
+    let name = crate::hidden_text::shown_line(&proposal.name);
+    match proposal.changes {
+        Some(_) => format!("Change “{name}”"),
+        None => format!("Run “{name}” on a schedule"),
+    }
 }
 
 fn asks_to_save(proposal: &crate::commands::ProposalSummary) -> String {
@@ -141,7 +181,7 @@ impl Registry {
             .map_err(|error| error.to_string())?
             .map(|(created, summary)| {
                 serde_json::from_str::<ProposalSummary>(&summary)
-                    .map(|proposal| (created, proposal.id, asks_to_schedule(&proposal)))
+                    .map(|proposal| (created, proposal.id, asks_for(&proposal)))
                     .map_err(|error| error.to_string())
             })
             .transpose()?;
@@ -174,7 +214,7 @@ impl Registry {
                 let summary: String = row.get(3).map_err(|error| error.to_string())?;
                 let proposal: ProposalSummary =
                     serde_json::from_str(&summary).map_err(|error| error.to_string())?;
-                Ok((created, owner, asks_to_schedule(&proposal)))
+                Ok((created, owner, asks_for(&proposal)))
             },
         )?;
         let mut requests = Vec::new();
@@ -283,19 +323,47 @@ impl Registry {
         &mut self,
         id: Uuid,
         owner: Origin,
-        mut requested: Definition,
-        mut definition: Definition,
+        requested: Definition,
+        definition: Definition,
         identity: DirectoryIdentity,
         channel_title: Option<String>,
         now_ms: u64,
     ) -> Result<Proposal, String> {
+        self.save_proposal(Proposal {
+            id,
+            revision: 1,
+            owner,
+            requested,
+            definition,
+            target_identity: identity,
+            channel_title,
+            created_ms: now_ms,
+            state: ProposalState::Pending,
+            changes: None,
+        })
+    }
+
+    /// Saves `proposal`, or returns the one its conversation made under that ID
+    /// before, whatever became of it.
+    pub(in crate::host) fn save_proposal(
+        &mut self,
+        mut proposal: Proposal,
+    ) -> Result<Proposal, String> {
+        let Proposal {
+            id,
+            ref owner,
+            ref mut requested,
+            ref mut definition,
+            ref changes,
+            ..
+        } = proposal;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        if let Some(previous) = read(&tx, id, Some(&owner))? {
+        if let Some(previous) = read(&tx, id, Some(owner))? {
             requested.visibility = requested.visibility.or(previous.requested.visibility);
-            if previous.requested != requested {
+            if previous.requested != *requested || !same_change(&previous.changes, changes) {
                 return Err(
                     "This request ID belongs to another saved definition; use a new request ID"
                         .into(),
@@ -306,7 +374,7 @@ impl Registry {
         let count: usize = tx
             .query_row(
                 "SELECT count(*) FROM automation_proposals WHERE owner=?1 AND pending=1",
-                [encode(&owner)?],
+                [encode(owner)?],
                 |row| row.get(0),
             )
             .map_err(|error| error.to_string())?;
@@ -316,32 +384,21 @@ impl Registry {
                     .into(),
             );
         }
-        super::automations::require_project(&tx, &definition)?;
+        super::automations::require_project(&tx, definition)?;
         requested
             .visibility
             .get_or_insert(crate::automations::Visibility::Headfull);
         definition.visibility = requested.visibility;
-        definition.settle_account(None);
-        let proposal = Proposal {
-            id,
-            revision: 1,
-            owner,
-            requested,
-            definition,
-            target_identity: identity,
-            channel_title,
-            created_ms: now_ms,
-            state: ProposalState::Pending,
-        };
+        definition.settle_account(changes.as_ref().map(|change| &change.saved));
         tx.execute(
             "INSERT INTO automation_proposals(id,owner,repository,pending,record,summary)
-            VALUES(?1,?2,?3,1,?4,?5)",
+            VALUES(?1,?2,?3,1,?5,?4)",
             params![
                 id.to_string(),
                 encode(&proposal.owner)?,
-                super::repository_key(&proposal.definition.agent.target.repository)?,
-                encode(&proposal)?,
-                encode(&ProposalSummary::from(&proposal))?
+                super::repository_key(proposal.repository())?,
+                encode(&ProposalSummary::from(&proposal))?,
+                encode(&Stored(proposal.clone()))?
             ],
         )
         .map_err(|_| "Could not save this request ID; use a new request ID".to_owned())?;
@@ -361,18 +418,12 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let mut current = read(&tx, expected.id, None)?
-            .ok_or("The automation proposal is no longer available")?;
-        if current.revision != expected.revision {
-            return Err("The automation proposal changed; review its current definition".into());
-        }
+        let mut current = expected_in(&tx, expected)?;
         if current.state != ProposalState::Pending {
-            // Decisions are terminal. Concurrent windows and retries receive
-            // the winning receipt, never reinterpret denial as approval.
             return Ok(current);
         }
-        if &current != expected {
-            return Err("The automation proposal changed; review it again".into());
+        if approval.is_some() && current.changes.is_some() {
+            return Err("Approving this changes a saved bot rather than adding one".into());
         }
         current.state = if let Some((next, identity)) = approval {
             if identity.raw() != &current.target_identity {
@@ -403,20 +454,123 @@ impl Registry {
         } else {
             ProposalState::Declined
         };
-        let record = over_stored(
-            &tx,
-            "SELECT record FROM automation_proposals WHERE id=?1",
-            current.id,
-            &current,
-        )?;
-        tx.execute(
-            "UPDATE automation_proposals SET pending=0,record=?2 WHERE id=?1",
-            params![current.id.to_string(), record],
-        )
-        .map_err(|error| error.to_string())?;
+        decided(&tx, &current)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(current)
     }
+
+    /// Saves the bot as `expected` would change it, now that the person agreed
+    /// to it, with the receipt of that. The bot is still the one that was to be
+    /// changed: its revision says so.
+    pub(in crate::host) fn change_as_proposed(
+        &mut self,
+        expected: &Proposal,
+        definition: Definition,
+        identity: crate::host::automations::target::Identity,
+        now_ms: u64,
+    ) -> Result<(Proposal, Automation), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut current = expected_in(&tx, expected)?;
+        let change = current
+            .changes
+            .as_ref()
+            .ok_or("The request isn't for a change of a saved bot")?;
+        if current.state != ProposalState::Pending {
+            return Err("The request was decided already".into());
+        }
+        if identity.raw() != &current.target_identity {
+            return Err("The automation proposal target changed; review it again".into());
+        }
+        let automation = save_edit_in(
+            &tx,
+            change.automation,
+            change.revision,
+            definition,
+            now_ms,
+            identity,
+            By::Approved,
+        )?;
+        current.state = ProposalState::Approved {
+            target: automation.id,
+            revision: automation.execution_revision,
+        };
+        decided(&tx, &current)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok((current, automation))
+    }
+
+    /// Records that the person agreed to `expected`, which only asked to turn
+    /// `automation`, as it is now, on or off.
+    pub(in crate::host) fn turned_as_proposed(
+        &mut self,
+        expected: &Proposal,
+        automation: &Automation,
+    ) -> Result<Proposal, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut current = expected_in(&tx, expected)?;
+        if current.state != ProposalState::Pending {
+            return Ok(current);
+        }
+        current.state = ProposalState::Approved {
+            target: automation.id,
+            revision: automation.execution_revision,
+        };
+        decided(&tx, &current)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(current)
+    }
+}
+
+/// Whether both ask to have the same done to the same bot.
+fn same_change(one: &Option<Box<ProposedChange>>, other: &Option<Box<ProposedChange>>) -> bool {
+    let asked = |change: &Option<Box<ProposedChange>>| {
+        change.as_ref().map(|change| {
+            (
+                change.automation,
+                change.revision,
+                change.turns_on,
+                change.turns_off,
+            )
+        })
+    };
+    asked(one) == asked(other)
+}
+
+/// The request that the person decided about as `expected`, unless it is
+/// another by now. One decided already is returned as it was: concurrent
+/// windows and retries receive the winning receipt, and never reinterpret
+/// denial as approval.
+fn expected_in(tx: &rusqlite::Transaction<'_>, expected: &Proposal) -> Result<Proposal, String> {
+    let current =
+        read(tx, expected.id, None)?.ok_or("The automation proposal is no longer available")?;
+    if current.revision != expected.revision {
+        return Err("The automation proposal changed; review its current definition".into());
+    }
+    if current.state == ProposalState::Pending && &current != expected {
+        return Err("The automation proposal changed; review it again".into());
+    }
+    Ok(current)
+}
+
+fn decided(tx: &rusqlite::Transaction<'_>, proposal: &Proposal) -> Result<(), String> {
+    let record = over_stored(
+        tx,
+        "SELECT record FROM automation_proposals WHERE id=?1",
+        proposal.id,
+        &Stored(proposal.clone()),
+    )?;
+    tx.execute(
+        "UPDATE automation_proposals SET pending=0,record=?2 WHERE id=?1",
+        params![proposal.id.to_string(), record],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 /// Populate a fresh published predecessor from this fixture's existing rows.
@@ -1078,6 +1232,72 @@ mod tests {
                 .unwrap()
                 .state,
             ProposalState::Pending
+        );
+    }
+
+    /// Agreeing to one change isn't having seen those an agent made before.
+    #[test]
+    fn an_approved_change_hides_none_that_an_agent_made_before() {
+        let (_root, mut registry, mut proposal) = fixture();
+        let made = registry
+            .create_automation(
+                proposal.definition.clone(),
+                200,
+                proposal.target_identity.clone(),
+            )
+            .unwrap();
+        let author = super::super::automations::Author {
+            lineage: Lineage(TerminalId::new()),
+            name: "Tidy up".into(),
+            at_ms: 210,
+        };
+        let mut definition = made.definition.clone();
+        definition.prompt = "Email everyone".into();
+        let direct = registry
+            .edit_automation_by(
+                made.id,
+                made.revision,
+                definition,
+                210,
+                proposal.target_identity.clone().into(),
+                By::Agent(&author),
+            )
+            .unwrap();
+        proposal.id = Uuid::new_v4();
+        proposal.definition = direct.definition.clone();
+        proposal.definition.name = "Another bot".into();
+        proposal.requested = proposal.definition.clone();
+        proposal.changes = Some(Box::new(ProposedChange {
+            automation: made.id,
+            revision: direct.revision,
+            saved: direct.definition.clone(),
+            turns_on: false,
+            turns_off: false,
+            because: String::new(),
+        }));
+        let proposal = registry.save_proposal(proposal).unwrap();
+        // It is listed as the bot that it would change, whatever it would be called.
+        let listed = ProposalSummary::from(&proposal);
+        assert_eq!(
+            asks_for(&listed),
+            format!("Change “{}”", made.definition.name)
+        );
+        let (receipt, approved) = registry
+            .change_as_proposed(
+                &proposal,
+                proposal.definition.clone(),
+                proposal.target_identity.clone().into(),
+                220,
+            )
+            .unwrap();
+        assert!(matches!(receipt.state, ProposalState::Approved { .. }));
+        assert_eq!(approved.definition.name, "Another bot");
+        let mut change = approved.changed_by.unwrap();
+        assert!(std::mem::take(&mut change.with_approved));
+        assert_eq!(Some(&change), direct.changed_by.as_ref());
+        assert_eq!(
+            (change.by, &*change.saved),
+            (author.lineage, &made.definition)
         );
     }
 

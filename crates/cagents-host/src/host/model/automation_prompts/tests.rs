@@ -647,6 +647,24 @@ fn one_answering_in_every_project_moves_when_its_project_closes_and_stops_with_t
             100,
         )
         .unwrap();
+    let builtin_name = everywhere.definition.name.clone();
+    let mut renamed = everywhere.definition.clone();
+    renamed.name = "Reviewer".into();
+    let author = crate::host::model::automations::Author {
+        lineage: crate::agent_execution::Lineage(crate::model::TerminalId::new()),
+        name: "Tidy up".into(),
+        at_ms: 101,
+    };
+    let everywhere = registry
+        .edit_automation_by(
+            everywhere.id,
+            everywhere.revision,
+            renamed,
+            101,
+            identity().into(),
+            crate::host::model::automations::By::Agent(&author),
+        )
+        .unwrap();
     let mut own = builtin::default(PERMISSION_REVIEWER, target.clone()).unwrap();
     own.name = "Own reviewer".into();
     own.builtin = None;
@@ -745,6 +763,10 @@ fn one_answering_in_every_project_moves_when_its_project_closes_and_stops_with_t
     assert_eq!(after.revision, stranded.revision + 1);
     assert_eq!(after.execution_revision, after.revision);
     assert_eq!(after.definition.agent.target.repository, other);
+    // What an agent changed is still there to undo, without moving it back.
+    let saved = after.changed_by.unwrap().saved;
+    assert_eq!(saved.name, builtin_name);
+    assert_eq!(saved.agent.target, after.definition.agent.target);
     // The move records a receipt at its revision without implying a pause.
     let receipt = registry
         .automation_audit(everywhere.id, None, 1)

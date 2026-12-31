@@ -252,6 +252,7 @@ fn json_outcome(kind: &Kind, output: &str) -> Option<Outcome> {
         Kind::Act(Act::Wait { .. }) => "agent.wait",
         Kind::Act(Act::Inbox { .. }) => "inbox",
         Kind::Artifact(_) => "artifact.show",
+        Kind::Act(Act::Cli(path)) => changes_a_bot(path)?,
         _ => return None,
     };
     if envelope["command"].as_str()? != expected {
@@ -261,6 +262,13 @@ fn json_outcome(kind: &Kind, output: &str) -> Option<Outcome> {
     if let Kind::Artifact(_) = kind {
         return Some(Outcome {
             artifact: serde_json::from_value(data["artifact"].clone()).ok(),
+            ..Outcome::default()
+        });
+    }
+    if matches!(kind, Kind::Act(Act::Cli(_))) {
+        let changed = data["automation"].clone();
+        return Some(Outcome {
+            bot: serde_json::from_value(changed).ok().and_then(changed_bot),
             ..Outcome::default()
         });
     }
@@ -403,6 +411,31 @@ struct LaunchedSpec {
     reasoning_effort: Option<String>,
 }
 
+/// What the reply of the command at `path` is called, if it changes a saved bot.
+fn changes_a_bot(path: &str) -> Option<&'static str> {
+    Some(match path {
+        "automation edit" => "automation.edit",
+        "automation disable" => "automation.disable",
+        "automation add-trigger" => "automation.add-trigger",
+        "automation edit-trigger" => "automation.edit-trigger",
+        "automation remove-trigger" => "automation.remove-trigger",
+        _ => return None,
+    })
+}
+
+fn changed_bot(
+    automation: crate::automations::Automation,
+) -> Option<crate::chat::coordination::ChangedBot> {
+    let change = automation.changed_by?;
+    let now = automation.definition;
+    Some(crate::chat::coordination::ChangedBot {
+        id: automation.id,
+        did: change.did(&now).to_owned(),
+        settings: crate::automations::difference::changed_settings(&change.saved, &now),
+        name: now.name,
+    })
+}
+
 fn read(kind: &Kind, output: &str) -> Outcome {
     match kind {
         // A prompt or a spawn starts a run, and prints it ahead of any
@@ -436,6 +469,10 @@ fn read(kind: &Kind, output: &str) -> Outcome {
         },
         Kind::Artifact(_) => Outcome {
             artifact: crate::artifact::read_shown(output),
+            ..Outcome::default()
+        },
+        Kind::Act(Act::Cli(path)) if changes_a_bot(path).is_some() => Outcome {
+            bot: transcript_output::read_changed_bot(output),
             ..Outcome::default()
         },
         Kind::Act(_) | Kind::Plan(_) => Outcome::default(),
@@ -479,6 +516,7 @@ fn subcommand_path(argv: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::transcript_output;
     use crate::chat::coordination::{Act, Kind, OutboundKind, Text};
 
     fn parse(line: &str, stdin: Option<&str>) -> Option<Kind> {
@@ -599,6 +637,68 @@ mod tests {
         );
         assert_eq!(parse("cagents agent console x", None), None);
         assert_eq!(parse("cagents --help", None), None);
+    }
+
+    /// A command that changed a bot says so as text and as JSON, and one that
+    /// only asked the person to, or whose bot nobody else changed, doesn't.
+    #[test]
+    fn a_change_to_a_bot_reads_what_was_changed() {
+        use crate::automations::{AgentChange, Definition};
+        let now: Definition = serde_json::from_value(serde_json::json!({
+            "name": "Daily “review”: main", "prompt": "Look at what is new",
+            "agent": {
+                "provider": "Claude", "account": null,
+                "target": {"repository": "/repo", "directory": "/repo", "channel": null},
+                "surface": "Chat", "model": "haiku", "permission_mode": "plan",
+            },
+            "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "UTC"},
+            "session_mode": "fresh", "precheck": null,
+        }))
+        .unwrap();
+        let mut saved = now.clone();
+        saved.prompt = "Look at what is old".into();
+        saved.agent.model = None;
+        let mut change = AgentChange {
+            by: serde_json::from_value(serde_json::json!(uuid::Uuid::from_u128(7))).unwrap(),
+            name: "Tidy “up”: 5 min ago".into(),
+            at_ms: 0,
+            with_others: false,
+            with_approved: false,
+            saved: Box::new(saved),
+            turned_off: false,
+        };
+        let id = uuid::Uuid::from_u128(3);
+        let edit = format!("cagents automation edit {id} --revision 1 --definition -");
+        let edit = parse(&edit, None).unwrap();
+        let read = |change: &AgentChange, now: &Definition| {
+            let line = transcript_output::changed_bot_line(change, now, "just now");
+            let text = format!("{id}\t2\tOn\n{}\n{line}\n", now.name);
+            super::outcome(&edit, &text).bot
+        };
+        let bot = read(&change, &now).unwrap();
+        assert_eq!((bot.id, bot.name.as_str()), (id, now.name.as_str()));
+        assert_eq!(bot.did, "Changed");
+        assert_eq!(bot.settings, "model, instructions");
+        change.with_others = true;
+        assert_eq!(read(&change, &now).unwrap(), bot);
+        change.turned_off = true;
+        assert_eq!(read(&change, &now).unwrap().did, "Changed and turned off");
+        change.saved = Box::new(now.clone());
+        let bot = read(&change, &now).unwrap();
+        assert_eq!(
+            (bot.did.as_str(), bot.settings.as_str()),
+            ("Turned off", "")
+        );
+
+        let edit = parse(&format!("cagents bot edit {id} --revision 1"), None).unwrap();
+        for unchanged in ["", &format!("{id}\t2\tOn\nReview\n"), "Asked the user"] {
+            assert_eq!(super::outcome(&edit, unchanged).bot, None);
+        }
+        // Reading a bot changes nothing, whoever changed it before.
+        let show = parse(&format!("cagents automation show {id}"), None).unwrap();
+        let line = transcript_output::changed_bot_line(&change, &now, "just now");
+        let text = format!("{id}\t2\tOn\nReview\n{line}\n");
+        assert_eq!(super::outcome(&show, &text).bot, None);
     }
 
     fn json_run(command: &str, model: Option<&str>) -> serde_json::Value {

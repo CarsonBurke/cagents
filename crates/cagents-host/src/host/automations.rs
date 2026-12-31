@@ -1,6 +1,7 @@
 //! Daemon-owned automation coordination. Process execution and clock planning
 //! stay outside HostState and SQLite transactions.
 
+mod agent_changes;
 mod builtins;
 mod changes;
 pub(super) mod merges;

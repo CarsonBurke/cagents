@@ -218,6 +218,62 @@ fn refuse_edit_without_triggers(
     Ok(())
 }
 
+fn needs_newer_for_change() -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::InvalidRequest,
+        crate::automations::NEEDS_NEWER_FOR_CHANGE,
+        false,
+    )
+}
+
+/// Refuses an approval of a change of a saved bot by a peer that takes every
+/// request to be for a new one.
+fn refuse_unknown_change(
+    host: &SharedHost,
+    operation: &crate::automations::Request,
+    negotiated: Capabilities,
+) -> Result<(), ProtocolError> {
+    let crate::automations::Request::ResolveProposal {
+        id, approved: true, ..
+    } = operation
+    else {
+        return Ok(());
+    };
+    if negotiated.contains(Capability::BotChanges) {
+        return Ok(());
+    }
+    let registry = crate::host::agent_execution::registry(host)
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error, true))?;
+    let proposal = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .automation_proposal(*id, None);
+    // A missing one is the request's own refusal to give.
+    match proposal {
+        Ok(Some(proposal)) if proposal.changes.is_some() => Err(needs_newer_for_change()),
+        _ => Ok(()),
+    }
+}
+
+/// `response` as a peer reads it that may not know that an agent can ask to
+/// change a saved bot: a list without those requests, and none alone.
+fn changes_known_to(
+    negotiated: Capabilities,
+    mut response: Response,
+) -> Result<Response, ProtocolError> {
+    if negotiated.contains(Capability::BotChanges) {
+        return Ok(response);
+    }
+    match &mut response {
+        Response::Proposals(proposals) => proposals.retain(|proposal| proposal.changes.is_none()),
+        Response::Proposal(proposal) if proposal.changes.is_some() => {
+            return Err(needs_newer_for_change());
+        }
+        _ => {}
+    }
+    Ok(response)
+}
+
 pub(super) fn json(
     host: &SharedHost,
     client_id: ClientId,
@@ -236,6 +292,7 @@ pub(super) fn json(
             false,
         )
     })?;
+    refuse_unknown_change(host, &operation, negotiated)?;
     let knows = Knows::of(frame.version, negotiated);
     let supports_bots = knows.bots;
     let is_mutation = matches!(
@@ -254,6 +311,7 @@ pub(super) fn json(
     }
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
     let response = as_known_to(knows, response)?;
+    let response = changes_known_to(negotiated, response)?;
     automation_reply::<AutomationJson>(
         frame,
         proof,

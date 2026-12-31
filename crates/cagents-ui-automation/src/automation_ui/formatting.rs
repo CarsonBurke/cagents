@@ -208,6 +208,8 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         | Pending::Turn { .. }
         | Pending::CheckChange(_)
         | Pending::SaveChange(_)
+        | Pending::CheckUndo { .. }
+        | Pending::UndoChange { .. }
         | Pending::CheckFolder(_)
         | Pending::SaveFolder(_)
         | Pending::ResumeFolder(_) => "Updating bot…",
@@ -552,7 +554,9 @@ pub fn when_description(when: &When, calendar: &Calendar) -> String {
             when.event_summary().unwrap_or_default(),
             described(schedule, calendar)
         ),
-        When::External { .. } | When::ShellCommand { .. } => when.trigger_summary(),
+        When::External { .. } | When::ShellCommand { .. } => when
+            .labeled_external()
+            .unwrap_or_else(|| when.trigger_summary()),
     }
 }
 

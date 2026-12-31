@@ -4,7 +4,10 @@ use super::*;
 use cagents::{
     account::AccountId,
     agent_execution::{Lineage, Operation, Origin, Placement, Reply, directory::Scope as Sessions},
-    automations::{MAX_HISTORY_PAGE, Proposal, ProposalState},
+    automations::{
+        MAX_HISTORY_PAGE, Proposal, ProposalState, ProposedChange,
+        difference::{Names, differences},
+    },
     hidden_text::{NOTE, reveal_line},
 };
 use std::cell::Cell;
@@ -104,9 +107,37 @@ pub(super) fn resolve(
     resolve_with(id, revision, approved, &mut Connection::open(context)?)
 }
 
+/// The folders that bots of no project have to themselves, whose requests
+/// belong to no project either.
+fn own_folders(daemon: &mut impl Daemon) -> Result<Vec<PathBuf>, AppError> {
+    let mut folders = Vec::new();
+    let mut after = None;
+    loop {
+        let request = Request::List {
+            after,
+            limit: MAX_HISTORY_PAGE,
+        };
+        let Response::Listed(page) = daemon.send(request).map_err(protocol_error)? else {
+            return Err(unexpected());
+        };
+        let full = page.len() >= MAX_HISTORY_PAGE;
+        after = page.last().map(|bot| bot.id);
+        folders.extend(
+            page.into_iter()
+                .filter(|bot| bot.project_agnostic)
+                .map(|bot| bot.directory),
+        );
+        if !full {
+            return Ok(folders);
+        }
+    }
+}
+
 fn list_from(daemon: &mut impl Daemon) -> Result<CommandOutput, AppError> {
     let mut proposals = Vec::new();
-    for repository in daemon.projects().map_err(protocol_error)? {
+    let mut places = daemon.projects().map_err(protocol_error)?;
+    places.extend(own_folders(daemon)?);
+    for repository in places {
         let mut after = None;
         loop {
             let request = Request::PendingProposals {
@@ -142,7 +173,7 @@ fn list_from(daemon: &mut impl Daemon) -> Result<CommandOutput, AppError> {
                 ]
             })
             .collect(),
-        "No requests to schedule work",
+        "No agent waits for your answer about a bot",
     );
     if written_out.get() {
         human.push('\n');
@@ -152,7 +183,7 @@ fn list_from(daemon: &mut impl Daemon) -> Result<CommandOutput, AppError> {
         human.push('\n');
         human.push_str(&super::super::format::hint(&[(
             command("proposals", first.id),
-            "shows what the first would run",
+            "shows what the first asks for",
         )]));
     }
     Ok(CommandOutput {
@@ -187,10 +218,25 @@ fn show_from(
         Some(id) => daemon.account(id).unwrap_or_else(|| id.to_string()),
         None => "Auto".into(),
     };
+    let mut called = |id: &Option<AccountId>| {
+        id.as_ref()
+            .and_then(|id| Some((id.clone(), daemon.account(id)?)))
+    };
+    let accounts: Vec<_> = [
+        proposal
+            .changes
+            .as_ref()
+            .and_then(|change| called(&change.saved.agent.account)),
+        called(&proposal.definition.agent.account),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let human = proposal_human(
         &proposal,
         &asker,
         &account,
+        &accounts,
         &View {
             by_agent,
             now_ms: now_ms(),
@@ -235,27 +281,48 @@ fn resolve_with(
     } else {
         String::new()
     };
+    let changes = proposal.changes.is_some();
     // An answered request keeps its first answer, which the daemon returns
     // whatever is asked for now.
     let human = match (approved, proposal.state) {
         (true, ProposalState::Approved { target, .. }) => format!(
-            "Approved “{name}” as automation {target}.{note}\n{}",
+            "{}{note}\n{}",
+            if changes {
+                format!("Approved. Bot {target}, “{name}”, was changed.")
+            } else {
+                format!("Approved “{name}” as automation {target}.")
+            },
             super::super::format::hint(&[(command("show", target), "shows it")])
         ),
+        (false, ProposalState::Declined) if changes => {
+            format!("Declined. “{name}” stays as it is.{note}")
+        }
         (false, ProposalState::Declined) => {
             format!("Declined “{name}”. Nothing was scheduled.{note}")
         }
         (true, ProposalState::Declined) => {
             return Err(decided(
                 &proposal,
-                "This request was already declined, so nothing was scheduled. Its agent can ask again.".into(),
+                format!(
+                    "This request was already declined, so {}. Its agent can ask again.",
+                    if changes {
+                        "the bot stays as it was"
+                    } else {
+                        "nothing was scheduled"
+                    }
+                ),
             ));
         }
         (false, ProposalState::Approved { target, .. }) => {
             return Err(decided(
                 &proposal,
                 format!(
-                    "This request was already approved as automation {target}. See it with `{}`.",
+                    "This request was already approved{} {target}. See it with `{}`.",
+                    if changes {
+                        ", which changed bot"
+                    } else {
+                        " as automation"
+                    },
                     command("show", target)
                 ),
             ));
@@ -281,7 +348,7 @@ fn command(verb: &str, id: Uuid) -> String {
 fn unexpected() -> AppError {
     AppError::new(
         "protocol",
-        "The background service did not return the request to schedule work",
+        "The background service did not return the request",
     )
 }
 
@@ -321,12 +388,19 @@ struct View {
 }
 
 /// All that approving `proposal` would allow.
-fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) -> String {
+fn proposal_human(
+    proposal: &Proposal,
+    asker: &str,
+    account: &str,
+    accounts: &[(AccountId, String)],
+    view: &View,
+) -> String {
     let definition = &proposal.definition;
     let agent = &definition.agent;
     let state = match proposal.state {
         ProposalState::Pending if view.by_agent => "Waiting for the user's answer".to_owned(),
         ProposalState::Pending => "Waiting for your answer".into(),
+        ProposalState::Approved { .. } if proposal.changes.is_some() => "Approved".into(),
         ProposalState::Approved { target, .. } => format!("Approved as automation {target}"),
         ProposalState::Declined => "Declined".into(),
     };
@@ -352,20 +426,24 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
             super::super::format::relative_time(proposal.created_ms, view.now_ms)
         ),
     );
-    facts.starts(definition);
-    facts.agent(agent);
-    facts.fact("Account", account);
-    facts.settings(agent);
-    facts.fact(
-        "Project",
-        &super::super::format::project_location(&agent.target.repository),
-    );
-    facts.fact(
-        "Directory",
-        &super::super::format::location(&agent.target.directory, None),
-    );
-    facts.fact("Shown in", &place);
-    facts.runs(definition);
+    if let Some(change) = &proposal.changes {
+        changes(&mut facts, proposal, change, accounts);
+    } else {
+        facts.starts(definition);
+        facts.agent(agent);
+        facts.fact("Account", account);
+        facts.settings(agent);
+        facts.fact(
+            "Project",
+            &super::super::format::project_location(&agent.target.repository),
+        );
+        facts.fact(
+            "Directory",
+            &super::super::format::location(&agent.target.directory, None),
+        );
+        facts.fact("Shown in", &place);
+        facts.runs(definition);
+    }
     if proposal.state.is_pending() && !view.by_agent {
         let answer = |verb: &str| {
             format!(
@@ -376,13 +454,70 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
         };
         facts.say(super::super::budget::hint(
             &[
-                (answer("approve"), "schedules it"),
+                (
+                    answer("approve"),
+                    match &proposal.changes {
+                        Some(change) if change.turns_on => "makes the change and turns it on",
+                        Some(change) if change.turns_off => "turns it off",
+                        Some(_) => "makes the change",
+                        None => "schedules it",
+                    },
+                ),
                 (answer("decline"), "declines it"),
             ],
             view.width,
         ));
     }
     facts.finish()
+}
+
+/// What approving `proposal` would change about a saved bot, what it may do
+/// always among it.
+fn changes(
+    facts: &mut Facts,
+    proposal: &Proposal,
+    change: &ProposedChange,
+    accounts: &[(AccountId, String)],
+) {
+    let definition = &proposal.definition;
+    facts.fact(
+        "Changes",
+        &format!("bot {} at revision {}", change.automation, change.revision),
+    );
+    if !change.because.is_empty() {
+        facts.fact("Needs you", &change.because);
+    }
+    if change.turns_on {
+        facts.fact("Turns it on", "yes");
+    }
+    if change.turns_off {
+        facts.fact("Turns it off", "yes");
+    }
+    let differences = differences(
+        &change.saved,
+        definition,
+        &Names {
+            account: &|id| {
+                let named = accounts.iter().find(|(named, _)| named == id);
+                named.map(|(_, name)| name.clone())
+            },
+            channel: &|id| {
+                proposal
+                    .channel_title
+                    .clone()
+                    .filter(|_| definition.agent.target.channel() == Some(id))
+            },
+            path: &|path| super::super::format::location(path, None),
+            when: &super::facts::when_human,
+        },
+    );
+    let (agent, was) = (&definition.agent, &change.saved.agent);
+    if (agent.provider, &agent.permission_mode) == (was.provider, &was.permission_mode) {
+        facts.permissions(agent);
+    }
+    for difference in &differences {
+        facts.change(difference);
+    }
 }
 
 #[cfg(test)]

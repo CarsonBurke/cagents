@@ -529,7 +529,9 @@ struct PromptReview {
     /// something was.
     written_out: Option<String>,
     /// What a request to change them changes, by runs of lines.
-    changes: Option<Vec<(crate::diff_view::DiffRowKind, String)>>,
+    changes: Option<crate::automation_ui::Lines>,
+    /// What a request to change a bot changes.
+    bot: Option<crate::automation_ui::Changes>,
     /// Something was written out, here or in the instructions they replace.
     revealed: bool,
 }
@@ -543,6 +545,7 @@ impl PromptReview {
                 || former.is_some_and(|former| crate::hidden_text::reveal(former).is_some()),
             written_out,
             changes: former.map(|former| prompt_changes(former, prompt)),
+            bot: None,
         }
     }
 
@@ -573,7 +576,7 @@ fn approval_summary(
         None => crate::automation_ui::AUTO.into(),
     });
     let default = "The agent's default";
-    vec![
+    let mut lines = vec![
         format!("Name: {}", definition.name),
         format!("Provider: {}", definition.agent.provider.label()),
         format!("Account: {account}"),
@@ -615,11 +618,19 @@ fn approval_summary(
             }
         ),
         format!("Each run: {}", definition.each_run()),
+    ];
+    lines.extend(definition.all_triggers().map(|when| {
         format!(
-            "Schedule: {}",
-            crate::automation_ui::when_description(&definition.when, calendar)
-        ),
-    ]
+            "{}: {}",
+            if when.schedule().is_some() {
+                "Schedule"
+            } else {
+                "Starts"
+            },
+            crate::automation_ui::when_description(when, calendar)
+        )
+    }));
+    lines
 }
 
 fn placement_description(proposal: &crate::automations::Proposal) -> String {
@@ -708,6 +719,40 @@ fn command_request_runs(proposal: &crate::commands::Proposal) -> String {
         "Runs on: {} · {providers}",
         crate::command_ui::accepts_label(proposal.definition.accepts),
     )
+}
+
+/// What a change that an agent asks for is, as its card says it.
+fn bot_change(
+    proposal: &crate::automations::Proposal,
+    change: &crate::automations::ProposedChange,
+) -> String {
+    let settings =
+        crate::automations::difference::changed_settings(&change.saved, &proposal.definition);
+    match (settings.is_empty(), change.turns_on) {
+        _ if change.turns_off => "Turns it off".into(),
+        (true, true) => "Turns it on".into(),
+        (true, false) => "Changes it".into(),
+        (false, true) => format!("Changes: {settings}. Turns it on"),
+        (false, false) => format!("Changes: {settings}"),
+    }
+}
+
+/// Who asks for a change to a bot, why the agent couldn't make it itself and
+/// what approving does beside it.
+fn bot_change_asked(change: &crate::automations::ProposedChange, asker: &str) -> String {
+    let to = if change.turns_off {
+        "turn off"
+    } else {
+        "change"
+    };
+    let mut said = format!("{asker} asks to {to} “{}”.", change.saved.name);
+    if !change.because.is_empty() {
+        said.push_str(&format!(" {}.", change.because));
+    }
+    if change.turns_on {
+        said.push_str(" Approving turns it on.");
+    }
+    said
 }
 
 /// What the reader must know of a change to a saved command that can't be
@@ -910,53 +955,8 @@ fn command_approval_summary(
     lines
 }
 
-/// The runs of lines `after` keeps, adds and removes from `before`, each
-/// changed line marked, so that the change is not told by color alone.
-fn prompt_changes(before: &str, after: &str) -> Vec<(crate::diff_view::DiffRowKind, String)> {
-    use crate::diff_view::DiffRowKind;
-
-    // Compared as they are: written out, a hidden character would equal the
-    // same thing typed out.
-    let diff = crate::diff_view::compare_text(before, after);
-    let mut shown = Shown::default();
-    let mut runs: Vec<(DiffRowKind, String)> = Vec::new();
-    for row in &diff.inline_rows {
-        let marker = match row.kind {
-            DiffRowKind::Addition => "+ ",
-            DiffRowKind::Deletion => "− ",
-            DiffRowKind::Context | DiffRowKind::Modification => "",
-        };
-        let line = format!("{marker}{}", shown.text(diff.inline_text(row)));
-        match runs.last_mut() {
-            Some((kind, text)) if *kind == row.kind => {
-                text.push('\n');
-                text.push_str(&line);
-            }
-            _ => runs.push((row.kind, line)),
-        }
-    }
-    runs
-}
-
-/// The instructions a change saves, among the lines it takes away.
-fn prompt_changes_view(runs: &[(crate::diff_view::DiffRowKind, String)]) -> Element<'_, Message> {
-    let runs = runs.iter().map(|&(kind, ref text)| {
-        widget::container(notice_body(text.as_str()))
-            .padding([space::XXS, space::XS])
-            .width(Length::Fill)
-            .class(cosmic::theme::Container::custom(move |theme| {
-                widget::container::Style {
-                    background: (kind != crate::diff_view::DiffRowKind::Context).then(|| {
-                        iced::Background::Color(
-                            crate::diff_view::DiffPalette::new(theme).row_background(kind),
-                        )
-                    }),
-                    ..Default::default()
-                }
-            }))
-            .into()
-    });
-    widget::column::with_children(runs.collect::<Vec<_>>()).into()
+fn prompt_changes(before: &str, after: &str) -> crate::automation_ui::Lines {
+    crate::automation_ui::line_changes(before, after, crate::hidden_text::reveal)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1071,16 +1071,20 @@ impl Cagents {
         }
     }
 
-    /// The repositories of every project this window lists, whose pending
-    /// requests it reads: a request is found from the sidebar whichever
-    /// project the workspace shows.
-    fn approval_repositories(&self) -> Vec<PathBuf> {
-        let mut repositories: Vec<PathBuf> = self
-            .sidebar_model
+    /// Where requests this window offers belong: the repository of every
+    /// project it lists, and the folder of each bot of no project.
+    fn request_places(&self) -> impl Iterator<Item = &Path> {
+        self.sidebar_model
             .projects
             .iter()
-            .map(|project| project.repository.clone())
-            .collect();
+            .map(|project| project.repository.as_path())
+            .chain(self.automation_ui.own_folders())
+    }
+
+    /// The places whose pending requests this window reads: a request is found
+    /// from the sidebar whichever project the workspace shows.
+    fn approval_repositories(&self) -> Vec<PathBuf> {
+        let mut repositories: Vec<PathBuf> = self.request_places().map(Path::to_owned).collect();
         repositories.sort_unstable_by(|one, other| one.as_os_str().cmp(other.as_os_str()));
         repositories.dedup_by(|one, other| one.as_os_str() == other.as_os_str());
         repositories
@@ -1093,11 +1097,7 @@ impl Cagents {
             return false;
         }
         match proposal.repository() {
-            Some(repository) => self
-                .sidebar_model
-                .projects
-                .iter()
-                .any(|project| project.repository == repository),
+            Some(repository) => self.request_places().any(|place| place == repository),
             None => true,
         }
     }
@@ -1267,21 +1267,32 @@ impl Cagents {
         can_review: bool,
     ) -> AutomationRequestProps {
         match proposal {
-            Proposal::Automation(automation) => AutomationRequestProps {
-                id: automation.id,
-                revision: automation.revision,
-                heading: shown_line(format!(
-                    "Approve scheduled work: {}",
-                    automation.definition.name
-                )),
-                review_name: shown_line(format!(
-                    "Review the request to schedule {}",
-                    automation.definition.name
-                )),
-                schedule: shown_line(request_schedule(automation)),
-                runs: shown_line(request_runs(automation)),
-                can_review,
-            },
+            Proposal::Automation(automation) => {
+                let (heading, review_name, schedule) = match &automation.changes {
+                    Some(change) => (
+                        format!("Approve a change to a bot: {}", change.saved.name),
+                        format!("Review the request to change {}", change.saved.name),
+                        bot_change(automation, change),
+                    ),
+                    None => (
+                        format!("Approve scheduled work: {}", automation.definition.name),
+                        format!(
+                            "Review the request to schedule {}",
+                            automation.definition.name
+                        ),
+                        request_schedule(automation),
+                    ),
+                };
+                AutomationRequestProps {
+                    id: automation.id,
+                    revision: automation.revision,
+                    heading: shown_line(heading),
+                    review_name: shown_line(review_name),
+                    schedule: shown_line(schedule),
+                    runs: shown_line(request_runs(automation)),
+                    can_review,
+                }
+            }
             Proposal::Command(command) => AutomationRequestProps {
                 id: command.id,
                 revision: command.revision,
@@ -1342,14 +1353,21 @@ impl Cagents {
         let asked = self.unplaced_request_origin(proposal);
         let severity = NoticeSeverity::Warning;
         let (title, detail, review_name) = match proposal {
-            Proposal::Automation(automation) => (
-                format!("Scheduled work requested: {}", automation.definition.name),
-                format!("{asked} {}", request_schedule(automation)),
-                format!(
-                    "Review the request to schedule {}",
-                    automation.definition.name
+            Proposal::Automation(automation) => match &automation.changes {
+                Some(change) => (
+                    format!("Change to a bot requested: {}", change.saved.name),
+                    format!("{asked} {}", bot_change(automation, change)),
+                    format!("Review the request to change {}", change.saved.name),
                 ),
-            ),
+                None => (
+                    format!("Scheduled work requested: {}", automation.definition.name),
+                    format!("{asked} {}", request_schedule(automation)),
+                    format!(
+                        "Review the request to schedule {}",
+                        automation.definition.name
+                    ),
+                ),
+            },
             Proposal::Command(command) => (
                 format!("Saved command requested: {}", command.definition.name),
                 format!(
@@ -1421,10 +1439,16 @@ impl Cagents {
             .available
             .iter()
             .filter(move |proposal| {
-                let scope_matches = match proposal.repository() {
-                    Some(repository) => active_repository == Some(repository),
-                    None => true,
-                };
+                let of_bot = matches!(
+                    (proposal, self.active_workspace_destination()),
+                    (Proposal::Automation(automation), Some(WorkspaceDestination::Bot(bot)))
+                        if automation.changes.as_ref().is_some_and(|it| it.automation == bot)
+                );
+                let scope_matches = of_bot
+                    || match proposal.repository() {
+                        Some(repository) => active_repository == Some(repository),
+                        None => true,
+                    };
                 scope_matches && !self.request_has_pane(proposal)
             })
     }
@@ -1450,22 +1474,20 @@ impl Cagents {
         let state = &self.automation_approval;
         // Runs after every update, so it compares in place rather than
         // gathering the listed projects again.
-        let projects = &self.sidebar_model.projects;
-        (!projects.is_empty() || state.command_changes > 0)
+        (self.request_places().next().is_some() || state.command_changes > 0)
             && !state.read_for.as_ref().is_some_and(|(read, changes)| {
                 // As bytes, which `approval_repositories` tells them apart
                 // by: comparing paths walks their components.
                 let listed = |repository: &Path| {
-                    projects
-                        .iter()
-                        .any(|project| project.repository.as_os_str() == repository.as_os_str())
+                    self.request_places()
+                        .any(|place| place.as_os_str() == repository.as_os_str())
                 };
                 let was_read = |repository: &Path| {
                     read.iter()
                         .any(|read| read.as_os_str() == repository.as_os_str())
                 };
                 *changes == state.changes
-                    && projects.iter().all(|project| was_read(&project.repository))
+                    && self.request_places().all(was_read)
                     && read.iter().all(|repository| listed(repository))
             })
     }
@@ -1489,13 +1511,9 @@ impl Cagents {
         &mut self,
         repository: Option<&Path>,
     ) -> Task<Message> {
-        if repository.is_some_and(|repository| {
-            !self
-                .sidebar_model
-                .projects
-                .iter()
-                .any(|project| project.repository == repository)
-        }) {
+        if repository
+            .is_some_and(|repository| !self.request_places().any(|place| place == repository))
+        {
             // A project this window does not list: listing it reads it.
             return Task::none();
         }
@@ -1749,7 +1767,18 @@ impl Cagents {
                             .map(|former| former.prompt.as_str()),
                     ),
                     Proposal::Automation(automation) => {
-                        PromptReview::new(&automation.definition.prompt, None)
+                        let mut review = PromptReview::new(&automation.definition.prompt, None);
+                        review.bot = automation.changes.as_ref().map(|change| {
+                            crate::automation_ui::Changes::new(
+                                &change.saved,
+                                &automation.definition,
+                                &self.automation_account_choices(),
+                                automation.channel_title.as_deref(),
+                                &crate::ui_controls::Calendar::now(),
+                                crate::automation_ui::Extent::Whole,
+                            )
+                        });
+                        review
                     }
                 };
                 let changes_command = matches!(
@@ -1875,17 +1904,22 @@ impl Cagents {
                             receipt.is_command() && receipt.state().approved().is_some();
                         self.status = Some(match (receipt, receipt.state()) {
                             (Proposal::Automation(automation), ProposalState::Approved { .. }) => {
+                                let did = match &automation.changes {
+                                    Some(change) if change.turns_off => "Turned off",
+                                    Some(change) if !change.turns_on => "Changed",
+                                    _ => "Turned on",
+                                };
                                 TransientNotice::success(
                                     Raised::Asked,
-                                    shown_line(format!(
-                                        "Turned on bot {}",
-                                        automation.definition.name
-                                    )),
+                                    shown_line(format!("{did} bot {}", automation.definition.name)),
                                 )
                             }
-                            (Proposal::Automation(_), _) => TransientNotice::success(
+                            (Proposal::Automation(automation), _) => TransientNotice::success(
                                 Raised::Asked,
-                                "Request declined; no bot was created",
+                                match &automation.changes {
+                                    Some(_) => "Request declined; the bot stays as it was",
+                                    None => "Request declined; no bot was created",
+                                },
                             ),
                             (Proposal::Command(command), ProposalState::Approved { .. }) => {
                                 TransientNotice::success(
@@ -2005,28 +2039,82 @@ impl Cagents {
                     .iter()
                     .find(|account| Some(&account.id) == definition.agent.account.as_ref())
                     .map(|account| account.label.clone());
-                let description =
-                    approval_summary(automation, account, &crate::ui_controls::Calendar::now());
-                let mut rows = vec![
-                    design::title("Approve scheduled work?").into(),
-                    notice_body(shown.line(format!(
-                        "{} requests recurring work. Approval enables only this saved configuration, including its unattended tools and account.",
-                        self.request_asker_title(proposal)
-                            .map_or_else(|| "A hosted chat".to_owned(), |title| format!("“{title}”")),
-                    ))),
-                    shown.settings(description),
-                ];
-                if let Some(precheck) = &definition.precheck {
-                    rows.push(notice_body(format!(
-                        "Command to run first (up to {} seconds):\n{}",
-                        precheck.timeout_seconds,
-                        shown.command(&precheck.command)
-                    )));
+                let asker = self
+                    .request_asker_title(proposal)
+                    .map_or_else(|| "A hosted chat".to_owned(), |title| format!("“{title}”"));
+                let mut rows = Vec::with_capacity(8);
+                let change = automation.changes.as_deref();
+                match change {
+                    None => {
+                        rows.push(design::title("Approve scheduled work?").into());
+                        rows.push(notice_body(shown.line(format!(
+                            "{asker} requests recurring work. Approval enables only this saved configuration, including its unattended tools and account."
+                        ))));
+                    }
+                    Some(change) => {
+                        rows.push(
+                            design::title(if change.turns_off {
+                                "Turn off this bot?"
+                            } else if change.saved == *definition {
+                                "Turn on this bot?"
+                            } else {
+                                "Change this bot?"
+                            })
+                            .into(),
+                        );
+                        rows.push(notice_body(shown.line(bot_change_asked(change, &asker))));
+                        if let Some(changes) = state.prompt.bot.as_ref().filter(|it| !it.is_empty())
+                        {
+                            shown.revealed |= changes.revealed();
+                            rows.push(changes.view());
+                            // It says what the rest can lead to.
+                            if !change.turns_on && !changes.has("Permissions") {
+                                rows.push(shown.settings(vec![format!(
+                                    "Permissions: {}",
+                                    crate::automation_ui::permission_label(
+                                        definition.agent.provider,
+                                        definition.agent.permission_mode.as_deref(),
+                                    )
+                                )]));
+                            }
+                        }
+                    }
                 }
-                // Last, since it may be long and its lines can read as anything.
-                rows.push(design::caption("Prompt").into());
-                rows.push(notice_body(state.prompt.shown(&definition.prompt)));
-                (rows, "Approve and turn on")
+                // All of what is to be turned on, and otherwise only what changes.
+                if change.is_none_or(|change| change.turns_on) {
+                    if change.is_some_and(|change| change.saved != *definition) {
+                        rows.push(design::heading("The whole bot").into());
+                    }
+                    rows.push(shown.settings(approval_summary(
+                        automation,
+                        account,
+                        &crate::ui_controls::Calendar::now(),
+                    )));
+                    for when in definition.all_triggers() {
+                        if let crate::automations::When::ShellCommand { command, .. } = when {
+                            rows.push(notice_body(format!(
+                                "Command that starts it:\n{}",
+                                shown.command(command)
+                            )));
+                        }
+                    }
+                    if let Some(precheck) = &definition.precheck {
+                        rows.push(notice_body(format!(
+                            "Command to run first (up to {} seconds):\n{}",
+                            precheck.timeout_seconds,
+                            shown.command(&precheck.command)
+                        )));
+                    }
+                    // Last, since it may be long and its lines can read as anything.
+                    rows.push(design::caption("Prompt").into());
+                    rows.push(notice_body(state.prompt.shown(&definition.prompt)));
+                }
+                let approve = match change {
+                    Some(change) if change.turns_off => "Approve and turn off",
+                    Some(change) if !change.turns_on => "Approve change",
+                    _ => "Approve and turn on",
+                };
+                (rows, approve)
             }
             Proposal::Command(command) => {
                 let definition = &command.definition;
@@ -2072,7 +2160,7 @@ impl Cagents {
                 rows.push(shown.settings(command_approval_summary(command, former, &accounts)));
                 rows.push(design::caption("Prompt").into());
                 rows.push(match &state.prompt.changes {
-                    Some(changes) => prompt_changes_view(changes),
+                    Some(changes) => crate::automation_ui::line_changes_view(changes, None),
                     None => notice_body(state.prompt.shown(&definition.prompt)),
                 });
                 (rows, "Approve and save")
@@ -2219,6 +2307,7 @@ pub(super) mod tests {
                 inode: 2,
             },
             channel_title: None,
+            changes: None,
             created_ms: 1,
             state: ProposalState::Pending,
         }
@@ -3911,6 +4000,123 @@ pub(super) mod tests {
         assert_eq!(replaced.changes.unwrap().len(), 2);
         let same = PromptReview::new("Tag.", Some("Tag."));
         assert!(!same.revealed && same.changes.is_none());
+    }
+
+    /// Every text of the open review.
+    fn review_texts(app: &Cagents) -> Vec<String> {
+        use cosmic::iced::advanced::{Layout, layout, widget::Operation};
+        #[derive(Default)]
+        struct Texts(Vec<String>);
+        impl Operation for Texts {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = app.automation_approval_dialog().unwrap();
+        let mut tree = cosmic::iced::advanced::widget::Tree::new(element.as_widget());
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(1000.0, 900.0));
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut texts = Texts::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    /// A request to change a bot shows what changes with what the bot may do,
+    /// and one to turn it on the whole of it too.
+    #[test]
+    fn a_change_to_a_bot_shows_what_differs() {
+        let (mut app, mut request) = reviewing();
+        let mut saved = request.definition.clone();
+        saved.prompt = "Review anything".into();
+        let mut open = |(turns_on, turns_off): (bool, bool), saved: &Definition| {
+            drop(app.cancel_automation_approval());
+            request.changes = Some(Box::new(crate::automations::ProposedChange {
+                automation: uuid::Uuid::from_u128(3),
+                revision: 4,
+                saved: saved.clone(),
+                turns_on,
+                turns_off,
+                because: "The bot may do more than the agent without asking".into(),
+            }));
+            app.automation_approval.available = vec![Proposal::from(request.clone())];
+            drop(app.update_automation_approval(Action::Open {
+                id: request.id,
+                revision: request.revision,
+            }));
+            review_texts(&app)
+        };
+        let says = |texts: &[String], wanted: &str| texts.iter().any(|text| text.contains(wanted));
+
+        let texts = open((false, false), &saved);
+        for said in [
+            "Change this bot?",
+            "The bot may do more than the agent without asking.",
+            "− Review anything",
+            "+ Review only the approved project",
+            "Permissions",
+            "Approve change",
+        ] {
+            assert!(says(&texts, said), "{said}: {texts:?}");
+        }
+        assert!(!says(&texts, "The whole bot") && !says(&texts, "Directory"));
+
+        let texts = open((true, false), &saved);
+        for said in ["The whole bot", "Directory", "Approve and turn on"] {
+            assert!(says(&texts, said), "{said}: {texts:?}");
+        }
+
+        let unchanged = proposal().definition;
+        let mut unchanged = Definition {
+            visibility: saved.visibility,
+            ..unchanged
+        };
+        unchanged.prompt = "Review only the approved project".into();
+        let texts = open((true, false), &unchanged);
+        assert!(says(&texts, "Turn on this bot?") && says(&texts, "Directory"));
+        assert!(!says(&texts, "The whole bot"), "{texts:?}");
+
+        // One whose label is the words of the schedule it replaces.
+        let schedule = crate::automation_ui::when_description(
+            &unchanged.when,
+            &crate::ui_controls::Calendar::now(),
+        );
+        let mut external = unchanged.clone();
+        external.when = crate::automations::When::External {
+            label: Some(schedule),
+        };
+        assert!(says(
+            &approval_summary(
+                &crate::automations::Proposal {
+                    definition: external.clone(),
+                    ..proposal()
+                },
+                None,
+                &crate::ui_controls::Calendar::now(),
+            ),
+            "Starts: `cagents bot trigger`, labeled"
+        ));
+        assert!(says(
+            &open((false, false), &external),
+            "`cagents bot trigger`, labeled"
+        ));
+
+        let texts = open((false, true), &unchanged);
+        for said in [
+            "Turn off this bot?",
+            "asks to turn off",
+            "Approve and turn off",
+        ] {
+            assert!(says(&texts, said), "{said}: {texts:?}");
+        }
+        assert!(!says(&texts, "turns it on") && !says(&texts, "Directory"));
     }
 
     /// However a value wraps, none of it reaches the column of labels.
