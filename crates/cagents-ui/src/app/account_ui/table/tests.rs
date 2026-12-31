@@ -1931,7 +1931,9 @@ fn a_pane_in_the_way_of_a_removal_is_named_and_closed_there() {
         "{messages:?}"
     );
 
-    app.durable.cards.retain(|state| state.id != card);
+    Arc::make_mut(&mut app.durable)
+        .cards
+        .retain(|state| state.id != card);
     assert!(
         matches!(
             answer(&app, &format!("Remove {name}")).as_slice(),

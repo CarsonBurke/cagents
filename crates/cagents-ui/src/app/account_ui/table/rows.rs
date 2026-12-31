@@ -1724,7 +1724,7 @@ pub(in crate::app) fn forget_item_id(account: &AccountId) -> widget::Id {
 const NAMED_PANES: usize = 4;
 
 /// A line of the question that has to be read whole.
-fn asked_line<'a>(text: impl Into<Cow<'a, str>>) -> Element<'a, Message> {
+fn asked_line<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
     design::caption(text)
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .into()

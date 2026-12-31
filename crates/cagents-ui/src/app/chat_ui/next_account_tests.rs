@@ -384,7 +384,7 @@ fn a_chat_whose_account_was_removed_goes_on_with_its_next_message() {
         .commands
         .in_flight()
         .and_then(|sent| sent.sent.clone())
-        .or_else(|| Some(runtime.followups.front()?.text.clone()));
+        .or_else(|| Some(runtime.followups.first()?.text.clone()));
     assert_eq!(sent.as_deref().map(str::trim), Some("Carry on"));
 }
 
