@@ -1188,7 +1188,8 @@ impl State {
             .table
             .link
             .as_ref()
-            .is_some_and(|(provider, _)| !self.uses(*provider))
+            .and_then(|link| link.provider)
+            .is_some_and(|provider| !self.uses(provider))
         {
             self.table.link = None;
         }
@@ -2349,6 +2350,16 @@ enum LoginPhase {
     DiscardFailed,
 }
 
+impl Login {
+    /// Whether a browser sign-in still has its page to finish, rather than an
+    /// answer being checked.
+    fn can_use_code(&self) -> bool {
+        self.provider == Provider::Codex
+            && (self.phase == LoginPhase::Unfinished
+                || (self.phase == LoginPhase::Waiting && self.attempts == 0))
+    }
+}
+
 impl LoginPhase {
     fn can_dismiss_blocked(self) -> bool {
         matches!(
@@ -2572,10 +2583,27 @@ pub enum Action {
         device: bool,
     },
     UseCodeForBlockedLogin(uuid::Uuid),
-    LinkStart(Provider),
+    /// Cancels a new Codex account's browser sign-in and starts one with a
+    /// code.
+    UseCodeInstead(uuid::Uuid),
+    LinkStart,
     /// Opens the Accounts link form with the home of a saved conversation.
     RelinkAntigravityHome(String),
     LinkInput(String),
+    /// Asks for the folder in the desktop's picker.
+    LinkBrowse,
+    LinkBrowsed(Result<Option<PathBuf>, String>),
+    /// The folders with a login that no account uses.
+    LinkFolders(Vec<(Provider, PathBuf)>),
+    /// Adds one of those.
+    LinkFound(Provider, PathBuf),
+    /// Whose the folder at a path is, by its files.
+    LinkTold {
+        path: String,
+        result: Result<Option<Provider>, String>,
+    },
+    /// The reader's answer to whose it is.
+    LinkAgent(Provider),
     LinkCommit,
     LinkCancel,
     LinkReady {
@@ -2589,6 +2617,9 @@ pub enum Action {
         recovery: Option<BlockedCodeRecovery>,
         /// The settings its copy was made without, by name.
         left_out: Vec<String>,
+        /// It was to sign in through the browser, which turned out to be
+        /// taken.
+        code_instead: bool,
         result: Result<(uuid::Uuid, PathBuf, PathBuf, Option<std::ffi::OsString>), String>,
     },
     /// The settings, by name, that the account of a sign-in taken up from an
@@ -2672,7 +2703,6 @@ pub enum Action {
     /// Opens a row's menu, or closes it with `None`.
     Menu(Option<AccountId>),
     AddMenu(bool),
-    OwnCodexConfig(bool),
     /// Whether the Codex account whose menu is open has settings of its own.
     OwnSettingsRead {
         id: AccountId,
@@ -2746,7 +2776,11 @@ impl Action {
                 | Self::SignInWithCode(_)
                 | Self::Add { .. }
                 | Self::UseCodeForBlockedLogin(_)
-                | Self::LinkStart(_)
+                | Self::UseCodeInstead(_)
+                | Self::LinkStart
+                | Self::LinkBrowse
+                | Self::LinkFound(..)
+                | Self::LinkAgent(_)
                 | Self::RelinkAntigravityHome(_)
                 | Self::LinkCommit
                 | Self::CancelLogin(_)
@@ -2765,7 +2799,6 @@ impl Action {
                 | Self::Unarchive(_)
                 | Self::Menu(Some(_))
                 | Self::AddMenu(true)
-                | Self::OwnCodexConfig(_)
                 | Self::OwnSettings(..)
                 | Self::OwnSettingsDiscard(_)
                 | Self::Sort(_)
@@ -4743,12 +4776,6 @@ fn read_left_out(provider: Provider, key: uuid::Uuid, home: PathBuf) -> Task<Mes
         .unwrap_or_default();
         Message::AccountUi(Action::LoginLeftOut { key, left_out })
     })
-}
-
-fn browser_login_available() -> Result<(), String> {
-    let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-    check_browser_login_host(&path)?;
-    account::login::check_callback_port()
 }
 
 /// Whether another sign-in, or another program, holds what Codex's browser

@@ -1,7 +1,13 @@
 use super::*;
 
-/// The first of a provider's choices of account: leaving it to cagents.
-pub(super) fn automatic_row<'a>(provider: Provider, chosen: bool) -> Element<'a, Message> {
+/// The first of a provider's choices of account: leaving it to cagents, which
+/// then has what they have `left` this week together.
+pub(super) fn automatic_row<'a>(
+    provider: Provider,
+    chosen: bool,
+    layout: &Layout,
+    left: Option<UsageFigure>,
+) -> Element<'a, Message> {
     let radio = crate::interaction::tooltip(
         crate::ui_controls::choice_radio(
             if chosen {
@@ -14,10 +20,31 @@ pub(super) fn automatic_row<'a>(provider: Provider, chosen: bool) -> Element<'a,
         ),
         "cagents picks the account for each new chat by what every account has left",
     );
+    let cells = left.map_or_else(Vec::new, |left| {
+        let mut figure = Some(crate::interaction::tooltip(
+            crate::ui_controls::labelled(
+                design::body(percentage(&left).to_owned())
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                format!("Week: {} across all accounts", left.text),
+            ),
+            format!("{} this week across all accounts", left.text),
+        ));
+        layout
+            .columns
+            .iter()
+            .map(|column| {
+                let figure = (*column == Column::Weekly).then(|| figure.take()).flatten();
+                (
+                    column.width(layout.meter),
+                    figure.unwrap_or_else(|| iced::widget::Space::new().into()),
+                )
+            })
+            .collect()
+    });
     line(
         radio,
         design::body("Auto").into(),
-        Vec::new(),
+        cells,
         iced::widget::Space::new().into(),
         ACTIONS_WIDTH,
         AUTOMATIC_ROW_HEIGHT,
@@ -542,25 +569,18 @@ pub(super) fn meter<'a>(
         Err(reason) => return titled(dash(reason)),
     };
     let figure = usage_figure(window.used, mode);
-    let percent = match mode {
-        AccountUsageDisplay::Left => figure
-            .text
-            .strip_suffix(" left")
-            .unwrap_or(&figure.text)
-            .to_owned(),
-        AccountUsageDisplay::Used => figure.text.clone(),
-    };
-    let mut percent = design::body(percent).wrapping(cosmic::iced::widget::text::Wrapping::None);
+    let mut percent = design::body(percentage(&figure).to_owned())
+        .wrapping(cosmic::iced::widget::text::Wrapping::None);
     if dim {
         percent = percent.class(cosmic::theme::Text::Custom(design::faint_text));
     }
     let now_seconds = unix_seconds(now) as u64;
     let countdown = reset_countdown(window, now);
-    // "Running low" (warning glyph, warning badge, and accessible label) goes
-    // by the leading window (the main week, or the longest main limit where a
-    // provider reports no week). A shorter limit colours only its own words
-    // when critical or out, and special allowances never show a "Running low"
-    // badge.
+    // "Running low" (the glyph and the accessible label) goes by the leading
+    // window (the main week, or the longest main limit where a provider
+    // reports no week). A shorter limit only has its own words in ordinary
+    // ink when critical or out. None of it is yellow: nothing here waits for
+    // the reader.
     let is_lead = account.is_none_or(|account| {
         account.headline(now).is_some_and(|lead| {
             if !lead.key.is_empty() && !window.key.is_empty() {
@@ -579,6 +599,8 @@ pub(super) fn meter<'a>(
                 ChipTone::Low | ChipTone::Exhausted
             )
         });
+    let may_run_out = is_lead
+        && forecast.is_some_and(|forecast| matches!(forecast.verdict, Verdict::MayRunOut { .. }));
     let (warning, running_low) = if is_lead {
         match forecast.map(|forecast| forecast.verdict) {
             Some(Verdict::RunsOut { at, .. }) if at <= now_seconds => {
@@ -602,8 +624,8 @@ pub(super) fn meter<'a>(
     } else {
         (None, false)
     };
-    // When the window resets, which the glyph's tone warns of by itself. A
-    // window with no reset to give has only the word.
+    // When the window resets, which the glyph warns of by itself. A window
+    // with no reset to give has only the word.
     let warning = if running_low {
         Some(match &countdown {
             // Beside "out 3h" elsewhere, a bare time would read as one.
@@ -624,23 +646,15 @@ pub(super) fn meter<'a>(
         })
     };
     let end: Element<'a, Message> = match warning {
-        Some(words) => widget::row::with_children(vec![
-            widget::icon(Icon::Warning.handle())
-                .size(design::COMPACT_ICON_SIZE)
-                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
-                    iced::widget::svg::Style {
-                        color: Some(design::warning_color(theme)),
-                    }
-                })))
-                .into(),
+        // Possible, not expected: stated, and not warned of.
+        Some(words) if may_run_out => design::caption(words)
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .into(),
+        Some(words) => runs_out(
             design::caption(words)
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .into(),
-        ])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
-        .into(),
+                .class(cosmic::theme::Text::Default)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+        ),
         None if !is_lead && !account::is_special_allowance(window) && !dim && !reset_passed => {
             let ordinary_allowed = account
                 .and_then(|account| account.usage().snapshot.as_ref())
@@ -652,12 +666,12 @@ pub(super) fn meter<'a>(
                     None => "out".to_owned(),
                 };
                 design::caption(words)
-                    .class(cosmic::theme::Text::Custom(design::destructive_text))
+                    .class(cosmic::theme::Text::Default)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .into()
             } else if window.used > account::CRITICAL_FRACTION {
                 design::caption(countdown.unwrap_or_else(|| "low".to_owned()))
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .class(cosmic::theme::Text::Default)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .into()
             } else {
@@ -734,6 +748,22 @@ pub(super) fn meter<'a>(
         tip.push_str(note);
     }
     crate::interaction::tooltip(crate::ui_controls::labelled(shown, label), tip)
+}
+
+/// `figure` without the word that a column under a title has no need of.
+fn percentage(figure: &UsageFigure) -> &str {
+    figure.text.strip_suffix(" left").unwrap_or(&figure.text)
+}
+
+/// `words` about something that runs out, after the glyph that marks them.
+fn runs_out<'a>(words: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    widget::row::with_children(vec![
+        crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
+        words.into(),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// What an account has in extra usage, as a cell.
@@ -1494,88 +1524,86 @@ pub(super) fn archived_row<'a>(
 /// How tall a provider's pooled chart is, axis labels included.
 pub(super) const POOL_CHART_HEIGHT: f32 = 184.0;
 
-/// What a provider's accounts have left this week together, how fast it
-/// drains and what runs out first, and the chart of both. One account's row
-/// already says what it has left and when it runs out, so above a single
-/// account only the pace and the chart remain. Shown above the
-/// accounts while the heading's history control is on, as
+/// What a provider's accounts have left this week together, where there are
+/// several measured: one account's row already says it.
+pub(super) fn pool_left(app: &Cagents, provider: Provider) -> Option<UsageFigure> {
+    let forecast = app.account_ui.forecasts.providers.get(&provider)?;
+    several_measured(forecast).then(|| {
+        usage_figure(
+            1.0 - forecast.pool.left as f32,
+            app.settings.account_usage_display,
+        )
+    })
+}
+
+/// Whether more than one account counts toward `forecast`, which names its
+/// unmeasured ones too.
+fn several_measured(forecast: &forecast::ProviderForecast) -> bool {
+    forecast
+        .accounts
+        .len()
+        .saturating_sub(forecast.pool.unmeasured)
+        > 1
+}
+
+/// What runs out first of a provider's accounts, where that is near, for a
+/// heading whose accounts are folded away.
+pub(super) fn runs_out_first<'a>(
+    state: &State,
+    provider: Provider,
+) -> Option<Element<'a, Message>> {
+    let forecast = state.forecasts.providers.get(&provider)?;
+    let now = unix_seconds(state.now_ms) as u64;
+    let verdict = forecast::pool_outlook(forecast, now, |id| {
+        state.account(id).map(|account| state.name(account, false))
+    })
+    .filter(|outlook| outlook.warning)?
+    .verdict?;
+    Some(runs_out(
+        crate::ui_controls::FadeText::caption(verdict).class(cosmic::theme::Text::Default),
+    ))
+}
+
+/// How fast a provider's accounts drain together, and the chart of what they
+/// have `left`, which it leads with where no row beneath says it. Shown above
+/// the accounts while the heading's history control is on, as
 /// [`Cagents::shows_usage_history`] says.
 pub(super) fn pool_summary<'a>(
     app: &'a Cagents,
     provider: Provider,
+    left: Option<UsageFigure>,
 ) -> Option<Element<'a, Message>> {
     let state = &app.account_ui;
     let forecast = state.forecasts.providers.get(&provider)?;
-    let pool = &forecast.pool;
     let now = unix_seconds(state.now_ms) as u64;
-    // The pool names its unmeasured accounts too.
-    let together = forecast.accounts.len().saturating_sub(pool.unmeasured) > 1;
     let outlook = forecast::pool_outlook(forecast, now, |id| {
         state.account(id).map(|account| state.name(account, false))
     });
     let mut headline: Vec<Element<'a, Message>> = Vec::new();
-    if together {
-        let figure = usage_figure(1.0 - pool.left as f32, app.settings.account_usage_display);
+    if let Some(figure) = left {
         headline.push(
             design::heading(figure.text)
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .into(),
         );
     }
-    let mut words: Vec<String> = Vec::new();
     // Where there is no chart, its place says that the history has yet to
     // fill in, so the pace isn't said to wait for it as well.
-    if let Some(pace) = outlook.as_ref().and_then(|outlook| outlook.pace.clone())
+    if let Some(pace) = outlook.and_then(|outlook| outlook.pace)
         && (forecast.chart.is_some() || forecast.pace.is_some())
     {
-        words.push(pace);
-    }
-    if pool.unmeasured > 0 {
-        words.push(format!("{} not measured", pool.unmeasured));
-    }
-    if !words.is_empty() {
-        headline.push(crate::ui_controls::FadeText::caption(words.join(" · ")).into());
+        headline.push(crate::ui_controls::FadeText::caption(pace).into());
     }
     // Older readings may fall within the other range, so the choice stays
-    // wherever there are any.
-    if forecast.has_history() {
-        headline.push(iced::widget::Space::new().width(Length::Fill).into());
-        headline.push(chart_range(state.table.range));
-    }
-    let mut parts: Vec<Element<'a, Message>> = Vec::new();
-    if !headline.is_empty() {
-        parts.push(
-            widget::row::with_children(headline)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into(),
-        );
-    }
-    // What runs out first, where it warns; a verdict that all is well is
-    // what the chart already shows.
-    if let Some(verdict) = outlook
-        .filter(|outlook| together && outlook.warning)
-        .and_then(|outlook| outlook.verdict)
-    {
-        parts.push(
-            widget::row::with_children(vec![
-                widget::icon(Icon::Warning.handle())
-                    .size(design::COMPACT_ICON_SIZE)
-                    .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
-                        iced::widget::svg::Style {
-                            color: Some(design::warning_color(theme)),
-                        }
-                    })))
-                    .into(),
-                design::caption(verdict)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                    .into(),
-            ])
-            .spacing(space::XS)
+    // with the chart or without it.
+    headline.push(iced::widget::Space::new().width(Length::Fill).into());
+    headline.push(chart_range(state.table.range));
+    let mut parts: Vec<Element<'a, Message>> = vec![
+        widget::row::with_children(headline)
+            .spacing(space::S)
             .align_y(Alignment::Center)
             .into(),
-        );
-    }
+    ];
     match &forecast.chart {
         Some(chart) => parts.push(
             widget::container(crate::ui_controls::usage_chart(
@@ -1585,19 +1613,12 @@ pub(super) fn pool_summary<'a>(
             .padding([space::S, 0.0, 0.0, 0.0])
             .into(),
         ),
+        // An old history is not a new one: only its chart is empty.
         None => {
-            // An old history is not a new one: only its chart is empty.
-            let caption = if state.forecasts.history_unavailable {
-                "Usage history isn't available from this device.".to_owned()
-            } else if forecast.latest_reading.is_some() {
-                format!(
-                    "Nothing to chart from the last {} days yet. The chart fills in as cagents checks these accounts.",
-                    state.forecasts.range.days(),
-                )
-            } else {
-                "History starts now. The chart fills in as cagents checks these accounts."
-                    .to_owned()
-            };
+            let caption = format!(
+                "Nothing to chart from the last {} days yet. The chart fills in as cagents checks these accounts.",
+                state.forecasts.range.days(),
+            );
             parts.push(
                 design::caption(caption)
                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
@@ -2214,10 +2235,14 @@ pub(super) fn login_caption(login: &Login) -> &'static str {
     }
 }
 
-/// Room for a pending sign-in's Use code and Dismiss.
-pub(super) const LOGIN_ACTIONS_WIDTH: f32 = 120.0;
+const USE_CODE: &str = "Use a code instead";
 
-pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
+/// Room for a pending sign-in's Use a code instead and Dismiss.
+pub(super) const LOGIN_ACTIONS_WIDTH: f32 = 192.0;
+
+/// The row of a sign-in that isn't an account yet. One that waits on Codex's
+/// page `by_browser` can go on with a code, on whichever computer has one.
+pub(super) fn login_row<'a>(login: &'a Login, by_browser: bool) -> Element<'a, Message> {
     let phase = login_caption(login);
     let glyph: Element<'a, Message> = if matches!(
         login.phase,
@@ -2266,9 +2291,9 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
                 Action::UseCodeForBlockedLogin(login.key)
             })
         });
-        // Keep Dismiss in place when Use code is disabled under the pointer.
+        // Keep Dismiss in place when the code is disabled under the pointer.
         widget::row::with_children(vec![
-            crate::ui_controls::button::quiet("Use code")
+            crate::ui_controls::button::quiet(USE_CODE)
                 .on_press_maybe(use_code)
                 .into(),
             crate::ui_controls::icon_button(Icon::Close, "Dismiss failed sign-in")
@@ -2297,10 +2322,16 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
         ])
         .into()
     } else if matches!(login.phase, LoginPhase::Waiting | LoginPhase::Unfinished) {
-        crate::ui_controls::icon_button(Icon::Close, "Cancel sign-in")
+        let use_code = (by_browser && login.can_use_code()).then(|| {
+            crate::ui_controls::button::quiet(USE_CODE)
+                .on_press(Message::AccountUi(Action::UseCodeInstead(login.key)))
+                .into()
+        });
+        let cancel = crate::ui_controls::icon_button(Icon::Close, "Cancel sign-in")
             .compact()
             .on_press(cancel())
-            .into()
+            .into();
+        widget::row::with_children(use_code.into_iter().chain([cancel])).into()
     } else {
         iced::widget::Space::new().into()
     };

@@ -6,7 +6,7 @@
 //! nothing here can turn one on. Turning it on asks as it does for any bot.
 
 use super::{
-    AUTOMATION_PROVIDERS, COMPACT_HEADER_WIDTH,
+    AUTOMATION_PROVIDERS,
     bot_page::{Fact, first_runs_fact, hides_text, kept_fact_row, permissions_fact},
     formatting::provider_index,
     page,
@@ -364,11 +364,7 @@ impl ImportReview {
     }
 
     fn view_in(&self, width: f32) -> Element<'_, Message> {
-        let top = if width < COMPACT_HEADER_WIDTH {
-            space::M
-        } else {
-            space::XL
-        };
+        let top = crate::ui_controls::page_top(width);
         let mut content = widget::column::with_capacity(2).spacing(space::L);
         let choosable = self.choosable();
         if choosable.len() > 1 {
