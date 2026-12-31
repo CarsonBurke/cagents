@@ -109,9 +109,7 @@ pub fn press_field_end<'a, Message: 'a>(
     view: impl Fn() -> Element<'a, Message>,
     name: &str,
 ) -> Vec<Message> {
-    use cosmic::iced::advanced::clipboard;
-    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-    use cosmic::iced::{Event, Point};
+    use cosmic::iced::Point;
 
     let bounds = control_bounds(view(), 900.0)
         .into_iter()
@@ -122,13 +120,33 @@ pub fn press_field_end<'a, Message: 'a>(
         bounds.x + bounds.width - crate::design::list::INSET - 9.0,
         bounds.center_y(),
     );
+    press_at(view(), at)
+}
+
+/// What a press on the only control named `name` in `view` asks for.
+pub fn press_control<'a, Message: 'a>(
+    view: impl Fn() -> Element<'a, Message>,
+    name: &str,
+) -> Vec<Message> {
+    let named = control_bounds(view(), 900.0)
+        .into_iter()
+        .filter_map(|(control, bounds)| (control == name).then_some(bounds))
+        .collect::<Vec<_>>();
+    let [bounds] = named[..] else {
+        panic!("one control is named {name}, not {}", named.len());
+    };
+    press_at(view(), bounds.center())
+}
+
+/// What a press at `at` in `view`, laid out as [`control_bounds`] does at a
+/// width of 900, asks for.
+fn press_at<'a, Message: 'a>(view: Element<'a, Message>, at: cosmic::iced::Point) -> Vec<Message> {
+    use cosmic::iced::Event;
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+
     let mut renderer = headless_renderer();
-    let mut ui = UserInterface::build(
-        view(),
-        Size::new(900.0, 2000.0),
-        Cache::new(),
-        &mut renderer,
-    );
+    let mut ui = UserInterface::build(view, tall(900.0), Cache::new(), &mut renderer);
     let mut messages = Vec::new();
     let _ = ui.update(
         &[
