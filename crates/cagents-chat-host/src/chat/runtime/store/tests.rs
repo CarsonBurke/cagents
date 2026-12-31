@@ -1369,7 +1369,10 @@ fn output_appends_preserve_existing_chunks_and_final_rewrites() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(chunks, 4, "the original chunk survives each append");
+    assert_eq!(
+        chunks, 2,
+        "the original chunk survives batched appends without rewriting"
+    );
     let window = store.window().unwrap();
     assert!(
         matches!(&window.items[0].content, ItemContent::Tool { input, output, .. } if input == "args" && output == "αβββ")
@@ -5001,4 +5004,195 @@ fn recovered_history_cannot_replace_known_tools_roles_or_different_outcomes() {
         })
         .unwrap();
     assert_eq!(store.window().unwrap().items[0].as_ref(), &original);
+}
+
+#[test]
+fn batched_output_deltas_coalesce_chunks_and_preserve_offset_errors() {
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store
+        .apply(Event::Item(Item {
+            id: "cmd".into(),
+            role: Role::Assistant,
+            started_at: None,
+            at: None,
+            content: ItemContent::Command {
+                command: "cargo test".into(),
+                label: "Run tests".into(),
+                working_directory: "/project".into(),
+                action: crate::chat::CommandAction::Run,
+                status: crate::chat::ToolStatus::Running,
+                exit_code: None,
+                duration_ms: None,
+                output: "start\n".into(),
+            },
+        }))
+        .unwrap();
+    store
+        .db
+        .execute_batch(
+            "CREATE TEMP TABLE out_writes (
+                 bytes INTEGER NOT NULL, inserted INTEGER NOT NULL, replaced INTEGER NOT NULL
+             );
+             INSERT INTO out_writes VALUES (0, 0, 0);
+             CREATE TEMP TRIGGER out_insert AFTER INSERT ON chunks BEGIN
+                 UPDATE out_writes SET bytes=bytes+length(new.data), inserted=inserted+1;
+             END;
+             CREATE TEMP TRIGGER out_delete AFTER DELETE ON chunks BEGIN
+                 UPDATE out_writes SET replaced=replaced+length(old.data);
+             END;
+             CREATE TEMP TRIGGER out_update AFTER UPDATE ON chunks BEGIN
+                 UPDATE out_writes SET replaced=replaced+length(old.data);
+             END;",
+        )
+        .unwrap();
+
+    let line = format!("{}\n", "x".repeat(99));
+    let mut offset = "start\n".len();
+    let mut expected = String::from("start\n");
+    let started = std::time::Instant::now();
+    for _ in 0..1_000 {
+        store
+            .apply(Event::OutputDelta {
+                id: "cmd".into(),
+                offset,
+                delta: line.clone(),
+            })
+            .unwrap();
+        offset += line.len();
+        expected.push_str(&line);
+    }
+    // A bad offset while a batch is still buffered must flush the valid prefix
+    // and synchronously reject the mismatch.
+    assert!(
+        store
+            .apply(Event::OutputDelta {
+                id: "cmd".into(),
+                offset: offset - 1,
+                delta: "bad".into(),
+            })
+            .is_err()
+    );
+    let elapsed = started.elapsed();
+
+    let (inserted_bytes, inserted, replaced): (usize, usize, usize) = store
+        .db
+        .query_row(
+            "SELECT bytes, inserted, replaced FROM out_writes",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let appended_bytes = expected.len() - "start\n".len();
+    assert_eq!(inserted_bytes, appended_bytes);
+    assert_eq!(replaced, 0);
+    assert!(
+        inserted <= appended_bytes.div_ceil(APPEND_BATCH_BYTES - line.len()),
+        "1,000 output deltas should batch into ~2 chunks, got {inserted}"
+    );
+    let source = store.copy_parent_source("cmd").unwrap().unwrap();
+    assert_eq!(source.bytes as usize, expected.len());
+    assert_eq!(
+        store.field("cmd", 0, 0, expected.len()).unwrap(),
+        expected.as_bytes()
+    );
+    eprintln!(
+        "batched 1,000 OutputDelta (100 KiB): {inserted} chunk inserts in {:?}",
+        elapsed
+    );
+
+    // Non-tool items still reject OutputDelta synchronously.
+    store
+        .apply(Event::Item(history_item("prose", "hello")))
+        .unwrap();
+    assert!(
+        store
+            .apply(Event::OutputDelta {
+                id: "prose".into(),
+                offset: 5,
+                delta: "!".into(),
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn window_reusing_skips_redundant_decodes_and_preserves_multipart_changes() {
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    let long_prose = "word ".repeat(PART_BYTES / 5 + 200);
+    store
+        .apply(Event::Item(history_item("multi", &long_prose)))
+        .unwrap();
+    store
+        .apply(Event::Item(Item {
+            id: "diff".into(),
+            role: Role::Assistant,
+            started_at: None,
+            at: None,
+            content: ItemContent::Changes {
+                changes: vec![crate::chat::FileChange {
+                    path: "src/lib.rs".into(),
+                    kind: crate::chat::ChangeKind::Updated,
+                    diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                    lines: crate::chat::LineOrigin::default(),
+                    patch_too_large: false,
+                }],
+                status: crate::chat::ToolStatus::Succeeded,
+            },
+        }))
+        .unwrap();
+    for index in 0..118 {
+        store
+            .apply(Event::Item(history_item(
+                &format!("msg-{index:03}"),
+                &format!("message body {index} with realistic text payload"),
+            )))
+            .unwrap();
+    }
+    store
+        .apply(Event::Item(history_item("stream", "begin")))
+        .unwrap();
+
+    let mut presented = Vec::new();
+    let initial = store.window_reusing(&mut presented).unwrap();
+    presented = initial.items;
+    let baseline: Vec<_> = presented[..presented.len() - 1]
+        .iter()
+        .map(std::sync::Arc::clone)
+        .collect();
+
+    let started = std::time::Instant::now();
+    for step in 0..100 {
+        store
+            .apply(Event::TextDelta {
+                id: "stream".into(),
+                role: Role::Assistant,
+                thinking: false,
+                delta: format!(" token-{step}"),
+            })
+            .unwrap();
+        let next = store.window_reusing(&mut presented).unwrap();
+        assert_eq!(next.changes.len(), 1);
+        assert_eq!(next.items.len(), baseline.len() + 1);
+        for (old, kept) in baseline.iter().zip(&next.items[..baseline.len()]) {
+            assert!(
+                std::sync::Arc::ptr_eq(old, kept),
+                "unchanged item {} must reuse its resident Arc",
+                old.id
+            );
+        }
+        presented = next.items;
+    }
+    let elapsed = started.elapsed();
+    let reused_projection = store.copy_projection.clone();
+    let cold = store.window().unwrap();
+    assert_eq!(presented.len(), cold.items.len());
+    for (reused, fresh) in presented.iter().zip(&cold.items) {
+        assert_eq!(reused.as_ref(), fresh.as_ref());
+    }
+    assert_eq!(reused_projection, store.copy_projection);
+    eprintln!(
+        "window_reusing 100 streaming presentations on {} items: {:?}",
+        presented.len(),
+        elapsed
+    );
 }

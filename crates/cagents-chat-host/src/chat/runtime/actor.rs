@@ -3711,6 +3711,15 @@ impl Actor {
             _ => false,
         };
         match &event {
+            Event::Models { models, .. } if !models.is_empty() => {
+                self.catalog_bytes.models = None;
+            }
+            Event::Commands(_) => self.catalog_bytes.commands = None,
+            Event::Skills(_) => self.catalog_bytes.skills = None,
+            Event::Reset { .. } => self.catalog_bytes = CatalogBytes::default(),
+            _ => {}
+        }
+        match &event {
             Event::TurnStarted => {
                 state.scheduled_turn = std::mem::take(&mut self.pending_scheduled_turn);
             }
@@ -3746,9 +3755,9 @@ impl Actor {
     }
 
     pub(super) fn account_projection(&mut self, state: &mut Snapshot) -> bool {
-        self.retained = presentation_bytes(state);
+        self.retained = presentation_bytes_cached(state, &mut self.catalog_bytes);
         if self.retained > STATE_LIMIT && trim_presentation(state, self.retained - TRIMMED_STATE) {
-            let trimmed = presentation_bytes(state);
+            let trimmed = presentation_bytes_cached(state, &mut self.catalog_bytes);
             tracing::warn!(
                 bytes = self.retained,
                 trimmed,
@@ -4065,7 +4074,60 @@ fn repeats_identity(state: &Snapshot, event: &Event) -> bool {
         if state.session_id.as_deref() == Some(id.as_str()))
 }
 
+/// Cached JSON byte lengths for the large, rarely-changing catalog arrays on
+/// [`Snapshot`]. Invalidated whenever [`Event::Models`], [`Event::Commands`],
+/// [`Event::Skills`], or [`Event::Reset`] is projected.
+#[derive(Default)]
+pub(super) struct CatalogBytes {
+    pub(super) models: Option<usize>,
+    pub(super) commands: Option<usize>,
+    pub(super) skills: Option<usize>,
+}
+
+fn json_bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
 /// How much a chat keeps in memory besides its transcript, which is on disk.
+///
+/// Exact equivalent of [`presentation_bytes`] that reuses cached JSON lengths
+/// for `models`, `commands`, and `skills` (each replaced by `[]`, 2 bytes,
+/// while measuring the rest of the snapshot).
+fn presentation_bytes_cached(state: &mut Snapshot, cache: &mut CatalogBytes) -> usize {
+    const EMPTY_ARRAY_BYTES: usize = 2;
+    let items = std::mem::take(&mut state.items);
+    let child_items: Vec<_> = state
+        .subagents
+        .iter_mut()
+        .map(|agent| std::mem::take(&mut agent.items))
+        .collect();
+    // Owned edit summaries have their own item/byte budgets; they do not
+    // count toward the provider's request/model identity budget.
+    let file_changes = std::mem::take(&mut state.file_changes);
+    let models = std::mem::take(&mut state.models);
+    let commands = std::mem::take(&mut state.commands);
+    let skills = std::mem::take(&mut state.skills);
+    let models_bytes = *cache.models.get_or_insert_with(|| json_bytes(&models));
+    let commands_bytes = *cache.commands.get_or_insert_with(|| json_bytes(&commands));
+    let skills_bytes = *cache.skills.get_or_insert_with(|| json_bytes(&skills));
+    let base = json_bytes(&*state);
+    state.skills = skills;
+    state.commands = commands;
+    state.models = models;
+    state.file_changes = file_changes;
+    state.items = items;
+    for (agent, items) in state.subagents.iter_mut().zip(child_items) {
+        agent.items = items;
+    }
+    base.saturating_add(models_bytes.saturating_sub(EMPTY_ARRAY_BYTES))
+        .saturating_add(commands_bytes.saturating_sub(EMPTY_ARRAY_BYTES))
+        .saturating_add(skills_bytes.saturating_sub(EMPTY_ARRAY_BYTES))
+}
+
+/// How much a chat keeps in memory besides its transcript, which is on disk.
+#[cfg(test)]
 fn presentation_bytes(state: &mut Snapshot) -> usize {
     let items = std::mem::take(&mut state.items);
     let child_items: Vec<_> = state
@@ -4279,5 +4341,83 @@ mod trim_tests {
                 detail: "Later".into(),
             },
         ]));
+    }
+
+    #[test]
+    fn catalog_bytes_cache_matches_full_presentation_bytes_across_updates() {
+        let mut state = Snapshot::default();
+        let mut cache = CatalogBytes::default();
+        assert_eq!(
+            presentation_bytes_cached(&mut state, &mut cache),
+            presentation_bytes(&mut state)
+        );
+
+        state.models = (0..24)
+            .map(|index| crate::chat::Model {
+                id: format!("model-{index}"),
+                label: format!("Model {index} with detailed description"),
+                reasoning: vec!["low".into(), "medium".into(), "high".into()],
+            })
+            .collect();
+        state.commands = (0..60)
+            .map(|index| crate::chat::SlashCommand {
+                name: format!("cmd-{index}"),
+                description: format!("Slash command {index} description text for benchmarking"),
+            })
+            .collect();
+        state.skills = (0..80)
+            .map(|index| crate::chat::Skill {
+                name: format!("skill-{index}"),
+                description: format!(
+                    "Detailed skill {index} description explaining triggers and usage"
+                ),
+                invocation: format!("/skill-{index}"),
+            })
+            .collect();
+        cache = CatalogBytes::default();
+        assert_eq!(
+            presentation_bytes_cached(&mut state, &mut cache),
+            presentation_bytes(&mut state)
+        );
+
+        let full_started = std::time::Instant::now();
+        let mut full_sum = 0usize;
+        for step in 0..200 {
+            state.detail = format!("Working step {step}");
+            full_sum = full_sum.wrapping_add(presentation_bytes(&mut state));
+        }
+        let full_elapsed = full_started.elapsed();
+
+        let cached_started = std::time::Instant::now();
+        let mut cached_sum = 0usize;
+        for step in 0..200 {
+            state.detail = format!("Working step {step}");
+            cached_sum = cached_sum.wrapping_add(presentation_bytes_cached(&mut state, &mut cache));
+        }
+        let cached_elapsed = cached_started.elapsed();
+        assert_eq!(cached_sum, full_sum);
+        eprintln!(
+            "presentation_bytes x200 (24 models, 60 commands, 80 skills): full={full_elapsed:?} cached={cached_elapsed:?}"
+        );
+
+        // Mutating each catalog and invalidating its slot stays bit-exact.
+        state.models.truncate(3);
+        cache.models = None;
+        assert_eq!(
+            presentation_bytes_cached(&mut state, &mut cache),
+            presentation_bytes(&mut state)
+        );
+        state.commands.clear();
+        cache.commands = None;
+        assert_eq!(
+            presentation_bytes_cached(&mut state, &mut cache),
+            presentation_bytes(&mut state)
+        );
+        state.skills.truncate(5);
+        cache.skills = None;
+        assert_eq!(
+            presentation_bytes_cached(&mut state, &mut cache),
+            presentation_bytes(&mut state)
+        );
     }
 }

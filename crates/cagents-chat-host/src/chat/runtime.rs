@@ -1489,6 +1489,10 @@ struct Actor {
     indices: BTreeMap<String, usize>,
     retired: Retired,
     retained: usize,
+    /// Cached JSON byte lengths of the large, rarely-changing catalog arrays
+    /// (`models`, `commands`, `skills`) so `account_projection` does not
+    /// re-serialize them on every turn, usage, status, or subagent event.
+    catalog_bytes: actor::CatalogBytes,
     /// Only the active error published by the most recent history failure.
     /// Recovery must not erase an unrelated provider/cache error.
     history_error: Option<String>,
