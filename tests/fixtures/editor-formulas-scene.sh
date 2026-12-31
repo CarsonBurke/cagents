@@ -141,6 +141,8 @@ for _ in $(seq 30); do
     "$ne" drive observe 2>/dev/null | grep -q 'long.md' && break
     sleep 1
 done
+# A pane opens behind the one being read.
+click 'long\.md'
 sleep 6
 log 'opening the long preview'
 click 'Preview file'
