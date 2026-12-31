@@ -5392,12 +5392,13 @@ pub(super) fn with_end_controls(
         return content;
     }
     let width = end_controls_width(controls.len(), covers) + END_CONTROLS_LEAD;
-    let ground = end_controls_ground(controls, grid, selected, width, true);
+    let pointed = row_interaction::RowPointed::default();
+    let ground = end_controls_ground(controls, grid, selected, width, true, pointed.clone());
     let controls = widget::container(ground)
         .align_right(Length::Fill)
         .height(grid.height())
         .into();
-    RowInteraction::actions(content, controls, 0.0)
+    RowInteraction::actions_on_ground(content, controls, pointed)
 }
 
 /// [`with_end_controls`] for a row whose end has to stay in sight, such as one
@@ -5414,7 +5415,8 @@ pub(super) fn with_controls_before_end(
         return content;
     }
     let width = controls.len() as f32 * ICON_CONTROL_SIZE + END_CONTROLS_LEAD;
-    let ground = end_controls_ground(controls, grid, selected, width, false);
+    let pointed = row_interaction::RowPointed::default();
+    let ground = end_controls_ground(controls, grid, selected, width, false, pointed.clone());
     let room = crate::ui_controls::decorative(RowGrid::status_slot(Some(room)));
     let controls = widget::container(
         widget::row::with_children(vec![ground, room]).align_y(Alignment::Center),
@@ -5423,7 +5425,7 @@ pub(super) fn with_controls_before_end(
     .align_right(Length::Fill)
     .height(grid.height())
     .into();
-    RowInteraction::actions(content, controls, 0.0)
+    RowInteraction::actions_on_ground(content, controls, pointed)
 }
 
 /// `controls` at the end of `width` of a hovered row's fill, which rounds as
@@ -5434,6 +5436,7 @@ fn end_controls_ground(
     selected: bool,
     width: f32,
     ends_row: bool,
+    pointed: row_interaction::RowPointed,
 ) -> Element<'static, SidebarAction> {
     widget::container(widget::row::with_children(controls))
         .align_right(width)
@@ -5444,6 +5447,7 @@ fn end_controls_ground(
             width,
             END_CONTROLS_LEAD,
             ends_row,
+            pointed,
         ))
         .into()
 }
@@ -5461,20 +5465,21 @@ pub(super) fn end_controls_width(count: usize, covers: f32) -> f32 {
         .ceil()
 }
 
-/// The opaque fill of a hovered row's trailing end: the row's hovered fill
-/// laid over the sidebar's ground, rounded on the right as the row is where it
-/// `ends_row`. Its first `lead` pixels of `width` fade in over the title
-/// beneath, so the title gives way to the control rather than being cut at its
-/// edge.
+/// The opaque fill of a row's trailing end under its controls: the row's own
+/// fill, as the pointer has it, laid over the sidebar's ground, rounded on the
+/// right as the row is where it `ends_row`. Its first `lead` pixels of `width`
+/// fade in over the title beneath, so the title gives way to the control
+/// rather than being cut at its edge.
 fn hovered_row_end(
     selected: bool,
     width: f32,
     lead: f32,
     ends_row: bool,
+    pointed: row_interaction::RowPointed,
 ) -> theme::Container<'static> {
     theme::Container::custom(move |theme| {
         let ground: cosmic::iced::Color = theme.cosmic().primary(false).base.into();
-        let fill = opaque_row_fill(theme, ground, design::Pointer::Over, selected);
+        let fill = opaque_row_fill(theme, ground, pointed.pointer(), selected);
         let radius = if ends_row {
             theme.cosmic().corner_radii.radius_s
         } else {

@@ -27231,6 +27231,89 @@ fn a_bots_pin_stands_before_what_its_row_says() {
     }
 }
 
+/// The keyboard brings the pin up on a row that isn't highlighted, where its
+/// ground must not show as a block in the middle of the row.
+#[test]
+fn what_a_bots_pin_stands_on_can_not_be_told_from_its_row() {
+    use cosmic::iced::{
+        Color, Event, Point,
+        advanced::{
+            Shell, clipboard,
+            renderer::{Headless as _, Style},
+            widget::operation,
+        },
+        mouse,
+    };
+    let bot = SidebarBot {
+        name: "Bot".into(),
+        ..paused_bot()
+    };
+    let size = Size::new(260.0, WORKTREE_ROW_HEIGHT);
+    let viewport = Rectangle::with_size(size);
+    for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+        for selected in [false, true] {
+            for by_pointer in [false, true] {
+                let bot = SidebarBot {
+                    selected,
+                    ..bot.clone()
+                };
+                let mut element = bots::bot_row(&bot, "", false, true, false);
+                let mut renderer = headless_renderer();
+                let mut tree = Tree::new(&element);
+                let row = element.as_widget_mut();
+                let node = row.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+                let at = Point::new(8.0, size.height / 2.0);
+                let cursor = if by_pointer {
+                    row.update(
+                        &mut tree,
+                        &Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                        Layout::new(&node),
+                        mouse::Cursor::Available(at),
+                        &renderer,
+                        &mut clipboard::Null,
+                        &mut Shell::new(&mut Vec::new()),
+                        &viewport,
+                    );
+                    mouse::Cursor::Available(at)
+                } else {
+                    let mut focus = operation::focusable::focus::<()>(bots::pin_focus_id(bot.id));
+                    row.operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+                    mouse::Cursor::Unavailable
+                };
+                let mut found = TextsAndControls::default();
+                row.operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+                let pin = bots::pin_focus_id(bot.id);
+                let pin = found.controls.iter().find(|(id, _)| *id == pin).unwrap().1;
+                row.draw(
+                    &tree,
+                    &mut renderer,
+                    &theme,
+                    &Style::default(),
+                    Layout::new(&node),
+                    cursor,
+                    &viewport,
+                );
+                let ground: Color = theme.cosmic().primary(false).base.into();
+                let image = renderer.screenshot(
+                    Size::new(size.width as u32, size.height as u32),
+                    1.0,
+                    ground,
+                );
+                let pixel = |x: f32| {
+                    let at = (size.height as usize / 2 * size.width as usize + x as usize) * 4;
+                    [image[at], image[at + 1], image[at + 2]]
+                };
+                // Clear of the ring around the pin, and of the ground.
+                let (under, beside) = (pixel(pin.x - 4.0), pixel(pin.x - 40.0));
+                let case = format!("selected {selected}, by pointer {by_pointer}");
+                for (under, beside) in under.into_iter().zip(beside) {
+                    assert!(under.abs_diff(beside) <= 1, "{case}: {under} {beside}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_bots_pin_pins_it_and_a_pinned_one_is_unpinned() {
     for (pinned, name) in [(false, "Pin Weekly digest"), (true, "Unpin Weekly digest")] {
