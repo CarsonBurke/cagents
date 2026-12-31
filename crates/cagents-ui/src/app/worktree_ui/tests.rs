@@ -4013,7 +4013,8 @@ fn a_channel_scrolled_to_its_start_returns_without_a_slide() {
     let (mut app, a, b, _) = offscreen_channel_focus_fixture();
     let cut = app.workspace.order().nth(1).unwrap();
     drop(app.update(Message::FocusCard(cut)));
-    app.workspace.tick(Duration::from_secs(1));
+    let slid = app.workspace.tick(Duration::from_secs(1));
+    drop(app.apply_viewport(slid, true, DurableChange::None));
     assert!(!app.workspace.is_animating());
     // The strip reports that it arrived. Until then, its start would pass for
     // a late report of where the slide began.
