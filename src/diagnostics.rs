@@ -738,11 +738,20 @@ impl Recorder {
         self.append_locked(event, dir_changed, had_gap)
     }
     /// Whether `event` must call `sync_data` on a steady-state append where no
-    /// directory entry changed and no gap record was prepended. Only routine
-    /// startup lifecycle markers omit it; failure, panic, persistence, flush,
-    /// gap and exit records always sync data before returning.
+    /// directory entry changed and no gap record was prepended. Routine startup
+    /// markers and non-fatal daemon trace warnings omit `sync_data`; errors,
+    /// failures, panics, lock stalls, persistence, flush, gap and exit records
+    /// always sync data before returning.
     fn sync_on_steady_append(event: &Event) -> bool {
-        !matches!(event, Event::Startup | Event::Ready)
+        !matches!(
+            event,
+            Event::Startup
+                | Event::Ready
+                | Event::DaemonTrace {
+                    level: TraceLevel::Warn,
+                    ..
+                }
+        )
     }
     fn append_locked(
         &mut self,
@@ -2450,21 +2459,45 @@ mod tests {
         recorder.append(Event::Startup).unwrap();
         assert_eq!((recorder.data_syncs, recorder.dir_syncs), (1, 1));
 
-        // Steady-state Startup/Ready skip both fsyncs, yet are written
-        // synchronously and parse cleanly in read_product.
+        // Steady-state Startup/Ready and non-fatal DaemonTrace warnings skip
+        // both fsyncs, yet are written synchronously and parse cleanly in
+        // read_product.
         recorder.append(Event::Ready).unwrap();
         assert_eq!((recorder.data_syncs, recorder.dir_syncs), (1, 1));
         recorder.append(Event::Startup).unwrap();
         assert_eq!((recorder.data_syncs, recorder.dir_syncs), (1, 1));
+        let trace_at = SourceText::try_from("host/work.rs:10:1".to_owned()).unwrap();
+        for _ in 0..20 {
+            recorder
+                .append(Event::DaemonTrace {
+                    level: TraceLevel::Warn,
+                    at: trace_at.clone(),
+                    name: None,
+                })
+                .unwrap();
+        }
+        assert_eq!((recorder.data_syncs, recorder.dir_syncs), (1, 1));
         let records = read_product(&recorder.dir, Product::Daemon).unwrap();
-        assert_eq!(records.len(), 3);
+        assert_eq!(records.len(), 23);
         assert_eq!(records[0].event, Event::Startup);
         assert_eq!(records[1].event, Event::Ready);
         assert_eq!(records[2].event, Event::Startup);
+        assert!(matches!(
+            records[22].event,
+            Event::DaemonTrace {
+                level: TraceLevel::Warn,
+                ..
+            }
+        ));
 
-        // Durable lifecycle/failure events always sync data, without dir sync.
+        // Durable lifecycle/failure/error events always sync data, without dir sync.
         let mut expected_data = 1;
         for event in [
+            Event::DaemonTrace {
+                level: TraceLevel::Error,
+                at: trace_at,
+                name: None,
+            },
             Event::PersistenceStarted,
             Event::PersistenceFailed {
                 category: Failure::Io,
