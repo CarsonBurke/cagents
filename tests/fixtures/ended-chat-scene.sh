@@ -54,7 +54,8 @@
 #   paused-end-down after scrolling down to its end again
 #
 # With `antigravity` a long Antigravity chat is ended the first way, in a
-# session started with --acp, and nothing is sent. Shots:
+# session started with --acp, and nothing is sent. Each window is opened as an
+# update opens it, which takes up the agents that run and starts none. Shots:
 #
 #   agy          the chat, its agent gone, with nothing pressed
 #   agy-back     after scrolling back
@@ -261,7 +262,7 @@ fi
 
 provider=(claude --model haiku) prompt='Tidy the documentation'
 if [ "${1:-}" = antigravity ]; then
-    provider=(antigravity) prompt='Take the long way round'
+    provider=(agy) prompt='Take the long way round'
     echo 150 >"$fx/acp/agy/long-steps"
 fi
 reply 'The documentation is tidy. Two pages had old links, and both are fixed.'
@@ -304,14 +305,21 @@ fi
 leave() {
     # The window first: native-evidence takes one that is killed for a failure.
     evidence nested niri msg action close-window >/dev/null
-    timeout 60 bash -c 'until [ -f "$1" ]; do sleep 0.2; done' - "$CAGENTS_EVIDENCE_TASK/session/app-exited"
+    # That the first window exited is still noted once another is open.
+    if [ -n "${opened:-}" ]; then
+        timeout 60 tail --pid="$opened" -f /dev/null
+    else
+        timeout 60 bash -c 'until [ -f "$1" ]; do sleep 0.2; done' - "$CAGENTS_EVIDENCE_TASK/session/app-exited"
+    fi
     end_agent all
     sleep 1
 }
-# come_back: opens the window again, and the chat in it.
+# come_back [OPTION]: opens the window again with that option, and the chat in
+# it.
 come_back() {
-    nohup "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" relaunch \
+    nohup "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" relaunch "$@" \
         </dev/null >"$CAGENTS_EVIDENCE_TASK/logs/ended-relaunch-${SIDE:-side}.log" 2>&1 &
+    opened=$!
     evidence drive wait 'Tidy the docs' --timeout 90 >/dev/null
     sleep 8
     press 'Open channel Tidy the docs' || :
@@ -327,7 +335,15 @@ sleep 4
 leave
 if [ "${1:-}" = antigravity ]; then
     saved=$fx/home/.gemini/antigravity-cli/conversations
-    come_back
+    # read_again: opens the window and the chat again, with no agent to answer
+    # for what it said.
+    read_again() {
+        evidence cli daemon start >>"$said" 2>&1
+        come_back --restore-existing-only
+    }
+    loads() { grep -c '"method":"session/load"' "$fx/acp/agy/frames.log" || :; }
+    loaded=$(loads)
+    read_again
     sleep 40
     shot agy
     evidence drive scroll --at "${CHAT_AT:-900,450}" v --settle 3 -- -120 >/dev/null
@@ -336,7 +352,7 @@ if [ "${1:-}" = antigravity ]; then
     shot agy-start
     leave
     chmod 000 "$saved"
-    come_back
+    read_again
     sleep 40
     shot agy-unread
     chmod 700 "$saved"
@@ -346,9 +362,10 @@ if [ "${1:-}" = antigravity ]; then
     shot agy-retried
     leave
     mv "$saved" "$saved-deleted"
-    come_back
+    read_again
     sleep 40
     shot agy-gone
+    [ "$(loads)" = "$loaded" ] || { echo 'reading started the agent' >&2; exit 1; }
     exit
 fi
 if [ "${1:-}" = forgotten ]; then
