@@ -81,6 +81,9 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::ConfirmAbortOperation { key, .. }
         | A::StashesRead { key, .. }
         | A::Stash { key }
+        | A::ToggleStash { key, .. }
+        | A::StashFilesRead { key, .. }
+        | A::OpenStashFile { key, .. }
         | A::RestoreStash { key, .. }
         | A::RequestDropStash { key, .. }
         | A::ConfirmDropStash { key, .. }

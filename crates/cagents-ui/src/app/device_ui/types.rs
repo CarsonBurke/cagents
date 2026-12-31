@@ -165,6 +165,9 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::ConfirmAbortOperation { .. }
         | SidebarAction::StashesRead { .. }
         | SidebarAction::Stash { .. }
+        | SidebarAction::ToggleStash { .. }
+        | SidebarAction::StashFilesRead { .. }
+        | SidebarAction::OpenStashFile { .. }
         | SidebarAction::RestoreStash { .. }
         | SidebarAction::RequestDropStash { .. }
         | SidebarAction::ConfirmDropStash { .. }

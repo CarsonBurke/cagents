@@ -242,6 +242,12 @@ pub enum RepositoryRequest {
 pub struct Stash {
     /// Its commit. Its place in the list changes with every other stash.
     pub oid: Oid,
+    /// The commit it was made on (`S^1`), when reported by the backend.
+    #[serde(default)]
+    pub parent: Option<Oid>,
+    /// The root commit holding untracked files (`S^3`), when present.
+    #[serde(default)]
+    pub untracked: Option<Oid>,
     /// The branch it was made on.
     pub branch: Option<String>,
     /// What the person called it, or else the commit it was made on.
@@ -923,6 +929,8 @@ mod tests {
         let replies = replies.into_iter().chain([
             RepositoryReply::Stashes(vec![Stash {
                 oid: oid.clone(),
+                parent: None,
+                untracked: None,
                 branch: Some("main".into()),
                 message: "half done".into(),
                 unix_seconds: 1_790_000_000,

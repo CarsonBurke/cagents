@@ -2301,6 +2301,11 @@ impl SidebarState {
         self.stashes.get(key).map(Vec::as_slice)
     }
 
+    /// The expanded stash and its loaded files for `key`.
+    pub fn expanded_stash(&self, key: &ActiveWorktreeKey) -> Option<&StashFiles> {
+        self.expanded_stash.get(key)
+    }
+
     /// The Git command awaiting confirmation, which the application mounts
     /// with [`git_confirmation_dialog`].
     pub fn pending_git_confirmation(&self) -> Option<&GitConfirmation> {
@@ -3174,9 +3179,40 @@ impl SidebarState {
             }
             SidebarAction::StashesRead { key, stashes } => {
                 if let Some(stashes) = stashes {
+                    if let Some(expanded) = self.expanded_stash.get(key)
+                        && !stashes.iter().any(|stash| stash.oid == expanded.oid)
+                    {
+                        self.expanded_stash.remove(key);
+                    }
                     self.stashes.insert(key.clone(), stashes.clone());
                 }
             }
+            SidebarAction::ToggleStash { key, stash } => {
+                if self
+                    .expanded_stash
+                    .get(key)
+                    .is_some_and(|open| open.oid == stash.oid)
+                {
+                    self.expanded_stash.remove(key);
+                } else {
+                    self.expanded_stash.insert(
+                        key.clone(),
+                        StashFiles {
+                            oid: stash.oid.clone(),
+                            result: None,
+                        },
+                    );
+                }
+            }
+            SidebarAction::StashFilesRead { key, oid, result } => {
+                if let Some(open) = self.expanded_stash.get_mut(key)
+                    && open.oid == *oid
+                    && open.result.is_none()
+                {
+                    open.result = Some(result.clone());
+                }
+            }
+            SidebarAction::OpenStashFile { .. } => {}
             // Its new row shows where the changes went.
             SidebarAction::Stash { .. } => {
                 self.worktree_view
