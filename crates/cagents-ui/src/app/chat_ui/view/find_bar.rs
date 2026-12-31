@@ -324,6 +324,11 @@ impl Runtime {
                 "Only the loaded part is searched until this chat connects.".to_owned(),
                 None,
             ),
+            Missing::Gone => (
+                "Only the loaded part is searched. Earlier messages are no longer saved."
+                    .to_owned(),
+                None,
+            ),
             Missing::Failed => (
                 "Only the loaded part is searched.".to_owned(),
                 again.clone(),

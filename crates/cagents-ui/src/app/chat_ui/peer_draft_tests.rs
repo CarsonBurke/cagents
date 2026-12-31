@@ -3571,15 +3571,17 @@ fn a_reader_far_back_stays_there_as_their_chat_is_resumed_elsewhere() {
     use super::tests::{chat_runtime, chat_runtime_mut, presentation_text, publish};
     use crate::workspace_widget::WorkspaceViewportEvent;
     let name = |index: u64| format!("msg_{index}:0");
-    let show = |snapshot: &mut Snapshot, range: std::ops::Range<u64>, has_later: bool| {
+    // The conversation has `newest` messages by then.
+    let show = |snapshot: &mut Snapshot, range: std::ops::Range<u64>, newest: u64| {
         snapshot.has_earlier = range.start > 0;
-        snapshot.has_later = has_later;
+        snapshot.has_later = range.end < newest;
         snapshot.history.before = range.start;
+        snapshot.history.after = newest.saturating_sub(range.end);
         snapshot.items = range
             .map(|index| presentation_text(&name(index), &format!("What {index} says")))
             .collect();
     };
-    for reads_back in [true, false] {
+    for (reads_back, newer) in [(true, 20), (true, 0), (false, 20)] {
         let mut peer = peer();
         let size = |app: &mut Cagents| {
             drop(app.update(Message::Viewport {
@@ -3591,7 +3593,7 @@ fn a_reader_far_back_stays_there_as_their_chat_is_resumed_elsewhere() {
         let (paused, handle) = taking_back(&mut peer, &[]);
         let target = chat_runtime(&peer.app, peer.card).target;
         publish(&mut peer.app, target, &handle, |snapshot| {
-            show(snapshot, 200..328, true);
+            show(snapshot, 200..328, 500);
             snapshot.exited = true;
         });
         assert!(chat_runtime(&peer.app, peer.card).has_a_look());
@@ -3602,7 +3604,7 @@ fn a_reader_far_back_stays_there_as_their_chat_is_resumed_elsewhere() {
 
         let resumed = goes_on(&mut peer, &paused);
         let mut newest = named(&resumed);
-        show(&mut newest, 500..520, false);
+        show(&mut newest, 480..500 + newer, 500 + newer);
         let handle = Arc::new(ClientHandle::fixture(resumed.clone(), newest));
         connect(&mut peer, &handle);
         size(&mut peer.app);
@@ -3614,19 +3616,21 @@ fn a_reader_far_back_stays_there_as_their_chat_is_resumed_elsewhere() {
         };
         assert_eq!(runtime.kept_place.is_some(), reads_back);
         assert_eq!(shows(runtime, 205), reads_back);
-        assert_eq!(shows(runtime, 519), !reads_back);
+        assert_eq!(shows(runtime, 499 + newer), !reads_back);
         if !reads_back {
             continue;
         }
 
         let target = runtime.target;
         publish(&mut peer.app, target, &handle, |snapshot| {
-            show(snapshot, 190..318, true);
+            show(snapshot, 190..318, 500 + newer);
         });
         let runtime = chat_runtime_mut(&mut peer.app, peer.card);
         assert!(runtime.kept_place.is_none());
         assert!(shows(runtime, 190) && shows(runtime, 317));
         let reading = runtime.scroll_memory.reading(None).unwrap();
         assert_eq!(reading.rows().next().unwrap().0, name(205));
+        // The answer that resumed it is new to them.
+        assert_eq!(runtime.unseen_activity, newer > 0);
     }
 }

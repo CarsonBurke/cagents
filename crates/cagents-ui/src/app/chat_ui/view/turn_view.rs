@@ -1566,10 +1566,16 @@ impl Runtime {
             note = ANTIGRAVITY_ORIGINAL_HOME_NOTE.into();
             None
         };
+        // Nothing can be done about it, and nothing waits for the person.
+        let gone = note == chat::failure::HISTORY_NOT_SAVED;
         let said = move |line: Cow<'_, str>| {
             design::caption(line.into_owned())
                 .live(if dismiss { Live::Polite } else { Live::Off })
-                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .class(cosmic::theme::Text::Custom(if gone {
+                    design::muted_text
+                } else {
+                    design::warning_text
+                }))
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
                 .into()
@@ -1578,7 +1584,10 @@ impl Runtime {
         said_lines.extend(lines.map(|line| said(line.into())));
         let notice = widget::row::with_children(
             [
-                crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
+                crate::ui_controls::passive_icon(
+                    if gone { Icon::Info } else { Icon::Warning },
+                    design::COMPACT_ICON_SIZE,
+                ),
                 widget::column::with_children(said_lines)
                     .spacing(step::GAP_XS)
                     .width(Length::Fill)

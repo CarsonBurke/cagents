@@ -2035,7 +2035,7 @@ impl Runtime {
                 let observed = self.observed_scroll.clone();
                 // Read as it is drawn: scrolling builds no row anew.
                 // Nor is anything on its way where nothing kept it.
-                let comes = !matches!(notice, Some(HistoryNotice::NotKept));
+                let comes = !matches!(notice, Some(HistoryNotice::NotKept { .. }));
                 let outlined = move || {
                     let observed = observed.borrow();
                     comes && !observed.get(&None).is_some_and(|scroll| scroll.at_newest())

@@ -52142,6 +52142,7 @@ fn messages_an_ended_chat_did_not_keep_leave_no_failure_on_it() {
     for refusal in [
         chat::failure::HISTORY_NOT_KEPT,
         chat::failure::HISTORY_NOT_KEPT_PAUSED,
+        chat::failure::HISTORY_NOT_SAVED,
     ] {
         // Scrolling through the space that stands for them.
         for index in [200, 230] {
