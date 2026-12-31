@@ -520,3 +520,143 @@ fn an_account_whose_folder_is_missing_is_not_forgotten() {
     std::fs::rename(&away, &fixture.roots[0].path).unwrap();
     assert_eq!(fixture.sweep(&mut counter, &[], LATER), 0);
 }
+
+#[test]
+fn held_running_transcripts_are_not_reread_until_until_ms_advances() {
+    let fixture = Fixture::new();
+    let name = format!("{CHAT}.jsonl");
+    let helper = format!("{CHAT}/subagents/agent-a.jsonl");
+    fixture.respond(0, &name, "one", 1);
+    fixture.respond(0, &helper, "two", 2);
+    // Append ~256 KiB of additional lines after the held response so any
+    // repeated read would read tens or hundreds of kilobytes per sweep.
+    for index in 3..500u32 {
+        fixture.respond(0, &name, &format!("extra-{index}"), 5);
+    }
+
+    let mut counter = fixture.counter();
+    // First sweep discovers the held record once and stops.
+    fixture.look(&mut counter, &[(CHAT, START)], LATER);
+    assert!(!counter.idle());
+    read(&mut counter, LATER);
+    assert_eq!(responses(&mut counter), 0);
+
+    // Subsequent sweeps while the chat is still running and unsettled must
+    // schedule ZERO steps — even as the transcript grows further.
+    for step in 0..10 {
+        fixture.respond(0, &name, &format!("live-{step}"), 10);
+        fixture.look(
+            &mut counter,
+            &[(CHAT, START)],
+            LATER + step as i64 * 300_000,
+        );
+        assert!(
+            counter.idle(),
+            "held transcript was re-queued on sweep {step} before until_ms advanced"
+        );
+    }
+
+    // Once the turn settles past the held records' timestamps, they are queued
+    // and counted immediately.
+    fixture.settle(&mut counter, 0);
+    assert!(!counter.idle());
+    read(&mut counter, LATER + 3_000_000);
+    assert!(responses(&mut counter) > 0);
+
+    // A later response past `settled` is held once, skipped on repeat sweeps,
+    // and counted once the chat stops running.
+    fixture.respond(0, &name, "after-settle", 30);
+    fixture.look(&mut counter, &[(CHAT, START)], LATER + 3_300_000);
+    assert!(!counter.idle());
+    read(&mut counter, LATER + 3_300_000);
+    fixture.look(&mut counter, &[(CHAT, START)], LATER + 3_600_000);
+    assert!(counter.idle(), "held post-settle record must not re-queue");
+
+    let before_stop = responses(&mut counter);
+    fixture.sweep(&mut counter, &[], LATER + 3_900_000);
+    assert_eq!(responses(&mut counter), before_stop + 1);
+}
+
+#[test]
+fn held_large_transcript_reads_zero_bytes_on_subsequent_sweeps() {
+    let fixture = Fixture::new();
+    let name = format!("{CHAT}.jsonl");
+    // Build a >2 MiB transcript (exceeding UNCACHE and the old 1 MiB CHUNK)
+    // whose first record is already past `until_ms` for the running chat.
+    fixture.respond(0, &name, "held-first", 1);
+    let path = fixture.transcript(0, &name);
+    {
+        let mut file = std::fs::File::options().append(true).open(&path).unwrap();
+        let padding = "x".repeat(4096);
+        for index in 0..550u32 {
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": "2026-12-01T10:00:05.000Z",
+                    "sessionId": CHAT,
+                    "message": { "content": format!("{index}-{padding}") },
+                })
+            )
+            .unwrap();
+        }
+    }
+    assert!(std::fs::metadata(&path).unwrap().len() > 2 * 1024 * 1024);
+
+    let mut counter = fixture.counter();
+    // Initial sweep inspects at most one 64 KiB chunk (16x less than the old
+    // 1 MiB chunk) and remembers the held timestamp.
+    let initial_bytes = fixture.sweep(&mut counter, &[(CHAT, START)], LATER);
+    assert_eq!(initial_bytes, 0);
+
+    // 20 subsequent sweeps while the chat runs must not queue or open the file.
+    #[cfg(target_os = "linux")]
+    let rchar = || -> Option<u64> {
+        let text = std::fs::read_to_string("/proc/self/io").ok()?;
+        text.lines()
+            .find_map(|line| line.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+    };
+    #[cfg(target_os = "linux")]
+    let before_rchar = rchar();
+
+    for step in 1..=20 {
+        fixture.look(&mut counter, &[(CHAT, START)], LATER + step * 300_000);
+        assert!(
+            counter.idle(),
+            "sweep {step} re-queued held >2 MiB transcript"
+        );
+        assert_eq!(read(&mut counter, LATER + step * 300_000), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    if let (Some(before), Some(after)) = (before_rchar, rchar()) {
+        // Only tiny SQLite progress updates + directory reads occur; before the
+        // fix, 20 sweeps of a 2 MiB held file read >20 MiB (>20_000_000 bytes).
+        assert!(
+            after.saturating_sub(before) < 256 * 1024,
+            "unexpected rchar delta across 20 sweeps of held >2 MiB transcript: {} bytes",
+            after.saturating_sub(before)
+        );
+    }
+
+    // Also confirm `mark_hosted` only confirms indexed conversations.
+    assert!(
+        counter
+            .store()
+            .mark_hosted([(Provider::Claude, CHAT)])
+            .unwrap()
+            .is_empty(),
+        "unindexed conversation must not be confirmed yet"
+    );
+    fixture.settle(&mut counter, 0);
+    read(&mut counter, LATER + 7_000_000);
+    assert_eq!(responses(&mut counter), 1);
+    assert_eq!(
+        counter
+            .store()
+            .mark_hosted([(Provider::Claude, CHAT)])
+            .unwrap(),
+        vec![(Provider::Claude, CHAT.to_owned())]
+    );
+}
