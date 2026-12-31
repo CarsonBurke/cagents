@@ -1106,6 +1106,21 @@ impl Cagents {
         }))
     }
 
+    /// Checks an account whose settings just changed. A check under way may
+    /// have read the old ones, and one made a moment ago did, so where either
+    /// holds this one back it follows as soon as it may.
+    fn check_changed_account(&mut self, id: &AccountId, now: Millis) -> Task<Message> {
+        if let Some(check) = self.probe_account(id, Trigger::Manual, now) {
+            return check;
+        }
+        if let Some(state) = self.account_ui.account_mut(id)
+            && !state.schedule().manual_ready(now)
+        {
+            state.queued = Some(Trigger::Manual);
+        }
+        Task::none()
+    }
+
     pub(super) fn probe_account(
         &mut self,
         id: &AccountId,
@@ -1974,7 +1989,7 @@ impl Cagents {
             }
             Action::ManualReady => {
                 self.account_ui.now_ms = now_ms();
-                Task::none()
+                self.drain_queued_probes(QueuedProbes::Forced(None))
             }
             Action::SaveLive => {
                 self.account_ui.saving_live = false;
@@ -3000,6 +3015,13 @@ impl Cagents {
                 None => Task::none(),
             },
             Action::OwnSettingsChanged { id, own, result } => {
+                // Its own settings may have sent its work elsewhere, which the
+                // row says until the account is checked again.
+                let check = if matches!(&result, Ok(Some(settings)) if !own && !settings.own) {
+                    self.check_changed_account(&id, now_ms())
+                } else {
+                    Task::none()
+                };
                 let table = &mut self.account_ui.table;
                 match result {
                     // The menu was closed meanwhile.
@@ -3016,10 +3038,10 @@ impl Cagents {
                             return focus;
                         }
                         if table.confirm_shared.take().is_some() {
-                            return iced::widget::operation::focus(table::own_settings_item_id(
-                                &id,
-                            ))
-                            .map(cosmic::Action::App);
+                            let focus =
+                                iced::widget::operation::focus(table::own_settings_item_id(&id))
+                                    .map(cosmic::Action::App);
+                            return Task::batch([check, focus]);
                         }
                     }
                     Ok(None) => {}
@@ -3031,7 +3053,7 @@ impl Cagents {
                         ));
                     }
                 }
-                Task::none()
+                check
             }
             Action::AddMenu(open) => {
                 self.account_ui.table.add_menu = open;

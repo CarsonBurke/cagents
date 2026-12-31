@@ -637,7 +637,8 @@ it on replaces the link with a copy of the shared file, so nothing changes until
 you edit one of them. Turning it off goes back to the shared file. cagents asks
 first if the account's own settings differ, because going back deletes them. It
 keeps the account's own settings where the shared file would send its work
-elsewhere, as described above.
+elsewhere, as described above, or where the shared file is in the account's own
+folder.
 
 ## Variables cagents removes
 

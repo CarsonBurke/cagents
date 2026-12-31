@@ -1291,11 +1291,14 @@ impl Cagents {
     }
 
     /// Whether `account` takes work though another row has its login or home:
-    /// the chat in front goes on there, and chats start on the reader's
-    /// default.
+    /// the chat in front goes on there, or new chats start there.
     fn works_on_shared_login(&self, account: &AccountState, current: Option<&AccountId>) -> bool {
         let state = &self.account_ui;
-        (current == Some(&account.id) || self.reader_starts_on(account).is_some())
+        let starts_new_work = || {
+            self.starts_new_work(account.account.provider)
+                .is_some_and(|starts| starts.account == account.id)
+        };
+        (current == Some(&account.id) || starts_new_work())
             && account.usage().present
             && !state.routing_blocked(&account.account, state.now_ms)
             && matches!(
