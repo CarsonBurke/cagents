@@ -2,6 +2,7 @@ use super::coordination::Coordinated;
 use super::make_default::DefaultFooter;
 use super::*;
 use crate::chat::quotation::Quoted;
+use crate::chat::subject::Answered;
 use iced_accessibility::accesskit::Live;
 
 mod composer_view;
@@ -5420,6 +5421,15 @@ pub(super) fn ordered_answers(request: &chat::Request) -> Vec<&chat::Choice> {
 /// own.
 pub(super) fn card_answer_id(target: Target, card: u64, choice: &str) -> widget::Id {
     card_control_id(target.card, &format!("chat-card-answer-{card}-{choice}"))
+}
+
+/// The chevron on the card `card` that shows the other answers that go with
+/// `answered`.
+pub(super) fn others_id(target: Target, card: u64, answered: Answered) -> widget::Id {
+    card_control_id(
+        target.card,
+        &format!("chat-card-others-{card}-{answered:?}"),
+    )
 }
 
 /// The offered answer `choice` of a question's `field`.

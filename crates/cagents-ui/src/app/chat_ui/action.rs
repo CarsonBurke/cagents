@@ -858,6 +858,8 @@ pub enum Action {
     FocusRequest(Target),
     /// Refuses the request on this card, as its own refusing answer does.
     RefuseRequest(Target, u64),
+    /// Shows the other answers of a request's card, or puts them away.
+    RequestChoices(Target, Option<super::request_card::OpenChoices>),
     /// What on this card's answers has the keyboard, if anything.
     RequestKeyboard(Target, u64, Option<super::request_keys::CardFocus>),
     /// Scrolls the answer with the keyboard into view.
@@ -1427,6 +1429,7 @@ impl Action {
             Self::CloseDenialNote(..) => "CloseDenialNote",
             Self::FocusRequest(..) => "FocusRequest",
             Self::RefuseRequest(..) => "RefuseRequest",
+            Self::RequestChoices(..) => "RequestChoices",
             Self::RequestKeyboard(..) => "RequestKeyboard",
             Self::RevealRequestAnswer(..) => "RevealRequestAnswer",
             Self::LinkCardClosed(..) => "LinkCardClosed",
@@ -1678,6 +1681,7 @@ impl Action {
             | Self::CloseDenialNote(..)
             | Self::FocusRequest(..)
             | Self::RefuseRequest(..)
+            | Self::RequestChoices(..)
             | Self::RevealRequestAnswer(..)
             | Self::LinkCardClosed(..)
             | Self::RequestKeyIgnored

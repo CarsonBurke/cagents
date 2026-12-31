@@ -5232,6 +5232,20 @@ fn hosted_live_tooltip_diffs_tree_after_skipped_surface_claim() {
     ));
 }
 
+/// A control taller than what it is shown in takes its key once it fills that,
+/// as it can never be shown whole.
+#[test]
+fn a_control_too_tall_to_show_whole_is_in_view_once_it_fills_the_view() {
+    let view = Rectangle::new(Point::new(0.0, 100.0), Size::new(200.0, 50.0));
+    let tall = |y| Rectangle::new(Point::new(0.0, y), Size::new(200.0, 90.0));
+    assert!(in_view(tall(80.0), &view));
+    assert!(in_view(tall(100.0), &view));
+    assert!(!in_view(tall(110.0), &view), "its start is lower");
+    assert!(!in_view(tall(50.0), &view), "its end is higher");
+    let hidden = Rectangle::new(view.position(), Size::ZERO);
+    assert!(!in_view(tall(80.0), &hidden));
+}
+
 /// A key is taken from a control that is cut off, whether by the scrollable
 /// it is in or by what is around that, and from no other.
 #[test]

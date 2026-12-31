@@ -15873,7 +15873,12 @@ fn the_step_an_approval_is_about_waits_among_those_that_run() {
         snapshot.requests = vec![asks("Claude", "make build")];
     });
     assert_eq!(marks(&runtime), [waits, None]);
-    assert_eq!(runtime.strip_status(&runtime.turns[0]), waits);
+    // The request's card says all that the step would, so only what else runs
+    // is in the group.
+    assert_eq!(
+        runtime.strip_status(&runtime.turns[0]),
+        Some(disclosure::Status::Tool(chat::ToolStatus::Running))
+    );
     let (glyph, label) = runtime
         .timeline_activity(false, None)
         .expect("the agent waits");

@@ -2796,6 +2796,7 @@ impl Runtime {
                 addresses: &self.agent_addresses,
                 settled_folds: &self.settled_folds,
                 plan_pinned: snapshot.pinned_plan(self.plan_turn).is_some(),
+                asked_steps: asked_steps::AskedSteps::read(snapshot, self.session.launch.provider),
                 directory: &self.session.launch.recipe.working_directory,
             },
         )

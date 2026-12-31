@@ -718,6 +718,13 @@ impl Runtime {
             || self.branch_picker
     }
 
+    /// Whether the other answers of a request's card are shown in the
+    /// conversation. The composer keeps its keys meanwhile: what is written
+    /// there has nothing to do with them.
+    pub(in crate::app) fn shows_other_answers(&self) -> bool {
+        self.request_cards.open_choices().is_some()
+    }
+
     /// Closes the composer footer's menus, for another to open in their
     /// place.
     pub(in crate::app) fn close_footer_menus(&mut self) {

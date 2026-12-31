@@ -1251,6 +1251,27 @@ mod tests {
         }
     }
 
+    /// An agent that asks for something has begun, though the card stands for
+    /// the only step so far.
+    #[test]
+    fn a_waiting_request_leaves_no_invitation_to_begin() {
+        let (mut app, card, _) = live_app_for(Provider::Codex, None);
+        let runtime = chat_runtime_mut(&mut app, card);
+        assert!(runtime.nothing_said());
+        Arc::make_mut(&mut runtime.snapshot)
+            .requests
+            .push(chat::Request {
+                kind: chat::RequestKind::Approval,
+                id: "ask".into(),
+                title: "Codex wants to run a command".into(),
+                description: String::new(),
+                fields: Vec::new(),
+                actions: Vec::new(),
+                subject: None,
+            });
+        assert!(!runtime.nothing_said());
+    }
+
     /// One line says that a saved conversation is opening, and none invites
     /// its first message.
     #[test]
