@@ -134,6 +134,8 @@ fn the_first_row_changes_once_it_is_known_to_be_the_first() {
     });
     let lines = visible_text(&app, target.card);
     assert!(says(&lines, "Started by tester: Check it."), "{lines:?}");
+    // That row says it: the chat has nothing else to tell apart.
+    assert!(!says(&lines, "Beginning of chat"), "{lines:?}");
 }
 
 /// Codex says only that there are earlier messages, so no space stands for

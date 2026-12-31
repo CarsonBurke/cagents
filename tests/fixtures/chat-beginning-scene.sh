@@ -31,13 +31,11 @@ shot() {
 in_config() { # file, content: writes it in the fixture Claude's directory
     "$ne" env sh -c 'mkdir -p "$HOME/.claude"; printf "%s\n" "$2" >"$HOME/.claude/$1"' sh "$1" "$2"
 }
-# The middle of the last row that says $1, or of the arrow at its end, which
-# has no label, when $2 is `arrow`.
-row() {
+# The arrow at the end of the last row that says $1, which has no label.
+arrow() {
     "$ne" drive observe 2>/dev/null | python3 -I -c '
 import re, sys
-words, arrow, width = sys.argv[1].lower(), sys.argv[2] == "arrow", int(sys.argv[3])
-right = 260 + (width - 270) // 2
+words, width = sys.argv[1].lower(), int(sys.argv[2])
 found = []
 for line in sys.stdin:
     at = re.search(r"\[t\d+\]\s+(\d+),\s+(\d+)\s+(\d+)x(\d+)", line)
@@ -45,8 +43,8 @@ for line in sys.stdin:
         found.append(tuple(map(int, at.groups())))
 if not found:
     sys.exit(f"no row says {words}")
-x, y, w, h = max(found, key=lambda row: row[1]) if arrow else min(found, key=lambda row: row[1])
-print(f"{right - 26 if arrow else x + w // 2},{y + h // 2}")' "$1" "${2:-middle}" "$width"
+_, y, _, h = max(found, key=lambda row: row[1])
+print(f"{260 + (width - 270) // 2 - 26},{y + h // 2}")' "$1" "$width"
 }
 
 in_config fixture-first-turn-seconds 1
@@ -66,10 +64,10 @@ fi
 in_config fixture-run-once "cagents agent spawn --name links --model haiku --surface chat 'Open every link in the release notes and correct the ones that moved.'"
 "$ne" cli agent send "$parent" 'Have another agent check the links.' >/dev/null
 sleep 12
-"$ne" drive click "$(row links arrow)" >/dev/null
+"$ne" drive click "$(arrow links)" >/dev/null
 sleep 4
 shot agent
-"$ne" drive click "$(row 'every link')" >/dev/null
+"$ne" drive click 'Show delivery details' >/dev/null
 sleep 1
 shot open
 
@@ -96,10 +94,8 @@ bot=$("$ne" cli --json automation create --definition "$notes/definition.json" |
     --request-id "$(cat /proc/sys/kernel/random/uuid)" --confirm >"$notes/run-now.txt" 2>&1 ||
     cat "$notes/run-now.txt" >&2
 sleep 12
-"$ne" drive click Automations >/dev/null
+"$ne" drive click 'switch sidebar to Bots' >/dev/null
 "$ne" drive wait 'Morning review' --timeout 30 >/dev/null
-"$ne" drive click 'Select automation Morning review' >/dev/null
-sleep 3
-"$ne" drive click ' · Manual · ' >/dev/null
+"$ne" drive click 'Morning review' >/dev/null
 sleep 5
 shot bot

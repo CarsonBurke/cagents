@@ -67,14 +67,14 @@ impl Runtime {
                 .is_some_and(|first| first.id == item.id)
     }
 
-    /// What stands above the chat's first message. A chat that is only a
-    /// message the person wrote and the answer to it needs nothing there.
+    /// What stands above the chat's first message. A chat that is only one
+    /// message and the answer to it needs nothing there.
     pub(super) fn beginning(&self) -> Option<String> {
-        let first = self.first_message()?;
+        self.first_message()?;
         if let Some(bot) = self.started_by_bot.borrow().as_deref() {
             return Some(format!("{STARTED_BY} {bot}"));
         }
-        (self.turns.len() > 1 || self.starts_chat(first)).then(|| "Beginning of chat".to_owned())
+        (self.turns.len() > 1).then(|| "Beginning of chat".to_owned())
     }
 
     /// Whether the row above the first message offers the earlier ones, whose
