@@ -2127,10 +2127,24 @@ def is_daemon_program_process(proc, daemon_programs, runtime_dir=None):
     return False
 
 
+def runtime_directory(root):
+    """The root's XDG_RUNTIME_DIR, which `scripts/rehearse-update init --runtime-in-memory` puts in memory."""
+    root = Path(root)
+    return Path("/dev/shm", f"{root.name}-rt") if (root / "runtime-in-memory").is_file() else root / "rt"
+
+
+def filesystem_type(path):
+    """What kind of file system holds `path`, such as `tmpfs`, where this system's `stat` tells."""
+    if is_darwin():
+        return None
+    said = subprocess.run(["stat", "-f", "-c", "%T", "--", str(path)], capture_output=True, text=True, timeout=10.0)
+    return said.stdout.strip() or None
+
+
 def discover_root_processes(root):
     """Find every process carrying our private HOME or XDG_RUNTIME_DIR, plus descendants."""
     home_marker = f"HOME={root}/home".encode()
-    rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
+    rt_marker = f"XDG_RUNTIME_DIR={runtime_directory(root)}".encode()
     matched = {}
     all_ppids = {}
     cached_meta = {}
@@ -2229,7 +2243,7 @@ def verify_owned_daemon(root, runtime_subdir, expected_daemon_exe):
         if (
             env_parts is None
             or f"HOME={root}/home".encode() not in env_parts
-            or f"XDG_RUNTIME_DIR={root}/rt".encode() not in env_parts
+            or f"XDG_RUNTIME_DIR={runtime_directory(root)}".encode() not in env_parts
         ):
             raise RuntimeError("socket peer does not belong to this torture root")
         lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
@@ -2280,7 +2294,7 @@ def signal_owned_process(proc, sig, root):
         if env_parts is None:
             return False
         home_marker = f"HOME={root}/home".encode()
-        rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
+        rt_marker = f"XDG_RUNTIME_DIR={runtime_directory(root)}".encode()
         if home_marker not in env_parts and rt_marker not in env_parts:
             return False
         if isinstance(pin, int):
@@ -2351,7 +2365,8 @@ class TortureRun:
             self._created_root = True
 
         self.home = self.root / "home"
-        self.runtime = self.root / "rt"
+        self.runtime = runtime_directory(self.root)
+        self.runtime_filesystem = None
         self.project = self.home / "proj"
         self.work_dir = self.root / "work"
         self.daemon_log_path = self.root / "daemon.log"
@@ -2568,7 +2583,7 @@ class TortureRun:
         marker = self.root / FIXTURE_ROOT_MARKER
         marker.touch(mode=0o600, exist_ok=self.root_is_prepared)
         for rel in (
-            "rt",
+            self.runtime,
             "data",
             "config",
             "cache",
@@ -2585,6 +2600,7 @@ class TortureRun:
             target.mkdir(parents=True, exist_ok=True)
         os.chmod(self.root, 0o700)
         os.chmod(self.runtime, 0o700)
+        self.runtime_filesystem = filesystem_type(self.runtime)
         os.chmod(self.home / ".claude", 0o700)
         os.chmod(self.home / ".codex", 0o700)
 
@@ -5681,6 +5697,7 @@ class TortureRun:
         self._persist_slow_start_logs(announce_if_outside=sys.exc_info()[0] is not None)
 
         if not self.options.keep and self._created_root:
+            shutil.rmtree(self.runtime, ignore_errors=True)
             shutil.rmtree(self.root, ignore_errors=True)
 
     def report(self):
@@ -5690,6 +5707,8 @@ class TortureRun:
             "instance": self.instance,
             "binaries": str(self.binaries),
             "root": str(self.root),
+            # Each start syncs files there, which costs nothing in memory and can cost much on a busy disk.
+            "runtime_filesystem": self.runtime_filesystem,
             "kills_requested": 1 if self.options.kill_at else self.options.kills,
             "kills_completed": len(self.kill_records),
             "restart_via": self.options.restart_via,
