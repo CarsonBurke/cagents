@@ -12,7 +12,7 @@ mod find_list;
 pub(super) use find_list::height as find_list_height;
 mod model_picker;
 mod new_chat_row;
-mod request_plan;
+mod plan;
 mod request_view;
 mod runtime_view;
 mod schedule;
@@ -27,7 +27,6 @@ pub(super) use model_picker::{
     MODEL_LIST, advertised_default, default_display_parts, model_choice_label,
 };
 pub(in crate::app) use model_picker::{ModelCatalogs, resolve_model_label};
-use request_plan::*;
 pub(super) use request_view::highlighted_answer;
 #[cfg(test)]
 pub(super) use request_view::{RequestCard, RequestSurface};
@@ -1579,14 +1578,6 @@ fn action_pill(actions: Element<'_, Message>) -> widget::Container<'_, Message, 
             }
         }))
 }
-
-/// How tall the pinned plan is allowed to grow.
-///
-/// The plan sits above the transcript, so it stays a reference a reader
-/// glances at rather than becoming the pane: past this height it scrolls, and
-/// a twenty-step plan therefore costs the conversation no more room than a
-/// three-step one.
-const PLAN_CEILING: f32 = 176.0;
 
 /// Waiting prompts stay within reach without taking over the conversation.
 const QUEUE_CEILING: f32 = 180.0;

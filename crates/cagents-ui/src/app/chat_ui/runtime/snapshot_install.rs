@@ -240,7 +240,7 @@ impl Runtime {
     }
 
     /// Note the turn in which `snapshot`'s plan changed, returning whether the
-    /// installed snapshot's plan was pinned. Uses the host's `plan_turn` when
+    /// installed snapshot's plan was shown. Uses the host's `plan_turn` when
     /// reported, falling back to local change tracking for older daemons.
     pub(in crate::app) fn observe_plan(&mut self, snapshot: &Snapshot) -> bool {
         let pinned = self.snapshot.pinned_plan(self.plan_turn).is_some();
@@ -262,7 +262,7 @@ impl Runtime {
             self.plan_turn = snapshot.turn_generation;
         }
         if !pinned || snapshot.pinned_plan(self.plan_turn).is_none() || replaced {
-            self.plan_collapsed = false;
+            self.plan_finished_shown = false;
         }
         pinned
     }
