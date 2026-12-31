@@ -91,6 +91,9 @@ pub enum FailureKind {
     Capacity,
     Connection,
     Interrupted,
+    /// The provider's service turned the request itself down, usually without
+    /// saying why.
+    Blocked,
     /// The system stopped the provider because memory ran out.
     OutOfMemory,
     /// The system stopped one of the provider's commands because memory ran
@@ -1017,6 +1020,15 @@ impl<'a> Failure<'a> {
             "turn was interrupted",
         ]) {
             FailureKind::Interrupted
+        } else if contains(&[
+            // Codex passes this on as "stream disconnected before completion:
+            // Request blocked.", though the connection was fine.
+            "request blocked",
+            "request was blocked",
+            "blocked by our safety systems",
+            "flagged for possible cybersecurity risk",
+        ]) {
+            FailureKind::Blocked
         } else if runtime_report.starts_with(PROVIDER_EXITED) {
             // Last: the output it carries often names a more specific cause.
             FailureKind::Exited
@@ -1081,6 +1093,9 @@ impl<'a> Failure<'a> {
                 format!("{name} request was interrupted"),
                 "Check what was done before you continue.",
             ),
+            // Rewording isn't known to help: the same request has gone
+            // through later, and the service gives no reason.
+            (FailureKind::Blocked, _) => (format!("{name}'s service refused to answer"), ""),
             (FailureKind::OutOfMemory, _) => (
                 format!("{program} stopped because the computer ran out of memory"),
                 "Free up some memory, then send a message to go on.",
@@ -2997,6 +3012,29 @@ mod tests {
         assert_eq!(failure.kind, FailureKind::AccountLimit);
         assert!(failure.reset.is_none());
         assert_eq!(failure.key, raw);
+    }
+
+    #[test]
+    fn a_request_the_service_turned_down_is_no_lost_connection() {
+        for (provider, said, summary) in [
+            (
+                Provider::Codex,
+                "stream disconnected before completion: Request blocked.",
+                "Codex's service refused to answer",
+            ),
+            (
+                Provider::Claude,
+                "API Error: 400 Your request was blocked by our safety systems.",
+                "Claude's service refused to answer",
+            ),
+        ] {
+            let failure = Failure::parse(provider, said).unwrap();
+            assert_eq!(failure.kind, FailureKind::Blocked);
+            assert_eq!(failure.summary, summary);
+        }
+        let lost = "stream disconnected before completion: stream closed before response.completed";
+        let failure = Failure::parse(Provider::Codex, lost).unwrap();
+        assert_eq!(failure.kind, FailureKind::Connection);
     }
 
     #[test]

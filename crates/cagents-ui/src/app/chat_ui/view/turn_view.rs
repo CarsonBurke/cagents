@@ -158,7 +158,7 @@ impl Runtime {
     /// The notices of `turn`, each with the number of its rows drawn before
     /// it: those up to the last, in drawing order, that holds an item at or
     /// before the notice's own. A notice with no item of its own follows
-    /// them all.
+    /// them all, and so does what ended the conversation's last turn.
     pub(in crate::app::chat_ui) fn placed_turn_notices<'s>(
         &'s self,
         turn: &'s turn::Turn,
@@ -174,7 +174,10 @@ impl Runtime {
             }
         });
         notices
-            .map(|incident| (notice_rows_before(&firsts, incident.at), incident))
+            .map(|incident| {
+                let at = incident.at.filter(|_| !self.ends_with(incident));
+                (notice_rows_before(&firsts, at), incident)
+            })
             .collect()
     }
 
