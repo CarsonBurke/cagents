@@ -213,13 +213,18 @@ impl Draft {
                 TEXT_INPUT_WIDTH,
             ));
         } else if self.is_shell_command() {
-            rows.push(typed_row(
+            rows.push(field(
                 "Trigger command",
                 "Each time it exits with 0, a run starts and is given its output.",
-                "e.g. ./check-inbox --unread",
-                &self.trigger_command,
-                Field::TriggerCommand,
-                TEXT_INPUT_WIDTH,
+                crate::ui_controls::field::text(
+                    "e.g. ./check-inbox --unread",
+                    &self.trigger_command,
+                )
+                .name("Trigger command")
+                .keeps_lines()
+                .on_input(|value| Action::Field(Field::TriggerCommand, value))
+                .width(Length::Fixed(TEXT_INPUT_WIDTH))
+                .into(),
             ));
             rows.extend(written_out(crate::hidden_text::reveal_command(
                 &self.trigger_command,
@@ -394,6 +399,7 @@ impl Draft {
                 "",
                 crate::ui_controls::field::text("", self.command_answer(label))
                     .name(label)
+                    .keeps_lines()
                     .on_input(Action::CommandInput)
                     .width(Length::Fixed(TEXT_INPUT_WIDTH))
                     .into(),

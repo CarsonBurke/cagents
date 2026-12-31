@@ -214,6 +214,8 @@ pub struct TextInput<'a, Message> {
     always_active: bool,
     /// The text input tracks and manages the input value in its state.
     manage_value: bool,
+    /// Whether text of several lines is pasted as it is.
+    keeps_lines: bool,
     window_id: window::Id,
 }
 
@@ -261,6 +263,7 @@ where
             helper_text: None,
             always_active: false,
             manage_value: false,
+            keeps_lines: false,
             window_id: crate::widget::text_context_menu::current_window_id(),
         }
     }
@@ -476,6 +479,15 @@ where
     #[inline]
     pub const fn manage_value(mut self, manage_value: bool) -> Self {
         self.manage_value = manage_value;
+        self
+    }
+
+    /// Keeps the line breaks and tabs of text that is pasted or dropped here,
+    /// where running its lines together would change what it means. They are
+    /// left out otherwise, as this shows one line.
+    #[inline]
+    pub const fn keeps_lines(mut self) -> Self {
+        self.keeps_lines = true;
         self
     }
 
@@ -974,6 +986,7 @@ where
             line_height,
             layout,
             self.manage_value,
+            self.keeps_lines,
             self.always_active,
         );
 
@@ -1458,6 +1471,14 @@ pub fn layout<Message>(
     layout::Node::with_children(limits.resolve(width, size.height, size), nodes)
 }
 
+/// What of `text` goes in as it is pasted or dropped.
+fn pasted(text: &str, keeps_lines: bool) -> String {
+    let line = |c| keeps_lines && matches!(c, '\n' | '\t');
+    text.chars()
+        .filter(|c| !c.is_control() || line(*c))
+        .collect()
+}
+
 // TODO: Merge into widget method since iced has done the same.
 /// Processes an [`Event`] and updates the [`State`] of a [`TextInput`]
 /// accordingly.
@@ -1490,6 +1511,7 @@ pub fn update<'a, Message: Clone + 'static>(
     line_height: text::LineHeight,
     layout: Layout<'_>,
     manage_value: bool,
+    keeps_lines: bool,
     always_active: bool,
 ) {
     let update_cache = |state: &mut State, value: &Value| {
@@ -2238,7 +2260,7 @@ pub fn update<'a, Message: Clone + 'static>(
             if state.is_focused() && !state.is_read_only && (on_input.is_some() || manage_value) {
                 let mut pasted = false;
                 for text in state.pending_paste.drain_ready() {
-                    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                    let filtered = pasted(&text, keeps_lines);
                     let content = Value::new(&filtered);
                     if state.paste_held {
                         state.is_pasting = Some(content.clone());
@@ -2399,7 +2421,7 @@ pub fn update<'a, Message: Clone + 'static>(
                     return;
                 };
 
-                let filtered: String = content.chars().filter(|c| !c.is_control()).collect();
+                let filtered = pasted(&content, keeps_lines);
                 apply_paste(
                     unsecured_value,
                     &mut state.cursor,
