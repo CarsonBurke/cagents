@@ -17,11 +17,7 @@ impl Cagents {
         let sign_in_pressed = (sign_in_open || !self.account_sign_in_running(&account.account))
             .then(|| Message::AccountUi(Action::SignIn(account.id.clone())));
         if let Some(conflict) = self.account_ui.login_conflict(account) {
-            rows.push(
-                design::body(conflict.label())
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into(),
-            );
+            rows.push(design::body(conflict.label()).into());
             rows.push(
                 design::caption(conflict.detail())
                     .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
@@ -89,11 +85,7 @@ impl Cagents {
             None => {}
             Some(snapshot) => match snapshot.status {
                 UsageStatus::NeedsLogin => {
-                    rows.push(
-                        design::body("Signed out")
-                            .class(cosmic::theme::Text::Custom(design::warning_text))
-                            .into(),
-                    );
+                    rows.push(design::body("Signed out").into());
                     rows.push(
                         design::caption(format!(
                             "{} no longer has a working login. Sign in again to see this account's usage.",
@@ -151,13 +143,11 @@ impl Cagents {
                             .then(|| forecast::verdict_words(weekly, unix_seconds(now) as u64))
                             .flatten()
                         {
-                            let mut line = design::caption(words.line)
-                                .wrapping(cosmic::iced::widget::text::Wrapping::Word);
-                            if words.warning {
-                                line =
-                                    line.class(cosmic::theme::Text::Custom(design::warning_text));
-                            }
-                            rows.push(line.into());
+                            rows.push(
+                                design::caption(words.line)
+                                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                                    .into(),
+                            );
                         }
                     }
                     if snapshot.windows.is_empty() {
@@ -174,15 +164,9 @@ impl Cagents {
                                 // It has limits all the same; what is known is
                                 // what its own check said, such as a login with
                                 // no allowance at all.
-                                let limited = snapshot.status == UsageStatus::Limited;
                                 design::caption(snapshot.detail.clone().unwrap_or_else(|| {
                                     format!("{} does not report its usage limits.", account.name())
                                 }))
-                                .class(if limited {
-                                    cosmic::theme::Text::Custom(design::warning_text)
-                                } else {
-                                    cosmic::theme::Text::Default
-                                })
                                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                                 .into()
                             },

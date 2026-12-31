@@ -498,7 +498,7 @@ pub(super) fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
             .size(design::COMPACT_ICON_SIZE + 2)
             .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
                 iced::widget::svg::Style {
-                    color: Some(design::warning_color(theme)),
+                    color: Some(design::muted_color(theme)),
                 }
             })))
             .into()
