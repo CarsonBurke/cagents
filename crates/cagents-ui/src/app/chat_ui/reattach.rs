@@ -1106,6 +1106,20 @@ impl Cagents {
         // to do, and the daemon that answers after it is asked again.
         let mut tasks = Vec::new();
         for (hidden, _, card) in due {
+            // While this window is actively handing over to the replacement
+            // version's program, don't compete with it by opening local
+            // reattach RPCs against the new daemon. If handover is called off,
+            // succession pumps reattach right away.
+            if self.succession.is_replacing()
+                && self
+                    .card_endpoint(card)
+                    .is_ok_and(|endpoint| !endpoint.is_remote())
+            {
+                if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) {
+                    lost.step = Step::Waiting(now + RECHECK);
+                }
+                continue;
+            }
             let incompatible = self.card_service_incompatible(card);
             let session = match self.reattach_readiness(card) {
                 Readiness::Now(session) if !incompatible => session,
@@ -5866,6 +5880,37 @@ pub(super) mod tests {
                 true,
                 Some("This chat isn't ready to stop right now.".into()),
             ))
+        );
+    }
+
+    /// Automatic local reattach pauses while this window is actively handing
+    /// over to another version's program, and resumes immediately if handover
+    /// is called off.
+    #[test]
+    fn automatic_reattach_pauses_during_version_handover_and_resumes_if_kept() {
+        let mut app = test_app();
+        let lost = Instant::now() - DELAYS[0];
+        let due = lost + DELAYS[0];
+        let card = live_chat(&mut app, Some(THREAD));
+        lose(&mut app, card, lost);
+
+        app.succession.set_replacing_for_test(true);
+        drop(app.pump_reattach(due));
+        assert!(
+            attempt(&app, card).is_none(),
+            "local reattach must not race the replacement window during handover"
+        );
+        assert!(
+            app.chat_ui.reattach.waits(card),
+            "disconnected chat stays queued for retry if handover fails"
+        );
+
+        // Once handover is called off, the chat resumes reattaching cleanly.
+        app.succession.set_replacing_for_test(false);
+        drop(app.pump_reattach(due + RECHECK));
+        assert!(
+            attempt(&app, card).is_some(),
+            "reattach resumes once handover ends"
         );
     }
 }

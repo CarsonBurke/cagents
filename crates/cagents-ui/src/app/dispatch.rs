@@ -4288,6 +4288,7 @@ impl Cagents {
             self.account_ui
                 .settle_choices(self.settings.account_usage_display)
         );
+        let takeover_reveal = self.maybe_reveal_takeover();
         Task::batch([
             settled_projection,
             task,
@@ -4309,6 +4310,7 @@ impl Cagents {
             bot_place,
             start_page,
             device_trust,
+            takeover_reveal,
         ])
     }
 }

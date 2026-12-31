@@ -1779,30 +1779,11 @@ impl State {
             .chain(&self.retiring)
             .chain(&self.rebinding)
             .map(|target| target.card)
-            .chain(self.phases.iter().filter_map(|(card, phase)| {
-                if phase.can_be_left() {
-                    return None;
-                }
-                let holds = match phase {
-                    Phase::Starting(attempt) => {
-                        !matches!(
-                            attempt.intent,
-                            chat::Intent::Restore
-                                | chat::Intent::RestoreExisting
-                                | chat::Intent::OpenHistory
-                        ) || attempt.recovery.is_some()
-                            || attempt.shared_attachment.is_some()
-                            || attempt.upgrade_committed
-                            || attempt.upgrade_unsaved
-                            || attempt.resume_committed
-                    }
-                    Phase::SavingDraft { .. }
-                    | Phase::SavingHistoryResume(_)
-                    | Phase::Returning { .. }
-                    | Phase::Closing { .. } => true,
-                };
-                holds.then_some(*card)
-            }))
+            .chain(
+                self.phases
+                    .iter()
+                    .filter_map(|(card, phase)| (!phase.can_be_left()).then_some(*card)),
+            )
     }
     /// Whether a closed chat's conversation is still being stopped. Its pane
     /// is gone, so this holds nothing the reader is looking at; only work that
