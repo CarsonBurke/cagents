@@ -59,9 +59,22 @@ step() {
     "$ne" drive observe >"$notes/$1.txt" 2>&1 || :
 }
 account() { # the middle of the account under the message box
-    "$ne" drive observe 2>/dev/null | grep -E 'Choose an account|Account: ' | tail -1 |
-        sed -E 's/^ *\[[at][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
-        awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}'
+    # A build from before the move only names it there, without a control.
+    "$ne" drive observe 2>/dev/null | python3 -I -c '
+import re, sys
+found = {}
+for line in sys.stdin:
+    at = re.search(r"\[[at]\d+\]\s+(\d+),\s+(\d+)\s+(\d+)x(\d+)\s+(.*)", line)
+    if not at:
+        continue
+    x, y, w, h = map(int, at.groups()[:4])
+    if re.search(r"Choose an account, |Account: ", at[5]):
+        found["control"] = x + w // 2, y + h // 2
+    elif y > 800 and re.search(r"(first|second)@invalid", at[5]):
+        found["text"] = x + w // 2, y + h // 2
+place = found.get("control") or found.get("text")
+if place:
+    print("%d,%d" % place)'
 }
 point() { # at the account, long enough for its tooltip
     local at
@@ -131,3 +144,9 @@ send 'Add the upgrade steps.'
 sleep 12
 point
 shot moved
+# What the chat said before came with it.
+if ! "$ne" env sh -c 'ls "$HOME/$1"/sessions/*/*/*/rollout-*.jsonl' sh "$alternate" >"$notes/history.txt" 2>&1 ||
+    ! rg -F 'two fixes' "$notes/moved.txt" >/dev/null; then
+    echo 'The chat moved without its history.' >&2
+    exit 1
+fi
