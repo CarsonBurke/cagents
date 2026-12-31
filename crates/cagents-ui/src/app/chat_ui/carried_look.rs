@@ -18,7 +18,7 @@ use find_navigation::canonical;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub(in crate::app) use rows::{Rows, Told};
+pub(in crate::app) use rows::{Carried, Rows, Told};
 
 /// Which conversation a look belongs to.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -133,8 +133,8 @@ pub(in crate::app) struct Owed {
     places: Places,
     look: Look,
     rows: Option<Rows>,
-    /// What `rows` had, and whether they went on to the conversation's end.
-    page: Option<(Arc<Snapshot>, bool)>,
+    /// What `rows` had.
+    page: Option<Carried>,
     /// How often the reader had moved when the conversation was last given
     /// some of it.
     begun: Option<u64>,
@@ -475,7 +475,7 @@ impl Runtime {
             return OwnPlace::Settled;
         };
         let behind = (owed.look.agent.as_deref()).is_some_and(|agent| self.lists_agent(agent));
-        let carried = owed.page.as_ref().map(|(page, _)| page.as_ref());
+        let carried = owed.page.as_ref().map(|carried| carried.page.as_ref());
         let Some(index) = self.item_at(&spots[own], carried) else {
             let has_it = carried.is_some_and(|page| {
                 let mut rows = spots[own].rows().map(canonical);
@@ -483,11 +483,11 @@ impl Runtime {
             });
             if has_it
                 && !spots[own].at_end()
-                && let Some((page, reached_end)) = owed.page.take()
+                && let Some(carried) = owed.page.take()
             {
                 let spot = spots.swap_remove(own);
                 self.scroll_memory.take_up(spot.clone(), !behind);
-                self.keep_carried_place(page, reached_end);
+                self.keep_carried_place(carried);
                 if self.kept_place.is_some() {
                     self.show_row_of(&spot);
                     return OwnPlace::Sought;
@@ -624,7 +624,7 @@ impl Cagents {
                 let keeps_rows = matches!(provider, Provider::Codex | Provider::Claude);
                 owed.page = (owed.rows.take())
                     .filter(|rows| keeps_rows && rows.conversation.continues_as(&now, provider))
-                    .map(|rows| (Arc::new(rows.page(&runtime.snapshot)), rows.reached_end()));
+                    .map(|rows| rows.carried(&runtime.snapshot));
                 if runtime.goes_somewhere() {
                     owed.let_them_stay();
                 }

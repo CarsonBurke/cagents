@@ -31,6 +31,16 @@ pub(in crate::app) struct Rows {
     has_earlier: bool,
     /// They went on to the conversation's end.
     reached_end: bool,
+    /// How many items came after them, where that was known. Other versions
+    /// don't say.
+    after: Option<u64>,
+}
+
+/// Rows that were carried, as a page of the conversation they are shown in.
+pub(in crate::app) struct Carried {
+    pub(in crate::app::chat_ui) page: Arc<Snapshot>,
+    pub(in crate::app::chat_ui) after: Option<u64>,
+    pub(in crate::app::chat_ui) reached_end: bool,
 }
 
 /// Which rows were handed over last.
@@ -115,12 +125,22 @@ impl Rows {
             unfetched: page.history.unfetched,
             has_earlier: page.has_earlier || start > 0,
             reached_end: end == page.items.len() && !page.has_later,
+            after: kept_place::later_items(page)
+                .map(|later| later + kept_place::items_after(page, end - 1)),
             ..Self::default()
         };
         Some((rows, start..end))
     }
 
     /// The same as a page of the conversation that `now` is a page of.
+    pub(super) fn carried(&self, now: &Snapshot) -> Carried {
+        Carried {
+            page: Arc::new(self.page(now)),
+            after: self.after,
+            reached_end: self.reached_end,
+        }
+    }
+
     pub(super) fn page(&self, now: &Snapshot) -> Snapshot {
         Snapshot {
             session_id: now.session_id.clone(),
@@ -136,10 +156,6 @@ impl Rows {
             },
             ..Snapshot::default()
         }
-    }
-
-    pub(super) fn reached_end(&self) -> bool {
-        self.reached_end
     }
 }
 
@@ -244,6 +260,8 @@ impl Runtime {
         // Rows that stand in for others are shown as if more came after them.
         if let Some(kept) = &self.kept_place {
             rows.reached_end = kept.reached_end && range.end == page.items.len();
+            rows.after =
+                (kept.after).map(|after| after + kept_place::items_after(&page, range.end - 1));
         }
         told.seen = Some(seen);
         told.items = Some(page.items[range].to_vec());
@@ -282,7 +300,9 @@ mod tests {
         assert_eq!(rows.before, 76);
         assert_eq!(rows.unfetched, Some(7));
         assert!(rows.has_earlier);
-        assert!(!rows.reached_end());
+        assert!(!rows.reached_end);
+        // Nothing says how much of the conversation is after the page.
+        assert_eq!(rows.after, None);
 
         // Each side is bounded by AROUND_BYTES as well as AROUND item count.
         let chunk = "x".repeat(30 << 10);
@@ -293,7 +313,13 @@ mod tests {
         let (rows, range) = Rows::around(&page, 10, 10).expect("in-view item fits");
         assert_eq!(range, 8..13);
         assert_eq!(rows.items.len(), 5);
-        assert!(!rows.reached_end());
+        assert!(!rows.reached_end);
+        assert_eq!(rows.after, Some(7));
+        let mut page = page;
+        page.has_later = true;
+        page.history.after = 30;
+        let (rows, _) = Rows::around(&page, 10, 10).expect("in-view item fits");
+        assert_eq!(rows.after, Some(37));
 
         // An oversized item in view carries nothing instead of bloating storage.
         let huge = "y".repeat(SEEN_BYTES + 1);
@@ -325,7 +351,8 @@ mod tests {
         let (rows, range) = Rows::around(&page, last, last).expect("split fits");
         assert_eq!(range.start, 3);
         assert_eq!(rows.before, 12);
-        assert!(rows.reached_end());
+        assert!(rows.reached_end);
+        assert_eq!(rows.after, Some(0));
     }
 
     #[test]

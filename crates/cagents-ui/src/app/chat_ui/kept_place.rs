@@ -56,7 +56,7 @@ pub(super) struct KeptPlace {
     /// As the daemon sent them, before a long message's parts are joined.
     page: Arc<Snapshot>,
     /// How many items came after them then, where that is known.
-    after: Option<u64>,
+    pub(super) after: Option<u64>,
     /// Whether these were the conversation's newest when they were read.
     pub(super) reached_end: bool,
     /// Whether the reader was at their end, and so has no place to be brought
@@ -206,9 +206,14 @@ fn nearest(
         .min_by_key(|index| index.abs_diff(from))
 }
 
+/// How many items the conversation has after `page`, where that is known.
+pub(super) fn later_items(page: &Snapshot) -> Option<u64> {
+    (!page.has_later || page.history.after > 0).then_some(page.history.after)
+}
+
 /// How many items of `page` come after the one at `index`, or after the last
 /// part of it.
-fn items_after(page: &Snapshot, index: usize) -> u64 {
+pub(super) fn items_after(page: &Snapshot, index: usize) -> u64 {
     let items = page.items[index..].chunk_by(|one, next| canonical(&one.id) == canonical(&next.id));
     items.skip(1).count() as u64
 }
@@ -294,18 +299,23 @@ impl Runtime {
             (self.kept_place.as_ref()).map_or(!page.has_later, |kept| kept.reached_end);
         let after = match &self.kept_place {
             Some(kept) => kept.after,
-            None => (!page.has_later || page.history.after > 0).then_some(page.history.after),
+            None => later_items(&page),
         };
         reads.then(|| KeptPlace::new(page, after, reached_end, from_end))
     }
 
-    /// Shows `page`, which the window's last process had, until the reader's
+    /// Shows the `carried` rows, which the window's last process had, until the reader's
     /// place in it is loaded here. They are on the way to that place already.
-    pub(super) fn keep_carried_place(&mut self, page: Arc<Snapshot>, reached_end: bool) {
+    pub(super) fn keep_carried_place(&mut self, carried: carried_look::Carried) {
         if self.retains_source_body() {
             return;
         }
-        self.kept_place = Some(KeptPlace::new(page, None, reached_end, false));
+        self.kept_place = Some(KeptPlace::new(
+            carried.page,
+            carried.after,
+            carried.reached_end,
+            false,
+        ));
         self.refresh();
         if self
             .kept_place
