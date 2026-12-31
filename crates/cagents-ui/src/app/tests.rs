@@ -10753,7 +10753,11 @@ fn workspace_switcher_steps_leave_the_workspace_and_rest_before_previewing() {
 #[test]
 fn a_tap_on_the_switcher_shows_nothing() {
     use keyboard::key::{Code, Named};
-    let mut app = workspace_switcher_test_app(3);
+    let (mut app, _) = alt_tab_test_app();
+    for destination in sidebar::workspace_cycle(&app.sidebar_model, &app.sidebar_state) {
+        drop(app.update(Message::Sidebar(destination)));
+    }
+    let previous = app.active_workspace_destination();
     let alt = keyboard::Modifiers::ALT;
     let press = |named, code| {
         KeyPress::named(named)
@@ -10796,7 +10800,7 @@ fn a_tap_on_the_switcher_shows_nothing() {
     assert!(!app.workspace_switcher_held());
     drop(app.update(Message::WorkspaceSwitcherDue(since)));
     assert!(!app.workspace_switcher_shown());
-    assert_on_first_folder(&app);
+    assert_eq!(app.active_workspace_destination(), previous);
 
     let since = hold(&mut app);
     let chosen = app.workspace_switcher_selection();
@@ -10808,6 +10812,7 @@ fn a_tap_on_the_switcher_shows_nothing() {
     drop(app.update(Message::WorkspaceSwitcherDue(since)));
     assert!(!app.workspace_switcher_shown());
     drop(app.update(Message::WorkspaceSwitcherReleased(since)));
+    assert_ne!(chosen, previous);
     assert_eq!(app.active_workspace_destination(), chosen);
     assert!(!keeps_keys(&app));
 
