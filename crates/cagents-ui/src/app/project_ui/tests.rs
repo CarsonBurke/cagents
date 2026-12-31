@@ -3663,6 +3663,93 @@ fn a_begun_deletion_is_given_up_only_for_the_leaving_it_was_asked_for() {
     assert!(!start.given_up(LeavingBy::Close));
 }
 
+/// Stay-open fallbacks during a device switch or window close must settle
+/// held worktree deletions instead of leaving them stuck in deleting state.
+#[test]
+fn stay_open_fallbacks_settle_abandoned_held_deletions() {
+    // 1. SwitchDestinationChecked(Err) keeps the window open and must settle
+    //    any deletion given up for the switch.
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    let target = app.project_target(project, Some(first.id)).unwrap();
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    let consent = Answer::clean().consent(false).unwrap();
+    drop(app.start_worktree_deletion(target, consent, Cause::Chosen));
+    assert!(app.project_ui.is_deleting(first.id));
+    app.give_up_unsent_changes(LeavingBy::SwitchDevice);
+    let (opened, slot) = device_ui::OpenedSwitch::fixture("fixture-device");
+    app.device_ui.ready_switch = Some(opened);
+    drop(app.update(Message::Device(
+        device_ui::Action::SwitchDestinationChecked {
+            slot,
+            result: Err("timed out".into()),
+            source_token: None,
+        },
+    )));
+    assert!(!app.project_ui.is_deleting(first.id));
+    assert!(
+        notices(&app).contains("You chose to switch devices first."),
+        "{}",
+        notices(&app)
+    );
+
+    // 2. window_close_saved bailout (mismatched window) must settle held close
+    //    deletions.
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    let target = app.project_target(project, Some(first.id)).unwrap();
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    let consent = Answer::clean().consent(false).unwrap();
+    drop(app.start_worktree_deletion(target, consent, Cause::Chosen));
+    app.give_up_unsent_changes(LeavingBy::Close);
+    let stale_window = window::Id::unique();
+    let current_window = window::Id::unique();
+    app.core.set_main_window_id(Some(current_window));
+    app.window_exit.window_close_attempt = 7;
+    app.window_exit.window_close_save = Some(WindowCloseSave {
+        window: stale_window,
+        writer: app.session.as_ref().unwrap().writer_identity(),
+        snapshot: app.persistent_workspace(),
+        revision: app.replica_capture.generation,
+        ready: false,
+    });
+    drop(app.window_close_saved(7, Ok(())));
+    assert!(!app.project_ui.is_deleting(first.id));
+    assert!(
+        notices(&app).contains("You chose to close the window first."),
+        "{}",
+        notices(&app)
+    );
+
+    // 3. finish_window_close_save with a non-Application dirty close dialog
+    //    keeps the window open and must settle held close deletions.
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    let target = app.project_target(project, Some(first.id)).unwrap();
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    let consent = Answer::clean().consent(false).unwrap();
+    drop(app.start_worktree_deletion(target, consent, Cause::Chosen));
+    app.give_up_unsent_changes(LeavingBy::Close);
+    let win = window::Id::unique();
+    app.core.set_main_window_id(Some(win));
+    app.window_exit.window_close_save = Some(WindowCloseSave {
+        window: win,
+        writer: app.session.as_ref().unwrap().writer_identity(),
+        snapshot: app.persistent_workspace(),
+        revision: app.replica_capture.generation,
+        ready: true,
+    });
+    app.dialogs.dirty_repository_close = Some(DirtyRepositoryClose {
+        card: CardId::new(),
+        remaining: Default::default(),
+        intent: DirtyCloseIntent::PaneGroup,
+    });
+    drop(app.finish_window_close_save());
+    assert!(!app.project_ui.is_deleting(first.id));
+    assert!(
+        notices(&app).contains("You chose to close the window first."),
+        "{}",
+        notices(&app)
+    );
+}
+
 /// Everything the app has said, the newest first.
 fn notices(app: &Cagents) -> String {
     (app.status.iter())

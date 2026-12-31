@@ -1488,7 +1488,7 @@ impl Cagents {
         {
             self.window_exit.window_close_save = None;
             self.window_exit.reopen_on_exit = false;
-            return Task::none();
+            return self.keep_unsent_changes(LeavingBy::Close);
         }
         match result {
             Ok(()) => {
@@ -1513,9 +1513,13 @@ impl Cagents {
         else {
             return Task::none();
         };
-        if self.dialogs.dirty_repository_close.is_some() {
+        if let Some(close) = &self.dialogs.dirty_repository_close {
             self.window_exit.reopen_on_exit = false;
-            return Task::none();
+            return if matches!(close.intent, DirtyCloseIntent::Application(_)) {
+                Task::none()
+            } else {
+                self.keep_unsent_changes(LeavingBy::Close)
+            };
         }
         if self.window_close_transient_blocker().is_some()
             || self.unsent_changes_at_close().is_some()

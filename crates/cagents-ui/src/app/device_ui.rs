@@ -214,7 +214,7 @@ pub(super) struct State {
     /// The device chosen for this window while leaving loses changes. The
     /// banner asks about them before anything connects.
     asked_switch: Option<String>,
-    ready_switch: Option<OpenedSwitch>,
+    pub(super) ready_switch: Option<OpenedSwitch>,
     /// Keeps the notice in `ready_switch`'s window that this one is still open.
     held_report: Option<std::sync::Arc<crate::instance::HeldWindowReport>>,
     /// Why the last switch or opening asked for didn't go ahead.
@@ -2514,9 +2514,10 @@ impl Cagents {
         source_token: Option<String>,
     ) -> Task<Message> {
         self.device_ui.ready_switch = Some(opened);
+        let kept = self.keep_unsent_changes(LeavingBy::SwitchDevice);
         let back = self.return_to_switch_source(source_token);
         let Some((slot, held)) = self.held_window(reason) else {
-            return back;
+            return Task::batch([kept, back]);
         };
         let report = cosmic::task::future(async move {
             let destination = slot.clone();
@@ -2532,7 +2533,7 @@ impl Cagents {
             .map(std::sync::Arc::new);
             Message::Device(Action::HeldWindowReported { slot, report })
         });
-        Task::batch([back, report])
+        Task::batch([kept, back, report])
     }
 
     /// What the window that a switch opened is told while this one waits for
@@ -2940,13 +2941,12 @@ impl Cagents {
                     return Task::none();
                 };
                 self.device_ui.busy = false;
-                let mut kept = Task::none();
-                match result {
+                let kept = match result {
                     Ok(true) => {
                         return self.leave_for_opened_window(opened, source_token);
                     }
                     Ok(false) => {
-                        kept = self.keep_unsent_changes(LeavingBy::SwitchDevice);
+                        let kept = self.keep_unsent_changes(LeavingBy::SwitchDevice);
                         self.report_switch_refusal(
                             TransientNotice::warning(
                                 Raised::Asked,
@@ -2957,9 +2957,11 @@ impl Cagents {
                             ),
                             SwitchRefusal::Failed,
                         );
+                        kept
                     }
                     Err(error) => {
                         self.device_ui.ready_switch = Some(opened);
+                        let kept = self.keep_unsent_changes(LeavingBy::SwitchDevice);
                         self.report_switch_refusal(
                             TransientNotice::warning(
                                 Raised::Asked,
@@ -2968,8 +2970,9 @@ impl Cagents {
                             .with_details(error),
                             SwitchRefusal::Failed,
                         );
+                        kept
                     }
-                }
+                };
                 return Task::batch([kept, self.open_chrome_popup(chrome_ui::Popup::Notices)]);
             }
             Action::Configure => {

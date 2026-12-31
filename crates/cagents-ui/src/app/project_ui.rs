@@ -3640,10 +3640,11 @@ impl Cagents {
             // An immediate sidebar retry can fail with the exact same words
             // in one update. Vary the message so the status live region still
             // announces the new refusal.
-            if self
-                .status
-                .as_ref()
-                .is_some_and(|prior| prior.message == notice.message)
+            if !failure.reconfirm
+                && self
+                    .status
+                    .as_ref()
+                    .is_some_and(|prior| prior.message == notice.message)
             {
                 notice.message = format!("Tried again. {}", notice.message);
             }
@@ -3658,7 +3659,7 @@ impl Cagents {
                 let words = deletion_notice(target, &failure).message;
                 // A retry can fail in the same update that withdrew the old
                 // reason. Give the live region different words each time.
-                if deletion.row_report.as_ref() == Some(&words) {
+                if !failure.reconfirm && deletion.row_report.as_ref() == Some(&words) {
                     format!("Tried again. {words}")
                 } else {
                     words
