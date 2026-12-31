@@ -6,11 +6,10 @@
 # where WIDTH is the session's --width.
 #
 # One chat finishes a turn on the account, and stays open. Then:
-#   blocked  the account's menu asks whether to remove it.
-#   free     the same once the chat is closed: from the question where it
-#            offers that, else from its tab.
-#   copy     what copying its chats to another account shows.
-#   read     the account was removed and the chat opened again.
+#   question  the account's menu asks whether to remove it.
+#   read      the account was removed and the chat is looked at again. A version
+#             that wants the chat closed first has it closed, and resumed.
+#   goes-on   the chat was sent another message.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -120,12 +119,9 @@ sleep 2
 step chat
 
 ask
-shot blocked
-if shows 'Close this first'; then
-    "$ne" drive click "$(locate 'text == "Close"' 'x + w / 2, y + h / 2')" >/dev/null
-    "$ne" drive wait 'Close this first' --gone --timeout 20 >/dev/null
-    sleep 2
-else
+shot question
+confirm='text in ("Remove", "Remove account")'
+if [ -n "$(locate '"Close this" in text or "Close it first" in text' 'x, y')" ]; then
     "$ne" drive click Cancel >/dev/null
     "$ne" drive key Escape >/dev/null
     "$ne" drive click 'Open channel Release notes' >/dev/null
@@ -135,30 +131,31 @@ else
     "$ne" drive wait 'two fixes' --gone --timeout 20 >/dev/null
     sleep 2
     ask
+    closed=1
 fi
-shot free
-if shows 'Copy its chats'; then
-    "$ne" drive click 'Copy its chats to another account' >/dev/null
-    shot copy
-    "$ne" drive click "Don't copy its chats" >/dev/null
-    sleep 1
-else
-    shot copy
-fi
-"$ne" drive click "$(locate 'text in ("Remove", "Remove account")' 'x + w / 2, y + h / 2')" >/dev/null
-"$ne" drive wait Archived --timeout 30 >/dev/null
+"$ne" drive click "$(locate "$confirm" 'x + w / 2, y + h / 2')" >/dev/null
+"$ne" drive wait Archived --timeout 60 >/dev/null
 sleep 2
 step removed
 
-"$ne" drive key ctrl+shift+p >/dev/null
-sleep 1
-"$ne" drive type 'Resume chat' >/dev/null
-sleep 1
-"$ne" drive key Return >/dev/null
-"$ne" drive wait 'Draft the release' --timeout 30 >/dev/null
-step resume
-"$ne" drive click "$(locate '"titles" in text' 'x + w / 2, y + h / 2')" >/dev/null
-"$ne" drive key Return >/dev/null
-"$ne" drive wait 'another account' --timeout 30 >/dev/null
+if [ -n "${closed:-}" ]; then
+    "$ne" drive key ctrl+shift+p >/dev/null
+    sleep 1
+    "$ne" drive type 'Resume chat' >/dev/null
+    sleep 1
+    "$ne" drive key Return >/dev/null
+    "$ne" drive wait 'Draft the release' --timeout 30 >/dev/null
+    step resume
+    "$ne" drive click "$(locate '"titles" in text' 'x + w / 2, y + h / 2')" >/dev/null
+    "$ne" drive key Return >/dev/null
+else
+    "$ne" drive click 'Open channel Release notes' >/dev/null
+fi
+"$ne" drive wait 'two fixes' --timeout 30 >/dev/null
 sleep 4
 shot read
+"$ne" drive click "$(locate '"two fixes" in text' 'x + w / 2, y + h / 2')" >/dev/null
+"$ne" drive type 'Add the upgrade steps.' >/dev/null
+"$ne" drive key Return >/dev/null
+sleep 12
+shot goes-on
