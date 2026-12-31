@@ -751,6 +751,7 @@ impl GalleryState {
     fn row_mark_specimen(&self) -> Element<'_, GalleryMessage> {
         const ROW_INSET: f32 = space::XS + space::XXS;
         const FIRST_LINE: f32 = ROW_INSET + design::LINE_BODY / 2.0;
+        const SECOND_LINE: f32 = ROW_INSET + design::LINE_BODY + design::LINE_CAPTION / 2.0;
 
         let marked = self.marked.iter().filter(|marked| **marked).count();
         let picture = widget::container(design::caption("C"))
@@ -760,15 +761,19 @@ impl GalleryState {
                 [design::RADIUS_XS; 4],
                 false,
             ));
+        let over = Region::new();
         let header = widget::row::with_children(vec![
             row_mark(
-                picture,
                 CheckState::of(marked, MARKED_ROWS.len()),
                 "Select the group",
             )
             .width(design::list::label_offset())
+            .region(&over)
+            .shown(marked > 0)
             .on_press(GalleryMessage::MarkAll)
             .into(),
+            picture.into(),
+            widget::Space::new().width(space::S).into(),
             design::body("A group").width(Length::Fill).into(),
             design::caption(format!("{marked} of {}", MARKED_ROWS.len()))
                 .class(cosmic::theme::Text::Custom(design::muted_text))
@@ -784,16 +789,17 @@ impl GalleryState {
             .enumerate()
             .map(|(index, (glyph, title, line))| {
                 let region = Region::new();
-                let mark = row_mark(
-                    glyph.handle().icon().size(design::ROW_ICON_SIZE),
-                    self.marked[index],
-                    format!("Select {title}"),
-                )
-                .width(design::list::label_offset())
-                .line_center(FIRST_LINE)
-                .region(&region)
-                .on_press(GalleryMessage::Mark(index))
-                .sweep(&sweep, GalleryMessage::MarkTo(index));
+                let mark = row_mark(self.marked[index], format!("Select {title}"))
+                    .width(design::list::label_offset())
+                    .beneath(
+                        glyph.handle().icon().size(design::ROW_ICON_SIZE),
+                        FIRST_LINE,
+                        SECOND_LINE,
+                    )
+                    .region(&region)
+                    .shown(marked > 0)
+                    .on_press(GalleryMessage::Mark(index))
+                    .sweep(&sweep, GalleryMessage::MarkTo(index));
                 let lines = widget::column::with_children(vec![
                     design::body(*title).into(),
                     design::caption(*line)
@@ -819,7 +825,7 @@ impl GalleryState {
         specimen(
             "8. Row Marks",
             widget::column::with_children(vec![
-                header.into(),
+                hover_reveal::region(header, &over),
                 mark_sweep(list, &sweep)
                     .on_end(GalleryMessage::MarksEnd)
                     .into(),
