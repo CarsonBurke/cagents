@@ -4324,7 +4324,7 @@ impl Cagents {
             SharedChatAttachment::Upgrade(_) => chat::Intent::Restore,
             SharedChatAttachment::Reissued(_) => chat::Intent::RestoreExisting,
         };
-        self.start_chat_with_admission(
+        let attaching = self.start_chat_with_admission(
             card,
             source,
             intent,
@@ -4334,7 +4334,15 @@ impl Cagents {
             None,
             None,
             false,
-        )
+        );
+        // What waits for a start that this one supersedes goes with it.
+        if let Some(target) = self.chat_ui.attempt(card).map(|attempt| attempt.target)
+            && let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+            && let Some((Some(waits_for), _)) = &mut runtime.idle_resume
+        {
+            *waits_for = target;
+        }
+        attaching
     }
 
     pub(super) fn start_chat_with_admission(

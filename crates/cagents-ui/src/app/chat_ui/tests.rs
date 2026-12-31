@@ -43710,6 +43710,15 @@ fn live_shared_recovery_fixture() -> LiveSharedRecovery {
 }
 
 fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSharedRecovery {
+    live_shared_recovery_fixture_of(session_id, |_| {})
+}
+
+/// [`live_shared_recovery_fixture_for_identity`] of the chat `describe` makes
+/// of its Claude one.
+fn live_shared_recovery_fixture_of(
+    session_id: Option<&str>,
+    describe: impl FnOnce(&mut chat::Session),
+) -> LiveSharedRecovery {
     use crate::app::workspace_model_sync::test_server;
     use crate::model::{ChannelId, ProjectChannel, ProjectId, ProjectKind, ProjectState};
     use crate::workspace_model::{
@@ -43731,6 +43740,7 @@ fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSh
     source.owned_codex_listener = None;
     source.terminal = None;
     source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    describe(&mut source);
     assert!(source.has_valid_native_continuity());
     app.install_chat_session(card, source.clone());
     let before = presentation_text("native-before-recovery", "BEFORE_RECOVERY");
@@ -44091,6 +44101,106 @@ fn retained_live_model_upgrade_reconnect_holds_source_through_real_writer_ack() 
 #[test]
 fn retained_live_model_upgrade_supersedes_inflight_ordinary_reconnect_without_replaying_draft() {
     exercise_live_shared_recovery(true);
+}
+
+/// A Codex chat that stopped, in the view its daemon publishes it to, with a
+/// message just sent in it. The start that brings it back is returned.
+fn message_sent_in_a_stopped_shared_codex_chat() -> (LiveSharedRecovery, Target) {
+    let mut f = live_shared_recovery_fixture_of(Some(KNOWN_THREAD), |source| {
+        source.launch.provider = Provider::Codex;
+        source.launch.recipe.program = "codex".into();
+        source.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+        source.launch.recipe.environment.clear();
+        source.launch.session_id = None;
+        let allocator = source.proof.clone().unwrap();
+        assert!(source.claim_owned_codex_listener(Path::new("/run/test-native"), &allocator));
+        source.launch.session_id = Some(KNOWN_THREAD.into());
+        source.native_continuity = chat::NativeContinuity::Durable {
+            provider_version: "0.100.0".into(),
+        };
+    });
+    // The daemon that came after said that its Codex had stopped.
+    f.app.reattach_forget(f.card);
+    let runtime = f.app.chat_runtime_mut(f.target).unwrap();
+    runtime.rejoin = reattach::Rejoin::Left;
+    runtime.start_blocked = Some(blocked_recovery::Reopen::DaemonLost);
+    runtime.refresh_failure_ui();
+    drop(
+        f.app
+            .update(Message::ChatUi(Action::Submit(f.target, PromptMode::Send))),
+    );
+    let attempt = f
+        .app
+        .chat_ui
+        .attempt(f.card)
+        .expect("the message reopens it");
+    assert_eq!(attempt.intent, chat::Intent::RetryStart);
+    let reopening = attempt.target;
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(runtime.holds_until_connected());
+    assert_eq!(runtime.composer.text().trim(), "");
+    (f, reopening)
+}
+
+/// The daemon publishes the chat it reopened for a message before it answers
+/// the window that asked. The window attaches to what was published instead,
+/// and the message goes there, once, without a second Send (#12296).
+#[test]
+fn a_message_that_reopens_a_stopped_chat_goes_once_though_its_view_shows_it_first() {
+    let (mut f, reopening) = message_sent_in_a_stopped_shared_codex_chat();
+    let attaching = project_live_shared_recovery(&mut f);
+    assert_ne!(attaching, reopening);
+
+    // The answer to the first start comes too late to be used.
+    let late = live_shared_recovery_handle(&f);
+    answer_start(&mut f.app, reopening, Ok(late));
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(runtime.holds_until_connected(), "the message waits on");
+    assert_eq!(runtime.composer.text().trim(), "");
+    assert_eq!(runtime.composer_note(), None);
+
+    let handle = live_shared_recovery_handle(&f);
+    let checkpoint = f.app.update(Message::ChatUi(Action::Ready(
+        attaching,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    )));
+    assert!(chat_runtime(&f.app, f.card).commands.in_flight().is_none());
+    drop(f.app.update(account_commit_reply(checkpoint)));
+
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(runtime.connected());
+    assert_eq!(runtime.session, f.canonical);
+    let sent = runtime.commands.in_flight().expect("one Send is enough");
+    assert_eq!(sent.sent.as_deref(), Some(f.draft.as_str()));
+    assert_eq!(runtime.commands.waiting(), 0, "it goes once");
+    assert!(runtime.followups.is_empty());
+    assert_eq!(runtime.composer.text().trim(), "");
+    assert_eq!(runtime.composer_note(), None);
+}
+
+/// Where the published chat can't be attached to either, the message is the
+/// reader's draft again rather than sent by a later connection.
+#[test]
+fn a_message_whose_reopened_chat_cannot_be_attached_is_a_draft_again() {
+    let (mut f, reopening) = message_sent_in_a_stopped_shared_codex_chat();
+    let attaching = project_live_shared_recovery(&mut f);
+    let late = live_shared_recovery_handle(&f);
+    answer_start(&mut f.app, reopening, Ok(late));
+    fail_start(
+        &mut f.app,
+        attaching,
+        "fixture refusal",
+        chat::Recovery::Retry,
+    );
+    assert_eq!(
+        f.app
+            .persistent_workspace()
+            .chat_drafts
+            .get(&f.card)
+            .map(String::as_str),
+        Some(f.draft.as_str())
+    );
+    assert!(!f.app.chat_ui.held_for_update.contains_key(&f.card));
 }
 
 fn assert_no_live_upgrade_checkpoint(task: Task<Message>) {

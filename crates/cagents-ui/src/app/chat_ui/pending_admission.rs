@@ -1595,6 +1595,15 @@ impl Cagents {
             )
     }
 
+    /// Whether the start `attempted` gave way to an attachment to the same
+    /// chat where its view lists it now, as when the daemon publishes the chat
+    /// it reopened before it answers. What waited for that start waits on.
+    pub(super) fn start_superseded(&self, attempted: Target) -> bool {
+        self.chat_ui.attempt(attempted.card).is_some_and(|attempt| {
+            attempt.target != attempted && attempt.shared_attachment.is_some()
+        })
+    }
+
     /// An authoritative upgrade can arrive before or during an ordinary
     /// reconnect. Keep the live Content owner, but admit the canonical target
     /// through the same exact lineage and durable checkpoint as a cached pane.
