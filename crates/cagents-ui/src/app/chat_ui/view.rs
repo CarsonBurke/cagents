@@ -3385,7 +3385,7 @@ pub struct Scroll {
     /// until the transcript has laid out its rows.
     kept: Option<Kept>,
     /// The space standing for history before and after the loaded window.
-    unloaded: Unloaded,
+    pub(super) unloaded: Unloaded,
     /// Where the rows start, on the far side, that a page for the space on
     /// screen leaves out. Known only while such space is on screen.
     next_drops: Option<f32>,

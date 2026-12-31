@@ -1,4 +1,4 @@
-use super::tests::{chat_runtime, publish, settle, visible_text};
+use super::super::tests::{chat_runtime, publish, settle, visible_text};
 use super::*;
 use crate::agent_execution::{Agent, Origin};
 
@@ -170,7 +170,7 @@ fn a_bots_run_begins_with_the_bots_name() {
     let (mut app, target, _handle) =
         test_support::mounted_chat(&[asked("task", "Look at the feed"), answered("a", "Done.")]);
     let mut bot = crate::automation_ui::test_support::automation();
-    bot.name = "Feed watch".into();
+    bot.definition.name = "Feed watch".into();
     let mut agent = Agent::fixture_placed_in(crate::model::ChannelId::new());
     agent.id = crate::model::AgentId::from_uuid(target.card.as_uuid());
     agent.origin = Origin::Automation { id: bot.id };
