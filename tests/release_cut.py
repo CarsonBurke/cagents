@@ -3121,7 +3121,7 @@ exec /usr/bin/git "$@"
         result = self.release("ship", "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"v0.2.4 would be {self.feature} (feat(chat): something people asked for)\n"
-                      f"It is 1 commit(s) behind main and leaves out:\n  {self.fix[:7]}", result.stdout)
+                      f"It is 1 commit(s) and 0 min behind main and leaves out:\n  {self.fix[:7]}", result.stdout)
         self.assertRegex(result.stdout, r"Not taken: \w+ fix\(terminal\): something that broke, as its tests failed\.")
         self.assertIn("has no summary of v0.2.4 at that commit", result.stdout)
         # One that lacks its Mac bundle or its tests is no candidate, by name either.
@@ -3652,9 +3652,53 @@ jq '.workflow_runs[0] += {{status: "completed", conclusion: "cancelled"}}' "$FIX
         self.assertEqual(chosen({self.fix: passed}), noted)
         self.assertIsNone(chosen({self.feature: failed, self.fix: waiting}, self.feature, self.fix))
 
+    def test_ship_takes_the_newest_commit_whose_update_was_rehearsed(self):
+        self.tool(self.repo / "scripts/release-rehearsal", """#!/bin/bash
+echo "$*" >> "$FIXTURE/rehearsal.log"
+[[ $1 == standings ]] || exit 0
+[[ -e $FIXTURE/standings ]] || { echo "HTTP 502" >&2; exit 2; }
+cat "$FIXTURE/standings"
+""")
+        later = self.commit("feat(chat): something later")
+        self.git("push", "-q", "origin", "main")
+        self.qualified({self.feature: True, self.fix: True, later: True})
+
+        def ship(*arguments, **standings):
+            (self.root / "standings").write_text("".join(
+                f"{sha}\t{standing}\t{why}\n" for sha, (standing, why) in
+                zip((self.feature, self.fix, later), standings.values())))
+            result = self.release("ship", "--dry-run", *arguments)
+            chosen = re.search(r"v0\.2\.4 would be ([0-9a-f]{40})", result.stdout)
+            return chosen and chosen[1], result
+
+        passed, none = ("passed", "updates to it passed"), ("none", "nobody has rehearsed it")
+        failed = ("failed", "its rehearsal failed: 0.2.4 from 0.2.3")
+        chosen, result = ship(first=passed, second=failed, third=none)
+        self.assertEqual(chosen, self.feature, result.stderr)
+        self.assertRegex(result.stdout, r"It is 2 commit\(s\) and \d+ min behind main and leaves out:\n"
+                                        rf"  {later[:7]}\w* .*\n  {self.fix[:7]}\w* ")
+        self.assertRegex(result.stdout, r"Not taken: \w+ feat\(chat\): something later, as nobody has rehearsed it "
+                                        rf"\(--commit {later} has that done first\)\.\n")
+        self.assertIn("something that broke, as its rehearsal failed: 0.2.4 from 0.2.3.\n", result.stdout)
+        self.assertEqual(ship(first=passed, second=passed, third=failed)[0], self.fix)
+        # None passed: the newest that may still.
+        self.assertEqual(ship(first=none, second=none, third=failed)[0], self.fix)
+        self.assertEqual(ship(first=failed, second=("unknown", "it fell silent"), third=failed)[0], self.fix)
+        # A complete commit is no candidate for later either once that failed.
+        chosen, result = ship(first=failed, second=failed, third=failed)
+        self.assertNotIn(chosen, (self.feature, self.fix, later))
+        self.assertEqual(result.stdout.count("as its rehearsal failed"), 3)
+        # A person's choice is theirs, and `require` still decides over it.
+        (self.root / "rehearsal.log").unlink()
+        self.assertEqual(ship("--commit", self.fix, first=passed, second=failed, third=none)[0], self.fix)
+        self.assertEqual(self.log("rehearsal.log"), [])
+        (self.root / "standings").unlink()
+        self.assertIn("cannot read which updates were rehearsed", self.release("ship", "--dry-run").stderr)
+
     def test_ship_tags_only_an_update_that_was_rehearsed(self):
         # Answers with the next line of "verdicts", as "STATUS REASON".
         self.tool(self.repo / "scripts/release-rehearsal", """#!/bin/bash
+[[ $1 != standings ]] || { printf '%s\\tnone\\tnobody has rehearsed it\\n' "${@:2}"; exit 0; }
 echo "$*" >> "$FIXTURE/rehearsal.log"
 if [[ $1 == ask ]]; then
     [[ ! -e $FIXTURE/ask-refuses ]] || { echo "fw16 cannot be reached" >&2; exit 1; }

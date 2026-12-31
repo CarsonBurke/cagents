@@ -492,17 +492,22 @@ One command takes a commit of main to a nightly:
 mise run release -- ship
 ```
 
-It takes the newest commit of main whose tests passed and whose files for Linux,
-Apple Silicon and updates GitHub Actions has built and checked. It says how many
-commits that is behind main and which it leaves out, shows what people will
-read, and asks for the version once. If no commit is that far, it takes the one
-likely ready first and [waits for it](#waiting-for-a-commit). Then it tags the
-commit, waits while the
-[Release workflow](#signing-in-github-actions) signs those files and leaves a
-draft, and publishes the draft as a [nightly](#nightlies). The [canaries](#canaries), a fresh Linux and a fresh Mac machine, start
-with the tag: they set the release before to work meanwhile, and update to this
-one from GitHub once it is published. When both did, it offers the nightly to
-those who get nightlies and starts the next version on main. Each step says how long it took.
+Of main's commits whose tests passed and whose files for Linux, Apple Silicon
+and updates GitHub Actions has built and checked, it takes the newest to which
+updates [were rehearsed](#rehearsing) with a pass, so nothing is left to wait
+for. Without one, it takes the newest whose rehearsal has not failed. It says
+how much older than main that is and which commits it leaves out, and why it did
+not take newer ones that are built. If the release is for something that landed
+just now, name that commit with `--commit`, which has it built and rehearsed
+first. It shows what people will read, and asks for the version once. If no
+commit is that far, it takes the one likely ready first and [waits for
+it](#waiting-for-a-commit). Then it tags the commit, waits while the [Release
+workflow](#signing-in-github-actions) signs those files and leaves a draft, and
+publishes the draft as a [nightly](#nightlies). The [canaries](#canaries), a
+fresh Linux and a fresh Mac machine, start with the tag: they set the release
+before to work meanwhile, and update to this one from GitHub once it is
+published. When both did, it offers the nightly to those who get nightlies and
+starts the next version on main. Each step says how long it took.
 
 - `--dry-run` shows what it would release, and what that still needs, and changes
   nothing. `--commit SHA` names the commit, which may have only just landed, and

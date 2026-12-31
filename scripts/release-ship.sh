@@ -30,6 +30,8 @@ NIGHTLY_UPLOADING=cagents-nightly.uploading.json
 REHEARSAL=$ROOT_DIR/scripts/release-rehearsal
 # Whether the chosen commit has all it needs, and what is known of one that has not.
 SHIP_READY=true TESTS='' TESTS_URL='' OLDER_TESTS_READ=false BUILD='' BUILD_RUN='' BUILD_DETAIL=''
+# How the rehearsals of the complete commits stand, as release-rehearsal prints them.
+STANDINGS=''
 # What main's sentinel found of it, of which commit, where, and the first error.
 CHECK='' CHECK_COMMIT='' CHECK_URL='' CHECK_TEXT=''
 # The runs of the automatic builds it named as those it would cancel.
@@ -37,6 +39,12 @@ DISPLACED=''
 
 duration() {
     if (($1 < 60)); then printf '%d s' "$1"; else printf '%d min %02d s' $(($1 / 60)) $(($1 % 60)); fi
+}
+
+# How far apart two commits are, roughly.
+age() {
+    local minutes=$(($1 > 0 ? $1 / 60 : 0))
+    if ((minutes < 60)); then printf '%d min' "$minutes"; else printf '%d h %02d min' $((minutes / 60)) $((minutes % 60)); fi
 }
 
 # Says that a step is done, and how long it took.
@@ -85,7 +93,15 @@ print_passed_over() {
             false) ;;
             *)
                 case $(jq -r --arg sha "$sha" '.verdicts[$sha]' <<< "$verdicts") in
-                    true) reason="its version, $version, is tagged already" ;;
+                    true)
+                        reason=$(awk -F '\t' -v sha="$sha" '$1 == sha {print $3}' <<< "$STANDINGS")
+                        if [[ -z $reason ]]; then
+                            reason="its version, $version, is tagged already"
+                        elif [[ $version != "$VERSION" ]]; then
+                            reason="it still declares $version"
+                        elif [[ $(standing_of "$sha") == none ]]; then
+                            reason+=" (--commit $sha has that done first)"
+                        fi ;;
                     false) reason='its tests failed' ;;
                     *)
                         reason='its tests have not finished'
@@ -127,13 +143,14 @@ print_being_built() {
 # the newest being built whose tests passed, or run; else the newest whose tests
 # passed, or run. One that waits for its turn may lose it to a newer commit, and
 # one whose build failed, or that GitHub would refuse to build, never gets ready.
-# Prints nothing without one.
+# Nor does one whose rehearsal failed. Prints nothing without one.
 soonest_ready() {
     local built progress ranked sha
     local -a candidates=()
     built=$(being_built | cut -d ' ' -f 1) || return 1
     while read -r sha; do
         [[ $(version_at "$sha" 2>/dev/null) == "$VERSION" ]] || break
+        [[ $(standing_of "$sha") != failed ]] || continue
         grep -qx "$sha" <<< "$built" || builds_as_main "$sha" || continue
         candidates+=("$sha")
     done < <(repository_git rev-list --first-parent -n "$SHIP_CANDIDATES" "$MAIN")
@@ -500,11 +517,34 @@ require_rehearsal() {
     done
 }
 
-# Sets SHIP_SHA to the commit to release: COMMIT, or the newest of main whose
-# tests passed and whose files for Linux, Apple Silicon and updates are complete.
-# If there is none, it is the one that will likely be first, and SHIP_READY false.
+# How the rehearsal of SHA stands, if STANDINGS has it.
+standing_of() {
+    awk -F '\t' -v sha="$1" '$1 == sha {print $2}' <<< "$STANDINGS"
+}
+
+# The commit to release of the SHAs given, which are complete, as "SHA BEHIND":
+# the newest whose rehearsal passed, so that nothing is left to wait for; else the
+# newest that may still pass. One of another version than main's is for neither.
+newest_rehearsed() {
+    local verdicts=$1 released=$2 sha passed='' open=''
+    shift 2
+    for sha in "$@"; do
+        [[ $(version_at "$sha" 2>/dev/null) == "$VERSION" ]] || continue
+        case $(standing_of "$sha") in
+            passed) passed+="$sha"$'\ttrue\n' ;;
+            failed) ;;
+            *) open+="$sha"$'\ttrue\n' ;;
+        esac
+    done
+    newest_qualified_actions "$passed" "$verdicts" "$released" || newest_qualified_actions "$open" "$verdicts" "$released"
+}
+
+# Sets SHIP_SHA to the commit to release: COMMIT, or of main's commits whose
+# tests passed and whose files for Linux, Apple Silicon and updates are complete,
+# the one newest_rehearsed names. If there is none, it is the one that will likely
+# be first, and SHIP_READY false.
 choose_shipped() {
-    local rows verdicts released selected behind declared only=
+    local rows verdicts released selected behind older declared only=
     local -a complete=()
     [[ -z $COMMIT ]] || only=$(commit_on_main "$COMMIT") || exit 1
     rows=$(CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
@@ -514,8 +554,17 @@ choose_shipped() {
     verdicts='{"verdicts": {}}'
     ((${#complete[@]} == 0)) || verdicts=$(tested_commits "${complete[@]}") || fail 'cannot read which commits passed their tests'
     released=$(sed -n 's#.*refs/tags/v##p' <<< "$RELEASE_TAGS" | jq -R . | jq -sc .)
+    STANDINGS=''
+    if [[ -z $only && -e $REHEARSAL ]] && ((${#complete[@]} > 0)); then
+        STANDINGS=$("$REHEARSAL" standings "${complete[@]}") || fail 'cannot read which updates were rehearsed'
+    fi
     SHIP_READY=true
-    if ! selected=$(newest_qualified_actions "$(printf '%s\ttrue\n' "${complete[@]}")" "$verdicts" "$released"); then
+    if [[ -n $STANDINGS ]]; then
+        selected=$(newest_rehearsed "$verdicts" "$released" "${complete[@]}") || selected=
+    else
+        selected=$(newest_qualified_actions "$(printf '%s\ttrue\n' "${complete[@]}")" "$verdicts" "$released") || selected=
+    fi
+    if [[ -z $selected ]]; then
         SHIP_READY=false
         print_passed_over "$rows" "$verdicts" ''
         print_being_built
@@ -536,7 +585,8 @@ choose_shipped() {
     fi
     printf '%s would be %s\n' "$TAG" "$(repository_git log -1 --format='%H (%s)' "$SHIP_SHA")"
     if ((behind > 0)); then
-        printf 'It is %s commit(s) behind main and leaves out:\n' "$behind"
+        older=$(($(repository_git log -1 --format=%ct "$MAIN") - $(repository_git log -1 --format=%ct "$SHIP_SHA")))
+        printf 'It is %s commit(s) and %s behind main and leaves out:\n' "$behind" "$(age "$older")"
         repository_git log --oneline --first-parent -20 "$SHIP_SHA..$MAIN" | sed 's/^/  /'
         ((behind <= 20)) || printf '  and %s older\n' $((behind - 20))
     fi
