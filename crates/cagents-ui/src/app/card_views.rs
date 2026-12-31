@@ -899,7 +899,7 @@ impl Cagents {
                             None
                         },
                         terminal_diagnostics
-                            .then(|| self.unreachable_transcript(id))
+                            .then(|| self.transcript_device_notice(id))
                             .flatten()
                             .map(|reason| design::caption(reason).into()),
                         self.account_recovery_controls(id),

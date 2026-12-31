@@ -644,9 +644,11 @@ struct Probe {
     session: TerminalSession,
     saved_context: Option<(uuid::Uuid, PathBuf)>,
     available: bool,
-    /// Whether the last probe couldn't reach the device the transcript is on.
+    /// Whether the last probe to end couldn't reach the device the transcript
+    /// is on.
     unreachable: bool,
-    /// Whether the last probe reached the device, which didn't answer in time.
+    /// Whether the last probe to end reached the device, which didn't answer in
+    /// time.
     /// The transcript may well be there, so the person may try to open it.
     unanswered: bool,
     pending: bool,
@@ -662,8 +664,8 @@ const PROBE_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 /// another full update, so an idle app with a lost transcript goes quiet.
 const PROBE_RETRY_TIMERS: u32 = 5;
 /// How long a device has to say whether it has a transcript, from connecting
-/// to its answer. The pane reads "Checking transcript…" meanwhile, and a link
-/// that hangs would keep it there for as long as any other request may take.
+/// to its answer. The pane has no button for the folder meanwhile, and a link
+/// that hangs would keep it without one for as long as any other request takes.
 const DEVICE_CHECK_LIMIT: Duration = Duration::from_secs(10);
 impl Probe {
     /// Records what `result` says about the device the transcript is on.
@@ -1020,8 +1022,8 @@ fn fresh_transcript(
 pub(super) struct TerminalDiagnosticsProps {
     pub(super) diagnostic: Option<DiagnosticIntent>,
     pub(super) unanswered: bool,
-    /// Said while the device that has the transcript can't be reached.
-    pub(super) unreachable: Option<String>,
+    /// What keeps the device that has the transcript from saying more of it.
+    pub(super) device: Option<String>,
     pub(super) transcript: Option<TranscriptIntent>,
 }
 
@@ -1051,11 +1053,17 @@ fn transcript_folder(
     ))
 }
 
-/// What a card says while its device is away, in place of the button that
-/// would open the transcript folder there.
-fn unreachable_transcript() -> String {
-    let name = crate::device::selected().map_or("the device", |device| device.name.as_str());
-    format!("Can't reach {name} to find the transcript.")
+/// What a card says of a device that is away, or that `unanswered` when asked
+/// for the transcript.
+fn device_without_transcript(unanswered: bool) -> String {
+    let name = crate::device::selected().map(|device| device.name.as_str());
+    if unanswered {
+        let name = name.unwrap_or("The device");
+        format!("{name} took too long to look for the transcript.")
+    } else {
+        let name = name.unwrap_or("the device");
+        format!("Can't reach {name} to find the transcript.")
+    }
 }
 
 /// Which end of its row a pane's diagnostics are held at.
@@ -1361,20 +1369,23 @@ impl Cagents {
             }
             let session = session.clone();
             let operation = uuid::Uuid::new_v4();
-            // A retry keeps counting the failures before it, and the folder of
-            // a device that was too slow stays open to try.
-            let (failures, unanswered) = self
+            // A retry keeps counting the failures before it. What is known of
+            // the device stands until it ends, so its line on the card doesn't
+            // come and go, and the folder of a slow one stays open to try.
+            let (failures, unreachable, unanswered) = self
                 .terminal_failure
                 .probes
                 .get(&card)
-                .map_or((0, false), |probe| (probe.failures, probe.unanswered));
+                .map_or((0, false, false), |probe| {
+                    (probe.failures, probe.unreachable, probe.unanswered)
+                });
             let probe = Probe {
                 activation: None,
                 operation,
                 session: session.clone(),
                 saved_context: saved_context.clone(),
                 available: false,
-                unreachable: false,
+                unreachable,
                 unanswered,
                 pending: true,
                 retry_at: Instant::now(),
@@ -1427,22 +1438,18 @@ impl Cagents {
                 .probes
                 .get(&card)
                 .is_some_and(|probe| probe.unanswered),
-            unreachable: self.unreachable_transcript(card),
+            device: self.transcript_device_notice(card),
             transcript: self.located_transcript(card),
         }
     }
 
-    /// Why `card` offers no transcript while its device can't be reached.
-    pub(super) fn unreachable_transcript(&self, card: CardId) -> Option<String> {
-        let unreachable = self
-            .terminal_failure
-            .probes
-            .get(&card)
-            .is_some_and(|probe| probe.unreachable);
-        (unreachable
-            && !self.terminal_creation_without_transcript(card)
-            && self.located_transcript(card).is_none())
-        .then(unreachable_transcript)
+    /// Why `card` offers no transcript, or only to try for it: its device can't
+    /// be reached, or didn't answer in time.
+    pub(super) fn transcript_device_notice(&self, card: CardId) -> Option<String> {
+        let probe = self.terminal_failure.probes.get(&card)?;
+        ((probe.unreachable || probe.unanswered)
+            && !self.terminal_creation_without_transcript(card))
+        .then(|| device_without_transcript(probe.unanswered))
     }
 
     #[cfg(test)]
@@ -1623,7 +1630,7 @@ impl Cagents {
         // Copy details leaves the reason out, so Tab stops on it.
         rows.extend(reason.map(|reason| wrapped(format!("Why it disconnected: {reason}"), true)));
         rows.extend(
-            self.unreachable_transcript(card)
+            self.transcript_device_notice(card)
                 .map(|reason| design::caption(reason).into()),
         );
         let takes_press = self.close_control_enabled(card);

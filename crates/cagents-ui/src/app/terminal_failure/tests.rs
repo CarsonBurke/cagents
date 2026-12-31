@@ -814,7 +814,7 @@ fn a_card_says_that_its_transcripts_device_cant_be_reached() {
     let says = |app: &Cagents| {
         rendered_nodes(app, card)
             .iter()
-            .any(|(_, label, ..)| label.starts_with("Can't reach "))
+            .any(|(_, label, ..)| label == "Can't reach the device to find the transcript.")
     };
     let operation = probing(&mut app, card, &session);
     assert!(!says(&app), "nothing is known while it is still asked");
@@ -835,6 +835,108 @@ fn a_card_says_that_its_transcripts_device_cant_be_reached() {
         result: Err(transcript_location::Unavailable::MetadataMissing),
     }));
     assert!(!says(&app), "it answered that there is none");
+}
+/// A device that didn't answer in time is named on the card, beside a button
+/// that looks as it does when it works.
+#[test]
+fn a_card_says_that_its_transcripts_device_took_too_long() {
+    let (mut app, card, session) = app_and_session();
+    app.fail_runtime(card, "It ended".into());
+    let operation = probing(&mut app, card, &session);
+    drop(app.update_terminal_failure(Action::Probed {
+        card,
+        operation,
+        result: Err(transcript_location::Unavailable::DeviceSilent),
+    }));
+    assert!(
+        rendered_nodes(&app, card)
+            .iter()
+            .any(|(_, label, ..)| label == "The device took too long to look for the transcript.")
+    );
+    assert!(rendered_button(&app, card, TRY_UNANSWERED).is_some());
+}
+/// What is known of a device stands while it is asked again, so no button of
+/// the card or of an ended terminal's footer moves beneath the pointer.
+#[test]
+fn asking_a_device_again_moves_nothing() {
+    for why in [
+        transcript_location::Unavailable::DeviceUnreachable,
+        transcript_location::Unavailable::DeviceSilent,
+    ] {
+        let (mut app, card, session) = app_and_session();
+        app.fail_runtime(card, "It ended".into());
+        let _ = app.workspace.resize_viewport(1200.0);
+        let operation = probing(&mut app, card, &session);
+        drop(app.update_terminal_failure(Action::Probed {
+            card,
+            operation,
+            result: Err(why),
+        }));
+        let shown = |app: &Cagents| {
+            let props = footer_props(app, card, &session);
+            (
+                buttons_laid_out(app, card, 900.0),
+                footer_laid_out(card, &props, 420.0),
+            )
+        };
+        let before = shown(&app);
+        app.terminal_failure.probes.get_mut(&card).unwrap().retry_at = Instant::now();
+        drop(app.terminal_transcript_probes());
+        let probe = &app.terminal_failure.probes[&card];
+        assert!(probe.pending && probe.operation != operation, "asked again");
+        assert_eq!(shown(&app), before, "{why:?}");
+    }
+}
+/// A narrow ended terminal's footer goes on beneath itself: how it ended reads
+/// in full, and no button, the main one above all, is squeezed or cut.
+#[test]
+fn a_narrow_ended_footer_keeps_its_words_and_buttons_whole() {
+    let (mut app, card, session) = app_and_session();
+    app.fail_runtime(card, "It ended".into());
+    let operation = probing(&mut app, card, &session);
+    drop(app.update_terminal_failure(Action::Probed {
+        card,
+        operation,
+        result: Ok(()),
+    }));
+    let mut props = footer_props(&app, card, &session);
+    let main = {
+        let actions = props.actions.as_mut().expect("the footer's own actions");
+        actions.relaunch = super::super::terminal_end_ui::TerminalRelaunch::NewTerminal;
+        actions.relaunch.label()
+    };
+    let headline = props.report.headline.clone();
+    let (_, wide) = footer_laid_out(card, &props, 1200.0);
+    for label in [
+        main,
+        "Copy details",
+        "Open transcript folder",
+        headline.as_str(),
+    ] {
+        assert!(
+            wide.iter().any(|(name, _)| name == label),
+            "{label}: {wide:?}"
+        );
+    }
+    let sizes = |nodes: &[(String, iced_accessibility::accesskit::Rect)]| {
+        nodes
+            .iter()
+            .map(|(label, at)| (label.clone(), at.width().round(), at.height().round()))
+            .collect::<Vec<_>>()
+    };
+    for width in [330.0, 420.0] {
+        let (height, narrow) = footer_laid_out(card, &props, width);
+        for (label, at) in &narrow {
+            assert!(
+                at.x0 >= 0.0
+                    && at.x1 <= f64::from(width)
+                    && at.y0 >= 0.0
+                    && at.y1 <= f64::from(height),
+                "{label} at {at:?} in {width}x{height}"
+            );
+        }
+        assert_eq!(sizes(&narrow), sizes(&wide), "{width}");
+    }
 }
 /// In a narrow pane the card's buttons go on beneath each other: none is
 /// squeezed or runs out of the card.
@@ -969,10 +1071,37 @@ fn nodes_laid_out<T>(
     width: f32,
     read: impl Fn(&iced_accessibility::accesskit::Node) -> Option<T>,
 ) -> Vec<T> {
+    laid_out(app.card_view(card, true, false), width, read).1
+}
+fn footer_props(
+    app: &Cagents,
+    card: CardId,
+    session: &TerminalSession,
+) -> super::super::terminal_end_ui::EndedTerminalFooterProps {
+    app.ended_terminal_footer_props(card, session, false)
+}
+/// How high an ended terminal's footer is at this width, and everything in it
+/// that has a name, with where it stands.
+fn footer_laid_out(
+    card: CardId,
+    props: &super::super::terminal_end_ui::EndedTerminalFooterProps,
+    width: f32,
+) -> (f32, Vec<(String, iced_accessibility::accesskit::Rect)>) {
+    laid_out(
+        super::super::terminal_end_ui::ended_terminal_footer_view(card, props),
+        width,
+        |node| Some((node.label()?.to_owned(), node.bounds()?)),
+    )
+}
+/// The height of `element` at this width, and what `read` finds in it.
+fn laid_out<T>(
+    mut element: Element<'_, Message>,
+    width: f32,
+    read: impl Fn(&iced_accessibility::accesskit::Node) -> Option<T>,
+) -> (f32, Vec<T>) {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = app.card_view(card, true, false);
     let mut tree = Tree::new(&element);
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -983,12 +1112,13 @@ fn nodes_laid_out<T>(
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    nodes
+    let found = nodes
         .root()
         .iter()
         .chain(nodes.children())
         .filter_map(|entry| read(entry.node()))
-        .collect()
+        .collect();
+    (node.size().height, found)
 }
 /// The (enabled, description) of the failure pane's button whose name
 /// starts with `name`, as assistive technology reads it.

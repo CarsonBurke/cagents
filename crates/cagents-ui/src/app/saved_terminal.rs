@@ -1243,7 +1243,7 @@ impl Cagents {
             .into(),
         ];
         content.extend(
-            self.unreachable_transcript(card)
+            self.transcript_device_notice(card)
                 .map(|reason| design::caption(reason).into()),
         );
         content.push(widget::flex_row(controls).spacing(space::S as u16).into());
