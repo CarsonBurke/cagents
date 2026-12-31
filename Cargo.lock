@@ -1564,6 +1564,7 @@ dependencies = [
  "cagents-source-control",
  "crossbeam-channel",
  "directories",
+ "fancy-regex",
  "foldhash 0.2.0",
  "glob",
  "hayro",

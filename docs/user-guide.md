@@ -2545,6 +2545,9 @@ the moment an alert is sent can lose or repeat it.
 - **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.
+- Lines longer than 2,048 bytes stay editable in plain text. The editor skips
+  syntax coloring on those lines, so a comment or code block that starts or
+  ends there can also affect how the next lines look.
 - Editor settings can override the terminal font family and size. **Ctrl+=**,
   **Ctrl+-**, and **Ctrl+0** zoom or reset the focused editor, diff, or terminal.
 
