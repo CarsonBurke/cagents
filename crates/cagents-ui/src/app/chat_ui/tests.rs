@@ -21586,7 +21586,7 @@ fn refuse_image_paste(app: &mut Cagents, target: Target) {
 }
 
 /// Gives `app` a session writer on a fresh store in `directory`.
-fn open_session(app: &mut Cagents, directory: &Path) {
+pub(super) fn open_session(app: &mut Cagents, directory: &Path) {
     open_session_at(app, directory.join("state.sqlite3"), "boot-test");
 }
 

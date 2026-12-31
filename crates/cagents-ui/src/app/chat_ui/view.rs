@@ -4311,8 +4311,14 @@ impl Cagents {
             .shown_model()
             .id
             .or_else(|| crate::chat::fresh::claude_option(&launch.recipe.arguments, "--model"));
-        let mut accounts = self.chat_accounts_for_model(launch.provider, &launch.recipe, model)?;
-        if runtime.said_out_of_usage().is_some() {
+        let mut accounts =
+            self.chat_accounts_for_model(launch.provider, runtime.next_recipe(), model)?;
+        accounts.leaves = runtime
+            .next_account
+            .as_ref()
+            .and_then(|_| self.chat_account_name(launch.provider, &launch.recipe));
+        accounts.movable = self.can_pick_next_account(runtime);
+        if runtime.said_out_of_usage().is_some() && accounts.leaves.is_none() {
             accounts.gauge = accounts.gauge.filter(|gauge| !gauge.out);
         }
         Some(accounts)

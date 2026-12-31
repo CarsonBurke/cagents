@@ -2,6 +2,7 @@
 //! the parts that need it.
 
 use super::*;
+use crate::account::routing::Hold;
 
 /// An older window may still ask for a merged worktree to be removed by
 /// itself. It is admitted like any request, and the worktree stays.
@@ -97,6 +98,9 @@ pub(super) fn switch_account(
             }
         })?;
     let shared = admit()?;
+    // A window records so where the person picked the account, and only then:
+    // a conversation that is to stay where it is never moves by itself.
+    let chosen = Hold::recorded(&replacement.launch.recipe) == Some(Hold::Pinned);
     let response = crate::host::chat::recover_account(
         host,
         client_id,
@@ -107,7 +111,7 @@ pub(super) fn switch_account(
             shared: Some(shared),
             until,
             withdrawn: &withdrawn,
-            chosen: false,
+            chosen,
             keeps_settings: true,
             carried_queue: None,
         }),

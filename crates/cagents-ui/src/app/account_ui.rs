@@ -4690,6 +4690,12 @@ pub(super) struct ChatAccounts<'a> {
     /// Why a new conversation starts on another account than the reader's
     /// default, where this is that default or the account in its place.
     pub rerouted: Option<&'static str>,
+    /// Whether another account can be picked though the conversation has
+    /// started.
+    pub movable: bool,
+    /// The account a started conversation leaves with its next message, by
+    /// name, where the one shown was picked for that.
+    pub leaves: Option<&'a str>,
 }
 
 fn missing_device_cli(provider: Provider, device: &str) -> String {

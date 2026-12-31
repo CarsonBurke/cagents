@@ -225,6 +225,7 @@ mod make_default;
 pub use make_default::DefaultPart;
 mod new_chat_scope;
 mod new_defaults;
+mod next_account;
 use new_chat_scope::carry_project_unchosen;
 pub use new_chat_scope::{DeviceWindow, ScopeKind};
 mod opening_name;
@@ -841,6 +842,8 @@ struct AutomaticSend {
     /// The composer revision that was sent; an edit since then sends nothing.
     revision: u64,
     mode: PromptMode,
+    /// The person picked the account, so the chat keeps it.
+    chosen: bool,
     settings: SendSettings,
     cancel: SwitchCancel,
     /// How far the switch had gone when the person cancelled the send.
@@ -4803,6 +4806,9 @@ pub(super) struct Runtime {
     /// The account the reader last moved this draft to, and the model it
     /// showed then, so that the composer can say when that one is replaced.
     moved_with_model: Option<(AccountId, String)>,
+    /// The account picked for this started chat's next message, while the
+    /// chat still runs on another.
+    next_account: Option<next_account::NextAccount>,
     preparation: preparation::State,
     find: Option<String>,
     /// The groups Find matched, in transcript order. Every turn asks whether

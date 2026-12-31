@@ -1067,13 +1067,16 @@ impl Cagents {
                 } else {
                     None
                 };
+                let picks = self
+                    .chat_runtime(target)
+                    .is_some_and(|runtime| self.can_pick_next_account(runtime));
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
                 runtime.close_footer_menus();
                 runtime.picker_keyboard = false;
                 runtime.picker_opener = None;
-                runtime.account_picker = listed.is_some() && runtime.choosing();
+                runtime.account_picker = listed.is_some() && (runtime.choosing() || picks);
                 runtime.model_picker = None;
                 runtime.close_scope_picker();
                 runtime.permission_picker = false;

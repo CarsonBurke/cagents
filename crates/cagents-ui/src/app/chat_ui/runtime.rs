@@ -2427,6 +2427,7 @@ impl Runtime {
             draft_mode_chosen: false,
             unlisted_preference: None,
             moved_with_model: None,
+            next_account: None,
             target,
             session,
             snapshot: Arc::new(Snapshot {
@@ -3773,6 +3774,8 @@ impl Runtime {
             Self::bump_global_label_revision();
         }
         self.session = session;
+        self.next_account
+            .take_if(|next| !next.is_ahead_of(&self.session));
     }
 
     /// Has the chat's pull request links labeled again after this update.
@@ -3976,7 +3979,9 @@ impl Runtime {
     ) -> bool {
         ((held_for_update || self.going_followups().next().is_some()) && mode != PromptMode::Steer
             || mode == PromptMode::Queue
-                && !self.snapshot.capabilities.queue
+                // The provider's own queue goes with its process, on the
+                // account it runs on.
+                && (!self.snapshot.capabilities.queue || self.next_account.is_some())
                 && self.turn_under_way())
             && !self.disconnected
             && !self.snapshot.exited

@@ -2154,6 +2154,15 @@ impl Cagents {
         } else if latest.ready && !latest.exited {
             runtime.woken_for_followups = false;
         }
+        if !starting
+            && self.queue_goes_to_next_account(target)
+            && !self.chat_submit_blocked(&Action::Submit(target, PromptMode::Send))
+        {
+            return self.submit_queue(target);
+        }
+        let Some(runtime) = self.chat_card_runtime_mut(target) else {
+            return Task::none();
+        };
         // Held follow-ups wait until a message just sent has shown, which
         // is when the turn it starts can be seen.
         if latest.ready

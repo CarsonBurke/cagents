@@ -352,7 +352,7 @@ impl Cagents {
         match command {
             GlobalShortcut::ChatAccount => {
                 let launch = &runtime.session.launch;
-                runtime.choosing()
+                (runtime.choosing() || self.can_pick_next_account(runtime))
                     && self
                         .chat_accounts(launch.provider, &launch.recipe)
                         .is_some_and(|accounts| accounts.choosable)
@@ -642,10 +642,8 @@ impl Cagents {
                 .position(|row| row.selected)?;
             new_chat_scope::scope_row_control(card, index)
         } else if runtime.account_picker {
-            let accounts = self.chat_accounts(
-                runtime.session.launch.provider,
-                &runtime.session.launch.recipe,
-            )?;
+            let accounts =
+                self.chat_accounts(runtime.session.launch.provider, runtime.next_recipe())?;
             let index = accounts.choices.iter().position(|choice| choice.selected)?;
             card_control_id(card, &format!("chat-account-choice-{index}"))
         } else {
@@ -1069,9 +1067,10 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        let refusal = if !runtime.is_draft() {
-            Some(refused::ACCOUNT_STAYS.into())
-        } else if account
+        if !runtime.is_draft() {
+            return self.choose_next_account(target, id);
+        }
+        let refusal = if account
             .as_ref()
             .is_none_or(|account| account.provider != runtime.session.launch.provider)
         {
@@ -1494,17 +1493,7 @@ impl Cagents {
         {
             return None;
         }
-        if !runtime.is_draft()
-            && (!runtime.snapshot.ready
-                || runtime.snapshot.busy
-                || runtime.snapshot.waiting
-                || !runtime.snapshot.requests.is_empty()
-                || !runtime.snapshot.queued_messages.is_empty()
-                || !runtime.commands.is_idle()
-                || runtime.turn_under_way()
-                || !runtime.followups.is_empty()
-                || runtime.disconnected
-                || runtime.snapshot.exited)
+        if !runtime.is_draft() && (!runtime.rests_between_turns() || !runtime.followups.is_empty())
         {
             return None;
         }
@@ -1626,7 +1615,12 @@ impl Cagents {
         if !runtime.commands.is_idle() || self.chat_ui.routing_sends.contains_key(&target) {
             return Task::none();
         }
-        let current = self.account_to_leave(runtime);
+        // One picked for the next message needs no usage found for it.
+        let current = runtime
+            .next_account
+            .is_none()
+            .then(|| self.account_to_leave(runtime))
+            .flatten();
         let mut refresh = Task::none();
         let refusal = if let Some(refusal) = runtime.queue_submit_refusal() {
             Some(refusal.to_owned())
@@ -1952,6 +1946,19 @@ impl Cagents {
         revision: u64,
         mode: PromptMode,
     ) -> Task<Message> {
+        self.send_on_account(target, account, revision, mode, false)
+    }
+
+    /// As [`Self::send_on_automatic_account`], where `chosen` says the person
+    /// picked the account.
+    pub(super) fn send_on_account(
+        &mut self,
+        target: Target,
+        account: Account,
+        revision: u64,
+        mode: PromptMode,
+        chosen: bool,
+    ) -> Task<Message> {
         if self.chat_runtime(target).is_some_and(Runtime::is_draft) {
             let held_for_update = self.chat_held_for_update(target);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
@@ -1979,6 +1986,7 @@ impl Cagents {
         let send = AutomaticSend {
             revision,
             mode,
+            chosen,
             settings: SendSettings::shown(runtime),
             cancel: SwitchCancel::default(),
             cancelled: None,
@@ -2644,7 +2652,7 @@ impl Cagents {
             return Task::none();
         }
         use account::routing::Hold;
-        if submit.is_none() {
+        if submit.as_ref().is_none_or(|send| send.chosen) {
             // The person chose this account for it.
             Hold::Pinned.record(&mut replacement.launch.recipe);
         } else if Hold::recorded(&replacement.launch.recipe).is_none() {

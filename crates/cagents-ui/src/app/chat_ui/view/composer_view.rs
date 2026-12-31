@@ -18,6 +18,10 @@ fn transfer_row<'a>(
         .into()
 }
 
+/// Said of the account of a chat that nobody tied to it.
+const MOVES_WHEN_OUT: &str =
+    "If this account runs out, your next message moves to one with usage left.";
+
 /// The footer's controls for the conversation's account and agent, each absent
 /// where it is hidden or there is nothing to choose.
 #[derive(Default)]
@@ -1368,8 +1372,9 @@ impl Runtime {
         crate::interaction::tooltip_above(button, tip)
     }
 
-    /// A draft can explicitly pin its account. Started conversations display
-    /// their current account; automatic routing may hand off between turns.
+    /// A draft starts on the account picked here. A started Claude or Codex
+    /// chat goes to it with its next message, and until then shows the account
+    /// it will have. Others only show theirs.
     pub(super) fn account_picker<'a>(
         &'a self,
         accounts: ChatAccounts<'a>,
@@ -1439,10 +1444,7 @@ impl Runtime {
             (_, Some(reason)) => tip.note(reason.to_owned()),
             _ => tip,
         };
-        if transitioning || !self.choosing() || !accounts.choosable {
-            // Manual choices are made before the first message. Automatic
-            // routing can hand off later at a safe idle boundary.
-            //
+        if transitioning || !(self.choosing() || accounts.movable) || !accounts.choosable {
             // The glyph says nothing to a screen reader and the name beside
             // it may be cut short or left out, so the two are one node that
             // says both, which the tooltip then describes.
@@ -1469,7 +1471,7 @@ impl Runtime {
                             "The only account signed in for this agent."
                         } else {
                             match accounts.held {
-                                None => "If this account runs out, your next message moves to one with usage left.",
+                                None => MOVES_WHEN_OUT,
                                 Some(HeldBy::Conversation) => {
                                     "Pinned to this chat. Start a new one to use another account."
                                 }
@@ -1539,6 +1541,16 @@ impl Runtime {
         let tip = match self.rerouted(&accounts) {
             Some(why) => tip.note(why),
             None => tip,
+        };
+        let tip = match (accounts.leaves, accounts.held) {
+            (Some(last), _) if self.turn_under_way() => tip.note(format!(
+                "Your next message after this turn moves the chat here from {last}."
+            )),
+            (Some(last), _) => tip.note(format!(
+                "Your next message moves the chat here from {last}."
+            )),
+            (None, None) if !self.is_draft() => tip.note(MOVES_WHEN_OUT),
+            _ => tip,
         };
         let anchor = crate::interaction::menu_tooltip_above(anchor, usage(tip), open);
         let choices = open.then(|| {
@@ -1722,6 +1734,22 @@ impl Runtime {
                 );
             } else {
                 rows.extend(listed);
+            }
+            // The accounts to move to cost this once; staying doesn't.
+            if !self.is_draft()
+                && let Some(tokens) = self.reread_on_move()
+            {
+                rows.push(
+                    widget::container(
+                        design::caption(format!(
+                            "Switching rereads {} tokens",
+                            super::token_count(tokens)
+                        ))
+                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                    )
+                    .padding([step::GAP_XS, step::GAP_S])
+                    .into(),
+                );
             }
             rows.push(
                 widget::button::custom(design::caption("Manage accounts…"))
