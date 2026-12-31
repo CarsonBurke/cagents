@@ -551,6 +551,24 @@ choose_shipped() {
     fi
 }
 
+# Main's curated summary of TAG at the commit $1, or nothing.
+summary_at() {
+    repository_git show "$1:website/releases.json" 2>/dev/null \
+        | jq -c --arg tag "$TAG" '.[] | select(.tag == $tag)' 2>/dev/null || :
+}
+
+# A summary written on main after SHA can name what SHA leaves out: shows that
+# beside it.
+print_summary_left_out() {
+    local left_out
+    [[ $(summary_at "$1") != "$(summary_at "$MAIN")" ]] || return 0
+    left_out=$("$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" --from "$1" --to "$MAIN") || exit 1
+    [[ -n $left_out ]] || return 0
+    printf 'That summary was written on main after this commit. Check that it names nothing the commit leaves out:\n\n'
+    sed 's/^./  &/' <<< "$left_out"
+    printf '\n'
+}
+
 # What people will read about SHA before they update, without Markdown's escapes.
 print_shipped_notes() {
     local notes summary changes summaries where='on main'
@@ -571,6 +589,7 @@ print_shipped_notes() {
     fi
     [[ $where == 'on main' ]] \
         || printf 'A summary corrected on main since does not reach these notes: the release workflow of that commit takes its own.\n\n'
+    [[ $summaries == "$1" ]] || print_summary_left_out "$1"
 }
 
 # Best-effort cancels queued or running qualification runs on main whose commit
@@ -604,6 +623,7 @@ confirm_shipped() {
 # signs its files.
 start_shipped() {
     local sha=$1
+    require_signable_notes "$sha"
     tag_commit "$sha"
     require_admission "$sha"
     record_fw16_tests "$sha"

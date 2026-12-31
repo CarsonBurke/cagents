@@ -613,7 +613,10 @@ this way, so the notes that `cut` and `ship` print are the ones that are signed,
 unless main's summary changes in between. Before that, a bundle has the summary of
 its own commit. A tag runs its own commit's workflow, so for a commit from before
 the workflow asked main, `ship` and `cut --actions` print the summary in that commit,
-and say so. The release body takes main's summary once more as it is published.
+and say so. If the summary on main was changed after the commit, `ship` shows the
+changes the commit leaves out beside it, as it may name one of them. A list the check
+refuses, or a summary too long to sign, stops `cut` and `ship` before anything is
+tagged or pushed. The release body takes main's summary once more as it is published.
 
 The notes cover what is new to most people: everything since the newest release
 that was offered to everybody when the tag was made. They pass over nightlies,

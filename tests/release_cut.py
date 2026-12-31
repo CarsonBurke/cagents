@@ -792,12 +792,60 @@ class ReleaseCut(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("\n\n  Share chats.\n", result.stdout)
         self.assertNotIn("corrected on main since", result.stdout)
+        # Nothing people notice came between that commit and the summary.
+        self.assertNotIn("was written on main after", result.stdout)
         for sha, shown in ((before, False), (after, True)):
             result = self.release("cut", "--actions", "--commit", sha)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual("  Share chats" in result.stdout, shown)
             self.assertEqual("Their summary is the one in that commit" in result.stdout, not shown)
             self.git("tag", "-d", "v0.2.4")
+
+    def test_ship_shows_what_a_commit_leaves_out_beside_a_summary_written_after_it(self):
+        website = self.repo / "website/releases.json"
+        workflow = self.repo / ".github/workflows/release.yml"
+        for path in (website, workflow):
+            path.parent.mkdir(parents=True)
+        shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
+        summary = [{"tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}]
+        website.write_text(json.dumps(summary))
+        chosen = self.commit("feat(chat): share a chat")
+        self.commit("perf(disk): write less to disk")
+        self.git("push", "-q", "origin", "main")
+        self.qualified({chosen: True})
+        warned = "That summary was written on main after this commit."
+        self.assertNotIn(warned, self.release("ship", "--dry-run").stdout)
+        summary[0]["new"].append("It writes less to disk.")
+        website.write_text(json.dumps(summary))
+        self.commit("Summarize 0.2.4")
+        self.git("push", "-q", "origin", "main")
+        result = self.release("ship", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, rf"  - It writes less to disk\.\n[^$]*{warned} Check that it names nothing the commit "
+                                        r"leaves out:\n\n  ### Faster\n  - Write less to disk\n")
+
+    def test_a_summary_that_cannot_be_signed_stops_a_release_before_its_tag_is_pushed(self):
+        sha, _ = self.shippable()
+        workflow = self.repo / ".github/workflows/release.yml"
+        shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
+        sha = self.commit("feat(chat): search")
+        self.git("push", "-q", "origin", "main")
+        self.qualified({sha: True})
+        self.assertEqual(self.release("cut", "--actions", "--commit", sha).returncode, 0)
+        website = self.repo / "website/releases.json"
+        entry = {"tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}
+        for text, reason in ((json.dumps([entry | {"headline": "x" * 70000}]).encode(), "is too long"),
+                             (b'[{"tag": "\xff"}]', "can't decode byte 0xff"),
+                             (json.dumps([entry | {"tag": "v0\n::error::"}]).encode(), "is not a stable vX.Y.Z tag")):
+            website.write_bytes(text)
+            self.commit("Summarize 0.2.4")
+            self.git("push", "-q", "origin", "main")
+            for command in (("ship", "--yes", "--commit", sha), ("publish", "0.2.4", "--actions", "--yes"),
+                            ("cut", "--actions", "--commit", sha)):
+                refused = self.release(*command)
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertIn(reason, refused.stderr)
+        self.assertEqual(self.git("ls-remote", "--tags", "origin", "v0.2.4"), "")
 
     def after_a_nightly(self):
         """Main at 0.2.5 after the nightly v0.2.4, with a summary of each, and

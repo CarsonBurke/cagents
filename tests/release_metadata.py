@@ -618,6 +618,9 @@ class ReleaseMetadata(unittest.TestCase):
             self.assertIn(warned, result.stderr)
             self.assertEqual([line for line in result.stderr.splitlines() if line.startswith("::")], result.stderr.splitlines())
             self.assertEqual(len(result.stderr.splitlines()), 1)
+            strict = run("notes", "--repository", str(repository), "--to", "HEAD", "--version", "1.0.1", "--strict", check=False)
+            self.assertEqual((strict.returncode != 0, strict.stdout), (True, ""))
+            self.assertIn("cannot have their curated summary", strict.stderr)
         # One that leaves no room for the changes is refused before anything is tagged.
         path.write_text(json.dumps([{"tag": "v1.0.1", "date": "2026-01-02", "headline": "x" * metadata.NOTES_LIMIT, "new": ["One."]}]))
         git("add", "website/releases.json")
