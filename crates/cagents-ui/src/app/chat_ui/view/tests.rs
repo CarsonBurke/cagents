@@ -6422,6 +6422,40 @@ fn native_task_emits_nothing(task: Task<Message>) -> bool {
     empty
 }
 
+// Acknowledging a parent-history page request starts the history-space deadline
+// watch (`Action::HistorySpaceDue`) without issuing any widget scroll snap.
+fn native_task_emits_only_history_watch(task: Task<Message>, target: Target) -> bool {
+    use iced::futures::StreamExt;
+    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+        return false;
+    };
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let ok = executor.block_on(async {
+        let mut watches = 0usize;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(effect) = stream.next().await {
+                match effect {
+                    iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                        Action::HistorySpaceDue(watched, _),
+                    ))) if watched == target => {
+                        watches += 1;
+                    }
+                    _ => return false,
+                }
+            }
+            watches == 1
+        })
+        .await
+        .expect("history-space watch stream must settle under paused time")
+    });
+    executor.shutdown_background();
+    ok
+}
+
 #[test]
 fn native_paginated_latest_waits_for_newest_source_after_ack_and_preserves_child_and_failure_readers()
  {
@@ -6868,10 +6902,17 @@ fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacemen
             );
         }
         if expected.is_some() {
-            assert!(
-                native_task_emits_nothing(ack),
-                "resumed fetch cannot issue a new reader snap"
-            );
+            if matches!(case, "failure" | "child") {
+                assert!(
+                    native_task_emits_nothing(ack),
+                    "failed or child-selected fetch cannot issue a new reader snap or watch"
+                );
+            } else {
+                assert!(
+                    native_task_emits_only_history_watch(ack, target),
+                    "resumed fetch cannot issue a new reader snap"
+                );
+            }
         }
         if case == "failure" {
             assert_eq!(reader.frame().read().top, expected.unwrap());
