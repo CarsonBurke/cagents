@@ -1321,6 +1321,19 @@ impl SidebarState {
         }
     }
 
+    /// Replaces when the chats of each row outside the channels were last at
+    /// work, from [`Self::chat_rows`].
+    pub fn set_row_last_active(&mut self, last_active: BTreeMap<ChatRow, u64>) {
+        if self.nav.row_last_active != last_active {
+            self.nav.row_last_active = last_active;
+        }
+    }
+
+    /// When `row`'s chats were last at work, once none is.
+    pub fn row_last_active(&self, row: ChatRow) -> Option<u64> {
+        self.nav.row_last_active(row)
+    }
+
     /// What `row`'s resting chats left running, if anything, as its tooltip
     /// says it.
     pub fn row_background(&self, row: ChatRow) -> Option<&str> {

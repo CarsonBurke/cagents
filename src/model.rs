@@ -2349,6 +2349,11 @@ pub struct UnsentText {
     pub automations: Vec<crate::automations::UnsentAutomation>,
     #[serde(default)]
     pub commands: Vec<crate::commands::UnsentCommand>,
+    /// What each bot did as the person last saved it or turned it on in this
+    /// window, by its [`crate::automations::Automation::what_it_does`]. It is
+    /// no text of the person's: turning such a bot on again asks nothing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agreed_bots: BTreeMap<Uuid, String>,
     /// The chat being written over the window, in no channel yet.
     #[serde(default)]
     pub chat: Option<UnsentChat>,

@@ -2067,9 +2067,9 @@ pub(super) fn menu<'a>(
                 crate::ui_controls::popover_item(
                     Icon::Minus,
                     if account.account.can_forget() {
-                        format!("{}…", forget_label(&account.account))
+                        forget_label(&account.account).to_owned()
                     } else {
-                        "Remove account…".to_owned()
+                        "Remove account".to_owned()
                     },
                     String::new(),
                     action(Action::Remove(id.clone())),

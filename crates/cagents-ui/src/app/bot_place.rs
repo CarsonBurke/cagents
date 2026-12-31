@@ -424,6 +424,11 @@ impl Cagents {
         self.bot_places.asked_chat = Some(id);
     }
 
+    /// The chat asked for of bot `id` doesn't come: its run was refused.
+    pub(super) fn no_bot_chat_comes(&mut self, id: Uuid) {
+        self.bot_places.asked_chat.take_if(|asked| *asked == id);
+    }
+
     /// Takes the page out of the strip on screen. It keeps what it shows.
     fn take_page_away(&mut self, page: CardId) -> Task<Message> {
         self.file_page_apart(page);

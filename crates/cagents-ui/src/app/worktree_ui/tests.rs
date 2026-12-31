@@ -2343,6 +2343,36 @@ fn a_directory_is_placed_as_comparing_every_worktree_places_it() {
                 "{path}"
             );
         }
+        // A workspace can open a listed folder or row. A shared pane
+        // also recognizes the project's Git directory and its parent.
+        for (path, checkout, scope) in [
+            ("/shared", Some(("/repo/.git", true)), "/repo/.git"),
+            (
+                "/main/feature",
+                Some(("/moved/git-dir", true)),
+                "/moved/git-dir",
+            ),
+            ("/repo/docs", Some(("/repo/docs", false)), "/repo/docs"),
+            ("/moved/git-dir", None, "/moved/git-dir"),
+            ("/other", None, "/other/.git"),
+            ("/repo/src", None, ""),
+        ] {
+            let path = Path::new(path);
+            assert_eq!(
+                app.checkout_project(path)
+                    .map(|(project, row)| (project.repository.as_path(), row.is_some())),
+                checkout.map(|(repository, row)| (Path::new(repository), row)),
+                "{path:?}"
+            );
+            assert_eq!(
+                app.worktree_view_scope(path),
+                (!scope.is_empty()).then(|| crate::workspace_model::views::Scope::Worktree {
+                    repository: scope.into(),
+                    path: path.to_owned(),
+                }),
+                "{path:?}"
+            );
+        }
         // One project's own worktrees, though another's is nearer.
         let first = app
             .sidebar_model

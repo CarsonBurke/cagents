@@ -994,6 +994,7 @@ impl Dialog {
                 .on_input(|title| Message::MergePullRequest(Action::Title(title)))
                 .into(),
             field::editor("Commit description", &self.body)
+                .on_surface(crate::design::dialog_base)
                 .id(body_focus_id())
                 .placeholder("Description (optional)")
                 .size(design::text_body())

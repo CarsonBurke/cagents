@@ -1,4 +1,4 @@
-//! Which running step a pending approval is about.
+//! Which running step a pending request is about.
 //!
 //! A request doesn't name its step. What it asks to run or change is the same
 //! text the step carries, so the two are matched by that, and only where one
@@ -12,11 +12,23 @@ use super::*;
 use crate::agent::ActivityState;
 use crate::sidebar::AttentionState;
 
-/// The steps of the agent's own that its pending approvals are about.
+/// How much of a plan's start is compared.
+const PLAN_COMPARED: usize = 256;
+
+/// A request, and the step it asks about, by their IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Asked {
+    request: String,
+    step: String,
+}
+
+/// The steps of the agent's own that its pending requests are about.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct AskedSteps {
-    /// By item.
-    known: Arc<[String]>,
+    /// Those an approval asks to run.
+    known: Arc<[Asked]>,
+    /// The one that proposes the plan waiting for an answer.
+    plan: Option<Asked>,
     /// An approval names no step, and only one runs, whose text doesn't say
     /// otherwise, so that is the one.
     only_running: bool,
@@ -24,15 +36,17 @@ pub(super) struct AskedSteps {
 
 impl AskedSteps {
     pub(super) fn read(snapshot: &Snapshot, provider: Provider) -> Self {
-        let mut approvals = snapshot
-            .requests
-            .iter()
-            .filter(|request| request.wait() == ActivityState::Approval)
-            .peekable();
+        let waits = |request: &&chat::Request| {
+            request.kind == chat::RequestKind::Plan || request.wait() == ActivityState::Approval
+        };
         // What runs last may be past the loaded window.
-        if approvals.peek().is_none() || snapshot.has_later {
+        if snapshot.has_later || !snapshot.requests.iter().any(|request| waits(&request)) {
             return Self::default();
         }
+        let approvals = snapshot
+            .requests
+            .iter()
+            .filter(|request| request.wait() == ActivityState::Approval);
         let running: Vec<&chat::Item> = snapshot
             .items
             .iter()
@@ -53,7 +67,10 @@ impl AskedSteps {
                 .zip(&fit)
                 .filter(|(_, fit)| own == Some(true) && **fit == Some(true));
             match (fitting.next(), fitting.next()) {
-                (Some((step, _)), None) => known.push(step.id.clone()),
+                (Some((step, _)), None) => known.push(Asked {
+                    request: request.id.clone(),
+                    step: step.id.clone(),
+                }),
                 // Whose request this is isn't known either, unless there is
                 // nobody else.
                 _ => {
@@ -64,9 +81,58 @@ impl AskedSteps {
         }
         Self {
             known: known.into(),
+            plan: proposed(&snapshot.requests, &running),
             only_running: unknown && running.len() == 1,
         }
     }
+
+    fn all(&self) -> impl Iterator<Item = &Asked> {
+        self.known.iter().chain(&self.plan)
+    }
+
+    /// Whether `item`, a card for other agents' work if `is_card`, says
+    /// nothing its request doesn't while that waits for an answer. A card for
+    /// other agents' work says how that goes, unless it is the plan itself.
+    pub(super) fn stands_for(&self, item: &str, is_card: bool) -> bool {
+        self.plan.as_ref().is_some_and(|plan| plan.step == item)
+            || !is_card && self.known.iter().any(|asked| asked.step == item)
+    }
+
+    /// The step the request `request` is about.
+    pub(super) fn of_request(&self, request: &str) -> Option<&str> {
+        self.all()
+            .find(|asked| asked.request == request)
+            .map(|asked| asked.step.as_str())
+    }
+}
+
+/// The step that proposes the plan one of `requests` shows, unless there
+/// could be another.
+fn proposed(requests: &[chat::Request], running: &[&chat::Item]) -> Option<Asked> {
+    let mut plans = requests
+        .iter()
+        .filter(|request| request.kind == chat::RequestKind::Plan);
+    let mut steps = running.iter().filter_map(|item| match &item.content {
+        ItemContent::Tool { name, input, .. } if name == "ExitPlanMode" => Some((*item, input)),
+        _ => None,
+    });
+    let (request, None) = (plans.next()?, plans.next()) else {
+        return None;
+    };
+    let ((step, input), None) = (steps.next()?, steps.next()) else {
+        return None;
+    };
+    // Claude can leave the plan in its file. Where the step has one, it is
+    // the one the request shows, which can say more and be cut short.
+    let written = serde_json::from_str::<serde_json::Value>(input).ok()?;
+    let same = written["plan"].as_str().is_none_or(|plan| {
+        let start: String = plan.trim().chars().take(PLAN_COMPARED).collect();
+        request.description.contains(&start)
+    });
+    same.then(|| Asked {
+        request: request.id.clone(),
+        step: step.id.clone(),
+    })
 }
 
 /// Whether the agent itself asks, rather than one of its subagents, whose
@@ -128,9 +194,21 @@ impl Runtime {
         self.asked_steps()
             .known
             .iter()
+            .map(|asked| &asked.step)
             .filter(|step| !self.is_coordination_card(step))
             .cloned()
             .collect()
+    }
+
+    /// Since when the step that `request` is about has stood, waiting for it.
+    pub(super) fn asked_since(&self, request: &str) -> Option<disclosure::Elapsed> {
+        let asked = self.asked_steps();
+        let step = asked.of_request(request)?;
+        let item = self.snapshot.items.iter().find(|item| item.id == step)?;
+        Some(disclosure::Elapsed::live(
+            item.started_at?,
+            self.shared_source_clock(),
+        ))
     }
 
     /// Whether an approval that names no step can only be about the one that
@@ -236,7 +314,8 @@ mod tests {
             ..Snapshot::default()
         };
         let asked = AskedSteps::read(&snapshot, provider);
-        (asked.known.to_vec(), asked.only_running)
+        let known = asked.known.iter().map(|asked| asked.step.clone());
+        (known.collect(), asked.only_running)
     }
 
     fn ids(ids: &[&str]) -> Vec<String> {
@@ -376,8 +455,52 @@ mod tests {
             ..Snapshot::default()
         };
         let read = |snapshot: &Snapshot| AskedSteps::read(snapshot, Provider::Claude);
-        assert_eq!(read(&snapshot).known.to_vec(), ids(&["one"]));
+        let request = snapshot.requests[0].id.clone();
+        assert_eq!(read(&snapshot).of_request(&request), Some("one"));
         snapshot.has_later = true;
         assert_eq!(read(&snapshot), AskedSteps::default());
+    }
+
+    /// The plan's own step is the one its request shows, whether or not the
+    /// step holds it. One that proposes another isn't.
+    #[test]
+    fn a_plan_is_matched_to_the_step_that_proposes_it() {
+        let proposes = |id: &str, input: serde_json::Value| {
+            step(
+                id,
+                ItemContent::Tool {
+                    name: "ExitPlanMode".into(),
+                    input: input.to_string(),
+                    output: String::new(),
+                    status: chat::ToolStatus::Running,
+                },
+            )
+        };
+        let request = chat::Request {
+            kind: chat::RequestKind::Plan,
+            description: "# Dark mode\n\nUse tokens.".into(),
+            ..asks("Claude proposed a plan", "", Vec::new())
+        };
+        let read = |items: Vec<Arc<chat::Item>>| {
+            let snapshot = Snapshot {
+                items,
+                requests: vec![request.clone()],
+                ..Snapshot::default()
+            };
+            let asked = AskedSteps::read(&snapshot, Provider::Claude);
+            asked.of_request(&request.id).map(str::to_owned)
+        };
+        let whole = || proposes("plan", serde_json::json!({ "plan": "# Dark mode\n" }));
+        assert_eq!(
+            read(vec![command("build", "make"), whole()]).unwrap(),
+            "plan"
+        );
+        assert_eq!(
+            read(vec![proposes("plan", serde_json::json!({}))]).unwrap(),
+            "plan"
+        );
+        let other = proposes("other", serde_json::json!({ "plan": "# Sync" }));
+        assert_eq!(read(vec![other.clone()]), None);
+        assert_eq!(read(vec![whole(), other]), None);
     }
 }

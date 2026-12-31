@@ -117,12 +117,15 @@ mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
 pub(in crate::host) mod steward_queue;
+mod terminal_conversations;
+pub(in crate::host) use terminal_conversations::TerminalAccount;
 mod terminal_owners;
 mod terminal_retention;
 pub(in crate::host) mod terminal_sources;
 #[cfg(test)]
 mod view_cost_bench;
 mod views;
+mod window_sessions;
 #[cfg(test)]
 mod workspace_snapshot_tests;
 mod worktree_repair;
@@ -500,7 +503,7 @@ impl ReadonlyRegistry {
     ) -> Result<BTreeSet<crate::model::TerminalId>, String> {
         let mut referenced =
             self.in_snapshot(|snapshot| floor::session_inventory_from_db(snapshot.db, false))?;
-        floor::append_window_database_sessions(&mut referenced, false)?;
+        window_sessions::append(&mut referenced, false)?;
         Ok(referenced)
     }
 }

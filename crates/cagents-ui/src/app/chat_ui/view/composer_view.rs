@@ -46,36 +46,61 @@ impl Runtime {
             .or(self.snapshot.history_loading.then_some(Page::Earlier))
     }
 
-    pub(super) fn history_retry_view(&self, transitioning: bool) -> Option<Element<'_, Message>> {
-        self.failed_history_seek()?;
-        let notice = if let Some(reason) = self.history_kept_back() {
-            crate::app::notice_surface(
-                crate::app::NoticeSeverity::Warning,
-                crate::app::notice_body(reason),
-                None,
-            )
-        } else {
-            let retry = widget::button::text("Retry")
-                .id(card_control_id(self.target.card, "retry-earlier-history"))
-                .name("Retry loading earlier history")
+    /// What the space for history that couldn't be loaded says of it.
+    pub(super) fn history_notice(&self, notice: HistoryNotice) -> Element<'static, Message> {
+        let button = |label: &'static str, name: &'static str, enabled: bool| {
+            widget::button::text(label)
+                .id(card_control_id(self.target.card, "retry-history"))
+                .name(name)
                 .class(crate::app::notice_surface_button())
-                .on_press_maybe(
-                    (!transitioning && self.can_retry_history_seek())
-                        .then(|| action(Action::RetryEarlierHistory(self.target))),
-                );
-            crate::app::notice_surface(
-                crate::app::NoticeSeverity::Error,
-                crate::app::notice_body("Could not load earlier history"),
-                Some(retry.into()),
-            )
+                .on_press_maybe(enabled.then(|| action(Action::RetryHistory(self.target))))
+                .into()
         };
-        Some(
-            widget::container(
-                widget::container(notice).max_width(super::super::layout::READING_COLUMN),
-            )
-            .padding(step::GAP_M)
-            .center(Length::Fill)
-            .into(),
+        let (page, cause, retries) = match notice {
+            HistoryNotice::Taken { returns } => {
+                return crate::app::notice_surface_marked(
+                    widget::icon(Icon::Info.handle())
+                        .size(crate::app::NOTICE_ICON_SIZE)
+                        .into(),
+                    crate::app::notice_body("This chat was scrolled in another window."),
+                    Some(button(
+                        "Show here",
+                        "Show these messages in this window",
+                        returns,
+                    )),
+                );
+            }
+            HistoryNotice::NotKept => {
+                return widget::container(
+                    design::transcript("These messages can’t be shown right now.")
+                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                )
+                .center_x(Length::Fill)
+                .into();
+            }
+            HistoryNotice::Failed {
+                page,
+                cause,
+                retries,
+            } => (page, cause, retries),
+        };
+        let retry = button(
+            "Retry",
+            match page {
+                Page::Earlier => "Retry loading earlier messages",
+                Page::Newer | Page::Latest => "Retry loading later messages",
+            },
+            retries,
+        );
+        crate::app::notice_surface(
+            crate::app::NoticeSeverity::Error,
+            crate::app::notice_body(match (page, cause) {
+                (Page::Earlier, Cause::Lost) => "Earlier messages didn’t arrive.",
+                (Page::Earlier, Cause::Refused) => "Earlier messages couldn’t be read.",
+                (Page::Newer | Page::Latest, Cause::Lost) => "Later messages didn’t arrive.",
+                (Page::Newer | Page::Latest, Cause::Refused) => "Later messages couldn’t be read.",
+            }),
+            Some(retry),
         )
     }
 
@@ -964,7 +989,7 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-                                "Attach files or images…".into(),
+                                "Attach files or images".into(),
                                 "Add to this draft".into(),
                                 None,
                             ),
@@ -1017,7 +1042,7 @@ impl Runtime {
                             }
                             ComposerRow::Fork => (
                                 Icon::Branch,
-                                "Fork chat…".into(),
+                                "Fork chat".into(),
                                 "Branch from an earlier turn".into(),
                                 None,
                             ),
@@ -1699,7 +1724,7 @@ impl Runtime {
                 rows.extend(listed);
             }
             rows.push(
-                widget::button::custom(design::caption("Manage accounts…"))
+                widget::button::custom(design::caption("Manage accounts"))
                     .id(card_control_id(target.card, "chat-manage-accounts"))
                     .class(crate::sidebar::menu_row_style())
                     .padding([step::GAP_XS, step::GAP_S])
@@ -1828,7 +1853,7 @@ impl Runtime {
     ///
     /// A started conversation lists its own provider's models. A draft can
     /// start on any provider, so its rail holds one icon for each and the
-    /// list beside it shows the provider picked there, opening on the
+    /// list below it shows the provider picked there, opening on the
     /// conversation's own. A search looks across every provider at once,
     /// grouped under each, so nothing hides behind the rail.
     ///
@@ -1879,15 +1904,43 @@ impl Runtime {
             browsing,
         );
         let searching = !query.trim().is_empty();
-        let show_rail = offers.len() > 1;
-        let rail = show_rail.then(|| {
-            model_rail(
-                self.target,
-                &offers,
-                browsing,
-                searching.then_some(matches.as_slice()),
-            )
-        });
+        let mut pane = Vec::new();
+        if draft {
+            let heading = if searching {
+                "All models"
+            } else {
+                family_label(browsing)
+            };
+            let mut bar = vec![
+                widget::container(design::body(heading).font(design::section_heading_font()))
+                    .padding(iced::Padding::ZERO.left(design::POPOVER_ROW_INSET_X))
+                    .width(Length::Fill)
+                    .into(),
+            ];
+            if offers.len() > 1 {
+                bar.push(model_rail(
+                    self.target,
+                    &offers,
+                    browsing,
+                    searching.then_some(matches.as_slice()),
+                ));
+            }
+            bar.push(
+                crate::ui_controls::icon_button(Icon::Plus, "Add provider")
+                    .id(card_control_id(self.target.card, "chat-add-provider"))
+                    .on_press(Message::AccountUi(
+                        crate::app::account_ui::Action::OpenAddMenu,
+                    ))
+                    .into(),
+            );
+            pane.push(
+                widget::row::with_children(bar)
+                    .align_y(Alignment::Center)
+                    .spacing(space::XS)
+                    .into(),
+            );
+        }
+        pane.push(models);
         let mut settings: Vec<Element<'a, Message>> = Vec::new();
         // The effort and fast mode belong to the conversation's model. Under
         // another provider's models they would read as that provider's, and a
@@ -1947,7 +2000,6 @@ impl Runtime {
                 fast_mode_tooltip(mode),
             ));
         }
-        let mut pane = vec![models];
         if !settings.is_empty() {
             pane.push(design::horizontal_rule());
             pane.push(
@@ -1957,7 +2009,7 @@ impl Runtime {
                     .into(),
             );
         }
-        if let Some(footer) = default_footer {
+        if own && let Some(footer) = default_footer {
             pane.push(design::horizontal_rule());
             pane.push(footer.view(self.target));
         }
@@ -1967,18 +2019,13 @@ impl Runtime {
             // without it the panel spanned the pane and the list
             // became a wall of slugs, and a panel that hugged its
             // widest row would change width with every keystroke.
-            .width(design::MODEL_POPUP_WIDTH)
+            .width(if draft {
+                design::MODEL_POPUP_WIDTH + MODEL_RAIL_TILE
+            } else {
+                design::MODEL_POPUP_WIDTH
+            })
             .into();
-        let body: Element<'a, Message> = match rail {
-            Some(rail) => widget::row::with_children(vec![rail, design::vertical_rule(), content])
-                .spacing(space::XS)
-                // The rule takes the height of the rail or the pane, whichever
-                // is taller, rather than every pixel the popover could have.
-                .height(Length::Shrink)
-                .into(),
-            None => content,
-        };
-        Some(widget::container(body).padding(space::XXS).into())
+        Some(widget::container(content).padding(space::XXS).into())
     }
 }
 

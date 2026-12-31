@@ -395,7 +395,7 @@ pub(super) const MODEL_RAIL_DIMMED: f32 = 0.35;
 ///
 /// While searching, `matches` names the providers with models that match:
 /// each carries a dot and the rest recede, and none is marked, because the
-/// list beside the rail then holds every provider's matches.
+/// list below the rail then holds every provider's matches.
 pub(super) fn model_rail<'a>(
     target: Target,
     offers: &[Offer<'a>],
@@ -478,10 +478,10 @@ pub(super) fn model_rail<'a>(
             None if selected => tile.description("Showing its models"),
             None => tile,
         };
-        crate::interaction::tooltip_beside(tile, label)
+        crate::interaction::tooltip_above(tile, label)
     });
     crate::ui_controls::pointer_moves_focus(
-        widget::column::with_children(tiles.collect::<Vec<_>>()).spacing(space::XS),
+        widget::row::with_children(tiles.collect::<Vec<_>>()).spacing(space::XS),
     )
 }
 
@@ -674,7 +674,7 @@ pub(super) fn model_list<'a>(
         );
     }
     for (index, (provider, models)) in groups.into_iter().enumerate() {
-        if headed {
+        if headed && searching {
             rows.push(picker_section_header(
                 widget::row::with_children(vec![
                     widget::icon(crate::ui_controls::provider_icon(provider))

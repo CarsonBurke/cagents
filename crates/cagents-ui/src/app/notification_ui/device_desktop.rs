@@ -338,7 +338,7 @@ fn same_toast(old: &CarriedNotice, new: &CarriedNotice) -> bool {
 
 /// Whether `notice` came with something of its conversation to quote.
 fn quotable(notice: &CarriedNotice) -> bool {
-    notice.event().is_some_and(|event| event.content.is_some())
+    notice.event().is_some_and(|event| event.quotes())
 }
 
 struct Courier<D, H> {

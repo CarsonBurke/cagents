@@ -2607,7 +2607,7 @@ fn reason_block(
         .into()
 }
 
-/// An unreadable project's Try again, optional Close panes, and Remove…. A
+/// An unreadable project's Try again, optional Close panes, and Remove. A
 /// dialog disables them rather than hiding them, so the row keeps its shape
 /// while the dialog covers it.
 fn recovery_actions(
@@ -2643,7 +2643,7 @@ fn recovery_actions(
         actions.push(close.into());
     }
     actions.push(
-        crate::ui_controls::button::quiet("Remove…")
+        crate::ui_controls::button::quiet("Remove")
             .name(format!("Remove project {name}"))
             .on_press_maybe(remove)
             .into(),
@@ -2703,7 +2703,7 @@ fn stand_in_menu(
         }
         if let Some(remove) = &remove {
             entries.push(Item::Button(
-                "Remove project…".to_owned(),
+                "Remove project".to_owned(),
                 Some(Icon::Delete.handle()),
                 RunAction(remove),
             ));
@@ -3728,6 +3728,8 @@ pub(super) struct WorktreeRowState {
     pub(super) unfinished: Option<Unfinished>,
     /// What its chats left running while they do nothing themselves.
     pub(super) background: Option<Arc<str>>,
+    /// When its chats were last at work, once none is.
+    pub(super) last_active: Option<u64>,
 }
 
 impl WorktreeRowState {
@@ -4271,8 +4273,48 @@ pub(super) fn rail_deletion_badges(
     }
 }
 
+/// `control` with its row's tooltip, and when the row's chats were last at
+/// work, which is worded as the tip opens.
+fn row_tooltip(
+    control: impl Into<Element<'static, SidebarAction>>,
+    tooltip: String,
+    last_active: Option<u64>,
+    new_slot: bool,
+    deletion: Option<&RowDeletion>,
+    description: String,
+) -> Element<'static, SidebarAction> {
+    let tip = move |tooltip: &str, deletion: Option<&RowDeletion>| {
+        deletion_tooltip(
+            &with_new_slot_hint(Cow::Borrowed(tooltip), new_slot),
+            deletion,
+        )
+    };
+    let Some(at) = last_active else {
+        return crate::interaction::tooltip_described(
+            control,
+            tip(&tooltip, deletion),
+            description,
+        );
+    };
+    let deletion = deletion.cloned();
+    crate::interaction::tooltip_worded_on_open(
+        control,
+        move || match last_active_line(at, &crate::ui_controls::Calendar::now()) {
+            Some(line) => tip(&format!("{tooltip}\n{line}"), deletion.as_ref()),
+            None => tip(&tooltip, deletion.as_ref()),
+        },
+        description,
+    )
+}
+
+/// When a row's chats were last at work: `Last active 2 days ago`.
+pub(super) fn last_active_line(at: u64, calendar: &crate::ui_controls::Calendar) -> Option<String> {
+    let at = crate::ui_controls::timestamp_ms(at)?;
+    Some(format!("Last active {}", calendar.recent(at).in_sentence()))
+}
+
 /// A row's tooltip, with the deletion its mark stands for.
-fn deletion_tooltip(
+pub(super) fn deletion_tooltip(
     tooltip: &str,
     deletion: Option<&RowDeletion>,
 ) -> crate::interaction::TipBody<'static> {
@@ -4496,14 +4538,14 @@ pub(super) fn channel_view(
         )]
     });
     let action = with_end_controls(
-        crate::interaction::tooltip_described(
+        row_tooltip(
             action,
-            deletion_tooltip(
-                &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), offers.new_slot),
-                deletion,
-            ),
+            channel.tooltip.to_string(),
+            channel.last_active,
+            offers.new_slot,
+            deletion,
             // The name says all the tip does; so for a pane's row too.
-            "",
+            String::new(),
         ),
         controls,
         grid,
@@ -4700,7 +4742,6 @@ pub(super) fn card_view(
         tip.push_str(&scheduled_line(scheduled));
     }
     let new_slot = nav.opens_in_new_slot(SelectionRow::Card(card.id));
-    let tip = with_new_slot_hint(Cow::Owned(tip), new_slot).into_owned();
     let control = grid
         .control(content, drawn_followed_card == Some(card.id))
         .id(card.open_id.clone())
@@ -4712,7 +4753,14 @@ pub(super) fn card_view(
         .acts_on_press(true);
     RowInteraction::selectable(
         grid.mount(card_context_controls(
-            crate::interaction::tooltip_described(control, tip, ""),
+            row_tooltip(
+                control,
+                tip,
+                nav.row_last_active(ChatRow::Card(card.id)),
+                new_slot,
+                None,
+                String::new(),
+            ),
             card.id,
             modal_open,
             unfinished.is_some_and(|left| left.settles),
@@ -5201,8 +5249,8 @@ pub(super) struct ChannelOffers {
 
 /// The commands a channel row offers on right-click.
 ///
-/// Deleting a channel closes what it holds, so the entry ends in an ellipsis:
-/// the application asks first, unless the person chose not to be asked.
+/// Deleting a channel closes what it holds, so the application asks first,
+/// unless the person chose not to be asked.
 fn channel_context_controls(
     content: impl Into<Element<'static, SidebarAction>>,
     channel_id: ChannelId,
@@ -5215,11 +5263,8 @@ fn channel_context_controls(
     let Some(menu) = (!modal_open && selection_count.is_some()).then(|| {
         let mut entries = vec![Item::Button(
             match selection_count {
-                Some(count) if count > 1 => format!(
-                    "{}…",
-                    SelectionRow::Channel(channel_id).deletion_label(count)
-                ),
-                _ => "Delete channel…".to_owned(),
+                Some(count) if count > 1 => SelectionRow::Channel(channel_id).deletion_label(count),
+                _ => "Delete channel".to_owned(),
             },
             Some(Icon::Delete.handle()),
             ChannelContextCommand(
@@ -5232,7 +5277,7 @@ fn channel_context_controls(
             entries.insert(
                 0,
                 Item::Button(
-                    "Rename channel…".into(),
+                    "Rename channel".into(),
                     Some(Icon::Rename.handle()),
                     ChannelContextCommand(channel_id, false, ChannelMenuCommand::Rename),
                 ),
@@ -5462,7 +5507,7 @@ pub(super) fn worktree_tooltip(
     primary: bool,
     failure: Option<&str>,
     row_state: &WorktreeRowState,
-) -> crate::interaction::TipBody<'static> {
+) -> String {
     let news = worktree_news(row_state);
     let mut tooltip = if failure.is_some() {
         worktree.unavailable_tooltip()
@@ -5488,7 +5533,7 @@ pub(super) fn worktree_tooltip(
         tooltip.push('\n');
         tooltip.push_str(&line);
     }
-    deletion_tooltip(&tooltip, worktree.deletion.as_ref())
+    tooltip
 }
 
 /// What a worktree's own state contributes to an indicator, as inputs rather
@@ -5643,9 +5688,12 @@ pub(super) fn worktree_view(
     } else {
         chrome.description.to_string()
     };
-    let action = crate::interaction::tooltip_described(
+    let action = row_tooltip(
         action,
         worktree_tooltip(worktree, primary, failure, &row_state),
+        row_state.last_active,
+        false,
+        deletion,
         description,
     );
     let controls = failed_deletion_controls(

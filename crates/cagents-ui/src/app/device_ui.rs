@@ -4782,7 +4782,7 @@ impl Cagents {
             .max_height(280)
             .into(),
             design::horizontal_rule(),
-            crate::ui_controls::list_row(Some(Icon::Plus), "Connect to a device…")
+            crate::ui_controls::list_row(Some(Icon::Plus), "Connect to a device")
                 .dense()
                 .menu()
                 .on_press_maybe(enabled.then_some(Message::Device(Action::Configure)))
@@ -4790,7 +4790,7 @@ impl Cagents {
         ]);
         if crate::device::is_remote() {
             rows.push(
-                crate::ui_controls::list_row(Some(Icon::Folder), "Browse device files…")
+                crate::ui_controls::list_row(Some(Icon::Folder), "Browse device files")
                     .dense()
                     .menu()
                     .on_press_maybe(enabled.then_some(Message::Device(Action::Open)))

@@ -49,6 +49,8 @@ struct PaddingFade<'a> {
     /// The surface a transparent editor is drawn on, or `None` for the
     /// editor's own background.
     surface: Option<Box<dyn Fn(&Theme) -> cosmic::iced::Color + 'a>>,
+    /// The opaque surface under the editor's own translucent background.
+    ground: fn(&Theme) -> cosmic::iced::Color,
 }
 struct EditorState {
     identity: State,
@@ -192,7 +194,8 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
     /// padding's inner edge.
     ///
     /// The fade takes the background of the editor's style in its current
-    /// status, which must be an opaque color; a gradient gets no fade. An end
+    /// status, over the pane or what [`Self::on_surface`] names where it is
+    /// translucent; a gradient gets no fade. An end
     /// with text past it fades across the padding and up to a line height
     /// into the text area, so the line at that edge shows that there is more
     /// at every scroll position. An end with nothing past it has no fade.
@@ -229,7 +232,17 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
             above,
             below,
             surface,
+            ground: crate::design::base,
         });
+        self
+    }
+    /// Names the opaque surface the editor stands on, such as a card's, for the
+    /// fade of an editor whose own background is translucent. The pane's is
+    /// taken otherwise.
+    pub fn on_surface(mut self, ground: fn(&Theme) -> cosmic::iced::Color) -> Self {
+        if let Some(fade) = &mut self.padding_fade {
+            fade.ground = ground;
+        }
         self
     }
     pub fn wrapping(mut self, wrapping: cosmic::iced::widget::text::Wrapping) -> Self {
@@ -541,7 +554,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         let own = self.inner.current_style(theme);
         let color = match (&fade.surface, own.background) {
             (Some(surface), _) => surface(theme),
-            (None, cosmic::iced::Background::Color(color)) => color,
+            (None, cosmic::iced::Background::Color(color)) => {
+                crate::design::mix((fade.ground)(theme), color, color.a)
+            }
             (None, cosmic::iced::Background::Gradient(_)) => return,
         };
         let bounds = layout.bounds();

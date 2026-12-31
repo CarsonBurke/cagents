@@ -39,6 +39,7 @@ import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Share
@@ -121,6 +122,7 @@ fun SettingsScreen(
     onPair: () -> Unit,
     onSetUpByHand: () -> Unit,
     onComputer: (String) -> Unit,
+    onLicenses: () -> Unit,
 ) {
     val standings by app.standings.collectAsStateWithLifecycle()
     val firstRun = standings.isEmpty()
@@ -163,7 +165,13 @@ fun SettingsScreen(
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             AppLockSection(lock, snackbar)
         }
-        Spacer(Modifier.height(8.dp))
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        ListItem(
+            headlineContent = { Text(LICENSES_TITLE) },
+            leadingContent = { Icon(Icons.Outlined.Description, null) },
+            trailingContent = { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null) },
+            modifier = Modifier.edgeToEdge().clickable(role = Role.Button, onClick = onLicenses),
+        )
         Text(
             "cagents for Android ${BuildConfig.VERSION_NAME}",
             style = MaterialTheme.typography.labelSmall,
@@ -442,10 +450,9 @@ fun ConnectionScreen(app: AppViewModel, vm: MainViewModel?, snackbar: SnackbarHo
     }
 }
 
-/** A page of Settings, which stays readable on a tablet rather than stretching across it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsPage(title: String, snackbar: SnackbarHostState, onBack: (() -> Unit)?, content: @Composable ColumnScope.() -> Unit) {
+internal fun SettingsFrame(title: String, snackbar: SnackbarHostState, onBack: (() -> Unit)?, content: @Composable (Modifier) -> Unit) {
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
@@ -455,14 +462,18 @@ private fun SettingsPage(title: String, snackbar: SnackbarHostState, onBack: (()
             )
         },
     ) { padding ->
+        content(Modifier.fillMaxSize().padding(padding).imePadding())
+    }
+}
+
+/** A page of Settings, which stays readable on a tablet rather than stretching across it. */
+@Composable
+private fun SettingsPage(title: String, snackbar: SnackbarHostState, onBack: (() -> Unit)?, content: @Composable ColumnScope.() -> Unit) {
+    SettingsFrame(title, snackbar, onBack) { page ->
         Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .imePadding()
+            page
                 .verticalScroll(rememberScrollState())
-                .wrapContentWidth(Alignment.CenterHorizontally)
-                .widthIn(max = 640.dp)
+                .settingsWidth()
                 .padding(horizontal = PageMargin, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -471,6 +482,8 @@ private fun SettingsPage(title: String, snackbar: SnackbarHostState, onBack: (()
         }
     }
 }
+
+internal fun Modifier.settingsWidth() = wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 640.dp)
 
 private val PageMargin = 16.dp
 

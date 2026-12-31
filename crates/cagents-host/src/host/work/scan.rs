@@ -90,7 +90,6 @@ impl Worktree {
 pub(super) struct Branch {
     pub oid: String,
     pub committed_at_unix_ms: Option<u64>,
-    pub worktree: Option<PathBuf>,
     pub comparison: Option<Comparison>,
 }
 
@@ -167,6 +166,21 @@ impl Local {
             let (_, branch) = refname.strip_prefix("refs/remotes/")?.split_once('/')?;
             Some(branch)
         })
+    }
+
+    /// When the commits its worktrees and branches are at were made.
+    fn commit_times(&self) -> HashMap<String, u64> {
+        self.worktrees
+            .iter()
+            .filter_map(|worktree| worktree.head.as_ref())
+            .map(|head| (&head.oid, head.committed_at_unix_ms))
+            .chain(
+                self.branches
+                    .values()
+                    .map(|branch| (&branch.oid, branch.committed_at_unix_ms)),
+            )
+            .filter_map(|(oid, at)| Some((oid.clone(), at?)))
+            .collect()
     }
 
     /// Whether a worktree without uncommitted changes `before` has some now.
@@ -545,48 +559,6 @@ fn scan_with<E: ProcessExecutor>(
         worktrees.push(worktree);
     }
 
-    // Head commit times: a branch's from the census, a detached head's from
-    // one batched log read, reused while the head does not move.
-    let dated = retained
-        .values()
-        .filter_map(|old| old.head.as_ref())
-        .filter_map(|head| Some((head.oid.as_str(), head.committed_at_unix_ms?)))
-        .collect::<HashMap<_, _>>();
-    let mut missing_times = Vec::new();
-    for worktree in &mut worktrees {
-        let Some(head) = &mut worktree.head else {
-            continue;
-        };
-        let tip = worktree
-            .branch
-            .as_deref()
-            .and_then(|branch| local_tips.get(branch))
-            .filter(|tip| tip.oid == head.oid);
-        head.committed_at_unix_ms = tip
-            .and_then(|tip| tip.committed_at_unix_ms)
-            .or_else(|| dated.get(head.oid.as_str()).copied());
-        if head.committed_at_unix_ms.is_none() {
-            missing_times.push(head.oid.clone());
-        }
-    }
-    if !missing_times.is_empty() {
-        missing_times.sort();
-        missing_times.dedup();
-        // A head Git cannot date (a shallow boundary, say) only loses its
-        // commit time; the rest of the card stands.
-        let times = census
-            .commit_times(repository, &missing_times, cancellation)
-            .unwrap_or_default();
-        for head in worktrees
-            .iter_mut()
-            .filter_map(|worktree| worktree.head.as_mut())
-        {
-            if head.committed_at_unix_ms.is_none() {
-                head.committed_at_unix_ms = times.get(&head.oid).copied();
-            }
-        }
-    }
-
     // Only checked-out branches or those named by pull requests might earn a
     // card, regardless of name encoding. Measuring every branch of a large
     // repository costs seconds; these are a handful.
@@ -601,12 +573,35 @@ fn scan_with<E: ProcessExecutor>(
                 name.to_owned(),
                 Branch {
                     oid: tip.oid.clone(),
-                    committed_at_unix_ms: tip.committed_at_unix_ms,
-                    worktree: tip.worktree.clone(),
+                    committed_at_unix_ms: None,
                     comparison: None,
                 },
             );
         }
+    }
+
+    // When each of their commits was made, which never changes: read for those
+    // the last scan had none of. One that is not here, or that Git cannot
+    // read, only goes without its time.
+    let mut times = previous.map(Local::commit_times).unwrap_or_default();
+    let undated = worktrees
+        .iter()
+        .filter_map(|worktree| worktree.head.as_ref())
+        .map(|head| head.oid.as_str())
+        .chain(branches.values().map(|branch| branch.oid.as_str()))
+        .filter(|oid| !times.contains_key(*oid))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    times.extend(census.commit_times(repository, &undated, cancellation));
+    for head in worktrees
+        .iter_mut()
+        .filter_map(|worktree| worktree.head.as_mut())
+    {
+        head.committed_at_unix_ms = times.get(&head.oid).copied();
+    }
+    for branch in branches.values_mut() {
+        branch.committed_at_unix_ms = times.get(&branch.oid).copied();
     }
 
     let mut divergence = HashMap::new();
@@ -1885,6 +1880,115 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Git used to open the commit of every branch for its date each time a
+    /// ref moved: 7,000 of them in one busy project.
+    #[test]
+    fn only_a_commit_new_to_the_board_is_opened_for_its_date() {
+        let fixture = fixture();
+        let made = many(&fixture, 3);
+        let looking = fixture.root.with_file_name("looking");
+        let path = looking.to_str().unwrap();
+        for arguments in [
+            &["update-ref", "refs/heads/mine", "many/0"][..],
+            &["worktree", "add", "-q", "--detach", path, "many/1"],
+        ] {
+            git(&fixture.root, arguments);
+        }
+        let rev = |revision: &str| {
+            git(&fixture.root, &["rev-parse", revision])
+                .trim()
+                .to_owned()
+        };
+        let asked = std::sync::Mutex::new(Vec::new());
+        let note = |arguments: &[String]| {
+            if asks(arguments, "for-each-ref") {
+                assert!(!asks(arguments, "date:"), "{arguments:?}");
+            }
+            if asks(arguments, "%ct") {
+                let commits = arguments.iter().skip_while(|word| *word != "--stdin");
+                let commits = commits.skip(1).cloned().collect::<BTreeSet<_>>();
+                asked.lock().unwrap().push(commits);
+            }
+            false
+        };
+        let opened = || std::mem::take(&mut *asked.lock().unwrap());
+        // Those of `mine`, and of what is checked out at `looking`.
+        let dates = |local: &Local| {
+            let path = looking.canonicalize().unwrap();
+            let worktree = local.worktrees.iter().find(|one| one.path == path);
+            let head = worktree.unwrap().head.as_ref().unwrap();
+            [
+                local.branches["mine"].committed_at_unix_ms,
+                head.committed_at_unix_ms,
+            ]
+        };
+        let expected = [Some(1_700_000_000_000), Some(1_700_000_001_000)];
+
+        let (first, _) = landed(&fixture, None, note);
+        let shown = [
+            rev("main"),
+            rev("feature"),
+            made[0].clone(),
+            made[1].clone(),
+        ];
+        assert_eq!(opened(), [BTreeSet::from(shown)]);
+        assert_eq!(dates(&first), expected);
+
+        // A branch the board does not show moves, and one it shows goes to a
+        // commit it has dated.
+        for (branch, to) in [("many/2", "main"), ("mine", "many/1")] {
+            let branch = format!("refs/heads/{branch}");
+            git(&fixture.root, &["update-ref", &branch, to]);
+        }
+        let (second, _) = landed(&fixture, Some(&first), note);
+        assert!(opened().is_empty());
+        assert_eq!(second.branches["mine"].oid, made[1]);
+        assert_eq!(dates(&second), [expected[1]; 2]);
+
+        git(
+            &fixture.linked,
+            &["commit", "-q", "--allow-empty", "-m", "three"],
+        );
+        let (third, _) = landed(&fixture, Some(&second), note);
+        assert_eq!(opened(), [BTreeSet::from([rev("feature")])]);
+        assert!(third.branches["feature"].committed_at_unix_ms.is_some());
+        assert_eq!(dates(&third), [expected[1]; 2]);
+    }
+
+    /// Git gives up on a read with such a commit in it. A crash can leave one,
+    /// since Git does not wait for the disk when it writes a commit.
+    #[test]
+    fn a_damaged_commit_leaves_the_others_their_dates() {
+        let fixture = fixture();
+        let made = many(&fixture, 8);
+        let (fan, file) = made[2].split_at(2);
+        let object = fixture.root.join(".git/objects").join(fan).join(file);
+        std::fs::remove_file(&object).unwrap();
+        std::fs::write(&object, "").unwrap();
+
+        let reads = Mutex::new(0);
+        let service = RepositoryService::new(
+            "git",
+            Arc::new(Checked(|arguments: &[String]| {
+                *reads.lock().unwrap() += usize::from(asks(arguments, "%ct"));
+                false
+            })),
+        );
+        let times = Census::new(&service).commit_times(
+            &fixture.root,
+            &made.iter().map(String::as_str).collect::<Vec<_>>(),
+            &CancellationToken::new(),
+        );
+        let others = made.iter().enumerate().filter(|(index, _)| *index != 2);
+        let others = others
+            .map(|(index, oid)| (oid.clone(), 1_700_000_000_000 + 1000 * index as u64))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(times, others);
+        // All eight, then both fours, both twos of the bad four and both of
+        // the bad two.
+        assert_eq!(*reads.lock().unwrap(), 7);
     }
 
     #[test]

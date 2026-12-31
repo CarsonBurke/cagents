@@ -1,22 +1,19 @@
-//! A bot's triggers as the rows its page, its form, the inspector and an
-//! import list them in: what each is, and at the end only what sets it apart.
+//! A bot's triggers as the rows its page, its form and an import list them in:
+//! what each is, and at the end only what sets it apart. The inspector has them
+//! at a glance.
 
 use super::*;
 use crate::settings_widgets::{Setting, field, group};
 use crate::ui_controls::{Icon, labeled_controls, leading, on_label_column, passive_icon};
 use cosmic::iced::widget::text::Wrapping;
 
-pub const ON_A_SCHEDULE: &str = "On a schedule";
-pub const BY_A_SCRIPT: &str = "A script or the CLI starts it";
-pub const BY_A_COMMAND: &str = "A command succeeds";
-
 /// What can start a bot's runs, as the editor offers it.
 pub(super) const KINDS: [(Icon, &str); 6] = [
-    (Icon::Alarm, ON_A_SCHEDULE),
+    (Icon::Alarm, "On a schedule"),
     (Icon::Permission, "An agent asks for permission"),
     (Icon::MergedPullRequest, "A pull request merges"),
-    (Icon::Open, BY_A_SCRIPT),
-    (Icon::Terminal, BY_A_COMMAND),
+    (Icon::Open, "A script or the CLI starts it"),
+    (Icon::Terminal, "A command succeeds"),
     (Icon::List, "The steward queue has items"),
 ];
 
@@ -125,16 +122,18 @@ pub(super) fn trigger_rows(definition: &Definition, calendar: &Calendar) -> Vec<
 }
 
 /// `triggers` on a card under `title`, each ending in what `controls` gives for
-/// its place.
-pub fn triggers_card<'a, Message: Clone + 'static>(
+/// its place, over a row of `last`.
+pub(super) fn triggers_card<'a, Message: Clone + 'static>(
     title: &'static str,
     triggers: Vec<TriggerRow>,
     mut controls: impl FnMut(usize) -> Vec<Element<'a, Message>>,
+    last: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let rows = triggers
         .into_iter()
         .enumerate()
         .map(|(index, trigger)| trigger.with(controls(index)))
+        .chain(last.map(|last| field("Add trigger", "", last).label_in_control().stacked()))
         .collect();
     group(title, "", rows)
         .view("", "")
@@ -189,7 +188,7 @@ const NAME_MIN_WIDTH: f32 = 200.0;
 
 /// What the built-in `definition` began as is for, unless it was given other
 /// triggers in place of its own.
-pub fn purpose(definition: &Definition) -> Option<&'static str> {
+pub(super) fn purpose(definition: &Definition) -> Option<&'static str> {
     let builtin = definition.builtin.as_ref()?;
     let mut triggers = definition.all_triggers();
     triggers
@@ -197,41 +196,152 @@ pub fn purpose(definition: &Definition) -> Option<&'static str> {
         .then(|| builtin::description(&builtin.key))?
 }
 
-/// What a person agrees to by turning `definition` on that its rows don't show:
-/// what it reads, decides or runs for them.
-pub fn consent(definition: &Definition) -> Option<String> {
+/// What a person agrees to with a trigger that runs a command.
+pub(super) const RUNS_COMMAND: &str = "Runs a command on your computer without asking.";
+
+/// What a person agrees to by having a bot on that `triggers` start in
+/// `project`: what it decides, merges or runs for them. `first_runs` says that
+/// a command comes before each run, and `prompt` is what its agent is told.
+/// `computers` are those whose prompts it answers, if not only this one.
+/// The inspector, the bot's page and its form all say it with this.
+pub(super) fn allows<'a>(
+    triggers: impl Iterator<Item = &'a When> + Clone,
+    project: &str,
+    first_runs: bool,
+    prompt: &str,
+    computers: Option<String>,
+) -> Option<String> {
     use crate::candidates::steward::Mode::Merge;
-    // What a built-in is for is said above it, and says this too.
-    let described = |when: &When| {
-        let builtin = definition.builtin.as_ref();
-        builtin.is_some_and(|it| builtin::describes(&it.key, when))
-    };
-    let triggers = || definition.all_triggers();
-    let mut allows: Vec<Cow<'_, str>> = Vec::with_capacity(3);
-    if triggers().any(|when| when.answers_prompts() && !described(when)) {
-        allows.push("reads the chats that ask for permission and answers for you".into());
+    let mut said: Vec<String> = Vec::with_capacity(3);
+    let mut asked = triggers.clone().filter(|when| when.answers_prompts());
+    if let Some(first) = asked.next() {
+        let everywhere = std::iter::once(first)
+            .chain(asked)
+            .any(|when| when.scope() == Some(PromptScope::Everywhere));
+        let place = match computers {
+            Some(computers) if everywhere => format!("every project on {computers}"),
+            None if everywhere => "every project".to_owned(),
+            _ => project.to_owned(),
+        };
+        said.push(format!(
+            "Allows or denies what agents ask permission for, in {place}."
+        ));
     }
-    if definition.has_steward() && definition.prompt.contains("{mode}") {
-        allows.push(format!("may merge what you mark “{}”", Merge.label()).into());
+    if triggers.clone().any(When::stewards) && prompt.contains("{mode}") {
+        said.push(format!("May merge what you mark “{}”.", Merge.label()));
     }
-    let commands = triggers()
+    let commands = triggers
         .filter(|when| matches!(when, When::ShellCommand { .. }))
         .count()
-        + usize::from(definition.precheck.is_some());
+        + usize::from(first_runs);
     if commands > 0 {
-        let its = if commands == 1 {
-            "its command"
+        said.push(if commands == 1 {
+            RUNS_COMMAND.to_owned()
         } else {
-            "its commands"
-        };
-        allows.push(format!("runs {its} as you, outside the agent's permissions").into());
+            "Runs commands on your computer without asking.".to_owned()
+        });
     }
-    let (last, others) = allows.split_last()?;
-    Some(if others.is_empty() {
-        format!("Once enabled, it {last}.")
-    } else {
-        format!("Once enabled, it {}, and {last}.", others.join(", "))
-    })
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
+/// A bot at a glance, for where there is no room for its page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Glance {
+    /// What starts it, by its first trigger.
+    pub starts: String,
+    /// The same of its other triggers.
+    pub others: Vec<String>,
+    /// Where it works and when it runs next.
+    pub about: String,
+}
+
+/// What `when` starts a bot by, as a line of its own.
+fn starts(when: &When, calendar: &Calendar) -> String {
+    if when.schedule().is_some() {
+        return crate::hidden_text::shown_line(&when_description(when, calendar)).into_owned();
+    }
+    let (_, name) = KINDS[kind(when)];
+    let (first, rest) = name.split_at(1);
+    let started = format!("When {}{rest}", first.to_lowercase());
+    match when {
+        When::External { label: Some(label) } => {
+            format!("{started} · {}", crate::hidden_text::shown_line(label))
+        }
+        _ => started,
+    }
+}
+
+impl State {
+    /// What is read before `automation` is turned on, unless its triggers and
+    /// its place say all of it.
+    pub(super) fn before_enabling(&self, automation: &Automation) -> Option<String> {
+        let definition = &automation.definition;
+        let allows = self.allows(automation);
+        // What answering is needs no telling twice.
+        let purpose = purpose(definition).filter(|_| !definition.has_permission_prompt());
+        match (purpose, allows) {
+            (Some(purpose), Some(allows)) => Some(format!("{purpose} {allows}")),
+            (purpose, allows) => allows.or(purpose.map(str::to_owned)),
+        }
+    }
+
+    /// What having `automation` on lets it do, where that is more than its agent
+    /// may.
+    pub fn allows(&self, automation: &Automation) -> Option<String> {
+        let definition = &automation.definition;
+        let project = folder_name(self.main_checkout(&definition.agent.target.repository));
+        allows(
+            definition.all_triggers(),
+            &project,
+            definition.precheck.is_some(),
+            &definition.prompt,
+            self.answered_on(automation.id),
+        )
+    }
+
+    pub fn glance(&self, automation: &Automation, calendar: &Calendar) -> Glance {
+        let definition = &automation.definition;
+        let mut triggers = definition.all_triggers().map(|when| starts(when, calendar));
+        let first = triggers.next().unwrap_or_default();
+        let place = if definition.answers_everywhere() {
+            "Every project".to_owned()
+        } else if definition.bot.project_agnostic {
+            "No project".to_owned()
+        } else {
+            folder_name(self.main_checkout(&definition.agent.target.repository))
+        };
+        let follows = definition.command.as_ref().map(|command| {
+            format!(
+                "follows “{}”",
+                crate::hidden_text::shown_line(&command.name)
+            )
+        });
+        let next = automation
+            .next
+            .as_ref()
+            .filter(|_| automation.enabled)
+            .and_then(|next| crate::ui_controls::timestamp_ms(next.due_ms))
+            .map(|at| {
+                let at = calendar.moment(at);
+                // Its schedule may say at what time already.
+                let at = match at.split_once(" at ") {
+                    Some((day, time)) if first.contains(time) => day,
+                    _ => &at,
+                };
+                // In the middle of a line.
+                let at = at.replacen("Today", "today", 1);
+                format!("next run {}", at.replacen("Tomorrow", "tomorrow", 1))
+            });
+        Glance {
+            starts: first,
+            others: triggers.collect(),
+            about: std::iter::once(place)
+                .chain(follows)
+                .chain(next)
+                .collect::<Vec<_>>()
+                .join(" · "),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -249,15 +359,18 @@ mod tests {
         for (when, name) in [
             (
                 super::super::test_support::automation().definition.when,
-                ON_A_SCHEDULE,
+                "On a schedule",
             ),
             (
                 When::PermissionPrompt { scope },
                 "An agent asks for permission",
             ),
             (When::PullRequestMerged { scope }, "A pull request merges"),
-            (When::External { label: None }, BY_A_SCRIPT),
-            (command(60), BY_A_COMMAND),
+            (
+                When::External { label: None },
+                "A script or the CLI starts it",
+            ),
+            (command(60), "A command succeeds"),
             (
                 When::StewardQueue { scope, at_once: 1 },
                 "The steward queue has items",
@@ -299,49 +412,117 @@ mod tests {
         assert_eq!(apart(&command(90)), "Every 90 seconds");
     }
 
+    /// The inspector, the page and the form all say it so.
     #[test]
-    fn turning_a_bot_on_is_agreed_to_in_a_sentence() {
+    fn having_a_bot_on_is_agreed_to_in_a_sentence_each() {
+        use PromptScope::{Everywhere, Project};
+        let state = State::default();
         let mut bot = super::super::test_support::automation().definition;
-        assert_eq!(consent(&bot), None);
-        let commands = "runs its command as you, outside the agent's permissions";
+        bot.agent.target.repository = "/work/cagents".into();
+        let said = |bot: &Definition| {
+            state.before_enabling(&Automation {
+                definition: bot.clone(),
+                ..super::super::test_support::automation()
+            })
+        };
+        assert_eq!(said(&bot), None);
         bot.bot.extra_triggers = vec![command(60)];
-        assert_eq!(
-            consent(&bot).unwrap(),
-            format!("Once enabled, it {commands}.")
-        );
-        let scope = PromptScope::Everywhere;
+        let command_runs = "Runs a command on your computer without asking.";
+        assert_eq!(said(&bot).unwrap(), command_runs);
+        let prompts = |scope| When::PermissionPrompt { scope };
         bot.bot.extra_triggers = vec![
             command(60),
             command(90),
-            When::PermissionPrompt { scope },
-            When::StewardQueue { scope, at_once: 1 },
+            prompts(Project),
+            prompts(Everywhere),
+            When::StewardQueue {
+                scope: Everywhere,
+                at_once: 1,
+            },
         ];
         bot.prompt = "Finish {item} as {mode}".into();
         assert_eq!(
-            consent(&bot).unwrap(),
-            "Once enabled, it reads the chats that ask for permission and answers for you, may merge what you mark “Steward and merge”, and runs its commands as you, outside the agent's permissions."
+            said(&bot).unwrap(),
+            "Allows or denies what agents ask permission for, in every project. May merge what you mark “Steward and merge”. Runs commands on your computer without asking."
         );
         bot.prompt = "Finish {item}".into();
-        assert!(!consent(&bot).unwrap().contains("merge"));
+        assert!(!said(&bot).unwrap().contains("merge"));
+        bot.bot.extra_triggers = vec![prompts(Project)];
+        let answers = "Allows or denies what agents ask permission for, in cagents.";
+        assert_eq!(said(&bot).unwrap(), answers);
 
-        // The reviewer's own description says what answering is.
-        bot.bot.extra_triggers = vec![When::PermissionPrompt { scope }];
-        assert!(consent(&bot).is_some());
-        bot.builtin = Some(builtin::Reference {
-            key: builtin::PERMISSION_REVIEWER.into(),
-            version: 2,
-        });
-        assert_eq!(consent(&bot), None);
+        // A built-in's own description comes first, unless it is of that.
+        let builtin = |key: &str| {
+            Some(builtin::Reference {
+                key: key.into(),
+                version: 1,
+            })
+        };
+        bot.builtin = builtin(builtin::PERMISSION_REVIEWER);
+        assert_eq!(said(&bot).unwrap(), answers);
+        bot.builtin = builtin(builtin::MERGED_WORKTREES);
+        bot.when = When::PullRequestMerged { scope: Everywhere };
+        bot.bot.extra_triggers = vec![command(60)];
+        let merged = builtin::description(builtin::MERGED_WORKTREES).unwrap();
+        assert_eq!(said(&bot).unwrap(), format!("{merged} {command_runs}"));
+    }
 
-        // The other built-in's tells of merges, not of prompts it is given.
-        bot.builtin = Some(builtin::Reference {
-            key: builtin::MERGED_WORKTREES.into(),
-            version: 1,
+    #[test]
+    fn a_glance_says_what_starts_a_bot_where_and_when_next() {
+        let state = State::default();
+        let calendar = Calendar::now();
+        let mut bot = super::super::test_support::automation();
+        bot.enabled = true;
+        bot.definition.agent.target.repository = "/work/cagents".into();
+        bot.definition.when = When::PermissionPrompt {
+            scope: PromptScope::Everywhere,
+        };
+        bot.next = None;
+        let glance = state.glance(&bot, &calendar);
+        assert_eq!(glance.starts, "When an agent asks for permission");
+        assert!(glance.others.is_empty());
+        assert_eq!(glance.about, "Every project");
+
+        bot.definition.bot.extra_triggers = vec![command(60)];
+        let glance = state.glance(&bot, &calendar);
+        assert_eq!(glance.others, ["When a command succeeds"]);
+        assert_eq!(glance.about, "cagents");
+
+        bot.definition.when = When::External {
+            label: Some("CI".into()),
+        };
+        bot.definition.bot.extra_triggers.clear();
+        bot.next = Some(crate::automations::Occurrence {
+            due_ms: 17 * 3_600_000,
+            local: "1970-01-01T17:00".into(),
         });
-        bot.when = When::PullRequestMerged { scope };
-        assert_eq!(
-            consent(&bot).unwrap(),
-            "Once enabled, it reads the chats that ask for permission and answers for you."
-        );
+        let glance = state.glance(&bot, &calendar);
+        assert_eq!(glance.starts, "When a script or the CLI starts it · CI");
+        assert!(glance.about.starts_with("cagents · next run "));
+        bot.enabled = false;
+        assert_eq!(state.glance(&bot, &calendar).about, "cagents");
+    }
+
+    #[test]
+    fn a_glance_says_the_time_of_the_next_run_once() {
+        let state = State::default();
+        let due_ms = 1_800_000_000_000;
+        let calendar = Calendar::at_unix_ms(due_ms - 3_600_000);
+        let at = calendar.moment(crate::ui_controls::timestamp_ms(due_ms).unwrap());
+        let (_, time) = at.split_once(" at ").unwrap();
+        let mut bot = super::super::test_support::automation();
+        bot.enabled = true;
+        bot.next = Some(crate::automations::Occurrence {
+            due_ms,
+            local: String::new(),
+        });
+        for (label, says_time) in [(time, false), ("CI", true)] {
+            bot.definition.when = When::External {
+                label: Some(label.to_owned()),
+            };
+            let about = state.glance(&bot, &calendar).about;
+            assert!(about.contains("next run "), "{about}");
+            assert_eq!(about.contains(time), says_time, "{about}");
+        }
     }
 }

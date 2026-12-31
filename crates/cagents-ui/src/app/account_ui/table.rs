@@ -605,21 +605,16 @@ fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element
         .on_press(action(Action::AddMenu(!state.table.add_menu)));
     // With every provider accounts can be added to turned off there is
     // nothing to add.
-    let add = Account::PROVIDERS
-        .into_iter()
-        .any(|provider| state.uses(provider))
-        .then(|| {
-            crate::ui_controls::popover(
-                add_button,
-                state.table.add_menu.then(|| add_menu(state, browser_busy)),
-                widget::popover::Position::Bottom,
-                crate::ui_controls::Close::new(
-                    action(Action::AddMenu(false)),
-                    add_id(),
-                    |opener| action(Action::Escape(opener)),
-                ),
-            )
-        });
+    let add = state.can_add_account().then(|| {
+        crate::ui_controls::popover(
+            add_button,
+            state.table.add_menu.then(|| add_menu(state, browser_busy)),
+            widget::popover::Position::Bottom,
+            crate::ui_controls::Close::new(action(Action::AddMenu(false)), add_id(), |opener| {
+                action(Action::Escape(opener))
+            }),
+        )
+    });
     // The page title is the size of Settings' and says only which accounts
     // these are; what the pane is for needs no sentence of its own.
     let device = crate::device::selected();

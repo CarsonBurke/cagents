@@ -2498,6 +2498,19 @@ fn an_unclassifiable_ref_is_skipped_rather_than_fatal() {
     assert_eq!(refs.local[0].oid, oid(5));
     assert!(refs.remote.is_empty());
     assert!(refs.remote_heads.is_empty());
+    // A branch can follow either of these all the same.
+    let unoffered: Vec<_> = refs
+        .unoffered
+        .iter()
+        .map(|(name, oid)| (name.as_str(), oid))
+        .collect();
+    assert_eq!(
+        unoffered,
+        [
+            ("refs/remotes/origin/alias", &oid(4)),
+            ("refs/remotes/weird", &oid(1)),
+        ]
+    );
 
     // The framing itself is still a hard requirement: a record with the
     // wrong field count means the output cannot be walked at all.

@@ -13,9 +13,10 @@ use rusqlite::{
 use uuid::Uuid;
 
 use crate::{
+    host::model::PragmaOverride,
     model::TerminalId,
     notifications::{
-        Event, Evidence, Notice, Target,
+        Content, Event, Evidence, Notice, Target,
         review::{Census, ScanPoint},
     },
 };
@@ -25,6 +26,32 @@ pub(super) const QUERY_BATCH: usize = 512;
 const KEYS_PER_SESSION: i64 = 32;
 const HAS_PREVIEW: &str =
     "CASE WHEN json_valid(event) THEN json_type(event, '$.content') = 'object' ELSE 0 END";
+
+/// The saved `event` with only what it may say while previews are off, or None
+/// if it says no more than that. Fields only a later release knows stay on the
+/// event, but not on its content, which they might quote.
+fn unquoted(event: &str) -> serde_json::Result<Option<String>> {
+    let mut event: serde_json::Value = serde_json::from_str(event)?;
+    let Some(fields) = event.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(content) = fields.get_mut("content") else {
+        return Ok(None);
+    };
+    let kept = serde_json::from_value::<Content>(content.clone())
+        .ok()
+        .and_then(Content::unquoted);
+    if let Some(kept) = kept {
+        let kept = serde_json::to_value(kept)?;
+        if *content == kept {
+            return Ok(None);
+        }
+        *content = kept;
+    } else {
+        fields.remove("content");
+    }
+    Ok(Some(event.to_string()))
+}
 
 /// How long a notice that no desktop or phone showed is worth telling of after
 /// a restart. The list in the app keeps it either way.
@@ -219,7 +246,20 @@ impl Journal {
         rollback::install(&tx).map_err(OpenError::retryable)?;
         prune_acknowledged(&tx, 0).map_err(OpenError::retryable)?;
         tx.commit().map_err(OpenError::retryable)?;
+        // What is committed from here on outlasts a crash of the daemon. See
+        // `flushed` for what has to outlast a power cut too.
+        connection
+            .execute_batch("PRAGMA synchronous=NORMAL;")
+            .map_err(OpenError::retryable)?;
         Ok(Self(connection, None, lineage))
+    }
+
+    /// The connection for what must not be lost or come back after a power cut:
+    /// what an agent has to say, and previews a person turned off. The disk has
+    /// what it commits, and all that was committed before. Without the rest,
+    /// some notices that were read or shown are unread or shown once more.
+    fn flushed(&mut self) -> rusqlite::Result<PragmaOverride<'_>> {
+        PragmaOverride::set(&mut self.0, "synchronous", "FULL")
     }
 
     /// The broker remains the sole writer. A reader can observe committed
@@ -754,7 +794,8 @@ impl Journal {
         let evidence =
             serde_json::to_string(&event.evidence.boundary()).map_err(|error| error.to_string())?;
         let serialized = serde_json::to_string(&event).map_err(|error| error.to_string())?;
-        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        let mut db = self.flushed().map_err(|error| error.to_string())?;
+        let tx = db.transaction().map_err(|error| error.to_string())?;
         if let Some((actor, sequence)) = &retained
             && tx
                 .query_row(
@@ -1246,10 +1287,11 @@ impl Journal {
         let format_error = |error: &dyn std::fmt::Display| {
             format!("Could not clear private notification previews: {error}")
         };
-        let tx = self.0.transaction().map_err(|error| format_error(&error))?;
+        let mut db = self.flushed().map_err(|error| format_error(&error))?;
+        let tx = db.transaction().map_err(|error| format_error(&error))?;
         let mut after = String::new();
         let select_sql = format!(
-            "SELECT session, id FROM attention_notices \
+            "SELECT session, id, event FROM attention_notices \
              WHERE session > ?1 AND {HAS_PREVIEW} \
              ORDER BY session ASC LIMIT ?2"
         );
@@ -1259,23 +1301,29 @@ impl Journal {
                     .prepare(&select_sql)
                     .map_err(|error| format_error(&error))?;
                 stmt.query_map(params![&after, QUERY_BATCH as i64], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
                 })
                 .map_err(|error| format_error(&error))?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|error| format_error(&error))?
             };
-            let Some((last, _)) = rows.last() else {
+            let Some((last, ..)) = rows.last() else {
                 break;
             };
             after.clone_from(last);
-            for (target, id) in rows {
+            for (target, id, event) in rows {
+                let Some(event) = unquoted(&event).map_err(|error| format_error(&error))? else {
+                    continue;
+                };
                 remember_notice_withdrawal(&tx, &target, &id)
                     .map_err(|error| format_error(&error))?;
                 tx.execute(
-                    "UPDATE attention_notices SET event = json_remove(event, '$.content') \
-                     WHERE session = ?1",
-                    [&target],
+                    "UPDATE attention_notices SET event = ?2 WHERE session = ?1",
+                    [&target, &event],
                 )
                 .map_err(|error| format_error(&error))?;
             }
@@ -1454,7 +1502,7 @@ impl Journal {
     ) -> Result<(), String> {
         let tx = self.0.transaction().map_err(|error| error.to_string())?;
         for session in sessions {
-            remember_owner(&tx, &session.to_string(), window).map_err(|error| error.to_string())?;
+            keep_owner(&tx, &session.to_string(), window).map_err(|error| error.to_string())?;
         }
         prune_owners(&tx).map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())
@@ -1735,10 +1783,10 @@ fn remember_owner(connection: &Connection, session: &str, window: &str) -> rusql
         .map(|_| ())
 }
 
-/// As [`remember_owner`], for an arrival that is told again in every pass of
-/// the courier while it waits. The row is written only for another window, or
-/// once enough others came after it that [`prune_owners`] could reach it before
-/// long. Otherwise each pass would be a commit, synced to disk.
+/// As [`remember_owner`], for what is told again and again: an arrival in every
+/// pass of the courier while it waits, the chat in focus whenever any window
+/// says what it shows. The row is written only for another window, or once
+/// enough others came after it that [`prune_owners`] could reach it before long.
 fn keep_owner(connection: &Connection, session: &str, window: &str) -> rusqlite::Result<()> {
     let kept: bool = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM owners WHERE session = ?1 AND window = ?2 \

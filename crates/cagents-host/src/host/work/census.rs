@@ -3,7 +3,7 @@
 //! caller asks about, and a worktree status that never descends into an
 //! untracked or ignored tree such as `node_modules`.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, hash_map},
+    collections::{BTreeSet, HashMap, hash_map},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     time::Duration,
@@ -25,9 +25,6 @@ pub(super) struct RefTip {
     /// The full ref name, such as `refs/heads/fix/login`.
     pub refname: OsString,
     pub oid: String,
-    pub committed_at_unix_ms: Option<u64>,
-    /// The worktree that has this branch checked out.
-    pub worktree: Option<PathBuf>,
 }
 
 /// Ahead/behind counts of one ref against a base.
@@ -37,15 +34,17 @@ pub(super) struct Divergence {
     pub behind: u32,
 }
 
-const TIP_FORMAT: &str = "%(refname)%00%(objectname)%00%(committerdate:unix)%00%(worktreepath)%00";
-const TIP_FIELDS: usize = 4;
+/// Only what Git keeps in the ref itself. For anything a commit says, such as
+/// its date, Git would open the commit of every branch there is.
+const TIP_FORMAT: &str = "%(refname)%00%(objectname)%00";
+const TIP_FIELDS: usize = 2;
 
 fn parse_ref_tips(output: &[u8]) -> Result<Vec<RefTip>, GitParseError> {
     const FORMAT: &str = "git for-each-ref";
     let mut tips = Vec::new();
     for (index, record) in nul_terminated_lines(output).enumerate() {
         let fields = record.split(|byte| *byte == 0).collect::<Vec<_>>();
-        let [refname, oid, committed, worktree] = fields[..] else {
+        let [refname, oid] = fields[..] else {
             return Err(malformed(
                 FORMAT,
                 index,
@@ -57,16 +56,9 @@ fn parse_ref_tips(output: &[u8]) -> Result<Vec<RefTip>, GitParseError> {
         }
         let oid = Oid::parse_object(String::from_utf8_lossy(oid).into_owned())
             .map_err(|error| malformed(FORMAT, index, error.to_string()))?;
-        let committed_at_unix_ms = std::str::from_utf8(committed)
-            .ok()
-            .and_then(|seconds| seconds.parse::<u64>().ok())
-            .map(|seconds| seconds.saturating_mul(1000));
-        let worktree = (!worktree.is_empty()).then(|| bytes_path(worktree));
         tips.push(RefTip {
             refname: bytes_path(refname).into_os_string(),
             oid: oid.as_str().to_owned(),
-            committed_at_unix_ms,
-            worktree,
         });
     }
     Ok(tips)
@@ -291,8 +283,7 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
         Self { git }
     }
 
-    /// Every ref matching `patterns` in one process, with its commit time,
-    /// committer and checked-out worktree.
+    /// Every ref matching `patterns`, in one process.
     pub(super) fn ref_tips(
         &self,
         repository: &Path,
@@ -712,33 +703,52 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
         }))
     }
 
-    /// The committer time of each of `oids`, such as detached worktree heads,
-    /// in one process. Commits that are not present locally fail the read.
+    /// The committer time of each of `oids`, in one process however many
+    /// there are. A commit that is not here is left out, and so is one Git
+    /// cannot read, such as a damaged one, which is found by halves.
     pub(super) fn commit_times(
         &self,
         repository: &Path,
-        oids: &[String],
+        oids: &[&str],
         cancellation: &CancellationToken,
-    ) -> Result<BTreeMap<String, u64>, RepositoryError> {
+    ) -> HashMap<String, u64> {
+        let mut times = HashMap::new();
         if oids.is_empty() {
-            return Ok(BTreeMap::new());
+            return times;
         }
+        let (unread, failed) = read_in_halves(vec![oids], cancellation, |batch| {
+            times.extend(self.times_of(repository, batch, cancellation)?);
+            Ok(())
+        });
+        if let Some(error) = failed {
+            let commits = unread.into_iter().flatten().count();
+            tracing::debug!(%error, commits, "the dates of some commits could not be read");
+        }
+        times
+    }
+
+    fn times_of(
+        &self,
+        repository: &Path,
+        oids: &[&str],
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<(String, u64)>, RepositoryError> {
         let output = self
             .git
             .query(
                 repository,
                 [
                     "log",
+                    "--ignore-missing",
                     git_read::NO_SIGNATURES,
+                    "--encoding=UTF-8",
                     "--no-walk=unsorted",
                     "--format=%H%x00%ct",
-                ]
-                .into_iter()
-                .map(OsString::from)
-                .chain(oids.iter().map(OsString::from))
-                .chain(["--".into()]),
+                    "--stdin",
+                ],
             )
             .local_objects()
+            .stdin(oids.iter().flat_map(|oid| [*oid, "\n"]).collect::<String>())
             .run(cancellation)?;
         Ok(output
             .stdout
@@ -764,31 +774,17 @@ fn malformed(format: &'static str, record: usize, reason: impl Into<String>) -> 
 mod tests {
     use super::*;
     use crate::repository::PrivateIndexes;
-    use std::{fs, sync::Arc};
+    use std::{collections::BTreeMap, fs, sync::Arc};
 
     const A: &str = "0123456789012345678901234567890123456789";
     const B: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     #[test]
-    fn ref_tips_keep_worktree_paths_with_newlines_and_tolerate_missing_fields() {
-        let output = format!(
-            "refs/heads/main\0{A}\01700000000\0/repo\0\n\
-             refs/heads/odd\0{B}\0\0/repo/new\nline\0\n"
-        );
-        let tips = parse_ref_tips(output.as_bytes()).unwrap();
-        assert_eq!(tips.len(), 2);
-        assert_eq!(tips[0].refname, "refs/heads/main");
-        assert_eq!(tips[0].committed_at_unix_ms, Some(1_700_000_000_000));
-        assert_eq!(tips[0].worktree, Some(PathBuf::from("/repo")));
-        assert_eq!(tips[1].committed_at_unix_ms, None);
-        assert_eq!(tips[1].worktree, Some(PathBuf::from("/repo/new\nline")));
-        assert!(parse_ref_tips(b"").unwrap().is_empty());
-    }
-
-    #[test]
     fn malformed_ref_tips_are_refused() {
-        assert!(parse_ref_tips(b"refs/heads/main\0nothex\0\0\0\0\n").is_err());
-        assert!(parse_ref_tips(format!("refs/heads/main\0{A}\0\n").as_bytes()).is_err());
+        assert!(parse_ref_tips(b"").unwrap().is_empty());
+        assert!(parse_ref_tips(b"refs/heads/main\0nothex\0\n").is_err());
+        assert!(parse_ref_tips(b"refs/heads/main\0\n").is_err());
+        assert!(parse_ref_tips(format!("refs/heads/main\0{A}\0\0\n").as_bytes()).is_err());
     }
 
     #[test]
@@ -796,8 +792,8 @@ mod tests {
         let mut output = b"refs/heads/legacy-\xff\0".to_vec();
         output.extend_from_slice(
             format!(
-                "{A}\0\0\0\nrefs/heads/main\0{A}\0\0\0\n\
-                 refs/heads/legacy-\u{fffd}\0{B}\0\0\0\n"
+                "{A}\0\nrefs/heads/main\0{A}\0\n\
+                 refs/heads/legacy-\u{fffd}\0{B}\0\n"
             )
             .as_bytes(),
         );
@@ -1349,37 +1345,16 @@ mod tests {
         let tips = census
             .ref_tips(&root, &["refs/heads"], &cancellation)
             .unwrap();
-        let main = tips
-            .iter()
-            .find(|tip| tip.refname == "refs/heads/main")
-            .unwrap();
-        assert!(main.committed_at_unix_ms.is_some());
-        assert_eq!(
-            main.worktree
-                .as_deref()
-                .map(fs::canonicalize)
-                .transpose()
-                .unwrap(),
-            Some(fs::canonicalize(&root).unwrap())
-        );
-        assert!(main.committed_at_unix_ms.is_some());
-        let feature = tips
-            .iter()
-            .find(|tip| tip.refname == "refs/heads/feature")
-            .unwrap();
-        assert_eq!(
-            feature
-                .worktree
-                .as_deref()
-                .map(fs::canonicalize)
-                .transpose()
-                .unwrap(),
-            Some(fs::canonicalize(&linked).unwrap())
-        );
+        let tip = |name: &str| {
+            let tip = tips.iter().find(|tip| tip.refname == name).unwrap();
+            assert_eq!(tip.oid, git(&["rev-parse", name]).trim());
+            &tip.oid
+        };
+        let (main, feature) = (tip("refs/heads/main"), tip("refs/heads/feature"));
 
         assert_eq!(
             census
-                .revision_divergence(&root, "refs/remotes/origin/main", &main.oid, &cancellation)
+                .revision_divergence(&root, "refs/remotes/origin/main", main, &cancellation)
                 .unwrap(),
             Divergence {
                 ahead: 1,
@@ -1400,19 +1375,22 @@ mod tests {
             census.is_ancestor(&root, B, "HEAD", &cancellation).is_err(),
             "a missing commit is not an answer"
         );
+        // One that is missing costs the others nothing, and with none there
+        // Git dates no commit of its own choice.
+        let times = |oids: &[&str]| census.commit_times(&root, oids, &cancellation);
+        let made = |oid: &str| {
+            let seconds = git(&["show", "-s", "--format=%ct", oid]);
+            (
+                oid.to_owned(),
+                seconds.trim().parse::<u64>().unwrap() * 1000,
+            )
+        };
         assert_eq!(
-            census
-                .commit_times(
-                    &root,
-                    &[main.oid.clone(), feature.oid.clone()],
-                    &cancellation
-                )
-                .unwrap(),
-            BTreeMap::from([
-                (main.oid.clone(), main.committed_at_unix_ms.unwrap()),
-                (feature.oid.clone(), feature.committed_at_unix_ms.unwrap()),
-            ])
+            times(&[main, B, feature]),
+            HashMap::from([made(main), made(feature)])
         );
+        assert!(times(&[B]).is_empty());
+        assert!(times(&[]).is_empty());
 
         let status = census.activity_status(&root, &cancellation).unwrap();
         let paths = status
@@ -1486,7 +1464,7 @@ mod tests {
             git(&["config", "splitIndex.maxPercentChange", "0"]);
         }
         for name in ["a", "b", "c"] {
-            fs::write(root.join(name), name).unwrap();
+            fs::write(root.join(name), name.repeat(1024)).unwrap();
         }
         git(&["add", "."]);
         git(&["commit", "-qm", "initial"]);

@@ -170,13 +170,8 @@ impl Cagents {
     /// The sidebar's project and worktree for a checkout, when this window
     /// lists it.
     fn listed_worktree(&self, path: &Path) -> Option<(ProjectId, WorktreeId)> {
-        self.sidebar_model.projects.iter().find_map(|project| {
-            project
-                .worktrees
-                .iter()
-                .find(|worktree| worktree.path == path)
-                .map(|worktree| (project.id, worktree.id))
-        })
+        self.first_worktree_at(path)
+            .map(|(project, worktree)| (project.id, worktree.id))
     }
 
     /// The dialog's worktrees, without those another open candidate keeps.

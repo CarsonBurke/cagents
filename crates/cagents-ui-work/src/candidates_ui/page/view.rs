@@ -425,7 +425,7 @@ impl Page {
                 let ready = !candidate.worktree_gone
                     && context.facts.worktrees.contains(&candidate.worktree)
                     && context.local;
-                let button = crate::ui_controls::button::primary("Open pull request…")
+                let button = crate::ui_controls::button::primary("Open pull request")
                     .icon(Icon::PullRequest.handle())
                     .on_press_maybe(
                         ready
@@ -549,7 +549,7 @@ impl Page {
                 items.push(
                     popover_item(
                         Icon::Delete.handle(),
-                        "Dismiss and delete worktree…",
+                        "Dismiss and delete worktree",
                         "",
                         Action::Discard {
                             delete_worktree: true,

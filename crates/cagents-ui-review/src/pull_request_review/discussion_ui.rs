@@ -2854,6 +2854,7 @@ impl State {
                 crate::ui_controls::field::editor("Review summary", &self.discussion.summary)
                     .id(self.question_ids.summary.clone())
                     .placeholder("Write a review summary (optional)")
+                    .on_surface(crate::design::floating_fill)
                     .height(96);
             let mut editor = sends(editor, submit.clone(), selected);
             if !self.holds(cache::Sent::Summary) {
@@ -2907,6 +2908,7 @@ impl State {
                     let mut editor =
                         crate::ui_controls::field::editor("Review comment", &composer.content)
                             .placeholder("Leave a review comment…")
+                            .on_surface(crate::design::floating_fill)
                             .height(100)
                             .key_binding(move |press| {
                                 crate::repository_widget::text_editor::deletion(&press, selected)

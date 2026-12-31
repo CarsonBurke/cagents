@@ -1,7 +1,7 @@
 //! The line below a chat's model or permission choices that says what new
 //! chats start with, and makes this chat's choice the default or removes it.
 
-use super::super::make_default::{DefaultFooter, Press};
+use super::super::make_default::{DefaultFooter, DefaultPart, Press};
 use super::*;
 
 /// The footer's button: one control in two states, so the keyboard stays on
@@ -21,11 +21,16 @@ impl DefaultFooter {
 
     pub(in crate::app::chat_ui) fn view<'a>(self, target: Target) -> Element<'a, Message> {
         let id = button_id(target.card);
+        let model = self.part == DefaultPart::Model;
         let button: Option<Element<'a, Message>> = self.press.map(|press| match press {
-            Press::Make => crate::ui_controls::button::secondary("Make default")
-                .id(id)
-                .on_press(action(Action::MakeDefault(target, self.part)))
-                .into(),
+            Press::Make => (if model {
+                crate::ui_controls::button::quiet("Make default").compact()
+            } else {
+                crate::ui_controls::button::secondary("Make default")
+            })
+            .id(id)
+            .on_press(action(Action::MakeDefault(target, self.part)))
+            .into(),
             Press::Remove => crate::ui_controls::button::quiet("Remove default")
                 .compact()
                 .outdent()
@@ -46,6 +51,14 @@ impl DefaultFooter {
             }))
             .wrapping(iced::widget::text::Wrapping::Word)
             .width(Length::Fill);
+        if model {
+            return widget::row::with_children(std::iter::once(text.into()).chain(button))
+                .align_y(Alignment::Center)
+                .spacing(space::S)
+                .padding(iced::Padding::ZERO.left(design::POPOVER_ROW_INSET_X))
+                .width(Length::Fill)
+                .into();
+        }
         // Stack the action beneath the caption so the caption uses the
         // popover's full width instead of wrapping a trailing orphan word
         // beside the button.

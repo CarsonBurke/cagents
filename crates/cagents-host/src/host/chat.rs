@@ -17,6 +17,7 @@ mod end_codex;
 pub(super) use end_codex::end_codex;
 mod commands;
 mod publish;
+mod terminal_origin;
 pub(super) mod trust;
 pub(in crate::host) use publish::recorded_agent_for_resume;
 use publish::*;
@@ -188,6 +189,16 @@ impl Availability {
             ProviderState::Exited => Self::Exited,
         }
     }
+}
+
+/// Whether the agent of `handle` ended and a message can start it again in the
+/// conversation its provider confirmed.
+pub(super) fn resumes_ended(handle: &Handle) -> bool {
+    handle.is_completed()
+        && !handle.is_read_only_history()
+        && !handle.is_close_only()
+        && !handle.lost_helper()
+        && handle.confirmed_session_id().is_some()
 }
 
 /// Snapshot the identities of running actors, paging readers and pending transitions.
@@ -962,6 +973,11 @@ fn changed_for_instance(
             return;
         }
         if let Update::TurnStarted { generation } = &update {
+            if let Some(flush) = host.services().transcript_flush()
+                && flush.is_pending(id)
+            {
+                flush.launch_known(id, stream.current_session().launch);
+            }
             super::unfinished::turn_started(&host, id, *generation);
             if let Some(notifications) = host.services().notifications() {
                 notifications.session_started_turn(id, predecessors);
@@ -970,10 +986,17 @@ fn changed_for_instance(
         }
         if matches!(
             &update,
-            Update::Activity { .. } | Update::Latest(_) | Update::ConversationNameChanged
+            Update::Activity { .. }
+                | Update::PromptAvailable
+                | Update::Latest(_)
+                | Update::ConversationNameChanged
         ) && let Some(flush) = host.services().transcript_flush()
         {
-            flush.changed(id, stream.current_session().launch);
+            if transcript_flush::stops(&update, stream.handle.is_idle()) {
+                flush.keep(id, Some(stream.current_session().launch));
+            } else if flush.is_pending(id) {
+                flush.launch_known(id, stream.current_session().launch);
+            }
         }
         match &update {
             Update::Activity { state, .. } if !stream.handle.is_ending() => {
@@ -1264,9 +1287,11 @@ fn changed_for_instance(
         }
     }
     let released = completed && !record.handle().owns_work();
-    // A phone goes on showing a conversation whose idle provider was let go,
-    // which its next message resumes.
-    let mobile_ended = released && !record.returning_terminal() && !handle.provider_parked();
+    // A phone goes on showing a conversation that its next message resumes.
+    let mobile_ended = released
+        && !record.returning_terminal()
+        && !handle.provider_parked()
+        && !resumes_ended(&handle);
     let archive = host.exited_queue_archive();
     let queue_ended = (completed
         && !record.returning_terminal()

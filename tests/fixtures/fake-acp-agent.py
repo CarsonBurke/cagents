@@ -164,6 +164,8 @@ Files under FAKE_ACP_STATE switch states that last across processes:
                   process was launched with --dangerously-skip-permissions,
                   without reading its settings
   permission-lasts  ask permission with no way to allow it only once
+  permission-options.json  use this array of ACP options instead of the
+              defaults, including their agent-chosen IDs and labels
   organisation-account  ask before the edit even with that switch or setting,
                   unless the session's mode is accept-edits
   launches        when this file exists, each Antigravity process appends
@@ -1401,7 +1403,10 @@ class Agent:
             {"optionId": "proceed_always", "name": "Always allow", "kind": "allow_always"},
             {"optionId": "cancel", "name": "Reject", "kind": "reject_once"},
         ]
-        if marked("permission-lasts"):
+        custom = Path(MARKS) / "permission-options.json"
+        if custom.is_file():
+            options = json.loads(require_fixture_home("FAKE_ACP_STATE", custom).read_text())
+        elif marked("permission-lasts"):
             del options[0]
         asked = self.call("session/request_permission", {
             "sessionId": session.id,
@@ -1410,7 +1415,11 @@ class Agent:
             "options": options})
         answer = self.wait_response(asked, session)
         outcome = ((answer or {}).get("result") or {}).get("outcome") or {}
-        if outcome.get("outcome") == "selected" and outcome.get("optionId", "").startswith("proceed"):
+        # ACP IDs are opaque. Even "deny" can be the ID of an allowance.
+        if outcome.get("outcome") == "selected" and any(
+            option["optionId"] == outcome.get("optionId")
+            and option["kind"] in ("allow_once", "allow_always") for option in options
+        ):
             session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit,
                             "status": "completed"})
             self.say(session, "Turned on debugging in config.toml.")

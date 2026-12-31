@@ -2591,7 +2591,7 @@ impl Runtime {
             Alignment::Start,
             self.row_copy_state(item, part.as_ref()).is_telling(),
         ))
-        .padding(iced::Padding::from([step::GAP_S, step::GAP_M]).bottom(step::GAP_M))
+        .padding(iced::Padding::from([step::GAP_S, step::GAP_M]).bottom(step::DETAIL_FOOT))
         .width(Length::Fill)
         .into()
     }

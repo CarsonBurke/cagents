@@ -53,7 +53,7 @@ fn the_palette_sends_what_the_tab_menu_sends() {
         }
         message => format!("{message:?}"),
     };
-    for wanted in ["Copy path", "Close other panes", "Fork chat…"] {
+    for wanted in ["Copy path", "Close other panes", "Fork chat"] {
         let in_palette = offered
             .iter()
             .find(|(label, ..)| label.as_str() == wanted)

@@ -26,6 +26,28 @@ const WIDE: Bounds = Bounds {
     width: usize::MAX,
 };
 
+/// Only the shell's full ID can push a cold row of [`large_directory`]
+/// past the margin. Check that it gave up everything else first.
+fn fits(line: &str, width: usize) -> bool {
+    if line.width() <= width {
+        return true;
+    }
+    let Some((columns, context)) = line.split_once('"') else {
+        return false;
+    };
+    let Some((title, activity)) = context.split_once("\"; active ") else {
+        return false;
+    };
+    let Some((age, rest)) = activity.split_once("; cache cold (553k tokens)") else {
+        return false;
+    };
+    // ID, provider, state, label (or four columns and a key), and gaps.
+    columns.width() <= 36 + 8 + 7 + 15 + 4 * 2
+        && title.width() <= MIN_TITLE_WIDTH
+        && age.width() <= "18 hr ago".len()
+        && matches!(rest, "" | "; resets in 5 hr")
+}
+
 /// [`list_human`]'s text for `rows`, uncut.
 fn list_wide<'a>(rows: impl IntoIterator<Item = Row<'a>>, now: u64) -> String {
     list_human(rows, None, None, None, WIDE, now).text
@@ -209,15 +231,12 @@ fn a_large_state_lists_in_a_bounded_page() {
     let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
     let (lines, bytes) = size(&human);
     assert!(
-        lines <= 30 && bytes <= 3_200,
+        lines <= 30 && bytes <= 3_300,
         "{lines} lines, {bytes} bytes:\n{human}"
     );
     // Every line keeps to the width, the hint's too.
     for line in human.lines() {
-        assert!(
-            unicode_width::UnicodeWidthStr::width(line) <= bounds.width,
-            "{line}"
-        );
+        assert!(fits(line, bounds.width), "{line}");
     }
     let rows: Vec<&str> = human.lines().skip(1).take(bounds.rows).collect();
     assert!(rows[0].ends_with("; me"), "{human}");
@@ -227,17 +246,17 @@ fn a_large_state_lists_in_a_bounded_page() {
     ]) {
         assert!(row.contains(&format!(" {state} ")), "{row}\n{human}");
     }
-    // Each says what it is about, but for one whose limit takes its room.
+    // Each says first what it is about, then when it was active.
     assert!(
         rows[1..]
             .iter()
-            .all(|row| row.contains("\"first prompt") || row.contains("stopped, ")),
+            .all(|row| row.contains("  \"first prompt") && row.contains("\"; active ")),
         "{human}"
     );
     // A limited row cut short still says when it can work again.
     assert!(
         rows.iter()
-            .any(|row| row.contains(" limited ") && row.contains("stopped, resets in 5 hr")),
+            .any(|row| row.contains(" limited ") && row.contains("; resets in 5 hr")),
         "{human}"
     );
     assert!(!human.contains("00000095"), "{human}");
@@ -246,8 +265,8 @@ fn a_large_state_lists_in_a_bounded_page() {
             "\n+131 more chats and terminals (idle 130, exited 1; bitlearn 22, dotfiles 22, notes 22, \
                  redact 22 and 2 more projects)\n\
                  (not run in an open project, so listing all of them)\n\n\
-                 ACCOUNT              LEFT          RESETS\n\
-                 person0@example.com  0% of Weekly  in 3 days\n"
+                 ACCOUNT       LEFT          RESETS\n\
+                 person0@exa…  0% of Weekly  in 3 days\n"
         ),
         "{human}"
     );
@@ -282,11 +301,7 @@ fn a_large_state_lists_in_a_bounded_page() {
         .count();
     assert_eq!(listed, 151, "{all}");
     assert!(!all.contains(" more chat"), "{all}");
-    assert!(
-        all.lines()
-            .all(|line| unicode_width::UnicodeWidthStr::width(line) <= bounds.width),
-        "{all}"
-    );
+    assert!(all.lines().all(|line| fits(line, bounds.width)), "{all}");
 }
 
 /// #7395: a plain shell's whole ID and long account labels leave a row's
@@ -320,20 +335,11 @@ fn long_account_labels_give_way_beside_a_shells_whole_id() {
         "{human}"
     );
     for line in human.lines() {
-        assert!(
-            unicode_width::UnicodeWidthStr::width(line) <= bounds.width,
-            "{line}\n{human}"
-        );
+        assert!(fits(line, bounds.width), "{line}\n{human}");
     }
     // The rows and the account table name the account alike.
-    assert!(
-        human.contains("  person0@example.com-…  stopped, resets in 5 hr"),
-        "{human}"
-    );
-    assert!(
-        human.contains("\nperson0@example.com-…  0% of Weekly"),
-        "{human}"
-    );
+    assert!(human.contains("  person0@exa…  \""), "{human}");
+    assert!(human.contains("\nperson0@exa…  0% of Weekly"), "{human}");
     // Accounts whose cut labels would read alike keep their keys, which
     // differ early, as random ones do.
     for member in directory.caller.iter_mut().chain(&mut directory.sessions) {
@@ -363,10 +369,7 @@ fn long_account_labels_give_way_beside_a_shells_whole_id() {
         .collect();
     assert_eq!(accounts.len(), 8, "{alike}");
     for line in alike.lines() {
-        assert!(
-            unicode_width::UnicodeWidthStr::width(line) <= bounds.width,
-            "{line}\n{alike}"
-        );
+        assert!(fits(line, bounds.width), "{line}\n{alike}");
     }
 }
 
@@ -415,52 +418,148 @@ fn whoami_and_a_channel_list_in_a_bounded_page() {
     );
 }
 
-/// A row with more to say than its line has room for keeps what matters
-/// most: its title is cut while it still reads, then its directory,
-/// activity and cache give way, in that order, then the title is cut
-/// further, and only then its project.
+/// A row with more to say than its line has room for keeps its title
+/// readable: where it runs gives way, then the reason is cut, then its
+/// project goes. When it was active and that its cache is cold always show.
 #[test]
 fn a_crowded_row_gives_way_by_what_matters_least() {
     let parts = || {
         vec![
-            Part::Kept("stopped: limit".into()),
-            Part::Optional(Rank::Cache, "cache cold (553k tokens)".into()),
+            Part::Title("a title that goes on and on and on".into()),
+            Part::Essential("active 1 hr ago".into()),
+            Part::Essential("cache cold (553k tokens)".into()),
+            Part::Reason("failed: provider exited: Claude weekly limit reached".into()),
             Part::Optional(Rank::Project, "[notes]".into()),
             Part::Optional(Rank::Directory, "/a/long/directory".into()),
-            Part::Title("a title that goes on and on and on".into()),
-            Part::Optional(Rank::Active, "active 1 hr ago".into()),
         ]
     };
     let full = joined(&parts(), TITLE_WIDTH);
     assert_eq!(fitted(parts(), 200), full);
     assert_eq!(
         fitted(parts(), full.len() - 1),
-        "stopped: limit; cache cold (553k tokens); [notes]; /a/long/directory; \
-             \"a title that goes on and on and…\"; active 1 hr ago"
+        "\"a title that goes on and on and…\"; active 1 hr ago; cache cold (553k tokens); \
+             failed: provider exited: Claude weekly limit reached; [notes]; /a/long/directory"
     );
     assert_eq!(
-        fitted(parts(), full.len() - 4),
-        "stopped: limit; cache cold (553k tokens); [notes]; \
-             \"a title that goes on and on and on\"; active 1 hr ago"
+        fitted(parts(), full.len() - 19),
+        "\"a title that goes on and on and on\"; active 1 hr ago; cache cold (553k tokens); \
+             failed: provider exited: Claude weekly limit reached; [notes]"
     );
-    let crowded = fitted(parts(), 86);
+    let crowded = fitted(parts(), 120);
     assert!(
-        crowded.contains("cache cold") && !crowded.contains("active"),
+        crowded.starts_with(
+            "\"a title that goes on and on and…\"; active 1 hr ago; cache cold (553k tokens); \
+                 failed: provider exited: Claude"
+        ) && crowded.ends_with("…; [notes]"),
         "{crowded}"
     );
     assert_eq!(
-        fitted(parts(), 46),
-        "stopped: limit; [notes]; \"a title that goes…\""
+        fitted(parts(), 107),
+        "\"a title that goes on and on and…\"; active 1 hr ago; cache cold (553k tokens); \
+             failed: provider exited: Cl…"
     );
+    for room in [10, MIN_CONTEXT_WIDTH] {
+        assert_eq!(
+            fitted(parts(), room),
+            "\"a title that go…\"; active 1 hr ago; cache cold (553k tokens)"
+        );
+    }
+}
+
+/// A reason whose last grapheme is wider than its characters still
+/// gives way. With several reasons the short one leaves room for the rest.
+#[test]
+fn a_row_cuts_each_reason_to_its_share() {
+    let parts = vec![
+        Part::Title("x".repeat(20)),
+        Part::Reason(format!("{}#\u{fe0f}…", "a".repeat(26))),
+    ];
+    let row = fitted(parts, MIN_CONTEXT_WIDTH);
+    assert_eq!(row, format!("\"{}…\"; {}…", "x".repeat(15), "a".repeat(19)));
+    assert_eq!(row.width(), MIN_CONTEXT_WIDTH);
+
+    let parts = vec![
+        Part::Reason("a".repeat(60)),
+        Part::Reason("short".into()),
+        Part::Reason("b".repeat(90)),
+    ];
     assert_eq!(
-        fitted(parts(), 70),
-        "stopped: limit; [notes]; \"a title that goes on and on and on\""
+        fitted(parts, 70),
+        format!("{}…; short; {}…", "a".repeat(30), "b".repeat(29))
     );
-    assert_eq!(
-        fitted(parts(), 40),
-        "stopped: limit; \"a title that goes on…\""
+}
+
+/// A row names its account only where that is short of its allowance or
+/// differs from the one most rows of its provider use, which is said once.
+#[test]
+fn rows_name_the_accounts_that_matter() {
+    let healthy = |id: &str, label: &str| SessionAccount {
+        id: id.parse().unwrap(),
+        label: Some(label.into()),
+        status: Some(cagents::account::UsageStatus::Ok),
+        ..account(0.9, false)
+    };
+    let row = |index: usize, account: Option<SessionAccount>| {
+        let mut session = entry();
+        session.id = format!("{index}0000000-0000-4000-8000-000000000001")
+            .parse()
+            .unwrap();
+        session.delegation = None;
+        let mut member = live(session);
+        member.account = account;
+        member
+    };
+    let usual = healthy("claude/a84362d7-c93d-4130-af49-34e6fd23b531", "usual");
+    let other = healthy("claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11", "other");
+    let listed = |rows: &[Member]| list_wide(rows.iter().map(Row::from), 0);
+
+    let mut rows = vec![row(1, Some(usual.clone())), row(2, Some(usual.clone()))];
+    let same = listed(&rows);
+    assert!(!same.contains("ACCOUNT"), "{same}");
+    assert!(
+        same.ends_with("\n(project Fixture at /fixture; claude on usual)"),
+        "{same}"
     );
-    assert!(unicode_width::UnicodeWidthStr::width(fitted(parts(), 10).as_str()) <= 10);
+
+    rows.push(row(3, Some(other.clone())));
+    let differs = listed(&rows);
+    let lines: Vec<&str> = differs.lines().collect();
+    assert!(
+        !lines[1].contains("usual") && !lines[2].contains("usual"),
+        "{differs}"
+    );
+    assert!(lines[3].contains("  other  "), "{differs}");
+    assert!(
+        lines[4].ends_with("; claude on usual unless a row names another)"),
+        "{differs}"
+    );
+
+    // One that is out is named on each of its rows.
+    rows[0].limit = Some(UsageLimit {
+        summary: "Claude usage limit reached".into(),
+        reset: None,
+        resets_at: None,
+    });
+    let out = listed(&rows);
+    assert_eq!(out.matches("  usual  ").count(), 2, "{out}");
+    assert!(!out.contains("claude on"), "{out}");
+
+    // Nothing is said of the usual one where a row's own is unknown, nor
+    // where no account is used by most.
+    for last in [row(3, None), row(3, Some(other))] {
+        let rows = if last.account.is_none() {
+            vec![
+                row(1, Some(usual.clone())),
+                row(2, Some(usual.clone())),
+                last,
+            ]
+        } else {
+            vec![row(1, Some(usual.clone())), last]
+        };
+        let named = listed(&rows);
+        assert!(named.contains("  usual  "), "{named}");
+        assert!(!named.contains("claude on"), "{named}");
+    }
 }
 
 /// A session that has exited waits on nothing, however it ended; a peer
@@ -717,7 +816,7 @@ fn a_session_with_a_cold_cache_says_so_only_where_it_matters() {
         context_tokens: 120_000,
     });
     let row = |member: &Member, now| context(&Row::from(member), 8, false, None, now);
-    assert!(row(&member, 2 * HOUR).starts_with("cache cold (120k tokens); "));
+    assert!(row(&member, 2 * HOUR).contains("\"; cache cold (120k tokens); "));
     assert_eq!(
         session_row(&member, None, Detail::Sparse, 2 * HOUR)["cache"],
         json!({
@@ -750,11 +849,71 @@ fn a_session_with_a_cold_cache_says_so_only_where_it_matters() {
     let mut working = member.clone();
     working.session.state = ActivityState::Working;
     quiet(&working, 2 * HOUR);
+    // Where nothing says how long the provider keeps a cache, an hour without
+    // activity counts, and only JSON tells that it is a guess.
+    let mut untold = member.clone();
+    untold.cache = None;
+    untold.active_at = Some(HOUR);
+    quiet(&untold, 3 * HOUR);
+    untold.context = Some(cagents::agent_execution::directory::ContextUsage {
+        tokens: 131_000,
+        budget: None,
+    });
+    quiet(&untold, 2 * HOUR - 1);
+    assert!(row(&untold, 2 * HOUR).contains("; active 1 hr ago; cache cold (131k tokens); "));
+    assert_eq!(
+        session_row(&untold, None, Detail::Sparse, 2 * HOUR)["cache"],
+        json!({
+            "cold": true,
+            "expires_at": 7200,
+            "context_tokens": 131_000,
+            "basis": "guessed",
+        })
+    );
+    // A turn that worked long before it asked for something made its latest
+    // request then, not when it started.
+    let mut asking = untold.clone();
+    asking.session.state = ActivityState::Approval;
+    asking.request = Some(
+        serde_json::from_value(json!({"kind": "Approval", "summary": "Run cargo test?"})).unwrap(),
+    );
+    asking.request.as_mut().unwrap().asked_at_ms = Some(3 * HOUR);
+    quiet(&asking, 4 * HOUR - 1);
+    assert!(row(&asking, 4 * HOUR).contains("; cache cold (131k tokens); "));
+    // Nor does one asked before its latest activity count from the request.
+    asking.active_at = Some(4 * HOUR);
+    quiet(&asking, 5 * HOUR - 1);
+    // Nothing tells when one that waits on its subagents handed over to them.
+    let mut handed_over = untold.clone();
+    handed_over.session.state = ActivityState::Background;
+    quiet(&handed_over, 9 * HOUR);
+    // What its provider did tell still counts.
+    handed_over.cache = member.cache;
+    assert!(row(&handed_over, 9 * HOUR).contains("cache cold (120k tokens)"));
     // Selected, it is reported whatever it says.
     assert_eq!(
         session_row(&member, None, Detail::Complete, HOUR / 2)["cache"]["cold"],
         false
     );
+}
+
+/// A provider's own words for when a limit resets are never left out of a
+/// row, so they are cut to what a date would take.
+#[test]
+fn a_providers_long_reset_wording_is_cut() {
+    let mut member = live(entry());
+    member.limit = Some(UsageLimit {
+        summary: "Claude usage limit reached".into(),
+        reset: Some("Nov 15, 8am (America/Vancouver)".into()),
+        resets_at: None,
+    });
+    let shown = context(&Row::from(&member), 8, false, None, 0);
+    let reset = shown
+        .split("; ")
+        .find(|part| part.starts_with("resets "))
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert!(reset.starts_with("resets Nov 15, 8am"), "{shown}");
+    assert!(reset.width() <= 28 && reset.ends_with('…'), "{shown}");
 }
 
 /// What an agent left running is said in every form of a listing, and
@@ -1085,11 +1244,11 @@ fn sessions_on_linked_devices_list_with_their_device() {
         table,
         [
             "SESSION                               DEVICE     PROVIDER  STATE         CONTEXT",
-            "lab:7c0fba49                          lab        codex     working       [api]; \"Run the tests\"; my agent lab:51c3e8a2",
-            "00000000                              local      claude    waiting       [Fixture]; /fixture/linked; \"Fix login\"",
-            "lab:3e81d0aa                          lab, rack  newcomer  left running  [api]; \"Port the parser\"",
-            "lab:5d2e90c4                          lab        unknown   unknown       [api]; \"Tidy the docs\"",
-            "aaaaaaaa-0000-4000-8000-000000000001  lab        shell     -             [api]; \"htop\"",
+            "lab:7c0fba49                          lab        codex     working       \"Run the tests\"; [api]; my agent lab:51c3e8a2",
+            "00000000                              local      claude    waiting       \"Fix login\"; [Fixture]; /fixture/linked",
+            "lab:3e81d0aa                          lab, rack  newcomer  left running  \"Port the parser\"; [api]",
+            "lab:5d2e90c4                          lab        unknown   unknown       \"Tidy the docs\"; [api]",
+            "aaaaaaaa-0000-4000-8000-000000000001  lab        shell     -             \"htop\"; [api]",
             "(+2 more chats and terminals on lab)",
             "(nas is out of reach, so what runs there isn't listed: timed out)",
             "(older needs a newer cagents before what runs there can be listed; update it with `cagents device update older`)",
@@ -1453,7 +1612,7 @@ fn a_limited_session_reads_limited_with_its_reset_and_account() {
     let row = lines[1];
     assert!(row.contains(" limited  work "), "{row}");
     assert!(
-        row.contains("stopped, resets in 2 hr: Claude weekly limit reached"),
+        row.contains("resets in 2 hr; Claude weekly limit reached"),
         "{row}"
     );
     assert!(
@@ -1857,9 +2016,9 @@ fn a_channel_lists_how_each_member_ended_and_when_it_last_worked() {
     );
     let row = human.lines().nth(1).unwrap();
     assert!(row.contains(" exited "), "{row}");
-    assert!(row.contains("; active 12 min ago"), "{row}");
+    assert!(row.contains("active 12 min ago; "), "{row}");
     assert!(
-        row.ends_with("; failed: Claude usage limit reached · resets 3pm"),
+        row.contains("; failed: Claude usage limit reached · resets 3pm"),
         "{row}"
     );
     assert!(!row.contains("my channel"), "{row}");
@@ -2015,7 +2174,7 @@ fn readable_session_rows_keep_identity_and_delegation_context_without_repeating_
     assert_eq!(
         lines[1],
         "00000000-0000-4000-8000-000000000001  claude    waiting  \
-             linked; \"review  title\"; \
+             \"review  title\"; linked; \
              user agent 00000000-0000-4000-8000-000000000002, run outcome unknown"
     );
     // The project is named once, with the checkout its directories are
@@ -2052,7 +2211,7 @@ fn rows_across_projects_name_their_own_and_place_directories_in_them() {
     assert_eq!(
         lines[1],
         format!(
-            "00000000  claude    waiting  [Fixture]; \"{}…\"",
+            "00000000  claude    waiting  \"{}…\"; [Fixture]",
             "x".repeat(TITLE_WIDTH - 1)
         )
     );

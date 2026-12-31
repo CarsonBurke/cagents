@@ -162,6 +162,7 @@ NOT_APPLICABLE = {
     "lib/fixture-home.sh": "shared guard definition, not an executable provider",
     "lib/fixture-home.js": "shared guard definition for future JavaScript fixtures",
     "lib/fixture-link.py": "relay library loaded by the guarded fixture SSH entry point",
+    "cargo-offload-place-90.py": "library of an older build gate; writes only in the slot directory its test gives it",
     "lib/palette.sh": "opens the command palette for the guarded scenes; writes nothing",
     "lib/scene-agents.sh": "agents the guarded scenes start; writes only the frames and turns paths they checked",
 }
@@ -1349,6 +1350,25 @@ class ResolvedProviderWrites(Home):
             finally:
                 if agent.poll() is None:
                     agent.kill()
+
+    def test_acp_permission_options_follow_the_kind_even_when_ids_say_the_opposite(self):
+        self.marked()
+        command = self.prepare_case(Case("fixture-acp.sh", "HOME", "acp", "agy"))
+        options = [{"optionId": "deny", "name": "Allow once", "kind": "allow_once"},
+                   {"optionId": "proceed_once", "name": "Deny", "kind": "reject_once"}]
+        (Path(self.env["FAKE_ACP_STATE"]) / "permission-options.json").write_text(json.dumps(options))
+        for option, status in [("deny", "completed"), ("proceed_once", "failed")]:
+            with self.subTest(option=option), self.running_acp(command) as (agent, session):
+                request = {"id": 2, "method": "session/prompt",
+                           "params": {"sessionId": session, "prompt": [{"type": "text", "text": "permission"}]}}
+                reply = {"id": "agent-1", "result": {"outcome": {"outcome": "selected", "optionId": option}}}
+                output, errors = agent.communicate(json.dumps(request) + "\n" + json.dumps(reply) + "\n", timeout=15)
+                self.assertEqual(agent.returncode, 0, errors)
+                frames = [json.loads(line) for line in output.splitlines()]
+                asked = next(frame for frame in frames if frame.get("method") == "session/request_permission")
+                self.assertEqual(asked["params"]["options"], options)
+                updates = [frame["params"]["update"] for frame in frames if frame.get("method") == "session/update"]
+                self.assertIn(status, [update.get("status") for update in updates])
 
     def test_acp_fixture_settles_after_closing_its_prompt_pipe(self):
         self.marked()

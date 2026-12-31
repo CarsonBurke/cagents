@@ -162,7 +162,7 @@ fn one_that_fails_says_so_and_trying_again_adds_only_that_one() {
     let (second, _) = adds(review.update(Message::Saved(first, refused("Not this one"))));
     assert!(review.update(Message::Saved(second, Ok(()))).is_none());
     let shown = texts(&review, 900.0);
-    for text in ["Not this one", "Imported, paused", "Import 1 bot", "Close"] {
+    for text in ["Not this one", "Imported, off", "Import 1 bot", "Close"] {
         assert!(shown.iter().any(|drawn| drawn == text), "{text}: {shown:?}");
     }
     let (again, definition) = adds(review.update(Message::Import));
@@ -352,7 +352,7 @@ fn the_line_under_the_title_says_what_holds_the_import_up() {
     says(&review, "Choose a bot to import");
     review.update(Message::Choose(0, true));
     review.update(Message::Place(0, 0));
-    says(&review, "Each is added paused.");
+    says(&review, "Each is added turned off.");
     let (id, _) = adds(review.update(Message::Import));
     review.update(Message::Saved(id, refused("Not this one")));
     says(&review, "1 bot couldn't be imported");

@@ -3160,9 +3160,9 @@ impl Application for Editor {
                 if tab.runtime.can_save() || untitled_note || deleted {
                     controls.push(
                         widget::button::standard(if untitled_note {
-                            "Save and close…"
+                            "Save and close"
                         } else if deleted {
-                            "Save as…"
+                            "Save as"
                         } else {
                             tab.runtime.closing_save().label()
                         })

@@ -187,7 +187,7 @@ impl super::Handle {
         let mut inner = self.lock();
         let changed = change(&mut inner.modes);
         if !inner.modes.is_written() {
-            inner.pending = true;
+            (inner.pending, inner.at_once) = (true, true);
             drop(inner);
             self.0.changed.notify_one();
         }

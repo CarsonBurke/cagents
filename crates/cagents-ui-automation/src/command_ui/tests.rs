@@ -611,7 +611,7 @@ fn a_command_form_asks_for_the_models_of_each_agent() {
     let draft = state.draft.as_ref().unwrap();
     let launch = &draft.variants[0].launch;
     let (offered, _, selected) = launch.model_options(&[], |id| id.into());
-    assert_eq!(offered, ["Default", "some-model", "Another model…"]);
+    assert_eq!(offered, ["Default", "some-model", "Another model"]);
     assert_eq!(selected, 1);
     let kept = draft.definition(&state.models, &state.accounts).unwrap();
     assert_eq!(kept.variants, saved.definition.variants);

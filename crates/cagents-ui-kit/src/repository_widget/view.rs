@@ -789,7 +789,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
             icon_button(
                 Icon::Save,
                 if runtime.note {
-                    "Save as…"
+                    "Save as"
                 } else if runtime.is_saving() {
                     "Saving file…"
                 } else {
