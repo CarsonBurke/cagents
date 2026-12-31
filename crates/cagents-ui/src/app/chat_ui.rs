@@ -842,6 +842,8 @@ struct AutomaticSend {
     /// The composer revision that was sent; an edit since then sends nothing.
     revision: u64,
     mode: PromptMode,
+    /// It takes along what waits in the window, not what is in the composer.
+    queue: bool,
     settings: SendSettings,
     cancel: SwitchCancel,
     /// How far the switch had gone when the person cancelled the send.

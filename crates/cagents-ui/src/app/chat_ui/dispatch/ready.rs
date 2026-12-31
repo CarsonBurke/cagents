@@ -852,6 +852,11 @@ impl Cagents {
                     // the account that now holds it; only the send
                     // is taken back.
                     self.note_cancelled_account_send(target);
+                    if automatic_submit.as_ref().is_some_and(|send| send.queue)
+                        && let Some(runtime) = self.chat_card_runtime_mut(target)
+                    {
+                        runtime.followups_stopped = true;
+                    }
                 }
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
                 let stop_confirmed = confirmed
@@ -1137,6 +1142,9 @@ impl Cagents {
                     runtime.set_session(source.clone());
                     runtime.resume_failed = true;
                     runtime.error = Some(failure.message);
+                    // Back where it was, it doesn't try the same again.
+                    runtime.followups_stopped |=
+                        automatic_submit.as_ref().is_some_and(|send| send.queue);
                 }
                 self.start_chat(target.card, source, chat::Intent::Resume, None, false)
             }
@@ -1159,10 +1167,12 @@ impl Cagents {
                 // A send the person cancelled was withdrawn as they
                 // asked, and needs no explanation.
                 tracing::info!(card = %target.card, recovery = ?failure.recovery, reason = %failure.message, "the background service did not admit an automatic account switch");
-                let cancelled = automatic_submit
-                    .as_ref()
-                    .is_some_and(|send| send.cancelled.is_some());
-                self.keep_unswitched_conversation(target.card, (!cancelled).then_some(&failure));
+                let send = automatic_submit.expect("checked automatic account switch");
+                self.keep_unswitched_conversation(
+                    target.card,
+                    send.queue,
+                    send.cancelled.is_none().then_some(&failure),
+                );
                 Task::none()
             }
             Err(failure)

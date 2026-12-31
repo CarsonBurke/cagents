@@ -522,13 +522,14 @@ pub fn without_mode_notice(message: &str) -> Option<&str> {
 }
 
 /// Whether `message` answers one send and leaves the conversation as it
-/// was: a [`DeliveryOutcome`] that does, an [`account_switch_refused`]
-/// report, or the daemon's word that it had no room to store the message
+/// was: a [`DeliveryOutcome`] that does, an [`account_switch_refused`] or
+/// [`account_move_refused`] report, or the daemon's word that it had no room to store the message
 /// ([`DISK_FULL`](crate::terminal_ipc::DISK_FULL)). The next attempt, whether
 /// the reader's or an automatic one, replaces it.
 pub fn answers_one_send(message: &str) -> bool {
     DeliveryOutcome::parse(message).is_some_and(|outcome| outcome.notice)
         || account_switch_refusal_reason(message).is_some()
+        || is_account_move_refused(message)
         || message.trim() == crate::terminal_ipc::DISK_FULL
 }
 
@@ -559,6 +560,23 @@ pub fn account_switch_refusal_reason(message: &str) -> Option<&str> {
         .strip_prefix("\n\n")
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
+}
+
+/// How [`account_move_refused`] begins, before the account it names.
+const ACCOUNT_MOVE_REFUSED: &str = "Your message wasn't sent. This chat couldn't move to ";
+
+/// The report of a send that was to take its chat to `account`, which the
+/// person picked for it, and was refused for `reason` before anything changed.
+pub fn account_move_refused(account: &str, reason: &str) -> String {
+    format!("{ACCOUNT_MOVE_REFUSED}{account}.\n\n{reason}")
+}
+
+fn is_account_move_refused(message: &str) -> bool {
+    message
+        .trim_start()
+        .strip_prefix(ACCOUNT_MOVE_REFUSED)
+        .and_then(|rest| rest.split_once(".\n\n"))
+        .is_some_and(|(account, reason)| !account.is_empty() && !reason.trim().is_empty())
 }
 
 /// How [`provider_not_installed`] ends, after the program it names: looked
@@ -2345,6 +2363,10 @@ mod tests {
         assert!(answers_one_send(&report));
         assert!(is_notice(&report));
         assert!(DeliveryOutcome::parse(&report).is_none());
+        let picked = account_move_refused("Work", reason);
+        assert!(answers_one_send(&picked) && is_notice(&picked));
+        assert!(!answers_one_send(&account_move_refused("Work", " ")));
+        assert!(!answers_one_send(&format!("Claude said: {picked}")));
         for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
             assert!(Failure::parse(provider, ACCOUNT_SWITCH_REFUSED).is_none());
         }

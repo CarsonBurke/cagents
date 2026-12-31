@@ -2773,6 +2773,13 @@ impl Application for Cagents {
             Some(starts) => Task::batch([task, starts]),
             None => task,
         };
+        // So can any handler learn that an account was removed.
+        let task = if self.dispatching == 0 && self.account_ui.take_registry_changed() {
+            let stays = self.leave_removed_choices();
+            Task::batch([task, stays])
+        } else {
+            task
+        };
         // A scroll too brings a dialog into view, or takes it out.
         #[cfg(target_os = "linux")]
         self.reconcile_browser_dialogs();

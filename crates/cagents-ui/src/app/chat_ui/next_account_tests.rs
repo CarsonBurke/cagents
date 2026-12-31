@@ -76,6 +76,71 @@ impl Healthy {
         self.app.chat_account_move_pending(self.card)
     }
 
+    /// Has the agent work on a turn that began before anything was picked.
+    fn work(&mut self) {
+        let snapshot = self.snapshot();
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.capabilities.queue = true;
+    }
+
+    fn queue(&mut self, text: &str) {
+        write(&mut self.app, self.card, text);
+        let target = self.target();
+        drop(
+            self.app
+                .update(Message::ChatUi(Action::Submit(target, PromptMode::Queue))),
+        );
+    }
+
+    /// Changes what the agent reports, and has what waits look again.
+    fn report(&mut self, change: impl FnOnce(&mut Snapshot)) {
+        let runtime = chat_runtime_mut(&mut self.app, self.card);
+        let mut snapshot = Snapshot::clone(&runtime.snapshot);
+        change(&mut snapshot);
+        let handle = runtime.handle().unwrap().clone();
+        handle.replace_snapshot_for_test(snapshot.clone());
+        runtime.snapshot = Arc::new(snapshot);
+        let target = self.target();
+        drop(
+            self.app
+                .update(Message::ChatUi(Action::DispatchQueued(target))),
+        );
+    }
+
+    fn end_turn(&mut self) {
+        self.report(|snapshot| snapshot.busy = false);
+    }
+
+    /// Answers the move that was asked for.
+    fn answer(&mut self, result: Result<Arc<ClientHandle>, chat::StartFailure>) {
+        let switch = chat_runtime_attempt(&self.app, self.card);
+        let moved = result.is_ok();
+        let task = self.app.update(Message::ChatUi(Action::Ready(
+            switch,
+            Ready(Arc::new(Mutex::new(Some(result)))),
+        )));
+        if moved {
+            drop(self.app.update(account_commit_reply(task)));
+        }
+    }
+
+    fn arrive(&mut self) {
+        let handle = fixture_handle(&self.app, self.card, Some(KNOWN_THREAD));
+        self.answer(Ok(handle));
+    }
+
+    fn remove(&mut self, key: u128) {
+        self.app.choose_accounts_for_test(|registry| {
+            registry.archive_signed_out(uuid::Uuid::from_u128(key));
+        });
+        drop(self.app.leave_removed_choices());
+    }
+
+    fn sends_queue(&self) -> bool {
+        chat_runtime(&self.app, self.card).followups_sending()
+    }
+
     fn note(&self) -> Option<&str> {
         chat_runtime(&self.app, self.card).composer_note()
     }
@@ -166,38 +231,198 @@ fn a_running_turn_ends_before_the_chat_moves() {
 fn a_queued_message_moves_the_chat_once_the_turn_has_ended() {
     let mut chat = Healthy::new();
     let other = chat.other.clone();
-    let working = {
-        let snapshot = chat.snapshot();
-        snapshot.ready = true;
-        snapshot.busy = true;
-        snapshot.capabilities.queue = true;
-        snapshot.clone()
-    };
+    chat.work();
     chat.pick(&other);
-    write(&mut chat.app, chat.card, "Then do this");
-    let target = chat.target();
-    drop(
-        chat.app
-            .update(Message::ChatUi(Action::Submit(target, PromptMode::Queue))),
-    );
+    chat.queue("Then do this");
     let runtime = chat_runtime(&chat.app, chat.card);
     assert!(runtime.commands.is_idle(), "the provider wasn't handed it");
     assert_eq!(runtime.followups.len(), 1);
     assert!(!chat.moving());
 
-    let rested = Snapshot {
-        busy: false,
-        ..working
-    };
-    let runtime = chat_runtime_mut(&mut chat.app, chat.card);
-    let handle = runtime.handle().unwrap().clone();
-    handle.replace_snapshot_for_test(rested.clone());
-    runtime.snapshot = Arc::new(rested);
-    drop(
-        chat.app
-            .update(Message::ChatUi(Action::DispatchQueued(target))),
-    );
+    chat.end_turn();
     assert!(chat.moving());
+    chat.arrive();
+    assert!(chat.sends_queue());
+}
+
+/// What is being written, and a command among what waits, have no part in
+/// where the messages go.
+#[test]
+fn a_draft_or_a_queued_command_doesnt_keep_the_queue_on_the_old_account() {
+    for queued in ["Then do this", "/triage"] {
+        let mut chat = Healthy::new();
+        let other = chat.other.clone();
+        chat.work();
+        chat.snapshot().commands = vec![chat::SlashCommand {
+            name: "/triage".into(),
+            description: "Sort what is new".into(),
+        }];
+        chat.pick(&other);
+        chat.queue(queued);
+        chat.queue("And this");
+        write(&mut chat.app, chat.card, "Still writing");
+        chat.end_turn();
+        assert!(chat.moving(), "{queued}");
+        assert!(!chat.sends_queue(), "nothing goes to the old account");
+        chat.arrive();
+        assert!(chat.sends_queue(), "{queued}");
+        let runtime = chat_runtime(&chat.app, chat.card);
+        assert_eq!(runtime.composer.text().trim(), "Still writing");
+        assert_eq!(chat.shown().as_ref(), Some(&other));
+    }
+}
+
+/// The chat leaves the account that ran out, so it doesn't wait for that one.
+#[test]
+fn a_queue_for_another_account_doesnt_wait_for_the_spent_one() {
+    let mut chat = Healthy::new();
+    let other = chat.other.clone();
+    let now = chat::now_ms().unwrap();
+    chat.work();
+    chat.snapshot().capabilities.queue = false;
+    chat.queue("Then do this");
+    chat.report(|snapshot| {
+        snapshot.busy = false;
+        snapshot.finished_at = Some(now);
+        snapshot.error = Some("You've hit your usage limit.".into());
+    });
+    assert!(
+        !chat.moving() && !chat.sends_queue(),
+        "its own account is out"
+    );
+    chat.pick(&other);
+    assert!(chat.moving());
+    chat.arrive();
+    assert!(chat.sends_queue());
+}
+
+/// Commands left running keep the queue here, not on the old account, until
+/// they end or the person goes ahead.
+#[test]
+fn a_queue_waits_rather_than_end_commands_or_go_on_the_old_account() {
+    use crate::agent::background::{Task as Left, Tasks};
+    let left = || Tasks::new([Left::new(None, "npm run dev", true)]);
+    for goes_ahead in [true, false] {
+        let mut chat = Healthy::new();
+        let other = chat.other.clone();
+        chat.work();
+        chat.pick(&other);
+        chat.queue("Then do this");
+        chat.report(|snapshot| {
+            snapshot.busy = false;
+            snapshot.left_running = left();
+        });
+        assert!(!chat.moving() && !chat.sends_queue());
+        assert_eq!(chat.shown().as_ref(), Some(&other));
+        assert!(
+            chat.note()
+                .is_some_and(|note| note.contains("ends a background command")),
+            "{:?}",
+            chat.note()
+        );
+        chat.report(|_| {});
+        assert!(!chat.moving() && !chat.sends_queue());
+        if goes_ahead {
+            let target = chat.target();
+            drop(
+                chat.app
+                    .update(Message::ChatUi(Action::SendQueuedNow(target))),
+            );
+        } else {
+            chat.report(|snapshot| snapshot.left_running = Tasks::default());
+        }
+        assert!(chat.moving(), "goes ahead: {goes_ahead}");
+        assert_eq!(chat.note(), None);
+    }
+}
+
+#[test]
+fn picking_the_own_account_again_lets_a_held_queue_go_there() {
+    use crate::agent::background::{Task as Left, Tasks};
+    let mut chat = Healthy::new();
+    let (own, other) = (chat.own.clone(), chat.other.clone());
+    chat.work();
+    chat.pick(&other);
+    chat.queue("Then do this");
+    chat.report(|snapshot| {
+        snapshot.busy = false;
+        snapshot.left_running = Tasks::new([Left::new(None, "npm run dev", true)]);
+    });
+    assert!(!chat.sends_queue());
+    chat.pick(&own);
+    assert!(chat.sends_queue() && !chat.moving());
+    assert_eq!(chat.note(), None);
+}
+
+/// Once the picked account is gone the footer shows the old one, and that is
+/// where the message goes.
+#[test]
+fn removing_the_picked_account_leaves_the_chat_where_it_is() {
+    let mut chat = Healthy::new();
+    let (own, other) = (chat.own.clone(), chat.other.clone());
+    chat.app
+        .account_ui
+        .add_managed_fixture(Provider::Codex, 106);
+    chat.pick(&other);
+    chat.remove(105);
+    assert_eq!(chat.shown().as_ref(), Some(&own));
+    assert!(
+        chat.note().is_some_and(|note| note.contains("was removed")),
+        "{:?}",
+        chat.note()
+    );
+    write(&mut chat.app, chat.card, "Carry on");
+    chat.send();
+    assert!(!chat.moving());
+    assert!(
+        chat_runtime(&chat.app, chat.card)
+            .commands
+            .in_flight()
+            .is_some()
+    );
+}
+
+/// A refused move says only that: nothing is wrong with the chat's own
+/// account. What waited stays, and isn't tried again by itself.
+#[test]
+fn a_refused_move_says_what_was_refused_and_keeps_the_message() {
+    const REASON: &str = "The conversation changed and can't move now.";
+    let refusal = || {
+        Err(chat::StartFailure {
+            message: REASON.into(),
+            recovery: chat::Recovery::NotAdmitted,
+        })
+    };
+    for queued in [false, true] {
+        let mut chat = Healthy::new();
+        let other = chat.other.clone();
+        if queued {
+            chat.work();
+            chat.pick(&other);
+            chat.queue("Carry on there");
+            chat.end_turn();
+        } else {
+            chat.pick(&other);
+            write(&mut chat.app, chat.card, "Carry on there");
+            chat.send();
+        }
+        assert!(chat.moving());
+        chat.answer(refusal());
+        let label = chat.app.account_label(&other).unwrap();
+        assert_eq!(
+            chat.note(),
+            Some(chat::failure::account_move_refused(&label, REASON).as_str())
+        );
+        chat.report(|_| {});
+        assert!(!chat.moving() && !chat.sends_queue());
+        let runtime = chat_runtime(&chat.app, chat.card);
+        if queued {
+            assert_eq!(runtime.followups.len(), 1);
+        } else {
+            assert_eq!(runtime.composer.text().trim(), "Carry on there");
+        }
+        assert_eq!(chat.shown().as_ref(), Some(&other));
+    }
 }
 
 /// A command the agent left running may be wanted, and never ends by itself

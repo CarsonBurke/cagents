@@ -1635,11 +1635,10 @@ impl Cagents {
             return Task::none();
         }
         // One picked for the next message needs no usage found for it.
-        let current = runtime
-            .next_account
-            .is_none()
-            .then(|| self.account_to_leave(runtime))
-            .flatten();
+        if runtime.next_account.is_some() {
+            return self.dispatch_queued(target);
+        }
+        let current = self.account_to_leave(runtime);
         let mut refresh = Task::none();
         let refusal = if let Some(refusal) = runtime.queue_submit_refusal() {
             Some(refusal.to_owned())
@@ -2005,6 +2004,7 @@ impl Cagents {
         let send = AutomaticSend {
             revision,
             mode,
+            queue: false,
             settings: SendSettings::shown(runtime),
             cancel: SwitchCancel::default(),
             cancelled: None,
@@ -2757,7 +2757,7 @@ impl Cagents {
         send: AutomaticSend,
     ) -> Option<PromptMode> {
         let runtime = self.chat_card_runtime_mut(target)?;
-        if runtime.revision != send.revision {
+        if !send.queue && runtime.revision != send.revision {
             return None;
         }
         let snapshot = runtime.handle()?.snapshot();
@@ -2766,20 +2766,27 @@ impl Cagents {
         let changed = |shown: Option<String>, current: Option<&str>| {
             shown.is_some_and(|shown| Some(shown.as_str()) != current)
         };
-        if changed(
+        let review = if changed(
             send.settings.permission_mode,
             snapshot.permission_mode.as_deref(),
         ) {
-            runtime
-                .note_attempt("Review the permissions on the new account, then press Send again.");
+            "permissions"
         } else if changed(send.settings.model, snapshot.selected_model.as_deref())
             || changed(send.settings.reasoning, snapshot.reasoning.as_deref())
         {
-            runtime.note_attempt(
-                "Review the model and reasoning effort on the new account, then press Send again.",
-            );
+            "model and reasoning effort"
         } else {
-            return Some(send.mode);
+            // What waits here goes by itself, now that the chat has moved.
+            return (!send.queue).then_some(send.mode);
+        };
+        if send.queue {
+            runtime.hold_queue_from_move(format!(
+                "Review the {review} on the new account, then press Send now."
+            ));
+        } else {
+            runtime.note_attempt(format!(
+                "Review the {review} on the new account, then press Send again."
+            ));
         }
         None
     }
@@ -2792,9 +2799,13 @@ impl Cagents {
     /// nothing, for as long as the message stays as it is, when the daemon
     /// `refused` it; one that lost its connection during the wait keeps that
     /// reason and its own reconnect instead of advice to send again.
+    ///
+    /// Where the move was for messages that wait here, they wait on for the
+    /// person: asked for again by itself, it would be refused as often.
     pub(super) fn keep_unswitched_conversation(
         &mut self,
         card: CardId,
+        queue: bool,
         refused: Option<&chat::StartFailure>,
     ) {
         let card_activity = self.sidebar_state.card_activity(card);
@@ -2821,22 +2832,39 @@ impl Cagents {
             && !runtime.disconnected
             && !runtime.snapshot.exited
         {
-            runtime.note_attempt(match failure.recovery {
+            let picked = runtime
+                .next_account
+                .as_ref()
+                .map(|next| next.label().to_owned());
+            let note = match failure.recovery {
                 chat::Recovery::Busy => chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned(),
                 chat::Recovery::Unresponsive => {
                     chat::failure::delivery::ACCOUNT_SWITCH_UNANSWERED.to_owned()
                 }
-                chat::Recovery::NotAdmitted => chat::failure::account_switch_refused(
-                    if failure.message == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE {
+                chat::Recovery::NotAdmitted => {
+                    let reason = if failure.message
+                        == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE
+                    {
                         SWITCH_WAITED_FOR_WORKSPACE
                     } else {
                         &failure.message
-                    },
-                ),
+                    };
+                    match picked {
+                        Some(account) => chat::failure::account_move_refused(&account, reason),
+                        None => chat::failure::account_switch_refused(reason),
+                    }
+                }
                 _ => chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED.to_owned(),
-            });
-            runtime.composer_notes.declined = true;
-            runtime.keep_refused_send();
+            };
+            if queue {
+                runtime.hold_queue_from_move(note);
+            } else {
+                runtime.note_attempt(note);
+                runtime.composer_notes.declined = true;
+                runtime.keep_refused_send();
+            }
+        } else if queue {
+            runtime.followups_stopped = true;
         }
         // As a wake read now would have left it.
         let session = runtime.session.clone();
@@ -2917,6 +2945,7 @@ impl Cagents {
         };
         let cancelled = send.cancel.cancel();
         send.cancelled = Some(cancelled);
+        let queue = send.queue;
         tracing::info!(%card, ?cancelled, "the person cancelled a send waiting for an account switch");
         if cancelled != Cancelled::BeforeAsking {
             return Task::none();
@@ -2926,7 +2955,7 @@ impl Cagents {
         self.materialize_replica_snapshot();
         self.chat_ui
             .finish(target, |phase| matches!(phase, Phase::Starting(_)));
-        self.keep_unswitched_conversation(card, None);
+        self.keep_unswitched_conversation(card, queue, None);
         Task::none()
     }
 
