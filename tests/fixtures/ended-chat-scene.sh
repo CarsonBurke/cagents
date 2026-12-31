@@ -40,7 +40,7 @@
 # the agents that run now, their daemon staying.
 #
 # With `paused` it reads a long chat after the service stopped its idle agent,
-# which takes six minutes: start the session with --limit 1200. Shots:
+# which takes six minutes: start the session with --limit 1300. Shots:
 #
 #   paused          far back, where the reader was as the agent was stopped
 #   paused-on       after scrolling further back
@@ -48,6 +48,10 @@
 #   paused-found    after opening the first message Find has for "Step 300:"
 #   paused-later    a little after the start, where Find was left
 #   paused-resumed  the same, after a message from elsewhere started the agent
+#   paused-end      another chat, stopped at its end: its last message is only
+#                   in what the agent said, and not in the provider's file
+#   paused-end-up   after scrolling back in it
+#   paused-end-down after scrolling down to its end again
 #
 # What the window showed goes to logs/ended-SIDE.txt in the task.
 set -euo pipefail
@@ -181,18 +185,31 @@ PY
 }
 
 if [ "${1:-}" = paused ]; then
-    # A provider is stopped once what it wrote to its prompt cache expired.
-    jq -cn '{type:"stream_event",uuid:"paused-start-@TURN@",event:{type:"message_start",message:{id:"paused-say-@TURN@",role:"assistant",usage:{input_tokens:7,cache_creation_input_tokens:4000,cache_creation:{ephemeral_5m_input_tokens:4000}}}}},
-        {type:"assistant",uuid:"paused-say-@TURN@",message:{id:"paused-say-@TURN@",role:"assistant",content:[{type:"text",text:"Every step is checked."}]}},
-        {type:"result",uuid:"paused-end-@TURN@",subtype:"success",is_error:false},{_end:true}' >"$frames"
+    # check_steps [LIVE]: what the agent says, and what it says that its
+    # provider doesn't save. A provider is stopped once what it wrote to its
+    # prompt cache expired.
+    check_steps() {
+        jq -cn --arg live "${1:-}" '{type:"stream_event",uuid:"paused-start-@TURN@",event:{type:"message_start",message:{id:"paused-say-@TURN@",role:"assistant",usage:{input_tokens:7,cache_creation_input_tokens:4000,cache_creation:{ephemeral_5m_input_tokens:4000}}}}},
+            {type:"assistant",uuid:"paused-say-@TURN@",message:{id:"paused-say-@TURN@",role:"assistant",content:[{type:"text",text:"Every step is checked."}]}},
+            (if $live == "" then empty else {_live:true,type:"assistant",uuid:"paused-live-@TURN@",message:{id:"paused-live-@TURN@",role:"assistant",content:[{type:"text",text:$live}]}} end),
+            {type:"result",uuid:"paused-end-@TURN@",subtype:"success",is_error:false},{_end:true}' >"$frames"
+    }
+    # start_steps TITLE NAME: starts an agent in a channel of its own.
+    start_steps() {
+        local channel
+        channel=$(evidence cli --json channel spawn --repository "$project" --title "$1" |
+            jq -r 'first(.. | objects | (.channel_id // .id) | strings)')
+        evidence cli --json agent spawn --provider claude --model haiku --surface chat \
+            --repository "$project" --channel "$channel" --name "$2" \
+            --prompt 'Check every step' | jq -r 'first(.. | objects | (.session_id // .id) | strings)'
+        sleep 10
+    }
     echo '600 300' >"$history"
     evidence cli project open "$project" >/dev/null
-    channel=$(evidence cli --json channel spawn --repository "$project" --title 'Check the steps' |
-        jq -r 'first(.. | objects | (.channel_id // .id) | strings)')
-    agent=$(evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-        --repository "$project" --channel "$channel" --name steps \
-        --prompt 'Check every step' | jq -r 'first(.. | objects | (.session_id // .id) | strings)')
-    sleep 10
+    check_steps 'This last message is not in the saved file.'
+    start_steps 'Repeat the steps' repeats >/dev/null
+    check_steps
+    agent=$(start_steps 'Check the steps' steps)
     rm -f "$history"
     press 'Open channel Check the steps'
     sleep 3
@@ -222,6 +239,13 @@ if [ "${1:-}" = paused ]; then
     sleep 12
     agent_runs || { echo 'the agent did not start again' >&2; exit 1; }
     shot paused-resumed
+    press 'Open channel Repeat the steps'
+    sleep 3
+    shot paused-end
+    for _ in 1 2 3; do back -60; done
+    shot paused-end-up
+    for _ in 1 2 3 4; do back 60; done
+    shot paused-end-down
     exit
 fi
 
