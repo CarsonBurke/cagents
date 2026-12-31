@@ -1191,7 +1191,7 @@ impl Cagents {
             _ => new_terminal,
         };
         controls.extend([
-            crate::ui_controls::button::secondary("Open another folder…")
+            crate::ui_controls::button::secondary("Open another folder")
                 .id(control_id("folder"))
                 .name("Open another project folder")
                 .on_press_maybe(
@@ -1211,19 +1211,18 @@ impl Cagents {
                 )
                 .into(),
         ]);
-        let diagnostics = widget::flex_row(vec![
-            crate::ui_controls::owned(
+        let diagnostics = widget::row::with_capacity(2)
+            .push(crate::ui_controls::owned(
                 (card, entry.request),
-                crate::ui_controls::button::secondary("Copy details")
+                crate::ui_controls::icon_button(Icon::Copy, "Copy details")
                     .id(control_id("copy"))
                     .name("Copy saved terminal details")
                     .on_press(action(Command::CopyDetails)),
-            ),
-            self.terminal_transcript_control(card, |intent| {
+            ))
+            .push_maybe(self.terminal_transcript_control(card, |intent| {
                 Message::SavedTerminal(Action::Reveal(intent))
-            }),
-        ])
-        .spacing(space::S as u16);
+            }))
+            .spacing(space::XXS);
         let directory_notice = match entry.directory {
             Directory::Missing => {
                 "The saved directory is missing. Restore it before restarting, or choose another folder for a separate terminal."
@@ -1233,7 +1232,7 @@ impl Cagents {
                 "Opening another folder or terminal does not change this saved command."
             }
         };
-        let content = widget::column::with_children(vec![
+        let mut content: Vec<Element<'_, Message>> = vec![
             design::title("Saved terminal").into(),
             design::caption(description).into(),
             design::caption(directory_notice).into(),
@@ -1242,11 +1241,16 @@ impl Cagents {
                 display_path(&entry.source.launch.working_directory)
             ))
             .into(),
-            widget::flex_row(controls).spacing(space::S as u16).into(),
-            diagnostics.into(),
-        ])
-        .spacing(space::M)
-        .width(Length::Fill);
+        ];
+        content.extend(
+            self.transcript_device_notice(card)
+                .map(|reason| design::caption(reason).into()),
+        );
+        content.push(widget::flex_row(controls).spacing(space::S as u16).into());
+        content.push(diagnostics.into());
+        let content = widget::column::with_children(content)
+            .spacing(space::M)
+            .width(Length::Fill);
         Some(crate::ui_controls::owned(
             (
                 request,

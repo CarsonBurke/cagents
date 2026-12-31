@@ -799,7 +799,7 @@ impl State {
         due
     }
 
-    fn changed(&mut self, project: ProjectId, change: git_watch::Change) {
+    fn changed(&mut self, project: ProjectId, mut change: git_watch::Change) {
         let Some(entry) = self.entries.get_mut(&project) else {
             return;
         };
@@ -825,7 +825,18 @@ impl State {
         } else if let Some(error) = &change.error {
             entry.fallback = Some(error.clone());
         }
+        // Inspected checkouts receive unpaced untracked events for the Changes
+        // panel / untracked diff. Bound and secondary inspectors already write
+        // their read back to the sidebar row; any remaining inspected checkout
+        // still paces sidebar reads to avoid running Git on every ignored write.
+        change.untracked.retain(|worktree| {
+            self.work.get(&(project, *worktree)) != Some(&git_watch::Interest::Inspected)
+                || entry
+                    .read_at(*worktree)
+                    .is_none_or(|read| read.elapsed() >= git_watch::UNTRACKED_PACE)
+        });
         if change.worktrees.is_empty()
+            && change.untracked.is_empty()
             && !change.references
             && !change.topology
             && !change.membership
@@ -1251,7 +1262,7 @@ impl Cagents {
         // A wake with nothing drained keeps the projection it always had;
         // only a batch known to hold untracked paths alone skips it.
         let mut untracked_batch = None;
-        for (project, change) in changes {
+        for (project, mut change) in changes {
             untracked_batch = Some(untracked_batch.unwrap_or(true) && change.untracked_only());
             // Unwatched files alone are routine with many worktrees;
             // only metadata the watcher cannot see is worth saying.
@@ -1267,11 +1278,21 @@ impl Cagents {
                 let name = self.git_notice_project(project);
                 self.status = Some(git_watch_unavailable(project, &name, error));
             }
+            let panel_reads_untracked = self.source_control_reads_untracked();
             if let Some(untracked_only) = self.source_control_watch_change(project, &change) {
                 if self.source_control_on_screen() {
                     self.refresh_ui
                         .source_reload
                         .owe(Instant::now(), untracked_only);
+                    // The on-screen Changes panel reads this checkout itself
+                    // and updates its sidebar row through apply_worktree_status
+                    // whenever it includes untracked files.
+                    if panel_reads_untracked
+                        && let Some(source) = self.sidebar_model.source_control.as_ref()
+                        && source.key.project_id == project
+                    {
+                        change.untracked.remove(&source.key.worktree_id);
+                    }
                 } else {
                     self.refresh_ui.source_missed = true;
                 }
@@ -1282,6 +1303,13 @@ impl Cagents {
                 self.refresh_ui
                     .source_reload
                     .owe_others(Instant::now(), untracked_only);
+                if panel_reads_untracked {
+                    for key in self.inspector_sources.entries.keys() {
+                        if key.project_id == project {
+                            change.untracked.remove(&key.worktree_id);
+                        }
+                    }
+                }
             }
             if self.mark_changed_panes(|key| {
                 key.project_id == project
@@ -1885,6 +1913,7 @@ fn read_local_snapshot(
         // A checkout the listing just found, or found moved, has no status.
         let listed = change.topology && status.is_none();
         let changed = changed_worktrees.contains(&record.id)
+            || change.untracked.contains(&record.id)
             || (change.rescan
                 && git_watch::StatusRead::needs_rescan(
                     snapshot.status_reads.get(&record.id),

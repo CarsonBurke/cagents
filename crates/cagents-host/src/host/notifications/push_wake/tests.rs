@@ -2010,3 +2010,74 @@ fn pre_lineage_journal_rebuilt_empty_wakes_rebuilt_notice() {
     assert_eq!(sent, [Wake::Needs]);
     assert_eq!(restarted.through, Some(1));
 }
+
+static OWED_SAVES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn record_owed_save(path: &Path) {
+    OWED_SAVES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(path.to_owned());
+}
+
+fn owed_save_count(path: &Path) -> usize {
+    OWED_SAVES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|saved| saved.as_path() == path)
+        .count()
+}
+
+#[test]
+fn owed_saves_coalesce_notice_lifecycle_and_flush_on_stop() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let (paths, keys) = registered(root.path(), &[9]);
+    let owed_path = paths.journal.with_file_name("phone-wakes.json");
+    let mut journal = Journal::open(&paths.journal).unwrap();
+    let (stop, stopping) = bounded(1);
+    let (sent_tx, sent_rx) = crossbeam_channel::unbounded();
+    let worker = thread::spawn(move || {
+        run_with_coalesce(
+            &paths,
+            &keys,
+            stopping,
+            Duration::from_millis(20),
+            Duration::from_secs(30),
+            |_| Watching::default(),
+            |_, wake, _| {
+                let _ = sent_tx.send(wake);
+                Ok(())
+            },
+        );
+    });
+
+    // Wait for initial poll, then record a Waiting notice, let the wake send,
+    // and acknowledge it — previously 3-4 whole-file double-fsync writes.
+    thread::sleep(Duration::from_millis(100));
+    let notice = record(&mut journal, Kind::Waiting);
+    assert_eq!(
+        sent_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Wake::Needs
+    );
+    journal.acknowledge(notice.id).unwrap();
+    thread::sleep(Duration::from_millis(100));
+
+    // During the 30s coalesce window, zero intermediate rewrites occur.
+    assert_eq!(
+        owed_save_count(&owed_path),
+        0,
+        "intermediate notice transitions must coalesce instead of rewriting phone-wakes.json"
+    );
+
+    // Clean shutdown flushes the final coalesced snapshot exactly once with 0o600 mode.
+    stop.send(()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(owed_save_count(&owed_path), 1);
+    let mode = fs::metadata(&owed_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let loaded = Owed::load(&owed_path).expect("flushed snapshot must parse");
+    assert!(loaded.through >= 1);
+}

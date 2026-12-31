@@ -1,6 +1,7 @@
 //! Daemon upgrade preparation, terminal carrying, and checkpoint restore for [`HostState`].
 
 use super::*;
+use crate::diagnostics::{AdoptionProblem as Problem, AdoptionStep as Step};
 
 /// A confirmed preparation's refusal, as the update should take it. Its
 /// capability is minted by the same request, so an inventory that moved
@@ -318,6 +319,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
         state
             .validate_upgrade_capability(&capability, Instant::now())
             .map_err(upgrade_error)?;
+        confirm_ended_providers(&state).map_err(upgrade_error)?;
         // A receipt is retained so a window that has not saved its replacement
         // can still replay it, which is worth refusing an upgrade for while the
         // window can still act. Nothing ever released a receipt whose window
@@ -623,6 +625,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
     state
         .validate_upgrade_capability(&capability, Instant::now())
         .map_err(upgrade_error)?;
+    confirm_ended_providers(&state).map_err(upgrade_error)?;
     let continuing = if require_continuity {
         checkpoint
             .carried
@@ -828,6 +831,16 @@ pub(super) fn upgrade_recipe(
     crate::upgrade::checkpoint_recipe(source, relaunches).map(Some)
 }
 
+/// Refuses an update after a chat's worker failed to prove that its provider
+/// stopped. Handing over would fail on it, but only once this daemon can no
+/// longer go on, with its terminals ending for it.
+pub(super) fn confirm_ended_providers(state: &HostState) -> Result<(), String> {
+    state.services.chat_workers().confirmed().map_err(|error| {
+        tracing::warn!(%error, "an update cannot hand over this daemon's chats");
+        "A chat's agent could not be confirmed stopped, so no update can hand its conversation over. Nothing was changed. The update can install once the background service has stopped, which ends its running terminals".into()
+    })
+}
+
 /// Refuses `store` holding a checkpoint an earlier update left unresolved,
 /// which preparing would overwrite: another daemon's, or one past Prepared.
 pub(in crate::host) fn unresolved_checkpoint(
@@ -906,8 +919,16 @@ pub(in crate::host) fn loses_carried_terminal(
     })
 }
 
-/// Provider close must succeed before Ready can authorize another writer.
+#[cfg(test)]
 pub(in crate::host) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
+    finish_upgrade_until(host, Instant::now() + crate::host::CHAT_JOIN_WAIT)
+}
+
+/// Provider close must succeed before Ready can authorize another writer.
+pub(in crate::host) fn finish_upgrade_until(
+    host: &SharedHost,
+    deadline: Instant,
+) -> Result<(), String> {
     let Some(PreparedUpgrade {
         store,
         mut checkpoint,
@@ -924,6 +945,8 @@ pub(in crate::host) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
     else {
         return Ok(());
     };
+    let workers = host.services().chat_workers();
+    workers.seal();
     let require_continuity = checkpoint.preserve_carried;
     let result = (|| {
         // Completed workers have already cached their final screen in their holder.
@@ -997,6 +1020,29 @@ pub(in crate::host) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
             )?;
             }
         }
+        // Saved readers and ended providers are absent from the checkpoint.
+        // Their workers can still be paging or publishing a final update.
+        // Stop these before waiting for every local join, including those
+        // whose last handle was dropped outside the inventory.
+        let included: BTreeSet<_> = checkpoint.chats.iter().map(|chat| chat.source.id).collect();
+        let others = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .chats
+                .iter()
+                .filter(|(id, _)| !included.contains(*id))
+                .map(|(_, record)| record.handle())
+                .filter(|handle| !handle.is_remote())
+                .collect::<Vec<_>>()
+        };
+        for handle in others {
+            if handle.native_continuity().retains_provider() {
+                handle.preserve_for_restart()?;
+            } else {
+                handle.close()?;
+            }
+        }
+        workers.wait_until(deadline)?;
         // Carried last: a holder left waiting by an upgrade that then fails
         // outlives its daemon for nothing, and only the final save follows this.
         if let Some(holders) = &holders {
@@ -1565,6 +1611,7 @@ pub(in crate::host) fn restore_orphaned_holders_preserving(
             let blocked = stopped.blocks_terminal(record.terminal)
                 && !preserved.contains(&record.terminal);
             if blocked {
+                host.lifecycle().taking_up().note_adoption(record.terminal, None, Step::RestoreTerminal, Problem::StoppedForUpdate);
                 tracing::warn!(name: "stopped_terminal_holder_left", terminal = %record.terminal, "an update stopped this terminal, so its holder is not taken up in this pass");
             }
             !blocked
@@ -1601,11 +1648,12 @@ pub(in crate::host) fn adopt_orphaned_holder<A>(
     admit: impl FnOnce() -> Option<A>,
 ) {
     let socket = crate::terminal::holder::socket(directory, record.terminal);
+    let taking_up = host.lifecycle().taking_up();
     // What the adopted worker inherits, until it is recorded on it.
     let mut unrecorded = None;
     let restored = (|| {
         let (recovery, screen_lost) =
-            host.lifecycle().taking_up().ask(INSPECTION, |answer_by| {
+            taking_up.inspect_helper(record.kind, record.terminal, INSPECTION, |answer_by| {
                 crate::terminal::inspect_holder_until(&socket, record, proof, answer_by)
             })?;
         let Some(_admitted) = admit() else {
@@ -1617,6 +1665,12 @@ pub(in crate::host) fn adopt_orphaned_holder<A>(
             last_exit: None,
         };
         unrecorded = Some((recovery.clone(), screen_lost));
+        taking_up.note_adoption(
+            record.terminal,
+            None,
+            Step::RestoreTerminal,
+            Problem::NotFinished,
+        );
         start_terminal_view(
             host,
             0,
@@ -1627,6 +1681,9 @@ pub(in crate::host) fn adopt_orphaned_holder<A>(
             Some(socket.clone()),
             Some(recovery),
         )
+        .inspect_err(|error| {
+            taking_up.terminal_failed(record.terminal, Step::RestoreTerminal, error)
+        })
         .map_err(|error| error.message)?;
         let (recovery, screen_lost) = unrecorded.take().expect("inherited before starting");
         host.lock()
@@ -1636,6 +1693,9 @@ pub(in crate::host) fn adopt_orphaned_holder<A>(
                 screen_lost,
                 recovery.source.resume_hint.as_deref(),
             )
+            .inspect_err(|error| {
+                taking_up.terminal_failed(record.terminal, Step::RecordTerminal, error)
+            })
             .map_err(|error| error.message)?;
         restore_adopted_authority(host, &recovery.source, &recovery.previous_sources);
         Ok::<_, String>(())
@@ -3173,6 +3233,17 @@ pub(super) fn adopt_carried_terminal(
     #[cfg(not(target_os = "macos"))]
     let parked = false;
     let mut error = "no directory for holders".to_owned();
+    let taking_up = host.lifecycle().taking_up();
+    taking_up.note_adoption(
+        id,
+        None,
+        Step::InspectTerminal,
+        if holders.is_some() {
+            Problem::NotFinished
+        } else {
+            Problem::NotFound
+        },
+    );
     if let Some(holders) = holders {
         let socket = holder_socket(holders, id);
         for attempt in 1..=ADOPTION_ATTEMPTS {
@@ -3199,6 +3270,12 @@ pub(super) fn adopt_carried_terminal(
                             )
                         })
                     {
+                        taking_up.note_adoption(
+                            id,
+                            None,
+                            Step::InspectTerminal,
+                            Problem::SessionMismatch,
+                        );
                         return Err("holder does not retain the checkpoint's issued lineage".into());
                     }
                     return Ok((recovery, screen_lost));
@@ -3220,10 +3297,12 @@ pub(super) fn adopt_carried_terminal(
             let (previous, screen_lost) = match previous {
                 Ok(previous) => previous,
                 Err(failure) => {
+                    taking_up.note_adoption(id, None, Step::InspectTerminal, Problem::Unavailable);
                     error = failure;
                     break;
                 }
             };
+            taking_up.note_adoption(id, None, Step::RestoreTerminal, Problem::NotFinished);
             let mut session = terminal.source.clone();
             session.continuity = TerminalContinuity::RelaunchAvailable {
                 recipe: session.launch.clone(),
@@ -3267,6 +3346,7 @@ pub(super) fn adopt_carried_terminal(
                     return true;
                 }
                 Err(failure) => {
+                    taking_up.terminal_failed(id, Step::RestoreTerminal, &failure);
                     error = failure.message;
                     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                     if !hosted_before && state.terminals.contains_key(&id) {
@@ -3492,7 +3572,11 @@ pub(super) fn close_failed_restore(
             return Err("Failed restore still has unconfirmed terminal processes".into());
         }
     }
-    Ok(())
+    // Recovery may start again on this daemon. Wait for this attempt's
+    // workers without sealing admission for the next one.
+    host.services()
+        .chat_workers()
+        .wait_until(Instant::now() + crate::host::CHAT_JOIN_WAIT)
 }
 
 #[cfg(test)]

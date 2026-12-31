@@ -676,7 +676,7 @@ fn shortcut<'a>(
         widget::container(iced::widget::Space::new())
             .width(Length::Fill)
             .height(Length::Fill)
-            .class(filled(design::soft_lift_hovered)),
+            .class(filled(design::lift_hovered)),
         region,
     );
     interaction::hover(iced::widget::Stack::with_children([controls.into()]).push_under(fill))

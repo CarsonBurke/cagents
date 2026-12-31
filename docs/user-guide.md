@@ -37,7 +37,7 @@ just installed it, [Getting started](getting-started.md) goes from an empty
 window to a first finished piece of work.
 
 Until a project is open, the window has the two steps to a first
-chat: **Open folder…**, and the agents with how each stands. An agent
+chat: **Open folder**, and the agents with how each stands. An agent
 is **Ready** only once its CLI has confirmed a sign-in recently. Otherwise its
 row has what gets it there: **Sign in**, **Check again**, or **Install**, which
 runs its maker's own command in a terminal you can watch, then looks for the
@@ -51,7 +51,7 @@ are listed there too, if there are any.
 
 ### Open a project or folder
 
-- **Clone a repository…**, beside **Open folder…** while no project is open, takes
+- **Clone a repository**, beside **Open folder** while no project is open, takes
   an `https://` or SSH address, or `owner/repository` for GitHub, and the folder to
   put the copy in. Git runs in a terminal you can watch and answer. If you are still
   looking at it when it is done, the project opens; otherwise a notice says how it
@@ -165,6 +165,8 @@ What the project forbids still holds where the agent has a way to be told, and c
   terminals launch a separate process, chats start a separate
   chat, and browser and repository panes open at the same location.
   Clones never share the original process or chat.
+- A pull request pane's tab says where it is: the pull request or issue you are
+  reading, or **Pull requests** or **Issues** for a list.
 - **Rename focused pane** (`F2`) gives a pane and its tab a name of your own.
 - Editor tabs use the ceditor mark; recognized agent terminals and chats
   use their agent's mark. Antigravity (`agy`) and Muse run as chats
@@ -181,7 +183,7 @@ What the project forbids still holds where the agent has a way to be told, and c
 - A new chat names its **project** above the message, and its **computer** once
   there is more than one. Either can change until the first message is sent. Choosing a project moves the chat
   to a channel there with its message, model and permissions; **Open
-  folder…** adds a project and moves the chat to it. Choosing another computer opens the
+  folder** adds a project and moves the chat to it. Choosing another computer opens the
   chat in [that computer's window](devices.md#starting-a-chat-on-another-device).
 - **Quick chat** (`Ctrl+Shift+A`) opens the composer of a new chat over what
   you are doing, with the picture on the clipboard already in it. **Enter**
@@ -205,8 +207,8 @@ What the project forbids still holds where the agent has a way to be told, and c
   or browser pane can go to any project's channel; a file or pull request view
   stays among its project's channels. The chat or terminal keeps running.
   The tab's context menu also lists its project's channels; with many,
-  **Move to channel…** opens a searchable picker, and **Move to another
-  project's channel…** opens it on the other projects' channels, named
+  **Move to channel** opens a searchable picker, and **Move to another
+  project's channel** opens it on the other projects' channels, named
   "Channel in Project". The command palette lists the focused pane's channel
   destinations too.
 - A pane moved to another project's channel keeps working where it did: the
@@ -391,8 +393,8 @@ determine which models and permissions are available.
   a channel or worktree, in that order: `commit` goes to the commit message,
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
-  nothing now is left out. **New worktree…** and **New browser** are there, and
-  for the pane in front **Copy path**, **Close other panes** and **Fork chat…**,
+  nothing now is left out. **New worktree** and **New browser** are there, and
+  for the pane in front **Copy path**, **Close other panes** and **Fork chat**,
   as in its tab's menu. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
   or `:42:7` goes to that line and column of it, and so does its path with them, as
@@ -504,6 +506,10 @@ floats over the side. The sidebar's edge works the same way.
   terminal or an editor the section opens by default, and folding it there folds
   it in that pane until cagents restarts. A folder that is not a Git worktree
   lists its files without tabs, and a window of another computer has no search.
+- **Plan** leads a chat's inspector while its agent works to a plan: the step in
+  hand, what is left, and one line that shows the finished steps. While the
+  inspector is closed, a line under the inspector button fills as steps finish,
+  and its tooltip names the step in hand.
 - **Work** lists what the focused chat worked on (see
   [A chat's work](#a-chats-work)). It appears once there is
   something to list.
@@ -666,10 +672,10 @@ watch the files, as on a network drive, they can be a minute behind.
 
 ### Create a pull request
 
-**Open or create pull request…** on a worktree publishes its branch first when
+**Open or create pull request** on a worktree publishes its branch first when
 GitHub doesn't have it, or pushes its new commits. The dialog says how many, and
 the button says so. It never pushes the branch your work lands on. If you
-committed there, choose **New worktree from this branch…** in the same menu
+committed there, choose **New worktree from this branch** in the same menu
 first: the new branch has your commits. If the branch was published but the pull
 request wasn't created, cagents says so.
 
@@ -688,9 +694,8 @@ Your own open pull requests are in [Candidates](#candidates). For all of a
 GitHub project's, including those with no local worktree, choose **Pull
 requests** in the project's menu in the sidebar, which says how many wait for
 your review, or **Pull requests in** the project in the command palette. The
-**pull request pane** shows open pull requests on the left, and the selected
-one's changed files with their GitHub **viewed** marks under a header that shows
-progress and links to GitHub. To open one that has merged or closed, search for
+**pull request pane** lists the open ones, and the one you choose takes the
+pane's whole width, with a button back to the list. To open one that has merged or closed, search for
 its number, such as `#123`, and choose **Open #123**. **Alt+PageDown** and
 **Alt+PageUp** open the next and the previous one in the list, as it is
 filtered, from anywhere in the pane. Going back to the list returns to the row
@@ -699,17 +704,42 @@ the next one listed there instead, whichever project it is in, and Candidates
 keeps its order meanwhile. There, `Enter` sends what you write to the agent that
 made it.
 
-A pull request opens on its description. Its start is shown whole, and so are the
+**Issues**, above the list, shows the project's issues there instead, open or
+closed, and finds them by title or `@author`. Choosing one shows it with its
+conversation, where you can comment on it, close it as completed or as not
+planned, or reopen it. **Ask an agent** puts what you wrote in a chat instead,
+beneath the issue's address, for you to send. A link to an issue of a project you have open leads here
+too, such as one a pull request closes. A comment you haven't posted is kept
+while cagents runs, and closing or updating it waits until you post or clear it.
+Closing the window also offers to discard it.
+
+A pull request's title, state and branches stay at the top, with **Merge** and
+**Review**, over three tabs: **Conversation**, **Checks** and **Files**.
+
+It opens on **Conversation**: its description, then the comments, reviews and
+commits, oldest first. Comments on lines of the code follow the review they were
+part of. Press a file's name over them to go to that line in **Files**. Beside them, where the pane is wide enough, are its
+reviewers, who it is assigned to, its labels and the issues it closes. The
+description's start is shown whole, and so are the
 section that says what changes, under a heading such as **What changes** or
 **Summary**, and any of a few lines of text. A longer one is a single line, the
 heading and the first sentence, which opens in place when you press it. **Expand
-all sections**, above the description or, with the files hidden, in the **…**
-menu, opens them all, and descriptions you read later start the way you left it. Choosing a
-file shows its diff instead; **Description**, above the files, leads back.
-Pictures are links, and a description with parts written in HTML, which aren't
+all sections** in the **…** menu opens them all, and descriptions you read later start the way you
+left it. Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
 
-The box beneath a description takes a comment, or what an agent should do. Once
+**Checks** says how many are failing or running, and lists them all, those first,
+with how long each took. Press one to open it on GitHub. A GitHub Actions check
+that failed opens in place instead, with the part of its log that says why; when
+it is the only one, it is open already. **Re-run failed jobs** has GitHub try
+them again, and **Ask an agent** takes along what failed, with the logs that are
+open.
+
+**Files** goes to the first change you haven't viewed, with the changed files and
+their GitHub **viewed** marks beside it. Comments on lines of the code are beside
+those lines, in each file's diff.
+
+The box beneath the conversation takes a comment, or what an agent should do. Once
 the pull request has loaded, typing while the pane is focused goes into it, so
 nothing needs pressing first. **Ask an
 agent**, or `Ctrl+Enter` (`Cmd+Enter` on macOS), puts the text in a chat, where you send it, and
@@ -765,12 +795,8 @@ or submit a review until GitHub answers again.
   it on.
 - **Open pull request** in a worktree's menu opens that worktree's pull request
   here.
-- Settings → Browser & links → **Open pull requests in** switches rows and that
-  menu back to plain links.
-
-The header names the pull request and holds its whole-PR controls; the title,
-author, and branches read in full beneath it, with the viewed progress beside
-the review control.
+- Settings → Browser & links → **Open pull requests in** switches rows, links to
+  issues and that menu back to plain links.
 
 ### Comment, approve or request changes
 
@@ -783,7 +809,7 @@ Comment where the feedback belongs:
   which the Menu key or **Shift+F10** opens.
 - **A file:** use the comment button in the file toolbar. The discussion opens
   above the file's first diff row.
-- **The pull request:** open **Review** under the title and write a comment
+- **The pull request:** open **Review** beside the title and write a comment
   there.
 
 **Comment** posts a line or file comment to GitHub at once, and so does
@@ -826,11 +852,10 @@ ceditor's Pull requests panel.
 ### Merge a pull request
 
 Press **Merge** on an open pull request's page, or choose **Merge pull request** in
-its Work row's menu in the inspector. The page shows what stands against merging: a reviewer who asked for
-changes, and whether commits came since, and checks that failed or are still
-running. When GitHub hasn't said whether it can be merged, the page says that.
-**Ask about these** under the failed checks quotes their results and links in
-the same way. It doesn't fetch their logs.
+its Work row's menu in the inspector. What stands against merging is on the page:
+beneath the title, a reviewer who asked for changes and whether commits came
+since, and under **Checks**, those that failed or are still running. When GitHub hasn't said whether it can be
+merged, the page says that.
 
 Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
@@ -881,9 +906,9 @@ linked computer. That covers merging from cagents only. An agent that may run
 `gh` can still merge with it, as one can for work you marked
 [**Steward and merge**](#automations-that-work-through-the-steward-queue).
 
-From your phone, open the pull request under **Work** and press **Merge…**. It
+From your phone, open the pull request under **Work** and press **Merge**. It
 asks the same question and follows the same rules. A phone you paired before it
-could merge has to be allowed first: press **Allow…** beside it in the phone
+could merge has to be allowed first: press **Allow** beside it in the phone
 menu.
 
 ### Work on a pull request's code
@@ -903,10 +928,10 @@ worktree**.
 A worktree is a second checkout of a project, on its own branch. Give each task
 one and its agent can work without touching the files of another.
 
-To create one, right-click the project and choose **New worktree…**. Name it,
+To create one, right-click the project and choose **New worktree**. Name it,
 choose **Create worktree**, and start a chat or terminal there. The project needs
 at least one commit first. To delete one, right-click its row in
-[Candidates](#candidates) and choose **Delete worktree…**. Those with nothing left
+[Candidates](#candidates) and choose **Delete worktree**. Those with nothing left
 to go through are behind one line at the end of the list; select several to
 delete them together. Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).
@@ -965,7 +990,7 @@ in your clone, without a change to `.gitignore`.
 ### If creating a worktree fails or is interrupted
 
 If a worktree can't be created, a notice names the branch and says why, wherever
-you are in the window. **Edit…** in it, or on the failed row, opens the dialog
+you are in the window. **Edit** in it, or on the failed row, opens the dialog
 again with what you typed. When a checkout failed, or **Cancel** stopped it, Git
 removes its folder and keeps the branch it made; the message says so, and
 creating the worktree again uses that branch. If Git couldn't finish that, the
@@ -1223,7 +1248,7 @@ Until it has a pull request, it is among the **Branches**. A worktree
 or chat whose work was filed links to that page. A selection of filed
 work can be dismissed together, and its worktrees deleted with it. A worktree
 that another open candidate was filed from stays. To delete it anyway, choose
-**Delete worktree…** in its row's menu.
+**Delete worktree** in its row's menu.
 
 An agent with Full approvals can review and settle filed work as you can: send
 feedback to the agent that wrote it or to a new chat, change its description,
@@ -1746,17 +1771,17 @@ saves a change to what it runs. If one that is on follows a saved command whose 
 couldn't be read, the form says that saving will turn it off.
 
 **Model** lists what the agent offers on its account, as a chat does. To use one that
-isn't listed, choose **Another model…** and type its ID.
+isn't listed, choose **Another model** and type its ID.
 
 The switch at the top of an automation's page turns it on and off. While it is off, the
 page says above its settings what turning it on lets it do. The play button beside it
 runs it now, unless only something in cagents starts it, such as a permission prompt.
-**Open chat**, **Pin**, **Duplicate** and **Remove…** are in the **⋯** menu. **Duplicate** opens the new bot form filled in from this
+**Open chat**, **Pin**, **Duplicate** and **Remove** are in the **⋯** menu. **Duplicate** opens the new bot form filled in from this
 one, under a name of its own, and makes nothing until you save.
 
 To give bots to someone, press **Export** at the top of the bot list and choose a
 file. It writes every bot, or only those shown while you search, up to 100 in a file.
-**Export…** in a bot's menu writes that one. The file names your projects and their
+**Export** in a bot's menu writes that one. The file names your projects and their
 Git remotes, and has the instructions and commands as you wrote them, so read it
 before you share it.
 
@@ -1818,9 +1843,16 @@ as ever, and the status bar says that a run was skipped, with **See why** to the
 bot's page.
 
 **A command succeeds** runs a shell command of yours again and again,
-outside the agent's permissions. Each time it exits with zero, a run starts and is
+outside the agent's permissions. Time asleep counts toward the interval. If a
+check comes due while the computer sleeps, cagents checks once after it wakes,
+usually within a minute. When the command exits with zero, a run starts and is
 given its output. The same output starts another run no sooner than 5 minutes after
 the last one ended, and waits longer each time it comes again, up to an hour.
+
+If a run can't start yet, the bot holds the output and waits before checking
+that command again. Choose **Discard what it found** to give up this item.
+The command keeps checking at its usual interval. Until a successful check
+prints something different, the bot ignores that output, even after a restart.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory. If it exits with zero, the prompt is sent; any other exit skips the
@@ -2320,7 +2352,7 @@ Codex, which has to be installed and signed in.
 A built-in you haven't edited is improved by later versions of cagents, also with
 another account, reuse time or place to show its runs. So is one with other triggers,
 unless the new version lets its agent do more. Edit anything else and it stays as you
-left it. Its page notes when a newer default exists, and **Restore default…** in its
+left it. Its page notes when a newer default exists, and **Restore default** in its
 **⋯** menu opens the editor with the default filled in, to review and save. That keeps
 the account, the reuse time and where its runs are shown, and removes the triggers you
 added. A removed built-in isn't added back on its own: the Automations list offers
@@ -2351,7 +2383,7 @@ interrupted runs hold the slots. A command the background service cannot start s
 the way out it offers: open the project it needs, wait for the run already
 going, sign in, or run on the account whose usage resets soonest.
 
-**New command…** and **Manage commands** in the palette open **Commands**,
+**New command** and **Manage commands** in the palette open **Commands**,
 which is also below the bots in the sidebar. There you write a command's name, instructions
 and what it runs on, and choose its agents in order of preference, each
 with its own model, reasoning effort and permissions. The instructions can be
@@ -2420,10 +2452,10 @@ every key are documented in [Configuration](configuration.md).
 
 ### Account usage in the window
 
-**Accounts**, in the bar at the bottom of the window, lists every account, those
-running low first; pressing one shows each of its limits and, unless new chats
-already use it, a button such as **Use for new Claude chats**. The bar itself
-names an account you are using only while it is
+**Accounts**, in the bar at the bottom of the window, lists every account under
+its agent, those that can take work first; pressing one shows each of its limits
+and, unless new chats already use it, a button such as **Use for new Claude
+chats**. The bar itself names an account you are using only while it is
 running low, out of usage or signed out, with what is left of the limit that
 will stop it first and when that resets. To keep the figures of the agent in front
 in the bar, tick the limits
@@ -2934,6 +2966,13 @@ otherwise, and `Ctrl+Shift+Enter` sends
 the other way. Claude Code reads messages midway from version 2.1.286; with an
 older one they wait and are sent together when the turn ends.
 
+From Claude Code 2.1.354, a message sent this way doesn't wait for one long shell
+command either: after a few seconds the command goes on in the background, Claude
+reads the message, and it hears when the command ends. **Stop** during that turn ends
+the command too, and Claude Code stops one that runs in the background for 30 minutes.
+In a run, such as a bot's or the first task of an agent another agent started, the
+command stays where it is and the message waits.
+
 Everything waiting is listed in the queue above the composer, one line per
 message: its pictures, the start of its text, how many other files it carries and
 when it goes (**Next step** or **Next turn**). Pointing at a line, or tabbing to it,
@@ -3004,7 +3043,7 @@ the tab's menu to end the agent, which can take half a minute.
 
 ### Branches and child agents
 
-In a Codex or OMP chat, choose **Fork chat…** in the message box's **+** menu to
+In a Codex or OMP chat, choose **Fork chat** in the message box's **+** menu to
 go on from an earlier point in a separate chat. With Codex, pick a completed
 turn or **Fork entire chat**. With OMP, pick one of your messages: the new chat
 starts before it, with that message as a draft to edit. A long one from further
@@ -3020,7 +3059,7 @@ it to change that.
 In a Claude or Codex chat, point at a message you sent and press **Edit in new
 chat** beside **Copy**. A new chat opens with everything that came before that
 message, and with the message, its images and files in its message box, to change
-and send. (Codex's **Fork chat…** instead goes on after a turn, with an empty
+and send. (Codex's **Fork chat** instead goes on after a turn, with an empty
 message box.) The chat you were in stays as it is, and files the agent changed
 since are not changed back. The new chat has the model and permission mode this
 chat has now, but not the permission rules you added for this chat only. Wait

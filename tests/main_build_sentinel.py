@@ -1848,7 +1848,7 @@ if Path('warning-' + lane).exists():
         self.assertIn([tip, "host"], self.recorded_tests())
         self.assertIsNone(calls[evidence][2]["admission_timeout"])
         self.assertIsNone(calls[evidence][2]["yield"])
-        self.assertEqual(calls[evidence][2]["idle"], "queued")
+        self.assertIsNone(calls[evidence][2]["idle"])
         self.assertFalse((self.state / "builds" / tip).exists())
         state = json.loads((self.state / "state.json").read_text())
         self.assertEqual(state["tested"], tip)

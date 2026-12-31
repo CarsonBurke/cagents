@@ -174,6 +174,9 @@ fn assert_successor(successor: Successor) {
             if matches!(&update, RunUpdate::Finished { .. }) {
                 let inner = notify_handle.get().unwrap().upgrade().unwrap();
                 let mut store = inner.store.lock().unwrap();
+                // Commits what the store gathered, which gives this thread's
+                // own connection the write lock.
+                store.reader().unwrap();
                 match successor {
                     Successor::BrokenStdin {
                         reject_removal: true,

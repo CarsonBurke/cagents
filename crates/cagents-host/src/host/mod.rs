@@ -2825,6 +2825,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         socket = %paths.socket.display(),
         answering_ms = start.as_ref().map(|start| start.answering.as_millis() as u64),
         ready_ms = start.as_ref().map(|start| start.ready.as_millis() as u64),
+        helpers = start.as_ref().map(|start| start.helpers.count),
+        slowest_helper_ms = start.as_ref().map(|start| start.helpers.slowest.as_millis() as u64),
+        settled_chats = start.as_ref().map(|start| start.settling.chats),
+        settled_runs = start.as_ref().map(|start| start.settling.runs),
+        asking_ms = start.as_ref().map(|start| start.settling.asking.as_millis() as u64),
+        saving_ms = start.as_ref().map(|start| start.settling.saving.as_millis() as u64),
         parts_ms = start.as_ref().map(|start| start.parts.as_str()),
         "cagents daemon is ready"
     );
@@ -3519,6 +3525,11 @@ fn finish_shutdown_owners(
         host.lifecycle().set_shutdown_waiting(None);
     }
     if !close_deliveries {
+        // Timing out did not transfer custody. Retain the lease and let the
+        // ordinary exit loop retry, just as for an unsettled archive.
+        if host.services().chat_workers().pending() != 0 {
+            return false;
+        }
         let archive = host.exited_queue_archive();
         if let Err(error) = archive.preserve_on_exit() {
             *runtime_error = Some(io::Error::other(format!(
@@ -3561,7 +3572,18 @@ fn finish_terminal_shutdown_at(
         .collect()
 }
 
+// One budget for the daemon's outstanding local joins, including workers
+// no longer in the inventory. Explicit closes still prove their own teardown.
+const CHAT_JOIN_WAIT: Duration =
+    Duration::from_secs(30).saturating_add(crate::chat::TERMINATE_GRACE);
+
 fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
+    finish_chat_shutdown_until(host, Instant::now() + CHAT_JOIN_WAIT)
+}
+
+fn finish_chat_shutdown_until(host: &SharedHost, deadline: Instant) -> Result<(), String> {
+    let workers = host.services().chat_workers();
+    workers.seal();
     let (chats, upgrading) = {
         let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         (
@@ -3589,7 +3611,7 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .set_stopping();
     }
-    let mut result = state::finish_upgrade(host);
+    let mut result = state::finish_upgrade_until(host, deadline);
     for (session, chat, instance) in chats {
         if !upgrading {
             host.lifecycle().set_shutdown_waiting(Some(format!(
@@ -3671,7 +3693,9 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             Ok(()) => {}
         }
     }
-    result
+    // Also drain after a failed upgrade, whose checkpoint may have failed
+    // before its own wait. An earlier failure must not skip this wait.
+    result.and(workers.wait_until(deadline))
 }
 
 #[cfg(test)]

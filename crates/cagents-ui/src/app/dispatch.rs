@@ -1580,11 +1580,11 @@ impl Cagents {
                     let generation = self.window_exit.begin_update_prepare();
                     if !self.notices.has(NoticeKey::UpdateWaiting) {
                         self.status = Some(
-                            TransientNotice::warning(
+                            TransientNotice::progress(
                                 Raised::Background,
+                                NoticeKey::UpdatePreparation,
                                 "Saving windows for update…",
-                            )
-                            .with_key(NoticeKey::UpdatePreparation),
+                            ),
                         );
                     }
                     Task::batch([
@@ -1881,6 +1881,16 @@ impl Cagents {
                     return Task::none();
                 }
                 self.dialogs.transient_work_close = None;
+                cosmic::task::message(Message::WindowCloseRequested(window))
+            }
+            Message::DiscardIssueCommentsAndClose(generation) => {
+                if generation != self.dialogs.automation_close_generation {
+                    return Task::none();
+                }
+                let Some(window) = self.dialogs.transient_work_close.take() else {
+                    return Task::none();
+                };
+                pull_request_review::issues::discard_unposted();
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
             Message::DiscardUnsentChangesAndClose(generation) => {
@@ -2214,10 +2224,13 @@ impl Cagents {
             Message::NavigationSaveDue(generation) => {
                 // A stale timer already projects nothing.
                 if let Some(save) = self.navigation_save_due(generation) {
+                    let durable = self.navigation_save_durable;
                     let before = SavedProjectionInputs::capture(self);
-                    match save {
-                        DeferredSave::Views => self.persist(),
-                        DeferredSave::Snapshot => self.save_snapshot(),
+                    match (save, durable) {
+                        (DeferredSave::Views, true) => self.persist(),
+                        (DeferredSave::Views, false) => self.persist_reconstructible(),
+                        (DeferredSave::Snapshot, true) => self.save_snapshot(),
+                        (DeferredSave::Snapshot, false) => self.save_snapshot_reconstructible(),
                     }
                     if before.unchanged(self) && !self.update_tail_may_close_or_commit() {
                         projection = Projection::Unchanged;
@@ -2253,7 +2266,7 @@ impl Cagents {
             Message::ReportedTitleSaveDue => {
                 self.reported_title_save.scheduled = false;
                 if !self.reported_title_save.cards.is_empty() || self.reported_title_save.scroll {
-                    self.persist();
+                    self.persist_reconstructible();
                 }
                 Task::none()
             }
@@ -3366,10 +3379,10 @@ impl Cagents {
                 task
             }
             Message::ResumeConversation(action) => {
-                // The picker's search, what was heard of it, its scope, the
-                // row under the pointer and how far its list is scrolled are
-                // its own: the pointer crossing rows must not rebuild every
-                // card's chrome.
+                // The picker's search, what was heard of it, its indexed and
+                // listed rows, its scope, the row under the pointer and how far
+                // its list is scrolled are its own: indexing batches and moving
+                // the pointer must not rebuild every card's chrome.
                 if matches!(
                     action,
                     resume_ui::Action::Query(_)
@@ -3377,6 +3390,8 @@ impl Cagents {
                         | resume_ui::Action::Point(..)
                         | resume_ui::Action::Scrolled { .. }
                         | resume_ui::Action::Heard(..)
+                        | resume_ui::Action::Indexed(..)
+                        | resume_ui::Action::Listed(..)
                 ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;

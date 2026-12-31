@@ -53,7 +53,7 @@ fn the_palette_sends_what_the_tab_menu_sends() {
         }
         message => format!("{message:?}"),
     };
-    for wanted in ["Copy path", "Close other panes", "Fork chat…"] {
+    for wanted in ["Copy path", "Close other panes", "Fork chat"] {
         let in_palette = offered
             .iter()
             .find(|(label, ..)| label.as_str() == wanted)
@@ -2139,7 +2139,7 @@ fn the_last_notice_going_moves_the_keyboard_off_its_control() {
         }),
         ("link cancel", |app| {
             let _ = app.update(Message::AccountUi(
-                super::super::account_ui::Action::LinkStart(crate::agent::Provider::Claude),
+                super::super::account_ui::Action::LinkStart,
             ));
             let _ = app.update(Message::AccountUi(
                 super::super::account_ui::Action::LinkReady {

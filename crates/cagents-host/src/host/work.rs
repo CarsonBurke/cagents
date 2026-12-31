@@ -3178,6 +3178,7 @@ impl Scanner {
                 tracing::debug!(%error, project = %tracked.name, "the Work board polls this project");
             }
             if !change.worktrees.is_empty()
+                || !change.untracked.is_empty()
                 || change.references
                 || change.topology
                 || change.membership

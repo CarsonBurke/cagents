@@ -30,9 +30,6 @@ enum Weight {
     Destructive,
     /// A command that should stay out of the way until it is wanted.
     Quiet,
-    /// A command on a raised surface, such as the composer's, lifted off it
-    /// by [`design::soft_lift`] without an edge.
-    Soft,
     /// Part of a surface that shows the pointer over all of it.
     Bare,
 }
@@ -106,13 +103,6 @@ pub fn destructive<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Me
 /// A command without a surface of its own until it is hovered.
 pub fn quiet<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message> {
     Button::new(label, Weight::Quiet)
-}
-
-/// A command on a [`design::raised`] surface, such as the composer's: a
-/// borderless [`design::soft_lift`], shared with the controls and chips
-/// beside it.
-pub fn soft<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message> {
-    Button::new(label, Weight::Soft)
 }
 
 /// A link as [`widget::button::link`] draws one, at its size and with its
@@ -451,6 +441,12 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
     }
 }
 
+/// How strongly a quiet button is tinted with its surface's ink under the
+/// pointer.
+const QUIET_HOVERED: f32 = 0.08;
+/// And held down by it.
+const QUIET_PRESSED: f32 = 0.12;
+
 /// The fill, edge and ink of one button weight in one interaction state.
 struct Paint {
     fill: Option<iced::Color>,
@@ -469,17 +465,13 @@ enum Status {
 fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
     let cosmic = theme.cosmic();
     let container = theme.current_container();
-    let surface: iced::Color = container.base.into();
     let on: iced::Color = container.on.into();
-    // How far a neutral fill lifts off the surface in each state.
-    let lift = |amount| design::mix(surface, on, amount);
     if matches!(status, Status::Disabled) {
         return Paint {
             fill: match weight {
                 Weight::Quiet | Weight::Bare => None,
                 // Its surface stays, as the controls beside it keep theirs.
-                Weight::Soft => Some(design::soft_lift(theme)),
-                _ => Some(disabled_fill(theme)),
+                _ => Some(design::lift_disabled(theme)),
             },
             edge: None,
             ink: design::disabled_color(theme),
@@ -509,15 +501,6 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
             edge: None,
             ink: on,
         },
-        Weight::Soft => Paint {
-            fill: Some(match status {
-                Status::Hovered => design::soft_lift_hovered(theme),
-                Status::Pressed => design::soft_lift_pressed(theme),
-                Status::Active | Status::Disabled => design::soft_lift(theme),
-            }),
-            edge: None,
-            ink: on,
-        },
         Weight::Bare => Paint {
             fill: None,
             edge: None,
@@ -525,8 +508,8 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
         },
         Weight::Quiet => Paint {
             fill: match status {
-                Status::Hovered => Some(lift(0.08)),
-                Status::Pressed => Some(lift(0.12)),
+                Status::Hovered => Some(design::ink_tint(theme, QUIET_HOVERED)),
+                Status::Pressed => Some(design::ink_tint(theme, QUIET_PRESSED)),
                 Status::Active | Status::Disabled => None,
             },
             edge: None,
@@ -540,25 +523,13 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
 /// toolbar read as one family of controls. Keyboard focus is the shared ring
 /// outside the control, never a border of its own.
 pub(crate) fn secondary_fill(theme: &cosmic::Theme, hovered: bool, pressed: bool) -> iced::Color {
-    let container = theme.current_container();
-    design::mix(
-        container.base.into(),
-        container.on.into(),
-        if pressed {
-            0.15
-        } else if hovered {
-            0.11
-        } else {
-            0.07
-        },
-    )
-}
-
-/// The surface of a disabled control: still there, as the controls beside it
-/// keep theirs, but flatter.
-pub(crate) fn disabled_fill(theme: &cosmic::Theme) -> iced::Color {
-    let container = theme.current_container();
-    design::mix(container.base.into(), container.on.into(), 0.05)
+    if pressed {
+        design::lift_pressed(theme)
+    } else if hovered {
+        design::lift_hovered(theme)
+    } else {
+        design::lift(theme)
+    }
 }
 
 /// COSMIC's stock text button, showing `label`, that keeps the room of each
@@ -627,13 +598,6 @@ pub fn secondary_class() -> cosmic::theme::Button {
     style(Weight::Secondary)
 }
 
-/// The soft weight's look for a control with content of its own, such as
-/// a way back that carries a status mark and a key cap beside its label:
-/// [`design::soft_lift`] without an edge, deepening under the pointer.
-pub fn soft_class() -> cosmic::theme::Button {
-    style(Weight::Soft)
-}
-
 /// The look of a control that shares a surface with others, such as a
 /// shortcut's keys beside what removes them: only its ink and its focus, as
 /// the surface answers the pointer for all of them.
@@ -683,7 +647,7 @@ fn joined(weight: Weight, half: Option<Half>) -> cosmic::theme::Button {
         } else {
             let width = match weight {
                 Weight::Primary | Weight::Destructive => 2.0 * design::BORDER_WIDTH,
-                Weight::Secondary | Weight::Quiet | Weight::Soft | Weight::Bare => {
+                Weight::Secondary | Weight::Quiet | Weight::Bare => {
                     if hc {
                         2.0 * design::BORDER_WIDTH
                     } else {

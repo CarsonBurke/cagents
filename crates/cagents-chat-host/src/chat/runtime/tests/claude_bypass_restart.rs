@@ -103,6 +103,7 @@ exec "$FIXTURE" "$@"
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let handle = LocalHandle::start_owned(
+        &Default::default(),
         spec,
         adapter,
         initial,

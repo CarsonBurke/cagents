@@ -231,7 +231,7 @@ fn a_large_state_lists_in_a_bounded_page() {
     let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
     let (lines, bytes) = size(&human);
     assert!(
-        lines <= 30 && bytes <= 3_300,
+        lines <= 30 && bytes <= 3_200,
         "{lines} lines, {bytes} bytes:\n{human}"
     );
     // Every line keeps to the width, the hint's too.
@@ -304,12 +304,15 @@ fn a_large_state_lists_in_a_bounded_page() {
     assert!(all.lines().all(|line| fits(line, bounds.width)), "{all}");
 }
 
-/// #7395: a plain shell's whole ID and long account labels leave a row's
-/// context too little room, so the labels are cut and the row still fits.
+/// #7395: IDs that only their last digit tells apart and long account labels
+/// leave a row's context too little room, so the labels are cut and the row
+/// still fits.
 #[test]
-fn long_account_labels_give_way_beside_a_shells_whole_id() {
+fn long_account_labels_give_way_beside_long_ids() {
     let now = 1_800_000_000_000;
     let mut directory = large_directory(now);
+    directory.sessions.last_mut().unwrap().session.id =
+        "ffffffff-0000-4000-8000-000000000001".parse().unwrap();
     for member in directory.caller.iter_mut().chain(&mut directory.sessions) {
         if let Some(account) = &mut member.account {
             account.label = Some(format!(
@@ -1243,12 +1246,12 @@ fn sessions_on_linked_devices_list_with_their_device() {
     assert_eq!(
         table,
         [
-            "SESSION                               DEVICE     PROVIDER  STATE         CONTEXT",
-            "lab:7c0fba49                          lab        codex     working       \"Run the tests\"; [api]; my agent lab:51c3e8a2",
-            "00000000                              local      claude    waiting       \"Fix login\"; [Fixture]; /fixture/linked",
-            "lab:3e81d0aa                          lab, rack  newcomer  left running  \"Port the parser\"; [api]",
-            "lab:5d2e90c4                          lab        unknown   unknown       \"Tidy the docs\"; [api]",
-            "aaaaaaaa-0000-4000-8000-000000000001  lab        shell     -             \"htop\"; [api]",
+            "SESSION       DEVICE     PROVIDER  STATE         CONTEXT",
+            "lab:7c0fba49  lab        codex     working       \"Run the tests\"; [api]; my agent lab:51c3e8a2",
+            "00000000      local      claude    waiting       \"Fix login\"; [Fixture]; /fixture/linked",
+            "lab:3e81d0aa  lab, rack  newcomer  left running  \"Port the parser\"; [api]",
+            "lab:5d2e90c4  lab        unknown   unknown       \"Tidy the docs\"; [api]",
+            "aaaaaaaa      lab        shell     -             \"htop\"; [api]",
             "(+2 more chats and terminals on lab)",
             "(nas is out of reach, so what runs there isn't listed: timed out)",
             "(older needs a newer cagents before what runs there can be listed; update it with `cagents device update older`)",
@@ -2333,8 +2336,8 @@ fn readable_sessions_empty_and_plain_shell_rows_are_explicit() {
     ));
     assert_eq!(
         list_wide(std::iter::once(Row::from(&caller)), 0),
-        "SESSION                               PROVIDER  CONTEXT\n\
-             00000000-0000-4000-8000-000000000001  shell     me"
+        "SESSION   PROVIDER  CONTEXT\n\
+             00000000  shell     me"
     );
 }
 
@@ -2342,11 +2345,11 @@ fn readable_sessions_empty_and_plain_shell_rows_are_explicit() {
 /// that shell whose provider has not said what it is doing.
 fn shell_and_agent() -> [Member; 3] {
     let caller = live(shell(
-        "00000000-0000-4000-8000-000000000011",
+        "51000000-0000-4000-8000-000000000011",
         Relation::Myself,
     ));
     let parent = live(shell(
-        "00000000-0000-4000-8000-000000000012",
+        "52000000-0000-4000-8000-000000000012",
         Relation::Parent,
     ));
     let agent = live(Entry {
@@ -2373,16 +2376,55 @@ fn a_shells_state_is_blank_beside_agents() {
     let rows = |parent: &Member| list_wide([&caller, parent, &agent].into_iter().map(Row::from), 0);
     assert_eq!(
         rows(&parent),
-        "SESSION                               PROVIDER  STATE    CONTEXT\n\
-             00000000-0000-4000-8000-000000000011  shell     -        me\n\
-             00000000-0000-4000-8000-000000000012  shell     -        my parent\n\
-             7c0fba49                              claude    unknown"
+        "SESSION   PROVIDER  STATE    CONTEXT\n\
+             51000000  shell     -        me\n\
+             52000000  shell     -        my parent\n\
+             7c0fba49  claude    unknown"
     );
     parent.exited = true;
     assert_eq!(
         rows(&parent).lines().nth(2).unwrap(),
-        "00000000-0000-4000-8000-000000000012  shell     exited   my parent"
+        "52000000  shell     exited   my parent"
     );
+}
+
+/// A shell's ID is shortened as a chat's is, to what `terminal` commands take:
+/// longer where a listed one starts alike, and refused with every whole ID it
+/// could mean where another terminal starts so.
+#[test]
+fn a_shells_short_id_names_only_it() {
+    let ids: [TerminalId; 3] = [
+        "9f005968-f15a-4000-8000-000000000001".parse().unwrap(),
+        "9f005968-f15b-4000-8000-000000000002".parse().unwrap(),
+        "9f005968-f15b-4000-8000-000000000003".parse().unwrap(),
+    ];
+    let shells = ids.map(|id| live(shell(&id.to_string(), Relation::Peer)));
+    let shown = |shells: &[Member]| -> Vec<String> {
+        list_wide(shells.iter().map(Row::from), 0)
+            .lines()
+            .skip(1)
+            .map(|line| line.split_whitespace().next().unwrap().to_owned())
+            .collect()
+    };
+    let named = |id: &str, among: &[TerminalId]| {
+        super::super::channels::only_id(among.iter().copied(), id, "terminal")
+    };
+    let rows = shown(&shells[..2]);
+    assert_eq!(rows, ["9f005968-f15a", "9f005968-f15b"]);
+    for (row, id) in rows.iter().zip(ids) {
+        assert_eq!(named(row, &ids[..2]).unwrap(), Some(id));
+    }
+    // One started since, or left out of the listing, shares the second's.
+    let error = named(&rows[1], &ids).unwrap_err();
+    assert_eq!(error.kind, "ambiguous");
+    assert!(
+        error.message.contains(&ids[1].to_string())
+            && error.message.contains(&ids[2].to_string())
+            && !error.message.contains(&ids[0].to_string()),
+        "{}",
+        error.message
+    );
+    assert_eq!(shown(&shells[..1]), ["9f005968"]);
 }
 
 /// #5706: `--json` leaves out a state a shell does not have, and
@@ -2394,7 +2436,7 @@ fn a_shells_json_row_has_no_state() {
     assert_eq!(
         session_row(&caller, None, Detail::Sparse, 0),
         json!({
-            "id": "00000000-0000-4000-8000-000000000011",
+            "id": "51000000-0000-4000-8000-000000000011",
             "relation": "me",
             "surface": "terminal",
         })
@@ -2697,6 +2739,46 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
         "expected a limited session among the states of the tree header:\n{tree}"
     );
     assert!(tree.contains("Pending approvals (1):"));
+    let approval_line = tree
+        .lines()
+        .skip_while(|line| !line.starts_with("Pending approvals"))
+        .nth(1)
+        .expect("approval line");
+    let full_id = sessions.sessions[0].session.id.to_string();
+    let short_id = &full_id[..8];
+    assert!(
+        approval_line.starts_with(&format!("  {short_id} (")),
+        "pending approval should use minimal unique prefix, got: {approval_line}"
+    );
+    assert!(
+        !approval_line.contains(&full_id),
+        "pending approval should not print raw 36-char UUID: {approval_line}"
+    );
+
+    // Colliding 8-char prefixes expand past the hyphen in both tree and pending approvals.
+    let mut first = sessions.sessions[0].clone();
+    first.session.id = "abcdef00-0000-4000-8000-000000000001".parse().unwrap();
+    let mut second = sessions.sessions[1].clone();
+    second.session.id = "abcdef00-1000-4000-8000-000000000002".parse().unwrap();
+    let colliding_tree = topology_human(&cagents::agent_execution::topology::build_topology(
+        &Sessions {
+            caller: None,
+            scope: Scope::All,
+            sessions: vec![first, second],
+        },
+    ));
+    assert!(
+        colliding_tree.contains("  abcdef00-0 ("),
+        "{colliding_tree}"
+    );
+    assert!(
+        colliding_tree.contains("abcdef00-1  codex"),
+        "{colliding_tree}"
+    );
+    assert!(
+        !colliding_tree.contains("abcdef00-0000-4000"),
+        "{colliding_tree}"
+    );
 
     let rollup = rollup_human(
         &cagents::agent_execution::topology::build_rollup_at(&sessions, now),

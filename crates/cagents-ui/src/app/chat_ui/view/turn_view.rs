@@ -158,7 +158,7 @@ impl Runtime {
     /// The notices of `turn`, each with the number of its rows drawn before
     /// it: those up to the last, in drawing order, that holds an item at or
     /// before the notice's own. A notice with no item of its own follows
-    /// them all.
+    /// them all, and so does what ended the conversation's last turn.
     pub(in crate::app::chat_ui) fn placed_turn_notices<'s>(
         &'s self,
         turn: &'s turn::Turn,
@@ -174,7 +174,10 @@ impl Runtime {
             }
         });
         notices
-            .map(|incident| (notice_rows_before(&firsts, incident.at), incident))
+            .map(|incident| {
+                let at = incident.at.filter(|_| !self.ends_with(incident));
+                (notice_rows_before(&firsts, at), incident)
+            })
             .collect()
     }
 
@@ -366,7 +369,9 @@ impl Runtime {
                     }
                 }
                 _ if rows == 0 && self.prompt_shown(turn) => Rhythm::Opening,
-                TurnPart::Prompt(_) => Rhythm::Block,
+                // The next of several sent together leaves room for its
+                // actions above it.
+                TurnPart::Prompt(_) => Rhythm::Opening,
                 TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
                 // Pictures are read as a whole, as one image is, and the
                 // cards of what changed as one block of them.
@@ -1852,7 +1857,7 @@ impl Runtime {
                     timing => timing,
                 },
                 text: preview.as_ref().map_or_else(
-                    || Cow::Borrowed("Message…"),
+                    || Cow::Borrowed("Message"),
                     |preview| Cow::Owned(preview.preview.to_string()),
                 ),
                 full: if preview.is_some() { &queued.text } else { "" },
@@ -2826,7 +2831,7 @@ impl Runtime {
         widget::container(message_actions(
             message,
             self.message_copy(item),
-            Alignment::End,
+            prompt_actions(long),
             self.row_copy_note_shown(item),
         ))
         .align_x(Alignment::End)
@@ -2867,7 +2872,7 @@ impl Runtime {
         widget::container(message_actions(
             chip,
             self.message_copy(item),
-            Alignment::End,
+            prompt_actions(false),
             self.row_copy_note_shown(item),
         ))
         .align_x(Alignment::End)
@@ -3221,7 +3226,8 @@ impl Runtime {
             mark,
             elapsed,
         };
-        let heading_row = disclosure::row_named(
+        let room = Room::new(disclosure::HEADER_LABEL_LEFT, 0.0);
+        let heading_row = disclosure::row_full(
             headline,
             if disclosure {
                 format!(
@@ -3234,8 +3240,10 @@ impl Runtime {
             glyph,
             failed.then_some(chat::ToolStatus::Failed.into()),
             trailing,
+            None,
             disclosure.then_some(expanded),
             disclosure.then(|| Action::Toggle(self.target, self.row_target(item))),
+            disclosure::HeaderAction::Within(room.clone()),
         );
         let heading_row = crate::interaction::tooltip(heading_row, heading.clone());
         let mut rows = Vec::new();
@@ -3303,7 +3311,9 @@ impl Runtime {
         // Like a step or a thought, a delivery that opens is a line of the
         // timeline until its detail is open. Open, or when it has nothing to
         // open, the whole message, its row included, carries the message's
-        // actions beneath it, so hovering the row shows them.
+        // actions, so hovering the row shows them: beneath the detail within
+        // its card, or else at the end of the row's words, clear of the row
+        // that follows.
         debug_assert_eq!(
             !rows.is_empty(),
             (expanded || monitor) && has_body,
@@ -3327,22 +3337,24 @@ impl Runtime {
                             .spacing(step::GAP_XS)
                             .width(Length::Fill),
                     )
-                    .padding(iced::Padding::from([step::GAP_S, 0.0]).bottom(step::GAP_M))
+                    .padding(iced::Padding::from([step::GAP_S, 0.0]))
                     .width(Length::Fill)
                     .into(),
                 );
             } else {
                 column_rows.extend(rows);
             }
-            step::expanded_row_container(
-                message_actions(
-                    widget::column::with_children(column_rows).into(),
-                    self.message_copy(item),
-                    Alignment::Start,
-                    self.row_copy_note_shown(item),
-                ),
-                show_surface,
-            )
+            let message = widget::column::with_children(column_rows).into();
+            let copy = self.message_copy(item);
+            let pinned = self.row_copy_note_shown(item);
+            let message = if show_surface {
+                widget::container(message_actions(message, copy, Alignment::Start, pinned))
+                    .padding(iced::Padding::ZERO.bottom(step::DETAIL_FOOT))
+                    .into()
+            } else {
+                row_actions(message, copy, room, pinned)
+            };
+            step::expanded_row_container(message, show_surface)
         };
         // The answer is kept on the computer the chat runs on.
         let offered =
@@ -3550,7 +3562,9 @@ impl Runtime {
                         Alignment::Start,
                         self.row_copy_note_shown(item),
                     ))
-                    .padding(iced::Padding::from([step::GAP_S, step::GAP_M]).bottom(step::GAP_M))
+                    .padding(
+                        iced::Padding::from([step::GAP_S, step::GAP_M]).bottom(step::DETAIL_FOOT),
+                    )
                     .max_width(design::READABLE_MEASURE)
                     .into(),
                 );

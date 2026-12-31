@@ -340,16 +340,18 @@ fn run_state(state: State) -> api::RunState {
     }
 }
 
-/// Whether the daemon let the conversation's idle provider go, which the
-/// next message resumes.
-pub fn parked(snapshot: &chat::Snapshot) -> bool {
-    snapshot.exited && snapshot.provider_parked && snapshot.read_only_reason.is_none()
+/// Whether the next message resumes the conversation: the daemon let its idle
+/// provider go, or its provider ended once it had an ID to resume it by.
+pub fn resumable(snapshot: &chat::Snapshot) -> bool {
+    snapshot.exited
+        && (snapshot.provider_parked || snapshot.session_id.is_some())
+        && snapshot.read_only_reason.is_none()
 }
 
 pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
-    let parked = parked(snapshot);
-    // It paused because nothing was going on.
-    let state = if parked {
+    let resumable = resumable(snapshot);
+    // Nothing goes on in it, whatever its provider last reported.
+    let state = if resumable {
         ActivityState::Idle
     } else {
         snapshot.activity()
@@ -363,9 +365,9 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
         background: background(state, left.as_ref()),
         standing: conversation_standing(snapshot, state),
         busy: snapshot.busy,
-        ready: snapshot.ready || parked,
+        ready: snapshot.ready || resumable,
         can_attach_image: snapshot.capabilities.attachments,
-        exited: snapshot.exited && !parked,
+        exited: snapshot.exited && !resumable,
         error: snapshot.error.clone(),
         read_only: snapshot.read_only_reason.clone(),
         has_earlier: snapshot.has_earlier,
@@ -444,6 +446,9 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
             "Codex sign-in is no longer valid. Sign in to the account on your computer to continue.",
         );
     }
+    if let Some(blocked) = blocked_text(provider, message) {
+        return Cow::Owned(blocked);
+    }
     if provider == Provider::Codex {
         return Cow::Borrowed(codex_words(message));
     }
@@ -461,6 +466,35 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
         ClaudeLogin::Unrenewed => "Try again, or open this chat on your computer.",
     };
     Cow::Owned(format!("{}. {action}", login.summary()))
+}
+
+/// What the phone says of a request the provider's service turned down, as the
+/// desktop does: its words alone read as a lost connection. A reason it gives
+/// follows.
+fn blocked_text(provider: Provider, message: &str) -> Option<String> {
+    chat::failure::Failure::parse(provider, message)
+        .filter(|failure| failure.kind == chat::failure::FailureKind::Blocked)
+        .map(|failure| match failure.reason {
+            Some(reason) => format!("{}. {reason}", failure.summary),
+            None => format!("{}.", failure.summary),
+        })
+}
+
+/// What the phone says of an error a provider reported whose own words don't
+/// say what happened, as the desktop does. The phone has no details to open,
+/// so words nobody here knows follow. Claude Code writes its errors for its
+/// reader.
+fn named_failure(provider: Provider, words: &str) -> Option<String> {
+    blocked_text(provider, words).or_else(|| {
+        (provider != Provider::Claude && chat::failure::Failure::parse(provider, words).is_none())
+            .then(|| {
+                let said = format!("{} stopped with an error", provider.label());
+                match chat::failure::reported_text(words).trim() {
+                    "" => said,
+                    words => format!("{said}: {words}"),
+                }
+            })
+    })
 }
 
 /// A Codex failure in its own words, without the code its adapter may put
@@ -1246,22 +1280,65 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
 const NEWER_MESSAGES: &str = "cagents:newer-messages";
 
 fn newer_messages(snapshot: &chat::Snapshot) -> chat::Item {
-    let over = (snapshot.exited && !parked(snapshot)) || snapshot.read_only_reason.is_some();
+    let over = (snapshot.exited && !resumable(snapshot)) || snapshot.read_only_reason.is_some();
+    let text = if over {
+        "Newer messages aren't shown here."
+    } else {
+        "Newer messages aren't shown here. Send a message to go back to them."
+    };
+    system_message(NEWER_MESSAGES, text.into())
+}
+
+fn system_message(id: &str, text: String) -> chat::Item {
     chat::Item {
         started_at: None,
-        id: NEWER_MESSAGES.into(),
+        id: id.into(),
         role: chat::Role::System,
         content: chat::ItemContent::Text {
-            text: if over {
-                "Newer messages aren't shown here."
-            } else {
-                "Newer messages aren't shown here. Send a message to go back to them."
-            }
-            .into(),
+            text,
             thinking: false,
             phase: Default::default(),
         },
         at: None,
+    }
+}
+
+/// One notice where the phone resumed the chat, before its next message.
+#[derive(Debug)]
+struct ResumeNote {
+    anchor: ResumeAnchor,
+    row: Arc<chat::Item>,
+}
+
+#[derive(Debug)]
+enum ResumeAnchor {
+    Latest,
+    First,
+    After(String),
+}
+
+impl ResumeNote {
+    /// If the phone was reading older messages, place the notice when
+    /// sending takes it back to the latest messages.
+    fn position(&mut self, snapshot: &chat::Snapshot) -> Option<usize> {
+        if matches!(self.anchor, ResumeAnchor::Latest) {
+            if snapshot.has_later {
+                return None;
+            }
+            self.anchor = match snapshot.items.last() {
+                Some(item) => ResumeAnchor::After(item.id.clone()),
+                None => ResumeAnchor::First,
+            };
+        }
+        match &self.anchor {
+            ResumeAnchor::After(id) => snapshot
+                .items
+                .iter()
+                .position(|item| &item.id == id)
+                .map(|at| at + 1),
+            ResumeAnchor::First if !snapshot.has_earlier => Some(0),
+            _ => None,
+        }
     }
 }
 
@@ -1270,7 +1347,10 @@ fn newer_messages(snapshot: &chat::Snapshot) -> chat::Item {
 #[derive(Debug)]
 pub struct Mirror {
     /// Names the conversation's permission modes.
-    provider: Provider,
+    pub(super) provider: Provider,
+    /// A failed start leaves its reason beside the unsent draft.
+    pub(super) resume_failure: Option<String>,
+    resume_note: Option<ResumeNote>,
     /// Where its steps name their paths from.
     place: Place,
     /// The files its pictures are.
@@ -1298,12 +1378,22 @@ impl Mirror {
             provider,
             place,
             pictures: Known::new(files),
+            resume_failure: None,
+            resume_note: None,
             ended: None,
             state: None,
             catalog: None,
             order: Vec::new(),
             items: HashMap::new(),
         }
+    }
+
+    pub(super) fn resumed(&mut self, note: Option<String>) {
+        self.resume_failure = None;
+        self.resume_note = note.map(|text| ResumeNote {
+            anchor: ResumeAnchor::Latest,
+            row: Arc::new(system_message("cagents:resume-note", text)),
+        });
     }
 
     /// The update that takes the phone from what it holds to `snapshot`.
@@ -1318,7 +1408,28 @@ impl Mirror {
         let mut state = conversation_state(snapshot);
         let error = snapshot.error.as_deref();
         if let Some(message) = error {
-            state.error = Some(failure_text(self.provider, message).into_owned());
+            // The daemon's word on the permission mode stands below whatever
+            // failed, and is kept there.
+            let reported = chat::failure::without_mode_notice(message).unwrap_or(message);
+            let mode_notice = &message[reported.len()..];
+            // The provider's own error, where the conversation has it as one:
+            // cagents' reports of anything else name what they are about.
+            let words = chat::failure::reported_text(reported).trim();
+            let provider_said = snapshot.items.iter().rev().any(|item| {
+                chat::failure::provider_error_text(self.provider, item)
+                    .is_some_and(|said| chat::failure::reported_text(said).trim() == words)
+            });
+            let said = provider_said
+                .then(|| named_failure(self.provider, reported))
+                .flatten()
+                .map_or_else(|| failure_text(self.provider, reported), Cow::Owned);
+            state.error = Some(format!("{said}{mode_notice}"));
+        }
+        if !snapshot.exited {
+            self.resume_failure = None;
+        }
+        if let Some(message) = &self.resume_failure {
+            state.error = Some(message.clone());
         }
         let held_end = self.ended;
         self.ended = snapshot.finished_at.map(|at| match self.ended {
@@ -1339,7 +1450,15 @@ impl Mirror {
         let newer = snapshot
             .has_later
             .then(|| Arc::new(newer_messages(snapshot)));
-        let shown = || snapshot.items.iter().chain(&newer);
+        // Keep the notice at the handoff, without writing it to the shared
+        // transcript or repeating it on every subsequent publication.
+        let (at, note) = self
+            .resume_note
+            .as_mut()
+            .and_then(|note| Some((note.position(snapshot)?, Some(&note.row))))
+            .unwrap_or((0, None));
+        let (before, after) = snapshot.items.split_at(at);
+        let shown = || before.iter().chain(note).chain(after).chain(&newer);
         let order: Vec<String> = shown().map(|item| item.id.clone()).collect();
         let mut items = Vec::new();
         let mut appends = Vec::new();
@@ -1386,6 +1505,12 @@ impl Mirror {
                 if words.len() < body.len() {
                     *body = words.to_owned();
                 }
+            }
+            if let Some(named) = chat::failure::provider_error_text(self.provider, source)
+                .and_then(|words| named_failure(self.provider, words))
+                && let api::ItemBody::Delivery { body, .. } = &mut current.body
+            {
+                *body = named;
             }
             match held {
                 Some((_, held)) if !reset => {

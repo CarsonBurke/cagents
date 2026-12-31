@@ -63,6 +63,7 @@ fn main() -> std::process::ExitCode {
     if let Some(code) = cagents_ui_kit::document_render::hook() {
         return code;
     }
+    cagents_ui_kit::installed_fonts::install();
     let arguments = Arguments::parse();
     if arguments.settings_path {
         return match settings_path() {
@@ -147,6 +148,7 @@ fn run(
         }
         launch::Launch::Run(instance) => instance,
     };
+    cagents_ui_kit::installed_fonts::read_ahead();
     if let Some(ask) = ask_login_shell_again {
         std::thread::spawn(ask);
     }

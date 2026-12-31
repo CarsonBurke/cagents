@@ -127,7 +127,7 @@ works once the person allows its phone. It says the most the phone may do:
 only following with `--mobile` alone, starting work too with `--mobile
 --start-work`. Because such bridges can't be told apart, one is served only
 while every phone whose line says the same is allowed. `cagents mobile allow`
-adds `--phone` to the line, and so does **Allow…** in the phone menu, shown for
+adds `--phone` to the line, and so does **Allow** in the phone menu, shown for
 a phone that isn't allowed all it could be.
 
 A cagents from before `--phone` refuses the flag, so after a downgrade a phone
@@ -486,6 +486,16 @@ as any other idle one. What needs the provider, such as `send`, resumes it
 first and is answered once that is done; when it can't be resumed, the error
 says why and nothing was sent. The conversation may then go on in the session
 list under another id with the same `lineage`; the watch keeps following it.
+A conversation whose provider ended is served the same way while a pane on the
+computer shows it and it can be resumed: it stays in the session list, without
+`exited`.
+Reading it starts nothing. Sending, compacting and changing the model, fast
+mode or permission mode can restart the agent. A phone that may not start work
+can read it, and what would restart it is refused with `not_allowed`.
+If a start fails while the phone follows the chat, the watch keeps the reason
+in `state.error` with the unsent draft. A successful restart clears that reason.
+If restarting moved queued messages to the computer's draft, a system message
+in the watch says so.
 
 A change that the computer was still making when its watch ended, such as when
 the conversation was unwatched or watched again, is answered with

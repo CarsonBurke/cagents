@@ -18,8 +18,8 @@
 //!
 //! One series, one hue: everything is drawn in the theme's accent, with the
 //! projection told apart by its dashes alone, and only the run-out marker in
-//! the warning tone, beside words in the text tone. Gridlines are solid
-//! hairlines.
+//! the text tone, as its words are: running low is ordinary, and asks nothing.
+//! Gridlines are solid hairlines.
 //!
 //! The chart redraws with the window many times a second while its data
 //! changes every half minute at most, so its geometry is tessellated once
@@ -192,7 +192,6 @@ struct Palette {
     label: Color,
     /// The names of now and the reset, and the reset's upright.
     faint: Color,
-    warning: Color,
     surface: Color,
     text: Color,
 }
@@ -212,7 +211,6 @@ impl Palette {
             grid: crate::design::track(theme),
             label: crate::design::muted_color(theme),
             faint: crate::design::faint_color(theme),
-            warning: crate::design::warning_color(theme),
             surface: theme.current_container().base.into(),
             text: theme.current_container().on.into(),
         }
@@ -548,7 +546,7 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
         // A solid dot needs no surface behind it, whatever the chart sits
         // on.
         let point = Point::new(plot.x(*at), baseline);
-        frame.fill(&canvas::Path::circle(point, 3.5), palette.warning);
+        frame.fill(&canvas::Path::circle(point, 3.5), palette.text);
         // Words that cannot sit clear of the lines are left out: the
         // marker stands alone, and the forecast beside the chart, or its
         // readout under the pointer, says when.
@@ -956,7 +954,6 @@ mod tests {
             grid: Color::from_rgb(0.3, 0.3, 0.3),
             label: Color::from_rgb(0.6, 0.6, 0.6),
             faint: Color::from_rgb(0.45, 0.45, 0.45),
-            warning: Color::from_rgb(0.9, 0.6, 0.1),
             surface: Color::from_rgb(0.1, 0.1, 0.1),
             text: Color::WHITE,
         }

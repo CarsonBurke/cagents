@@ -1883,7 +1883,7 @@ impl Cagents {
                                     )),
                                 )
                             }
-                            (Proposal::Automation(_), _) => TransientNotice::warning(
+                            (Proposal::Automation(_), _) => TransientNotice::success(
                                 Raised::Asked,
                                 "Request declined; no bot was created",
                             ),
@@ -1896,7 +1896,7 @@ impl Cagents {
                                     )),
                                 )
                             }
-                            (Proposal::Command(_), _) => TransientNotice::warning(
+                            (Proposal::Command(_), _) => TransientNotice::success(
                                 Raised::Asked,
                                 "Command request declined; no command was saved",
                             ),
@@ -2066,7 +2066,6 @@ impl Cagents {
                         design::caption(
                             "Its permissions are limited to what the agent that asked may do.",
                         )
-                        .class(cosmic::theme::Text::Custom(design::warning_text))
                         .into(),
                     );
                 }

@@ -717,6 +717,8 @@ pub enum Message {
     GoToLine,
     QuickOpenQueryChanged(String),
     QuickOpenStep(cagents_ui_kit::interaction::ListStep),
+    /// The pointer came over a result.
+    QuickOpenPointed(usize),
     QuickOpenActivate,
     /// A row of the palette was chosen: the file it names, or the line
     /// typed when it names none.

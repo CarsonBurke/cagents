@@ -38,11 +38,15 @@ mod shown;
 mod unsent;
 pub use shown::{Returning, Shown};
 
-/// From this width the list sits beside the open command.
-const SIDE_BY_SIDE_WIDTH: f32 = 700.0;
-const LIST_WIDTH: f32 = 260.0;
-/// Narrower than this, the header's primary command is drawn as an icon.
-const COMPACT_HEADER_WIDTH: f32 = 440.0;
+/// From this width a row of the list has a column for what its command runs
+/// on.
+const TARGET_MIN_WIDTH: f32 = 560.0;
+/// The columns at the end of a row of the list.
+const TARGET_WIDTH: f32 = 112.0;
+const LAST_RUN_WIDTH: f32 = 88.0;
+/// The narrowest a page's name may become beside its buttons before they move
+/// beneath it.
+const NAME_MIN_WIDTH: f32 = 160.0;
 /// The runs a command's page lists.
 const HISTORY: u32 = 10;
 /// The most of the pane that what is told above its body takes; the rest of
@@ -72,8 +76,10 @@ pub enum Field {
 
 #[derive(Debug, Clone)]
 pub enum Action {
-    /// Returns to the list, closing what is open beside it.
+    /// Returns to the list, closing what is open in its place.
     Browse,
+    /// How far down the list is scrolled, to return to.
+    Scrolled(f32),
     Reload,
     Select(Uuid),
     SelectProposal(Uuid),
@@ -116,9 +122,9 @@ pub enum Action {
 }
 
 impl Action {
-    /// A reply, which changes no choice the reader made.
+    /// A reply or a scroll, which changes no choice the reader made.
     pub fn background(&self) -> bool {
-        matches!(self, Self::Received { .. })
+        matches!(self, Self::Received { .. } | Self::Scrolled(_))
     }
 }
 
@@ -139,6 +145,11 @@ pub enum Effect {
         revision: u64,
     },
     Focus(widget::Id),
+    /// Shows the list where it was left, with the keyboard on `focus`.
+    Return {
+        focus: widget::Id,
+        offset: f32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,6 +536,8 @@ pub struct State {
     show_instructions: bool,
     pending: Option<(u64, Pending)>,
     sequence: u64,
+    /// How far down the list was scrolled when it was last in view.
+    list_offset: f32,
     error: Option<String>,
     notice: Option<String>,
     accounts: Vec<AccountChoice>,
@@ -784,9 +797,14 @@ impl State {
                 if let Some(ask) = self.ask_before_leaving(&action) {
                     return ask;
                 }
+                let left = self.open_command();
                 self.draft = None;
                 self.open = Open::Nothing;
                 self.pending = None;
+                Some(self.return_to_list(left.map_or_else(new_id, row_id)))
+            }
+            Action::Scrolled(offset) => {
+                self.list_offset = offset;
                 None
             }
             Action::Select(id) => {
@@ -1161,6 +1179,16 @@ pub fn name_id() -> widget::Id {
 fn new_id() -> widget::Id {
     widget::Id::new("commands.new")
 }
+fn back_id() -> widget::Id {
+    widget::Id::new("commands.back")
+}
+/// The list's scrolling region.
+pub fn list_id() -> widget::Id {
+    widget::Id::new("commands.list")
+}
+fn row_id(command: Uuid) -> widget::Id {
+    widget::Id::new(format!("commands.row.{command}"))
+}
 fn edit_id() -> widget::Id {
     widget::Id::new("commands.edit")
 }
@@ -1268,28 +1296,36 @@ fn fact<'a>(label: &'static str, value: Element<'a, Action>) -> Element<'a, Acti
         .into()
 }
 
-fn row_button<'a>(
-    title: String,
-    detail: String,
-    selected: bool,
-    action: Action,
-    enabled: bool,
+/// `content` in the frame every page has, a bot's among them.
+fn page<'a>(
+    content: impl Into<Element<'a, Action>>,
+    width: f32,
+    top: f32,
+    bottom: f32,
 ) -> Element<'a, Action> {
-    let mut content = vec![crate::design::body(title.clone()).into()];
-    if !detail.is_empty() {
-        content.push(
-            crate::design::caption(detail)
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .into(),
-        );
-    }
-    widget::button::custom(widget::column::with_children(content).spacing(space::XXS))
-        .name(title)
-        .padding([space::S, space::M])
-        .class(crate::sidebar::sidebar_button_style(selected))
-        .width(Length::Fill)
-        .on_press_maybe(enabled.then_some(action))
+    crate::ui_controls::page_column(content, width, crate::ui_controls::PAGE_WIDTH, top, bottom)
         .into()
+}
+
+/// What a command runs on, as a column of the list says it.
+const fn target_label(accepts: Accepts) -> &'static str {
+    match accepts {
+        Accepts::Nothing => "Selected project",
+        Accepts::PullRequest => "Pull request",
+        Accepts::Issue => "Issue",
+    }
+}
+
+/// `rows` that are pressed whole, on one card, parted by rules.
+fn pressed_card<'a>(rows: impl Iterator<Item = Element<'a, Action>>) -> Element<'a, Action> {
+    let mut parted: Vec<Element<'a, Action>> = Vec::new();
+    for row in rows {
+        if !parted.is_empty() {
+            parted.push(crate::design::horizontal_rule());
+        }
+        parted.push(row);
+    }
+    crate::settings_widgets::list_card(widget::column::with_children(parted).spacing(space::XXS))
 }
 
 impl State {
@@ -1304,10 +1340,17 @@ impl State {
         self.draft.is_some() || !matches!(self.open, Open::Nothing)
     }
 
+    fn return_to_list(&self, focus: widget::Id) -> Effect {
+        Effect::Return {
+            focus,
+            offset: self.list_offset,
+        }
+    }
+
     fn finish_cancel_edit(&mut self, draft: Option<Draft>) -> Option<Effect> {
         let draft = draft?;
         let Open::Command(command) = &self.open else {
-            return Some(Effect::Focus(new_id()));
+            return Some(self.return_to_list(new_id()));
         };
         let (id, revision) = (command.id, command.revision);
         let current = |row: &Summary| row.id == id && row.revision == revision;
@@ -1318,118 +1361,243 @@ impl State {
         let opener = if draft.base.is_some() {
             edit_id()
         } else {
-            new_id()
+            back_id()
         };
         // Its editor can open before its page is ever shown.
         self.reread_history().or(Some(Effect::Focus(opener)))
     }
 
+    /// What the pane shows, and what can be done with it.
     fn header(&self, width: f32) -> Element<'_, Action> {
-        let compact = width < COMPACT_HEADER_WIDTH;
+        use crate::ui_controls::{Icon, button, icon_button};
         let busy = self.busy();
-        let new = (!busy && self.draft.is_none()).then_some(Action::New);
-        let button: Element<'_, Action> = if compact {
-            crate::ui_controls::icon_button(crate::ui_controls::Icon::Plus, "New command")
-                .id(new_id())
-                .on_press_maybe(new)
-                .into()
-        } else {
-            crate::ui_controls::button::primary("New command")
-                .id(new_id())
-                .on_press_maybe(new)
-                .into()
-        };
-        let title = widget::container(crate::design::display("Commands"))
-            .center_y(Length::Fixed(crate::design::PRIMARY_CONTROL_SIZE));
-        // Beside the list there is nothing to go back to.
-        let back = (width < SIDE_BY_SIDE_WIDTH && self.is_open()).then(|| {
-            crate::ui_controls::icon_button(
-                crate::ui_controls::Icon::ChevronLeft,
-                "Back to commands",
-            )
-            .on_press_maybe((!busy).then_some(Action::Browse))
-        });
-        let title = widget::row::with_capacity(2)
-            .push_maybe(back)
-            .push(title)
-            .spacing(space::XS)
-            .align_y(Alignment::Center);
-        let mut toolbar = crate::ui_controls::pane_toolbar(title)
-            .spacing(space::S)
-            .line_spacing(space::XS)
-            .line_height(crate::design::PRIMARY_CONTROL_SIZE);
+        let mut controls: Vec<Element<'_, Action>> = Vec::with_capacity(4);
         if busy {
-            toolbar = toolbar.push(crate::ui_controls::activity_spinner(
+            controls.push(crate::ui_controls::activity_spinner(
                 14.0,
                 crate::design::muted_color,
             ));
         }
-        widget::container(toolbar.push(button))
-            .padding([space::S, space::L])
-            .width(Length::Fill)
+        let title = |name: Cow<'static, str>| crate::design::display(name).width(Length::Fill);
+        let name: Element<'_, Action> = if let Some(draft) = &self.draft {
+            let asking = self.discarding.is_some();
+            controls.push(
+                button::secondary("Cancel")
+                    .on_press_maybe((!busy && !asking).then_some(Action::CancelEdit))
+                    .into(),
+            );
+            controls.push(
+                button::primary("Save command")
+                    .on_press_maybe(
+                        (!busy && !asking && draft.changed.is_none()).then_some(Action::Save),
+                    )
+                    .into(),
+            );
+            title(if draft.base.is_some() {
+                "Edit command".into()
+            } else {
+                "New command".into()
+            })
             .into()
+        } else if self.is_open() {
+            let name = match &self.open {
+                Open::Command(command) => Some(command.definition.name.as_str()),
+                Open::Reading(id) => self
+                    .rows
+                    .iter()
+                    .find(|row| row.id == *id)
+                    .map(|row| row.name.as_str()),
+                Open::Nothing => None,
+            };
+            // The question about removing it has its own buttons.
+            if matches!(self.open, Open::Command(_)) && !self.removing {
+                controls.push(
+                    icon_button(Icon::Edit, "Edit")
+                        .id(edit_id())
+                        .on_press_maybe((!busy).then_some(Action::Edit))
+                        .into(),
+                );
+                controls.push(
+                    icon_button(Icon::Delete, "Remove")
+                        .id(remove_id())
+                        .on_press_maybe((!busy).then_some(Action::Remove))
+                        .into(),
+                );
+                controls.push(
+                    button::primary("Run")
+                        .on_press_maybe((!busy).then_some(Action::Run))
+                        .into(),
+                );
+            }
+            widget::row::with_children(vec![
+                icon_button(Icon::ChevronLeft, "Back to commands")
+                    .id(back_id())
+                    .on_press_maybe((!busy).then_some(Action::Browse))
+                    .into(),
+                // An agent may have written it.
+                title(
+                    crate::hidden_text::shown_line(name.unwrap_or_default())
+                        .into_owned()
+                        .into(),
+                )
+                .into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            controls.push(
+                icon_button(Icon::Plus, "New command")
+                    .id(new_id())
+                    .on_press_maybe((!busy).then_some(Action::New))
+                    .into(),
+            );
+            title("Commands".into()).into()
+        };
+        let heading = crate::ui_controls::labeled_controls(name, controls)
+            .min_label(NAME_MIN_WIDTH)
+            .label_gap(space::M)
+            .spacing(space::S);
+        page(heading, width, crate::ui_controls::page_top(width), 0.0)
     }
 
     fn view_layout(&self, size: cosmic::iced::Size, users: &Followers) -> Element<'_, Action> {
-        let nothing = self.nothing();
-        let side_by_side = size.width >= SIDE_BY_SIDE_WIDTH && nothing.is_none();
-        let body: Element<'_, Action> = if let Some(nothing) = nothing {
-            nothing
-        } else if self.draft.is_some() {
-            // The editor takes the whole pane: it has two columns of its own.
-            self.detail(size.width, false, users)
-        } else if side_by_side {
-            widget::row::with_children(vec![
-                widget::container(self.list())
-                    .width(Length::Fixed(LIST_WIDTH))
-                    .height(Length::Fill)
-                    .into(),
-                crate::design::vertical_rule(),
-                widget::container(self.detail(size.width - LIST_WIDTH, true, users))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into(),
-            ])
-            .into()
-        } else if self.is_open() {
-            self.detail(size.width, false, users)
+        let width = size.width;
+        let listing = self.draft.is_none() && !self.is_open();
+        let body = if let Some(draft) = &self.draft {
+            self.draft_view(draft, users)
         } else {
-            self.list()
+            match &self.open {
+                Open::Nothing => self.list(width),
+                Open::Reading(_) => crate::design::caption("Loading…").into(),
+                Open::Command(command) => self.command_view(command, users),
+            }
         };
-        // An editor is saved from its foot, so why it wasn't is told where its
-        // scrolling can't hide it; a list alone has no page to tell it on.
-        let told = (self.draft.is_some() || !(side_by_side || self.is_open()))
-            .then(|| self.told())
-            .flatten()
-            .map(|told| {
-                widget::container(
-                    widget::scrollable(
-                        widget::container(told)
-                            .padding([space::S, space::L])
-                            .width(Length::Fill),
-                    )
-                    .width(Length::Fill),
-                )
-                .max_height(size.height * TOLD_SHARE)
-                .width(Length::Fill)
-            });
+        let mut body = widget::scrollable(page(body, width, space::L, space::XL))
+            .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
+                crate::design::scrollbar(),
+            ))
+            .class(cosmic::style::iced::Scrollable::Minimal)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        // Each page scrolls by itself, so one opens at its top however far
+        // another was scrolled.
+        body = if listing {
+            body.id(list_id())
+                .on_scroll(|viewport| Action::Scrolled(viewport.absolute_offset().y))
+        } else if self.draft.is_some() {
+            body.id(widget::Id::new("commands.form"))
+        } else {
+            body.id(widget::Id::new("commands.page"))
+        };
+        let body = self.nothing().unwrap_or_else(|| {
+            crate::interaction::overflow_fade_y(
+                crate::interaction::reveal_focus(body),
+                crate::design::base,
+            )
+        });
+        // Why something was refused is told where scrolling can't hide it.
+        let told = self.told().map(|told| {
+            widget::container(
+                widget::scrollable(page(told, width, space::S, 0.0)).width(Length::Fill),
+            )
+            .max_height(size.height * TOLD_SHARE)
+            .width(Length::Fill)
+        });
         // One place, kept while it is empty: a field typed into beneath it
         // stays the same field as these come and go.
-        let above = widget::column::with_capacity(3)
-            .push_maybe(self.discard_bar().or_else(|| self.changed_bar()))
+        let above = widget::column::with_capacity(2)
             .push_maybe(
-                self.discarding
-                    .is_some()
-                    .then(crate::design::horizontal_rule),
+                self.discard_bar()
+                    .or_else(|| self.changed_bar())
+                    .map(|bar| page(bar, width, space::S, 0.0)),
             )
             .push_maybe(told);
-        widget::column::with_capacity(4)
-            .push(self.header(size.width))
-            .push(crate::design::horizontal_rule())
+        let view = widget::column::with_capacity(3)
+            .push(self.header(width))
             .push(above)
             .push(body)
             .width(Length::Fill)
-            .height(Length::Fill)
+            .height(Length::Fill);
+        // A row pressed from the keyboard goes with the list it was in.
+        crate::interaction::region_focus_fallback(
+            view,
+            crate::interaction::Watch::Leaving,
+            if listing { new_id() } else { back_id() },
+        )
+    }
+
+    fn list(&self, width: f32) -> Element<'_, Action> {
+        let busy = self.busy();
+        let mut column = widget::column::with_capacity(2)
+            .spacing(crate::design::rhythm::SECTION_TO_SECTION)
+            .width(Length::Fill);
+        if !self.proposals.is_empty() {
+            column = column.push(crate::settings_widgets::titled(
+                "Waiting for approval",
+                pressed_card(self.proposals.iter().map(|proposal| {
+                    let detail = match proposal.change {
+                        Change::Create => "An agent asked to save this command".to_owned(),
+                        Change::Edit { command, .. } => {
+                            match self.rows.iter().find(|row| row.id == command) {
+                                Some(row) => format!("An agent asked to change {}", row.name),
+                                None => "An agent asked to change a command".to_owned(),
+                            }
+                        }
+                    };
+                    crate::ui_controls::list_row(None, proposal.name.clone())
+                        .caption(detail)
+                        .on_press_maybe((!busy).then_some(Action::SelectProposal(proposal.id)))
+                        .into()
+                })),
+            ));
+        }
+        if self.rows.is_empty() {
+            return column.push(self.empty_list()).into();
+        }
+        let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        });
+        let targets = width >= TARGET_MIN_WIDTH;
+        column
+            .push(pressed_card(self.rows.iter().map(|row| {
+                let target = target_label(row.accepts);
+                let ran = row.last_run_at.map(|at| crate::live_read::ago(now, at));
+                let mut facts = target.to_owned();
+                if let Some(ran) = &ran {
+                    facts.push_str(" · ran ");
+                    facts.push_str(ran);
+                }
+                let mut entry = crate::ui_controls::list_row(None, row.name.clone());
+                if !row.description.is_empty() {
+                    entry = entry.caption(row.description.as_str());
+                    facts = format!("{} · {facts}", row.description);
+                } else if !targets {
+                    entry = entry.caption(target);
+                }
+                let column = |text: Cow<'static, str>, width| {
+                    widget::container(
+                        crate::design::caption(text)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                    )
+                    .width(Length::Fixed(width))
+                };
+                if targets {
+                    entry = entry
+                        .trailing(column(target.into(), TARGET_WIDTH))
+                        .trailing(
+                            column(ran.unwrap_or_default().into(), LAST_RUN_WIDTH)
+                                .align_x(Alignment::End),
+                        );
+                } else if let Some(ran) = ran {
+                    entry = entry.trailing(crate::design::caption(ran));
+                }
+                entry
+                    .id(row_id(row.id))
+                    .description(facts)
+                    .on_press_maybe((!busy).then_some(Action::Select(row.id)))
+                    .into()
+            })))
             .into()
     }
 
@@ -1456,88 +1624,24 @@ impl State {
         })
     }
 
-    fn list(&self) -> Element<'_, Action> {
-        let busy = self.busy();
-        let mut column = widget::column::with_capacity(self.rows.len() + 6).spacing(space::XXS);
-        if !self.proposals.is_empty() {
-            column = column.push(
-                widget::container(crate::design::caption("Waiting for approval")).padding([
-                    space::S,
-                    space::M,
-                    space::XXS,
-                    space::M,
-                ]),
-            );
-            for proposal in &self.proposals {
-                let detail = match proposal.change {
-                    Change::Create => "An agent asked to save this command".to_owned(),
-                    Change::Edit { command, .. } => {
-                        match self.rows.iter().find(|row| row.id == command) {
-                            Some(row) => format!("An agent asked to change {}", row.name),
-                            None => "An agent asked to change a command".to_owned(),
-                        }
-                    }
-                };
-                column = column.push(row_button(
-                    proposal.name.clone(),
-                    detail,
-                    false,
-                    Action::SelectProposal(proposal.id),
-                    !busy,
-                ));
-            }
-            column = column.push(
-                widget::container(crate::design::caption("Commands")).padding([
-                    space::S,
-                    space::M,
-                    space::XXS,
-                    space::M,
-                ]),
-            );
+    /// What stands in for the commands beneath the changes waiting for
+    /// approval, while there are none.
+    fn empty_list(&self) -> Element<'_, Action> {
+        match &self.catalog {
+            Catalog::Reading => crate::design::caption("Loading commands…").into(),
+            Catalog::Failed(error) => widget::column::with_children(vec![
+                error_text(format!(
+                    "Commands couldn't be loaded. {}",
+                    crate::design::failure_cause(error)
+                )),
+                crate::ui_controls::button::secondary("Try again")
+                    .on_press(Action::Reload)
+                    .into(),
+            ])
+            .spacing(space::S)
+            .into(),
+            Catalog::Read => crate::design::caption("No commands yet").into(),
         }
-        if self.rows.is_empty() {
-            let empty: Element<'_, Action> = match &self.catalog {
-                Catalog::Reading => crate::design::caption("Loading commands…").into(),
-                Catalog::Failed(error) => widget::column::with_children(vec![
-                    error_text(format!(
-                        "Commands couldn't be loaded. {}",
-                        crate::design::failure_cause(error)
-                    )),
-                    crate::ui_controls::button::secondary("Try again")
-                        .on_press(Action::Reload)
-                        .into(),
-                ])
-                .spacing(space::S)
-                .into(),
-                Catalog::Read => crate::design::caption("No commands yet").into(),
-            };
-            column = column.push(widget::container(empty).padding(space::M));
-        }
-        let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        });
-        for row in &self.rows {
-            let selected = matches!(&self.open, Open::Command(open) if open.id == row.id)
-                || matches!(&self.open, Open::Reading(id) if *id == row.id);
-            let mut detail = if row.description.is_empty() {
-                accepts_label(row.accepts).to_owned()
-            } else {
-                row.description.clone()
-            };
-            if let Some(at) = row.last_run_at {
-                detail = format!("{detail} · ran {}", crate::live_read::ago(now, at));
-            }
-            column = column.push(row_button(
-                row.name.clone(),
-                detail,
-                selected,
-                Action::Select(row.id),
-                !busy,
-            ));
-        }
-        widget::scrollable(widget::container(column).padding(space::S))
-            .height(Length::Fill)
-            .into()
     }
 
     /// What came of the last request: that it worked, or why it didn't.
@@ -1556,50 +1660,6 @@ impl State {
             column = column.push(crate::design::failure(error));
         }
         Some(column.into())
-    }
-
-    /// The page of what is open, `beside` the list or in its place.
-    fn detail(&self, width: f32, beside: bool, users: &Followers) -> Element<'_, Action> {
-        // An editor's is told above it instead.
-        let told = if self.draft.is_none() {
-            self.told()
-        } else {
-            None
-        };
-        let column = widget::column::with_capacity(2)
-            .spacing(space::L)
-            .push_maybe(told);
-        let content: Element<'_, Action> = if let Some(draft) = &self.draft {
-            self.draft_view(draft, width, users)
-        } else {
-            match &self.open {
-                Open::Nothing => {
-                    crate::design::caption("Choose a command to see how it runs.").into()
-                }
-                Open::Reading(_) => crate::design::caption("Loading…").into(),
-                Open::Command(command) => self.command_view(command, width, users),
-            }
-        };
-        let mut page = column.push(content);
-        if !beside && self.draft.is_none() {
-            page = widget::column::with_children(vec![
-                crate::ui_controls::button::quiet("Commands")
-                    .icon(crate::ui_controls::Icon::ChevronLeft)
-                    .name("Back to commands")
-                    .on_press(Action::Browse)
-                    .into(),
-                page.into(),
-            ])
-            .spacing(space::S);
-        }
-        widget::scrollable(
-            widget::container(page)
-                .padding(space::L)
-                .max_width(1040)
-                .width(Length::Fill),
-        )
-        .height(Length::Fill)
-        .into()
     }
 
     fn definition_facts<'a>(&'a self, definition: &'a Definition) -> Element<'a, Action> {
@@ -1672,16 +1732,11 @@ impl State {
             .into()
     }
 
-    fn command_view<'a>(
-        &'a self,
-        command: &'a Command,
-        width: f32,
-        users: &Followers,
-    ) -> Element<'a, Action> {
+    fn command_view<'a>(&'a self, command: &'a Command, users: &Followers) -> Element<'a, Action> {
         let busy = self.busy();
         let definition = &command.definition;
         let mut column = widget::column::with_capacity(8).spacing(space::L);
-        let mut heading = vec![crate::design::title(&definition.name).into()];
+        let mut heading: Vec<Element<'a, Action>> = Vec::with_capacity(2);
         if !definition.description.is_empty() {
             heading.push(crate::design::body(&definition.description).into());
         }
@@ -1690,7 +1745,9 @@ impl State {
                 crate::design::caption(format!("Created by {name}, with your approval")).into(),
             );
         }
-        column = column.push(widget::column::with_children(heading).spacing(space::XS));
+        if !heading.is_empty() {
+            column = column.push(widget::column::with_children(heading).spacing(space::XS));
+        }
         if self.removing {
             column = column.push(
                 widget::container(
@@ -1722,24 +1779,6 @@ impl State {
                     false,
                 )),
             );
-        } else {
-            column = column.push(
-                widget::row::with_children(vec![
-                    crate::ui_controls::button::primary("Run")
-                        .on_press_maybe((!busy).then_some(Action::Run))
-                        .into(),
-                    crate::ui_controls::button::secondary("Edit")
-                        .id(edit_id())
-                        .on_press_maybe((!busy).then_some(Action::Edit))
-                        .into(),
-                    crate::ui_controls::button::secondary("Remove")
-                        .id(remove_id())
-                        .on_press_maybe((!busy).then_some(Action::Remove))
-                        .into(),
-                ])
-                .spacing(space::S)
-                .wrap(),
-            );
         }
         let facts = widget::column::with_capacity(2)
             .push(self.definition_facts(definition))
@@ -1751,22 +1790,7 @@ impl State {
                 Followers::Unknown | Followers::Nobody => None,
             })
             .spacing(space::M);
-        let history = self.history_view();
-        column = if width >= 820.0 {
-            column.push(
-                widget::row::with_children(vec![
-                    widget::container(facts)
-                        .width(Length::FillPortion(1))
-                        .into(),
-                    widget::container(history)
-                        .width(Length::FillPortion(1))
-                        .into(),
-                ])
-                .spacing(space::L),
-            )
-        } else {
-            column.push(facts).push(history)
-        };
+        column = column.push(facts).push(self.history_view());
         let toggle = crate::ui_controls::button::disclosure(
             "Show instructions",
             "Hide instructions",
@@ -1853,14 +1877,8 @@ impl State {
         fact("Recent runs", rows)
     }
 
-    fn draft_view<'a>(
-        &'a self,
-        draft: &'a Draft,
-        width: f32,
-        users: &Followers,
-    ) -> Element<'a, Action> {
+    fn draft_view<'a>(&'a self, draft: &'a Draft, users: &Followers) -> Element<'a, Action> {
         use crate::launch_form::section;
-        let busy = self.busy();
         let mut command = widget::column::with_children(vec![
             input("Name", &draft.name, Field::Name, Some(name_id())),
             input(
@@ -2110,49 +2128,10 @@ impl State {
         let command = section("What the agent should do", "", command.into());
         let providers = section("Agents and accounts", "", providers.into());
         let session = section("How it runs", "", session.into());
-        let layout: Element<'a, Action> = if width >= 820.0 {
-            widget::row::with_children(vec![
-                widget::container(command)
-                    .width(Length::FillPortion(3))
-                    .into(),
-                widget::column::with_children(vec![providers, session])
-                    .spacing(space::L)
-                    .width(Length::FillPortion(2))
-                    .into(),
-            ])
+        widget::column::with_children(vec![command, providers, session])
             .spacing(space::L)
+            .width(Length::Fill)
             .into()
-        } else {
-            widget::column::with_children(vec![command, providers, session])
-                .spacing(space::L)
-                .into()
-        };
-        let mut column = widget::column::with_children(vec![
-            crate::design::heading(if draft.base.is_some() {
-                "Edit command"
-            } else {
-                "New command"
-            })
-            .into(),
-            layout,
-        ])
-        .spacing(space::L)
-        .width(Length::Fill);
-        let asking = self.discarding.is_some();
-        column = column.push(
-            widget::row::with_children(vec![
-                crate::ui_controls::button::secondary("Cancel")
-                    .on_press_maybe((!busy && !asking).then_some(Action::CancelEdit))
-                    .into(),
-                crate::ui_controls::button::primary("Save command")
-                    .on_press_maybe(
-                        (!busy && !asking && draft.changed.is_none()).then_some(Action::Save),
-                    )
-                    .into(),
-            ])
-            .spacing(space::S),
-        );
-        column.into()
     }
 
     /// What an edit asks once its command was saved elsewhere, pinned as
@@ -2177,6 +2156,11 @@ impl State {
             )
             .padding([space::S, space::M])
             .width(Length::Fill)
+            .class(crate::design::surface(
+                Some(crate::design::raised),
+                [crate::design::RADIUS_M; 4],
+                false,
+            ))
             .into(),
         )
     }
@@ -2204,6 +2188,11 @@ impl State {
             )
             .padding([space::S, space::M])
             .width(Length::Fill)
+            .class(crate::design::surface(
+                Some(crate::design::raised),
+                [crate::design::RADIUS_M; 4],
+                false,
+            ))
             .into(),
         )
     }

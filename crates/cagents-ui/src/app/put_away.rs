@@ -2,7 +2,8 @@
 //!
 //! Closing a tab never stops an agent. A chat that is running, asking,
 //! scheduled, or has news the person hasn't seen only loses its tab: it keeps
-//! its place in the channel and its row's mark in the sidebar. The tab stays
+//! its place in the channel and still marks its row in the sidebar as at work
+//! or asking, while the row's icon and number are the tabs'. The tab stays
 //! closed while the person goes about the channel. A press on the row brings
 //! it back only when the chat asks them something, has news they haven't
 //! read, or is all that is left there; the row's menu brings back the rest,
@@ -242,6 +243,16 @@ impl Cagents {
             sidebar::SelectionIntent::Navigate,
         );
         self.navigate_to_channel(next)
+    }
+
+    /// Whether `channel`'s row shows `card` in its icon and number: they are
+    /// those of the tabs the channel shows or, with none, of the chats that
+    /// opening it brings back.
+    pub(super) fn row_counts(&self, channel: &ProjectChannel, card: CardId) -> bool {
+        if self.closes_out_of_sight(card) {
+            return false;
+        }
+        !self.put_away.holds(card) || !self.channel_shows_a_tab(channel)
     }
 
     /// Whether `channel` has an open pane with a tab.

@@ -1,3 +1,8 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -83,10 +88,77 @@ android {
     }
 }
 
+/** Keep the notices with the libraries in this APK, including indirect
+ * dependencies. Adding or updating one requires reviewing its terms. */
+@CacheableTask
+abstract class PackageLicenseIndex : DefaultTask() {
+    @get:Input abstract val modules: SetProperty<String>
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val catalog: RegularFileProperty
+
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val notices: DirectoryProperty
+
+    @get:OutputDirectory abstract val output: DirectoryProperty
+
+    @TaskAction
+    fun writeIndex() {
+        val runtime = modules.get()
+        val missing = runtime.toMutableSet()
+        val entries = (JsonSlurper().parse(catalog.get().asFile, "UTF-8") as List<*>).map { it as Map<*, *> }
+        val (bundled, standalone) = entries.partition { it["includedIn"] != null }
+        val libraries = standalone.mapNotNull { library ->
+            val included = (library["modules"] as List<*>).map { it as String }.filter { it in runtime }
+            if (included.isEmpty()) return@mapNotNull null
+            missing.removeAll(included.toSet())
+            library + ("modules" to included)
+        }
+        check(missing.isEmpty()) { "Review and add these runtime libraries to androidApp/licenses.json: ${missing.sorted()}" }
+        // A font or native library follows its host through a version change.
+        // It cannot satisfy the check for the host's own license.
+        val present = libraries.map { it["name"] }.toSet()
+        val index = libraries + bundled.filter { it["includedIn"] in present }
+        for (library in index) {
+            for (file in library["texts"] as List<*>) {
+                check(notices.file("$file.txt").get().asFile.length() > 0) { "Missing license text for ${library["name"]}: $file.txt" }
+            }
+        }
+        val asset = output.file("licenses/index.json").get().asFile
+        asset.parentFile.mkdirs()
+        asset.writeText(JsonOutput.toJson(index))
+    }
+}
+
 androidComponents {
+    onVariants { variant ->
+        val artifacts = variant.runtimeConfiguration.incoming.artifacts.resolvedArtifacts
+        val index = tasks.register<PackageLicenseIndex>("package${variant.name.replaceFirstChar { it.uppercase() }}LicenseIndex") {
+            modules.set(artifacts.map { resolved ->
+                resolved.mapNotNull { artifact ->
+                    when (val id = artifact.id.componentIdentifier) {
+                        is ModuleComponentIdentifier -> "${id.group}:${id.module}:${id.version}"
+                        is ProjectComponentIdentifier -> null
+                        else -> error("Review the license for ${id.displayName}")
+                    }
+                }.toSet()
+            })
+            catalog.set(layout.projectDirectory.file("licenses.json"))
+            notices.set(layout.projectDirectory.dir("src/main/assets/licenses"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(index, PackageLicenseIndex::output)
+    }
+
     // No phone has an x86 processor; the emulator, which has, runs the other
     // builds. Math shows as its source there.
     onVariants(selector().withBuildType("release")) { it.packaging.jniLibs.excludes.add("lib/x86_64/libratex_ffi.so") }
+}
+
+tasks.withType<Test>().configureEach {
+    inputs.file(layout.projectDirectory.file("licenses.json")).withPathSensitivity(PathSensitivity.NONE)
+    inputs.dir(layout.projectDirectory.dir("src/main/assets/licenses")).withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 kotlin {

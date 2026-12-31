@@ -324,8 +324,9 @@ count, so with a popup or a second window open this is an upper bound.
 step of a launch: the window lease, the daemon's answer, the saved workspace,
 the application's start, its window, its first frame and the first in which
 nothing in view is still loading, and once for every conversation that
-connects. The first launch of a native evidence session also counts the
-harness's wait before the executable replaces it, so compare later launches.
+connects. `fonts read` comes from a thread beside these: the first text to be
+shaped waits for it. The first launch of a native evidence session also counts
+the harness's wait before the executable replaces it, so compare later launches.
 `ui-trace latency first conversations shown MS`, `channel shown MS` and
 `comparison shown MS` run from asking for a view to the first frame where
 nothing in the visible panes is still loading; opening another view first
@@ -1523,6 +1524,19 @@ commands against two busy projects (Git 2.56.1):
 An installed 0.2.21 daemon started the same 162 `git merge-base`, for 9.3 s of
 CPU, and 39 `git rev-list`, for 1.7 s, within 12 s of one such move in the
 first project.
+
+### Listing the branches
+
+Each move of a ref lists all of a project's branches again, and the listing
+asks for nothing but what Git keeps in a ref. For a date Git opens the commit
+of every branch, and for the path a branch is checked out at it reads the
+`HEAD` of every worktree. In a project with 7,013 branches and 1,260 worktrees
+a listing took 86 ms with both, 45 ms without the dates and 12 ms with
+neither, nearly all of it CPU (medians of three, everything cached, Git
+2.56.1). In daily use, where the commits had often left the page cache, 113
+listings with both also read 22 MB each on average. The board dates only the
+commits it shows. A commit's date never changes, so each is read once, all new
+ones in one `git log`, which takes 17 ms for a thousand.
 
 ### Watch planning
 

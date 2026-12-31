@@ -264,103 +264,123 @@ impl Registry {
         let digest =
             Sha256::digest(serde_json::to_vec(event).map_err(|error| error.to_string())?).to_vec();
         let stopping = self.stopping;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
-        let previous: Option<(String, u64, Vec<u8>)> = tx
-            .query_row(
-                "SELECT owner, sequence, digest FROM native_actor_cursors WHERE actor = ?1",
-                [actor.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
-        let cursor = if let Some((previous_owner, cursor, previous_digest)) = previous {
-            if !names_holder(&previous_owner, owner) {
-                return Err("Native actor receipt belongs to another exact helper".into());
+        // Outcomes that never mutate `agent_runs` or `agents` (attention and
+        // unread markers without `provider_ended`) only advance the cursor row.
+        // Committing them under WAL `PRAGMA synchronous=NORMAL` avoids an
+        // fsync per turn notice while keeping strict WAL ordering with every
+        // subsequent `FULL` commit; on power loss, trailing cursor-only entries
+        // replay idempotently from the helper's outbox.
+        let cursor_only = !provider_ended && !matches!(event, NativeActorEvent::Execution { .. });
+        let run_tx = |db: &mut rusqlite::Connection| -> Result<(bool, bool), String> {
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let previous: Option<(String, u64, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT owner, sequence, digest FROM native_actor_cursors WHERE actor = ?1",
+                    [actor.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            let cursor = if let Some((previous_owner, cursor, previous_digest)) = previous {
+                if !names_holder(&previous_owner, owner) {
+                    return Err("Native actor receipt belongs to another exact helper".into());
+                }
+                if sequence <= cursor {
+                    // A helper never changes what it recorded, but another
+                    // version may have worded the same evidence otherwise when it
+                    // committed it and stopped before saying so.
+                    if sequence == cursor && previous_digest != digest {
+                        tracing::warn!(
+                            %actor,
+                            sequence,
+                            "an outcome already committed reads differently now"
+                        );
+                    }
+                    let freed_slot = if provider_ended {
+                        let freed = note_bound_interrupted_process_gone(&tx, source)?;
+                        if freed {
+                            tx.commit().map_err(|error| error.to_string())?;
+                        }
+                        freed
+                    } else {
+                        false
+                    };
+                    return Ok((false, freed_slot));
+                }
+                cursor
+            } else {
+                0
+            };
+            if sequence != cursor + 1 {
+                return Err(
+                    "Native actor outbox has a missing semantic event; no cursor advanced".into(),
+                );
             }
-            if sequence <= cursor {
-                // A helper never changes what it recorded, but another
-                // version may have worded the same evidence otherwise when it
-                // committed it and stopped before saying so.
-                if sequence == cursor && previous_digest != digest {
-                    tracing::warn!(
-                        %actor,
-                        sequence,
-                        "an outcome already committed reads differently now"
+            let mut changed = false;
+            if let NativeActorEvent::Execution { run, update } = event {
+                let record: String = tx
+                    .query_row(
+                        "SELECT record FROM agent_runs WHERE id = ?1",
+                        [run.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                let current: Run =
+                    serde_json::from_str(&record).map_err(|error| error.to_string())?;
+                let record: String = tx
+                    .query_row(
+                        "SELECT record FROM agents WHERE id = ?1",
+                        [current.agent.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                let agent: crate::agent_execution::Agent =
+                    serde_json::from_str(&record).map_err(|error| error.to_string())?;
+                if agent.closed
+                    || !agent.session.as_ref().is_some_and(|expected| {
+                        expected.same_process(&HostedSession::Chat(source.clone()))
+                    })
+                {
+                    return Err(
+                        "Native actor outcome does not belong to this exact open agent".into(),
                     );
                 }
-                let freed_slot = if provider_ended {
-                    let freed = note_bound_interrupted_process_gone(&tx, source)?;
-                    if freed {
-                        tx.commit().map_err(|error| error.to_string())?;
-                    }
-                    freed
-                } else {
-                    false
-                };
-                return Ok((false, freed_slot));
+                // A user may have cancelled the run while an outcome was pending.
+                // Its committed terminal decision is retained; no old event can
+                // mutate the next accepted run or resurrect the cancelled one.
+                // Nor is one waiting to go on after an update or a usage limit
+                // stopped it: the event is about the turn that already ended.
+                if !current.state.is_terminal() && !execution::waits_to_go_on(&tx, *run)? {
+                    execution::update_agent_run_in(
+                        &tx,
+                        *run,
+                        current.revision,
+                        update.clone(),
+                        now_ms,
+                        stopping,
+                        ended_turn,
+                    )?;
+                    changed = true;
+                }
             }
-            cursor
-        } else {
-            0
+            let freed_slot = provider_ended && note_bound_interrupted_process_gone(&tx, source)?;
+            tx.execute("INSERT INTO native_actor_cursors(actor, owner, sequence, digest) VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(actor) DO UPDATE SET sequence = excluded.sequence, digest = excluded.digest",
+                params![actor.to_string(), identity, sequence, digest]).map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok((changed, freed_slot))
         };
-        if sequence != cursor + 1 {
-            return Err(
-                "Native actor outbox has a missing semantic event; no cursor advanced".into(),
-            );
-        }
-        let mut changed = false;
-        if let NativeActorEvent::Execution { run, update } = event {
-            let record: String = tx
-                .query_row(
-                    "SELECT record FROM agent_runs WHERE id = ?1",
-                    [run.to_string()],
-                    |row| row.get(0),
-                )
+        if cursor_only {
+            let mut db = super::PragmaOverride::set(&mut self.db, "synchronous", "NORMAL")
                 .map_err(|error| error.to_string())?;
-            let current: Run = serde_json::from_str(&record).map_err(|error| error.to_string())?;
-            let record: String = tx
-                .query_row(
-                    "SELECT record FROM agents WHERE id = ?1",
-                    [current.agent.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(|error| error.to_string())?;
-            let agent: crate::agent_execution::Agent =
-                serde_json::from_str(&record).map_err(|error| error.to_string())?;
-            if agent.closed
-                || !agent.session.as_ref().is_some_and(|expected| {
-                    expected.same_process(&HostedSession::Chat(source.clone()))
-                })
-            {
-                return Err("Native actor outcome does not belong to this exact open agent".into());
-            }
-            // A user may have cancelled the run while an outcome was pending.
-            // Its committed terminal decision is retained; no old event can
-            // mutate the next accepted run or resurrect the cancelled one.
-            // Nor is one waiting to go on after an update or a usage limit
-            // stopped it: the event is about the turn that already ended.
-            if !current.state.is_terminal() && !execution::waits_to_go_on(&tx, *run)? {
-                execution::update_agent_run_in(
-                    &tx,
-                    *run,
-                    current.revision,
-                    update.clone(),
-                    now_ms,
-                    stopping,
-                    ended_turn,
-                )?;
-                changed = true;
-            }
+            let committed = run_tx(&mut db);
+            let restored = db.restore().map_err(|error| error.to_string());
+            committed.and_then(|outcome| restored.map(|()| outcome))
+        } else {
+            run_tx(&mut self.db)
         }
-        let freed_slot = provider_ended && note_bound_interrupted_process_gone(&tx, source)?;
-        tx.execute("INSERT INTO native_actor_cursors(actor, owner, sequence, digest) VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(actor) DO UPDATE SET sequence = excluded.sequence, digest = excluded.digest",
-            params![actor.to_string(), identity, sequence, digest]).map_err(|error| error.to_string())?;
-        tx.commit().map_err(|error| error.to_string())?;
-        Ok((changed, freed_slot))
     }
 }
 
@@ -1321,6 +1341,99 @@ mod tests {
             !registry
                 .agent_turn_ended(run.agent, actor, 2, 500, false)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn cursor_only_outcomes_relax_sync_while_execution_and_provider_end_stay_full() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("model.sqlite3");
+        let mut registry = Registry::at(&path).unwrap();
+        let (run, source, owner) = started_in_a_retained_actor(&mut registry, directory.path());
+        let actor = Uuid::new_v4();
+        let sync_level = |registry: &Registry| -> i64 {
+            registry
+                .db
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap()
+        };
+
+        // 1. Attention outcome without provider_ended only moves the cursor -> NORMAL.
+        let attention = NativeActorEvent::Attention(crate::notifications::Evidence {
+            key: "turn:1".into(),
+            kind: crate::notifications::Kind::Waiting,
+        });
+        let before = super::super::normal_sync_overrides();
+        assert_eq!(
+            registry
+                .commit_native_actor_event_with_provider_end(
+                    actor, &owner, &source, 1, &attention, 100, false, None,
+                )
+                .unwrap(),
+            (false, false)
+        );
+        assert_eq!(super::super::normal_sync_overrides(), before + 1);
+        assert_eq!(sync_level(&registry), 2);
+
+        // 2. Unread outcome without provider_ended only moves the cursor -> NORMAL.
+        let before = super::super::normal_sync_overrides();
+        assert_eq!(
+            registry
+                .commit_native_actor_event_with_provider_end(
+                    actor,
+                    &owner,
+                    &source,
+                    2,
+                    &NativeActorEvent::Unread,
+                    101,
+                    false,
+                    None,
+                )
+                .unwrap(),
+            (false, false)
+        );
+        assert_eq!(super::super::normal_sync_overrides(), before + 1);
+        assert_eq!(sync_level(&registry), 2);
+
+        // 3. Execution outcome stays FULL.
+        let finished = NativeActorEvent::Execution {
+            run: run.id,
+            update: Update::Finished {
+                state: State::Succeeded,
+                result: ResultSummary::default(),
+            },
+        };
+        let before = super::super::normal_sync_overrides();
+        assert_eq!(
+            registry
+                .commit_native_actor_event_with_provider_end(
+                    actor, &owner, &source, 3, &finished, 102, false, None,
+                )
+                .unwrap(),
+            (true, false)
+        );
+        assert_eq!(super::super::normal_sync_overrides(), before);
+        assert_eq!(sync_level(&registry), 2);
+
+        // 4. Attention outcome WITH provider_ended=true stays FULL.
+        let before = super::super::normal_sync_overrides();
+        assert_eq!(
+            registry
+                .commit_native_actor_event_with_provider_end(
+                    actor, &owner, &source, 4, &attention, 103, true, None,
+                )
+                .unwrap(),
+            (false, false)
+        );
+        assert_eq!(super::super::normal_sync_overrides(), before);
+        assert_eq!(sync_level(&registry), 2);
+
+        // Cursor advances persist cleanly across reopen.
+        drop(registry);
+        let reopened = Registry::at(&path).unwrap();
+        assert_eq!(
+            reopened.native_actor_cursor_for_test(actor).unwrap(),
+            Some(4)
         );
     }
 }

@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     control::{ControlClient, ControlError},
-    terminal_ipc::{OLDEST_PROTOCOL, PROTOCOL_VERSION},
+    terminal_ipc::{PROTOCOL_VERSION, speaks_protocol},
     update::{UpdateError, UpdateJob, UpdatePhase},
 };
 
@@ -1391,9 +1391,7 @@ fn newer<Build>(remote: &Remote, daemon: &Daemon<Build>) -> Option<u16> {
 /// Whether this computer can use the daemon that the device's own `cagents`
 /// would start.
 fn speaks_with(remote: &Remote) -> bool {
-    remote
-        .protocol
-        .is_some_and(|protocol| (OLDEST_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol))
+    remote.protocol.is_some_and(speaks_protocol)
 }
 
 /// The release a device already usable from this computer runs, when it is

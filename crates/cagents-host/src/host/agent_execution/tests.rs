@@ -17325,6 +17325,31 @@ fn retained_send_recovery_end_to_end_covers_kill_before_write_late_copy_legacy_a
         }
     };
 
+    // While the helper still decides about it, the start asks once, leaves the
+    // run as it is and goes on: nobody is served meanwhile.
+    {
+        let mut script = helper.script.lock().unwrap();
+        script.pending_names = vec![once1.clone()];
+        script.calls.clear();
+    }
+    let retained = crate::host::chat::retained_actor::retained_runs(&new_host);
+    {
+        let mut script = helper.script.lock().unwrap();
+        assert_eq!(script.calls_of("taken_or_pending"), 1);
+        script.pending_names.clear();
+    }
+    {
+        let mut store = new_store.lock().unwrap();
+        store
+            .interrupt_unproven_agent_runs_except(now(), &retained)
+            .unwrap();
+        let run = store.agent_run(before_write.run.id).unwrap();
+        assert_eq!(run.state, State::Accepted);
+        assert!(!store.agent_run_is_queued(run.id).unwrap());
+        assert_eq!(store.pending_retained_sends(&new_proof).unwrap().len(), 1);
+    }
+
+    // Once the helper turned it down, it goes back in the queue.
     let retained = crate::host::chat::retained_actor::retained_runs(&new_host);
     new_store
         .lock()

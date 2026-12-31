@@ -1199,9 +1199,9 @@ impl State {
 }
 
 impl Action {
-    /// What to say of the marks this answer refused, for a shell whose pane
-    /// closed before the answer came.
-    pub fn refused_marks(&self) -> Option<String> {
+    /// What to say of the marks, or the change to an issue, that this answer
+    /// refused, for a shell whose pane closed before the answer came.
+    pub fn refused(&self) -> Option<String> {
         let (number, said) = match self {
             Self::ViewedApplied {
                 number, results, ..
@@ -1218,6 +1218,12 @@ impl Action {
                 total,
                 ..
             } if shortfall.refused > 0 => (number, shortfall.summary(*total)),
+            Self::Issues(action) => return action.refused(),
+            Self::Activity(action) => {
+                return action
+                    .refused()
+                    .map(|(number, said)| refused_in(number, &said));
+            }
             _ => return None,
         };
         Some(refused_in(*number, &said))
@@ -1225,7 +1231,7 @@ impl Action {
 }
 
 /// `said` of pull request `number`, where that isn't the one on show.
-fn refused_in(number: u64, said: &str) -> String {
+pub(super) fn refused_in(number: u64, said: &str) -> String {
     format!("Pull request #{number}: {said}")
 }
 

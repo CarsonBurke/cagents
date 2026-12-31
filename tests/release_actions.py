@@ -481,6 +481,8 @@ class ReleaseWorkflow(unittest.TestCase):
         taken = step(admit, "Take the metadata of the complete bundle")
         self.assertIn("run-id: ${{ steps.complete.outputs.run_id }}", taken)
         self.assertIn("artifact-ids: ${{ steps.complete.outputs.metadata_artifact_id }}", taken)
+        # The summary on main counts, so correcting it needs no new build of the commit.
+        self.assertIn("--summaries-at refs/remotes/origin/main", step(admit, "Refresh the release notes in the metadata"))
         self.assertLess(admit.index("scripts/release-metadata renote"), admit.index("- name: Keep the metadata for signing"))
         self.assertIn("metadata: ${{ steps.metadata.outputs.artifact-id }}", admit)
         self.assertIn("artifact-ids: ${{ needs.admit.outputs.metadata }}", sign)

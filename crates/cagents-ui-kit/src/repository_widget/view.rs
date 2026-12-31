@@ -604,7 +604,8 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
     // reader clicked is not the file their keystrokes land in, and the file
     // list will report the save against the other name.
     let linked = runtime.linked_source();
-    let titled = !runtime.standalone || linked.is_some();
+    let named = runtime.is_named();
+    let titled = named || linked.is_some();
     let file_name = |path: &Path| {
         path.file_name()
             .unwrap_or(path.as_os_str())
@@ -625,12 +626,12 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
             "Refreshing diff",
         ))
     } else {
-        (!runtime.standalone).then(|| crate::file_icon::icon(&selected.path).into())
+        named.then(|| crate::file_icon::icon(&selected.path).into())
     };
     let mut label: Vec<Element<'a, RepositoryAction>> = Vec::new();
     let caption = linked
         .map(|source| {
-            if runtime.standalone {
+            if !named {
                 format!(
                     "{} \u{2192} {}",
                     file_name(&selected.path),
@@ -641,7 +642,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
             }
         })
         .map(|caption| one_line(crate::ui_controls::FadeText::caption(caption)));
-    if runtime.standalone {
+    if !named {
         label.extend(caption.map(Element::from));
     } else {
         let path = one_line(crate::ui_controls::fade_text(
@@ -789,7 +790,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
             icon_button(
                 Icon::Save,
                 if runtime.note {
-                    "Save as…"
+                    "Save as"
                 } else if runtime.is_saving() {
                     "Saving file…"
                 } else {
@@ -2445,9 +2446,8 @@ pub(super) fn completion_row(
         label.into(),
         detail.into(),
     ]))
-    .class(crate::ui_controls::control_style(
+    .class(crate::sidebar::navigation_row_style(
         index == runtime.language.selected,
-        None,
     ))
     .width(Length::Fill)
     .on_press(RepositoryAction::Language {
@@ -2545,7 +2545,7 @@ fn refactor_popup(card: CardId, popup: &RefactorPopup) -> Element<'_, Repository
                                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                                 .width(Length::Fill),
                         )
-                        .class(crate::ui_controls::control_style(index == *selected, None))
+                        .class(crate::sidebar::navigation_row_style(index == *selected))
                         .width(Length::Fill)
                         .on_press(refactor_action(
                             card,

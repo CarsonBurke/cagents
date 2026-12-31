@@ -541,7 +541,7 @@ fn saved(name: &str) -> Result<cagents::device::Device, AppError> {
             AppError::new(
                 "device",
                 format!(
-                    "No saved device is named {name}. Add it with Connect to a device… in the app, or to {}.",
+                    "No saved device is named {name}. Add it with “Connect to a device” in the app, or to {}.",
                     cagents::device::configuration_path()
                         .map(|path| path.display().to_string())
                         .unwrap_or_else(|_| "devices.json".into())
@@ -649,7 +649,7 @@ fn format_device_list(
         })
         .collect();
     let human = if devices.is_empty() {
-        "No saved devices. Add one with Connect to a device… in the app.".to_owned()
+        "No saved devices. Add one with “Connect to a device” in the app.".to_owned()
     } else {
         let mut lines = vec![format!(
             "{:<16}  {:<24}  {:<12}  {}",

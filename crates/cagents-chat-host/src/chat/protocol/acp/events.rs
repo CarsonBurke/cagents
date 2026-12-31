@@ -830,9 +830,7 @@ impl Acp {
                 // What a subagent sets, or a turn that began by itself, counts
                 // as well. What a reopened conversation repeats of an earlier
                 // process ended with that.
-                if self.stage == Stage::Ready
-                    && self.replay.is_none()
-                    && self.profile.provider == crate::agent::Provider::Antigravity
+                if self.stage == Stage::Ready && self.replay.is_none() && self.profile.tracks_timers
                 {
                     self.timers.observe(update, std::time::Instant::now());
                 }

@@ -123,6 +123,9 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     permission_sandboxes: &[],
     approves_through_questions: false,
     acp: Some(super::Acp {
+        acp_program: None,
+        // Contributor mode stays off for cagents' ACP sessions.
+        acp_args: &["acp", "--contributor-mode", "off"],
         mode_option: "--approval-mode",
         effort_option: "--reasoning-effort",
         // Its terminal's approval modes, which its sessions call "Ask before
@@ -135,6 +138,14 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         ],
         default_mode: "on-request",
     }),
+    chat_title: "Muse chat",
+    family_label: "Muse",
+    search_aliases: &["muse", "meta"],
+    login_args: Some(&["login"]),
+    device_login_args: None,
+    home_variable: None,
+    preserved_env_prefixes: &["MUSE"],
+    ambient_root_env_vars: &["HOME", "XDG_DATA_HOME"],
     #[cfg(feature = "host")]
     forwards_to_native_child: false,
 };

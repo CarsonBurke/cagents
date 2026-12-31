@@ -165,10 +165,21 @@ declaration. From the repository root, have Gradle propose checksums on the
 build host and bring the file back for review.
 
 ```sh
+ssh fw16 'rm -rf ~/.cache/cagents-gradle-empty'
 scripts/gradle-remote --fetch gradle/verification-metadata.xml -- \
-  --write-verification-metadata sha256 help
+  -g "$HOME/.cache/cagents-gradle-empty" \
+  "-Porg.gradle.java.installations.paths=$(ssh fw16 'ls -d ~/.gradle/jdks/*-21-*/' | head -1)" \
+  --write-verification-metadata sha256 \
+  :shared:jvmTest :androidApp:testDebugUnitTest :androidApp:assemblePreview
+ssh fw16 'rm -rf ~/.cache/cagents-gradle-empty'
 git diff -- mobile/gradle/verification-metadata.xml
 ```
+
+This builds the app from an empty Gradle home, in about ten minutes. With the usual
+one, Gradle can leave out a POM it read on an earlier build; the list then passes on
+the build host and fails on GitHub, which downloads everything. A `--dry-run` would
+be quicker but writes its list to another file. Run one at a time, since runs share
+that folder.
 
 [Gradle records what it resolves](https://docs.gradle.org/current/userguide/securing_dependencies.html)
 and keeps earlier entries. Check each new artifact against the publisher's
@@ -177,7 +188,7 @@ for an existing version before trusting it. Remove entries for versions no
 longer used. When upgrading the Android Gradle plugin, check the AAPT2 POM,
 Linux, macOS and Windows JARs and their published SHA-256 files in
 [Google's Maven repository](https://maven.google.com/web/index.html#com.android.tools.build:aapt2).
-Gradle's `help` task misses these, and a Linux build uses only the Linux one.
+A Linux build uses only the Linux one, so Gradle doesn't list the others.
 
 Run the tests and build each variant with verification on.
 
@@ -187,7 +198,7 @@ scripts/gradle-remote -- :shared:jvmTest :androidApp:testDebugUnitTest \
 ```
 
 If a task resolves an additional artifact, verify its source, repeat the
-first command with that task in place of `help`, and review the diff again.
+first command with that task added, and review the diff again.
 Commit the reviewed file with the dependency change. The
 [release packager](releasing.md#build-and-attach-the-apks) uses the file
 from the commit being packaged.
@@ -1640,16 +1651,57 @@ within 15 minutes takes its place in line again, whatever the command. So a
 caller with a time limit of its own can run the command again without going to
 the back. The build host also takes a waiting build out of the line when
 nothing has come from its caller for three minutes, as after a power cut.
-The gate of a native evidence build runs on the build host itself, and so
-leaves the line only once the connection to it closes. A build that already has
-its slot ends with its caller. If that is because the connection was lost, its
-place in line is kept in the same way, for 15 minutes from when the build host
-last heard from the caller or noticed the loss. The slot itself is free for
-another build only once the lost command has ended there. A build that finishes,
-fails or is cancelled keeps no place. One whose client is killed with SIGKILL
+The gate of a native evidence build runs on the build host itself, and so leaves
+the line only once the connection to it closes. A build that already has its
+slot ends with its caller. If that is because the connection was lost, its place
+in line is kept in the same way, for 15 minutes from when the build host last
+heard from the caller or noticed the loss. The next build inside the same
+`exec --hold` takes it at once. The slot itself is free for another build only
+once the lost command has ended there.
+
+A build that fails before any test ran, because something doesn't compile,
+leaves its place for 15 minutes too, and says so. The checkout's next build
+takes it, whether or not it is the same command, so repair it and build again
+rather than start over at the end of the line. A place is kept after two such
+failures and given up at the third, so a checkout that never compiles can't hold
+the front. A build next in line keeps its turn: the one that comes back goes
+right after it. A warning alone counts only for the checks that run two commands
+in one turn, such as `check:cli`, `check:host` and `check:ui` without arguments.
+After a single command the build host is done before the lane counts the
+warnings. A failing documentation test, a build that ran out of memory or a
+script that fails after its builds passed keeps no place.
+
+A build that finishes, fails later or is cancelled keeps no place. One whose client is killed with SIGKILL
 does: the build host can't tell that from a lost connection. The host may not
 notice a loss while nothing passes through the connection. The checkout's next
 build then takes the place once the host has heard nothing for three minutes.
+
+A build with `CAGENTS_BUILD_IDLE=queued` can wait: each build without it that
+comes up to two hours later still gets a slot first, and so does a merge train's
+(below) up to three hours later, and a quick one up to four. One that comes
+later than that does not, so a build that can wait always gets its turn. Set it
+for what nobody is waiting for. The mark counts only while waiting for a slot. A
+build that has one takes the host's memory shares in turn like any other, and
+only its separate test phase runs at a lower priority. `CAGENTS_BUILD_IDLE=1`,
+for a build in the background of every other, gives way in line in the same way.
+To move a waiting build up, stop it and run it again without the setting: it
+goes by when it first got in line.
+
+A quick build goes ahead of longer ones that came up to two hours before it, and
+of those that can wait that came up to four hours before it. It passes none that
+has waited longer, so those always get their turn. `check:cli`, `check:host` and
+`check:ui` without arguments are quick: on December 30 they held a slot for six
+minutes at the median. So is any other kind of command whose latest runs held
+theirs for less than five minutes, by the median of those among the last 400
+leases, once there are five: mostly a single `clippy` or `build`, and the CLI
+lane's tests.
+
+While it waits, a build says how many are ahead of it, and again every five
+minutes if that has changed, with why any that came after it went first:
+
+```text
+cargo-gate: still waiting for a build slot on fw16 after 20 minutes, behind 12 other builds; went ahead of this one: 2 quick, which usually take a few minutes, 1 back in the place it had
+```
 
 A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
 gets in line an hour before it came, because one run tests several finished
@@ -1745,7 +1797,9 @@ field still records only own-slot wait in seconds. A missing `queue_ms`
 value in older records means the duration is unknown. Requests cancelled
 before a grant are outside this population. `returned` in `leases.log` marks a
 build that took over the place in line of its checkout's earlier one; its
-`queue_ms` counts only its own wait. `train` marks a merge train's.
+`queue_ms` counts only its own wait. `train` marks a merge train's, `quick` a
+quick one, and `yields` one that let later builds go first. The `kind` of the
+checks of a whole lane is `hold:checks`.
 
 For an offloaded `build`, `check`, `clippy` or `test` lease, and for a
 `cargo-gate exec --hold` or `test-lib` hold, `holds.log` can also carry
@@ -3106,7 +3160,8 @@ Additive features leave `PROTOCOL_VERSION`, the numeric snapshots,
 `proven_at` and the update-source lists alone.
 
 Between two releases the newer side speaks the older one's number. A daemon
-serves every client from `OLDEST_PROTOCOL` on in the client's. A daemon that
+serves every client from `OLDEST_PROTOCOL` on in the client's, except for
+withdrawn numbers (see `speaks_protocol`). A daemon that
 refuses a newer greeting says its own number and reads another greeting on the
 same connection, and a client that still speaks that number greets once more in
 it (`Greeting` in `src/terminal/ipc/client_session.rs`) and goes on in it, so
@@ -3119,6 +3174,13 @@ in `src/terminal/ipc/wire_contract.rs`), and a variant added to a nested enum is
 sent to it as one it knows. `every_protocol_in_the_range_is_read_in_both_directions`
 checks this. A named operation's payload is the same in every protocol. Raise
 `OLDEST_PROTOCOL` along with `PROTOCOL_VERSION` only while no release speaks it.
+
+For example, protocol 334 added `UntraceableChatOwner` to distinguish a chat
+that requires a new boot. Protocol 332 clients still receive
+`UnprovenChatOwner`, including inside a reply that returns a queued draft.
+A window talking to a 332 daemon keeps the earlier guidance without guessing
+from the diagnostic. Both sides skip 333, whose incompatible removal plan
+was withdrawn before release. Its historical snapshot stays reserved.
 
 A change to the baseline takes a fresh `PROTOCOL_VERSION`. Run
 `scripts/check-protocol-contract --record`, record the numeric wire format,
@@ -4562,6 +4624,10 @@ removes them too, so copy what you need first.
 - The root must be new, outside a checkout, below `/var/tmp`, `/tmp` or `/dev/shm`, and
   at most 40 bytes long. `init` writes its path to `.rehearse-update` in it, and
   `cleanup` removes nothing without that.
+- `init --runtime-in-memory` puts the private user's `XDG_RUNTIME_DIR` in
+  `/dev/shm/ROOT_NAME-rt` instead of the root, as a real user's is in memory. Each start
+  syncs files there, which can wait long for a busy disk. `scripts/prove-update --install`
+  uses it. `cleanup` removes that directory too.
 - `init` refuses a root with a `.git` in its ancestry, as recovery storage does. A
   sandbox that masks `.git` in its writable roots (Codex's does) leaves an empty
   `/tmp/.git` or `/var/tmp/.git` behind. When the refusal names one, use a `/dev/shm`
@@ -4638,10 +4704,10 @@ Claude chat's whole transcript with what it was sent. Run it on fw16 from a plai
 # Between directories that hold a matched cagents and cagentsd:
 scripts/prove-update --version old=DIR --version new=DIR --route old,new,old --way update
 
-# A release that updates itself from a feed (see scripts/release feed), and goes back:
-scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
+# Update from a feed (see scripts/release feed) and go back with Codex at work on both legs:
+scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back --providers codex
 
-# The same, with a restart of everything in the end, as a release is rehearsed:
+# Rehearse a release by updating through the app, then restarting everything:
 scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app --restart --providers codex
 ```
 
@@ -4663,6 +4729,10 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
 - `--chats 80 --terminals 30 --providers codex,agy,muse,omp --other-chats 2` is a
   large workload, and `--past 1200` puts that many closed agents with their runs
   into the store.
+- Each provider named in `--providers` needs at least one turn in progress at every
+  switch. Increase `--hold` if its turns end too soon. For a round trip with Codex
+  use 0.2.23 or newer on both sides. Earlier versions cannot take over a running
+  Codex chat on the way back.
 - `--rounds N` walks the route again, for many switches in a row.
 - `--flushes` counts what the service flushes to disk during a switch with `--way
   update` (not `msync`), and how often it looks through all processes, with `strace`.
@@ -4670,8 +4740,23 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   `strace` slows the switch, so no time limit applies, and a traced service takes
   every caller for a sandboxed one.
 - `--steps` keeps how the old service let go and what each part of the new one's start
-  took, by their own account. With `--install`, for releases from 0.2.20 on, it starts
-  the installed service again, as only one that is started here writes `service.log`.
+  took, by their own account. `change_ms` says when, after the old one let go, its
+  process had ended (`ended`), the new one was given its place (`placed`) and wrote its
+  first line (`first_line`), whichever version the old one is. `disk_faults` leaves out
+  waits for pages already being read ahead, so 0 doesn't say that nothing waited.
+  With `--install`, for releases from 0.2.20 on, it starts the installed service
+  again, as only one that is started here writes `service.log`. For switches that check command waits, `--steps` also records `commands_ms` on
+  each leg. Each pair is when the command began and ended, in milliseconds from
+  the press on Update. Negative times precede the press. The three lists are
+  terminal input (`type`), prompts (`send`) and agent listings (`look`). A command
+  exceeding the wait limit keeps these timings even without `--steps`.
+- `--cold` drops the next version's `cagentsd` from memory right before the press, so
+  that its start reads the file from the disk, as long after the download. Whether it
+  has to otherwise depends on what else the computer has read since. It can't go back
+  to a version, whose helpers still use its file.
+  Nothing else is dropped. `cold` on the leg counts the file's pages in memory before
+  and after, and how they came back from the press on (`back`). The run fails if more
+  than one in a hundred stays, as they do while a process uses the file. It needs Linux.
 - With `--install` on Linux, both versions take `scripts/prove_update_github.py` for
   github.com. A published service from 0.2.20 on asks GitHub itself, whatever
   `CAGENTS_UPDATE_FEED` says, and the version it updates to asks once more whether it is
@@ -4679,7 +4764,10 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   over HTTPS as people do, and nothing here reaches the network. The report's
   `github_bytes` says how much they fetched, which a rehearsal of a release requires.
 - `--button` clicks Update in the window. Otherwise `cagents update` asks for the same.
-- `--report REPORT.json` also keeps the pictures of a run with failures, in `REPORT.shots/`.
+- `--report REPORT.json` also keeps what the services said, in `REPORT.service.log`, and the
+  pictures of a run with failures, in `REPORT.shots/`. Its `runtime_filesystem` says where the
+  private user's `XDG_RUNTIME_DIR` was. Don't compare the start times of a run in memory
+  (`tmpfs`) with those of one on a disk, or with a report from before it said so.
 - `--app` goes through what people do with the app once the update is over, in
   `scripts/prove_update_app.py`: it makes, runs and pauses a bot, sends a message
   behind two prompts, which has to go into the running turn before them, deletes a worktree
@@ -4701,6 +4789,11 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   shows it, so under those it isn't opened. A second bot waits for permission to run
   a command during the update. Its run must end or let the user approve that same
   command once. The bot must stay enabled with its settings intact through restart.
+  With releases from 0.2.20 on, another Claude chat starts two background agents
+  alongside those turns. Its run has to continue unless the window said before
+  confirmation that the update would stop that chat's turn. No background agent
+  should still appear to be working once the chats finish. Earlier versions have
+  no read-only command for counting running background agents.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 
@@ -4724,7 +4817,9 @@ its private user (`others_cpu_s`). A busy computer takes up to three times as lo
 same switch. The limits stay the same, but a failure that took too long says `too_busy` if
 it met its limit without the time others can have cost it: `cpu_stalled` times their share
 of the CPU time, for as much of the wait as was measured, until the new version
-served (`measured_ms`). A version that keeps the CPUs busy itself isn't excused. `--quiet SECONDS`
+served (`measured_ms`). The new version's own work raises `cpu_stalled` too, so part of a wait
+it caused itself can be excused while others work as well. Nothing is excused that is more
+than 200 ms over its limit. `--quiet SECONDS`
 waits at most that long before a switch for a moment with a `cpu_stalled` below 0.2. `--keep` keeps the
 private user's files, with what the service said in `service.log` (`--way update` or
 `--steps`, up to a strike after which a client started it).
@@ -4740,8 +4835,13 @@ scripts/prove-network --install RELEASE_DIR --feed FEED [SCENARIO ...]
 scripts/prove-network --install RELEASE_DIR --published VERSION [SCENARIO ...]
 ```
 
-The second line updates one published release to the one GitHub offers everybody, with
-its real signatures. Every computer then downloads what changed, some 100 MB.
+With `--feed` each computer has a private HTTPS proxy that answers requests to GitHub
+from the feed, as in `scripts/prove-update`. Each computer must fetch the new release's
+file list through its proxy, even with a rehearsal build, so the installed release
+must be 0.2.20 or later; older ones don't use the proxy. The report's `github_bytes`
+lists how much each computer fetched that way.
+With `--published` every computer contacts GitHub and downloads what changed in
+the release offered to everybody, some 100 MB.
 
 ## Troubleshooting
 

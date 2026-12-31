@@ -263,12 +263,12 @@ pub fn report(
                 .is_some_and(|at| ran_ms < at - SLOT_MS)
     };
     for ((provider, _), ran_ms) in &ran {
-        let reason = match provider {
-            Provider::Antigravity | Provider::Muse => MissingReason::NotKept,
+        let reason = match *provider {
+            provider if provider.is_acp() => MissingReason::NotKept,
             Provider::Claude | Provider::Codex | Provider::Omp if looked(*ran_ms) => {
                 MissingReason::NoRecord
             }
-            Provider::Claude | Provider::Codex | Provider::Omp => continue,
+            _ => continue,
         };
         *missing.entry((*provider, reason)).or_default() += 1;
     }

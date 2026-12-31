@@ -730,6 +730,7 @@ fn semantic_metadata_wakes_after_confirmation_without_hidden_body_ticks() {
     let target = watched.clone();
     let (sent, received) = crossbeam_channel::unbounded();
     let handle = LocalHandle::start_with_scope(
+        None,
         spec,
         adapter,
         initial,

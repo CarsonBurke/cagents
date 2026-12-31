@@ -2261,13 +2261,10 @@ fn provider_error_notice(text: String) -> Event {
 }
 
 /// What failed `turn`, where the conversation shows it: after the message it
-/// was answering and the work it had done.
+/// was answering and the work it had done. Its history names the same item, so
+/// reading that again adds no second one.
 fn turn_failure(turn: &str, text: String) -> Event {
-    let mut notice = provider_error_notice(text);
-    if let Event::Item(item) = &mut notice {
-        item.id = format!("codex-error:{turn}");
-    }
-    notice
+    Event::Item(failed_marker(turn, text))
 }
 
 impl Codex {

@@ -213,7 +213,11 @@ impl ReviewAnswer {
             | Self::ReviewRequestPage(_)
             | Self::ReviewRequestHistoryPage(_)
             | Self::MatchedRemote(_)
-            | Self::Picture(_)) => answer,
+            | Self::Picture(_)
+            | Self::Activity(_)
+            | Self::FailedLog(_)
+            | Self::IssuePage(_)
+            | Self::Issue(_)) => answer,
         }
     }
 }

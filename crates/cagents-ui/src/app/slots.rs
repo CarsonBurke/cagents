@@ -1446,7 +1446,7 @@ impl Cagents {
                         .width(Length::Fill),
                 )
                 .name(accessible_name)
-                .class(sidebar::highlighted_row_style(false))
+                .class(sidebar::sidebar_button_style(false))
                 .padding([0.0, space::S])
                 .height(Length::Fixed(40.0))
                 .width(Length::Fill)

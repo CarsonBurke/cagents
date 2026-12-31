@@ -1569,7 +1569,7 @@ impl Runtime {
             return Some(if held { control.soft() } else { control }.into());
         }
         let control = if held {
-            crate::ui_controls::button::soft(label)
+            crate::ui_controls::button::secondary(label)
         } else {
             crate::ui_controls::button::quiet(label)
         }
@@ -2995,15 +2995,10 @@ impl Runtime {
         if self.changes.open {
             content.push(self.changes_view(content_width));
         }
-        // A plan is consulted rather than read, so it is pinned above the
-        // transcript that scrolls under it. Inside the transcript it went out
-        // of reach with the first thing the agent did after publishing it,
-        // which is precisely when a reader starts asking what is left.
         // A failure is part of the conversation's record, so it is the last
         // entry in the transcript rather than a line pinned above the
         // composer: it scrolls away with what it was about instead of
         // staying on screen until the next command happens to clear it.
-        content.extend(self.plan_view(pane_height));
         if let Some(error) = self.preparation.error() {
             content.push(
                 widget::row::with_children(vec![

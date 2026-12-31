@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Checks, CommandTrigger, CommandTriggerKey, CommandTriggers, Held, TriggerCommand, TriggerId,
-    TriggerOutput,
+    Checks, CommandTrigger, CommandTriggerKey, CommandTriggers, Discarded, Held, TriggerCommand,
+    TriggerId, TriggerOutput, TriggerTime,
 };
 
 pub(super) const NAME: &str = "automation-triggers.json";
@@ -32,9 +32,9 @@ pub(super) struct TriggerFile {
 }
 
 impl TriggerFile {
-    pub(super) fn open(path: PathBuf, now: Instant, now_ms: u64) -> (Self, CommandTriggers) {
+    pub(super) fn open(path: PathBuf, now: TriggerTime, now_ms: u64) -> (Self, CommandTriggers) {
         let read = read_or_set_aside(&path, now, now_ms);
-        let unread = read.is_err().then(|| now + KEEP_TRYING);
+        let unread = read.is_err().then(|| now.awake + KEEP_TRYING);
         let triggers = read.unwrap_or_else(|error| {
             tracing::warn!(%error, "cannot read when bots' trigger commands last ran");
             CommandTriggers::new()
@@ -70,11 +70,21 @@ struct SavedTrigger {
     note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     held: Option<SavedOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discarded: Option<SavedDiscard>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedDiscard {
+    from: TriggerCommand,
+    digest: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct SavedOutput {
     request: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    found: Option<Uuid>,
     text: String,
     digest: String,
     from: TriggerCommand,
@@ -85,7 +95,11 @@ fn millis(time: Duration) -> u64 {
     u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 
-pub(super) fn encode(triggers: &CommandTriggers, now: Instant, now_ms: u64) -> io::Result<Vec<u8>> {
+pub(super) fn encode(
+    triggers: &CommandTriggers,
+    now: TriggerTime,
+    now_ms: u64,
+) -> io::Result<Vec<u8>> {
     let triggers = triggers
         .iter()
         .map(|(&(bot, execution_revision, id), trigger)| SavedTrigger {
@@ -95,12 +109,17 @@ pub(super) fn encode(triggers: &CommandTriggers, now: Instant, now_ms: u64) -> i
             wait_ms: if trigger.checking {
                 0
             } else {
-                millis(trigger.due.saturating_duration_since(now))
+                millis(trigger.due.since(now))
             },
             checks: trigger.checks.clone(),
             note: trigger.note.clone(),
+            discarded: trigger.discarded.as_ref().map(|discarded| SavedDiscard {
+                from: discarded.from.clone(),
+                digest: discarded.digest.to_hex().to_string(),
+            }),
             held: trigger.held.as_ref().map(|held| SavedOutput {
                 request: held.request,
+                found: (held.found != held.request).then_some(held.found),
                 text: held.output.text.clone(),
                 digest: held.output.digest.to_hex().to_string(),
                 from: held.from.clone(),
@@ -120,7 +139,7 @@ pub(super) fn encode(triggers: &CommandTriggers, now: Instant, now_ms: u64) -> i
 /// it was, when it can't be read now.
 pub(super) fn read_or_set_aside(
     path: &Path,
-    now: Instant,
+    now: TriggerTime,
     now_ms: u64,
 ) -> io::Result<CommandTriggers> {
     let (triggers, whole) = read(path, now, now_ms)?;
@@ -138,12 +157,15 @@ pub(super) fn set_aside(path: &Path, now_ms: u64) -> PathBuf {
 /// Adds what was `read` late to `triggers`, where that isn't known better by
 /// now.
 pub(super) fn join(triggers: &mut CommandTriggers, read: CommandTriggers) {
-    for (key, late) in read {
+    for (key, mut late) in read {
         let Some(there) = triggers.get_mut(&key) else {
             triggers.insert(key, late);
             continue;
         };
-        if late.held.is_none() {
+        if let Some(discarded) = late.discarded.take() {
+            there.carry_discard(discarded);
+        }
+        if late.held.as_ref().is_none_or(|held| there.gave_up(held)) {
             continue;
         }
         if there.held.is_none() && !there.checking {
@@ -158,7 +180,11 @@ pub(super) fn join(triggers: &mut CommandTriggers, read: CommandTriggers) {
 }
 
 /// The triggers of `path` that make sense, and whether that is all of them.
-pub(super) fn read(path: &Path, now: Instant, now_ms: u64) -> io::Result<(CommandTriggers, bool)> {
+pub(super) fn read(
+    path: &Path,
+    now: TriggerTime,
+    now_ms: u64,
+) -> io::Result<(CommandTriggers, bool)> {
     let file = match crate::secure_file::open_existing_private_file(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok((CommandTriggers::new(), true));
@@ -198,21 +224,31 @@ pub(super) fn read(path: &Path, now: Instant, now_ms: u64) -> io::Result<(Comman
 
 fn read_trigger(
     saved: serde_json::Value,
-    now: Instant,
+    now: TriggerTime,
     passed: u64,
 ) -> io::Result<(CommandTriggerKey, CommandTrigger)> {
     let saved: SavedTrigger = serde_json::from_value(saved)?;
     let wait = Duration::from_millis(saved.wait_ms.saturating_sub(passed));
-    let mut trigger = CommandTrigger::new(now.checked_add(wait).unwrap_or(now));
+    let mut trigger = CommandTrigger::new(now.after(wait));
     trigger.checks = saved.checks;
     trigger.note = saved.note;
+    let digest = |hex: String| {
+        blake3::Hash::from_hex(hex)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    };
+    if let Some(discarded) = saved.discarded {
+        trigger.discarded = Some(Discarded {
+            from: discarded.from,
+            digest: digest(discarded.digest)?,
+        });
+    }
     if let Some(held) = saved.held {
-        let digest = blake3::Hash::from_hex(held.digest)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let digest = digest(held.digest)?;
         trigger.held = Some(Held {
             // The same request as before, so that a run which took it up just
             // before the daemon ended isn't started twice.
             request: held.request,
+            found: held.found.unwrap_or(held.request),
             ..Held::new(
                 TriggerOutput {
                     text: held.text,

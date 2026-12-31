@@ -162,7 +162,7 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         | Pending::ResumeFolder(_) => "Updating bot…",
         Pending::History { .. } => "Loading run history…",
         Pending::Lifecycle { .. } => "Loading lifecycle…",
-        Pending::ViewRun | Pending::RefreshRun { background: false } => "Loading run…",
+        Pending::ViewRun(_) | Pending::RefreshRun { background: false } => "Loading run…",
         Pending::OpenRun => "Opening agent…",
         // Of the background reads only the automation's own draws progress,
         // when its controls wait for it; the others name themselves should

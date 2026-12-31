@@ -481,7 +481,100 @@ fn run_activation_supersedes_startup_reads_and_ignores_their_late_replies() {
         sequence: old,
         result: std::sync::Arc::new(Ok(Response::Listed(Vec::new()))),
     });
-    assert!(matches!(state.pending, Some((current, Pending::ViewRun)) if current == sequence));
+    assert!(matches!(state.pending, Some((current, Pending::ViewRun(_))) if current == sequence));
+}
+
+/// Fails the read in flight for `why`.
+fn fail_read(state: &mut State, why: &str) {
+    let (sequence, _) = state.pending.expect("something is read");
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err(why.into())),
+    });
+}
+
+#[test]
+fn a_run_that_could_not_be_read_is_tried_again_by_its_own_button() {
+    use crate::ui_controls::accessibility_probe::press_control;
+
+    let names = |state: &State| {
+        let mut names = buttons(state, 900.0);
+        names.retain(|(name, _)| name == "Try again" || name == "Retry");
+        names
+    };
+    let once = [("Try again".to_owned(), true)];
+    let noticed = crate::model::RunId::new();
+    let listed = history_firing(100, crate::automations::FiringState::Succeeded);
+    for opens in [Action::InspectRun(noticed), Action::Run(listed.id)] {
+        // The history loads, or fails for the same reason or another.
+        for history in [
+            Ok(vec![listed.clone()]),
+            Err("offline"),
+            Err("history is locked"),
+        ] {
+            let mut state = State::default();
+            state.update(opens.clone());
+            assert!(names(&state).is_empty());
+            fail_read(&mut state, "offline");
+            assert_eq!(names(&state), once);
+
+            state.update(Action::Tick);
+            assert!(matches!(
+                state.pending,
+                Some((_, Pending::RefreshHistory { scope: None }))
+            ));
+            assert_eq!(names(&state), once);
+            match history {
+                Ok(firings) => {
+                    let (sequence, _) = state.pending.unwrap();
+                    state.update(Action::Received {
+                        sequence,
+                        result: std::sync::Arc::new(Ok(Response::History(
+                            crate::automations::HistoryPage {
+                                firings,
+                                next: None,
+                            },
+                        ))),
+                    });
+                    assert_eq!(state.history.len(), 1);
+                }
+                Err(why) => fail_read(&mut state, why),
+            }
+            assert_eq!(names(&state), once);
+
+            let pressed = press_control(|| state.view(), "Try again");
+            let [again] = &pressed[..] else {
+                panic!("one press, one action");
+            };
+            let Some(Effect::Request { request, .. }) = state.update(again.clone()) else {
+                panic!("the run is read again");
+            };
+            match (&opens, request) {
+                (Action::InspectRun(run), Request::ShowRun { run: asked }) => {
+                    assert_eq!(*run, asked);
+                }
+                (Action::Run(id), Request::ShowFiring { id: asked }) => assert_eq!(*id, asked),
+                _ => panic!("the same run is read"),
+            }
+            assert_eq!(state.error, None);
+            assert!(names(&state).is_empty());
+        }
+    }
+
+    // One that is no longer kept can't be read however often it is tried.
+    let mut state = State::default();
+    state.update(Action::InspectRun(noticed));
+    fail_read(&mut state, crate::automations::RUN_DETAILS_EXPIRED);
+    assert!(state.error.is_some());
+    assert!(names(&state).is_empty());
+
+    // What fails next is not the run, and doesn't offer it.
+    let mut state = State::default();
+    state.update(Action::InspectRun(noticed));
+    fail_read(&mut state, "offline");
+    state.update(Action::AllHistory);
+    fail_read(&mut state, "offline");
+    assert_eq!(names(&state), [("Retry".to_owned(), true)]);
 }
 
 #[test]
@@ -4117,7 +4210,7 @@ fn the_model_is_a_select_before_its_list_is_known() {
     let (mut state, existing) = editing(Some("luna"), Some("high"));
     state.set_models(Models::default());
     let (offered, chosen, typed) = model_row(&state);
-    assert_eq!(offered, ["Default", "luna", "Another model…"]);
+    assert_eq!(offered, ["Default", "luna", "Another model"]);
     assert_eq!((chosen.as_str(), typed), ("luna", false));
     let effort = Outline::of(&state, 900.0, 2400.0);
     assert!(effort.says("Reasoning effort"));
@@ -4129,7 +4222,7 @@ fn the_model_is_a_select_before_its_list_is_known() {
     let (offered, chosen, typed) = model_row(&state);
     assert_eq!(
         offered,
-        ["Default", "LUNA", "SOL", "PLAIN", "Another model…"]
+        ["Default", "LUNA", "SOL", "PLAIN", "Another model"]
     );
     assert_eq!((chosen.as_str(), typed), ("LUNA", false));
     let draft = state.draft.as_ref().unwrap();
@@ -4138,13 +4231,13 @@ fn the_model_is_a_select_before_its_list_is_known() {
 
     state.update(Action::Model(ModelChoice::Custom));
     let (_, chosen, typed) = model_row(&state);
-    assert_eq!((chosen.as_str(), typed), ("Another model…", true));
+    assert_eq!((chosen.as_str(), typed), ("Another model", true));
 
     // One on the default has only that and a typed one until then.
     let (mut state, _) = editing(None, None);
     state.set_models(Models::default());
     let (offered, chosen, typed) = model_row(&state);
-    assert_eq!(offered, ["Default", "Another model…"]);
+    assert_eq!(offered, ["Default", "Another model"]);
     assert_eq!((chosen.as_str(), typed), ("Default", false));
 }
 
@@ -8443,7 +8536,7 @@ fn a_finished_run_says_what_came_of_it() {
     detail.run.as_mut().unwrap().result.text =
         "# Triage\n\nLabelled **4** issues, see [the board](https://example.com/board).".into();
     state.sequence = 7;
-    state.pending = Some((7, Pending::ViewRun));
+    state.pending = Some((7, Pending::ViewRun(AskedRun::Listed(detail.firing.id))));
     state.update(Action::Received {
         sequence: 7,
         result: std::sync::Arc::new(Ok(Response::Detail(Box::new(detail)))),
@@ -10730,7 +10823,7 @@ fn an_automations_menu_holds_what_is_done_now_and_then() {
             .iter()
             .any(|(button, _)| button == name)
     };
-    assert!(named(&state, "More actions") && !named(&state, "Remove…"));
+    assert!(named(&state, "More actions") && !named(&state, "Remove"));
     assert!(matches!(
         state.update(Action::Menu(true)),
         Some(Effect::EnterMenu(_))

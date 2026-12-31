@@ -28,7 +28,8 @@ that checkout's scripts/cargo-gate in place of this one's, as
 native-evidence-remote does to build a checkout here as its own runner would.
 
 --then runs a second Cargo command, given as one shell-quoted word, by the same
-rule once the first has passed. Both wait once, for one build slot. Test targets
+rule once the first has passed. Both wait once, for one build slot, ahead of longer
+builds if both only check. Test targets
 turn on their dev-dependencies' features for everything in their build, so a
 lane that checks them ends with its libraries and executables alone, as they ship.
 
@@ -221,7 +222,8 @@ def main(arguments):
     own = str(HERE / "cargo-gate")
     if then and not gate:
         # Again, but within the slot, where naming the gate runs both at once.
-        os.execv(own, [own, "exec", "--hold", str(HERE / PROGRAM), "--gate", own, *given])
+        checks = ["--checks"] if {arguments[0], then[0]} <= {"check", "clippy"} else []
+        os.execv(own, [own, "exec", "--hold", *checks, str(HERE / PROGRAM), "--gate", own, *given])
     gate = gate or own
     status = lane(gate, arguments, allow_warnings, in_order)
     if status == 0 and then:

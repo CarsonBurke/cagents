@@ -704,7 +704,7 @@ ignored-file check cannot finish, the notice says so instead of reporting
 nothing. Each merged worktree is noticed once per app launch.
 
 The notice never deletes anything. To remove a worktree, choose **Delete
-worktree…** from its row's right-click menu in Candidates and confirm; the branch is
+worktree** from its row's right-click menu in Candidates and confirm; the branch is
 retained. To have finished ones deleted without being asked, turn on
 [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves).
 The option is saved as

@@ -9,7 +9,9 @@ from collections import Counter
 from contextlib import closing
 import fcntl
 import http.client
+import io
 import json
+import mmap
 import os
 from pathlib import Path
 import random
@@ -114,6 +116,9 @@ class GitHub(unittest.TestCase):
             self.assertRegex(headers["Content-Range"], rf"^bytes {wanted[0]}-[0-9]/10$")
         self.assertEqual(self.ask(f"{releases}/download/v0.2.4/pieces", Range="bytes=10-12")[0], 416)
         self.assertEqual(self.github.bytes, 18)
+        self.assertTrue(self.github.served("v0.2.4", "pieces"))
+        self.assertFalse(self.github.served("v0.2.3", "pieces"))
+        self.assertFalse(self.github.served("v0.2.4", "release-metadata-2.json"))
 
     def test_nothing_else_is_there(self):
         releases = "/CarsonBurke/cagents/releases"
@@ -211,6 +216,28 @@ class Commands(unittest.TestCase):
             failures, _ = self.traffic(None, 0.0)
         self.assertEqual([kind for kind, *_ in failures], ["nothing_asked"] * 3)
 
+    def test_slow_commands_keep_the_intervals_of_their_neighbors(self):
+        traffic = proof.Traffic(None, 1)
+        traffic.fail = lambda *_a, **_kw: None
+        traffic.done = [(kind, 7, 7.02, 0, "private reply") for kind in traffic.KINDS]
+        normal = {}
+        traffic.check_waits(10, 300, normal, (10, 10.2))
+        self.assertNotIn("commands_ms", normal)
+        steps = {"steps": {}}
+        traffic.check_waits(10, 300, steps, (10, 10.2))
+        self.assertEqual(steps["commands_ms"]["send"], [[-3000, -2980]])
+
+        # The list began later. Both calls ended together, after measurement stopped.
+        traffic.done += [("type", 10.1, 10.2, 0, ""), ("look", 10.3, 10.6, 0, "private"),
+                         ("send", 9.9, 10.6, 0, "private")]
+        leg = {}
+        traffic.check_waits(10, 300, leg, (10, 10.2))
+        self.assertEqual(leg["commands_ms"], {
+            "type": [[-3000, -2980], [100, 200]],
+            "look": [[-3000, -2980], [300, 600]],
+            "send": [[-3000, -2980], [-100, 600]],
+        })
+
     def test_a_command_may_not_wait_much_longer_than_before_the_switch(self):
         traffic, leg = proof.Traffic(None, 1), {
             "measured_ms": 1000, "cpu_stalled": 0.5, "cpu_s": 10.0, "others_cpu_s": 8.0}
@@ -226,7 +253,7 @@ class Commands(unittest.TestCase):
             self.assertEqual([kind for kind, *_ in failures], expected)
         self.assertEqual(failures[0][1], "one look took 20100 ms, and 150 ms before the switch; "
                                          "it began -100 ms from the press")
-        self.assertEqual(failures[0][2], {"too_busy": False})
+        self.assertEqual(failures[0][2], {"waited_ms": 20100, "too_busy": False})
         # The limit is 600 ms, and others can have cost 400 of the measured second.
         for since, excused in (([(9.9, 10.65)], True), ([(9.9, 11.0)], False),
                                ([(10.95, 11.65)], False), ([(9.3, 10.1)], False),  # after it, and mostly before
@@ -235,7 +262,7 @@ class Commands(unittest.TestCase):
                                           (*before, *(("look", *times) for times in since))]
             with patch.object(proof.Traffic, "KINDS", ("look",)):
                 traffic.check_waits(10.0, 300, leg, measured)
-            self.assertEqual(failures[0][2], {"too_busy": excused})
+            self.assertEqual(failures[0][2]["too_busy"], excused)
         failures = []
         traffic.done = [("look", 9.9, 30.0, 0, "")]
         with patch.object(proof.Traffic, "KINDS", ("look",)):
@@ -597,6 +624,27 @@ class Others(unittest.TestCase):
         self.assertEqual(run.failures, [("turn_cut", "omp-1: o"), ("next_prompt_refused", "omp-1: no")])
         self.assertEqual(others.runs, {"after-codex-1-1": "run of after-codex-1-1"})
 
+    def test_each_provider_needs_a_turn_in_hand_on_each_leg(self):
+        run = FakeProof()
+        run.others = proof.OtherChats(run, ["codex", "omp"], 2)
+        run.to_work = 5
+        for leg in (1, 2):
+            run.held = {"chat-1": f"claude-{leg}"}
+            run.others.held = {name: f"{leg}-{name}" for name in run.others.chats}
+            for token in (*run.held.values(), *run.others.held.values()):
+                run.note(1.0, token, "prompt_start")
+            run.note(2.0, f"{leg}-codex-1", "prompt_done")
+            if leg == 2:
+                run.note(2.0, "2-codex-2", "prompt_done")
+            report = {"leg": leg}
+            proof.Proof.service_ended(run, report, time.monotonic())
+            self.assertEqual(report["turns_in_hand"], 4 if leg == 1 else 3)
+            if leg == 1:
+                self.assertEqual(run.failures, [])
+        failure, = run.failures
+        self.assertEqual(failure[0], "nothing_at_work")
+        self.assertIn("codex", failure[1])
+
     def test_a_turn_that_ended_before_the_switch_proves_nothing_about_it(self):
         run = FakeProof()
         others = proof.OtherChats(run, ["muse"], 1)
@@ -717,15 +765,27 @@ class Steps(unittest.TestCase):
     def test_the_last_start_that_is_over_names_its_parts(self):
         said = "".join(
             f'2026-12-25T13:21:3{at}Z  INFO cagents_host::host: cagents daemon is ready instance="production" '
-            f'answering_ms=14 ready_ms={ready} parts_ms="process 0.2, Work board {took}"\n'
+            f'answering_ms=14 ready_ms={ready} helpers=9 slowest_helper_ms=41 parts_ms="process 0.2, Work board {took}"\n'
             for at, ready, took in ((1, 1985, 23.2), (2, 529, 1.3))
         )
         self.assertEqual(proof.start_steps(said + "2026 INFO cagents_host::host: starting cagentsd\n"),
-                         {"answering_ms": 14, "ready_ms": 529, "parts_ms": {"process": 0.2, "Work board": 1.3}})
+                         {"answering_ms": 14, "ready_ms": 529, "helpers": 9, "slowest_helper_ms": 41,
+                          "parts_ms": {"process": 0.2, "Work board": 1.3}})
         parting = ("2026-12-25T13:24:13Z  INFO cagents_host::host::parting: let go for the daemon that takes this one's "
                    "place closed_ms=3 took_ms=21 sessions=111 windows=1 without=[] remembered=true\n")
         self.assertEqual(proof.start_steps(parting + said)["let_go"],
                          {"closed_ms": 3, "took_ms": 21, "sessions": 111, "windows": 1})
+        self.assertNotIn("change_ms", proof.start_steps(parting + said))
+        change = (
+            '2026-12-25T13:24:14.700000Z  INFO cagentsd: starting cagentsd version="0.2.26"\n'
+            "2026-12-25T13:24:14.710000Z  INFO cagents_host::supervisor: how long ago each step of the change of daemons was "
+            "began_ms=2710 waiting_ms=2500 asked_ms=1800 ended_ms=60 placed_ms=50 disk_faults=7\n"
+            '2026-12-25T13:24:15.200000Z  INFO cagents_host::host: cagents daemon is ready ready_ms=480 parts_ms="lease 2.1"\n'
+        )
+        self.assertEqual(proof.start_steps(said + parting + change)["change_ms"],
+                         {"began": -1000, "waiting": -790, "asked": -90, "ended": 1650, "placed": 1660,
+                          "first_line": 1700, "ready": 2200, "disk_faults": 7})
+        self.assertNotIn("change_ms", proof.start_steps(said + parting + change.replace("2026-12-25T13:24:14.71", "?")))
         for half in ("", "starting cagentsd\n", "cagents daemon is ready ready_ms=5\n", said.rstrip()[:-3]):
             self.assertIsNone(proof.start_steps(half.splitlines(keepends=True)[-1] if half else half))
 
@@ -740,6 +800,37 @@ class Steps(unittest.TestCase):
                 self.assertIsNone(run.steps_since(len(before)))
             log.write_text(before + before.replace("1", "2"))
             self.assertEqual(run.steps_since(len(before)), {"ready_ms": 2, "parts_ms": {"a": 2.0}})
+
+
+@unittest.skipUnless(sys.platform == "linux", "asks Linux what it has in memory")
+class ColdPrograms(unittest.TestCase):
+    def cool(self, dropped=None):
+        """What a run notes of a program that was just written, and what it holds against it."""
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as version:
+            program = Path(version, "cagentsd")
+            program.write_bytes(os.urandom(4 << 20) + b"and a part of a page")
+            run, failures, leg = proof.Proof.__new__(proof.Proof), [], {"leg": 1}
+            run.record_failure = lambda kind, *_, **more: failures.append(kind)
+            with patch.object(proof.sys, "stderr", io.StringIO()) as said, \
+                    patch.object(proof.os, "posix_fadvise", dropped or os.posix_fadvise):
+                with proof.ColdProgram(program) as cold:
+                    run.cool(cold, leg, "next")
+                    program.read_bytes()
+                    comes_back = time.monotonic() + 10
+                    while time.monotonic() < comes_back and (not cold.seen or cold.seen[-1][1] < cold.pages):
+                        time.sleep(0.01)
+            return cold.summary(0.0), failures, said.getvalue()
+
+    def test_a_program_leaves_memory_before_the_press(self):
+        cold, failures, said = self.cool()
+        self.assertEqual((cold["before"], cold["pages"]), (cold["pages"], (4 << 20) // mmap.PAGESIZE + 1))
+        self.assertEqual((cold["left"], failures), (0, []))
+        self.assertEqual(cold["back"][-1][1], cold["pages"])
+        self.assertIn(f"0 of {cold['pages']} pages in memory at the press", said)
+
+    def test_a_program_that_stays_in_memory_fails_the_run(self):
+        cold, failures, _ = self.cool(dropped=lambda *_: None)
+        self.assertEqual((cold["left"], failures), (cold["pages"], ["program_still_in_memory"]))
 
 
 class Families(unittest.TestCase):
@@ -762,7 +853,7 @@ class Families(unittest.TestCase):
                 self.assertAlmostEqual(family.ended(service.pid), killed, delta=0.05)
             finally:
                 service.kill()
-            self.assertRegex(line, rf"^{service.pid} service of {version}, child of {os.getpid()}, .*, gone \d+$")
+            self.assertRegex(line, rf"^{service.pid} service of {version}, child of {os.getpid()}, .*, gone \d+, its last thread \d+$")
 
 
     def test_the_programs_own_helpers_are_no_services(self):
@@ -873,7 +964,8 @@ class Installers(unittest.TestCase):
         run, failures = object.__new__(proof.InstalledProof), []
         run.route, run.version, run.legs, run.next_ready_ms = ["0.2.19", "0.2.20"], "0.2.19", [], {}
         run.asks, run.watch_windows, run.through_its_updater = lambda: [], lambda leg: None, lambda *_: "changed"
-        run.options = SimpleNamespace(strikes=None, unasked=False, installer=15.0, flushes=False, steps=False)
+        run.options = SimpleNamespace(strikes=None, unasked=False, installer=15.0, flushes=False, steps=False,
+                                      cold=False)
         run.record_failure = lambda kind, area, detail, kill_index: failures.append((kind, detail))
         self.assertEqual(run.replace_service(1, 10, 11), "changed")
         self.assertEqual([kind for kind, *_ in failures], ["option_without_effect"])
@@ -894,11 +986,11 @@ class Installers(unittest.TestCase):
 class Switching(unittest.TestCase):
     """What the old service says while nobody serves yet, and what the run makes of it."""
 
-    def run_on(self, said, asks_itself=True, installer=None, rc=None):
+    def run_on(self, said, asks_itself=True, installer=None, rc=None, leg=1):
         """A switch in which another service serves once the old one has said all of `said`."""
         run = proof.Proof.__new__(proof.Proof)
         run.asks_itself, run.patience = asks_itself, 5.0
-        run.legs = [{"leg": 1, "presses": 1}]
+        run.legs = [{"leg": leg, "presses": 1}]
         run.press = lambda target: (time.monotonic(), 1)
         run.gave_up = lambda: rc is not None and not said
         said = list(said)
@@ -913,6 +1005,21 @@ class Switching(unittest.TestCase):
     def test_a_command_that_has_not_asked_yet_is_waited_for(self):
         (served, _), leg = self.run_on([(False, None), (False, None), (True, None), None], asks_itself=False)
         self.assertEqual((served, "put_off" in leg), (7.0, False))
+
+    def test_the_service_naming_why_it_refused_is_an_update_failure(self):
+        failures = []
+        run = SimpleNamespace(setup=lambda: None, give_up=lambda: None,
+                              run_kills=lambda: self.run_on([(True, None), (False, "background work")], asks_itself=False),
+                              record_failure=lambda *args: failures.append(args))
+        proof.carry_out(run)
+        self.assertEqual(failures, [("update_failed", "switch", "the old service goes on: background work")])
+
+    def test_a_first_press_can_fail_before_the_first_poll(self):
+        with self.assertRaisesRegex(proof.UpdateRefused, "background work"):
+            self.run_on([(False, "background work")], asks_itself=False)
+        # A previous refusal is still visible when the next command hasn't asked yet.
+        (served, _), _ = self.run_on([(False, "previous failure"), (True, None)], asks_itself=False, leg=2)
+        self.assertEqual(served, 7.0)
 
     def test_a_service_asks_again_by_itself_for_what_a_command_wants(self):
         _, leg = self.run_on([(True, None), (False, None), (True, None)], asks_itself=False)
@@ -1168,6 +1275,110 @@ class Installed(unittest.TestCase):
         self.assertIsInstance(windows.error, OSError)
 
 
+class BackgroundTurn(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.store = Path(folder.name) / "workspace.sqlite3"
+        with closing(sqlite3.connect(self.store)) as db, db:
+            db.execute("CREATE TABLE agent_runs(id, agent, state)")
+            db.execute("INSERT INTO agent_runs VALUES ('original','a','running'),('newer','a','running')")
+        self.events = [{"event": "prompt_start", "token": "held", "at": 1}]
+        self.count = 2
+        self.errors = []
+
+        def cli(*command):
+            if command[:2] == ("agent", "spawn"):
+                self.assertIn("agents=yes", command[-1])
+                return 0, {"data": {"agent": {"id": "a"}, "run": {"id": "original"}}}, "", ""
+            self.assertEqual(command, ("daemon", "restart", "--check"))
+            return 0, {"data": {"background_subagents": self.count}}, "", ""
+
+        run = SimpleNamespace(workspace_db_path=self.store, cli=cli, whole_ledger=lambda: self.events,
+                              project=folder.name, launches_besides=0, next_token=lambda _: "held",
+                              record_failure=lambda kind, area, detail: self.errors.append((kind, area)))
+        self.turn = proof.BackgroundTurn(run)
+        self.turn.run, self.turn.agent = "original", "a"
+        self.leg = {"ended_at": 3}
+
+    def state(self, state):
+        with closing(sqlite3.connect(self.store)) as db, db:
+            db.execute("UPDATE agent_runs SET state = ? WHERE id='original'", (state,))
+
+    def test_an_unavailable_count_is_neither_no_agents_nor_a_stuck_agent(self):
+        for expected in (2, 0):
+            self.count = None
+            with patch.object(proof.time, "sleep", side_effect=lambda _: setattr(self, "count", expected)):
+                self.assertEqual(self.turn.count(), expected)
+        self.count = None
+        with patch.object(proof, "comes_true", side_effect=lambda check, _: check()):
+            with self.assertRaisesRegex(RuntimeError, "couldn't count"):
+                self.turn.count()
+        for malformed in (False, -1, "0"):
+            self.count = malformed
+            with self.assertRaisesRegex(RuntimeError, "couldn't count"):
+                self.turn.count()
+
+    def test_carries_the_original_run_and_does_not_leave_work_running(self):
+        self.turn.start(2, 1)
+        self.turn.carried(self.leg, ())
+        self.count = 0
+        self.state("succeeded")
+        self.events.append({"event": "prompt_done", "token": "held", "at": 4})
+        self.turn.proof.conversation = lambda _: [said("user", self.turn.prompt), said("tool", "step-1-held"),
+                                                   said("tool", "step-2-held"), said("assistant", "Completed held")]
+        self.turn.settled()
+        self.assertEqual(self.errors, [])
+        self.assertEqual(self.leg["background_agents"], {"before": 2, "remaining": 0, "run_after": "running",
+                                                        "stop_announced": False, "final": "succeeded"})
+
+    def test_when_a_chat_is_already_waiting_and_the_other_idle_both_keep_their_work(self):
+        run = object.__new__(proof.Proof)
+        run.options, run.installer_hold = SimpleNamespace(hold=12), 0
+        run.chats, run.pending_approvals, run.idle = {"one": {}, "two": {}}, {"one": {}}, {"two"}
+        run.others = SimpleNamespace(chats={}, hold=lambda *_: None)
+        run.send_all = lambda kind, prompts, kill: self.assertFalse(prompts) or {}
+        run.whole_ledger = lambda: self.events + [{"event": "prompt_start", "token": "ordinary"}]
+        run.background_turn = self.turn
+        run.hold_turns(1)
+        self.assertEqual(run.to_work, 1)
+        self.assertEqual([row["token"] for row in run._read_ledger()], ["ordinary"])
+        self.assertEqual((run.pending_approvals, run.idle), ({"one": {}}, {"two"}))
+
+    def test_a_different_active_run_and_another_chats_warning_do_not_cover_the_loss(self):
+        self.state("interrupted")
+        self.turn.carried(self.leg, ["check-build-2: its current turn stops"])
+        self.assertEqual(self.errors, [("background_turn_lost", "chats")])
+        self.errors.clear()
+        self.turn.carried(self.leg, ["check-build: its current turn does not stop"])
+        self.assertEqual(self.errors, [("background_turn_lost", "chats")])
+        self.errors.clear()
+        for warning in ("its current turn is interrupted", "its current turn will be interrupted",
+                        "its current turn and its 2 background tasks stop",
+                        "its current turn and its 2 background tasks (“Map” and “Check”) stop",
+                        "Updating now stops this agent’s current turn"):
+            with self.subTest(warning=warning):
+                self.turn.carried(self.leg, [f"check-build: {warning}; after the update it carries on."])
+                self.assertFalse(self.errors)
+        self.turn.settled()
+        self.assertEqual(self.errors, [("background_agents_stuck", "chats")])
+
+    def test_ending_before_the_handoff_is_a_missed_case_afterwards_is_allowed(self):
+        self.state("succeeded")
+        self.events.append({"event": "prompt_done", "token": "held", "at": 4})
+        self.turn.carried(self.leg, ())
+        self.assertFalse(self.errors)
+        self.events[-1]["at"] = 2
+        self.turn.carried(self.leg, ())
+        self.assertEqual(self.errors, [("background_turn_missed", "harness")])
+
+    def test_absent_or_unknown_before_the_update_is_not_a_success(self):
+        with patch.object(proof, "comes_true", lambda met, seconds: met()):
+            for self.count in (0, 1, None):
+                with self.subTest(count=self.count), self.assertRaises(RuntimeError):
+                    self.turn.start(2, 1)
+
+
 class WaitingBot(unittest.TestCase):
     """The headless run that asks permission before the first switch."""
 
@@ -1247,6 +1458,7 @@ class WaitingBot(unittest.TestCase):
 
     def test_it_waits_at_the_first_switch_after_preparation_and_never_starts_a_second_run(self):
         run = self.bot.proof
+        run.route = ["0.2.23", "0.2.24"]
         with patch.object(proof.Proof, "hold_turns"), patch.object(proof, "WaitingBot") as waiting:
             run.hold_turns(1)
             waiting.assert_not_called()
@@ -1554,6 +1766,7 @@ class Busy(unittest.TestCase):
                 (329.2, 0.45, 0.8, True), (310.8, 0.42, 0.8, True), (386.0, 0.45, 0.8, True), (478.0, 0.46, 0.85, True),
                 (30000.0, 0.21, 1.0, False), (30000.0, 0.95, 0.9, False),
                 (900.0, 0.95, 0.1, False),  # the new version itself keeps the CPUs busy
+                (500.0, 0.9, 0.9, True), (501.0, 0.9, 0.9, False), (2500.0, 0.95, 0.95, False),  # it may, beside others
                 (465.0, 0.06, 1.0, False), (None, 0.9, 1.0, False)):
             with self.subTest(waited=waited, stalled=stalled, others=others):
                 self.assertEqual(proof.only_too_busy(leg(stalled, others), waited, 300), excused)
@@ -1566,7 +1779,10 @@ class Busy(unittest.TestCase):
     def test_a_switch_says_whether_others_can_have_made_it_too_slow(self):
         for stalled, others, excused in ((0.5, 9.0, True), (0.5, 1.0, False), (0.05, 9.0, False)):
             run, failures, checked = object.__new__(proof.Proof), [], []
-            run.options = SimpleNamespace(unasked=False, strikes=None, flushes=False, installer=None, steps=False)
+            run.options = SimpleNamespace(unasked=False, strikes=None, flushes=False, installer=None, steps=False,
+                                          cold=True)
+            run.versions = {"next": Path("/nowhere")}
+            run.cool = lambda program, leg, target: order.append(f"cool {target}")
             run.root, run.socket_path, run.before_switch = Path("/nowhere"), None, None
             order = []
             run.aim = lambda target: order.append(f"aim at {target}")
@@ -1589,7 +1805,7 @@ class Busy(unittest.TestCase):
                     patch.object(proof.torture, "close_process_pin", lambda _: None), \
                     self.assertRaises(InterruptedError):
                 run.update(leg, "next", 5, None)
-            self.assertEqual(order, ["aim at next", "measure", "measure", "press"])
+            self.assertEqual(order, ["aim at next", "cool next", "measure", "measure", "press"])
             self.assertEqual(failures, [("client_waited_too_long", excused)])
             self.assertEqual(checked, [(100.0, 300, leg, (99.9, 100.3))])
             self.assertEqual((leg["measured_ms"], leg["others_cpu_s"]), (400, others))
@@ -1686,6 +1902,26 @@ class AppPass(unittest.TestCase):
             answer = self.answers["_".join(command[:2])]
             data = answer(*command) if callable(answer) else answer
             return (1, None, "", data) if isinstance(data, str) else (0, {"ok": True, "data": data}, "", "")
+
+    def test_three_turns_may_take_longer_than_one_but_not_forever(self):
+        def turns(seconds):
+            clock = SimpleNamespace(now=0.0)
+            def later(pause):
+                clock.now += pause
+            def listed(*_):
+                if clock.now >= seconds and not service.ledger:
+                    service.ledger += [{"event": event, "token": token} for token in "abc"
+                                       for event in ("prompt_start", "prompt_done")]
+                return {"agents": [{"name": "turns", "state": "succeeded" if service.ledger else "running"}]}
+            service = self.Service(agent_list=listed)
+            service._read_ledger = lambda: listed() and service.ledger
+            run = proof.app.App(service, kill=None)
+            with patch.object(proof.app, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=later)):
+                run.finished("turns", *"abc")
+
+        turns(80)
+        with self.assertRaisesRegex(Exception, "turns is running and ran"):
+            turns(95)
 
     def stop(self, obeys, withdraws):
         """A chat of one turn that is stopped, by a service that obeys or not and withdraws what waits or not."""
@@ -1958,6 +2194,16 @@ class AppPass(unittest.TestCase):
         self.assertEqual(service.failures, [
             ("app_bot", "app", "`automation create` failed: no such command"),
             ("app_worktree", "app", "`work rm` wasn't refused: "), ("app_stop", "app", "KeyError('missing')")])
+
+    def test_what_the_services_said_is_kept_beside_the_report(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            root, report = Path(folder, "root"), Path(folder, "from-0.2.22.json")
+            root.mkdir()
+            proof.keep_log(root, report)  # one that ended before a service began
+            self.assertEqual(list(Path(folder).glob("*.log")), [])
+            (root / "service.log").write_text("ready")
+            proof.keep_log(root, report)
+            self.assertEqual(Path(folder, "from-0.2.22.service.log").read_text(), "ready")
 
     def test_the_button_is_clicked_once_it_is_offered_and_missed_when_it_is_not(self):
         for texts, clicks, failed in (([{}, {"t4": "Update to 0.2.23"}], [("click", "--stale-ok", "t4")], []),
@@ -2480,6 +2726,10 @@ class FreshEyesTrials(unittest.TestCase):
                 (["--install", "/tmp/a", "--feed", "/tmp/b", "--back-in-trial", "--double-press"], "--back-in-trial"),
                 (["--install", "/tmp/a", "--feed", "/tmp/b", "--broken-current", "--windows"], "--broken-current"),
                 (["--install", "/tmp/a", "--feed", "/tmp/b", "--broken-current", "--steps"], "--broken-current"),
+                (["--install", "/tmp/a", "--feed", "/tmp/b", "--broken-current", "--cold"], "--cold"),
+                (["--version", "a=/tmp", "--route", "a,a", "--way", "kill", "--cold"], "--cold"),
+                (["--version", "a=/tmp", "--route", "a,b,a", "--way", "update", "--cold"], "one way only"),
+                (["--install", "/tmp/a", "--feed", "/tmp/b", "--back", "--cold"], "one way only"),
             ):
                 buf = io.StringIO()
                 with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit) as cm:

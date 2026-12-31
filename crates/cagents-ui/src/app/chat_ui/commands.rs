@@ -3095,8 +3095,9 @@ mod tests {
                 }];
                 assert!(runtime.restore_confirmed_queue(
                     &Snapshot::default(),
-                    &queue,
+                    &[QueueForDraft::unnamed(&queue)],
                     RecoveredDelivery::for_provider_exit(crate::agent::Provider::Omp),
+                    &mut Default::default(),
                 ));
                 assert_eq!(runtime.composer.text(), expected);
                 assert!(runtime.attachments.is_empty());

@@ -643,6 +643,9 @@ pub struct Group {
 /// The rows the filter lets through, in the order they are listed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listing {
+    /// Whether the project picker says “All projects”. The project of a
+    /// match still matters when a search leaves only one group.
+    pub names_projects: bool,
     /// Those someone touched lately, by project.
     pub groups: Vec<Group>,
     /// The rest, which a line for each kind at the end folds away.
@@ -733,7 +736,13 @@ impl Listing {
                 rows: group.iter().map(|(index, _)| *index).collect(),
             })
             .collect();
+        let names_projects = filter.project.is_none()
+            && rows.split_first().is_some_and(|(first, rest)| {
+                rest.iter()
+                    .any(|row| row.card.project != first.card.project)
+            });
         Self {
+            names_projects,
             groups,
             old,
             finished,
@@ -762,17 +771,6 @@ impl Listing {
         }
     }
 
-    /// Whether what is listed is of several projects, so that a row apart
-    /// from its project's others says which it is of.
-    pub fn several_projects(&self, rows: &[Row]) -> bool {
-        let mut projects = self
-            .recent()
-            .chain(self.old.iter().chain(&self.finished).copied())
-            .map(|row| &rows[row].card.project);
-        let first = projects.next();
-        self.groups.len() > 1 || projects.any(|project| Some(project) != first)
-    }
-
     /// The rows not folded away, in order.
     pub fn recent(&self) -> impl Iterator<Item = usize> + '_ {
         self.groups.iter().flat_map(|group| &group.rows).copied()
@@ -789,13 +787,12 @@ pub enum Line {
     Fold(Fold),
 }
 
-/// The list's lines from top to bottom. A project is named only among
-/// others, and what is folded away follows its line where that `unfolds`.
+/// The list's lines from top to bottom. What is folded away follows its
+/// line where that `unfolds`.
 pub fn lines(listing: &Listing, unfolds: impl Fn(Fold) -> bool) -> Vec<Line> {
     let mut lines = Vec::new();
-    let named = listing.groups.len() > 1;
     for (index, group) in listing.groups.iter().enumerate() {
-        if named {
+        if listing.names_projects {
             lines.push(Line::Project(index));
         }
         lines.extend(group.rows.iter().copied().map(Line::Row));
@@ -1201,7 +1198,7 @@ mod tests {
         assert_eq!(
             lines(&listing, |_| false).first(),
             Some(&Line::Row(3)),
-            "a single project needs no name over its rows"
+            "the project picker already names atlas"
         );
     }
 
@@ -1223,8 +1220,8 @@ mod tests {
         assert_eq!(summary(Some(&item), Some("Filed.")), Some("Filed."));
     }
 
-    /// An old row stands apart from its project's others, so it says which
-    /// project it is of, but only when more than one is listed.
+    /// An old row stands apart from its project's others, so it still says
+    /// which project it is of when the search hides everything else.
     #[test]
     fn old_rows_count_among_the_projects_listed() {
         let mut old = branch("comet", "old", "Left alone", 24 * 30);
@@ -1234,10 +1231,13 @@ mod tests {
             vec![branch("atlas", "a", "First", 1), old],
         );
         let rows = rows(&board, &[], &[]);
-        let several =
-            |filter: &Filter| Listing::of(&rows, &board, filter, None).several_projects(&rows);
-        assert!(several(&Filter::default()));
-        assert!(!several(&Filter {
+        let named = |filter: &Filter| Listing::of(&rows, &board, filter, None).names_projects;
+        assert!(named(&Filter::default()));
+        assert!(named(&Filter {
+            query: "alone".into(),
+            ..Filter::default()
+        }));
+        assert!(!named(&Filter {
             project: Some("/comet/.git".into()),
             ..Filter::default()
         }));
