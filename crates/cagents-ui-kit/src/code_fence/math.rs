@@ -81,7 +81,7 @@ pub(super) fn readable(document: &str, options: Options) -> Cow<'_, str> {
     /// next, which leaves about half as many each time.
     const PASSES: usize = 16;
 
-    let mut text = markdown_source::rewrite_math(document);
+    let mut text = markdown_source::rewrite_math(document, options);
     for _ in 0..PASSES {
         if !text.contains('$') {
             break;
@@ -312,9 +312,18 @@ pub(super) fn lines_of(parts: &[Item], source: &str, start: u32) -> Vec<RangeInc
         };
         formulas.push(formula.and_then(|written| {
             let written = written.source();
-            let from = end + source[end..].find(&written)?;
-            end = from + written.len();
-            Some(from..end)
+            let mut from = end + source[end..].find(&written)?;
+            let mut to = from + written.len();
+            // TeX's own delimiters are handed over in dollar signs.
+            if written.starts_with('\\')
+                && source[end..from].ends_with("$$")
+                && source[to..].starts_with("$$")
+            {
+                from -= 2;
+                to += 2;
+            }
+            end = to;
+            Some(from..to)
         }));
     }
     let line = |byte: usize| start + source[..byte].matches('\n').count() as u32;
