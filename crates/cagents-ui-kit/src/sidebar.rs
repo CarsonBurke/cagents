@@ -4374,6 +4374,9 @@ impl NavigationListState {
                 .get(&ChatRow::Worktree(project, worktree))
                 .cloned(),
             last_active: self.row_last_active(ChatRow::Worktree(project, worktree)),
+            picked: self
+                .rows
+                .contains(SelectionRow::Worktree(project, worktree)),
         }
     }
 
@@ -4501,11 +4504,12 @@ impl NavigationListState {
         self.workspace_slots && matches!(row, SelectionRow::Channel(_) | SelectionRow::Card(_))
     }
 
-    /// What the row of `channel` offers now.
+    /// What the row of `channel` shows and offers now.
     fn channel_offers(&self, channel: ChannelId) -> ChannelOffers {
         ChannelOffers {
             new_slot: self.opens_in_new_slot(SelectionRow::Channel(channel)),
             closed_tabs: self.closed_tabs.contains(&channel),
+            picked: self.rows.contains(SelectionRow::Channel(channel)),
         }
     }
 

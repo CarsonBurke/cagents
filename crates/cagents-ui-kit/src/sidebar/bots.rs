@@ -503,7 +503,7 @@ pub(super) fn bot_row(
     let controls = vec![pin(bot, modal_open)];
     let row = match bot_end_room(bot) {
         Some(room) => with_controls_before_end(row, controls, grid, bot.selected, room),
-        None => with_end_controls(row, controls, grid, bot.selected, 0.0),
+        None => with_end_controls(row, controls, grid, bot.selected, false, 0.0),
     };
     with_bot_context_menu(row, bot, modal_open)
 }

@@ -71,20 +71,33 @@ impl StickyViewport {
     }
 }
 
-/// Whether the pointer is over a row, for what its actions are drawn on: they
-/// show for the keyboard too, over a row that isn't highlighted then.
-/// Refreshed before each draw of them.
+/// Where the pointer and the keyboard are on a row, for what its actions are
+/// drawn on, which has to look as the row does beside it. Refreshed before each
+/// draw of them.
 #[derive(Clone, Default)]
-pub(super) struct RowPointed(Rc<Cell<bool>>);
+pub(super) struct RowLook(Rc<Cell<(bool, bool)>>);
 
-impl RowPointed {
-    pub(super) fn pointer(&self) -> crate::design::Pointer {
-        if self.0.get() {
+impl RowLook {
+    /// The fill of a row in [`super::sidebar_button_style`] over `ground`, made
+    /// opaque.
+    pub(super) fn fill(&self, theme: &Theme, ground: Color, selected: bool) -> Color {
+        let (pointed, focused) = self.0.get();
+        if focused && !selected && !crate::interaction::pointer_pressed_last() {
+            let fill = crate::design::focus_fill(theme);
+            return crate::design::mix(ground, fill, fill.a);
+        }
+        let pointer = if pointed {
             crate::design::Pointer::Over
         } else {
             crate::design::Pointer::Away
-        }
+        };
+        super::opaque_row_fill(theme, ground, pointer, selected)
     }
+}
+
+/// What a row picked with Ctrl or Shift has under it.
+pub(super) fn picked_fill(theme: &Theme) -> Color {
+    Color::from(theme.current_container().on).scale_alpha(0.08)
 }
 
 #[cfg(test)]
@@ -188,7 +201,7 @@ enum Kind {
     /// over the row instead of beside it.
     Actions {
         reserve: f32,
-        pointed: RowPointed,
+        look: RowLook,
     },
     /// One control of a list whose rows keep the keyboard as others come and
     /// go.
@@ -342,10 +355,11 @@ struct State {
     /// Whether any control in the row has focus, such as its delete
     /// button, not only the row's own target.
     focus_within: bool,
-    /// Whether `focused`, `focus_within` and `selection_area` are
-    /// current: they are found again after each event that may move
-    /// focus and each operation that moves it or finds it moved, and lapse
-    /// when the row is rebuilt or laid out again.
+    /// Whether the row's own target has it, in a row with actions over it.
+    base_focused: bool,
+    /// Whether these and `selection_area` are current: they are found again
+    /// after each event that may move focus and each operation that moves it
+    /// or finds it moved, and lapse when the row is rebuilt or laid out again.
     focus_known: bool,
     /// Whether the last layout narrowed the base row for its actions.
     revealed: bool,
@@ -384,7 +398,7 @@ pub(super) struct RowInteraction<'a> {
 }
 
 #[derive(Default)]
-struct FocusWithin(bool, Option<Id>, Option<Rectangle>, bool);
+struct FocusWithin(bool, Option<Id>, Option<Rectangle>, bool, bool);
 
 impl Operation for FocusWithin {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
@@ -398,6 +412,7 @@ impl Operation for FocusWithin {
         state: &mut dyn operation::Focusable,
     ) {
         self.3 |= state.is_focused();
+        self.4 = state.is_focused();
         if self.1.as_ref().is_none_or(|target| Some(target) == id) {
             self.0 |= state.is_focused();
             self.2 = Some(bounds);
@@ -586,24 +601,21 @@ impl<'a> RowInteraction<'a> {
             children: vec![base, actions],
             kind: Kind::Actions {
                 reserve,
-                pointed: RowPointed::default(),
+                look: RowLook::default(),
             },
         })
     }
 
     /// [`Self::actions`] that cover the row's end with a ground of their own,
-    /// drawn for the pointer `pointed` tells of.
+    /// drawn as `look` says the row is.
     pub(super) fn actions_on_ground(
         base: Element<'a, SidebarAction>,
         actions: Element<'a, SidebarAction>,
-        pointed: RowPointed,
+        look: RowLook,
     ) -> Element<'a, SidebarAction> {
         Element::new(Self {
             children: vec![base, actions],
-            kind: Kind::Actions {
-                reserve: 0.0,
-                pointed,
-            },
+            kind: Kind::Actions { reserve: 0.0, look },
         })
     }
 
@@ -670,18 +682,26 @@ impl<'a> RowInteraction<'a> {
             Kind::Search { .. } => focus.1 = Some(super::search_focus_id()),
             _ => return,
         }
-        for ((child, tree), layout) in self
+        let mut base_focused = false;
+        for (index, ((child, tree), layout)) in self
             .children
             .iter_mut()
             .zip(&mut tree.children)
             .zip(layout.children())
+            .enumerate()
         {
             child
                 .as_widget_mut()
                 .operate(tree, layout, renderer, &mut focus);
+            if index == 0 {
+                // A button comes after what is in it, so the row's own is the
+                // last.
+                base_focused = focus.4;
+            }
         }
         let state = tree.state.downcast_mut::<State>();
         state.focused = focus.0;
+        state.base_focused = base_focused;
         state.selection_area = focus
             .2
             .map(|bounds| bounds - (layout.position() - Point::ORIGIN));
@@ -1676,11 +1696,12 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                             },
                             ..Default::default()
                         },
-                        cosmic::iced::Color::from(theme.current_container().on).scale_alpha(0.08),
+                        picked_fill(theme),
                     );
                 });
             }
         }
+        let row = layout.bounds();
         for (index, ((child, tree), layout)) in self
             .children
             .iter()
@@ -1692,8 +1713,11 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                 continue;
             }
             if index == 1 {
-                if let Kind::Actions { pointed, .. } = &self.kind {
-                    pointed.0.set(state.hovered);
+                if let Kind::Actions { look, .. } = &self.kind {
+                    // From `cursor`, as the row's own button does: while a row
+                    // is dragged, `hovered` stays as it was.
+                    let pointed = cursor.is_over(row);
+                    look.0.set((pointed, state.base_focused));
                 }
                 // A separate renderer layer paints the opaque action strip
                 // after base-row text instead of batching its quad below it.
