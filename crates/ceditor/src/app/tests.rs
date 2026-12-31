@@ -9122,15 +9122,8 @@ fn save_as_turns_a_note_into_its_file_where_the_note_was() {
         .and_then(|navigation| navigation.editor)
         .unwrap()
         .caret;
-    drop(
-        app.tab_mut(id)
-            .unwrap()
-            .runtime
-            .update(RepositoryAction::ApplyMarkdownMode {
-                card: id,
-                preview: true,
-            }),
-    );
+    // Reads the pasted note as Markdown now, as typing settling would.
+    drop(app.tab_mut(id).unwrap().runtime.preview_at(id, 0.0));
     let destination = directory.path().join("kept.md");
     let scratch = app.untitled_scratch_path(id).unwrap();
     drop(app.save_as(id));
