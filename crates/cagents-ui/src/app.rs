@@ -144,6 +144,36 @@ use repository_load::*;
 use routing::*;
 use streams::*;
 pub use succession::{window_of, window_presented};
+
+/// Window and platform events that must not be dropped while a takeover window
+/// is still preparing before `Cagents::init` runs, and that `Cagents` also
+/// observes once running.
+pub fn early_window_message(event: &iced::Event, event_window: window::Id) -> Option<Message> {
+    match event {
+        iced::Event::Window(window::Event::KeyboardLayoutChanged(layout)) => {
+            Some(Message::KeyboardLayoutChanged(event_window, layout.clone()))
+        }
+        iced::Event::Window(window::Event::Rescaled(scale_factor)) => Some(
+            Message::WindowScaleFactorChanged(event_window, *scale_factor),
+        ),
+        iced::Event::Window(window::Event::CloseRequested) => {
+            Some(Message::WindowCloseRequested(event_window))
+        }
+        iced::Event::Window(window::Event::Closed) => Some(Message::WindowClosed(event_window)),
+        iced::Event::Window(window::Event::Focused) => Some(Message::RefreshUi(
+            refresh_ui::Action::Focused(event_window, true),
+        )),
+        iced::Event::Window(window::Event::Unfocused) => Some(Message::RefreshUi(
+            refresh_ui::Action::Focused(event_window, false),
+        )),
+        iced::Event::Window(window::Event::Occluded(occluded)) => Some(Message::RefreshUi(
+            refresh_ui::Action::Occluded(event_window, *occluded),
+        )),
+        iced::Event::Window(event) => window_geometry_message(event, event_window),
+        iced::Event::PlatformSpecific(_) => window_edge_message(event, event_window),
+        _ => None,
+    }
+}
 use terminal_launch::*;
 pub(super) use terminal_launch::{Relaunch, fresh_terminal_session, terminal_relaunch_plan};
 pub use terminal_launch::{RestoredAgentAttachment, StartedTerminal, TerminalStartIntent};
@@ -2243,31 +2273,6 @@ impl Application for Cagents {
                     key_filter::admit(&event, captured)
                         .then_some(Message::KeyEvent { event, captured })
                 }
-                iced::Event::Window(window::Event::KeyboardLayoutChanged(layout)) => {
-                    Some(Message::KeyboardLayoutChanged(event_window, layout))
-                }
-                iced::Event::Window(window::Event::Rescaled(scale_factor)) => Some(
-                    Message::WindowScaleFactorChanged(event_window, scale_factor),
-                ),
-                iced::Event::Window(window::Event::CloseRequested) => {
-                    Some(Message::WindowCloseRequested(event_window))
-                }
-                iced::Event::Window(window::Event::Closed) => {
-                    Some(Message::WindowClosed(event_window))
-                }
-                iced::Event::Window(window::Event::Focused) => Some(Message::RefreshUi(
-                    refresh_ui::Action::Focused(event_window, true),
-                )),
-                iced::Event::Window(window::Event::Unfocused) => Some(Message::RefreshUi(
-                    refresh_ui::Action::Focused(event_window, false),
-                )),
-                iced::Event::Window(window::Event::Occluded(occluded)) => Some(Message::RefreshUi(
-                    refresh_ui::Action::Occluded(event_window, occluded),
-                )),
-                iced::Event::Window(event) => window_geometry_message(&event, event_window),
-                event @ iced::Event::PlatformSpecific(_) => {
-                    window_edge_message(&event, event_window)
-                }
                 // What shows the event first may take it, as a page in the
                 // browser does.
                 iced::Event::Mouse(iced::mouse::Event::ButtonPressed(button))
@@ -2283,7 +2288,7 @@ impl Application for Cagents {
                         _ => None,
                     }
                 }
-                _ => None,
+                event => early_window_message(&event, event_window),
             }),
         ];
         if self.refresh_ui.focused && self.left_in_front() {

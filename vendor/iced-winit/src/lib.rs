@@ -3410,7 +3410,13 @@ where
             }
             window::Action::Maximize(id, maximized) => {
                 if let Some(window) = window_manager.get_mut(id) {
-                    window.raw.set_maximized(maximized);
+                    if window.visibility.is_withheld()
+                        && platform_specific::is_x11()
+                    {
+                        window.maximize_when_shown = maximized;
+                    } else {
+                        window.raw.set_maximized(maximized);
+                    }
                 }
             }
             window::Action::GetMinimized(id, channel) => {
