@@ -131,6 +131,7 @@ fn a_corrupt_courier_candidate_does_not_block_its_batch() {
     let mut checked = Vec::new();
     let items = store
         .reader()
+        .unwrap()
         .receipt_candidates(&pending, &mut checked)
         .unwrap();
     assert_eq!(checked.into_iter().collect::<HashSet<_>>(), pending);
@@ -303,7 +304,7 @@ fn measure_disk_writes_per_streamed_turn() {
             .pragma_query_value(None, "synchronous", |row| row.get(0))
             .unwrap();
         assert_eq!(synchronous, 0);
-        store.settle();
+        store.settle().unwrap();
         let before = io_bytes();
         // Eight provider deltas per 50 ms presentation tick, 128 ticks.
         // A hidden window does not request intermediate presentations.
@@ -382,6 +383,7 @@ fn repeated_large_rewrites_bound_retained_wal_without_changing_transcript() {
         ("cache_size", -PAGE_CACHE_BYTES / 1024),
         ("wal_autocheckpoint", 256),
         ("journal_size_limit", WAL_LIMIT as i64),
+        ("temp_store", 2),
     ] {
         let actual: i64 = store
             .db
@@ -421,7 +423,7 @@ fn a_finished_turn_empties_the_wal_and_the_page_cache() {
         outcome: crate::notifications::Kind::Succeeded,
     };
     // A reader's snapshot keeps the WAL; finishing the turn still succeeds.
-    let reader = Connection::open(&store.reader.path).unwrap();
+    let reader = Connection::open(store.directory().join("transcript.sqlite")).unwrap();
     reader.execute_batch("BEGIN").unwrap();
     reader
         .query_row("SELECT count(*) FROM chunks", [], |row| {
@@ -451,6 +453,43 @@ fn a_finished_turn_empties_the_wal_and_the_page_cache() {
 }
 
 #[test]
+fn streamed_text_is_written_once_its_turn_or_provider_ends() {
+    let turn_ends = |store: &mut Store| {
+        let finished = Event::TurnFinished {
+            key: None,
+            outcome: crate::notifications::Kind::Succeeded,
+        };
+        store.apply(finished).unwrap();
+    };
+    let provider_ends = |store: &mut Store| store.stop_gathering().unwrap();
+    for end in [turn_ends, provider_ends] {
+        let mut store = Store::new().unwrap();
+        store.settle().unwrap();
+        for _ in 0..200 {
+            store
+                .apply(Event::TextDelta {
+                    id: "answer".into(),
+                    role: Role::Assistant,
+                    thinking: false,
+                    delta: "word ".into(),
+                })
+                .unwrap();
+            // As someone who watches the answer has it written.
+            store.flush_pending().unwrap();
+        }
+        assert_eq!(wal_bytes(&store), 0);
+        end(&mut store);
+        assert!(store.db.is_autocommit(), "a transaction is left open");
+        assert_eq!(wal_bytes(&store), 0);
+        let expected = "word ".repeat(200);
+        assert_eq!(
+            store.field("answer", 0, 0, expected.len()).unwrap(),
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn large_commit_wal_held_by_a_reader_is_trimmed_when_a_pending_write_flushes() {
     let more = Event::TextDelta {
         id: "pinned".into(),
@@ -468,7 +507,7 @@ fn large_commit_wal_held_by_a_reader_is_trimmed_when_a_pending_write_flushes() {
             .unwrap();
         assert!(wal_bytes(&store) <= WAL_LIMIT);
         // A reader snapshot keeps the checkpoint from resetting the WAL.
-        let reader = Connection::open(&store.reader.path).unwrap();
+        let reader = Connection::open(store.directory().join("transcript.sqlite")).unwrap();
         reader.execute_batch("BEGIN").unwrap();
         reader
             .query_row("SELECT count(*) FROM chunks", [], |row| {
@@ -1855,7 +1894,7 @@ fn own(rows: u32) -> crate::chat::own_window::Ask {
     }
 }
 
-fn item_ids(items: &[Arc<Item>]) -> Vec<&str> {
+fn item_ids(items: &[std::sync::Arc<Item>]) -> Vec<&str> {
     items.iter().map(|item| item.id.as_str()).collect()
 }
 
