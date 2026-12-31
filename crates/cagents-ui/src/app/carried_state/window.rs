@@ -137,7 +137,7 @@ impl Cagents {
 
     fn carry_view_inner(&mut self, captured: Option<&WindowView>) {
         let strip = Strip {
-            offset: Some(self.workspace.camera().offset()),
+            offset: Some(self.workspace.resting_offset()),
             slots: self.slots_ui.installed,
         };
         if self.carried.strip.replace(strip) != Some(strip) {

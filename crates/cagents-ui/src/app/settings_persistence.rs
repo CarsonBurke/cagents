@@ -351,7 +351,7 @@ impl Cagents {
             self.slots_ui.installed,
             self.durable.active_channel,
             self.active_workspace.as_deref(),
-            self.workspace.camera().offset(),
+            self.workspace.resting_offset(),
         );
     }
 
