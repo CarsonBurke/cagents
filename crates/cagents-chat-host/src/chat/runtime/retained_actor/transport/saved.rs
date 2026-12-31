@@ -1169,7 +1169,8 @@ impl Reader {
             (remote.0.notify)(Update::Presentation);
             shift = self.shift(&*self.shown()?, None)?;
         }
-        let mut found = self.reading()?.store.reader().find(request)?;
+        let reader = self.reading()?.store.reader().map_err(String::from)?;
+        let mut found = reader.find(request)?;
         let ahead = (-shift.0).max(0) as u64;
         found.start += ahead;
         found.end += ahead;
@@ -1240,10 +1241,7 @@ impl Reader {
                 .map(|(item, _)| item.id.clone())
         });
         let reader = |open: &Open, source: &TextCopySource| {
-            open.store
-                .reader()
-                .text_copy(source, offset)
-                .map_err(Failure::from)
+            open.store.text_copy(source, offset).map_err(Failure::from)
         };
         let Some(row) = row else {
             return reader(self.reading()?, source);
