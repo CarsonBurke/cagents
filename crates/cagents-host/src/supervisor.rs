@@ -1116,6 +1116,27 @@ impl Service {
         }
     }
 
+    /// Waits until this one has ended or `other` has something to say, and
+    /// returns whether it ended.
+    fn ends_before_word_from(&self, other: &Channel) -> bool {
+        let Some(process) = &self.process else {
+            return false;
+        };
+        let mut activity =
+            [process.exit_readiness().as_raw_fd(), other.0.as_raw_fd()].map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        loop {
+            match crate::descriptor::poll_with_slack(&mut activity, -1, Duration::ZERO) {
+                Ok(_) => return activity[0].revents != 0,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
     fn status(&mut self) -> Option<ExitStatus> {
         self.child.as_mut().and_then(|child| child.wait().ok())
     }
@@ -1704,6 +1725,54 @@ pub struct Successor {
     /// It goes on without its supervisor, which would have said so if both were
     /// told to stop.
     stands_by: bool,
+    change: Change,
+}
+
+/// When what a change of daemons waits for happened, on one clock. The daemon
+/// that takes the place keeps it, so that it is there whichever version left.
+struct Change {
+    /// This process ran.
+    began: Instant,
+    /// It said that it is ready, and waited.
+    ready: Instant,
+    /// The one before it was about to be asked to let go.
+    asked: Option<Instant>,
+    /// The process of the one before it had ended, all of its threads
+    /// included. One that waits for the disk ends only once that is done.
+    ended: Option<Instant>,
+    /// This one was given the place.
+    placed: Instant,
+    /// Pages this process had read from the disk by then.
+    disk_faults: Option<u64>,
+}
+
+impl Change {
+    /// Says how long ago each was, so that the time of this line places them
+    /// among the lines of the daemon before.
+    fn tell(&self) {
+        let ago = |then: Instant| then.elapsed().as_millis() as u64;
+        tracing::info!(
+            began_ms = ago(self.began),
+            waiting_ms = ago(self.ready),
+            asked_ms = self.asked.map(ago),
+            ended_ms = self.ended.map(ago),
+            placed_ms = ago(self.placed),
+            disk_faults = disk_faults()
+                .zip(self.disk_faults)
+                .map(|(now, then)| now.saturating_sub(then)),
+            "how long ago each step of the change of daemons was"
+        );
+    }
+}
+
+/// How many pages this process has had to wait for the disk for.
+fn disk_faults() -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: the call fills the whole struct when it succeeds.
+    unsafe {
+        (libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) == 0)
+            .then(|| usage.assume_init().ru_majflt as u64)
+    }
 }
 
 impl Supervision {
@@ -1718,9 +1787,9 @@ impl Supervision {
 
     /// For a daemon that was started with [`SUPERVISED`]. Waits until the one
     /// before it has ended. With `beside_another` that is a version which goes
-    /// on serving if this one was taken back since it was offered. Call from
-    /// the single-threaded entry point.
-    pub fn from_supervisor(beside_another: bool) -> io::Result<Self> {
+    /// on serving if this one was taken back since it was offered. `began` is
+    /// when this process ran. Call from the single-threaded entry point.
+    pub fn from_supervisor(beside_another: bool, began: Instant) -> io::Result<Self> {
         daemon::seal_inherited_descriptors()?;
         let channel = Channel::from_stdin()?;
         warm_up();
@@ -1744,9 +1813,17 @@ impl Supervision {
             stands_by: true,
             ..Word::default()
         })?;
+        let ready = Instant::now();
+        let (mut asked_at, mut ended_at) = (None, None);
         let mut stands_by = false;
-        let mut stand_by = None;
+        let mut stand_by: Option<(Go, io::Result<Service>, Option<Kept>)> = None;
         let (word, kept) = loop {
+            if ended_at.is_none()
+                && let Some((_, Ok(before), _)) = &stand_by
+                && before.ends_before_word_from(&channel)
+            {
+                ended_at = Some(Instant::now());
+            }
             match channel.receive() {
                 Ok((mut word, kept)) => {
                     if let Some(asked) = word.stand_by.take() {
@@ -1755,6 +1832,7 @@ impl Supervision {
                         let before = Service::letting_go(word.before.take(), asked.before);
                         stand_by = Some((asked.go, before, kept));
                         stands_by = true;
+                        asked_at = Some(Instant::now());
                     } else if word.leaving || word.go.is_some() {
                         break (word, kept);
                     }
@@ -1762,6 +1840,7 @@ impl Supervision {
                 Err(error) => {
                     let (go, before, kept) = stand_by.ok_or(error)?;
                     let word = go.alone(&mut before?)?;
+                    ended_at.get_or_insert_with(Instant::now);
                     if let Some(kept) = &kept {
                         // The lease named the supervisor or the one before.
                         kept.stand_in();
@@ -1778,6 +1857,14 @@ impl Supervision {
         let (Some(go), Some(kept)) = (word.go, kept) else {
             return Err(invalid("the supervisor didn't say what to go on with"));
         };
+        let change = Change {
+            began,
+            ready,
+            asked: asked_at,
+            ended: ended_at,
+            placed: Instant::now(),
+            disk_faults: disk_faults(),
+        };
         // From here on, being told to stop also means that no other is started.
         daemon::install_signal_handlers()?;
         // If this start fails, the next one goes on with the same.
@@ -1788,6 +1875,7 @@ impl Supervision {
             go,
             fence: word.fence,
             stands_by,
+            change,
         })))
     }
 
@@ -1973,6 +2061,7 @@ impl Successor {
                 "the daemon before this one ended unasked; this one takes its place"
             );
         }
+        self.change.tell();
         let lease = HostLease::acquire_again(paths, proof, self.kept.lock.try_clone()?)?;
         // The lease names this daemon now. If the supervisor ends from here on,
         // the daemon starts another.
@@ -2965,6 +3054,27 @@ mod tests {
             assert_eq!(go.replaces, replaces);
             assert_eq!(go.trial.unwrap().program, Path::new("before"));
         }
+    }
+
+    #[test]
+    fn a_daemon_that_stands_by_sees_whether_the_one_before_it_ended_first() {
+        let (line, _far) = UnixStream::pair().unwrap();
+        let (own, supervisor) = UnixStream::pair().unwrap();
+        let mut child = std::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let before = Service::letting_go(Some(line.into()), Some(child.id())).unwrap();
+        let own = Channel(own);
+        Channel(supervisor).say(&Word::default()).unwrap();
+        assert!(!before.ends_before_word_from(&own));
+        own.receive().unwrap();
+
+        let (own, _supervisor) = UnixStream::pair().unwrap();
+        drop(child.stdin.take());
+        assert!(before.ends_before_word_from(&Channel(own)));
+        child.wait().unwrap();
     }
 
     #[test]

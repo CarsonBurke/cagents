@@ -2825,6 +2825,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         socket = %paths.socket.display(),
         answering_ms = start.as_ref().map(|start| start.answering.as_millis() as u64),
         ready_ms = start.as_ref().map(|start| start.ready.as_millis() as u64),
+        helpers = start.as_ref().map(|start| start.helpers.count),
+        slowest_helper_ms = start.as_ref().map(|start| start.helpers.slowest.as_millis() as u64),
         parts_ms = start.as_ref().map(|start| start.parts.as_str()),
         "cagents daemon is ready"
     );
