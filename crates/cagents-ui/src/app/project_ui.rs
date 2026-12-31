@@ -3726,24 +3726,24 @@ impl Cagents {
         Self::cost_rows(self.worktree_deletion_costs(&[worktree], telling))
     }
 
-    /// [`Self::worktree_deletion_costs`], beneath a list of `listed` rows that
-    /// says of each worktree what its review found and whether its terminals
-    /// close, all of it in the first `telling` rows. The totals add to that
-    /// only where someone has to scroll to read it. What is lost is totalled
-    /// for every list that scrolls: a row that says so can come in above those
-    /// in view, once its worktree may go after all.
+    /// [`Self::worktree_deletion_costs`], beneath a list that says of each
+    /// worktree to delete what its review found and whether its terminals
+    /// close, with those that lose or close something in the first `telling`
+    /// rows. Totals add to that only when more worktrees are being deleted
+    /// than fit without scrolling (`worktrees.len() > LISTED_WHOLE`), so a
+    /// single deleted worktree's row warnings are never repeated verbatim
+    /// beneath the list even when staying worktrees make the list longer.
     pub(super) fn listed_worktree_deletion_rows(
         &self,
         worktrees: &[(WorktreeId, &Path)],
-        listed: usize,
         telling: usize,
     ) -> Vec<Element<'_, Message>> {
         let mut costs = self.worktree_deletion_costs(worktrees, worktree_deletion::Telling::Listed);
         if let Some(costs) = &mut costs {
-            if listed <= LISTED_WHOLE {
+            if worktrees.len() <= LISTED_WHOLE {
                 costs.reviewed.lost.clear();
             }
-            if telling <= LISTED_WHOLE {
+            if worktrees.len() <= LISTED_WHOLE || telling <= LISTED_WHOLE {
                 costs.reviewed.kept.clear();
                 costs.closed = None;
             }
