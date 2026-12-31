@@ -8,7 +8,8 @@
 # One chat finishes a turn on the account, and stays open. Then:
 #   question  the account's menu asks whether to remove it.
 #   read      the account was removed and the chat is looked at again. A version
-#             that wants the chat closed first has it closed, and resumed.
+#             that wants the chat closed first has it closed, and resumed; it
+#             ends there.
 #   goes-on   the chat was sent another message.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
@@ -123,7 +124,7 @@ step chat
 
 ask
 shot question
-confirm='text in ("Remove", "Remove account")'
+confirm='Remove second.account'
 if [ -n "$(locate '"Close this" in text or "open pane" in text' 'x, y')" ]; then
     "$ne" drive click Cancel >/dev/null
     "$ne" drive key Escape >/dev/null
@@ -134,9 +135,10 @@ if [ -n "$(locate '"Close this" in text or "open pane" in text' 'x, y')" ]; then
     "$ne" drive wait 'two fixes' --gone --timeout 20 >/dev/null
     sleep 2
     ask
+    confirm='Remove account'
     closed=1
 fi
-"$ne" drive click "$(locate "$confirm" 'x + w / 2, y + h / 2')" >/dev/null
+"$ne" drive click "$confirm" >/dev/null
 "$ne" drive wait Archived --timeout 60 >/dev/null
 sleep 2
 step removed
@@ -147,13 +149,16 @@ if [ -n "${closed:-}" ]; then
     "$ne" drive type 'Resume chat' >/dev/null
     sleep 1
     "$ne" drive key Return >/dev/null
-    "$ne" drive wait 'Draft the release' --timeout 30 >/dev/null
+    "$ne" drive wait 'Resume Notes' --timeout 30 >/dev/null
     step resume
-    "$ne" drive click "$(locate '"titles" in text' 'x + w / 2, y + h / 2')" >/dev/null
+    "$ne" drive click 'Resume Notes' >/dev/null
     "$ne" drive key Return >/dev/null
-else
-    "$ne" drive click 'Open channel Release notes' >/dev/null
+    # There is no chat to go on with, only what this version says instead.
+    sleep 8
+    shot read
+    exit 0
 fi
+"$ne" drive click 'Open channel Release notes' >/dev/null
 "$ne" drive wait 'two fixes' --timeout 30 >/dev/null
 sleep 4
 shot read
