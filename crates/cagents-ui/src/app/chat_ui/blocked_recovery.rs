@@ -447,7 +447,7 @@ impl Cagents {
                         Box::new(source.clone()),
                     )))
                     .into(),
-                crate::ui_controls::button::quiet("Copy details")
+                crate::ui_controls::icon_button(Icon::Copy, "Copy details")
                     .on_press(action(Action::CopyBlockedDetails(
                         card,
                         Box::new(source.clone()),
@@ -455,6 +455,7 @@ impl Cagents {
                     .into(),
             ])
             .spacing(space::S)
+            .align_y(Alignment::Center)
             .into(),
         ];
         if open && let Some(details) = self.blocked_details_text(card) {
@@ -812,7 +813,7 @@ impl Cagents {
                 );
             }
             details.push(
-                crate::ui_controls::button::quiet("Copy details")
+                crate::ui_controls::icon_button(Icon::Copy, "Copy details")
                     .on_press(action(Action::CopyBlockedDetails(
                         card,
                         Box::new(source.clone()),
@@ -826,12 +827,10 @@ impl Cagents {
                 .into(),
         );
         Some(
-            widget::container(
-                widget::container(widget::column::with_children(rows).spacing(space::L))
-                    .class(cosmic::theme::Container::Secondary)
-                    .max_width(520)
-                    .padding(space::XL),
-            )
+            widget::container(crate::app::notices::pane_card(
+                widget::column::with_children(rows).spacing(space::L),
+                crate::app::notices::FAILED_SURFACE_MAX_WIDTH,
+            ))
             .center(Length::Fill)
             .into(),
         )
