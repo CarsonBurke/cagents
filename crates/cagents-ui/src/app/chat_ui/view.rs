@@ -3077,14 +3077,9 @@ fn turn_state_row<'a>(
     elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let ink = if glyph == TurnStateGlyph::Icon(Icon::Error) {
-        design::destructive_text
-    } else {
-        design::timeline_text
-    };
     let text_cell = |text: String| -> Element<'a, Message> {
         design::transcript(text.replace(['\n', '\r'], " "))
-            .class(cosmic::theme::Text::Custom(ink))
+            .class(cosmic::theme::Text::Custom(design::timeline_text))
             .wrapping(iced::widget::text::Wrapping::None)
             .into()
     };

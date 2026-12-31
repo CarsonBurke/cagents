@@ -1578,11 +1578,11 @@ impl Cagents {
                     let generation = self.window_exit.begin_update_prepare();
                     if !self.notices.has(NoticeKey::UpdateWaiting) {
                         self.status = Some(
-                            TransientNotice::warning(
+                            TransientNotice::progress(
                                 Raised::Background,
+                                NoticeKey::UpdatePreparation,
                                 "Saving windows for update…",
-                            )
-                            .with_key(NoticeKey::UpdatePreparation),
+                            ),
                         );
                     }
                     Task::batch([

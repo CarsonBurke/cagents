@@ -289,11 +289,7 @@ impl Cagents {
             // Text, so on the title's column; the field and the reach
             // control keep the edge they share with the rows' highlights.
             header = header.push(
-                widget::container(
-                    design::caption(unlisted)
-                        .class(cosmic::theme::Text::Custom(design::warning_text)),
-                )
-                .padding([0.0, design::list::INSET]),
+                widget::container(design::caption(unlisted)).padding([0.0, design::list::INSET]),
             );
         }
         if let Some(transcript) = &state.withdrawn {
@@ -635,7 +631,7 @@ impl Cagents {
                     "Open in another window. Continue it there."
                 }
                 .to_owned(),
-                design::warning_text,
+                design::muted_text,
             ));
         }
         if row.open {
@@ -655,7 +651,15 @@ impl Cagents {
             .flatten()
             .map(str::to_owned)
             .or_else(|| resume_warning(row, now, missing, self.last_ran_here(row)))
-            .map(|text| (text, design::warning_text as fn(&_) -> _))
+            .map(|text| {
+                // Only a missing folder needs the person before it goes on.
+                let style: fn(&_) -> _ = if missing {
+                    design::warning_text
+                } else {
+                    design::muted_text
+                };
+                (text, style)
+            })
     }
 
     /// The preview's account of the chosen conversation, a line each, for a

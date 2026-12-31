@@ -918,7 +918,6 @@ impl Cagents {
             })
         };
         if let Some(why) = held.map(str::to_owned).or_else(failed) {
-            let tone = cosmic::theme::Text::Custom(design::destructive_text);
             column = column.push(
                 widget::row::with_children([
                     Icon::Error
@@ -927,11 +926,11 @@ impl Cagents {
                         .size(design::LEADING_ICON_SIZE)
                         .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
                             iced::widget::svg::Style {
-                                color: design::destructive_text(theme).color,
+                                color: Some(design::destructive_color(theme)),
                             }
                         })))
                         .into(),
-                    design::body(why).class(tone).width(Length::Fill).into(),
+                    design::body(why).width(Length::Fill).into(),
                 ])
                 .spacing(space::XS)
                 .align_y(iced::Alignment::Center),

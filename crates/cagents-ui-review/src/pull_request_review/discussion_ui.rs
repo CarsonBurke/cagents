@@ -2926,7 +2926,6 @@ impl State {
                 }
                 rows.push(
                     design::caption("Save or cancel the comment you’re writing before submitting.")
-                        .class(cosmic::theme::Text::Custom(design::warning_text))
                         .wrapping(iced::widget::text::Wrapping::Word)
                         .into(),
                 );
