@@ -1260,6 +1260,26 @@ pub(super) fn notice_warning<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<
         .into()
 }
 
+/// A failure or blocking verdict the person needs to see, in the destructive color.
+pub(super) fn notice_error<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    widget::text::body(text)
+        .size(design::text_body())
+        .class(cosmic::theme::Text::Custom(design::destructive_text))
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into()
+}
+
+/// Calm status text at body size, such as checks still running.
+pub(super) fn notice_muted<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    widget::text::body(text)
+        .size(design::text_body())
+        .class(cosmic::theme::Text::Custom(design::muted_text))
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into()
+}
+
 /// The command a notice ends with, on its own line across the notice's
 /// whole width, with a control, `copy_id`, that copies it (see
 /// [`command_text`]).
