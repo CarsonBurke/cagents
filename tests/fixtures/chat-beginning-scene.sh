@@ -55,7 +55,7 @@ in_config fixture-reply.md 'The links work, but for two that moved. I corrected 
 channel=$("$ne" cli --json channel spawn --repository "$project" --title 'Release notes' | jq -er .data.channel.id)
 parent=$("$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
     --repository "$project" --channel "$channel" \
-    --name 'Tidy the release notes and links before the tag' \
+    --name tidy-release-notes \
     --prompt 'Tidy the release notes.' | jq -er .data.agent.id)
 "$ne" drive wait 'Open channel Release notes' --timeout 30 >/dev/null
 "$ne" drive click 'Open channel Release notes' >/dev/null
