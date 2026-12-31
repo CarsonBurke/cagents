@@ -1178,6 +1178,7 @@ impl Cagents {
                 }
                 description_rows.push(
                     crate::ui_controls::field::editor("Pull request description", &dialog.body.0)
+                        .on_surface(crate::design::dialog_base)
                         .placeholder("Describe the change (Markdown supported)")
                         .height(160)
                         .on_action(Message::PullRequestBodyChanged)

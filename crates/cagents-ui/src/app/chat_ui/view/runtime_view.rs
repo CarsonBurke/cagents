@@ -1569,7 +1569,7 @@ impl Runtime {
             return Some(if held { control.soft() } else { control }.into());
         }
         let control = if held {
-            crate::ui_controls::button::soft(label)
+            crate::ui_controls::button::secondary(label)
         } else {
             crate::ui_controls::button::quiet(label)
         }
