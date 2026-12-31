@@ -822,15 +822,33 @@ choose_notes_since() {
     NOTES_SINCE=${NOTES_SINCE:-none}
 }
 
-# The notes of the commit SHA, released as VERSION, after NOTES_SINCE.
+# The commit whose summaries GitHub signs for a tag of SHA: MAIN, or SHA itself
+# when its own release workflow, which is the one its tag runs, doesn't ask main.
+signed_summaries() {
+    local workflow
+    workflow=$(repository_git show "$1:.github/workflows/release.yml" 2>/dev/null) || :
+    if [[ $workflow == *'--summaries-at refs/remotes/origin/main'* ]]; then echo "$MAIN"; else echo "$1"; fi
+}
+
+# The notes of the commit SHA, released as VERSION, after NOTES_SINCE, with the
+# summaries of the commit SUMMARIES, or those that MAIN has now. Refuses a list
+# of summaries that the release workflow would leave out or stop at.
 cut_notes() {
-    local sha=$1 since
+    local sha=$1 summaries=${2:-$MAIN} since
     since=$(awk -v ref="refs/tags/$NOTES_SINCE" '$2 == ref' <<< "$RELEASE_TAGS")
     if [[ -n $since ]]; then
         cut -f1 <<< "$since" | fetch_cut_objects || fail "cannot fetch $NOTES_SINCE from origin"
     fi
     "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" --version "$VERSION" \
-        --since "$NOTES_SINCE" --to "$sha" --tags-from-stdin <<< "$since"
+        --since "$NOTES_SINCE" --to "$sha" --summaries-at "$summaries" --strict --tags-from-stdin <<< "$since"
+}
+
+# Fails unless GitHub can sign notes for a tag of SHA with the summaries main
+# has by now: once it is pushed, the tag cannot move.
+require_signable_notes() {
+    read_origin
+    [[ -n $NOTES_SINCE ]] || choose_notes_since
+    cut_notes "$1" "$(signed_summaries "$1")" >/dev/null || fail "$TAG is not pushed: fix website/releases.json on main, and run this again"
 }
 
 # Whether the tests of each SHA passed on GitHub, as {"verdicts": {SHA: true, false or null}}.
@@ -1107,7 +1125,11 @@ cut_release() {
         unpin_bundle
         tag_commit "$sha"
         printf '\nTagged %s at %s for GitHub Actions to sign. Its notes will be:\n\n' "$TAG" "$sha"
-        cut_notes "$sha" | sed 's/^/  /'
+        local summaries
+        summaries=$(signed_summaries "$sha")
+        cut_notes "$sha" "$summaries" | sed 's/^/  /'
+        [[ $summaries == "$MAIN" ]] \
+            || printf '\nTheir summary is the one in that commit: its release workflow is from before summaries were taken from main.\n'
         if [[ $qualified_selected == false ]] \
             && ! CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY "$ROOT_DIR/scripts/release-actions" complete-bundle "$sha"; then
             printf 'scripts/release publish pushes %s only after that.\n' "$TAG" >&2
@@ -1706,6 +1728,7 @@ publish_in_actions() {
             || fail "GitHub signs only what a qualification built, and a pushed tag uses up its version; nothing is pushed"
     fi
     require_admission "$sha"
+    require_signable_notes "$sha"
     if [[ $YES == false ]]; then
         printf 'Pushing %s starts the workflow for its signed release draft. The tag cannot be moved.\n' "$TAG"
         read -r -p "Type $VERSION to push it: " answer

@@ -755,6 +755,99 @@ class ReleaseCut(unittest.TestCase):
         self.assertTrue(printed.startswith("".join(f"  {line}\n" for line in notes.splitlines())),
                         printed)
 
+    def test_a_summary_corrected_on_main_reaches_the_notes_of_a_commit_built_before_it(self):
+        self.bundle(self.fix)
+        (self.repo / "website").mkdir()
+        (self.repo / "website/releases.json").write_text(json.dumps([{
+            "tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}]))
+        self.commit("Summarize 0.2.4 for the website")
+        self.git("push", "-q", "origin", "main")
+        result = self.release("cut", "--commit", self.fix, "--key", str(self.root / "key"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
+        notes = json.loads((self.root / "bundles/0.2.4/release-metadata.json").read_text())["notes"]
+        self.assertTrue(notes.startswith("Share chats\\.\n\n### New\n- Share a chat\\.\n"), notes)
+
+    def test_the_notes_shown_for_a_commit_are_those_its_own_release_workflow_signs(self):
+        workflow = self.repo / ".github/workflows/release.yml"
+        workflow.parent.mkdir(parents=True)
+        current = (ROOT / ".github/workflows/release.yml").read_text()
+        asks_main = " --summaries-at refs/remotes/origin/main"
+        self.assertEqual(current.count(asks_main), 1)
+        workflow.write_text(current.replace(asks_main, ""))
+        before = self.commit("feat(chat): built before the workflow asked main")
+        workflow.write_text(current)
+        after = self.commit("feat(chat): built since")
+        (self.repo / "website").mkdir()
+        (self.repo / "website/releases.json").write_text(json.dumps([{
+            "tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}]))
+        self.commit("Summarize 0.2.4 for the website")
+        self.git("push", "-q", "origin", "main")
+        self.qualified({before: True, after: True})
+        result = self.release("ship", "--dry-run", "--commit", before)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Share chats", result.stdout)
+        self.assertIn("website/releases.json at that commit has no summary of v0.2.4, so", result.stdout)
+        self.assertIn("A summary corrected on main since does not reach these notes", result.stdout)
+        result = self.release("ship", "--dry-run", "--commit", after)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("\n\n  Share chats.\n", result.stdout)
+        self.assertNotIn("corrected on main since", result.stdout)
+        # Nothing people notice came between that commit and the summary.
+        self.assertNotIn("was written on main after", result.stdout)
+        for sha, shown in ((before, False), (after, True)):
+            result = self.release("cut", "--actions", "--commit", sha)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual("  Share chats" in result.stdout, shown)
+            self.assertEqual("Their summary is the one in that commit" in result.stdout, not shown)
+            self.git("tag", "-d", "v0.2.4")
+
+    def test_ship_shows_what_a_commit_leaves_out_beside_a_summary_written_after_it(self):
+        website = self.repo / "website/releases.json"
+        workflow = self.repo / ".github/workflows/release.yml"
+        for path in (website, workflow):
+            path.parent.mkdir(parents=True)
+        shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
+        summary = [{"tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}]
+        website.write_text(json.dumps(summary))
+        chosen = self.commit("feat(chat): share a chat")
+        self.commit("perf(disk): write less to disk")
+        self.git("push", "-q", "origin", "main")
+        self.qualified({chosen: True})
+        warned = "That summary was written on main after this commit."
+        self.assertNotIn(warned, self.release("ship", "--dry-run").stdout)
+        summary[0]["new"].append("It writes less to disk.")
+        website.write_text(json.dumps(summary))
+        self.commit("Summarize 0.2.4")
+        self.git("push", "-q", "origin", "main")
+        result = self.release("ship", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, rf"  - It writes less to disk\.\n[^$]*{warned} Check that it names nothing the commit "
+                                        r"leaves out:\n\n  ### Faster\n  - Write less to disk\n")
+
+    def test_a_summary_that_cannot_be_signed_stops_a_release_before_its_tag_is_pushed(self):
+        sha, _ = self.shippable()
+        workflow = self.repo / ".github/workflows/release.yml"
+        shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
+        sha = self.commit("feat(chat): search")
+        self.git("push", "-q", "origin", "main")
+        self.qualified({sha: True})
+        self.assertEqual(self.release("cut", "--actions", "--commit", sha).returncode, 0)
+        website = self.repo / "website/releases.json"
+        entry = {"tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}
+        for text, reason in ((json.dumps([entry | {"headline": "x" * 70000}]).encode(), "is too long"),
+                             (b'[{"tag": "\xff"}]', "can't decode byte 0xff"),
+                             (json.dumps([entry | {"tag": "v0\n::error::"}]).encode(), "is not a stable vX.Y.Z tag")):
+            website.write_bytes(text)
+            self.commit("Summarize 0.2.4")
+            self.git("push", "-q", "origin", "main")
+            for command in (("ship", "--yes", "--commit", sha), ("publish", "0.2.4", "--actions", "--yes"),
+                            ("cut", "--actions", "--commit", sha)):
+                refused = self.release(*command)
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertIn(reason, refused.stderr)
+        self.assertEqual(self.git("ls-remote", "--tags", "origin", "v0.2.4"), "")
+
     def after_a_nightly(self):
         """Main at 0.2.5 after the nightly v0.2.4, with a summary of each, and
         a bundle of its tip. Everybody is offered v0.2.3."""
@@ -861,7 +954,7 @@ class ReleaseCut(unittest.TestCase):
         self.qualified({tip: True})
         result = self.release("ship", "--dry-run")
         self.assertIn("\n  ## From v0.2.4\n\n  Share chats.\n", result.stdout)
-        self.assertIn("website/releases.json has no summary of v0.2.5 itself at that commit.", result.stdout)
+        self.assertIn("website/releases.json on main has no summary of v0.2.5 itself.", result.stdout)
 
     def test_a_bundle_changed_after_it_was_built_is_refused(self):
         dist = self.bundle(self.fix)
@@ -3167,7 +3260,8 @@ exec /usr/bin/git "$@"
         self.assertIn(f"v0.2.4 would be {self.feature} (feat(chat): something people asked for)\n"
                       f"It is 1 commit(s) and 0 min behind main and leaves out:\n  {self.fix[:7]}", result.stdout)
         self.assertRegex(result.stdout, r"Not taken: \w+ fix\(terminal\): something that broke, as its tests failed\.")
-        self.assertIn("has no summary of v0.2.4 at that commit", result.stdout)
+        # Its own release workflow, which signs the notes, doesn't ask main for one.
+        self.assertIn("at that commit has no summary of v0.2.4, so", result.stdout)
         # One that lacks its Mac bundle or its tests is no candidate, by name either.
         self.qualified({self.fix: True}, platforms=("linux",))
         lacking = self.release("ship", "--dry-run", "--commit", self.fix)
@@ -3886,11 +3980,22 @@ exit "$status"
         (self.root / "runs").write_text(json.dumps([run]))
         (self.root / "rerun-runs").write_text(json.dumps([run | {"attempt": 2}]))
         (self.root / "run-jobs-7").write_text('{"jobs": []}')
+        artifacts = self.root / "qualified-artifacts-7"
+        artifacts.write_text('{"artifacts": []}')
         refused = self.release("ship", "--yes")
         self.assertEqual(refused.returncode, 1)
         self.assertIn("ended failure", refused.stderr)
+        self.assertIn("If publishing refused a draft of other notes, delete that unpublished draft on GitHub and run ship again. ", refused.stderr)
         self.assertIn("scripts/release abandon 0.2.4 --reason TEXT", refused.stderr)
-        self.assertEqual(sum(line.startswith("run rerun 7 -R") for line in self.log("gh.log")), 1)
+        reruns = lambda: [line for line in self.log("gh.log") if line.startswith("run rerun")]
+        self.assertEqual(reruns(), ["run rerun 7 -R CarsonBurke/cagents"])
+        # Once it has signed, its notes stay what they were, unless what it signed is gone.
+        for attempt, expired in ((3, False), (4, True)):
+            artifacts.write_text(json.dumps({"artifacts": [
+                {"name": "unsigned-metadata-2", "expired": False}, {"name": "signed-release-2", "expired": expired}]}))
+            (self.root / "rerun-runs").write_text(json.dumps([run | {"attempt": attempt}]))
+            self.assertEqual(self.release("ship", "--yes").returncode, 1)
+        self.assertEqual(reruns()[1:], ["run rerun 7 --failed -R CarsonBurke/cagents", "run rerun 7 -R CarsonBurke/cagents"])
         self.assertEqual(self.publications(), [])
 
     def test_a_canary_that_cannot_update_has_ship_give_the_version_up(self):
@@ -3936,6 +4041,7 @@ exit "$status"
             ["[]", "HTTP 502", ended, ended, ended, "HTTP 502", ended, again]) + "\n")
         (self.root / "rerun-runs").write_text(json.dumps([run | {"attempt": 2, "conclusion": "success"}]))
         (self.root / "run-jobs-7").write_text(json.dumps({"jobs": [{"name": "Sign", "status": "completed", "conclusion": "cancelled"}]}))
+        (self.root / "qualified-artifacts-7").write_text('{"artifacts": []}')
         result = self.release("ship", "--yes")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sum(line.startswith("run rerun 7 -R") for line in self.log("gh.log")), 1)
