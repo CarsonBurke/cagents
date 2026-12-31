@@ -1822,6 +1822,21 @@ fn bounded_allocation() {
                     for line in log.read_text().splitlines() if "cargo-offload" in line]
         return sum(1 for request in requests if request[:1] == ["lease"])
 
+    def test_a_caller_hears_that_its_place_is_kept_when_it_did_not_compile(self):
+        main = self.crate / "src/main.rs"
+        works = main.read_text()
+        kept = "this failed before any test ran, so this checkout's next build within 15 minutes takes its place"
+        main.write_text("fn main() { missing(); }\n")
+        for command in (["check"], ["exec", "--hold", "cargo", "check"]):
+            result = self.gate_run(*command, env=self.remote_env())
+            self.assertEqual(result.returncode, 101, result.stderr)
+            self.assertIn(kept, result.stderr)
+        self.assertIn("if that one fails too, its place is given up", result.stderr)
+        main.write_text(works + "#[test]\nfn fails() { panic!() }\n")
+        result = self.gate_run("test", "--bin", "probe", env=self.remote_env())
+        self.assertEqual(result.returncode, 101, result.stderr)
+        self.assertNotIn(kept, result.stderr)
+
     def test_a_held_exec_builds_all_its_cargo_commands_in_one_lease(self):
         log = self.root / "requests"
         env = self.remote_env() | {"STAND_IN_LOG": str(log)}
@@ -3852,7 +3867,7 @@ class RemoteRun(unittest.TestCase):
         lock = self.hold(base, 0)
         waiting = []
         for ahead, checkout in enumerate(checkouts):
-            lease, lines = self.lease(base, slots=1, place=checkout)
+            lease, lines = self.lease(base, slots=1, place=checkout, kind="check:1")
             self.assertEqual(lines.next(HANG_GUARD), f"wait line {ahead}" if ahead else "wait")
             waiting.append((lease, lines))
         return lock, waiting
@@ -3912,6 +3927,80 @@ class RemoteRun(unittest.TestCase):
                             builds[after][1].next(1)
                     self.leave(builds[name][0])
                 self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
+
+    def fail_build(self, lease, lines, *events):
+        """Ends a granted lease as a build that failed does, once its commands
+        recorded `events`. What the lease says to it."""
+        slot = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+        journal = Path(slot["path"], f"lease-phases-{slot['generation']}.jsonl")
+        with open(journal, "a") as file:
+            file.writelines(json.dumps(event) + "\n" for event in events)
+        os.write(lease.stdin.fileno(), offload.LEASE_FAILED)
+        self.lose(lease)
+        return lines.next(HANG_GUARD)
+
+    def test_a_build_that_does_not_compile_leaves_its_place_but_not_forever(self):
+        with self.slots() as base:
+            lock, [broken, following] = self.in_line(base, "broken", "other")
+            lock.close()
+            for more in (1, 0):
+                self.assertEqual(self.fail_build(*broken, ("status", 101)), f"kept {more}")
+                self.assert_granted(following[1])
+                # Before it is back, others come. The first is at the head of
+                # the line, which it keeps.
+                head = self.lease(base, slots=1, place="head")
+                self.assertEqual(head[1].next(HANG_GUARD), "wait")
+                passed = self.lease(base, slots=1, place="passed")
+                self.assertEqual(passed[1].next(HANG_GUARD), "wait line 1")
+                broken = self.lease(base, slots=1, place="broken", kind="check:1")
+                self.assertEqual(broken[1].next(HANG_GUARD), "wait")
+                self.leave(following[0])
+                self.assert_granted(head[1])
+                self.leave(head[0])
+                following = passed
+            self.assertIsNone(self.fail_build(*broken, ("status", 101)))
+            self.assert_granted(following[1])
+            self.leave(following[0])
+            self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
+
+    def test_only_a_build_that_failed_before_its_tests_leaves_its_place(self):
+        ran = ("run_started_ns", 5), ("run_finished_ns", 9)
+        for kind, events, kept in (
+                ("test:1:run", [("status", 101)], True),
+                ("hold:cargo-lane", [("status", 0)], True),  # its warnings failed it
+                ("hold:test-lib", [("status", 0), *ran, ("status", 101)], False),
+                ("test:1:run", [*ran, ("status", 101)], False),
+                ("hold:sh", [], False),  # no Cargo command ran
+                ("run:1", [("status", 101)], False)):  # not known what ran
+            with self.subTest(kind=kind, events=events), self.slots() as base:
+                self.assertEqual(self.fail_build(*self.lease(base, kind=kind), *events), "kept 1" if kept else None)
+
+    def test_a_place_counts_the_failures_that_older_gates_pass_over(self):
+        older = runpy.run_path(str(ROOT / "tests/fixtures/cargo-offload-place-90.py"))["Place"]
+        place = self.places()
+        with self.slots() as base:
+            for yields in (False, True):
+                first = place(base, "same", yields=yields)
+                first.enter()
+                first.hold()
+                self.assertTrue(first.fail())
+                # A stop between two failures doesn't start the count anew.
+                again = place(base, "same", yields=yields)
+                again.enter()
+                self.assertEqual((again.since, again.failures), (first.since, 1))
+                again.leave()
+                again = place(base, "same", yields=yields)
+                again.enter()
+                again.hold()
+                self.assertTrue(again.fail())
+                back = older(base, "same")
+                back.enter()
+                self.assertTrue(back.returned)
+                back.leave()
+                last = place(base, "same")
+                last.enter()
+                last.step_out()
+            self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
 
     def test_a_lost_builds_place_is_found_before_its_lease_learns_of_the_loss(self):
         place = self.places()
@@ -4184,8 +4273,9 @@ class RemoteRun(unittest.TestCase):
         agent = {"__name__": "agent"}
         source = offload.REMOTE_AGENT
         source = source[source.index("class Place:"):source.index("def repair_incremental(")]
-        exec("import contextlib, fcntl, hashlib, os, time\n"
+        exec("import contextlib, fcntl, hashlib, os, re, time\n"
              f"PLACE_KEPT, CALLER_SILENCE = {offload.PLACE_KEPT}, {offload.CALLER_SILENCE}\n"
+             f"FAILURES_FORGIVEN = {offload.FAILURES_FORGIVEN}\n"
              f"GIVES_WAY = {offload.GIVES_WAY}\n" + source, agent)
         return agent["Place"]
 
