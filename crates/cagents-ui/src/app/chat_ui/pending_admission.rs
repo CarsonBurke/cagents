@@ -718,7 +718,7 @@ impl Cagents {
         runtime.retarget(target);
         runtime.set_session(replacement);
         runtime.reopening = Some(ReopeningAttachment { scope, source });
-        runtime.connection = Connection::Live(handle);
+        runtime.take_up_connection(handle);
         runtime.set_disconnected(false);
         runtime.commands.ask_all_unconfirmed_again();
         runtime.error = None;
@@ -812,7 +812,7 @@ impl Cagents {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
             && let Some(attachment) = runtime.reopening.take()
         {
-            runtime.connection = Connection::AwaitingAdmission;
+            runtime.give_up_connection(Connection::AwaitingAdmission);
             let successor = std::mem::replace(&mut runtime.session, attachment.source.clone());
             let projected_successor = CardKind::Chat(successor.clone());
             runtime.reopening_queue_source = Some(successor);
@@ -1177,7 +1177,7 @@ impl Cagents {
                 && (runtime.session == checkpoint.source || runtime.session == successor)
             {
                 runtime.set_session(successor.clone());
-                runtime.connection = Connection::AwaitingAdmission;
+                runtime.give_up_connection(Connection::AwaitingAdmission);
             } else {
                 self.await_shared_chat_admission(card, successor.clone());
             }
@@ -1489,7 +1489,7 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return (Task::none(), None);
         };
-        runtime.connection = Connection::AwaitingAdmission;
+        runtime.give_up_connection(Connection::AwaitingAdmission);
         let source = runtime.session.clone();
         // A snapshot can still list a pane another client has closed, so a
         // closed or retired pane doesn't count.
@@ -1534,7 +1534,7 @@ impl Cagents {
                 // draft's source. Follow the exact published descriptor with
                 // an attach-only request and keep the same editor while it runs.
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
-                    runtime.connection = Connection::Connecting;
+                    runtime.give_up_connection(Connection::Connecting);
                 }
                 if let Some(state) = self.card_state_mut(card) {
                     state.kind = listed.kind.clone();
@@ -1620,7 +1620,7 @@ impl Cagents {
         // the unsent Content. Returning/closing/account recovery keep ownership.
         self.chat_ui.phases.remove(&pane.id);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&pane.id) {
-            runtime.connection = Connection::AwaitingAdmission;
+            runtime.give_up_connection(Connection::AwaitingAdmission);
         }
         Arc::make_mut(&mut self.durable)
             .pending_chat_admissions
@@ -1679,7 +1679,7 @@ impl Cagents {
             // on the authenticated connection and attach this exact target;
             // the existing Ready path waits for the durable upgrade receipt.
             let source = runtime.session.clone();
-            runtime.connection = Connection::Connecting;
+            runtime.give_up_connection(Connection::Connecting);
             self.cards.insert(pane.id, CardRuntime::Chat(runtime));
             if let Some(card) = self.card_state_mut(pane.id) {
                 card.kind = pane.kind.clone();
@@ -1784,7 +1784,7 @@ impl Cagents {
         } else if same_source {
             // Keep the Content object (including cursor/selection) through the
             // actual Ready handler, which replaces only the connection.
-            runtime.connection = Connection::Connecting;
+            runtime.give_up_connection(Connection::Connecting);
             self.cards.insert(pane.id, CardRuntime::Chat(runtime));
         } else if same_conversation {
             // The new runtime restores the draft and its selection. Nothing

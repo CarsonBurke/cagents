@@ -194,7 +194,7 @@ impl Cagents {
             // canonical actor. Keep it as an inert copy and leave
             // reconnection explicit; no provider restart is authorized.
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
-                runtime.connection = Connection::AwaitingAdmission;
+                runtime.give_up_connection(Connection::AwaitingAdmission);
             }
             if let Some(pane) = self
                 .workspace_model
@@ -537,7 +537,7 @@ impl Cagents {
                     }
                     runtime.retarget(target);
                     runtime.changes.reconnected();
-                    runtime.connection = Connection::Live(handle);
+                    runtime.take_up_connection(handle);
                     runtime.close_start_pickers();
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;

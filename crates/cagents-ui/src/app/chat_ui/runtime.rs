@@ -939,7 +939,9 @@ impl Runtime {
     pub(in crate::app) fn kept_snapshot(&self) -> Arc<Snapshot> {
         self.handle()
             .and_then(|handle| handle.resident_snapshot_with_clock())
-            .map_or_else(|| Arc::clone(&self.snapshot), |(snapshot, _)| snapshot)
+            .map(|(snapshot, _)| snapshot)
+            .or_else(|| Some(Arc::clone(&self.left_messages.as_ref()?.0)))
+            .unwrap_or_else(|| Arc::clone(&self.snapshot))
     }
 
     pub(in crate::app) fn waiting_messages_in(
@@ -2680,6 +2682,7 @@ impl Runtime {
             window_held: false,
             deferred_hold: false,
             held_since: None,
+            left_messages: None,
             followed: ActivityState::Unknown,
             subagent_scroll: HashMap::new(),
             page_request: None,

@@ -44677,6 +44677,36 @@ fn a_new_shared_proof_cannot_attach_an_unnamed_actor_by_descriptor_alone() {
     assert_draft_kept_without_copy(&mut f, &reissued);
 }
 
+/// The service is told which messages are still here, to send only the others.
+/// Those of a chat out of sight are with its lost connection, which is given up
+/// as soon as a new service lists the chat as its own.
+#[test]
+fn a_hidden_chat_keeps_its_messages_until_a_new_service_connects_it() {
+    let mut f = live_shared_recovery_fixture();
+    f.app.set_workspace_surfaces_visible(false);
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(runtime.snapshot.items.is_empty());
+    let messages = runtime.kept_snapshot().items.clone();
+    assert_eq!(messages.len(), 1);
+    let (_, held) = runtime.held().unwrap();
+
+    let asked = project_live_shared_recovery(&mut f);
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(runtime.handle().is_none());
+    assert_eq!(runtime.kept_snapshot().items, messages);
+    assert_eq!(runtime.held().unwrap().1, held);
+
+    let handle = live_shared_recovery_handle(&f);
+    let checkpoint = f.app.update(Message::ChatUi(Action::Ready(
+        asked,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    )));
+    drop(f.app.update(account_commit_reply(checkpoint)));
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(runtime.connected());
+    assert!(runtime.left_messages.is_none());
+}
+
 /// A new service publishes a chat it took over under its own proof first and
 /// with the conversation's name moments later. A window that never learned
 /// the name is still asking about the first by then.

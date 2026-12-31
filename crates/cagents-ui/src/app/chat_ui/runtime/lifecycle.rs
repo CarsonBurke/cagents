@@ -295,6 +295,7 @@ impl Runtime {
     /// Hold a hidden chat's messages no longer, until it is left or its agent
     /// comes to rest again.
     pub(in crate::app) fn stop_holding(&mut self) {
+        self.left_messages = None;
         if self.held_since.take().is_some()
             && !self.is_visible()
             && let Err(error) = self.present()
@@ -308,7 +309,25 @@ impl Runtime {
     pub(in crate::app) fn held(&self) -> Option<(u64, usize)> {
         let since = self.held_since.filter(|_| !self.presents())?;
         let bytes = self.reader().map_or(0, |handle| handle.body_bytes());
-        Some((since, bytes))
+        let left = self.left_messages.as_ref().map_or(0, |(_, bytes)| *bytes);
+        Some((since, bytes + left))
+    }
+
+    /// Give up the connection before there is another. The messages only it
+    /// had stay here, so that they aren't sent again.
+    pub(in crate::app::chat_ui) fn give_up_connection(&mut self, meanwhile: Connection) {
+        if let Some(handle) = self.handle()
+            && let Some((snapshot, _)) = handle.resident_snapshot_with_clock()
+        {
+            self.left_messages = Some((snapshot, handle.body_bytes()));
+        }
+        self.connection = meanwhile;
+    }
+
+    /// Take up a connection, which has the chat's messages from here on.
+    pub(in crate::app::chat_ui) fn take_up_connection(&mut self, handle: Arc<ClientHandle>) {
+        self.connection = Connection::Live(handle);
+        self.left_messages = None;
     }
 
     /// Whether something here acts on the chat's metadata while it is hidden.

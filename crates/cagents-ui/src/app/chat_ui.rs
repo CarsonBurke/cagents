@@ -5367,6 +5367,9 @@ pub(super) struct Runtime {
     /// opened: since it was attached or left, or since its agent last came to
     /// rest. `None` once later ones have taken up what [`warm::HELD`] allows.
     held_since: Option<u64>,
+    /// The messages of a connection that was given up before there was
+    /// another, and their size.
+    left_messages: Option<(Arc<Snapshot>, usize)>,
     /// What the agent was last seen to be doing, which tells when it stops.
     followed: ActivityState,
     subagent_scroll: HashMap<String, view::Scroll>,
