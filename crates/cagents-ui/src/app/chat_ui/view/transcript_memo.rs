@@ -2449,6 +2449,13 @@ mod tests {
         }
     }
 
+    /// Where the first turn's first message is, below the gap above it.
+    fn first_message_row(runtime: &Runtime) -> usize {
+        let memo = runtime.transcript_memo.borrow();
+        let start = memo.turns[0].flat_range.start;
+        start + usize::from(memo.descriptors[start].space)
+    }
+
     #[test]
     fn invalidates_correctly_on_fold_copy_find_theme_width_and_history_prepend() {
         let mut items = seeded_turns(12);
@@ -2555,8 +2562,8 @@ mod tests {
         let after_dark = render(&runtime, 720.0, true);
         assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 30);
         // The rows above the first turn, such as the chat's beginning, take
-        // their colors as they are drawn.
-        let first = runtime.transcript_memo.borrow().turns[0].flat_range.start;
+        // their colors as they are drawn, and a gap has none.
+        let first = first_message_row(&runtime);
         assert_ne!(
             after_dark.descriptors[first].revision,
             before_theme.descriptors[first].revision
@@ -2581,7 +2588,7 @@ mod tests {
         });
         let after_prepend = render(&runtime, 320.0, true);
         assert!(after_prepend.descriptors.len() > before_len);
-        let first = runtime.transcript_memo.borrow().turns[0].flat_range.start;
+        let first = first_message_row(&runtime);
         assert!(
             after_prepend.descriptors[first]
                 .aliases
