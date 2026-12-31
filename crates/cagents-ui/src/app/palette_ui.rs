@@ -1617,10 +1617,15 @@ impl Cagents {
                     ));
                 }
                 if matches!(key, keyboard::Key::Character(_)) {
+                    self.palette.reassign = None;
                     self.palette.recording_error = Some(
                         "This key cannot trigger a shortcut. Use the number row for digit bindings."
                             .into(),
                     );
+                    return Some((
+                        focus_control(cagents_ui_settings::key_listener()),
+                        Projection::Full,
+                    ));
                 }
             }
             return Some((Task::none(), Projection::Unchanged));

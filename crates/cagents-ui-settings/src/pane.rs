@@ -5582,6 +5582,10 @@ mod keyboard_table_tests {
         );
         let mut messages = Vec::new();
         for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: center }),
+            Event::Window(iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )),
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         ] {

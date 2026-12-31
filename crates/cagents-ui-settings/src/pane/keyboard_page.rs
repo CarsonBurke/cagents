@@ -188,12 +188,14 @@ pub(super) fn filters<'a>(
     } else {
         Action::SelectConflictLayout(ConflictLayout::Active)
     });
-    interaction::press_beyond(
-        widget::row::with_children([by_key, conflicts.into()])
-            .spacing(space::XS)
-            .align_y(Alignment::Center),
+    let by_key = interaction::press_beyond(
+        by_key,
         listening.then_some(Action::LeaveKeys(Listening::Filter)),
-    )
+    );
+    widget::row::with_children([by_key, conflicts.into()])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 /// Controls on one surface filled with `fill`.

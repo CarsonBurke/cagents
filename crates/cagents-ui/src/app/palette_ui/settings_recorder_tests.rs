@@ -704,3 +704,97 @@ fn the_space_that_opens_a_recording_is_not_its_shortcut() {
     assert_eq!(app.palette.recording(), None, "a later one is recorded");
     assert_eq!(app.palette.recording_error, None);
 }
+
+#[test]
+fn undoing_a_shortcut_while_recording_stops_listening() {
+    let field = SettingsField::ShortcutToggleProjects;
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let default = app
+        .settings
+        .keyboard_shortcuts
+        .toggle_projects
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    drop(app.update_palette(Action::Record(Recording {
+        field,
+        replaces: Some(default.clone()),
+    })));
+    assert!(app.palette.recording().is_some());
+
+    drop(app.update(Message::SettingsDraftChanged {
+        field,
+        value: default,
+    }));
+    assert!(
+        app.palette.recording().is_none(),
+        "resetting or removing a shortcut must end an active recording"
+    );
+    assert!(app.palette.key_listener().listening.is_none());
+}
+
+#[test]
+fn switching_to_conflicts_or_searching_while_filtering_by_key_stops_listening() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    drop(app.update_palette(Action::FilterKey));
+    assert!(matches!(
+        app.palette.key_listener().listening,
+        Some(Listening::Filter)
+    ));
+
+    drop(app.update(Message::SelectConflictLayout(
+        cagents_ui_settings::ConflictLayout::Active,
+    )));
+    assert!(app.palette.key_listener().listening.is_none());
+
+    drop(app.update_palette(Action::FilterKey));
+    assert!(matches!(
+        app.palette.key_listener().listening,
+        Some(Listening::Filter)
+    ));
+    drop(app.update(Message::SettingsSearchChanged("toggle".into())));
+    assert!(app.palette.key_listener().listening.is_none());
+
+    drop(app.update_palette(Action::FilterKey));
+    assert!(matches!(
+        app.palette.key_listener().listening,
+        Some(Listening::Filter)
+    ));
+    drop(app.update(Message::SelectSettingsCategory(SettingsCategory::Keyboard)));
+    assert!(app.palette.key_listener().listening.is_none());
+}
+
+#[test]
+fn unrecordable_key_after_conflict_clears_reassign_offer() {
+    let field = SettingsField::ShortcutToggleProjects;
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    drop(app.update_palette(Action::Record(Recording::another(field))));
+
+    let taken = keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("p".into()),
+        modified_key: keyboard::Key::Character("P".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyP),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT,
+        text: None,
+        repeat: false,
+    };
+    drop(app.palette_key_event(&taken));
+    assert!(app.palette.reassign.is_some());
+
+    let numpad = keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("1".into()),
+        modified_key: keyboard::Key::Character("1".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Numpad1),
+        location: keyboard::Location::Numpad,
+        modifiers: keyboard::Modifiers::COMMAND,
+        text: None,
+        repeat: false,
+    };
+    drop(app.palette_key_event(&numpad));
+    assert!(
+        app.palette.reassign.is_none(),
+        "an unrecordable key must clear any stale Reassign offer"
+    );
+    assert!(app.palette.recording_error.is_some());
+}
