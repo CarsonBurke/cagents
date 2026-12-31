@@ -164,13 +164,7 @@ pub fn effort_label(effort: &str) -> Cow<'_, str> {
 
 /// The providers saved agent work can start, in the order the editors list
 /// them: those with native chat, which every saved launch runs as.
-pub const PROVIDERS: [Provider; 5] = [
-    Provider::Claude,
-    Provider::Codex,
-    Provider::Antigravity,
-    Provider::Muse,
-    Provider::Omp,
-];
+pub const PROVIDERS: [Provider; Provider::DISPLAY_ORDER.len()] = Provider::DISPLAY_ORDER;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelChoice {

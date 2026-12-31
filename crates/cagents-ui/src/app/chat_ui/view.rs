@@ -4569,13 +4569,8 @@ fn reasoning_elapsed(
 /// The providers a draft offers, in the order its picker lists them after
 /// its own.
 /// A provider without native chat is never offered.
-pub(super) const MODEL_FAMILIES: [Provider; 5] = [
-    Provider::Codex,
-    Provider::Claude,
-    Provider::Antigravity,
-    Provider::Muse,
-    Provider::Omp,
-];
+pub(super) const MODEL_FAMILIES: [Provider; Provider::MODEL_FAMILY_ORDER.len()] =
+    Provider::MODEL_FAMILY_ORDER;
 
 /// One provider's models, as a draft's picker offers them.
 struct Offer<'a> {
@@ -4588,13 +4583,7 @@ struct Offer<'a> {
 
 /// What a provider is called where its models are listed.
 pub(super) fn family_label(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Codex => "Codex",
-        Provider::Claude => "Claude",
-        Provider::Omp => "Other models",
-        Provider::Antigravity => "Antigravity",
-        Provider::Muse => "Muse",
-    }
+    provider.family_label()
 }
 
 /// Where a conversation runs, as its footer names it.

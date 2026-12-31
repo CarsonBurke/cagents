@@ -312,7 +312,7 @@ impl Mode {
                 Some(Self::Acp(Claude::BypassPermissions, BYPASS))
             }
             // A terminal alias, such as Muse's `untrusted`, names its meaning.
-            Provider::Antigravity | Provider::Muse => {
+            provider if provider.is_acp() => {
                 let meaning = provider.acp()?.mode_meaning(value);
                 let meaning = *provider
                     .permission_modes()
@@ -320,6 +320,7 @@ impl Mode {
                     .find(|mode| **mode == meaning)?;
                 Claude::parse(meaning).map(|mode| Self::Acp(mode, meaning))
             }
+            _ => None,
         }
     }
 
@@ -329,7 +330,7 @@ impl Mode {
             // By meaning only, so an agent's own alias of one meaning cannot
             // be read as another. Antigravity's bypass switch is named by its
             // meaning too.
-            Provider::Antigravity | Provider::Muse => {
+            provider if provider.is_acp() => {
                 let meaning = *provider
                     .permission_modes()
                     .iter()
@@ -470,7 +471,7 @@ impl Mode {
                 Self::Omp(Omp::Yolo),
             ],
             // Only the modes the agent has, the strictest of each tier.
-            Provider::Antigravity | Provider::Muse => {
+            provider if provider.is_acp() => {
                 let mut modes: Vec<_> = provider
                     .permission_modes()
                     .iter()
@@ -492,6 +493,7 @@ impl Mode {
                     .map(|(mode, meaning)| Self::Acp(mode, meaning))
                     .collect()
             }
+            _ => Vec::new(),
         }
     }
 }
@@ -1760,7 +1762,7 @@ fn launched_mode(
             };
             Mode::parse(provider, &mode?)
         }
-        Provider::Antigravity | Provider::Muse => {
+        provider if provider.is_acp() => {
             // Antigravity's sandbox and settings, which can restrict any
             // mode, including its bypass switch, cap it as a restriction.
             match provider {
@@ -1782,6 +1784,7 @@ fn launched_mode(
             }
             Mode::parse(provider, meaning)
         }
+        _ => None,
     }
 }
 

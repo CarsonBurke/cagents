@@ -91,6 +91,21 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     // requests its other questions use.
     approves_through_questions: true,
     acp: None,
+    chat_title: "OMP chat",
+    family_label: "Other models",
+    search_aliases: &["other models", "omp"],
+    login_args: None,
+    device_login_args: None,
+    home_variable: None,
+    preserved_env_prefixes: &[],
+    ambient_root_env_vars: &[
+        "HOME",
+        "PI_CONFIG_DIR",
+        "PI_CODING_AGENT_DIR",
+        "OMP_PROFILE",
+        "PI_PROFILE",
+        "XDG_DATA_HOME",
+    ],
     #[cfg(feature = "host")]
     forwards_to_native_child: false,
 };

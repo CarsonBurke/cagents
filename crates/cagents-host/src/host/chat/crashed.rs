@@ -123,7 +123,7 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
 pub(super) fn refusal(state: &HostState, source: &Session) -> Option<String> {
     let provider = source.launch.provider;
     let ours = match provider {
-        Provider::Antigravity | Provider::Muse => true,
+        provider if provider.is_acp() => true,
         // One on a shared server can still join it again.
         Provider::Codex => source.owns_codex_listener(),
         _ => false,

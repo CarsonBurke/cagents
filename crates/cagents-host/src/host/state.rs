@@ -2549,20 +2549,7 @@ fn canonicalize_with_missing_suffix(path: &std::path::Path) -> PathBuf {
 pub(in crate::host) fn conversation_root_variables(
     provider: crate::agent::Provider,
 ) -> &'static [&'static str] {
-    match provider {
-        crate::agent::Provider::Codex => &["HOME", "CODEX_HOME"],
-        crate::agent::Provider::Claude => &["HOME", "CLAUDE_CONFIG_DIR"],
-        crate::agent::Provider::Omp => &[
-            "HOME",
-            "PI_CONFIG_DIR",
-            "PI_CODING_AGENT_DIR",
-            "OMP_PROFILE",
-            "PI_PROFILE",
-            "XDG_DATA_HOME",
-        ],
-        crate::agent::Provider::Muse => &["HOME", "XDG_DATA_HOME"],
-        crate::agent::Provider::Antigravity => &["HOME"],
-    }
+    provider.ambient_root_env_vars()
 }
 
 fn terminal_conversation_root(
