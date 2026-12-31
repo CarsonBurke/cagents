@@ -1921,7 +1921,7 @@ fn copying_the_chats_of_a_removed_account_is_folded_away() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let source = app.account_ui.add_managed_fixture(Provider::Codex, 1091);
     let target = app.account_ui.add_managed_fixture(Provider::Codex, 1092);
-    let long = "a-very-long-address-that-has-no-room-on-one-line@a-long-domain.example.invalid";
+    let long = "a-long-address-with-no-room-on-one-line@a-long-domain.invalid";
     let account = app.account_ui.account(&target).unwrap().account.clone();
     app.choose_accounts_for_test(|registry| registry.set_label(&account, Some(long.into())));
     drop(app.update(Message::AccountUi(Action::Remove(source.clone()))));
