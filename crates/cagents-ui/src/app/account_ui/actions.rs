@@ -102,7 +102,8 @@ impl Cagents {
         &self,
         archived: bool,
     ) -> Vec<crate::automation_ui::AccountChoice> {
-        self.account_ui
+        let mut choices: Vec<_> = self
+            .account_ui
             .accounts
             .iter()
             .filter(|state| !state.account.is_brokered())
@@ -120,7 +121,21 @@ impl Cagents {
                 new_chats: !self.account_ui.registry.automatic(state.account.provider)
                     && self.account_ui.registry.is_default(&state.account),
             })
-            .collect()
+            .collect();
+        // Each provider's stay together, in the order the providers came.
+        let mut providers: Vec<Provider> = Vec::new();
+        for choice in &choices {
+            if !providers.contains(&choice.provider) {
+                providers.push(choice.provider);
+            }
+        }
+        choices.sort_by_cached_key(|choice| {
+            let provider = providers
+                .iter()
+                .position(|provider| *provider == choice.provider);
+            (provider, name_order(&choice.label))
+        });
+        choices
     }
 
     pub(in crate::app) fn automation_archived_account_choices(
@@ -5813,6 +5828,7 @@ impl Cagents {
             choosable,
             choices: AccountChoices {
                 accounts: &offered.accounts,
+                order: &offered.order,
                 current: running,
                 says_reset: self.settings.show_reset_countdown,
                 forecasts: Some(&self.account_ui.forecasts),
@@ -5891,14 +5907,14 @@ impl Cagents {
                 (
                     provider,
                     state
-                        .of(provider)
-                        // The default is always listed, so the choice shows
-                        // what new conversations actually start on.
-                        .filter(|account| {
+                        .by_name(state.of(provider).filter(|account| {
+                            // The default is always listed, so the choice shows
+                            // what new conversations actually start on.
                             account.usage().present
                                 || !account.account.is_system()
                                 || state.registry.is_default(&account.account)
-                        })
+                        }))
+                        .into_iter()
                         .map(|account| DefaultChoice {
                             id: account.id.clone(),
                             label: state.display_name(account),

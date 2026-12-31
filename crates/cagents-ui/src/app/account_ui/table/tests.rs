@@ -2110,6 +2110,30 @@ fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
 
 /// What `element`, laid out in `size`, names for a screen reader: each
 /// node's label, bounds and whether it can be used.
+/// What the status bar's accounts list says new chats start on.
+fn new_chats_start_on(app: &Cagents) -> Option<String> {
+    use iced::advanced::mouse;
+    use iced::runtime::{UserInterface, user_interface::Cache};
+
+    let mut renderer = crate::app::tests::headless_renderer();
+    let ui = UserInterface::build(
+        app.account_popover_content(),
+        iced::Size::new(420.0, 900.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+    tree.root()
+        .iter()
+        .chain(tree.children())
+        .map(|node| node.node())
+        .find(|node| {
+            node.label()
+                .is_some_and(|label| label.starts_with("New chats start on"))
+        })
+        .and_then(|node| node.value().map(str::to_owned))
+}
+
 fn accessible(
     element: Element<'_, Message>,
     size: iced::Size,
@@ -2898,10 +2922,10 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         "{chosen:?}"
     );
 
-    // The status bar's list puts "Auto" on the provider heading and uses
+    // The status bar's list says "Auto" beneath the accounts and uses
     // the short account name ("Own login") without repeating the provider.
     let list = rendered_texts(app.account_popover_content(), 360.0);
-    assert!(list.contains(&"Auto".to_owned()), "{list:?}");
+    assert_eq!(new_chats_start_on(&app).as_deref(), Some("Auto"));
     assert!(!list.contains(&"Default".to_owned()), "{list:?}");
     assert!(!list.contains(&"Managed account".to_owned()), "{list:?}");
     assert!(!list.contains(&"Linked account".to_owned()), "{list:?}");
@@ -2978,9 +3002,10 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         ),
         (false, None)
     );
-    let list = rendered_texts(app.account_popover_content(), 360.0);
-    assert!(list.contains(&"New chats".to_owned()), "{list:?}");
-    assert!(!list.contains(&"Auto".to_owned()), "{list:?}");
+    let chosen = app
+        .account_ui
+        .short_name(app.account_ui.account(&first).unwrap());
+    assert_eq!(new_chats_start_on(&app), Some(chosen));
     let chosen = accessible(details(&app, &first), iced::Size::new(360.0, 900.0));
     assert!(
         !chosen.iter().any(|(label, _, _)| *label == use_it),
@@ -3138,23 +3163,28 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
         let starts = app.starts_new_work(provider).unwrap();
         [&default, &other].map(|id| choice_of(&starts, app.account_ui.account(id).unwrap()))
     };
-    let tags = |app: &Cagents| {
-        let texts = rendered_texts(app.account_popover_content(), 360.0);
-        ["Default", "Used for new chats", "New chats", "Auto"]
-            .into_iter()
-            .filter(|tag| texts.iter().any(|text| text == tag))
-            .collect::<Vec<_>>()
+    // The list names the reader's choice throughout, and says where new
+    // chats start while it can't take them.
+    let instead = |app: &Cagents| {
+        assert_eq!(
+            new_chats_start_on(app),
+            Some(
+                app.account_ui
+                    .short_name(app.account_ui.account(&default).unwrap())
+            )
+        );
+        rendered_texts(app.account_popover_content(), 420.0)
+            .iter()
+            .any(|text| text.contains(" is out, so they start on "))
     };
     // It is used until it is out, however little is left.
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["New chats"]);
+    assert!(!instead(&app));
 
     app.account_ui
         .set_session_usage_fixture(&default, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::InUse]);
-    // Only the single account new chats actually start on carries "New chats"
-    // in the list; the out default's explanation lives in its details.
-    assert_eq!(tags(&app), ["New chats"]);
+    assert!(instead(&app));
     let default_details = rendered_texts(
         widget::column::with_children(
             app.account_popover_details(app.account_ui.account(&default).unwrap()),
@@ -3202,7 +3232,7 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     // With no other account to take it, new chats wait for the default.
     app.account_ui.set_session_usage_fixture(&other, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["New chats"]);
+    assert!(!instead(&app));
 }
 
 /// A new chat's composer says why it starts on another account than the

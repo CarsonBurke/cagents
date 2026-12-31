@@ -2453,9 +2453,10 @@ every key are documented in [Configuration](configuration.md).
 ### Account usage in the window
 
 **Accounts**, in the bar at the bottom of the window, lists every account under
-its agent, those that can take work first; pressing one shows each of its limits
-and, unless new chats already use it, a button such as **Use for new Claude
-chats**. The bar itself names an account you are using only while it is
+its agent, by name, with what is left of its weekly limit and when that resets.
+**New chats start on**, beneath an agent's accounts, chooses the account its new
+chats use, or **Auto**, which picks one for each chat by what every account has
+left. Pressing an account shows each of its limits. The bar itself names an account you are using only while it is
 running low, out of usage or signed out, with what is left of the limit that
 will stop it first and when that resets. To keep the figures of the agent in front
 in the bar, tick the limits
