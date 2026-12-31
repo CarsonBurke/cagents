@@ -690,6 +690,15 @@ fn the_popup_lists_accounts_by_name() {
     assert!(rows[3].contains("Out of usage until "), "{rows:?}");
     let labels = controls(app.account_popover_content(), 420.0);
     assert!(labels.contains(&"Manage accounts".to_owned()), "{labels:?}");
+    // Its week has plenty left, so the row says which limit is out.
+    let said = crate::app::chat_ui::tests::texts(
+        app.account_popover_content(),
+        iced::Size::new(420.0, 900.0),
+    );
+    assert!(
+        said.contains(&"5-hour limit is out · Weekly: 70% left".to_owned()),
+        "{said:?}"
+    );
 
     let now = app.account_ui.now_ms;
     let stopped = |id: &AccountId| {
@@ -714,24 +723,16 @@ fn the_popup_lists_accounts_by_name() {
 #[test]
 fn the_bar_previews_the_account_with_the_most_to_spare_where_cagents_picks() {
     let mut app = app();
-    let first = weekly_account(&mut app, Provider::Claude, 1, 0.93, 0.2);
-    let spare = weekly_account(&mut app, Provider::Claude, 2, 0.02, 0.1);
-    let mut forecasts = forecast::Forecasts::default();
-    forecasts.next_up.insert(
-        Provider::Claude,
-        forecast::NextUp {
-            account: spare.clone(),
-            remaining_basis_points: 9_800,
-            window_remaining_basis_points: 9_800,
-            window: crate::account::routing::ScoredWindow::Weekly,
-        },
-    );
-    app.account_ui.forecasts = Arc::new(forecasts);
+    let first = weekly_account(&mut app, Provider::Claude, 1, 0.97, 0.2);
+    // Behind its week's pace too, with 20% left and two of seven days to go:
+    // not worth recommending, but where the next chat starts.
+    let spare = weekly_account(&mut app, Provider::Claude, 2, 0.80, 0.1);
     let account = app.account_ui.account(&first).unwrap().account.clone();
     app.choose_accounts_for_test(|registry| {
         registry.set_default(&account);
         registry.set_automatic(Provider::Claude);
     });
+    app.account_ui.leads = forecast::leads(&app.forecast_inputs(), NOW);
     assert_eq!(named(&app), (vec![spare], Vec::new()));
 
     // One the reader chose is where new chats start, however little is left.

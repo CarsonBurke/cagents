@@ -27,7 +27,9 @@ use super::pointed::Pointer;
 ///
 /// A row spans the list, or nearly: a narrower control among the rows, such
 /// as a checkbox, an inline button or a row's own pop-out, is left to the
-/// keyboard, so hovering it never rings it. Nor does the pointer take the
+/// keyboard, so hovering it never rings it, and the pointer doesn't take the
+/// keyboard from it either: that would close a select's open menu as the
+/// pointer crossed a row on its way there. Nor does the pointer take the
 /// keyboard to a row that can't be pressed, where no row would show it.
 ///
 /// A list that opens beneath a resting pointer keeps the keyboard where it
@@ -134,6 +136,9 @@ impl<Message> PointerFocus<'_, Message> {
         // A row reports what is inside it before itself, so the last
         // control under the pointer is the outermost: the row.
         let width = layout.bounds().width * ROW_SHARE;
+        if probe.controls[focused].0.width < width {
+            return false;
+        }
         let Some(target) = probe.controls.iter().rposition(|(bounds, stop)| {
             *stop && bounds.width >= width && bounds.contains(position)
         }) else {
@@ -477,6 +482,24 @@ mod tests {
 
         focus(&mut element, &mut tree, None);
         assert_eq!(move_to(&mut element, &mut tree, 15.0), None);
+
+        // The narrow control keeps the keyboard while the pointer crosses
+        // the rows.
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut Retarget {
+                target: 4,
+                index: 0,
+            },
+        );
+        move_to(&mut element, &mut tree, 45.0);
+        let mut probe = Probe::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
+        assert_eq!(probe.focused, Some(4));
     }
 
     /// A key hides the hover of the row the pointer rests on, so the

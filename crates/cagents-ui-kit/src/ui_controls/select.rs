@@ -78,6 +78,7 @@ where
     width: Length,
     text_size: f32,
     quiet: bool,
+    in_list: bool,
 }
 
 /// Builds a [`Select`] control over `options`.
@@ -103,6 +104,7 @@ where
         width: Length::Shrink,
         text_size: design::text_body(),
         quiet: false,
+        in_list: false,
     }
 }
 
@@ -137,6 +139,13 @@ where
     /// as the icons of a bar are.
     pub fn quiet(mut self) -> Self {
         self.quiet = true;
+        self
+    }
+
+    /// Leaves the arrow keys to the list the control is in, which steps
+    /// through its rows with them, until Enter or Space opens the menu.
+    pub fn in_list(mut self) -> Self {
+        self.in_list = true;
         self
     }
 
@@ -610,12 +619,13 @@ where
             && !state.is_open
         {
             let opens = activation_key(key)
-                || matches!(
-                    key,
-                    keyboard::Key::Named(
-                        keyboard::key::Named::ArrowDown | keyboard::key::Named::ArrowUp
-                    )
-                );
+                || (!self.in_list
+                    && matches!(
+                        key,
+                        keyboard::Key::Named(
+                            keyboard::key::Named::ArrowDown | keyboard::key::Named::ArrowUp
+                        )
+                    ));
             if opens && !repeat {
                 state.focus_visible = true;
                 state.open(self.options.len(), self.selected);
@@ -1904,6 +1914,55 @@ mod tests {
             menu_node.bounds().y + menu_node.bounds().height <= node.bounds().y,
             "menu flips above trigger near viewport bottom"
         );
+    }
+
+    /// In a list, the arrows pass the select by, and Enter still opens it.
+    #[test]
+    fn a_select_in_a_list_leaves_the_arrows_to_it() {
+        use keyboard::key::Named;
+        let renderer = headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+        let opens = |in_list: bool, named: Named| {
+            let control = select(&["First", "Second"][..], Some(0), |index| index);
+            let mut element: Element<'_, usize> = if in_list {
+                control.in_list().into()
+            } else {
+                control.into()
+            };
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            tree.state.downcast_mut::<State>().focus();
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(named),
+                    modified_key: keyboard::Key::Named(named),
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            tree.state.downcast_ref::<State>().is_open
+        };
+        assert!(opens(false, Named::ArrowDown));
+        assert!(!opens(true, Named::ArrowDown));
+        assert!(!opens(true, Named::ArrowUp));
+        assert!(opens(true, Named::Enter));
     }
 
     /// A reader opens the select, hears the option the arrows reach, and picks one.

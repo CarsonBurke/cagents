@@ -208,16 +208,46 @@ fn window_of(snapshot: &UsageSnapshot, kind: WindowKind) -> Option<&account::Usa
     )
 }
 
+/// The account capacity routing puts first for each provider's next
+/// conversation as of `now`, Unix milliseconds, where it goes by figures.
+/// Unlike [`Forecasts::next_up`] it need not be worth recommending: every
+/// account may be behind its pace, and one of them still comes first.
+pub(super) fn leads(inputs: &[Input], now: u64) -> BTreeMap<Provider, AccountId> {
+    inputs
+        .iter()
+        .map(|input| input.account.provider)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|provider| {
+            Some((
+                provider,
+                first_by_capacity(inputs, provider, now)?.0.account,
+            ))
+        })
+        .collect()
+}
+
 /// The account with the most to spare among the listed accounts of
 /// `provider` in `inputs`, as of `now`, Unix milliseconds: the one
-/// [`routing::route_command`] picks by capacity, where it has at least two to
-/// choose between, chose on figures rather than for want of them, judged it
-/// safe, and the winner is ahead of its window's pace.
+/// [`first_by_capacity`] finds, where it is judged safe and is ahead of its
+/// window's pace.
 ///
 /// This is advice. The pane knows nothing of the conversations each account
 /// is running, which the daemon's own choice counts, so it must not claim
 /// the next conversation starts here.
 fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
+    // Behind its window's pace, the best is still not worth recommending.
+    first_by_capacity(inputs, provider, now)
+        .filter(|(next, safe)| {
+            *safe && next.remaining_basis_points > next.window_remaining_basis_points
+        })
+        .map(|(next, _)| next)
+}
+
+/// The listed account of `provider` that [`routing::route_command`] picks by
+/// capacity, and whether it is judged safe, where it has at least two to
+/// choose between and chose on figures rather than for want of them.
+fn first_by_capacity(inputs: &[Input], provider: Provider, now: u64) -> Option<(NextUp, bool)> {
     let accounts: Vec<CommandAccount> = inputs
         .iter()
         .filter(|input| {
@@ -255,19 +285,17 @@ fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
     let Ok(RoutingBasis::Capacity(score)) = &chosen.outcome else {
         return None;
     };
-    let window_remaining_basis_points = score.time_left_basis_points(now);
-    // Behind its window's pace, the best is still not worth recommending.
-    if !score.safe() || score.spare_basis_points() <= window_remaining_basis_points {
-        return None;
-    }
     evaluation
         .alternatives()
         .any(|(candidate, _)| candidate.outcome.is_ok())
-        .then(|| NextUp {
-            account: chosen.account.clone(),
-            remaining_basis_points: score.spare_basis_points(),
-            window_remaining_basis_points,
-            window: score.window,
+        .then(|| {
+            let next = NextUp {
+                account: chosen.account.clone(),
+                remaining_basis_points: score.spare_basis_points(),
+                window_remaining_basis_points: score.time_left_basis_points(now),
+                window: score.window,
+            };
+            (next, score.safe())
         })
 }
 
@@ -1315,14 +1343,12 @@ mod tests {
             None
         );
         // Routing's pick, when even it is behind its window's pace: 50% left
-        // with 71% of its week to go, against 30% with 86%.
+        // with 71% of its week to go, against 30% with 86%. It still leads.
+        let behind = [input(1, 0.5, 5 * DAY), input(2, 0.7, 6 * DAY)];
+        assert_eq!(next_up(&behind, Provider::Claude, NOW_MS), None);
         assert_eq!(
-            next_up(
-                &[input(1, 0.5, 5 * DAY), input(2, 0.7, 6 * DAY)],
-                Provider::Claude,
-                NOW_MS
-            ),
-            None
+            leads(&behind, NOW_MS),
+            BTreeMap::from([(Provider::Claude, behind[0].id.clone())])
         );
         // Another provider's accounts are not this one's.
         assert_eq!(

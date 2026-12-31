@@ -2108,8 +2108,6 @@ fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
     }
 }
 
-/// What `element`, laid out in `size`, names for a screen reader: each
-/// node's label, bounds and whether it can be used.
 /// What the status bar's accounts list says new chats start on.
 fn new_chats_start_on(app: &Cagents) -> Option<String> {
     use iced::advanced::mouse;
@@ -2134,6 +2132,8 @@ fn new_chats_start_on(app: &Cagents) -> Option<String> {
         .and_then(|node| node.value().map(str::to_owned))
 }
 
+/// What `element`, laid out in `size`, names for a screen reader: each
+/// node's label, bounds and whether it can be used.
 fn accessible(
     element: Element<'_, Message>,
     size: iced::Size,

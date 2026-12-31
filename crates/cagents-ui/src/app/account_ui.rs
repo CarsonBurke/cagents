@@ -254,6 +254,10 @@ pub(super) struct State {
     turned_off: BTreeSet<Provider>,
     /// How each account drains and when it runs out, read from the usage
     /// history while an accounts surface is open.
+    /// The account cagents would put first for each agent's next chat, by
+    /// the latest readings, which the status bar speaks for whether or not
+    /// anything shows the forecasts.
+    leads: BTreeMap<Provider, AccountId>,
     forecasts: Arc<forecast::Forecasts>,
     /// Whether forecasts are being computed.
     forecasting: bool,
@@ -581,6 +585,7 @@ impl State {
             saving_live: false,
             omp: OmpRecord::default(),
             turned_off: BTreeSet::new(),
+            leads: BTreeMap::new(),
             forecasts: Arc::default(),
             forecasting: false,
             forecast_again: false,

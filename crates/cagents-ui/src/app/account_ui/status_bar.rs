@@ -26,9 +26,15 @@ const RECENT_AGENTS: usize = 8;
 
 /// The popup list's column of what each account has left, its ring and its
 /// percent under `Weekly limit left`, and the one after it of when that
-/// resets: `23h 59m` at its widest.
+/// resets: `23h 59m` at its widest. Both at the default text size.
 const AMOUNT_WIDTH: f32 = 96.0;
 const RESETS_WIDTH: f32 = 56.0;
+
+/// [`AMOUNT_WIDTH`] and [`RESETS_WIDTH`] at the reader's text size.
+fn column_widths() -> (f32, f32) {
+    let scale = design::text_body() / design::TEXT_BODY;
+    ((AMOUNT_WIDTH * scale).ceil(), (RESETS_WIDTH * scale).ceil())
+}
 
 /// The accounts the bar shows.
 struct BarAccounts<'a> {
@@ -663,14 +669,16 @@ impl Cagents {
     }
 
     /// The account the next chat of `provider` is likeliest to start on.
-    /// Where cagents picks it, that is the one with the most to spare rather
-    /// than the one the registry holds as the default, which only terminals
-    /// start on then.
+    /// The project's own choice comes first. Where cagents picks it, that is
+    /// the one it would put first rather than the one the registry holds as
+    /// the default, which only terminals start on then.
     fn next_chat_account(&self, provider: Provider, now: Millis) -> AccountId {
-        self.most_to_spare(provider).map_or_else(
-            || self.account_ui.new_work_account(provider, now).id(),
-            |next| next.account.clone(),
-        )
+        if let Some(chosen) = self.project_account(provider) {
+            return chosen.id();
+        }
+        self.automatic_lead(provider)
+            .cloned()
+            .unwrap_or_else(|| self.account_ui.new_work_account(provider, now).id())
     }
 
     /// The account a provider's bar preview speaks for when no chat of that
@@ -1334,26 +1342,23 @@ impl Cagents {
                 .position(|account| account.id == *default)
                 .map(|index| index + 1),
         };
-        // A project's own choice comes before this one.
-        let label = if self.project_decides(provider) {
-            "New chats in other projects start on"
-        } else {
-            "New chats start on"
-        };
+        let label = "New chats start on";
         let choice = crate::ui_controls::field::select(options, selected, move |index| {
             Message::AccountUi(choices[index].clone())
         })
         .quiet()
+        .in_list()
         .id(new_chats_id(provider))
         .name(format!("{label}, {}", provider.label()));
-        let choice: Element<'_, Message> = if starts.default.is_none() {
-            crate::interaction::tooltip(
-                choice,
-                "cagents picks the account for each new chat by what every account has left.",
-            )
-        } else {
-            choice.into()
-        };
+        // Always wrapped, so choosing keeps the keyboard on the control.
+        let choice = crate::interaction::tooltip(
+            choice,
+            if starts.default.is_none() {
+                "cagents picks the account for each new chat by what every account has left."
+            } else {
+                "While this account is out, new chats start on another."
+            },
+        );
         let mut lines: Vec<Element<'_, Message>> = vec![
             widget::row::with_children(vec![
                 design::body(label)
@@ -1384,6 +1389,20 @@ impl Cagents {
                         "out"
                     },
                     state.short_name(instead),
+                ))
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .into(),
+            );
+        }
+        // A project's own choice comes before this one.
+        if let Some(own) = self
+            .project_account(provider)
+            .and_then(|own| state.account(&own.id()))
+        {
+            lines.push(
+                design::caption(format!(
+                    "New chats in this project start on {}.",
+                    state.short_name(own)
                 ))
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
@@ -1492,6 +1511,7 @@ impl Cagents {
                 summary.tone.text_class()
             })
             .into();
+        let (amount_width, resets_width) = column_widths();
         let figures: Element<'a, Message> = match fraction {
             Some(fraction) => widget::row::with_children(vec![
                 widget::container(
@@ -1502,10 +1522,10 @@ impl Cagents {
                     .spacing(space::S)
                     .align_y(Alignment::Center),
                 )
-                .width(AMOUNT_WIDTH)
+                .width(amount_width)
                 .into(),
                 widget::container(figure(resets.unwrap_or_default()).class(quiet()))
-                    .width(RESETS_WIDTH)
+                    .width(resets_width)
                     .into(),
             ])
             .spacing(design::list::GAP)
@@ -1513,7 +1533,7 @@ impl Cagents {
             .into(),
             // Words in place of a figure run on into the empty column.
             None => widget::container(amount)
-                .width(AMOUNT_WIDTH + design::list::GAP + RESETS_WIDTH)
+                .width(amount_width + design::list::GAP + resets_width)
                 .into(),
         };
 
@@ -1531,6 +1551,20 @@ impl Cagents {
                     .filter(|shorter| shorter.warns)
                     .map(|shorter| shorter.text),
             );
+        } else if let Some(lead) = lead.filter(|lead| lead.used < 1.0)
+            && let Some((spent, account::ShorterState::Out)) = account
+                .usage()
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.summary(now).shorter)
+        {
+            // Out for hours, under a heading that says the week.
+            notes.push(format!("{} limit is out", account::window_name(spent)));
+            notes.push(format!(
+                "{}: {}",
+                account::summary_label(lead),
+                usage_figure(lead.used, mode).text
+            ));
         }
         if read
             && let Some(age) = lead
@@ -1663,6 +1697,7 @@ fn popover_heading<'a>(provider: Option<Provider>, title: &'static str) -> Eleme
 
 /// What the rows' columns are, over where each starts.
 fn column_headings<'a>(mode: AccountUsageDisplay) -> Element<'a, Message> {
+    let (amount_width, resets_width) = column_widths();
     widget::container(
         widget::row::with_children(vec![
             iced::widget::Space::new().width(Length::Fill).into(),
@@ -1670,10 +1705,10 @@ fn column_headings<'a>(mode: AccountUsageDisplay) -> Element<'a, Message> {
                 AccountUsageDisplay::Left => "Weekly limit left",
                 AccountUsageDisplay::Used => "Weekly limit used",
             }))
-            .width(AMOUNT_WIDTH)
+            .width(amount_width)
             .into(),
             widget::container(one_line("Resets in"))
-                .width(RESETS_WIDTH)
+                .width(resets_width)
                 .into(),
         ])
         .spacing(design::list::GAP),
