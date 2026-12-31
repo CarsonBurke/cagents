@@ -1960,6 +1960,129 @@ class Proof(torture.TortureRun):
         return report
 
 
+def manual_schedule():
+    """Only run-now should start these bots, even across New Year's midnight."""
+    month = (time.gmtime().tm_mon + 1) % 12 + 1
+    return f"0 0 1 {month} *"
+
+
+class WaitingBot:
+    """A headless bot left on while its run waits for a command to be approved."""
+
+    ended = {"succeeded", "failed", "interrupted", "skipped", "cancelled"}
+
+    def __init__(self, proof):
+        self.proof = proof
+        self.token = proof.next_token("waiting-bot")
+        self.agent = self.execution = None
+        self.answered = False
+        self.result = None
+
+    def ask(self, *arguments):
+        return self.proof.cli(*arguments)[1]["data"]
+
+    def read(self):
+        return self.ask("automation", "show", self.bot)["automation"]
+
+    def run(self):
+        rows = self.ask("automation", "history", self.bot, "--limit", "10")["history"]["firings"]
+        if [row["id"] for row in rows] != [self.firing]:
+            raise RuntimeError("the bot no longer has just its original run")
+        row = rows[0]
+        if self.agent and (row.get("agent"), row.get("run")) != (self.agent, self.execution):
+            raise RuntimeError("the bot's original agent or execution changed")
+        return row
+
+    def request(self, run):
+        if run["state"] != "waiting" or not run.get("agent"):
+            return None
+        requests = self.ask("agent", "requests", run["agent"])["requests"]
+        return torture.find_matching_approval_request(requests, f"req-bash-{self.token}-", self.token)
+
+    def seed(self):
+        rc, made, _, err = self.proof.create_automation(
+            "Review the build", f"Check tests [torture-sched: {self.token} approve=bash]", cron=manual_schedule(),
+            permission_mode=None)
+        if rc:
+            raise RuntimeError(f"the waiting bot wasn't made: {err.strip()}")
+        made = made["data"]["automation"]
+        self.bot = made["id"]
+        self.ask("automation", "enable", self.bot, "--revision", str(made["revision"]), "--confirm")
+        self.before = self.read()
+        if not self.before["enabled"]:
+            raise RuntimeError("the waiting bot did not turn on")
+        self.firing = self.ask("automation", "run-now", self.bot, "--execution-revision",
+                               str(self.before["execution_revision"]), "--request-id", str(uuid.uuid4()),
+                               "--confirm")["firing"]["id"]
+        self.proof.launches_besides += 1
+
+        def waiting():
+            run = self.run()
+            if run["state"] in self.ended:
+                raise RuntimeError(f"the bot's run ended {run['state']} before it asked for approval")
+            return run if self.request(run) else None
+
+        if not (run := comes_true(waiting, 60.0)):
+            raise RuntimeError("the bot never waited for its command to be approved")
+        self.agent, self.execution = run["agent"], run["run"]
+        if not self.execution:
+            raise RuntimeError("the waiting bot has no execution")
+
+    def check_settings(self):
+        def kept(before, after):
+            # A new release can add settings of its own.
+            if isinstance(before, dict):
+                return isinstance(after, dict) and all(key in after and kept(value, after[key])
+                                                       for key, value in before.items())
+            return before == after
+        bot = self.read()
+        if bot["id"] != self.bot or not bot["enabled"] or not kept(self.before["definition"], bot["definition"]):
+            raise RuntimeError("the update turned the waiting bot off or changed its settings")
+
+    def finish(self):
+        self.check_settings()
+
+        def ready():
+            run = self.run()
+            if run["state"] in self.ended:
+                return run, None
+            if request := self.request(run):
+                return run, request
+            return None
+
+        found = comes_true(ready, 60.0)
+        if not found:
+            raise RuntimeError("the run neither ended nor offered its command for approval")
+        run, request = found
+        if request:
+            pending = {"kind": request["kind"], "token": self.token}
+            self.answered = self.proof._answer_once(self.agent, request, pending, kill_index=None)
+            if not self.answered:
+                raise RuntimeError("could not approve the bot's command")
+        elif run["state"] == "succeeded":
+            raise RuntimeError("the bot succeeded without approval")
+
+        def settled():
+            run = self.run()
+            return run["state"] in self.ended and not run.get("release_pending") and run
+
+        if not (run := comes_true(settled, 60.0)):
+            raise RuntimeError("the bot's run did not settle")
+        self.result = run["state"]
+        if self.answered and self.result != "succeeded":
+            raise RuntimeError(f"the bot's run {self.result} after approval")
+
+    def verify(self):
+        self.check_settings()
+        run = self.run()
+        if run["state"] != self.result or run.get("release_pending"):
+            raise RuntimeError("the bot's settled run changed")
+        events = Counter(row["event"] for row in self.proof.whole_ledger() if row.get("token") == self.token)
+        if events["sched_start"] != 1 or events["approval_asked"] != 1 or events["approval_answered"] != self.answered \
+                or events["sched_done"] != (self.result == "succeeded"):
+            raise RuntimeError(f"the bot's one run {self.result} but its provider saw {dict(events)}")
+
+
 class InstalledProof(Proof):
     """The same, for a release that its installer installed and that updates itself from a release feed.
 
@@ -1976,6 +2099,7 @@ class InstalledProof(Proof):
     restarted_ms = None  # how long the restart after the update took, with its checks
     terminal_close_retried = False
     bot = None  # one that goes on in one chat, which the window shows
+    waiting_bot = None
     github = None  # what both versions take for github.com
 
     def __init__(self, options):
@@ -2164,7 +2288,7 @@ class InstalledProof(Proof):
         """A bot that goes on in one chat, run once and shown in the window."""
         token = self.next_token("bot")
         rc, made, _, err = self.create_automation(f"Work of {BOT}", f"[torture-sched: {token} steps=1 sleep=0.2]",
-                                                  cron="0 0 1 1 *", session_mode="reuse", visibility="headfull")
+                                                  cron=manual_schedule(), session_mode="reuse", visibility="headfull")
         if rc != 0:
             raise RuntimeError(f"the bot wasn't made: {err.strip()}")
         made = made["data"]["automation"]
@@ -2372,6 +2496,14 @@ class InstalledProof(Proof):
                         raise
                     time.sleep(1.5)
             self.windows.wait_for(lambda titles: any(title.startswith("sh · ") for title in titles), "terminal in the window")
+
+    def hold_turns(self, kill_index):
+        # Start it after preparation and the wait for quiet, with the other work
+        # the first switch must find still going.
+        if self.bot and not self.waiting_bot:
+            self.waiting_bot = WaitingBot(self)
+            self.waiting_bot.seed()
+        super().hold_turns(kill_index)
 
     def replace_service(self, kill_index, pinned_pid, pinned_fd):
         target = self.route[kill_index]
@@ -2635,6 +2767,11 @@ class InstalledProof(Proof):
                 and (process["argv"][1:2] == ["--watch-window"]) == watchers]
 
     def settle_and_verify_end(self):
+        if self.waiting_bot:
+            try:
+                self.waiting_bot.finish()
+            except (KeyError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:
+                self.record_failure("bot_approval_lost", "schedules", str(error))
         super().settle_and_verify_end()
         self.verify_windows_end()
         self.verify_draft_unsent()
@@ -2645,6 +2782,11 @@ class InstalledProof(Proof):
             self.go_through_app()
         if getattr(getattr(self, "options", None), "restart", False):
             self.restart_after_update()
+        if self.waiting_bot and self.waiting_bot.result:
+            try:
+                self.waiting_bot.verify()
+            except (KeyError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:
+                self.record_failure("waiting_bot_changed", "schedules", str(error))
 
     def go_through_app(self):
         """Nothing in it ends the service, not even closing the last window."""
@@ -2787,6 +2929,8 @@ class InstalledProof(Proof):
         return {**super().report(), "restarted_ms": self.restarted_ms, "draft_left": self.draft_left,
                 "terminal_close_retried": self.terminal_close_retried,
                 "github_bytes": self.github and self.github.bytes,
+                "waiting_bot": self.waiting_bot and {"answered": self.waiting_bot.answered,
+                                                      "state": self.waiting_bot.result},
                 "app": list(self.app_parts)}
 
     def verify_windows_end(self):

@@ -4657,7 +4657,9 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   `--windows`, a bot that goes on in one chat also runs before the update, after it and
   after the restart, with its chat in view: the pane must follow it, and all its runs must
   be in one conversation. Releases up to 0.2.19 give a bot's chat away once a window
-  shows it, so under those it isn't opened.
+  shows it, so under those it isn't opened. A second bot waits for permission to run
+  a command during the update. Its run must end or let the user approve that same
+  command once. The bot must stay enabled with its settings intact through restart.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 
