@@ -1259,6 +1259,20 @@ class BackgroundTurn(unittest.TestCase):
         with closing(sqlite3.connect(self.store)) as db, db:
             db.execute("UPDATE agent_runs SET state = ? WHERE id='original'", (state,))
 
+    def test_an_unavailable_count_is_neither_no_agents_nor_a_stuck_agent(self):
+        for expected in (2, 0):
+            self.count = None
+            with patch.object(proof.time, "sleep", side_effect=lambda _: setattr(self, "count", expected)):
+                self.assertEqual(self.turn.count(), expected)
+        self.count = None
+        with patch.object(proof, "comes_true", side_effect=lambda check, _: check()):
+            with self.assertRaisesRegex(RuntimeError, "couldn't count"):
+                self.turn.count()
+        for malformed in (False, -1, "0"):
+            self.count = malformed
+            with self.assertRaisesRegex(RuntimeError, "couldn't count"):
+                self.turn.count()
+
     def test_carries_the_original_run_and_does_not_leave_work_running(self):
         self.turn.start(2, 1)
         self.turn.carried(self.leg, ())

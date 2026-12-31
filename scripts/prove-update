@@ -2036,9 +2036,17 @@ class BackgroundTurn:
     def count(self):
         # The read-only restart review counts every live subagent, even when
         # its chat isn't visible. This fixture starts no others.
-        _, answer, _, _ = self.proof.cli("daemon", "restart", "--check")
-        count = answer["data"]["background_subagents"]
-        if type(count) is not int or count < 0:
+        # A review can name the daemon but have no count while shutdown
+        # preflight is busy. Wait for an observation, including an actual zero.
+        count = None
+
+        def known():
+            nonlocal count
+            _, answer, _, _ = self.proof.cli("daemon", "restart", "--check")
+            count = answer["data"]["background_subagents"]
+            return count is not None
+
+        if not comes_true(known, 5.0) or type(count) is not int or count < 0:
             raise RuntimeError("the service couldn't count its background agents")
         return count
 
