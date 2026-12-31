@@ -287,8 +287,6 @@ struct Removed {
 impl Removed {
     fn new(another: bool) -> Self {
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let directory = tempfile::tempdir().unwrap();
-        open_session(&mut app, directory.path());
         let system = Account::system(Provider::Codex).id();
         app.account_ui.set_cli_for_test(Provider::Codex, another);
         let card = live_chat(&mut app, Some(KNOWN_THREAD));
@@ -300,6 +298,9 @@ impl Removed {
             .insert("CODEX_HOME".into(), "/removed-account".into());
         Hold::Pinned.record(&mut source.launch.recipe);
         app.install_chat_session(card, source.clone());
+        // Saved from the start as it is on that account.
+        let directory = tempfile::tempdir().unwrap();
+        open_session(&mut app, directory.path());
         app.persist();
         flush_session(&app);
         app.chat_forget(card);
@@ -440,7 +441,11 @@ fn only_a_chat_that_works_is_in_the_way_of_a_removal() {
     assert_eq!(app.cards_in_the_way(&removed), []);
 
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    assert!(handle.observe_activity_for_test(crate::agent::ActivityState::Working));
+    handle.replace_snapshot_for_test(Snapshot {
+        ready: true,
+        busy: true,
+        ..(*handle.snapshot()).clone()
+    });
     assert_eq!(app.cards_in_the_way(&removed), [card]);
 }
 

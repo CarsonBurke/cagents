@@ -35958,7 +35958,13 @@ fn a_chat_whose_account_was_removed_can_still_be_read() {
         chat::Recovery::Account(None),
     );
     assert_eq!(chat_runtime(&app, card).session, session);
-    assert!(chat_runtime(&app, card).wants_saved_view());
+    assert!(
+        matches!(
+            chat_runtime(&app, card).saved_view,
+            Some(saved_view::SavedView::Opening(_))
+        ),
+        "its history is being read"
+    );
     assert!(app.account_recovery_controls(card).is_some());
 }
 
@@ -36231,6 +36237,8 @@ fn an_antigravity_draft_keeps_restore_controls_when_its_cached_account_is_listed
 fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.account_ui.alias_addresses_for_test();
+    // With another account to go on with, the chat would ask nothing.
+    app.account_ui.set_cli_for_test(Provider::Codex, false);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
     let directory = tempfile::tempdir().unwrap();
     let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
@@ -37654,8 +37662,8 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
         );
         assert!(app.chat_ui.removed_accounts.contains(&card));
         assert_eq!(
-            app.notices.recent().next().unwrap().notice.message,
-            WORKSPACE_HOLDS_START
+            chat_runtime(&app, card).composer_note(),
+            Some(WORKSPACE_HOLDS_START)
         );
         app.set_workspace_reopening(None);
 
@@ -37680,13 +37688,9 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             assert!(!app.chat_start_pending(card));
             assert!(app.chat_ui.retiring.is_empty());
             assert!(app.chat_ui.removed_accounts.contains(&card));
-            assert!(matches!(
-                app.cards.get(&card),
-                Some(CardRuntime::Failed(failure)) if failure.message() == "The saved account was removed"
-            ));
             assert_eq!(
-                app.notices.recent().next().unwrap().notice.message,
-                WAITING_FOR_WORKSPACE
+                chat_runtime(&app, card).composer_note(),
+                Some(WAITING_FOR_WORKSPACE)
             );
             assert_eq!(saved(&app), CardKind::Chat(source.clone()));
             app.set_workspace_reopening(None);

@@ -291,11 +291,14 @@ impl Cagents {
         {
             return Some((next.account.clone(), next.chosen));
         }
+        let own = self.chat_account(launch.provider, &launch.recipe);
         self.account_for_work_in(
             launch.provider,
             &launch.recipe.working_directory,
             runtime.chosen_model().id,
         )
+        // The list can be behind the daemon that just refused this one.
+        .filter(|account| own != Some(account.id()))
         .map(|account| (account, false))
     }
 

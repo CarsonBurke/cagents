@@ -1794,14 +1794,16 @@ fn removal_question<'a>(app: &'a Cagents, account: &'a AccountState) -> Element<
             .into(),
         asked_line(if forget {
             "Its login and files stay where they are."
-        } else if provider == Provider::Antigravity {
-            // Its chats are tied to the account's own folder.
-            "You can restore it later by signing in again. Until then, its chats can only be read."
         } else {
             "You can restore it later by signing in again."
         }),
     ];
-    if provider != Provider::Antigravity && !state.has_other_account(account) {
+    if provider == Provider::Antigravity {
+        // They are tied to the account's own folder.
+        rows.push(asked_line(
+            "Until you add it again, its chats can only be read.",
+        ));
+    } else if !state.has_other_account(account) {
         rows.push(asked_line(format!(
             "Its chats can be read, and go on once you add another {} account.",
             provider.label()

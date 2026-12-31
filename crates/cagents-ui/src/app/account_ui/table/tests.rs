@@ -1844,8 +1844,7 @@ fn answer(app: &Cagents, label: &str) -> Vec<Message> {
 #[test]
 fn removing_an_account_is_one_short_question() {
     const RESTORE: &str = "You can restore it later by signing in again.";
-    const READ: &str =
-        "You can restore it later by signing in again. Until then, its chats can only be read.";
+    const READ: &str = "Until you add it again, its chats can only be read.";
     const ADD: &str = "Its chats can be read, and go on once you add another Codex account.";
     const STAYS: &str = "Its login and files stay where they are.";
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -1858,7 +1857,8 @@ fn removing_an_account_is_one_short_question() {
         (&managed, "Remove", true, vec![RESTORE]),
         // Without another account, its chats wait for one.
         (&managed, "Remove", false, vec![RESTORE, ADD]),
-        (&antigravity, "Remove", true, vec![READ]),
+        // cagents never signs out of one, and its chats stay with its files.
+        (&antigravity, "Forget", true, vec![STAYS, READ]),
         (&linked, "Forget", true, vec![STAYS]),
     ] {
         let provider = app.account_ui.account(id).unwrap().account.provider;
