@@ -513,6 +513,21 @@ mod tests {
         };
         let mut cases = vec![
             (
+                ProtocolError::new(
+                    ProtocolErrorCode::UntraceableChatOwner,
+                    "Diagnostic wording",
+                    false,
+                ),
+                "untraceable_chat_owner",
+                vec![
+                    (CANDIDATE_LINE_PROTOCOL, ProtocolErrorCode::InvalidRequest),
+                    (230, ProtocolErrorCode::InvalidRequest),
+                    (231, ProtocolErrorCode::UnprovenChatOwner),
+                    (332, ProtocolErrorCode::UnprovenChatOwner),
+                    (334, ProtocolErrorCode::UntraceableChatOwner),
+                ],
+            ),
+            (
                 ProtocolError::new(ProtocolErrorCode::StoreBusy, "database is locked", true),
                 "store_busy",
                 vec![
@@ -680,6 +695,53 @@ mod tests {
                 // Encoding an older frame must not change unscoped JSON output.
                 assert_eq!(serde_json::to_value(&error).unwrap()["code"], json);
             }
+        }
+    }
+
+    /// A queued draft comes back on the same response as a refused resume.
+    /// The older client must still be able to read both, without a second call.
+    #[test]
+    fn an_untraceable_owner_is_restated_conservatively_inside_a_queued_resume() {
+        use crate::terminal_ipc::{
+            ExitedQueuePage, ServerEnvelope, ServerEnvelopeRef, ServerResponse, read_frame,
+            write_frame,
+        };
+        let proof = crate::model::HostSessionProof {
+            host_session_id: "queued-resume".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let source = crate::model::TerminalId::new();
+        let queued = ExitedQueuePage {
+            receipt: uuid::Uuid::new_v4(),
+            total: 3,
+            offset: 0,
+            bytes: vec![1, 2, 3],
+        };
+        let reply = |code| ServerMessage::Response {
+            response: ServerResponse::ChatResumePreparedWithQueue {
+                source,
+                queued: Some(queued.clone()),
+                prepared: Err(ProtocolError::new(code, "Diagnostic wording", false)),
+            },
+        };
+        for (version, expected) in [
+            (332, ProtocolErrorCode::UnprovenChatOwner),
+            (334, ProtocolErrorCode::UntraceableChatOwner),
+        ] {
+            let mut frame = Vec::new();
+            write_frame(
+                &mut frame,
+                &ServerEnvelopeRef {
+                    version,
+                    request_id: Some(17),
+                    proof: &proof,
+                    message: &reply(ProtocolErrorCode::UntraceableChatOwner),
+                },
+            )
+            .unwrap();
+            let decoded: ServerEnvelope = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+            assert_eq!(decoded.message, reply(expected), "at protocol {version}");
         }
     }
 

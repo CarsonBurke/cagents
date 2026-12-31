@@ -19,7 +19,7 @@ use super::{
     WORKTREE_HEAD_COMPARISON,
     failure::{
         ACCOUNT_SWITCH_SOURCE_CLOSED, MANAGED_ACCOUNT_REMOVED, TERMINAL_HANDOFF_SOURCE_CLOSED,
-        TYPED_REFUSALS,
+        TYPED_REFUSALS, UNTRACEABLE_CHAT_OWNER,
     },
     peer_encoding::{NOT_ADMITTED_ERROR, STORE_BUSY_ERROR},
 };
@@ -655,6 +655,11 @@ const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
         "cagents::terminal::ipc::ProtocolErrorCode",
         "managed_account_removed",
         MANAGED_ACCOUNT_REMOVED,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "untraceable_chat_owner",
+        UNTRACEABLE_CHAT_OWNER,
     ),
 ];
 

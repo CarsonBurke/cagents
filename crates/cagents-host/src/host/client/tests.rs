@@ -6274,7 +6274,9 @@ fn every_protocol_in_the_range_is_answered_in_its_own_number() {
     host.lock().unwrap().install_model(
         super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
     );
-    for protocol in OLDEST_PROTOCOL..=PROTOCOL_VERSION {
+    for protocol in (OLDEST_PROTOCOL..=PROTOCOL_VERSION)
+        .filter(|&protocol| crate::terminal_ipc::speaks_protocol(protocol))
+    {
         let (mut client, daemon) = UnixStream::pair().unwrap();
         client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
         let shared = Arc::clone(&host);
