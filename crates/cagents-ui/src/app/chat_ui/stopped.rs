@@ -207,6 +207,10 @@ impl Cagents {
     }
 }
 
+/// Said of a chat this window asked to join and was refused.
+pub(super) const JOIN_REFUSED: &str =
+    "This window couldn't join the chat. It may still be running.";
+
 impl Runtime {
     /// Whether the provider stopped by itself and its daemon can start it
     /// again in this chat.
@@ -302,10 +306,7 @@ impl Runtime {
             return true;
         }
         // Why it couldn't be joined has to be read, also by who sends.
-        if fresh_available
-            || self.agent_may_still_run()
-            || self.start_blocked == Some(blocked_recovery::Reopen::NotAttached)
-        {
+        if fresh_available || self.agent_may_still_run() || self.join_was_refused() {
             return false;
         }
         if self.disconnected {
@@ -371,8 +372,6 @@ impl Runtime {
         if let Some(reopen) = self.start_blocked {
             let guidance = if self.agent_may_still_run() {
                 blocked_recovery::unproven_guidance("Send again", unresumable, &self.computer())
-            } else if reopen == blocked_recovery::Reopen::NotAttached {
-                self.error.clone().unwrap_or_default()
             } else {
                 reopen.guidance(
                     unresumable,
@@ -823,6 +822,12 @@ impl Runtime {
             && self.auth_error().is_none()
     }
 
+    /// Whether the daemon wouldn't let this window join the chat, which it
+    /// gives its own reason for under Details.
+    fn join_was_refused(&self) -> bool {
+        self.start_blocked == Some(blocked_recovery::Reopen::NotAttached)
+    }
+
     /// Whether that line says instead that the attempt the reader asked for
     /// failed, and nothing of the window's own attempts.
     fn shows_failed_connection(&self) -> bool {
@@ -941,7 +946,7 @@ impl Runtime {
         if self.agent_may_still_run() {
             return self.still_running_card(shown(stopped));
         }
-        if self.disconnected && self.shows_failed_connection() {
+        if self.disconnected && (self.shows_failed_connection() || self.join_was_refused()) {
             return self.connection_failed_card(shown(stopped));
         }
         self.stopped_notice(shown(stopped))
@@ -959,6 +964,9 @@ impl Runtime {
     /// The card for a chat its reader asked to connect, and that didn't.
     fn connection_failed_card(&self, stopped: Stopped) -> Element<'static, Message> {
         let mut said = self.connection_cause();
+        if said.is_empty() && self.join_was_refused() {
+            said = JOIN_REFUSED.to_owned();
+        }
         if self.composer_has_draft() {
             if !said.is_empty() {
                 said.push(' ');

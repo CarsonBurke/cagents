@@ -2826,9 +2826,11 @@ pub(super) mod tests {
                 assert_eq!(runtime.send_refusal(false), None, "{case}");
                 let said = visible_text(&app, card);
                 let place = |text: &str| said.iter().position(|said| said == text);
-                assert!(place(REASON).is_some(), "{case}: {said:?}");
+                assert!(place(stopped::JOIN_REFUSED).is_some(), "{case}: {said:?}");
                 assert!(place("Retry").is_some(), "{case}: {said:?}");
-                assert!(place("Retry") < place("Close"), "{case}: {said:?}");
+                assert!(place("Details").is_some(), "{case}: {said:?}");
+                let headline = format!("{} didn't connect", provider.label());
+                assert!(place(&headline).is_some(), "{case}: {said:?}");
                 let said = said.join("\n");
                 for absent in [CLOSE_GUIDANCE, "can't take new messages", "once you send"] {
                     assert!(!said.contains(absent), "{case}: {said}");

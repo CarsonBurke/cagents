@@ -237,8 +237,8 @@ impl Reopen {
             (Self::UnnamedAgent, _) => UNNAMED_AGENT_BODY.to_owned(),
             _ if draft => DRAFT_GUIDANCE.to_owned(),
             // The headline says it all, and Retry is beside it. A chat that
-            // couldn't be joined gives the daemon's reason instead (see
-            // `Runtime::stopped_with_offer`).
+            // couldn't be joined has a card of its own (see
+            // `Runtime::connection_failed_card`).
             (Self::UpdateStopped | Self::DaemonLost | Self::NotAttached, _) => String::new(),
             (Self::ProjectClosed(_), _) => PROJECT_CLOSED_GUIDANCE.to_owned(),
             (Self::Unproven, true) => FRESH_EXPLANATION.to_owned(),
