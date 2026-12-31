@@ -1663,11 +1663,13 @@ notice a loss while nothing passes through the connection. The checkout's next
 build then takes the place once the host has heard nothing for three minutes.
 
 A build with `CAGENTS_BUILD_IDLE=queued` can wait: each build without it that
-comes up to two hours later still gets a slot first. One that comes later than
-that does not, so a build that can wait always gets its turn. Set it for what
-nobody is waiting for. The mark counts only while waiting for a slot. A build
-that has one takes the host's memory shares in turn like any other, and only
-its separate test phase runs at a lower priority. To move a waiting build up,
+comes up to two hours later still gets a slot first, and so does a merge
+train's (below) up to three hours later. One that comes later than that does
+not, so a build that can wait always gets its turn. Set it for what nobody is
+waiting for. The mark counts only while waiting for a slot. A build that has
+one takes the host's memory shares in turn like any other, and only its
+separate test phase runs at a lower priority. `CAGENTS_BUILD_IDLE=1`, for a
+build in the background of every other, gives way in line in the same way. To move a waiting build up,
 stop it and run it again without the setting: it goes by when it first got in
 line.
 

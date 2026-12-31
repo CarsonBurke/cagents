@@ -18,6 +18,7 @@ import marshal
 import os
 import pwd
 import resource
+import runpy
 import select
 from pathlib import Path
 import shlex
@@ -4086,6 +4087,52 @@ class RemoteRun(unittest.TestCase):
             self.assertEqual([path for _, path in after.ahead()], [within.path, patient.path])
             for one in (patient, within, after):
                 one.step_out()
+
+    def test_a_build_that_can_wait_or_runs_in_the_background_gives_way(self):
+        for idle, train, standing in ((None, False, ""), ("0", False, ""), ("queued", False, "yields"),
+                                      ("1", False, "yields"), ("queued", True, "train")):
+            with self.subTest(idle=idle, train=train):
+                environment = {} if idle is None else {"CAGENTS_BUILD_IDLE": idle}
+                build = SimpleNamespace(environment=environment, in_train=lambda top, train=train: train)
+                self.assertEqual(offload.Offload.standing(build, "/checkout"), standing)
+
+    def test_builds_of_older_gates_and_ones_that_can_wait_share_a_line(self):
+        older = runpy.run_path(str(ROOT / "tests/fixtures/cargo-offload-place-90.py"))["Place"]
+        place = self.places()
+        def order(base):
+            """The line as each gate's builds see it."""
+            seen = [[os.path.basename(path) for _, path in
+                     sorted((since, path) for path, since, waiting in kind(base, "").places() if waiting)]
+                    for kind in (older, place)]
+            self.assertEqual(*seen)
+            return seen[0]
+        def name(one):
+            return os.path.basename(one.path)
+        with self.slots() as base:
+            before, patient, after = older(base, "before"), place(base, "patient", yields=True), older(base, "after")
+            train, new = older(base, "train", offload.TRAIN_LEAD), place(base, "new")
+            for one in (before, patient, after, train, new):
+                one.enter()
+            self.assertEqual(order(base), [name(one) for one in (train, before, after, new, patient)])
+            # The older gate's build waits for none that can wait.
+            for one in (train, before):
+                one.step_out()
+            after.wait(lambda ahead: self.fail(f"{ahead} ahead"))
+            # Each gate's build takes over the place the other's left.
+            for left, back in ((after, place(base, "after")), (new, older(base, "new"))):
+                left.leave()
+                back.enter()
+                self.assertEqual((back.returned, back.since), (True, left.since))
+                back.step_out()
+            # An older gate doesn't know when one that can wait came, so its
+            # build gets in line as one that comes now.
+            patient.leave()
+            back = older(base, "patient")
+            back.enter()
+            self.assertTrue(back.returned)
+            self.assertAlmostEqual(back.since / 1e9, time.time(), delta=HANG_GUARD)
+            back.step_out()
+            self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
 
     def test_a_place_goes_by_when_it_was_taken_whether_or_not_the_build_can_wait(self):
         place = self.places()

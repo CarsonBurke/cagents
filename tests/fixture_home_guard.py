@@ -162,6 +162,7 @@ NOT_APPLICABLE = {
     "lib/fixture-home.sh": "shared guard definition, not an executable provider",
     "lib/fixture-home.js": "shared guard definition for future JavaScript fixtures",
     "lib/fixture-link.py": "relay library loaded by the guarded fixture SSH entry point",
+    "cargo-offload-place-90.py": "library of an older build gate; writes only in the slot directory its test gives it",
     "lib/palette.sh": "opens the command palette for the guarded scenes; writes nothing",
     "lib/scene-agents.sh": "agents the guarded scenes start; writes only the frames and turns paths they checked",
 }
