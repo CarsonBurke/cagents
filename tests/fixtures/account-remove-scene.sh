@@ -50,9 +50,10 @@ for run in json.load(sys.stdin)["runs"]:
         break' "$1" "$2" || :
 }
 ask() { # opens Accounts and asks to remove the account
-    "$ne" drive click 40,886 >/dev/null
-    "$ne" drive wait Manage --timeout 15 >/dev/null
-    "$ne" drive click Manage >/dev/null
+    "$ne" drive click 19,887 >/dev/null
+    "$ne" drive wait 'Manage accounts' --timeout 15 >/dev/null
+    step menu
+    "$ne" drive click 'Manage accounts' >/dev/null
     "$ne" drive wait 'Add account' --timeout 15 >/dev/null
     sleep 2
     step accounts
