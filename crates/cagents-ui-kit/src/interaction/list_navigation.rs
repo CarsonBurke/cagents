@@ -140,6 +140,51 @@ impl UniformRows {
         self.rows(scroll, view, count, row, false)
     }
 
+    /// Like [`Self::options`], building only rows in `built` and keying each
+    /// row's widget state by a caller-supplied stable identity instead of its
+    /// list index, so rows whose index shifts keep their widget state and
+    /// retained subtrees intact.
+    pub fn options_keyed<'a, Key, Message: 'a>(
+        self,
+        built: std::ops::Range<usize>,
+        count: usize,
+        mut row: impl FnMut(usize) -> (Key, Element<'a, Message>),
+    ) -> Element<'a, Message>
+    where
+        Key: Copy + Eq + std::hash::Hash + 'static,
+    {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum Slot<K> {
+            Before,
+            Row(K),
+            After,
+        }
+
+        let built = built.start.min(count)..built.end.min(count);
+        let room = |rows: usize| -> Element<'a, Message> {
+            iced::widget::Space::new().height(self.span(rows)).into()
+        };
+        let mut rows = Vec::with_capacity(built.len() + 2);
+        if built.start > 0 {
+            rows.push((Slot::Before, room(built.start)));
+        }
+        rows.extend(built.clone().map(|index| {
+            let (key, element) = row(index);
+            (Slot::Row(key), element)
+        }));
+        if built.end < count {
+            rows.push((Slot::After, room(count - built.end)));
+        }
+        super::keyed_list::vertical_observed(
+            rows,
+            self.gap,
+            self.column_padding(),
+            iced::Length::Fill,
+            None,
+            None,
+        )
+    }
+
     fn rows<'a, Message: 'a>(
         self,
         scroll: f32,
@@ -266,13 +311,24 @@ impl UniformRows {
         count: usize,
         on_scroll: impl Fn(f32, f32) -> Message + 'a,
     ) -> Element<'a, Message> {
-        report_scroll_when(
+        self.report_scroll_with(
             scrollable,
-            list.built,
-            &list.seen,
+            list,
             move |now, known| self.rebuilds(now, known, count),
             on_scroll,
         )
+    }
+
+    /// Like [`Self::report_scroll`], with a caller-supplied rebuild predicate
+    /// matching a custom row window (for example with [`Self::options_keyed`]).
+    pub fn report_scroll_with<'a, Message: 'a>(
+        self,
+        scrollable: impl Into<Element<'a, Message>>,
+        list: &'a ListScroll,
+        should_report: impl Fn((f32, f32), (f32, f32)) -> bool + 'a,
+        on_scroll: impl Fn(f32, f32) -> Message + 'a,
+    ) -> Element<'a, Message> {
+        report_scroll_when(scrollable, list.built, &list.seen, should_report, on_scroll)
     }
 
     /// Whether a list of `count` scrolled to `scroll` in a view `view` tall
