@@ -622,13 +622,14 @@ where
             state.cancel_pastes();
             state.dragging_state = None;
         }
+        // With its line breaks, or the end of the text isn't where it is.
         let old_value = state
             .value
             .raw()
             .buffer()
             .lines
             .iter()
-            .map(|l| l.text())
+            .flat_map(|l| [l.text(), l.ending().as_str()])
             .collect::<String>();
         if state.is_secure != self.is_secure
             || old_value != self.value.to_string()
@@ -1471,11 +1472,15 @@ pub fn layout<Message>(
     layout::Node::with_children(limits.resolve(width, size.height, size), nodes)
 }
 
-/// What of `text` goes in as it is pasted or dropped.
+/// What of `text` goes in as it is pasted or dropped. One line copied with its
+/// line break goes in without it, or what is typed next would be on another
+/// line, which doesn't show.
 fn pasted_text(text: &str, keeps_lines: bool) -> String {
-    let line = |c| keeps_lines && matches!(c, '\n' | '\t');
+    let line = text.trim_end_matches(['\r', '\n']);
+    let text = if line.contains('\n') { text } else { line };
+    let kept = |c| keeps_lines && matches!(c, '\n' | '\t');
     text.chars()
-        .filter(|c| !c.is_control() || line(*c))
+        .filter(|c| !c.is_control() || kept(*c))
         .collect()
 }
 
@@ -3283,7 +3288,7 @@ fn measure_cursor_and_scroll_offset(
         .cursor_position(0, byte_index, affinity)
         .or_else(|| {
             // Of several lines only the first shows, and what is past it is at its end.
-            let end = value.to_string().find('\n')?;
+            let end = value.to_string().find(['\r', '\n'])?;
             paragraph.cursor_position(0, end.min(byte_index), affinity)
         })
         .unwrap_or(Point::ORIGIN);
