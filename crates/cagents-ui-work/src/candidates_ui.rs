@@ -964,28 +964,34 @@ impl State {
         self.deletions.get(&self.item(row)?.worktree.as_ref()?.path)
     }
 
-    /// Whether the list, where it is on screen, shows the row of the work in
-    /// `worktree` with room for why it couldn't be deleted: not folded away,
-    /// filtered out, scrolled past, at the bottom edge or under a page.
-    pub fn shows_failed_deletion(&self, worktree: &Path) -> bool {
-        if self.page.is_some() || !self.ready() {
-            return false;
-        }
-        let is_it = |line: &Line| {
-            matches!(line, Line::Row(row) if self.item(&self.rows[*row])
-                .and_then(|item| item.worktree.as_ref())
-                .is_some_and(|tree| tree.path == worktree))
-        };
-        let Some(line) = self.lines.iter().position(is_it) else {
-            return false;
-        };
-        // A row that isn't built is far from view.
-        let Some((row_top, row_bottom)) = self.row_places.borrow().get(&self.keys[line]).copied()
-        else {
-            return false;
+    /// Worktrees whose rows have room to explain a refusal here. A folded,
+    /// filtered, offscreen or covered row can't take the place of a notice.
+    pub fn deletion_rows_in_view(&self) -> impl Iterator<Item = &Path> {
+        let lines: &[_] = if self.page.is_none() && self.ready() {
+            &self.lines
+        } else {
+            &[]
         };
         let (top, view) = self.scroll.get();
-        row_top >= top && row_bottom + list::failure_growth() <= top + view
+        let places = self.row_places.borrow();
+        lines.iter().zip(&self.keys).filter_map(move |(line, key)| {
+            let Line::Row(row) = line else { return None };
+            let &(start, end) = places.get(key)?;
+            if start < top || end + list::failure_growth() > top + view {
+                return None;
+            }
+            Some(
+                self.item(&self.rows[*row])?
+                    .worktree
+                    .as_ref()?
+                    .path
+                    .as_path(),
+            )
+        })
+    }
+
+    pub fn shows_failed_deletion(&self, worktree: &Path) -> bool {
+        self.deletion_rows_in_view().any(|path| path == worktree)
     }
 
     /// The rows folded under `fold` that selecting it selects: those whose

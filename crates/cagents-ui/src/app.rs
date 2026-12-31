@@ -2538,10 +2538,7 @@ impl Application for Cagents {
                 widget::Id::new("device.switch.advice.said"),
                 switch_advice,
             ),
-            crate::interaction::said(
-                widget::Id::new("worktree.deletion.said"),
-                self.project_ui.failure_said(),
-            ),
+            self.project_ui.deletion_announcements(),
         ])
         .width(Length::Fill)
         .height(Length::Fill)
