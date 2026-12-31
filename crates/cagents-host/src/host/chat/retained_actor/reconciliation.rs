@@ -178,35 +178,11 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
                     continue;
                 }
             };
-            let mut taken_set: BTreeSet<String> = taken_list.into_iter().collect();
-            let mut pending_set: BTreeSet<String> = pending_list.into_iter().collect();
+            let taken_set: BTreeSet<String> = taken_list.into_iter().collect();
+            // The helper may still be deciding about one. Its run stays as it
+            // is, and the courier asks again: nobody is served meanwhile.
+            let pending_set: BTreeSet<String> = pending_list.into_iter().collect();
             let mut rpc_failed = false;
-            if !pending_set.is_empty() {
-                let deadline = Instant::now() + Duration::from_millis(200);
-                while !pending_set.is_empty() && Instant::now() < deadline {
-                    std::thread::sleep(
-                        Duration::from_millis(25)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                    let query: Vec<String> = pending_set.iter().cloned().collect();
-                    match handle.taken_and_pending(&query) {
-                        Ok((now_taken, still_pending)) => {
-                            taken_set.extend(now_taken);
-                            pending_set = still_pending.into_iter().collect();
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                session = %session_id,
-                                actor = %actor_instance,
-                                "cannot re-check pending sending_retained claims with surviving helper"
-                            );
-                            rpc_failed = true;
-                            break;
-                        }
-                    }
-                }
-            }
             if let Err(error) = handle.refresh_retained_state() {
                 tracing::warn!(
                     %error,
