@@ -1,4 +1,5 @@
 use super::coordination::Coordinated;
+use super::hover::Room;
 use super::make_default::DefaultFooter;
 use super::*;
 use crate::chat::quotation::Quoted;
@@ -1028,8 +1029,8 @@ enum Rhythm {
         seam: logical_prose::Seam,
         answer: bool,
     },
-    /// What sets itself apart: the message that opens an exchange, or a part
-    /// of the transcript of its own, such as a failure or the closing line.
+    /// What sets itself apart: a message of the reader's, or a part of the
+    /// transcript of its own, such as a failure or the closing line.
     Opening,
 }
 
@@ -1513,7 +1514,8 @@ pub(super) fn message_actions<'a>(
 
 /// Where the actions of the reader's own message go: before its bubble, or in
 /// a narrow pane over the blank middle of the "Show more" line of one that
-/// `folds`, and above any other. A step may follow the bubble closely.
+/// `folds`, and above any other. A step may follow the bubble closely, so with
+/// no room above it in view, they take no more than the blank between the two.
 fn prompt_actions(folds: bool) -> super::hover::Place {
     use super::hover::{Otherwise, Place};
     Place::Before {
@@ -1526,37 +1528,29 @@ fn prompt_actions(folds: bool) -> super::hover::Place {
         },
     }
 }
-// Above a message that opens an exchange, the pill stays off what precedes it.
+// Above a message of the reader's, the pill stays off what precedes it.
 const _: () = assert!(MESSAGE_ACTION_REACH <= step::GAP_L);
+/// What the line box of a transcript row leaves blank above its letters.
+const LEADING_BLANK: f32 = 4.0;
+// Over its lower edge, the pill stays off the words on either side of it.
+const _: () =
+    assert!(MESSAGE_ACTION_REACH - MESSAGE_ACTION_GAP - step::GAP_S <= step::GAP_M + LEADING_BLANK);
 
 /// What the chevron at the end of a row takes, with the space around it.
 const ROW_CHEVRON_ROOM: f32 = 2.0 * step::GAP_S + design::COMPACT_ICON_SIZE as f32;
 
 /// [`message_actions`] for a row of the timeline, which has no room beneath
-/// it: at the end of its first line. The words of a row end before them, and
-/// those of one that `discloses` show in full once it is open, so there they
-/// stand before its chevron, which stays put.
+/// it: at the end of its words, in the `room` its heading has for them. The
+/// words fade before them, and its time and chevron stay put.
 fn row_actions<'a>(
     row: Element<'a, Message>,
     actions: Element<'a, Message>,
-    discloses: bool,
+    room: Rc<Room>,
     pinned: bool,
 ) -> Element<'a, Message> {
-    let actions = widget::container(action_pill(actions));
-    if !discloses {
-        let actions = actions.padding(iced::Padding::from([2.0, step::GAP_S]).left(step::GAP_XS));
-        return super::hover::over_end(row, actions, pinned);
-    }
-    super::hover::over_pinned(
-        row,
-        actions
-            .padding(iced::Padding::from([2.0, ROW_CHEVRON_ROOM]).left(0.0))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::End)
-            .align_y(Alignment::Start),
-        pinned,
-    )
+    let actions = widget::container(action_pill(actions))
+        .padding(iced::Padding::from([2.0, 0.0]).left(step::GAP_XS));
+    super::hover::over_room(row, actions, room, pinned)
 }
 
 fn action_pill(actions: Element<'_, Message>) -> widget::Container<'_, Message, cosmic::Theme> {
