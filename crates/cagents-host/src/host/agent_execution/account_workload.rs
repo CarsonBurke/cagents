@@ -5,10 +5,11 @@
 //! A background thread samples the hosted conversations every [`TICK`]. It
 //! reads only their activity, never a transcript, and resolves a
 //! conversation's account once, when it first sees it. The ledger is written
-//! from this thread alone: when an account's load changes, at most every
-//! [`MIN_FLUSH_MS`]; while anything works, every [`HEARTBEAT_MS`] so readers
-//! can extend the count; and while nothing works, every
-//! [`workload::IDLE_HEARTBEAT_MS`] to record that the daemon was measuring.
+//! from this thread alone: intermediate load changes are staged in memory at
+//! [`workload::KNOT_SPACING_MS`] resolution and flushed to disk at most every
+//! [`HEARTBEAT_MS`] while anything works (or staged work waits), every
+//! [`workload::IDLE_HEARTBEAT_MS`] while nothing works to record that the
+//! daemon was measuring, and on clean shutdown.
 //!
 //! The same thread writes the forecasts of routing decisions whose
 //! conversations started (see [`crate::account::forecasts`]), which the
@@ -38,16 +39,18 @@ use super::account_info::Candidates;
 
 /// How often the hosted conversations are sampled.
 const TICK: Duration = Duration::from_secs(15);
-/// The least time between writes when only a load changed, in milliseconds.
-const MIN_FLUSH_MS: u64 = 30_000;
-/// The longest time between writes while anything works, in milliseconds:
-/// well within [`workload::HOLD_MS`], past which readers stop extending the
-/// count.
-const HEARTBEAT_MS: u64 = 2 * 60_000;
+/// The longest time between disk writes while anything works (or buffered
+/// work waits), in milliseconds: well within [`workload::HOLD_MS`], past which
+/// readers stop extending the count, while avoiding frequent full-file
+/// rewrites when many conversations start and stop.
+const HEARTBEAT_MS: u64 = 3 * 60_000;
 /// Samples further apart than this, in milliseconds, were interrupted, as by
 /// the computer sleeping: nothing is counted across them, and coverage
 /// starts again.
 const MAX_STEP_MS: u64 = 4 * 15_000;
+/// Maximum number of in-memory staged knot intervals held between disk
+/// flushes, bounding memory if disk writes fail repeatedly.
+const MAX_STAGED: usize = 64;
 /// The longest a queued decision waits to be written, in milliseconds.
 const DECISIONS_FLUSH_MS: u64 = 2 * 60_000;
 /// Queued decisions written at once without waiting.
@@ -129,6 +132,11 @@ pub(in crate::host) fn start(host: &SharedHost) -> io::Result<()> {
             tracing::debug!(%error, "routing forecasts could not be recorded");
         }
         let Some(host) = host.filter(|_| !stopping) else {
+            if sampler.has_unflushed()
+                && let Err(error) = cache.record_workload(|workload, _| sampler.flush(workload))
+            {
+                tracing::debug!(%error, "account workload could not be recorded");
+            }
             return service::Next::Stop;
         };
         let chats = host.chat_presentation().running_provider_handles();
@@ -231,6 +239,16 @@ struct Pending {
     steady: bool,
 }
 
+/// One staged in-memory interval ready to replay into [`Workload`] on the next
+/// disk flush, preserving [`workload::KNOT_SPACING_MS`] knot resolution
+/// without rewriting the file on every load change.
+#[derive(Debug, Clone)]
+struct Staged {
+    since: u64,
+    at: u64,
+    accounts: Vec<(String, u64, u64, Option<Load>, Load)>,
+}
+
 /// Integrates samples of the hosted conversations into each account's
 /// working time.
 #[derive(Debug, Default)]
@@ -239,9 +257,14 @@ struct Sampler {
     last: Option<u64>,
     chats: HashMap<TerminalId, Chat>,
     pending: BTreeMap<String, Pending>,
+    /// Intervals staged in memory since the last disk flush.
+    staged: Vec<Staged>,
+    /// When this sampler took its first sample, so an idle daemon does not
+    /// write immediately on startup.
+    started_at: Option<u64>,
     /// When the last write measured up to.
     written_at: Option<u64>,
-    /// Where uninterrupted measuring since the last write began.
+    /// Where uninterrupted measuring since the last snapshot or write began.
     covered_from: Option<u64>,
 }
 
@@ -251,6 +274,67 @@ impl Sampler {
             .get(&id)
             .map(|chat| chat.account.clone())
             .filter(|account| *account != Resolved::Unknown)
+    }
+
+    fn has_unflushed(&self) -> bool {
+        self.last.is_some() && self.written_at != self.last
+    }
+
+    /// Snapshots the currently accumulated interval into `self.staged` in
+    /// memory without touching the disk.
+    fn stage_current(&mut self, preserve_steady: bool) {
+        let Some(at) = self.last else {
+            return;
+        };
+        let since = self.covered_from.unwrap_or(at);
+        let mut accounts = Vec::new();
+        self.pending.retain(|key, pending| {
+            let worked = pending.worked.round() as u64;
+            let delegated = pending.delegated.round() as u64;
+            if worked != 0 || delegated != 0 || pending.load != pending.written {
+                accounts.push((
+                    key.clone(),
+                    worked,
+                    delegated,
+                    (preserve_steady && pending.steady).then_some(pending.load),
+                    pending.load,
+                ));
+            }
+            pending.worked = 0.0;
+            pending.delegated = 0.0;
+            pending.written = pending.load;
+            pending.steady = true;
+            !pending.load.is_idle()
+        });
+        if self.staged.len() < MAX_STAGED {
+            self.staged.push(Staged {
+                since,
+                at,
+                accounts,
+            });
+        } else if let Some(last) = self.staged.last_mut().filter(|last| last.at == since) {
+            last.at = last.at.max(at);
+            for (key, worked, delegated, _, load) in accounts {
+                if let Some(entry) = last.accounts.iter_mut().find(|(k, ..)| *k == key) {
+                    entry.1 = entry.1.saturating_add(worked);
+                    entry.2 = entry.2.saturating_add(delegated);
+                    entry.3 = None;
+                    entry.4 = load;
+                } else {
+                    last.accounts.push((key, worked, delegated, None, load));
+                }
+            }
+        } else {
+            // Across an interruption gap, never bridge `last.at` to `at`:
+            // drop the oldest staged interval to keep the gap boundary intact.
+            self.staged.remove(0);
+            self.staged.push(Staged {
+                since,
+                at,
+                accounts,
+            });
+        }
+        self.covered_from = Some(at);
     }
 
     /// Adds what each conversation worked between the previous sample and
@@ -263,6 +347,13 @@ impl Sampler {
             .and_then(|last| now.checked_sub(last))
             .filter(|step| *step <= MAX_STEP_MS);
         if step.is_none() {
+            if self.last.is_some() {
+                // Snapshot what was measured before the interruption so its
+                // work and coverage stay anchored before the gap.
+                self.stage_current(false);
+            } else {
+                self.started_at = Some(now);
+            }
             // The first sample, or one after an interruption: nothing is
             // known of the time before it, so no load held across it.
             self.covered_from = Some(now);
@@ -324,25 +415,36 @@ impl Sampler {
             pending.load = load;
         }
         self.last = Some(now);
+        // Preserve per-minute knot fidelity in memory when load changes
+        // between disk heartbeats.
+        if self.written_at.is_some()
+            && self
+                .covered_from
+                .is_some_and(|since| now.saturating_sub(since) >= workload::KNOT_SPACING_MS)
+            && self
+                .pending
+                .values()
+                .any(|pending| pending.load != pending.written)
+        {
+            self.stage_current(true);
+        }
     }
 
     /// Whether the ledger should be written after the sample at `now`.
     fn due(&self, now: u64) -> bool {
+        let active = !self.staged.is_empty()
+            || self.pending.values().any(|pending| {
+                !pending.load.is_idle()
+                    || pending.worked > 0.0
+                    || pending.delegated > 0.0
+                    || pending.load != pending.written
+            });
         let Some(written_at) = self.written_at else {
-            return true;
+            let since = self.started_at.unwrap_or(now);
+            return active || now.saturating_sub(since) >= workload::IDLE_HEARTBEAT_MS;
         };
         let elapsed = now.saturating_sub(written_at);
-        let working = self
-            .pending
-            .values()
-            .any(|pending| !pending.load.is_idle() || pending.worked > 0.0);
-        let changed = self
-            .pending
-            .values()
-            .any(|pending| pending.load != pending.written);
-        elapsed >= workload::IDLE_HEARTBEAT_MS
-            || working && elapsed >= HEARTBEAT_MS
-            || changed && elapsed >= MIN_FLUSH_MS
+        elapsed >= workload::IDLE_HEARTBEAT_MS || active && elapsed >= HEARTBEAT_MS
     }
 
     /// Adds what was measured since the last write to `workload`. Returns
@@ -351,9 +453,23 @@ impl Sampler {
         let Some(at) = self.last else {
             return false;
         };
+        let mut changed = false;
+        for staged in self.staged.drain(..) {
+            changed |= workload.cover(staged.since, staged.at);
+            for (key, worked, delegated, steady, load) in staged.accounts {
+                changed |= workload.accounts.entry(key).or_default().advance(
+                    staged.since,
+                    staged.at,
+                    worked,
+                    delegated,
+                    steady,
+                    load,
+                );
+            }
+        }
         // After an interruption, what was worked since was worked after it.
         let since = self.covered_from.unwrap_or(at);
-        let mut changed = workload.cover(since, at);
+        changed |= workload.cover(since, at);
         self.pending.retain(|key, pending| {
             let worked = pending.worked.round() as u64;
             let delegated = pending.delegated.round() as u64;
