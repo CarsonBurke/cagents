@@ -1100,6 +1100,13 @@ impl Claude {
                 continue;
             }
             tool.status = Some(ToolStatus::Stopped);
+            // What is kept of a task whose call is its row was never shown.
+            if key.parent.is_none()
+                && key.id.starts_with("claude-task:")
+                && !self.visible_task_rows.contains(&key.id)
+            {
+                continue;
+            }
             if tool.kind == ToolKind::Agent {
                 step.events.push(subagent_status(
                     key.id.clone(),

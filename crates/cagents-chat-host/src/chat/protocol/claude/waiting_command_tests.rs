@@ -559,33 +559,38 @@ fn stop_ends_a_command_moved_during_the_turn() {
             let again = adapter.interrupt_by_reader().unwrap();
             assert!(stopped_tasks(&again).is_empty(), "asked once");
         }
-        if already_moved {
-            // Its end names only the task too, then its notice the call.
-            let killed = adapter
-                .receive(
-                    json!({"type":"system","subtype":"task_updated","task_id":"task-bash",
-                    "patch":{"status":"killed"}}),
-                )
-                .unwrap();
-            assert!(
-                !killed
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, Event::Item(item) if item.id != "bash")),
-                "{:?}",
-                killed.events
-            );
-            let step = adapter
-                .receive(
-                    json!({"type":"system","subtype":"task_notification","task_id":"task-bash",
-                    "tool_use_id":"bash","status":"stopped","output_file":"","summary":"Run it"}),
-                )
-                .unwrap();
-            assert_eq!(
-                row(&step).and_then(ItemContent::status),
-                Some(ToolStatus::Stopped)
-            );
+        // The move, the stopped turn's end and the command's own.
+        let mut ending = Vec::new();
+        if !already_moved {
+            ending.extend(backgrounded(&mut adapter).events);
         }
+        for frame in [
+            json!({"type":"user","uuid":"stop","message":{"role":"user",
+                "content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
+            json!({"type":"result","uuid":"stopped","subtype":"error_during_execution",
+                "is_error":true,"terminal_reason":"aborted_streaming"}),
+            json!({"type":"system","subtype":"task_updated","task_id":"task-bash",
+                "patch":{"status":"killed"}}),
+            json!({"type":"system","subtype":"task_notification","task_id":"task-bash",
+                "tool_use_id":"bash","status":"stopped","output_file":"","summary":"Run it"}),
+        ] {
+            ending.extend(adapter.receive(frame).unwrap().events);
+        }
+        assert!(
+            !ending.iter().any(
+                |event| matches!(event, Event::Item(item) if item.id.starts_with("claude-task:"))
+            ),
+            "its call is its only row: {ending:?}"
+        );
+        let ending = Step {
+            events: ending,
+            ..Step::default()
+        };
+        assert_eq!(
+            row(&ending).and_then(ItemContent::status),
+            Some(ToolStatus::Stopped)
+        );
+        assert!(!adapter.activity.is_busy());
     }
 }
 
