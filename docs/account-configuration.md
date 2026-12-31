@@ -20,6 +20,7 @@ one that cagents found in your home folder, or give the path and choose **Add**.
 cagents tells the agent by the files it leaves there as it runs, never by the
 sign-in itself, and asks you only when that isn't clear. On another computer it
 always asks.
+The folder stays where it is, and removing the account leaves it there.
 
 If a new account's sign-in doesn't finish, its tab offers to try again; closing
 the tab cancels it. If cagents can't check who signed in, or can't save the
