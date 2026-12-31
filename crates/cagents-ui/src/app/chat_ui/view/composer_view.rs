@@ -989,7 +989,7 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-                                "Attach files or images…".into(),
+                                "Attach files or images".into(),
                                 "Add to this draft".into(),
                                 None,
                             ),
@@ -1042,7 +1042,7 @@ impl Runtime {
                             }
                             ComposerRow::Fork => (
                                 Icon::Branch,
-                                "Fork chat…".into(),
+                                "Fork chat".into(),
                                 "Branch from an earlier turn".into(),
                                 None,
                             ),
@@ -1724,7 +1724,7 @@ impl Runtime {
                 rows.extend(listed);
             }
             rows.push(
-                widget::button::custom(design::caption("Manage accounts…"))
+                widget::button::custom(design::caption("Manage accounts"))
                     .id(card_control_id(target.card, "chat-manage-accounts"))
                     .class(crate::sidebar::menu_row_style())
                     .padding([step::GAP_XS, step::GAP_S])

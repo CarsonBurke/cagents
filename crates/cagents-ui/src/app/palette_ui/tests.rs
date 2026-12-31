@@ -1308,8 +1308,8 @@ fn what_is_typed_finds_what_it_means_first() {
         ("next workspace", "Next channel or worktree"),
         ("previous workspace", "Previous channel or worktree"),
         ("fix login", "Open channel: Fix the login page · cagents"),
-        ("new worktree", "New worktree…"),
-        ("worktree", "New worktree…"),
+        ("new worktree", "New worktree"),
+        ("worktree", "New worktree"),
         ("browser", super::super::start_ui::NEW_BROWSER),
         ("copy path", "Copy path"),
         ("onboard", "Open channel: New onboarding · cagents"),
@@ -1633,10 +1633,10 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
     let empty = context_inspector_test_app(false);
     assert!(offers(&empty, NEW_BROWSER), "a page needs nothing open");
     for idle in [
-        "New worktree…",
+        "New worktree",
         "Copy path",
         "Close other panes",
-        "Fork chat…",
+        "Fork chat",
     ] {
         assert!(!offers(&empty, idle), "{idle}: nothing is open");
     }
@@ -1648,7 +1648,7 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
     let (_, _, message) = app
         .palette_entries()
         .into_iter()
-        .find(|(label, ..)| label.as_str() == "New worktree…")
+        .find(|(label, ..)| label.as_str() == "New worktree")
         .unwrap();
     assert!(matches!(
         message,
@@ -1656,7 +1656,7 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
             if project_id == project.id && repository == project.repository
     ));
     app.sidebar_model.projects[0].kind = ProjectKind::Folder;
-    assert!(!offers(&app, "New worktree…"), "a folder has no worktrees");
+    assert!(!offers(&app, "New worktree"), "a folder has no worktrees");
     // An application page works in no folder.
     drop(app.open_utility_card(CardKind::Settings));
     assert!(!offers(&app, "Copy path"));
@@ -1673,11 +1673,11 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
 
     let mut chat = context_inspector_test_app(false);
     let card = draft_chat(&mut chat);
-    assert!(!offers(&chat, "Fork chat…"), "nothing was said yet");
+    assert!(!offers(&chat, "Fork chat"), "nothing was said yet");
     set_forkable(&mut chat, card, false);
-    assert!(offers(&chat, "Fork chat…"));
+    assert!(offers(&chat, "Fork chat"));
     set_forkable(&mut chat, card, true);
-    assert!(!offers(&chat, "Fork chat…"), "a turn is under way");
+    assert!(!offers(&chat, "Fork chat"), "a turn is under way");
 }
 
 #[test]

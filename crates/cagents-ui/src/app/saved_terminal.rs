@@ -1191,7 +1191,7 @@ impl Cagents {
             _ => new_terminal,
         };
         controls.extend([
-            crate::ui_controls::button::secondary("Open another folder…")
+            crate::ui_controls::button::secondary("Open another folder")
                 .id(control_id("folder"))
                 .name("Open another project folder")
                 .on_press_maybe(

@@ -127,7 +127,7 @@ works once the person allows its phone. It says the most the phone may do:
 only following with `--mobile` alone, starting work too with `--mobile
 --start-work`. Because such bridges can't be told apart, one is served only
 while every phone whose line says the same is allowed. `cagents mobile allow`
-adds `--phone` to the line, and so does **Allow…** in the phone menu, shown for
+adds `--phone` to the line, and so does **Allow** in the phone menu, shown for
 a phone that isn't allowed all it could be.
 
 A cagents from before `--phone` refuses the flag, so after a downgrade a phone

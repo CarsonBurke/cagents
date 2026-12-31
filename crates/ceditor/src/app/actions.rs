@@ -28,13 +28,13 @@ impl Editor {
         let actions = [
             ("New note", EditorShortcut::NewTab, Message::NewTab, true),
             (
-                "Open file…",
+                "Open file",
                 EditorShortcut::OpenFile,
                 Message::Choose(false),
                 false,
             ),
             (
-                "Open folder…",
+                "Open folder",
                 EditorShortcut::OpenFolder,
                 Message::Choose(true),
                 false,

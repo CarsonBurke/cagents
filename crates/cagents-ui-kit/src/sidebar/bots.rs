@@ -706,7 +706,7 @@ fn export_shown(
 ) -> Element<'static, SidebarAction> {
     let query = Query::new(&nav.bot_query);
     let (shown, label) = if query.is_empty() {
-        (None, "Export all bots…".to_owned())
+        (None, "Export all bots".to_owned())
     } else {
         let shown: Vec<_> = bots
             .iter()
@@ -714,9 +714,9 @@ fn export_shown(
             .map(|bot| bot.id)
             .collect();
         let label = match shown.len() {
-            0 => "Export the bots shown…".to_owned(),
-            1 => "Export the bot shown…".to_owned(),
-            count => format!("Export the {count} bots shown…"),
+            0 => "Export the bots shown".to_owned(),
+            1 => "Export the bot shown".to_owned(),
+            count => format!("Export the {count} bots shown"),
         };
         (Some(shown), label)
     };
@@ -803,7 +803,7 @@ pub(super) fn bot_mode_header(
         search.into(),
         icon_action(
             Icon::Download,
-            "Import bots…",
+            "Import bots",
             gated(SidebarAction::Bots(BotsAction::Import), modal_open),
             stable_id("bots.import"),
         ),

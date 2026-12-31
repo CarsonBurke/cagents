@@ -159,14 +159,14 @@ impl Runtime {
                 "Search projects",
                 "No project matches that.",
                 Icon::OpenFolder,
-                "Open folder…",
+                "Open folder",
                 Action::OpenProjectFolder(target),
             ),
             ScopeKind::Device => (
                 "Search devices",
                 "No device matches that.",
                 Icon::Plus,
-                "Connect to a device…",
+                "Connect to a device",
                 Action::ConnectDevice(target),
             ),
         };
