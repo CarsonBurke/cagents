@@ -1491,7 +1491,7 @@ class Proof(torture.TortureRun):
         """Note when the old service went, and whose turns it left."""
         leg["ended_at"] = time.time() - (time.monotonic() - monotonic)
         tokens = [*self.held.values(), *self.others.held.values()]
-        if leg["leg"] == 1 and self.background_turn:
+        if leg["leg"] == 1 and getattr(self, "background_turn", None):
             tokens.append(self.background_turn.token)
         working = turns_in_hand(self.whole_ledger(), tokens, leg["ended_at"])
         leg["turns_in_hand"] = len(working)
