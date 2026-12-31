@@ -129,23 +129,43 @@ fn find_pane<'a>(
     // A replaced or absent canonical card must not redirect it to a console.
     let requested_agent = requested_agent(model, &target)?;
     let target = target.as_str();
-    let mut matches = model.views.iter().flat_map(|view| {
-        view.panes.iter().filter_map(move |pane| {
-            let matches = match requested_agent {
-                Some(agent) => current_agent_pane(agent, pane),
-                None => {
-                    pane.id.to_string() == target
-                        || session_id(pane).is_some_and(|id| id.to_string() == target)
-                }
-            };
-            matches.then_some((view, pane))
+    let mut matches: Vec<(&View, &Pane)> = model
+        .views
+        .iter()
+        .flat_map(|view| {
+            view.panes.iter().filter_map(move |pane| {
+                let matches = match requested_agent {
+                    Some(agent) => current_agent_pane(agent, pane),
+                    None => {
+                        pane.id.to_string() == target
+                            || session_id(pane).is_some_and(|id| id.to_string() == target)
+                    }
+                };
+                matches.then_some((view, pane))
+            })
         })
-    });
+        .collect();
+    if matches.is_empty()
+        && requested_agent.is_none()
+        && let Some(prefix) = id_prefix(target)
+    {
+        matches = model
+            .views
+            .iter()
+            .flat_map(|view| {
+                view.panes
+                    .iter()
+                    .filter(|pane| pane.id.to_string().starts_with(&prefix))
+                    .map(move |pane| (view, pane))
+            })
+            .collect();
+    }
+    let mut matches = matches.into_iter();
     let found = matches.next().ok_or_else(|| {
         AppError::new(
             "not_found",
             format!(
-                "No open pane matches {target:?}; `{} ls --all` lists the sessions",
+                "No open pane matches {target:?}; `{} pane list` lists them",
                 format::program()
             ),
         )
@@ -246,13 +266,29 @@ pub(super) fn move_pane(
     })
 }
 
-/// Runs `cagents pane`: names a pane, or opens a file in one, through the
-/// daemon, which finds the calling session's own pane.
+/// Runs `cagents pane`: lists, names, arranges, or opens a file in a pane
+/// through the daemon.
 pub(super) fn execute_pane(
     command: PaneCommand,
     context: &ProjectChannelContext,
 ) -> Result<CommandOutput, AppError> {
     match command {
+        PaneCommand::List {
+            channel,
+            all,
+            limit,
+        } => {
+            let mut client = context.connect(false)?;
+            let model = client.read_workspace_model().map_err(protocol_error)?;
+            listed_panes(
+                &model,
+                channel,
+                all,
+                limit,
+                &format::program(),
+                budget::line_width(),
+            )
+        }
         PaneCommand::Rename {
             name,
             pane,
@@ -320,6 +356,293 @@ pub(super) fn execute_pane(
             open_file(&mut client, &here, target, channel)
         }
     }
+}
+
+/// One pane in a `cagents pane list` listing, with its owning view and strip
+/// position (1-based).
+struct ListedPane<'a> {
+    pane: &'a Pane,
+    scope: &'a Scope,
+    channel: Option<&'a ModelChannel>,
+    position: usize,
+    strip_len: usize,
+}
+
+fn pane_kind_label(kind: &CardKind) -> &'static str {
+    match kind {
+        CardKind::Chat(_) => "chat",
+        CardKind::Terminal(_) => "terminal",
+        CardKind::Browser(_) => "browser",
+        CardKind::Repository(view) if view.selected_file.is_some() => "editor",
+        CardKind::Repository(_) => "repository",
+        CardKind::PullRequests(_) => "pull_requests",
+        CardKind::Settings => "settings",
+        CardKind::Accounts => "accounts",
+        CardKind::Automations => "automations",
+        CardKind::Work => "work",
+    }
+}
+
+fn pane_list_title(pane: &Pane) -> String {
+    match &pane.kind {
+        CardKind::Repository(view) => {
+            if let Some(file) = &view.selected_file {
+                let path = file.display().to_string();
+                if pane.user_title.is_some() || pane.agent_title.is_some() {
+                    format!("{} ({path})", pane.shown_title())
+                } else if !path.is_empty() {
+                    path
+                } else {
+                    pane.shown_title().to_owned()
+                }
+            } else if !pane.shown_title().is_empty() {
+                pane.shown_title().to_owned()
+            } else {
+                format::location(&view.worktree, None)
+            }
+        }
+        CardKind::PullRequests(view) => {
+            if !pane.shown_title().is_empty() {
+                pane.shown_title().to_owned()
+            } else if let Some(number) = view.selected_number {
+                format!("#{number}")
+            } else {
+                "Pull requests".to_owned()
+            }
+        }
+        _ => pane.shown_title().to_owned(),
+    }
+}
+
+fn pane_list_channel_label(entry: &ListedPane<'_>) -> String {
+    match entry.scope {
+        Scope::Channel(id) => match entry.channel {
+            Some(channel) if !channel.title.is_empty() => channel.title.clone(),
+            Some(_) => "New channel".to_owned(),
+            None => format::prefix(&id.to_string(), format::MIN_ABBREVIATION).to_owned(),
+        },
+        Scope::Worktree { path, .. } => format::location(path, None),
+    }
+}
+
+fn pane_list_row(entry: &ListedPane<'_>) -> Value {
+    let mut row = serde_json::Map::new();
+    row.insert("id".into(), json!(entry.pane.id));
+    row.insert("kind".into(), json!(pane_kind_label(&entry.pane.kind)));
+    row.insert("title".into(), json!(pane_list_title(entry.pane)));
+    row.insert("position".into(), json!(entry.position));
+    row.insert("strip_len".into(), json!(entry.strip_len));
+    row.insert("width_fraction".into(), json!(entry.pane.width_fraction));
+    match entry.scope {
+        Scope::Channel(id) => {
+            row.insert("channel".into(), json!(id));
+            if let Some(channel) = entry.channel {
+                row.insert("channel_title".into(), json!(channel.title));
+                row.insert("repository".into(), json!(channel.repository));
+                if channel.internal {
+                    row.insert("internal".into(), json!(true));
+                }
+            }
+        }
+        Scope::Worktree { repository, path } => {
+            row.insert("worktree".into(), json!(path));
+            row.insert("repository".into(), json!(repository));
+        }
+    }
+    match &entry.pane.kind {
+        CardKind::Chat(session) => {
+            row.insert("session".into(), json!(session.id));
+        }
+        CardKind::Terminal(session) => {
+            row.insert("session".into(), json!(session.id));
+        }
+        CardKind::Browser(session) => {
+            row.insert("browser".into(), json!(session.id));
+            row.insert("url".into(), json!(session.current_url.as_str()));
+        }
+        CardKind::Repository(view) => {
+            if let Some(file) = &view.selected_file {
+                row.insert("file".into(), json!(file));
+            }
+        }
+        CardKind::PullRequests(view) => {
+            if let Some(number) = view.selected_number {
+                row.insert("pull_request".into(), json!(number));
+            }
+        }
+        _ => {}
+    }
+    Value::Object(row)
+}
+
+fn collect_panes<'a>(
+    model: &'a WorkspaceModel,
+    channel_filter: Option<ChannelId>,
+    all: bool,
+) -> Vec<ListedPane<'a>> {
+    let mut views: Vec<(&'a View, Option<&'a ModelChannel>)> = model
+        .views
+        .iter()
+        .filter_map(|view| match &view.scope {
+            Scope::Channel(id) => {
+                if let Some(wanted) = channel_filter {
+                    (*id == wanted).then(|| (view, model.channel(*id)))
+                } else {
+                    let channel = model.channel(*id);
+                    if !all && channel.is_none_or(|channel| channel.internal) {
+                        None
+                    } else {
+                        Some((view, channel))
+                    }
+                }
+            }
+            Scope::Worktree { .. } => channel_filter.is_none().then_some((view, None)),
+        })
+        .collect();
+    views.sort_by(|(left_view, left_channel), (right_view, right_channel)| {
+        match (&left_view.scope, &right_view.scope) {
+            (Scope::Channel(left_id), Scope::Channel(right_id)) => {
+                let left_ord = left_channel.map_or(0, |c| c.ordinal);
+                let right_ord = right_channel.map_or(0, |c| c.ordinal);
+                right_ord
+                    .cmp(&left_ord)
+                    .then_with(|| left_id.to_string().cmp(&right_id.to_string()))
+            }
+            (Scope::Channel(_), Scope::Worktree { .. }) => std::cmp::Ordering::Less,
+            (Scope::Worktree { .. }, Scope::Channel(_)) => std::cmp::Ordering::Greater,
+            (
+                Scope::Worktree {
+                    repository: left_repo,
+                    path: left_path,
+                },
+                Scope::Worktree {
+                    repository: right_repo,
+                    path: right_path,
+                },
+            ) => left_repo
+                .cmp(right_repo)
+                .then_with(|| left_path.cmp(right_path)),
+        }
+    });
+    let mut listed = Vec::new();
+    for (view, channel) in views {
+        let strip_len = view.panes.len();
+        for (index, pane) in view.panes.iter().enumerate() {
+            listed.push(ListedPane {
+                pane,
+                scope: &view.scope,
+                channel,
+                position: index + 1,
+                strip_len,
+            });
+        }
+    }
+    listed
+}
+
+fn pane_list_human(shown: &[ListedPane<'_>], model: &WorkspaceModel, width: usize) -> String {
+    let all_pane_ids: Vec<String> = model
+        .views
+        .iter()
+        .flat_map(|view| view.panes.iter().map(|pane| pane.id.to_string()))
+        .collect();
+    let shown_pane_ids: Vec<String> = shown
+        .iter()
+        .map(|entry| entry.pane.id.to_string())
+        .collect();
+    let pane_len = format::abbreviation_among(
+        shown_pane_ids.iter().map(String::as_str),
+        all_pane_ids.iter().map(String::as_str),
+    );
+    let all_session_ids: Vec<String> = model
+        .views
+        .iter()
+        .flat_map(|view| view.panes.iter().filter_map(session_id))
+        .map(|id| id.to_string())
+        .collect();
+    let shown_session_ids: Vec<Option<String>> = shown
+        .iter()
+        .map(|entry| session_id(entry.pane).map(|id| id.to_string()))
+        .collect();
+    let session_len = format::abbreviation_among(
+        shown_session_ids.iter().flatten().map(String::as_str),
+        all_session_ids.iter().map(String::as_str),
+    );
+    let rows = shown
+        .iter()
+        .zip(&shown_pane_ids)
+        .zip(&shown_session_ids)
+        .map(|((entry, pane_id), session_id)| {
+            [
+                format::prefix(pane_id, pane_len).to_owned(),
+                pane_kind_label(&entry.pane.kind).to_owned(),
+                pane_list_title(entry.pane),
+                session_id
+                    .as_deref()
+                    .map(|id| format::prefix(id, session_len).to_owned())
+                    .unwrap_or_default(),
+                pane_list_channel_label(entry),
+                format!("{}/{}", entry.position, entry.strip_len),
+                format!("{}%", (entry.pane.width_fraction * 100.0).round() as u32),
+            ]
+        })
+        .collect();
+    budget::fitted_table(
+        [
+            "PANE", "KIND", "TITLE", "SESSION", "CHANNEL", "POS", "WIDTH",
+        ],
+        rows,
+        budget::Fit {
+            flex: 2,
+            paths: &[4],
+        },
+        width,
+        "No panes",
+    )
+}
+
+fn listed_panes(
+    model: &WorkspaceModel,
+    channel: Option<Handle<ChannelId>>,
+    all: bool,
+    limit: Option<usize>,
+    program: &str,
+    width: usize,
+) -> Result<CommandOutput, AppError> {
+    let channel_id = channel
+        .map(|handle| channel_in(Some(model), handle))
+        .transpose()?;
+    let entries = collect_panes(model, channel_id, all);
+    let human_shown = budget::rows(limit).min(entries.len());
+    let human_omitted = entries.len() - human_shown;
+    let mut human = pane_list_human(&entries[..human_shown], model, width);
+    let mut again = format!("{program} pane list");
+    if let Some(id) = channel_id {
+        again.push_str(&format!(" --channel {id}"));
+    } else if all {
+        again.push_str(" --all");
+    }
+    if let Some(ending) = budget::ending(human_omitted, ["pane", "panes"], &again) {
+        human.push('\n');
+        human.push_str(&ending);
+    }
+    let json_shown = match limit {
+        Some(_) => budget::rows(limit).min(entries.len()),
+        None => entries.len(),
+    };
+    let rows: Vec<Value> = entries[..json_shown].iter().map(pane_list_row).collect();
+    let mut data = json!({
+        "panes": rows,
+        "sequence": model.sequence,
+    });
+    if limit.is_some() {
+        data["omitted"] = json!(entries.len() - json_shown);
+    }
+    Ok(CommandOutput {
+        command: "pane.list",
+        data,
+        human,
+    })
 }
 
 /// The place `--before`, `--after`, `--first` or `--last` names; clap
@@ -2285,5 +2608,217 @@ mod tests {
             arranged_line(&arranged, "pane", false, true),
             "The pane \"Lead\" is now 33% of the strip."
         );
+    }
+
+    #[test]
+    fn pane_list_parses_options_and_aliases() {
+        let parse = |arguments: &[&str]| {
+            Cli::parse_arguments(std::iter::once("cagents").chain(arguments.iter().copied()))
+        };
+        assert!(matches!(
+            parse(&["pane", "list"]).unwrap().command,
+            TopCommand::Pane {
+                command: PaneCommand::List {
+                    channel: None,
+                    all: false,
+                    limit: None
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&["panes", "ls", "--all", "--limit", "5"])
+                .unwrap()
+                .command,
+            TopCommand::Pane {
+                command: PaneCommand::List {
+                    channel: None,
+                    all: true,
+                    limit: Some(5)
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&["pane", "ls", "--channel", "Main"]).unwrap().command,
+            TopCommand::Pane {
+                command: PaneCommand::List {
+                    channel: Some(Handle::Named(name)),
+                    all: false,
+                    limit: None
+                }
+            } if name == "Main"
+        ));
+        assert!(parse(&["pane", "list", "--channel", "Main", "--all"]).is_err());
+    }
+
+    #[test]
+    fn pane_list_renders_kinds_prefixes_positions_filtering_and_json() {
+        let (mut model, terminal_pane, other_channel_id) = fixture();
+        let main_channel_id = model.channels[0].id;
+        model.channels[0].title = "Main".into();
+        model.channels[0].ordinal = 10;
+        model.channels[1].title = "Internal Bot".into();
+        model.channels[1].ordinal = 5;
+        model.channels[1].internal = true;
+
+        let editor_id: CardId = "abcdef00-0000-4000-8000-000000000001".parse().unwrap();
+        let browser_id: CardId = "abcdef00-1000-4000-8000-000000000002".parse().unwrap();
+        let editor_pane = Pane {
+            id: editor_id,
+            title: "lib.rs".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.4,
+            kind: CardKind::Repository(cagents::model::RepositoryView {
+                project: cagents::model::ProjectId::new(),
+                repository: "/repo/.git".into(),
+                worktree: "/repo".into(),
+                selected_file: Some("src/lib.rs".into()),
+                reveal: None,
+            }),
+            scope: None,
+        };
+        let browser_pane = Pane {
+            id: browser_id,
+            title: "Local".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            kind: CardKind::Browser(cagents::model::BrowserSession {
+                id: cagents::model::BrowserId::new(),
+                current_url: "http://localhost:3000/dashboard".parse().unwrap(),
+                history: vec!["http://localhost:3000/dashboard".parse().unwrap()],
+                history_index: 0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                fidelity: cagents::model::BrowserRestoreFidelity::UrlOnly,
+            }),
+            scope: None,
+        };
+        model.views[0].panes.push(editor_pane.clone());
+        model.views.push(View {
+            scope: Scope::Channel(other_channel_id),
+            revision: 1,
+            panes: vec![browser_pane.clone()],
+            retired: vec![],
+            chat_pane_successions: Vec::new(),
+        });
+
+        // Default listing excludes internal automation channels and still uses
+        // prefixes unique across the whole workspace model (so `abcdef00-0`
+        // won't collide with `browser_pane`'s `abcdef00-1`).
+        let output = listed_panes(&model, None, false, None, "cagents", 120).unwrap();
+        assert_eq!(output.command, "pane.list");
+        assert_eq!(output.data["panes"].as_array().unwrap().len(), 2);
+        assert_eq!(output.data["panes"][0]["id"], terminal_pane.id.to_string());
+        assert_eq!(output.data["panes"][0]["kind"], "terminal");
+        assert_eq!(output.data["panes"][0]["position"], 1);
+        assert_eq!(output.data["panes"][0]["strip_len"], 2);
+        assert_eq!(output.data["panes"][1]["id"], editor_id.to_string());
+        assert_eq!(output.data["panes"][1]["kind"], "editor");
+        assert_eq!(output.data["panes"][1]["file"], "src/lib.rs");
+        assert_eq!(output.data["panes"][1]["position"], 2);
+        assert!(output.data.get("omitted").is_none());
+        assert!(
+            output.human.contains("PANE")
+                && output.human.contains("KIND")
+                && output.human.contains("TITLE")
+                && output.human.contains("CHANNEL")
+                && output.human.contains("POS")
+                && output.human.contains("WIDTH"),
+            "{}",
+            output.human
+        );
+        assert!(
+            output.human.contains("abcdef00-0  editor    src/lib.rs"),
+            "{}",
+            output.human
+        );
+        assert!(
+            output.human.contains("1/2") && output.human.contains("60%"),
+            "{}",
+            output.human
+        );
+        assert!(
+            output.human.contains("2/2") && output.human.contains("40%"),
+            "{}",
+            output.human
+        );
+        assert!(!output.human.contains("Internal Bot"), "{}", output.human);
+
+        // Prefixes printed by `pane list` resolve back through `find_pane`.
+        assert_eq!(find_pane(&model, "abcdef00-0").unwrap().1, &editor_pane);
+        assert_eq!(find_pane(&model, "abcdef00-1").unwrap().1, &browser_pane);
+        assert_eq!(find_pane(&model, "abcdef00").unwrap_err().kind, "ambiguous");
+
+        // `--all` includes internal channels.
+        let all = listed_panes(&model, None, true, None, "cagents", 120).unwrap();
+        assert_eq!(all.data["panes"].as_array().unwrap().len(), 3);
+        assert!(
+            all.human.contains("abcdef00-1  browser   localhost:3000"),
+            "{}",
+            all.human
+        );
+        assert!(all.human.contains("Internal Bot"), "{}", all.human);
+
+        // `--channel` filters by channel name or ID.
+        let by_name = listed_panes(
+            &model,
+            Some(Handle::Named("Main".into())),
+            false,
+            None,
+            "cagents",
+            120,
+        )
+        .unwrap();
+        assert_eq!(by_name.data["panes"].as_array().unwrap().len(), 2);
+        let by_id = listed_panes(
+            &model,
+            Some(Handle::Id(other_channel_id)),
+            false,
+            None,
+            "cagents",
+            120,
+        )
+        .unwrap();
+        assert_eq!(by_id.data["panes"].as_array().unwrap().len(), 1);
+        assert_eq!(by_id.data["panes"][0]["kind"], "browser");
+        // No session panes in this channel -> SESSION column is omitted.
+        assert!(!by_id.human.contains("SESSION"), "{}", by_id.human);
+
+        // `--limit` paginates both human output and JSON.
+        let limited = listed_panes(
+            &model,
+            Some(Handle::Id(main_channel_id)),
+            false,
+            Some(1),
+            "cagents",
+            120,
+        )
+        .unwrap();
+        assert_eq!(limited.data["panes"].as_array().unwrap().len(), 1);
+        assert_eq!(limited.data["omitted"], 1);
+        assert!(limited.human.contains("+1 more pane"), "{}", limited.human);
+        assert!(
+            limited.human.contains(&format!(
+                "`cagents pane list --channel {main_channel_id} --limit 0`"
+            )),
+            "{}",
+            limited.human
+        );
+
+        // Empty model prints "No panes".
+        let empty = listed_panes(
+            &WorkspaceModel::default(),
+            None,
+            false,
+            None,
+            "cagents",
+            120,
+        )
+        .unwrap();
+        assert_eq!(empty.human, "No panes");
+        assert_eq!(empty.data["panes"].as_array().unwrap().len(), 0);
     }
 }

@@ -2697,6 +2697,46 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
         "expected a limited session among the states of the tree header:\n{tree}"
     );
     assert!(tree.contains("Pending approvals (1):"));
+    let approval_line = tree
+        .lines()
+        .skip_while(|line| !line.starts_with("Pending approvals"))
+        .nth(1)
+        .expect("approval line");
+    let full_id = sessions.sessions[0].session.id.to_string();
+    let short_id = &full_id[..8];
+    assert!(
+        approval_line.starts_with(&format!("  {short_id} (")),
+        "pending approval should use minimal unique prefix, got: {approval_line}"
+    );
+    assert!(
+        !approval_line.contains(&full_id),
+        "pending approval should not print raw 36-char UUID: {approval_line}"
+    );
+
+    // Colliding 8-char prefixes expand past the hyphen in both tree and pending approvals.
+    let mut first = sessions.sessions[0].clone();
+    first.session.id = "abcdef00-0000-4000-8000-000000000001".parse().unwrap();
+    let mut second = sessions.sessions[1].clone();
+    second.session.id = "abcdef00-1000-4000-8000-000000000002".parse().unwrap();
+    let colliding_tree = topology_human(&cagents::agent_execution::topology::build_topology(
+        &Sessions {
+            caller: None,
+            scope: Scope::All,
+            sessions: vec![first, second],
+        },
+    ));
+    assert!(
+        colliding_tree.contains("  abcdef00-0 ("),
+        "{colliding_tree}"
+    );
+    assert!(
+        colliding_tree.contains("abcdef00-1  codex"),
+        "{colliding_tree}"
+    );
+    assert!(
+        !colliding_tree.contains("abcdef00-0000-4000"),
+        "{colliding_tree}"
+    );
 
     let rollup = rollup_human(
         &cagents::agent_execution::topology::build_rollup_at(&sessions, now),
