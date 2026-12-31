@@ -7,6 +7,7 @@ use super::*;
 
 /// The permission mode picked for a draft, as far as its launch can't say:
 /// that someone picked it, and what plan mode replaced.
+#[derive(Clone)]
 pub(super) struct PickedMode {
     chosen: bool,
     before_plan: Option<String>,

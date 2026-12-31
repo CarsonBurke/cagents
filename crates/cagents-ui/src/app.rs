@@ -452,6 +452,8 @@ pub struct Cagents {
     card_indices: card_index::CardIndex,
     palette: palette_ui::State,
     quick_chat: chat_ui::composer_box::State,
+    page_boxes: chat_ui::page_box::State,
+    selection_chat: chat_ui::selection_box::State,
     recently_closed: Vec<(CardState, Option<WorkspaceDestination>)>,
     /// Where each open pane is on screen and what its runtime holds. Both
     /// describe this window's run only, so they live here rather than in the
@@ -1737,6 +1739,8 @@ impl Application for Cagents {
             card_indices: card_index::CardIndex::default(),
             palette: palette_ui::State::default(),
             quick_chat: Default::default(),
+            page_boxes: Default::default(),
+            selection_chat: Default::default(),
             recently_closed: Vec::new(),
             presence: HashMap::new(),
             lifecycle: LifecycleManager::new(LifecycleBudget {

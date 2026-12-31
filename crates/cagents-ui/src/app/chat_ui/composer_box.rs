@@ -11,7 +11,7 @@
 //! has reached the composer is written into it by [`Cagents::quick_chat_keys`].
 
 use super::*;
-use crate::model::{UnsentChat, UnsentText};
+use crate::model::{ChannelId, UnsentChat, UnsentText};
 use cosmic::iced::keyboard;
 use std::cell::Cell;
 use workspace_widget::{FocusedPane, GlobalShortcut};
@@ -721,7 +721,7 @@ impl Cagents {
     }
 
     /// Where a new chat of `project` works, when it takes one from here.
-    fn quick_chat_checkout(&self, project: ProjectId) -> Option<PathBuf> {
+    pub(super) fn quick_chat_checkout(&self, project: ProjectId) -> Option<PathBuf> {
         self.sidebar_model
             .project(project)
             .filter(|project| self.project_takes_chats(project))
@@ -857,24 +857,14 @@ impl Cagents {
         }
     }
 
-    /// Sends the box's message: the box closes, and the chat starts in a new
-    /// channel of its project as if sent from there. `None` when there is
-    /// nothing to send, or something in the composer to put right first,
-    /// which the composer answers itself.
-    pub(super) fn send_quick_chat(&mut self, action: &Action) -> Option<Task<Message>> {
-        let target = action.submission_target()?;
-        if self.quick_chat.shown_card() != Some(target.card) {
-            return None;
-        }
-        let runtime = self.chat_runtime(target)?;
-        let mode = match action {
-            Action::Submit(_, mode)
-            | Action::SubmitControl(_, mode)
-            | Action::SubmitDraftWithPermission(_, mode, ..) => *mode,
-            _ => return None,
+    /// Whether the composer answers a Send of the box's draft itself: there is
+    /// nothing to send, or something in it to put right first.
+    pub(super) fn composer_answers_send(&self, target: Target, mode: PromptMode) -> bool {
+        let Some(runtime) = self.chat_runtime(target) else {
+            return true;
         };
         let text = runtime.composer.text();
-        if runtime
+        runtime
             .dictation
             .as_ref()
             .is_some_and(dictation::Pane::is_session)
@@ -892,11 +882,21 @@ impl Cagents {
                 )
             )
             || self.composer_send_refusal(target).is_some()
+    }
+
+    /// Sends the box's message: the box closes, and the chat starts in a new
+    /// channel of its project as if sent from there. `None` when there is
+    /// nothing to send, or something in the composer to put right first,
+    /// which the composer answers itself.
+    pub(super) fn send_quick_chat(&mut self, action: &Action) -> Option<Task<Message>> {
+        let (target, mode) = action.submission()?;
+        if self.quick_chat.shown_card() != Some(target.card)
+            || self.composer_answers_send(target, mode)
         {
             return None;
         }
         // It opens another chat in place of this one, which has no pane.
-        if resume_invocation(&text).is_some() {
+        if resume_invocation(&self.chat_runtime(target)?.composer.text()).is_some() {
             self.say_in_chat(target.card, "Use /resume in a chat that is open.");
             return Some(Task::none());
         }
@@ -959,6 +959,14 @@ impl Cagents {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&id) {
             runtime.name_pictures();
         }
+        self.quick_chat.sent = Some(id);
+        let filed = self.file_chat_aside(card, channel);
+        Ok(Task::batch([closed, filed]))
+    }
+
+    /// Files a chat's new `card` in `channel`, which the window doesn't show.
+    pub(super) fn file_chat_aside(&mut self, card: CardState, channel: ChannelId) -> Task<Message> {
+        let id = card.id;
         let durable = Arc::make_mut(&mut self.durable);
         durable.cards.push(card);
         if let Some(channel) = durable
@@ -971,11 +979,10 @@ impl Cagents {
         }
         self.index_cards();
         self.register_presence(id, Exposure::Offscreen, Residency::Hot);
-        self.quick_chat.sent = Some(id);
         self.persist();
         let chrome = self.sync_chrome();
         self.refresh_sidebar_channels();
-        Ok(Task::batch([closed, chrome]))
+        chrome
     }
 
     /// Asked about every key before the control that has the keyboard: the
@@ -1047,14 +1054,31 @@ impl Cagents {
             };
             return Some((task, self.palette_projection()));
         }
+        if let Some(GlobalShortcut::QuickChat) = workspace_widget::global_shortcut(
+            event,
+            &self.settings.keyboard_shortcuts,
+            FocusedPane::Chat,
+        ) {
+            return Some((self.open_quick_chat(), self.palette_projection()));
+        }
+        Some(
+            self.boxed_chat_key(event, captured)
+                .unwrap_or_else(|| (Task::none(), Projection::Unchanged)),
+        )
+    }
+
+    /// What a box's composer does with a key as one in a pane does: a chat's
+    /// own shortcuts, its menus and typing.
+    pub(super) fn boxed_chat_key(
+        &mut self,
+        event: &keyboard::Event,
+        captured: bool,
+    ) -> Option<(Task<Message>, Projection)> {
         match workspace_widget::global_shortcut(
             event,
             &self.settings.keyboard_shortcuts,
             FocusedPane::Chat,
         ) {
-            Some(GlobalShortcut::QuickChat) => {
-                return Some((self.open_quick_chat(), self.palette_projection()));
-            }
             Some(GlobalShortcut::Dictate) => {
                 let held = match event {
                     keyboard::Event::KeyPressed { physical_key, .. } => Some(*physical_key),
@@ -1075,14 +1099,10 @@ impl Cagents {
         if let Some(answer) = self.pane_image_key(event, captured) {
             return Some(answer);
         }
-        Some(
-            (!captured)
-                .then(|| self.type_into_chat_input(event))
-                .flatten()
-                .map_or((Task::none(), Projection::Unchanged), |typed| {
-                    (typed, Projection::Full)
-                }),
-        )
+        (!captured)
+            .then(|| self.type_into_chat_input(event))
+            .flatten()
+            .map(|typed| (typed, Projection::Full))
     }
 
     /// The box, as it stands over the window.

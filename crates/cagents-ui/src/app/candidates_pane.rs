@@ -22,16 +22,21 @@ const KEPT_ABOVE: f32 = 120.0;
 
 impl Cagents {
     pub(super) fn update_candidates_ui(&mut self, action: Action) -> Task<Message> {
+        if let Some(typed) = self.space_for_selection(&action) {
+            return typed;
+        }
         let answered: Vec<_> = match &action {
             Action::Dismissed { results, .. } => results.iter().map(|(id, _)| *id).collect(),
             _ => Vec::new(),
         };
+        self.note_list_used(&action);
         let task = self.apply_candidates_action(action);
         self.candidates_selection_ui.settle(&answered);
-        Task::batch([task, self.save_unsent_text_soon()])
+        let message = self.follow_selection();
+        Task::batch([task, message, self.save_unsent_text_soon()])
     }
 
-    fn apply_candidates_action(&mut self, action: Action) -> Task<Message> {
+    pub(super) fn apply_candidates_action(&mut self, action: Action) -> Task<Message> {
         // The schedule reads only what is on screen and due.
         if matches!(action, Action::Tick) {
             return self.candidates_caught_up();
@@ -380,6 +385,7 @@ impl Cagents {
             ),
             Effect::Page(effect) => self.candidate_page_effect(effect),
             Effect::Copy(text) => iced::clipboard::write(text).map(cosmic::Action::App),
+            Effect::Write(text) => self.write_about_selection(&text),
             Effect::OpenChat(chat) => {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
             }
@@ -1241,7 +1247,13 @@ fn candidates_read<T: Send + 'static>(
     + 'static,
     answer: impl FnOnce(Result<T, String>) -> Action + Send + 'static,
 ) -> Task<Message> {
-    candidates_request(false, transport::Purpose::Read, activity, request, answer)
+    candidates_request(
+        false,
+        transport::Purpose::Read,
+        activity,
+        request,
+        |result| Message::CandidatesUi(answer(result)),
+    )
 }
 
 /// Runs one blocking daemon change off the update thread.
@@ -1259,11 +1271,12 @@ fn candidates_change<T: Send + 'static>(
         transport::Purpose::Mutation,
         super::request_failure::Activity::ChangeCandidates,
         request,
-        answer,
+        |result| Message::CandidatesUi(answer(result)),
     )
 }
 
-fn candidates_request<T: Send + 'static>(
+/// Runs one blocking request of the daemon off the update thread.
+pub(super) fn candidates_request<T: Send + 'static>(
     may_start: bool,
     purpose: transport::Purpose,
     activity: super::request_failure::Activity,
@@ -1273,7 +1286,7 @@ fn candidates_request<T: Send + 'static>(
     ) -> Result<T, crate::control::ControlError>
     + Send
     + 'static,
-    answer: impl FnOnce(Result<T, String>) -> Action + Send + 'static,
+    answer: impl FnOnce(Result<T, String>) -> Message + Send + 'static,
 ) -> Task<Message> {
     let context = transport::Context::capture();
     let scoped = context.is_scoped();
@@ -1287,7 +1300,7 @@ fn candidates_request<T: Send + 'static>(
         .unwrap_or_else(|error| {
             Err(super::request_failure::Failure::of(activity, error).into_text())
         });
-        Message::CandidatesUi(answer(result))
+        answer(result)
     })
 }
 

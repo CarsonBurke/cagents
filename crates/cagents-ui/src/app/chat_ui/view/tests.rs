@@ -879,6 +879,7 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
             Vec::new(),
             None,
             1.0,
+            None,
         )
     };
 
@@ -1032,6 +1033,7 @@ fn missing_cli_error_returns_to_transcript_when_closed_elsewhere() {
         Vec::new(),
         None,
         1.0,
+        None,
     );
     let drawn = texts(&mut element, iced::Size::new(640.0, 800.0));
     assert!(
@@ -8838,6 +8840,7 @@ fn lay_out_in_transition(
         Vec::new(),
         None,
         1.0,
+        None,
     );
     let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 700.0));
     let probe = operated(

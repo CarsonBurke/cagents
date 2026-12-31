@@ -365,6 +365,7 @@ impl Cagents {
     pub(super) fn composing_card(&self) -> Option<CardId> {
         self.quick_chat
             .shown_card()
+            .or_else(|| self.page_box_written())
             .or_else(|| self.workspace.focused())
     }
 
@@ -387,6 +388,9 @@ impl Cagents {
     pub(super) fn card_holds_keyboard(&self, card: CardId) -> bool {
         if let Some(shown) = self.quick_chat.shown_card() {
             return shown == card && !self.inputs_blocked_over_quick_chat();
+        }
+        if let Some(written) = self.page_box_written() {
+            return written == card && !self.pane_content_inputs_blocked(card);
         }
         self.workspace.focused() == Some(card)
             && self
@@ -1774,6 +1778,9 @@ impl Cagents {
         if let Some(answer) = self.quick_chat_key(&event, captured) {
             return answer;
         }
+        if let Some(answer) = self.page_box_key(&event, captured) {
+            return answer;
+        }
         if is_escape_press(&event) && !captured && !self.modal_is_open() {
             // A hover card or completion popup over the focused repository
             // editor closes before Find or outer overlays even when focus is
@@ -2000,6 +2007,7 @@ impl Cagents {
             && let Some(card) = self.workspace.focused()
             && !self.pane_content_inputs_blocked(card)
             && matches!(self.cards.get(&card), Some(CardRuntime::Work))
+            && self.page_box_written().is_none()
             && let Some(action) = self.candidates_ui.key(&event)
         {
             return (self.update_candidates_ui(action), Projection::Full);
@@ -2249,6 +2257,12 @@ impl Cagents {
         }
         if self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay) {
             return card_control_id(card, "inspector.toggle");
+        }
+        // The box a page hosts, while the person writes in it.
+        if let Some(written) = self.page_box_written()
+            && self.hosting_pane(written) == card
+        {
+            return card_control_id(written, "chat-composer");
         }
         match self.cards.get(&card) {
             Some(CardRuntime::Terminal(_)) => self

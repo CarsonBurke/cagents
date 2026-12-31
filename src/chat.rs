@@ -711,6 +711,16 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// Whether `other` is this very picture or file, whatever else is known
+    /// of either.
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        match (&self.reference, &other.reference) {
+            (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
+            (None, None) => self.path == other.path,
+            _ => false,
+        }
+    }
+
     pub fn file(path: impl Into<std::path::PathBuf>) -> Self {
         Self {
             path: path.into(),

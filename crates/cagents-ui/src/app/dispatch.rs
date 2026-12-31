@@ -406,6 +406,7 @@ impl Cagents {
             Message::Phone(action) => self.update_phone(action),
             Message::Succession(event) => self.update_succession(event),
             Message::Start(action) => self.update_start(action),
+            Message::SelectionChat(action) => self.update_selection_chat(action),
             Message::QuickChat(action) => {
                 if action.stays_in_box() {
                     projection = self.palette_projection();

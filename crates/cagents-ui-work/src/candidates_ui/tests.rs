@@ -440,6 +440,16 @@ fn says(state: &State, words: &str) -> bool {
         .any(|node| node.node().label() == Some(words))
 }
 
+/// Whether the row over the message about the selection draws or announces
+/// these words.
+fn selection_says(state: &State, words: &str) -> bool {
+    state.selection_view(false).is_some_and(|row| {
+        nodes_of(row)
+            .iter()
+            .any(|node| node.node().label() == Some(words))
+    })
+}
+
 /// The list doesn't say there are no pull requests before GitHub has been
 /// asked, nor when it couldn't be.
 #[test]
@@ -3152,7 +3162,7 @@ fn the_selection_outlasts_reads_and_filters_and_drops_what_is_gone() {
     state.update(Action::Query("candidate 5".into()));
     assert_eq!(shown(&state), ["Candidate 5"]);
     assert_eq!(state.selected(), [filed(5)]);
-    assert!(says(&state, "2 selected, 1 hidden"));
+    assert!(selection_says(&state, "2 candidates selected, 1 hidden"));
     let effects = state.update(Action::DismissSelected);
     let [Effect::ConfirmDismiss(targets)] = &effects[..] else {
         panic!("{effects:?}");
@@ -3160,12 +3170,12 @@ fn the_selection_outlasts_reads_and_filters_and_drops_what_is_gone() {
     assert_eq!(targets.iter().map(|it| it.id).collect::<Vec<_>>(), [id(5)]);
 
     state.update(Action::Query("candidate 3".into()));
-    assert!(says(&state, "2 selected, 2 hidden"));
+    assert!(selection_says(&state, "2 candidates selected, 2 hidden"));
     assert!(state.update(Action::DismissSelected).is_empty());
 
     state.update(Action::Query(String::new()));
     assert_eq!(state.selected(), [filed(1), filed(5)]);
-    assert!(says(&state, "2 selected"));
+    assert!(selection_says(&state, "2 candidates selected"));
 }
 
 /// A candidate queued before stewarding was a prompt is still there to
@@ -3610,34 +3620,34 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         assert!(header.iter().any(|name| name == expected), "{header:?}");
     }
     let selection = assert_controls_whole(
-        || view.selection_bar().expect("a row is selected"),
-        1_200.0,
-        &widths,
-    );
-    assert_eq!(selection, ["Clear selection", "Select all 4", "Dismiss"]);
-
-    // With all there is to offer, each says how many it is about.
-    state.set_steward(Some(Arc::default()));
-    state.update(Action::SelectAll);
-    let view = list::View {
-        state: &state,
-        work: &work,
-        folders: Folders::default(),
-        modal_open: false,
-        daemon_health: &crate::daemon_health::State::Responsive,
-    };
-    let selection = assert_controls_whole(
-        || view.selection_bar().expect("rows are selected"),
+        || state.selection_view(false).expect("a row is selected"),
         1_200.0,
         &widths,
     );
     assert_eq!(
         selection,
         [
+            "1 candidate selected",
+            "Select all 4",
             "Clear selection",
+            "Dismiss",
+        ]
+    );
+
+    // With all there is to offer, each says how many it is about.
+    state.update(Action::SelectAll);
+    let selection = assert_controls_whole(
+        || state.selection_view(false).expect("rows are selected"),
+        1_200.0,
+        &widths,
+    );
+    assert_eq!(
+        selection,
+        [
+            "4 candidates selected",
+            "Clear selection",
+            "4 separate chats",
             "Dismiss 1 filed for review",
-            "Steward",
-            "Steward and merge",
             "Delete 2 worktrees",
         ]
     );
@@ -3827,7 +3837,6 @@ fn an_agent_is_listed_where_there_is_no_work_yet() {
         assert_eq!(picked(&state).len(), 1);
         assert_eq!(state.clearable().count(), 0);
         assert_eq!(state.stewardable().count(), 0);
-        assert!(says(&state, "An agent is still there"));
     }
     assert!(shown(&list(on_main(ActivityState::Working))).is_empty());
     assert!(shown(&list(dismissed(ActivityState::Working))).is_empty());
@@ -4569,9 +4578,8 @@ fn a_menu_opened_on_one_of_several_selected_rows_marks_them_all() {
     assert_eq!(marked(&state, false), all[..1], "one outside the selection");
 }
 
-/// The selected rows are marked together, in the list's order, and stay
-/// selected until the queue has them. The keyboard goes to the row it was on,
-/// as the bar goes with the selection.
+/// The menu of one of several selected rows marks them together, in the list's
+/// order, and they stay selected until the queue has them.
 #[test]
 fn the_selected_work_is_marked_for_the_steward_queue() {
     use crate::steward_ui::test_support::entry;
@@ -4581,15 +4589,14 @@ fn the_selected_work_is_marked_for_the_steward_queue() {
     ];
     let mut state = viewing(board(&["atlas"], items.to_vec()), Vec::new());
     state.update(Action::SelectAll);
-    let mark = Action::StewardSelected(steward::Mode::Merge);
-    assert!(state.update(mark.clone()).is_empty(), "there is no queue");
     state.set_steward(Some(Arc::default()));
-    let effects = state.update(mark);
-    let [
-        Effect::Steward(steward_ui::Command::Ask(asked), rows),
-        Effect::LeaveKeyboardOn(_),
-    ] = &effects[..]
-    else {
+    let effects = state.update(Action::Steward(steward_ui::Command::Ask(
+        steward::Request::Mark {
+            items: items.iter().map(ItemRef::of).collect(),
+            mode: steward::Mode::Merge,
+        },
+    )));
+    let [Effect::Steward(steward_ui::Command::Ask(asked), rows)] = &effects[..] else {
         panic!("{effects:?}");
     };
     assert_eq!(
@@ -4616,8 +4623,8 @@ fn the_selected_work_is_marked_for_the_steward_queue() {
     assert_eq!(picked(&state), ["Second"]);
 }
 
-/// One key puts the row it is on in the steward queue and takes it off again,
-/// or does so for all that are selected.
+/// One key puts the row it is on in the steward queue and takes it off again.
+/// With rows selected it is the first letter of a message about them.
 #[test]
 fn s_marks_for_stewarding_and_takes_the_mark_back() {
     use crate::steward_ui::test_support::entry;
@@ -4650,25 +4657,14 @@ fn s_marks_for_stewarding_and_takes_the_mark_back() {
         entries: vec![waiting],
     })));
     assert_eq!(asked(&mut state), Some(Request::Remove { ids }));
-    // Of two selected, the one not marked yet is. Both are let go of then, or
-    // the key would take the first off again.
     state.update(Action::SelectAll);
-    let effects = press(&mut state, "s", Modifiers::empty());
-    let [Effect::Steward(steward_ui::Command::Ask(request), rows)] = &effects[..] else {
-        panic!("{effects:?}");
-    };
-    assert_eq!(Some(request.clone()), marks(&items[1..]));
-    let queue = Queue {
-        entries: items
-            .iter()
-            .map(|item| entry(ItemRef::of(item), Stage::Queued))
-            .collect(),
-    };
-    state.steward_answered(rows, request, &queue);
-    assert!(state.selected().is_empty());
+    let mut typed = pressing("s", Modifiers::empty());
+    if let keyboard::Event::KeyPressed { text, .. } = &mut typed {
+        *text = Some("s".into());
+    }
+    assert!(matches!(state.key(&typed), Some(Action::Write(text)) if text == "s"));
 
     // One that an agent took meanwhile is still on the queue, so it stays.
-    state.update(Action::SelectAll);
     let taken = entry(ItemRef::of(&items[0]), Stage::Running);
     let request = Request::Remove {
         ids: vec![taken.id],
@@ -5249,4 +5245,100 @@ fn a_failed_change_of_the_queue_is_said_where_it_was_asked() {
         &state.update(failed())[..],
         [Effect::Notice { text, warning: true, .. }] if text == what
     ));
+}
+
+/// What is selected goes to a message about it: Enter and letters lead there,
+/// the keys that select go on selecting, and Escape clears.
+#[test]
+fn keys_lead_from_a_selection_to_the_message_about_it() {
+    let mut state = viewing(two_projects(), Vec::new());
+    press(&mut state, "Down", Modifiers::empty());
+    let enter = pressing("Enter", Modifiers::empty());
+    assert!(matches!(state.key(&enter), Some(Action::OpenCurrent)));
+    press(&mut state, " ", Modifiers::empty());
+    assert_eq!(picked(&state).len(), 1);
+    assert!(matches!(state.key(&enter), Some(Action::Write(text)) if text.is_empty()));
+    let effects = press(&mut state, "Enter", Modifiers::empty());
+    assert!(matches!(&effects[..], [Effect::Write(text)] if text.is_empty()));
+    assert!(matches!(
+        state.key(&pressing(" ", Modifiers::empty())),
+        Some(Action::ToggleCurrent)
+    ));
+    assert!(matches!(
+        state.key(&pressing("Down", Modifiers::empty())),
+        Some(Action::Step(_))
+    ));
+    press(&mut state, "Escape", Modifiers::empty());
+    assert!(picked(&state).is_empty());
+}
+
+/// Everything selected is listed from its chip, what a filter hides too, and
+/// each can be taken out there. A list left open doesn't come back with
+/// another selection, nor hold the keys once nothing is selected.
+#[test]
+fn the_chip_lists_what_is_selected_and_lets_go_of_each() {
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::SelectAll);
+    let all = state.selection_len();
+    let first = state.selected()[0].clone();
+    let title = picked(&state)[0].to_owned();
+    state.update(Action::Query(title.clone()));
+    assert!(state.selected().len() < all);
+    let ways_out = |state: &State| {
+        nodes_of(list::selected_list(state))
+            .iter()
+            .filter_map(|node| node.node().label())
+            .filter(|label| label.starts_with("Remove "))
+            .count()
+    };
+    assert_eq!(ways_out(&state), all);
+    state.update(Action::SelectedMenu(true));
+    state.update(Action::Unselect(first.clone()));
+    assert_eq!(ways_out(&state), all - 1);
+    assert!(!state.selected().contains(&first));
+
+    state.update(Action::ClearSelection);
+    assert!(state.selection_view(false).is_none());
+    assert!(state.key(&pressing("Down", Modifiers::empty())).is_some());
+    state.update(Action::Check(first));
+    assert!(state.menu.is_none());
+}
+
+/// An agent is told of what is listed: its pull request and branch, and its
+/// checkout where there is one. Handing it over lets go of just that, and a
+/// message that couldn't be sent has it back.
+#[test]
+fn what_is_selected_is_told_and_handed_over() {
+    let mut item = branch("atlas", "fix/a", "First", 1);
+    item.pull_request = Some(pull_request(48, "Labels"));
+    let other = branch("atlas", "fix/b", "Second", 2);
+    let mut state = viewing(
+        board(&["atlas"], vec![item.clone(), other.clone()]),
+        Vec::new(),
+    );
+    state.update(Action::PullRequests(PullRequestFilter::Any));
+    state.update(Action::SelectAll);
+    state.update(Action::Separate(true));
+    assert!(state.separate());
+    let told = state.subjects();
+    assert_eq!(told.len(), 2);
+    let first = told
+        .iter()
+        .find(|subject| subject.card == CardRef::of(&item))
+        .expect("the first is told");
+    assert_eq!(first.name, "fix/a");
+    assert_eq!(first.pull_request, Some(pull_request(48, "Labels").url));
+    assert_eq!(
+        first.worktree,
+        item.worktree.as_ref().map(|tree| tree.path.clone())
+    );
+    assert_eq!(first.item, Some(ItemRef::of(&item)));
+
+    let cards = state.selected();
+    state.handed_over(&cards[..1]);
+    assert_eq!(state.selected(), cards[1..]);
+    assert!(!state.separate(), "one is one chat");
+    state.select_again(&cards, true);
+    assert_eq!(state.selected(), cards);
+    assert!(state.separate());
 }

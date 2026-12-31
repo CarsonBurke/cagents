@@ -4243,11 +4243,14 @@ impl Cagents {
         let directory = &runtime.session.launch.recipe.working_directory;
         Place {
             scope: self.new_chat_scope(runtime),
-            fitted: self.quick_chat.card(card).is_some(),
-            works_in: self
-                .card_chrome
-                .get(&card)
-                .and_then(|chrome| chrome.works_in.clone()),
+            fitted: self.is_boxed_draft(card),
+            works_in: if self.page_boxes.card(card).is_some() {
+                self.page_box_works_in(card)
+            } else {
+                self.card_chrome
+                    .get(&card)
+                    .and_then(|chrome| chrome.works_in.clone())
+            },
             branch: self
                 .settings
                 .composer_status_bar
@@ -4325,6 +4328,8 @@ impl Cagents {
         if self.quick_chat.card(card).is_some() {
             return self.quick_chat_width();
         }
+        // A page's box is as wide as the page.
+        let card = self.hosting_pane(card);
         self.workspace
             .presentation_geometry()
             .card(card)
@@ -4333,7 +4338,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
-        let in_box = self.quick_chat.card(card).is_some();
+        let in_box = self.is_boxed_draft(card);
         // The conversation starts clear of the inspector toggle, and scrolls
         // beneath it and the split-view controls, so its messages keep to the
         // composer's edge. The bars over it (Find bar, Image viewer toolbar)
@@ -4432,7 +4437,9 @@ impl Cagents {
                     self.settings.composer_status_bar,
                     &self.settings.keyboard_shortcuts,
                     self.chat_width(card),
-                    if in_box {
+                    if self.page_boxes.card(card).is_some() {
+                        self.page_box_height()
+                    } else if in_box {
                         self.quick_chat_height()
                     } else {
                         self.body_height()
@@ -4461,6 +4468,7 @@ impl Cagents {
                         self.window_geometry.scale_factor,
                         self.settings.ui_scale,
                     ),
+                    self.message_about(card),
                 );
                 match self
                     .account_recovery_controls(card)

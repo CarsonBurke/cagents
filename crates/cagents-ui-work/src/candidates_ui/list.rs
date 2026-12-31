@@ -17,19 +17,18 @@ use cosmic::{
 
 use super::{
     Action, CHAT_KEY, Cursor, FILTER_ID, Folders, Halt, LIST_ID, PROJECT_CONTROL_ID,
-    REVIEWS_CONTROL_ID, RowCommand, State, author, candidates, files, fold_id,
+    REVIEWS_CONTROL_ID, RowCommand, SELECTED_CONTROL_ID, State, author, candidates, files, fold_id,
     outbox::{self, Standing},
     row_id,
     rows::{self, Fold, Group, Line, Row},
 };
 use crate::{
     agent::{Provider, standing::Standing as Doing},
-    candidates::{
-        Candidate, CommentOutcome,
-        steward::{Mode, State as Stage},
-    },
+    candidates::{Candidate, CommentOutcome, steward::State as Stage},
     design::{self, space},
-    interaction::{RichTip, context_menu_lazy, focused_unclaimed_key, is_space, tooltip},
+    interaction::{
+        RichTip, context_menu_lazy, control_key, focused_unclaimed_key, is_space, tooltip,
+    },
     model::TerminalId,
     settings::PullRequestFilter,
     sidebar::{AttentionState, MARK_DONE_LABEL, RowDeletion, WorktreePullRequestState},
@@ -141,7 +140,7 @@ impl Copy for View<'_> {}
 
 impl<'a> View<'a> {
     pub(super) fn view(self) -> Element<'a, Action> {
-        let mut parts = vec![
+        let parts = vec![
             // A button takes only Enter by itself; here Space would reach
             // the list and select the row behind it.
             crate::interaction::space_presses(self.header()),
@@ -153,7 +152,6 @@ impl<'a> View<'a> {
                 .on_exit(Action::Pointed(false))
                 .into(),
         ];
-        parts.extend(self.selection_bar());
         widget::column::with_children(parts)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -288,28 +286,15 @@ impl<'a> View<'a> {
         toggle: fn(bool) -> Action,
     ) -> Element<'a, Action> {
         let open = self.state.menu == Some(id) && !self.modal_open;
-        let anchor = widget::button::custom(
-            widget::row::with_children(vec![
-                design::body(label)
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .into(),
-                widget::icon(Icon::ChevronDown.handle())
-                    .size(design::COMPACT_ICON_SIZE)
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center),
-        )
-        .name(name)
-        .id(widget::Id::new(id))
-        .class(ui_controls::control_style(open, None))
-        .padding([space::XS, space::S])
-        .on_press_maybe(self.gated(toggle(!open)));
-        popover(
-            tooltip(anchor, name),
+        menu_button(
+            id,
+            label,
+            (name, name),
+            open,
+            (!self.modal_open).then(|| toggle(!open)),
             open.then(content),
             widget::popover::Position::Bottom,
-            Close::new(toggle(false), widget::Id::new(id), Action::Dismiss),
+            toggle(false),
         )
     }
 
@@ -964,6 +949,15 @@ impl<'a> View<'a> {
         let button = focused_unclaimed_key(button, move |event| {
             is_space(event).then(|| toggle.clone()).flatten()
         });
+        // With work selected, Enter on the row goes on to the message about
+        // it. The button in it is still pressed.
+        let view = *self;
+        let button = control_key(row_id(&row.card), button, move |event| {
+            let text = state.typed_about_selection(event)?;
+            text.is_empty()
+                .then(|| view.gated(Action::Write(text)))
+                .flatten()
+        });
         place.option(button, selected)
     }
 
@@ -1482,150 +1476,226 @@ impl<'a> View<'a> {
         name.extend(touched.map(|touched| touched.said.clone()));
         name.join(", ")
     }
+}
 
-    /// What can be done with the work selected, at the foot of the list.
-    pub(super) fn selection_bar(&self) -> Option<Element<'a, Action>> {
-        let state = self.state;
-        if state.selection.is_empty() {
-            return None;
-        }
-        let rows = state.selected_rows();
-        let listed = rows.len();
-        let hidden = state.selection.len() - listed;
-        let count = |words: String| {
-            design::body(words)
-                .font(cosmic::font::semibold())
+/// A button that opens a menu at `position`, saying what it shows now. `names`
+/// are what assistive technology and its tooltip call it.
+#[allow(clippy::too_many_arguments)]
+fn menu_button<'a>(
+    id: &'static str,
+    label: impl Into<Cow<'a, str>> + 'a,
+    (name, tip): (impl Into<Cow<'a, str>>, &'static str),
+    open: bool,
+    toggle: Option<Action>,
+    content: Option<Element<'a, Action>>,
+    position: widget::popover::Position,
+    close: Action,
+) -> Element<'a, Action> {
+    let anchor = widget::button::custom(
+        widget::row::with_children(vec![
+            design::body(label)
                 .wrapping(iced::widget::text::Wrapping::None)
-        };
-        let all = format!("{} selected", state.selection.len());
-        // First, where wrapping can't leave it on a line of its own.
-        let clear = icon_button(Icon::Close, "Clear selection")
-            .chord(Some("Escape"))
-            .on_press_maybe(self.gated(Action::ClearSelection));
-        let mut selected = vec![
-            clear.into(),
-            if hidden == 0 {
-                count(all).into()
-            } else {
-                tooltip(
-                    count(format!("{all}, {hidden} hidden")),
-                    "Only the selected rows in the list are acted on",
-                )
-            },
-        ];
-        if !state.selection.covers(&state.shown) {
-            let all = format!("Select all {}", state.shown.len());
-            selected.push(tooltip(
-                widget::button::custom(
-                    design::body(all.clone())
-                        .class(cosmic::theme::Text::Custom(design::muted_text))
-                        .wrapping(iced::widget::text::Wrapping::None),
-                )
-                .name(all)
-                .class(ui_controls::control_style(false, None))
-                .padding([space::XS, space::S])
-                .on_press_maybe(self.gated(Action::SelectAll)),
-                RichTip::new("Select every row listed").shortcut(format!(
-                    "{}+A",
-                    crate::settings::ModifierNames::CURRENT.primary
-                )),
-            ));
-        }
-        let mut toolbar = ui_controls::pane_toolbar(
-            widget::row::with_children(selected)
-                .spacing(space::XS)
-                .align_y(Alignment::Center),
-        );
-        // Nothing is offered for these, which says why.
-        if listed > 0 && rows.iter().all(|row| row.only_agent) {
-            let why = if listed == 1 {
-                "An agent is still there"
-            } else {
-                "Agents are still there"
-            };
-            toolbar = toolbar
-                .push(design::caption(why).class(cosmic::theme::Text::Custom(design::muted_text)));
-        }
-        // Each says how many it is about where that isn't all of them.
-        let choice = |all: &'static str, count: usize, some: String, action: Action| {
-            let label = if count == listed {
-                Cow::Borrowed(all)
-            } else {
-                some.into()
-            };
+                .into(),
+            widget::icon(Icon::ChevronDown.handle())
+                .size(design::COMPACT_ICON_SIZE)
+                .into(),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center),
+    )
+    .name(name)
+    .id(widget::Id::new(id))
+    .class(ui_controls::control_style(open, None))
+    .padding([space::XS, space::S])
+    .on_press_maybe(toggle);
+    popover(
+        tooltip(anchor, tip),
+        content,
+        position,
+        Close::new(close, widget::Id::new(id), Action::Dismiss),
+    )
+}
+
+/// What the message under the list is about, and what else can be done with
+/// it. Everything that needs no agent is quieter than the message.
+pub(super) fn selection_row(state: &State, modal_open: bool) -> Element<'_, Action> {
+    let gated = |action: Action| (!modal_open).then_some(action);
+    let rows = state.selected_rows();
+    let listed = rows.len();
+    let hidden = state.selection.len() - listed;
+    let open = state.menu == Some(SELECTED_CONTROL_ID) && !modal_open;
+    let all = candidates(state.selection.len());
+    let (count, name, tip) = if hidden == 0 {
+        (
+            all.clone(),
+            format!("{all} selected"),
+            "Sent with each one's link, worktree and comments",
+        )
+    } else {
+        (
+            format!("{all}, {hidden} hidden"),
+            format!("{all} selected, {hidden} hidden"),
+            "Only the selected rows in the list are acted on",
+        )
+    };
+    let chip = menu_button(
+        SELECTED_CONTROL_ID,
+        count,
+        (name, tip),
+        open,
+        gated(Action::SelectedMenu(!open)),
+        open.then(|| selected_list(state)),
+        widget::popover::Position::Top,
+        Action::SelectedMenu(false),
+    );
+    let mut selected = vec![chip];
+    if !state.selection.covers(&state.shown) {
+        let all = format!("Select all {}", state.shown.len());
+        selected.push(tooltip(
             widget::button::custom(
-                design::body(label.clone()).wrapping(iced::widget::text::Wrapping::None),
+                design::body(all.clone())
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None),
             )
-            .name(label)
+            .name(all)
             .class(ui_controls::control_style(false, None))
             .padding([space::XS, space::S])
-            .on_press_maybe(self.gated(action))
+            .on_press_maybe(gated(Action::SelectAll)),
+            RichTip::new("Select every row listed").shortcut(format!(
+                "{}+A",
+                crate::settings::ModifierNames::CURRENT.primary
+            )),
+        ));
+    }
+    selected.push(
+        icon_button(Icon::Close, "Clear selection")
+            .chord(Some("Escape"))
+            .on_press_maybe(gated(Action::ClearSelection))
+            .into(),
+    );
+    let mut toolbar = ui_controls::pane_toolbar(
+        widget::row::with_children(selected)
+            .spacing(space::XXS)
+            .align_y(Alignment::Center),
+    );
+    if listed > 1 {
+        toolbar = toolbar.push(tooltip(
+            ui_controls::field::toggle(state.separate())
+                .label(format!("{listed} separate chats"))
+                .on_toggle_maybe((!modal_open).then_some(Action::Separate)),
+            "Give each candidate its own chat",
+        ));
+    }
+    // Each says how many it is about where that isn't all of them.
+    let choice = |icon: Icon, all: &'static str, count: usize, some: String, action: Action| {
+        let label = if count == listed {
+            Cow::Borrowed(all)
+        } else {
+            some.into()
         };
-        let dismissable = state.targets(rows::is_open).len();
-        if state.dismissing {
-            toolbar = toolbar.push(
-                widget::row::with_children(vec![
-                    ui_controls::activity_spinner(14.0, design::muted_color),
-                    design::caption("Dismissing…")
-                        .class(cosmic::theme::Text::Custom(design::muted_text))
-                        .into(),
-                ])
-                .spacing(space::XS)
-                .align_y(Alignment::Center),
-            );
-        } else if dismissable > 0 {
-            toolbar = toolbar.push(choice(
+        icon_button(icon, label).on_press_maybe(gated(action))
+    };
+    let mut choices: Vec<Element<'_, Action>> = Vec::new();
+    let dismissable = state.targets(rows::is_open).len();
+    if state.dismissing {
+        choices.push(
+            ui_controls::activity_button(design::muted_color, "Dismissing…")
+                .focus_stop()
+                .into(),
+        );
+    } else if dismissable > 0 {
+        choices.push(
+            choice(
+                Icon::ClosedPullRequest,
                 "Dismiss",
                 dismissable,
                 format!("Dismiss {dismissable} filed for review"),
                 Action::DismissSelected,
-            ));
-        }
-        let stopped = state.selected_stopped().len();
-        if stopped > 0 {
-            toolbar = toolbar.push(choice(
+            )
+            .into(),
+        );
+    }
+    let stopped = state.selected_stopped().len();
+    if stopped > 0 {
+        choices.push(
+            choice(
+                Icon::CompletedIssue,
                 MARK_DONE_LABEL,
                 stopped,
                 format!("Mark {stopped} that stopped as done"),
                 Action::SettleSelected,
-            ));
-        }
-        let stewardable = state.stewardable().count();
-        if state.steward.is_some() && stewardable > 0 {
-            for mode in [Mode::Soft, Mode::Merge] {
-                let label = mode.label();
-                toolbar = toolbar.push(choice(
-                    label,
-                    stewardable,
-                    format!("{label} {stewardable}"),
-                    Action::StewardSelected(mode),
-                ));
-            }
-        }
-        let clearable = state.clearable().count();
-        if clearable > 0 {
-            let all = if clearable == 1 {
-                "Delete worktree"
-            } else {
-                "Delete worktrees"
-            };
-            let some = if clearable == 1 {
-                "Delete 1 worktree".to_owned()
-            } else {
-                format!("Delete {clearable} worktrees")
-            };
-            toolbar = toolbar.push(choice(all, clearable, some, Action::DeleteSelected));
-        }
-        let toolbar = toolbar
-            .spacing(space::XS)
-            .line_spacing(space::XS)
-            .line_height(design::PRIMARY_CONTROL_SIZE);
-        Some(crate::interaction::space_presses(
-            widget::container(toolbar)
-                .padding([space::XS, space::S])
-                .width(Length::Fill),
-        ))
+            )
+            .into(),
+        );
     }
+    let clearable = state.clearable().count();
+    if clearable > 0 {
+        let (all, some) = if clearable == 1 {
+            ("Delete worktree", "Delete 1 worktree".to_owned())
+        } else {
+            ("Delete worktrees", format!("Delete {clearable} worktrees"))
+        };
+        choices.push(choice(Icon::Delete, all, clearable, some, Action::DeleteSelected).into());
+    }
+    if !choices.is_empty() {
+        toolbar = toolbar.push(
+            widget::row::with_children(choices)
+                .spacing(space::XXS)
+                .align_y(Alignment::Center),
+        );
+    }
+    crate::interaction::space_presses(
+        toolbar
+            .spacing(space::S)
+            .line_spacing(space::XS)
+            .line_height(design::PRIMARY_CONTROL_SIZE),
+    )
+}
+
+/// All that is selected, what the filters hide last, each with a way out.
+pub(super) fn selected_list(state: &State) -> Element<'_, Action> {
+    let listed = state.selected_rows();
+    let hidden = (state.rows.iter())
+        .filter(|row| state.selection.contains(&row.card))
+        .filter(|row| !listed.iter().any(|shown| shown.card == row.card))
+        .map(|row| (row, true));
+    let entries = listed.iter().map(|row| (*row, false)).chain(hidden);
+    let entries = entries.map(|(row, hidden)| {
+        let mut place = format!(
+            "{} · {}",
+            state.facts.project_name(&row.card.project),
+            state.name_of(row)
+        );
+        if hidden {
+            place.push_str(", hidden");
+        }
+        owned(
+            row.card.clone(),
+            widget::row::with_children(vec![
+                widget::column::with_children(vec![
+                    ui_controls::fade_text(row.title.as_str())
+                        .width(Length::Fill)
+                        .into(),
+                    FadeText::caption(place)
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .width(Length::Fill)
+                .into(),
+                icon_button(Icon::Close, "Remove")
+                    .name(format!("Remove {}", row.title))
+                    .on_press(Action::Unselect(row.card.clone()))
+                    .into(),
+            ])
+            .spacing(space::S)
+            .padding([space::XXS, space::S])
+            .align_y(Alignment::Center),
+        )
+    });
+    widget::scrollable(widget::column::with_children(entries).width(REVIEWS_WIDTH))
+        .height(Length::Shrink)
+        .into()
 }
 
 /// An open pull request, and how far what GitHub last said of it still holds.

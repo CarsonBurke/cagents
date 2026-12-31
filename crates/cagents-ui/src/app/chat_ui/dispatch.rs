@@ -233,7 +233,7 @@ impl Cagents {
         let task = match draft_before {
             Some((target, before)) if attached || self.draft_mark(target) != before => {
                 // Written in, a placeholder is a chat that every window shows.
-                let save = if self.quick_chat.card(target.card).is_some() {
+                let save = if self.is_boxed_draft(target.card) {
                     self.save_unsent_text_soon()
                 } else if self.chat_ui.default_chats.contains(&target.card)
                     && !self.chat_is_unused(target.card)

@@ -1225,8 +1225,20 @@ that the agent isn't told twice.
 In the list, `Space` selects the row, holding `Shift` selects as you move, and
 `Ctrl+A` (`Cmd+A` on macOS) selects every row listed. With the mouse, press the
 mark at a row's left edge, or hold `Ctrl` (`Cmd` on macOS) or `Shift` and click.
-What can be done with the selected rows is in a bar under the list. Once it is
-done, those rows are no longer selected. One it couldn't be done to stays
+With rows selected, the box for a new chat is under the list, with the agent,
+model, permissions and attachments you choose there. Type or press `Enter` to
+write in it, and `Escape` to go back to the list and then to clear the
+selection. The agent gets what you wrote, with each candidate's pull request or
+branch, its worktree and the comments left on it. **Steward** and **Steward and
+merge** are in the box's `+` menu and under `/`; each writes what it asks for in
+the message, and nothing starts until you send it. One chat about the whole
+selection opens beside the list. To start one for each candidate instead, turn on
+the switch for separate chats, which says how many that is; each goes in a channel
+of its own. The count of candidates in the box lists them, where you can take one
+out.
+
+Beside it are the actions that need no agent, such as deleting worktrees. Once
+one is done, those rows are no longer selected. One it couldn't be done to stays
 selected, so you can try again. Rows you select stay selected when a filter
 hides them, but are left alone until they are listed again. Rows keep
 their places while the pointer is over the list, while rows are selected and while

@@ -164,6 +164,8 @@ mod closed_draft;
 mod codex_takeover;
 mod commands;
 pub(in crate::app) mod composer_box;
+pub(in crate::app) mod page_box;
+pub(in crate::app) mod selection_box;
 use commands::ChosenModel;
 mod completion;
 mod composer_history;
@@ -5246,6 +5248,8 @@ pub(super) struct Runtime {
     /// new-chat box, rather than where the text names them. The text then
     /// names none.
     pictures_above: bool,
+    /// What the page whose box this draft is offers in it.
+    page_commands: &'static [page_box::Command],
     /// Occurrences of inline image tokens in the current draft.
     reference_counts: Option<draft_images::ReferenceCounts>,
     /// Undo and redo for the composer's text, and with it the images its

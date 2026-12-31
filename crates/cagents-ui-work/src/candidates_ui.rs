@@ -54,7 +54,7 @@ use crate::{
     sidebar::{ProjectCommand, RowDeletion, SidebarEditor, SidebarProject},
     steward_ui,
     ui_controls::{Icon, listbox::option_id},
-    work::{Board, Forge, WorkSession as _},
+    work::{Board, Forge, ItemKey, WorkSession as _},
     work_ui::{self, CardRef},
 };
 
@@ -64,6 +64,8 @@ pub const FILTER_ID: &str = "candidates.filter";
 pub const LIST_ID: &str = "candidates.list";
 const PROJECT_CONTROL_ID: &str = "candidates.project";
 const REVIEWS_CONTROL_ID: &str = "candidates.reviews";
+/// The chip that says how much is selected and lists it.
+const SELECTED_CONTROL_ID: &str = "candidates.selected";
 /// The most filed candidates the list reads, a page at a time.
 pub const MAX_LISTED: usize = 1_000;
 /// How often what was filed is checked while it, or a view linking to it, is
@@ -332,6 +334,15 @@ pub enum Action {
     /// Selects every row listed.
     SelectAll,
     ClearSelection,
+    /// Lists what is selected, or closes that list.
+    SelectedMenu(bool),
+    /// Takes this work out of the selection, listed or not.
+    Unselect(CardRef),
+    /// Whether a message about the selection starts a chat for each.
+    Separate(bool),
+    /// Moves the keyboard from the list to the message about the selection,
+    /// with what was typed to get there.
+    Write(String),
     /// Asks to dismiss what is selected and still open.
     DismissSelected,
     /// What a row's own menu does with its work.
@@ -347,10 +358,8 @@ pub enum Action {
     CopyComment(uuid::Uuid),
     /// Drops it.
     DiscardComment(uuid::Uuid),
-    /// Puts the selected rows in the steward queue.
-    StewardSelected(steward::Mode),
-    /// Puts the row under the keyboard, or the selected ones, in the steward
-    /// queue, or takes them off where they all wait in it already.
+    /// Puts the row under the keyboard in the steward queue, or takes it off
+    /// where it waits in it already.
     ToggleSteward,
     /// What a row's menu offers for the steward queue.
     Steward(steward_ui::Command),
@@ -383,7 +392,10 @@ impl Action {
     pub fn closes_menu(&self) -> bool {
         matches!(
             self,
-            Self::ProjectMenu(false) | Self::ReviewsMenu(false) | Self::Dismiss(_)
+            Self::ProjectMenu(false)
+                | Self::ReviewsMenu(false)
+                | Self::SelectedMenu(false)
+                | Self::Dismiss(_)
         ) || matches!(self, Self::Work(action) if action.closes_details())
             || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
     }
@@ -494,6 +506,9 @@ pub enum Effect {
     ConfirmDelete(Vec<Clearable>),
     /// Open this agent's chat.
     OpenChat(TerminalId),
+    /// Move the keyboard to the message about the selection and type this
+    /// there.
+    Write(String),
     /// Put this text on the clipboard.
     Copy(String),
     /// Tell the daemon the person is done with what these chats left.
@@ -524,6 +539,24 @@ pub enum Effect {
         details: Option<String>,
         warning: bool,
     },
+}
+
+/// A selected row that is listed, as an agent told of it has to find it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subject {
+    pub card: CardRef,
+    pub title: String,
+    pub project_name: String,
+    /// Its branch, or the folder of a checkout that is on none.
+    pub name: String,
+    /// The address of its pull request.
+    pub pull_request: Option<String>,
+    /// Its checkout, while that is there.
+    pub worktree: Option<PathBuf>,
+    /// What the comments left on it are kept under.
+    pub item: Option<ItemRef>,
+    /// What was filed for review from it, which has comments of its own.
+    pub filed: Option<CandidateId>,
 }
 
 /// A branch whose worktree the person asked to delete.
@@ -644,6 +677,8 @@ pub struct State {
     cursor: Option<Cursor>,
     /// The work picked to act on together.
     selection: Selection,
+    /// Whether a message about it starts a chat for each.
+    separate: bool,
     /// Whether the daemon is dismissing what was selected; more waits.
     dismissing: bool,
     /// The keyboard's modifiers as a row is clicked, which the application
@@ -981,6 +1016,88 @@ impl State {
     /// What came of the pull request of `row`'s work, which `entry` is about.
     fn landing(&self, row: &Row, entry: &steward::Entry) -> Option<steward_ui::Landing> {
         steward_ui::landing(entry, self.item(row)?, &self.board.as_ref()?.projects)
+    }
+
+    /// How much is selected, listed or not.
+    pub fn selection_len(&self) -> usize {
+        self.selection.len()
+    }
+
+    /// The selected rows that are listed, as an agent is told of them.
+    pub fn subjects(&self) -> Vec<Subject> {
+        self.selected_rows()
+            .into_iter()
+            .map(|row| {
+                let item = self.item(row);
+                let filed = row.filed.and_then(|filed| self.candidates.get(filed));
+                let named = item.map(ItemRef::of);
+                Subject {
+                    card: row.card.clone(),
+                    title: row.title.clone(),
+                    project_name: self.facts.project_name(&row.card.project).into_owned(),
+                    name: self.name_of(row),
+                    pull_request: named.as_ref().and_then(|item| item.pull_request.clone()),
+                    worktree: match (item, filed) {
+                        (Some(item), _) => item.worktree.as_ref().map(|tree| tree.path.clone()),
+                        (None, Some(filed)) => {
+                            (!filed.worktree_gone).then(|| filed.worktree.clone())
+                        }
+                        (None, None) => None,
+                    },
+                    item: named,
+                    filed: filed.map(|candidate| candidate.id),
+                }
+            })
+            .collect()
+    }
+
+    /// What Git calls a row's work.
+    fn name_of(&self, row: &Row) -> String {
+        if let Some(item) = self.item(row) {
+            return work_ui::name(item).to_string();
+        }
+        match &row.card.key {
+            ItemKey::Branch(branch) => crate::work::branch_name(branch)
+                .to_string_lossy()
+                .into_owned(),
+            ItemKey::Worktree(path) => path
+                .file_name()
+                .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
+                .into_owned(),
+        }
+    }
+
+    /// Whether a message about the selection starts a chat for each of it.
+    pub fn separate(&self) -> bool {
+        self.separate && self.selected_rows().len() > 1
+    }
+
+    /// A message about these rows is on its way: they leave the selection.
+    pub fn handed_over(&mut self, rows: &[CardRef]) {
+        self.separate = false;
+        self.let_go(rows);
+    }
+
+    /// That message couldn't be sent: what it was about is selected again, as
+    /// far as it is still there, for the same number of chats.
+    pub fn select_again(&mut self, rows: &[CardRef], separate: bool) {
+        self.separate = separate;
+        for row in rows {
+            if !self.selection.contains(row) && self.rows.iter().any(|known| known.card == *row) {
+                self.selection.toggle(row);
+            }
+        }
+    }
+
+    /// What is selected and what can be done with it, for the message box at
+    /// the foot of the list, or nothing while nothing is.
+    pub fn selection_view(&self, modal_open: bool) -> Option<Element<'_, Action>> {
+        (!self.selection.is_empty()).then(|| list::selection_row(self, modal_open))
+    }
+
+    /// Whether the list is shown, rather than a page opened from it.
+    pub fn lists(&self) -> bool {
+        self.page.is_none() && self.ready()
     }
 
     /// The selected rows the steward queue can take.
@@ -1427,6 +1544,11 @@ impl State {
 
     pub fn update(&mut self, action: Action) -> Vec<Effect> {
         self.now_ms = now_ms();
+        // The list of what is selected goes with the last of it, and isn't
+        // open when something else is selected.
+        if self.selection.is_empty() && self.menu == Some(SELECTED_CONTROL_ID) {
+            self.menu = None;
+        }
         if !action.is_reply()
             && !matches!(action, Action::Refresh | Action::Tick | Action::Pointed(_))
         {
@@ -1648,8 +1770,19 @@ impl State {
             }
             Action::ClearSelection => {
                 self.selection.clear();
+                self.separate = false;
                 Vec::new()
             }
+            Action::SelectedMenu(open) => self.toggle(SELECTED_CONTROL_ID, open),
+            Action::Unselect(card) => {
+                self.selection.remove(&card);
+                Vec::new()
+            }
+            Action::Separate(separate) => {
+                self.separate = separate;
+                Vec::new()
+            }
+            Action::Write(text) => vec![Effect::Write(text)],
             Action::DismissSelected => {
                 self.menu = None;
                 let targets: Vec<_> = self.targets(rows::is_open).into_iter().cloned().collect();
@@ -1688,38 +1821,16 @@ impl State {
                 self.let_go(&rows);
                 effects
             }
-            Action::StewardSelected(mode) => {
-                let (rows, items) = self.selected_to_steward();
-                if self.steward.is_none() || items.is_empty() {
-                    return Vec::new();
-                }
-                let command = steward_ui::Command::Ask(steward::Request::Mark { items, mode });
-                // The bar goes once the queue has them, and the keyboard with
-                // it.
-                let mut effects = vec![Effect::Steward(command, rows)];
-                effects.extend(self.left_on());
-                effects
-            }
             Action::Steward(command) => {
                 let rows = self.selected_in(&command);
                 vec![Effect::Steward(command, rows)]
             }
             Action::ToggleSteward => {
-                let (command, rows) = if self.selection.is_empty() {
-                    let command = match self.current() {
-                        Some((_, Line::Row(row))) => self.steward_toggle(&self.rows[row]),
-                        _ => None,
-                    };
-                    (command, Vec::new())
-                } else {
-                    // Those that already are as the key leaves the others are
-                    // done with too, so that it doesn't undo them next.
-                    let (rows, items) = self.selected_to_steward();
-                    let command = (self.steward.as_deref())
-                        .and_then(|queue| steward_ui::toggle(queue, &items));
-                    (command, rows)
+                let command = match self.current() {
+                    Some((_, Line::Row(row))) => self.steward_toggle(&self.rows[row]),
+                    _ => None,
                 };
-                (command.map(|command| Effect::Steward(command, rows)))
+                (command.map(|command| Effect::Steward(command, Vec::new())))
                     .into_iter()
                     .collect()
             }
@@ -2660,7 +2771,8 @@ impl State {
     /// list, selecting with Shift; Enter opens the row, `c` the chat of its
     /// agent that waits or stopped, `s` marks it for stewarding or takes it
     /// off the queue, Space selects it, Ctrl+A selects every row listed and
-    /// Escape clears the selection. On a candidate's page, Escape goes back
+    /// Escape clears the selection. With work selected, Enter and whatever is
+    /// typed go to the message about it. On a candidate's page, Escape goes back
     /// and `c` writes feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
         use iced::keyboard::{Event, Key, key::Named};
@@ -2674,8 +2786,14 @@ impl State {
         else {
             return None;
         };
-        if self.menu.is_some() || (self.page.is_none() && !self.ready()) {
+        let menu_open = self
+            .menu
+            .is_some_and(|menu| menu != SELECTED_CONTROL_ID || !self.selection.is_empty());
+        if menu_open || (self.page.is_none() && !self.ready()) {
             return None;
+        }
+        if let Some(text) = self.typed_about_selection(event) {
+            return Some(Action::Write(text));
         }
         let letter = latin_key(key, *physical_key);
         let key = key.as_ref();
@@ -2728,6 +2846,22 @@ impl State {
             Key::Named(Named::Escape) if !self.selection.is_empty() => Some(Action::ClearSelection),
             _ => None,
         }
+    }
+
+    /// What `event` types into the message about the selection from the list:
+    /// nothing yet for Enter, which only goes there. Space goes on selecting.
+    fn typed_about_selection(&self, event: &iced::keyboard::Event) -> Option<String> {
+        use iced::keyboard::{Event, Key, key::Named};
+        if self.page.is_some() || self.selection.is_empty() {
+            return None;
+        }
+        let Event::KeyPressed { key, modifiers, .. } = event else {
+            return None;
+        };
+        if *key == Key::Named(Named::Enter) && modifiers.is_empty() {
+            return Some(String::new());
+        }
+        crate::interaction::typed_text(event).map(str::to_owned)
     }
 
     /// Draws a branch opened from the list.

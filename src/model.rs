@@ -2362,6 +2362,9 @@ pub struct UnsentText {
     /// put in again.
     #[serde(default)]
     pub chat_picture: Option<String>,
+    /// The messages being written in the boxes of the window's pages, by page.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub page_chats: BTreeMap<String, UnsentChat>,
 }
 
 impl UnsentText {
@@ -2377,6 +2380,7 @@ impl UnsentText {
             && self.automations.is_empty()
             && self.commands.is_empty()
             && self.chat.is_none()
+            && self.page_chats.is_empty()
     }
 }
 
