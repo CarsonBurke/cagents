@@ -1363,6 +1363,35 @@ mod tests {
         Cli::command().debug_assert();
     }
 
+    /// Listings show a plain shell by a short ID, so whatever takes one takes
+    /// that.
+    #[test]
+    fn every_terminal_command_takes_a_short_id() {
+        for (verb, rest) in [
+            ("show", &[][..]),
+            ("write", &["ls"][..]),
+            ("close", &[][..]),
+            ("snapshot", &[][..]),
+            ("wait", &["--text", "ready"][..]),
+        ] {
+            let cli =
+                Cli::try_parse_from(["cagents", "terminal", verb, "9f005968"].iter().chain(rest))
+                    .unwrap();
+            let TopCommand::Terminal {
+                command:
+                    TerminalCommand::Show { terminal_id }
+                    | TerminalCommand::Write { terminal_id, .. }
+                    | TerminalCommand::Close { terminal_id }
+                    | TerminalCommand::Snapshot { terminal_id }
+                    | TerminalCommand::Wait { terminal_id, .. },
+            } = cli.command
+            else {
+                panic!("{verb} names no terminal");
+            };
+            assert_eq!(terminal_id, Handle::Named("9f005968".into()), "{verb}");
+        }
+    }
+
     /// Every later version is started this way by this one, so it stays.
     #[test]
     fn a_bridge_is_told_which_session_to_go_on_with() {

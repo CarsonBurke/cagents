@@ -244,6 +244,7 @@ pub(super) fn save_workspace_transaction(
     // Only an open chat can come back to show what its provider held.
     let open_chats = state.cards.open_chats();
     let folded = held_queue::Folded::of(state, |id| open_chats.contains_key(id));
+    let before_user_authored = transaction.total_changes();
     set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_drafts"),
@@ -361,6 +362,7 @@ pub(super) fn save_workspace_transaction(
     if !unread {
         set_json_metadata(transaction, &unsent_text, &state.unsent_text)?;
     }
+    let mut user_authored_changed = transaction.total_changes() != before_user_authored;
     set_json_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:stopping_chats"),
@@ -562,11 +564,13 @@ pub(super) fn save_workspace_transaction(
                             .get(recipient)
                             .is_some_and(|queue| !queue.queue.messages.is_empty()))
                 {
-                    changed |= checkpoint.execute(params![
+                    let inserted_queue = checkpoint.execute(params![
                         origin.to_string(),
                         source.to_string(),
                         fingerprint.as_slice()
                     ])? != 0;
+                    changed |= inserted_queue;
+                    user_authored_changed |= inserted_queue;
                 }
             }
         }
@@ -595,19 +599,21 @@ pub(super) fn save_workspace_transaction(
                 .is_some_and(|stored| unrestored.holds(state.id, stored))
     });
 
-    let generation = if let Some(inserted) = inserted {
-        inserted
-    } else if changed
+    let workspace_wrote = inserted.is_some()
+        || changed
         || existence_changed
         || stored.is_some_and(|(_, schema, _, saved_focus)| {
             schema != schema_version || saved_focus != focused
-        })
-    {
+        });
+    let generation = if let Some(inserted) = inserted {
+        inserted
+    } else if workspace_wrote {
         write_workspace(focused.as_deref())?
     } else {
         base.workspace
     };
     // Also where nothing changed: what was carried may have come and gone.
+    let before_carried_mark = transaction.total_changes();
     if let Some(changes) = state.carried {
         CarriedMark {
             generation,
@@ -615,10 +621,14 @@ pub(super) fn save_workspace_transaction(
         }
         .write(transaction, &workspace_id)?;
     }
+    let carried_mark_wrote = transaction.total_changes() != before_carried_mark;
+    let wrote = workspace_wrote || carried_mark_wrote;
     Ok(WorkspaceCommit {
         generation,
         card_generations,
         refused,
+        wrote,
+        user_authored_changed,
     })
 }
 

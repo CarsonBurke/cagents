@@ -5801,3 +5801,25 @@ fn early_text_belongs_to_whoever_wrote_what_it_goes_on_from() {
         assert_eq!(state.discussion.comment_by.as_deref(), Some(whose));
     }
 }
+
+/// The editors of the review popover stand on it, not on the pane it covers.
+#[test]
+fn the_review_popovers_editors_fade_into_it() {
+    use crate::ui_controls::accessibility_probe::assert_editors_fade_into_their_surface;
+
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    let lines = "a line\n".repeat(40);
+    write_draft(&mut state, &lines);
+    drop(state.update_discussion(Action::ToggleReview));
+    state.discussion.summary = text_editor::Content::with_text(&lines);
+    let faded = assert_editors_fade_into_their_surface(
+        || {
+            widget::container(state.review_popup_for_test())
+                .class(design::elevated())
+                .into()
+        },
+        iced::Size::new(700, 1000),
+    );
+    assert_eq!(faded, ["Review summary", "Review comment"]);
+}

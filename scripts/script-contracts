@@ -185,7 +185,8 @@ JOBS = (
     Job("build offload", suites=(
         Suite("build offload", "tests/cargo_offload.py",
               sources=(*CARGO_GATE, "scripts/script_loader.py", "rust-toolchain.toml", "tests/cargo_fixture.py",
-                       "tests/fixture_custody.py", "tests/fixtures/cargo-offload-place-90.py")),
+                       "tests/fixture_custody.py", "tests/fixtures/cargo-offload-place-90.py", "scripts/cargo-lane",
+                       "scripts/cargo_tests.py", "scripts/cargo_warnings.py")),
         Suite("shared compiled units", "tests/cargo_unit_store.py",
               sources=("scripts/cargo_unit_store.py", "scripts/cargo-incremental-retry.py",
                        "scripts/cargo_lease_timing.py", "scripts/cargo-gate-rustc-guard")),

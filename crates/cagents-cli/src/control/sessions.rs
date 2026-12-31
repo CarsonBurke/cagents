@@ -1660,8 +1660,8 @@ pub(super) struct Listed {
 /// once however many rows share it. A row names its account where that is
 /// short of its allowance, or is not the one most of its provider's rows
 /// use, which is named once after them. Session and agent IDs are the shortest
-/// prefixes that tell them apart; a plain shell's is whole, since only
-/// `terminal` commands take it and they need all of it. A project every
+/// prefixes that tell them apart, which every command that names one takes.
+/// A project every
 /// row shares is named once, with where it is, rather than on each row, and
 /// directories are shown relative to it. `channel` is the caller's, so a
 /// session sharing it is marked. `scope` names what else every row shares,
@@ -1693,15 +1693,12 @@ pub(super) fn list_human<'a>(
     let ids: Vec<String> = rows
         .iter()
         .flat_map(|row| {
-            (!row.is_shell())
-                .then(|| row.entry.id.to_string())
-                .into_iter()
-                .chain(
-                    row.entry
-                        .delegation
-                        .as_ref()
-                        .map(|delegation| delegation.agent.to_string()),
-                )
+            std::iter::once(row.entry.id.to_string()).chain(
+                row.entry
+                    .delegation
+                    .as_ref()
+                    .map(|delegation| delegation.agent.to_string()),
+            )
         })
         .collect();
     let length = super::format::abbreviation(ids.iter().map(String::as_str));
@@ -1731,11 +1728,12 @@ pub(super) fn list_human<'a>(
         .iter()
         .map(|row| {
             let id = row.entry.id.to_string();
+            let id = super::format::prefix(&id, length);
             [
                 if row.is_shell() {
-                    id
+                    id.to_owned()
                 } else {
-                    row.handle(super::format::prefix(&id, length))
+                    row.handle(id)
                 },
                 row.remote.map_or_else(|| here.to_owned(), Remote::devices),
                 row.provider().into(),

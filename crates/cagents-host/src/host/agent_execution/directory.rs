@@ -701,6 +701,10 @@ pub(super) fn list(
                         |(calibration, provider)| {
                             calibration.estimate(
                                 provider,
+                                chat.active_model()
+                                    .1
+                                    .as_ref()
+                                    .map(|model| model.id.as_str()),
                                 account.as_ref(),
                                 activity,
                                 context_tokens,

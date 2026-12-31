@@ -58,6 +58,7 @@ fn an_antigravity_chat_checks_its_file_sign_in_without_replaying_the_prompt() {
     let store = preflight(&spec, &mut initial).unwrap();
     let (finished, completed) = crossbeam_channel::unbounded();
     let handle = LocalHandle::start_owned(
+        &Default::default(),
         spec,
         adapter,
         initial,
@@ -256,6 +257,7 @@ fn antigravity_login_recovery_releases_sign_in_held_queue_once_and_keeps_prior_e
     let store = preflight(&spec, &mut initial).unwrap();
     let (finished, completed) = crossbeam_channel::unbounded();
     let handle = LocalHandle::start_owned(
+        &Default::default(),
         spec,
         adapter,
         initial,
@@ -415,6 +417,7 @@ fn antigravity_login_recovery_does_not_release_queue_held_by_stop() {
     let store = preflight(&spec, &mut initial).unwrap();
     let (finished, completed) = crossbeam_channel::unbounded();
     let handle = LocalHandle::start_owned(
+        &Default::default(),
         spec,
         adapter,
         initial,

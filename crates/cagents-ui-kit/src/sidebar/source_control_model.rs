@@ -120,8 +120,11 @@ impl TreeGitStatus {
     pub(super) fn tone(self) -> BadgeTone {
         match self {
             Self::Untracked | Self::Added => BadgeTone::Success,
-            Self::Modified | Self::TypeChanged | Self::Renamed | Self::Copied => BadgeTone::Neutral,
-            Self::Deleted | Self::Conflicted => BadgeTone::Danger,
+            // A deleted file is a change like any other, which its letter says.
+            Self::Modified | Self::TypeChanged | Self::Renamed | Self::Copied | Self::Deleted => {
+                BadgeTone::Neutral
+            }
+            Self::Conflicted => BadgeTone::Danger,
         }
     }
 

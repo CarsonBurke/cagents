@@ -120,6 +120,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let handle = LocalHandle::start_owned(
+        &Default::default(),
         spec,
         adapter,
         initial,

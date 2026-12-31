@@ -525,23 +525,283 @@ fn nothing_is_left_once_the_turn_with_more_access_ended() {
     assert_eq!(codex.left_told, "");
 }
 
-/// The next process hears of a subagent only once Codex has listed it.
-#[test]
-fn a_subagent_with_more_access_is_awaited_by_a_new_connection() {
+fn given_to_child() -> String {
     let mut codex = given_access(json!({"threadId":"child","turnId":"child-turn"}));
     boundary(&mut codex, "turn/completed", TURN);
-    let (mut next, _) = next_process(&codex.left_told, None);
+    std::mem::take(&mut codex.left_told)
+}
+
+fn request_id(step: &Step, method: &str) -> Value {
+    step.writes
+        .iter()
+        .find(|frame| frame["method"] == method)
+        .unwrap()["id"]
+        .clone()
+}
+
+fn active_child() -> Value {
+    json!({"id":"child","parentThreadId":"thread-exact","status":{"type":"active"}})
+}
+
+/// At the list request, or at the child's own read where it was listed running.
+fn looking_for_child(left: &str, listed: bool) -> (Codex, Value) {
+    let (mut next, opened) = next_process(left, None);
+    let list = request_id(&opened, "thread/list");
+    if !listed {
+        return (next, list);
+    }
+    let step = next
+        .receive(json!({"id":list,"result":{
+        "data":[active_child()],"nextCursor":null}}))
+        .unwrap();
+    assert_eq!(told(&next), (None, Some("readOnly")));
+    (next, request_id(&step, "thread/resume"))
+}
+
+fn unavailable(id: Value) -> Value {
+    json!({"id":id,"error":{"code":-32603,"message":"unavailable"}})
+}
+
+fn child_status(kind: &str) -> Value {
+    json!({"method":"thread/status/changed","params":{"threadId":"child","status":{"type":kind}}})
+}
+
+fn same_turn_started() -> Value {
+    json!({"method":"turn/started","params":{"threadId":"child",
+        "turn":{"id":"child-turn","status":"inProgress","items":[]}}})
+}
+
+#[track_caller]
+fn still_waiting(next: &Codex, step: &Step, left: &str) {
+    assert_eq!(modes(step), (None, None));
+    assert_eq!(told(next), (None, Some("readOnly")));
+    assert_eq!(next.left_told, left);
+}
+
+#[test]
+fn a_subagent_with_more_access_is_awaited_by_a_new_connection() {
+    let left = given_to_child();
+    let (mut next, _) = next_process(&left, None);
     assert_eq!(told(&next), (None, Some("readOnly")));
     subagent(&mut next, Some("readOnly"));
     assert_eq!(told(&next), (None, Some("readOnly")));
     child_boundary(&mut next, "turn/completed", "child-turn");
     assert_eq!(told(&next), (Some("readOnly"), None));
 
-    let (mut next, _) = next_process(&codex.left_told, None);
-    next.pending
-        .retain(|_, pending| !matches!(pending, Pending::ChildList { .. }));
-    next.tell_next_mode(&mut Step::default());
-    assert_eq!(told(&next), (Some("readOnly"), None), "it is gone");
+    let (mut next, list) = looking_for_child(&left, false);
+    let listed = next
+        .receive(json!({"id":list,"result":{"data":[],"nextCursor":null}}))
+        .unwrap();
+    assert_eq!(
+        modes(&listed),
+        (Some(Some("readOnly")), Some(None)),
+        "it is gone"
+    );
+
+    // Either the thread listing fails outright, or it names a running
+    // child whose own read fails before any live activity reaches us.
+    for listed in [false, true] {
+        for end in [
+            child_status("idle"),
+            child_status("systemError"),
+            json!({"method":"thread/closed","params":{"threadId":"child"}}),
+            json!({"method":"thread/deleted","params":{"threadId":"child"}}),
+            json!({"method":"turn/completed","params":{"threadId":"child",
+                "turn":{"id":"child-turn","status":"completed","items":[]}}}),
+            json!({"method":"turn/started","params":{"threadId":"child",
+                "turn":{"id":"later","status":"inProgress","items":[]}}}),
+        ] {
+            let (mut next, id) = looking_for_child(&left, listed);
+            let failed = next.receive(unavailable(id)).unwrap();
+            still_waiting(&next, &failed, &left);
+            assert_eq!(next.children.contains_key("child"), listed);
+            assert!(!next.listed_unloaded.contains_key("child"));
+            let ended = next.receive(end).unwrap();
+            assert_eq!(modes(&ended), (Some(Some("readOnly")), Some(None)));
+            assert_eq!(told(&next), (Some("readOnly"), None));
+            assert!(next.left_told.is_empty());
+        }
+
+        let (mut next, id) = looking_for_child(&left, listed);
+        let failed = next.receive(unavailable(id)).unwrap();
+        still_waiting(&next, &failed, &left);
+        let active = next.receive(child_status("active")).unwrap();
+        still_waiting(&next, &active, &left);
+        let earlier = child_boundary(&mut next, "turn/completed", "earlier");
+        still_waiting(&next, &earlier, &left);
+        let started = next.receive(same_turn_started()).unwrap();
+        still_waiting(&next, &started, &left);
+        let ended = child_boundary(&mut next, "turn/completed", "child-turn");
+        assert_eq!(modes(&ended), (Some(Some("readOnly")), Some(None)));
+
+        let (mut next, id) = looking_for_child(&left, listed);
+        next.receive(unavailable(id)).unwrap();
+        let exited = next.settle_at_exit();
+        assert_eq!(told(&next), (Some("readOnly"), None));
+        assert!(exited.contains(&Event::LeftToDo(String::new())));
+        assert!(next.left_told.is_empty());
+    }
+}
+
+#[test]
+fn a_reply_about_a_child_does_not_undo_live_activity() {
+    let left = given_to_child();
+    // An earlier completion wins even if the read still buffers it.
+    for listed in [false, true] {
+        let (mut next, id) = looking_for_child(&left, listed);
+        let ended = child_boundary(&mut next, "turn/completed", "child-turn");
+        assert_eq!(modes(&ended), (Some(Some("readOnly")), Some(None)));
+        let failed = next.receive(unavailable(id)).unwrap();
+        assert_eq!(modes(&failed), (None, None));
+        assert_eq!(told(&next), (Some("readOnly"), None));
+    }
+
+    // A listing can predate a report even where no parser follows the child.
+    for activity in [same_turn_started(), child_status("active")] {
+        let (mut next, list) = looking_for_child(&left, false);
+        next.receive(activity).unwrap();
+        let empty = next
+            .receive(json!({"id":list,"result":{"data":[],"nextCursor":null}}))
+            .unwrap();
+        still_waiting(&next, &empty, &left);
+        assert!(!next.children.contains_key("child"));
+        let ended = child_boundary(&mut next, "turn/completed", "child-turn");
+        assert_eq!(modes(&ended), (Some(Some("readOnly")), Some(None)));
+    }
+
+    // The child's initial read predates the frames buffered behind it.
+    for status in ["idle", "systemError"] {
+        for running in [false, true] {
+            let (mut next, id) = looking_for_child(&left, true);
+            if running {
+                next.receive(same_turn_started()).unwrap();
+            }
+            let read = next
+                .receive(json!({"id":id,"result":{
+                    "thread":{"id":"child","status":{"type":status}},
+                    "initialTurnsPage":{"data":[],"nextCursor":null}
+                }}))
+                .unwrap();
+            if running {
+                still_waiting(&next, &read, &left);
+            } else {
+                assert_eq!(modes(&read), (Some(Some("readOnly")), Some(None)));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_adopted_child_turn_clears_unconfirmed_access_when_it_ends() {
+    let left = given_to_child();
+    let (mut next, id) = looking_for_child(&left, true);
+    next.receive(unavailable(id)).unwrap();
+    // Simulate a promoted unloaded child whose turn was adopted before its
+    // read failed and before `still_runs` reconciled `given`.
+    next.children
+        .get_mut("child")
+        .unwrap()
+        .adopt_turn("child-turn".into(), &mut Step::default());
+    let ended = child_boundary(&mut next, "turn/completed", "child-turn");
+    assert_eq!(modes(&ended), (Some(Some("readOnly")), Some(None)));
+    assert_eq!(told(&next), (Some("readOnly"), None));
+    assert!(next.left_told.is_empty());
+}
+
+#[test]
+fn a_listing_can_report_a_running_child_without_authorizing_a_subscription() {
+    let left = given_to_child();
+    let (mut next, list) = looking_for_child(&left, false);
+    let thread = json!({"id":"child","status":{"type":"active"},
+        "source":{"subAgent":{"thread_spawn":{"parent_thread_id":"thread-exact"}}}});
+    let page = next
+        .receive(json!({"id":list,"result":{"data":[thread],"nextCursor":null}}))
+        .unwrap();
+    still_waiting(&next, &page, &left);
+    assert!(!next.children.contains_key("child"));
+    assert!(
+        !page
+            .writes
+            .iter()
+            .any(|request| request["method"] == "thread/resume")
+    );
+    let ended = next.receive(child_status("idle")).unwrap();
+    assert_eq!(modes(&ended), (Some(Some("readOnly")), Some(None)));
+}
+
+#[test]
+fn a_partial_listing_cannot_rule_out_the_child() {
+    let left = given_to_child();
+    for truncated in [false, true] {
+        let (mut next, list) = looking_for_child(&left, false);
+        let mut data = vec![json!({"id":"unrelated"}); 32];
+        if truncated {
+            data.push(active_child());
+        }
+        let page = next
+            .receive(json!({"id":list,"result":{"data":data,"nextCursor":"more"}}))
+            .unwrap();
+        still_waiting(&next, &page, &left);
+        let more = request_id(&page, "thread/list");
+        let reply = if truncated {
+            json!({"id":more,"result":{"data":[],"nextCursor":null}})
+        } else {
+            unavailable(more)
+        };
+        let step = next.receive(reply).unwrap();
+        still_waiting(&next, &step, &left);
+    }
+}
+
+#[test]
+fn a_running_child_can_be_discovered_before_or_after_the_listing() {
+    let left = given_to_child();
+    let discovery =
+        |metadata: Value| json!({"method":"thread/started","params":{"thread":metadata}});
+    let (mut next, id) = looking_for_child(&left, true);
+    next.receive(discovery(active_child())).unwrap();
+    let failed = next.receive(unavailable(id)).unwrap();
+    still_waiting(&next, &failed, &left);
+
+    // The first mention of the thread may not even carry a status.
+    for metadata in [
+        active_child(),
+        json!({"id":"child","parentThreadId":"thread-exact"}),
+    ] {
+        for read_first in [false, true] {
+            let (mut next, list) = looking_for_child(&left, false);
+            let started = next.receive(discovery(metadata.clone())).unwrap();
+            let read = request_id(&started, "thread/resume");
+            let listed = json!({"id":list,"result":{"data":[active_child()],"nextCursor":null}});
+            let mut replies = [listed, unavailable(read)];
+            if read_first {
+                replies.reverse();
+            }
+            for reply in replies {
+                let step = next.receive(reply).unwrap();
+                still_waiting(&next, &step, &left);
+            }
+            let ended = next.receive(child_status("idle")).unwrap();
+            assert_eq!(modes(&ended), (Some(Some("readOnly")), Some(None)));
+        }
+    }
+}
+
+#[test]
+fn an_ended_process_leaves_other_obligations_but_no_granted_access() {
+    let mut codex = adapter();
+    let left = json!({"profile":{"id":"review"},"goal":null,"unarchive":true});
+    let mut with_access = left.clone();
+    with_access["given"] = json!([{"threadId":"child","turnId":"child-turn"}]);
+    codex.take_over(&with_access.to_string());
+    codex.ready = false;
+    assert!(
+        codex
+            .settle_at_exit()
+            .contains(&Event::LeftToDo(left.to_string()))
+    );
+    assert_eq!(codex.left_told, left.to_string());
+    assert!(codex.settle_at_exit().is_empty());
 }
 
 #[test]

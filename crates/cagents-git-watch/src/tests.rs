@@ -2486,8 +2486,10 @@ fn measure_registration_with_hundreds_of_checkouts() {
             &mut plan.failures,
         );
         step("reconcile");
-        project.watched_files(&registered, false);
-        project.watched_files(&registered, true);
+        let empty = BTreeSet::new();
+        let planned_unwatched = plan.unwatched.get(&project.id).unwrap_or(&empty);
+        project.watched_files(&registered, planned_unwatched, false);
+        project.watched_files(&registered, planned_unwatched, true);
         step("watched files");
         println!(
             "{pass}: {} watches, {:?}",
@@ -4339,4 +4341,187 @@ fn monitor_paces_non_inspected_untracked_events_and_flushes_trailing_edge() {
     let trailing = monitor.drain();
     assert_eq!(trailing[&project_id].untracked, BTreeSet::from([active_id]));
     assert_eq!(wakes.load(AtomicOrdering::SeqCst), 2);
+}
+
+#[test]
+fn retiring_one_watched_directory_recovers_only_that_watched_worktree() {
+    let directory = tempfile::tempdir().unwrap();
+    let files = ["a/f.rs", "b/f.rs", "c/f.rs", "d/f.rs", "e/f.rs"];
+    // 150 active/recent worktrees (3 top-level + 147 nested under the primary
+    // checkout, matching real `.worktrees/<name>` layouts): 30 fit inside the
+    // directory budget and 120 remain beyond the budget.
+    let mut project = nested_checkouts(directory.path(), 147, &files);
+    assert_eq!(project.worktrees.len(), 150);
+    for worktree in &mut project.worktrees {
+        worktree.interest = Interest::Background;
+    }
+    let project_id = project.id;
+    let rebase_dir = project.worktrees[7].git_dir.join("rebase-merge");
+    std::fs::create_dir_all(&rebase_dir).unwrap();
+    project.worktrees[7].metadata = WorktreeMetadata::read(&project.worktrees[7].git_dir).unwrap();
+
+    let project = Arc::new(project);
+    let projects = BTreeMap::from([(project_id, project.clone())]);
+    let metadata_count = project.metadata_paths().len();
+    // Each worktree has 5 tracked subdirectories beyond its root (which is
+    // already registered as metadata), so `metadata_count + 30 * 5` covers
+    // exactly 30 worktrees and leaves 120 beyond the watch budget.
+    let limit = metadata_count + 30 * files.len();
+    let mut registrations = Registrations::within(&projects, limit);
+    assert!(registrations.failures.is_empty());
+    let unwatched = registrations
+        .unwatched
+        .get(&project_id)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        unwatched.len(),
+        120,
+        "120 of 150 worktrees lie beyond the watch budget"
+    );
+
+    let covered = registrations.combine_overlapping_watches();
+    let watches = WatchOwners::new(
+        &registrations.desired,
+        Arc::new(registrations.owners.clone()),
+        covered,
+    );
+    let mut watcher = LimitedWatcher {
+        capacity: usize::MAX,
+        ..LimitedWatcher::default()
+    };
+    let mut registered = BTreeMap::new();
+    reconcile(
+        &mut watcher,
+        &mut registered,
+        &mut BTreeMap::new(),
+        &registrations.desired,
+        &registrations.metadata,
+        &watches.paths,
+        &Rearm::default(),
+        &mut registrations.failures,
+    );
+    assert!(registrations.failures.is_empty());
+
+    let watched = project.watched_files(&registered, &unwatched, false);
+    assert_eq!(
+        watched.len(),
+        30,
+        "only the 30 budget-covered worktrees count as watched, not the 120 unwatched ones"
+    );
+    for id in &unwatched {
+        assert!(!watched.contains(id));
+    }
+
+    let roots = Pending::project_roots(&projects);
+    let mut pending = Pending::default();
+    pending.replace_projects(projects, roots);
+    pending.watches = watches;
+    pending.watched_files.insert(project_id, watched.clone());
+
+    // 1. Retiring a tracked directory in 1 nested watched worktree recovers
+    // ONLY that worktree — 0 unwatched, 0 sibling watched, and not primary.
+    let target_watched = &project.worktrees[5];
+    assert!(watched.contains(&target_watched.id));
+    let event =
+        Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(target_watched.root.join("a"));
+    assert!(pending.retire_watches(&event, Instant::now()));
+    let change = std::mem::take(&mut pending.changes)
+        .remove(&project_id)
+        .unwrap();
+    assert_eq!(change.coverage, Some(false));
+    assert!(change.recoverable);
+    assert_eq!(change.worktrees, BTreeSet::from([target_watched.id]));
+
+    // 2. Retiring a private metadata directory (e.g. rebase-merge) in 1
+    // watched worktree recovers ONLY that worktree.
+    let event = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(rebase_dir);
+    assert!(pending.retire_watches(&event, Instant::now()));
+    let change = std::mem::take(&mut pending.changes)
+        .remove(&project_id)
+        .unwrap();
+    assert_eq!(change.worktrees, BTreeSet::from([project.worktrees[7].id]));
+
+    // 3. Removing an unwatched (beyond-budget) worktree retires its metadata
+    // watches without scheduling recovery reads for any sibling worktree.
+    let target_unwatched = &project.worktrees[100];
+    assert!(unwatched.contains(&target_unwatched.id));
+    let event = Event::new(EventKind::Remove(RemoveKind::Folder))
+        .add_path(target_unwatched.git_dir.clone());
+    assert!(pending.retire_watches(&event, Instant::now()));
+    let change = std::mem::take(&mut pending.changes)
+        .remove(&project_id)
+        .unwrap();
+    assert!(
+        change.worktrees.is_empty(),
+        "retiring a beyond-budget worktree must not rescan any watched sibling"
+    );
+}
+
+#[test]
+fn monitor_retire_and_rearm_reads_only_affected_worktree_not_siblings_or_unwatched() {
+    let directory = tempfile::tempdir().unwrap();
+    let files = ["a/f.rs", "b/f.rs", "c/f.rs"];
+    let mut project = nested_checkouts(directory.path(), 3, &files);
+    assert_eq!(project.worktrees.len(), 6);
+    for worktree in &mut project.worktrees {
+        worktree.interest = Interest::Background;
+    }
+    let project_id = project.id;
+    let target_id = project.worktrees[1].id;
+    let target_dir = project.worktrees[1].root.join("a");
+    let metadata_count = project.metadata_paths().len();
+    // Covers primary + worktree[1] (2 watched); leaves worktrees[2..6] beyond budget.
+    let budget = metadata_count + 2 * files.len();
+
+    let (wake, woken) = mpsc::sync_channel(1);
+    let (handler, incoming) = mpsc::channel();
+    let monitor = (
+        Monitor::with_watcher(
+            move || {
+                let _ = wake.try_send(());
+            },
+            Some(budget),
+            move |emit| {
+                assert!(handler.send(emit).is_ok());
+                Ok(LimitedWatcher {
+                    capacity: usize::MAX,
+                    ..Default::default()
+                })
+            },
+        )
+        .unwrap(),
+        woken,
+    );
+    let mut emit = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+    let project = Arc::new(project);
+    monitor.0.configure(vec![project.clone()]);
+    wait_for(&monitor, project_id, "initial registration", |change| {
+        assert_eq!(change.coverage, Some(false));
+        assert_eq!(change.unwatched.as_ref().map(BTreeSet::len), Some(4));
+        true
+    });
+
+    // Retire worktree[1]'s tracked directory: only worktree[1] is named.
+    let old_dir = std::fs::File::open(&target_dir).unwrap();
+    std::fs::remove_dir_all(&target_dir).unwrap();
+    emit(Ok(
+        Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(target_dir.clone())
+    ));
+    wait_for(&monitor, project_id, "scoped watch retirement", |change| {
+        assert_eq!(change.coverage, Some(false));
+        assert!(change.recoverable);
+        assert_eq!(change.worktrees, BTreeSet::from([target_id]));
+        true
+    });
+
+    // Recreate the directory and reconfigure: re-arm also names only worktree[1].
+    std::fs::create_dir(&target_dir).unwrap();
+    monitor.0.configure(vec![project]);
+    wait_for(&monitor, project_id, "scoped watch rearm", |change| {
+        assert_eq!(change.coverage, Some(false));
+        assert_eq!(change.worktrees, BTreeSet::from([target_id]));
+        true
+    });
+    drop(old_dir);
 }

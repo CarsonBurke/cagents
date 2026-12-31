@@ -651,6 +651,14 @@ fn closed_history(host: &SharedHost) -> (tempfile::TempDir, Session, Handle) {
 }
 
 fn history_reader(host: &SharedHost, close: bool) -> (tempfile::TempDir, Session, Handle) {
+    history_reader_notifying(host, close, |_| {})
+}
+
+fn history_reader_notifying(
+    host: &SharedHost,
+    close: bool,
+    notify: impl Fn(chat::runtime::Update) + Send + Sync + 'static,
+) -> (tempfile::TempDir, Session, Handle) {
     let directory = crate::fixture_tempdir().unwrap();
     let registry =
         super::super::super::model::Registry::at(&directory.path().join("capacity-model.sqlite"))
@@ -691,13 +699,16 @@ fn history_reader(host: &SharedHost, close: bool) -> (tempfile::TempDir, Session
     ));
     let mut initial = adapter.initialize().unwrap();
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-    let handle = Handle::start(
+    let handle = Handle::start_owned(
+        &host.services().chat_workers(),
         spec,
         adapter,
         initial,
         store,
-        source.launch.session_id.clone(),
-        |_| {},
+        source.clone(),
+        Default::default(),
+        None,
+        notify,
     )
     .unwrap();
     // The reader publishes its read-only reason and its exit as separate
@@ -711,26 +722,248 @@ fn history_reader(host: &SharedHost, close: bool) -> (tempfile::TempDir, Session
     if close {
         handle.close().unwrap();
     }
-    host.lock().unwrap().chats.insert(source.id, {
-        let __exec_instance = uuid::Uuid::new_v4();
-        let __session = source.clone();
-        let __handle = handle.clone();
-        let __stream = crate::host::chat::presentation::ChatStream::shared(
-            __handle.clone(),
-            __exec_instance,
-            &__session,
-            BTreeMap::new(),
-            BTreeMap::new(),
-        );
-        Record {
-            console_recipe: None,
-            paired_terminal: None,
-            source_process: None,
-            completion_observed: true,
-            stream: __stream,
-        }
-    });
+    host.lock()
+        .unwrap()
+        .chats
+        .insert(source.id, resident(&source, &handle));
     (directory, source, handle)
+}
+
+fn resident(source: &Session, handle: &Handle) -> Record {
+    Record {
+        console_recipe: None,
+        paired_terminal: None,
+        source_process: None,
+        completion_observed: true,
+        stream: crate::host::chat::presentation::ChatStream::shared(
+            handle.clone(),
+            uuid::Uuid::new_v4(),
+            source,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        ),
+    }
+}
+
+/// The checkpoint omits saved history. A resident reader still has a
+/// worker and a removed one can still have a handle outside HostState.
+#[test]
+fn upgrade_joins_readers_outside_the_checkpoint_before_publishing_ready() {
+    use crate::upgrade::handoff::{Phase, Store};
+    if !crate::host::state::tests::upgrade_fixture_in_fresh_process() {
+        return;
+    }
+    for removed in [false, true] {
+        let host = host();
+        let (directory, source, reader) = history_reader(&host, false);
+        if removed {
+            let record = host.lock().unwrap().remove_chat(source.id).unwrap();
+            drop(record);
+        }
+        let capability = host
+            .lock()
+            .unwrap()
+            .shutdown_preflight(Instant::now())
+            .unwrap()
+            .capability;
+        let checkpoint = directory.path().join("checkpoint");
+        crate::host::state::prepare_upgrade_with(&host, capability, || Store::open(&checkpoint))
+            .unwrap();
+        let store = Store::open(&checkpoint).unwrap();
+        assert!(store.load().unwrap().unwrap().chats.is_empty());
+        // A still-held, removed reader cannot settle before this deadline.
+        // Its late drop must not let this attempt publish Ready.
+        let result = crate::host::finish_chat_shutdown_until(&host, Instant::now());
+        let phase = store.load().unwrap().unwrap().phase;
+        if removed {
+            assert!(result.unwrap_err().contains("still shutting down"));
+            assert_eq!(phase, Phase::Prepared);
+            drop(reader);
+            host.services()
+                .chat_workers()
+                .wait_until(Instant::now() + Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(store.load().unwrap().unwrap().phase, Phase::Prepared);
+        } else {
+            result.unwrap();
+            assert!(reader.is_completed());
+            assert_eq!(phase, Phase::Ready);
+        }
+    }
+}
+
+/// A reader only shows what is saved, so its failure leaves nothing running
+/// that an update could lose.
+#[test]
+fn a_saved_chat_whose_reader_panicked_does_not_stop_an_update() {
+    use crate::upgrade::handoff::{Phase, Store};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if !crate::host::state::tests::upgrade_fixture_in_fresh_process() {
+        return;
+    }
+    for removed in [false, true] {
+        let host = host();
+        let armed = Arc::new(AtomicBool::new(false));
+        let fails = armed.clone();
+        let (directory, source, reader) = history_reader_notifying(&host, false, move |_| {
+            if fails.load(Ordering::Acquire) {
+                panic!("fixture reader update");
+            }
+        });
+        armed.store(true, Ordering::Release);
+        if removed {
+            let record = host.lock().unwrap().remove_chat(source.id).unwrap();
+            drop(record);
+            drop(reader);
+            crate::test_timing::eventually("the dropped reader to be joined", || {
+                host.services().chat_workers().pending() == 0
+            });
+        }
+        let capability = host
+            .lock()
+            .unwrap()
+            .shutdown_preflight(Instant::now())
+            .unwrap()
+            .capability;
+        let checkpoint = directory.path().join("checkpoint");
+        crate::host::state::prepare_upgrade_with(&host, capability, || Store::open(&checkpoint))
+            .unwrap();
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        let store = Store::open(&checkpoint).unwrap();
+        assert_eq!(store.load().unwrap().unwrap().phase, Phase::Ready);
+    }
+}
+
+/// Handing over would fail on such a worker, after this daemon could no
+/// longer go on. So nothing is prepared, and it does go on.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_is_refused_before_it_starts_when_a_provider_may_still_run() {
+    use crate::upgrade::handoff::Store;
+    /// Holds its worker, once the provider has said which process it is.
+    struct Held(
+        crossbeam_channel::Sender<libc::pid_t>,
+        crossbeam_channel::Receiver<()>,
+    );
+    impl chat::protocol::Adapter for Held {
+        fn initialize(&mut self) -> Result<chat::protocol::Step, String> {
+            Ok(Default::default())
+        }
+        fn command(&mut self, _: chat::Command) -> Result<chat::protocol::Step, String> {
+            Err("no commands in this fixture".into())
+        }
+        fn receive(&mut self, frame: serde_json::Value) -> Result<chat::protocol::Step, String> {
+            let _ = self.0.send(frame["pid"].as_i64().unwrap() as _);
+            let _ = self.1.recv_timeout(crate::test_timing::EVENTUALLY);
+            Ok(Default::default())
+        }
+    }
+    if !crate::host::state::tests::upgrade_fixture_in_fresh_process() {
+        return;
+    }
+    for removed in [false, true] {
+        let host = host();
+        let directory = crate::fixture_tempdir().unwrap();
+        let mut source = session();
+        source.proof = Some(host.lock().unwrap().proof().clone());
+        source.launch.recipe.working_directory = directory.path().into();
+        let spec = chat::protocol::ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: chat::protocol::TransportSpec::JsonLines,
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "echo \"{\\\"pid\\\":$$}\"; exec cat".into()],
+            working_directory: directory.path().into(),
+            environment: Default::default(),
+        };
+        let mut initial = Default::default();
+        let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+        let (started, starting) = crossbeam_channel::bounded(1);
+        let (resume, held) = crossbeam_channel::bounded(1);
+        let handle = Handle::start_owned(
+            &host.services().chat_workers(),
+            spec,
+            Box::new(Held(started, held)),
+            initial,
+            store,
+            source.clone(),
+            Default::default(),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        // The worker finds its provider's process collected by something
+        // else, and can no longer tell whether what that started has ended.
+        let pid = starting
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .unwrap();
+        // SAFETY: the provider is this process's own unreaped child.
+        unsafe {
+            assert_eq!(libc::kill(pid, libc::SIGKILL), 0);
+            assert_eq!(libc::waitpid(pid, std::ptr::null_mut(), 0), pid);
+        }
+        drop(resume);
+        if removed {
+            drop(handle);
+        } else {
+            host.lock()
+                .unwrap()
+                .chats
+                .insert(source.id, resident(&source, &handle));
+        }
+        crate::test_timing::eventually("the worker to report its failure", || {
+            host.services().chat_workers().confirmed().is_err()
+        });
+
+        let review = crate::host::state::update::inspect(
+            &host,
+            crate::update::impact::Policy::Interrupt,
+            false,
+        )
+        .unwrap();
+        assert!(
+            review
+                .blockers
+                .contains(&crate::update::impact::PROVIDER_UNCONFIRMED.to_owned()),
+            "{:?}",
+            review.blockers
+        );
+        let capability = host
+            .lock()
+            .unwrap()
+            .shutdown_preflight(Instant::now())
+            .unwrap()
+            .capability;
+        let checkpoint = directory.path().join("checkpoint");
+        let refusal = crate::host::state::prepare_upgrade_with(&host, capability, || {
+            Store::open(&checkpoint)
+        })
+        .unwrap_err();
+        assert!(
+            refusal.message.contains("could not be confirmed stopped"),
+            "{refusal:?}"
+        );
+        assert!(!host.lock().unwrap().shutting_down());
+        assert!(Store::open(&checkpoint).unwrap().load().unwrap().is_none());
+    }
+}
+
+/// Ordinary exit can retry after a timeout. Removing the inventory record
+/// is not itself proof that the worker or its last update finished.
+#[test]
+fn shutdown_keeps_a_removed_reader_until_its_last_handle_is_joined() {
+    let host = host();
+    let (_directory, source, reader) = history_reader(&host, false);
+    let record = host.lock().unwrap().remove_chat(source.id).unwrap();
+    drop(record);
+    assert!(crate::host::finish_chat_shutdown_until(&host, Instant::now()).is_err());
+    assert_eq!(host.services().chat_workers().pending(), 1);
+    drop(reader);
+    crate::host::finish_chat_shutdown(&host).unwrap();
+    assert_eq!(host.services().chat_workers().pending(), 0);
 }
 
 #[test]

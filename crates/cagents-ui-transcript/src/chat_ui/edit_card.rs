@@ -982,10 +982,10 @@ fn card_style() -> cosmic::theme::Button {
         active: Box::new(move |focused, theme| appearance(focused, theme, None)),
         disabled: Box::new(move |theme| appearance(false, theme, None)),
         hovered: Box::new(move |focused, theme| {
-            appearance(focused, theme, Some(design::HOVERED_TINT))
+            appearance(focused, theme, Some(design::pointed_tint(theme)))
         }),
         pressed: Box::new(move |focused, theme| {
-            appearance(focused, theme, Some(design::PRESSED_TINT))
+            appearance(focused, theme, Some(design::pressed_tint(theme)))
         }),
     }
 }

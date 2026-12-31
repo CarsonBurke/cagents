@@ -91,6 +91,9 @@ pub enum FailureKind {
     Capacity,
     Connection,
     Interrupted,
+    /// The provider's service turned the request itself down, often without
+    /// saying why.
+    Blocked,
     /// The system stopped the provider because memory ran out.
     OutOfMemory,
     /// The system stopped one of the provider's commands because memory ran
@@ -848,9 +851,10 @@ pub struct Failure<'a> {
     pub action: &'static str,
     pub reset: Option<String>,
     /// The provider's own reason, where the summary stands in for words the
-    /// reader needs to see as well: why a login has no allowance, or what a
-    /// failure known only by its code is about.
-    pub reason: Option<&'a str>,
+    /// reader needs to see as well: why a login has no allowance, why the
+    /// service refused a request, or what a failure known only by its code is
+    /// about.
+    pub reason: Option<Cow<'a, str>>,
     pub details: &'a str,
 }
 
@@ -1017,6 +1021,16 @@ impl<'a> Failure<'a> {
             "turn was interrupted",
         ]) {
             FailureKind::Interrupted
+        } else if contains(&[
+            // Codex passes this on as "stream disconnected before completion:
+            // Request blocked.", though the connection was fine.
+            "request blocked",
+            "request was blocked",
+            "blocked by our safety systems",
+            // Codex names the risk: cybersecurity or biological.
+            "flagged for possible",
+        ]) {
+            FailureKind::Blocked
         } else if runtime_report.starts_with(PROVIDER_EXITED) {
             // Last: the output it carries often names a more specific cause.
             FailureKind::Exited
@@ -1081,6 +1095,9 @@ impl<'a> Failure<'a> {
                 format!("{name} request was interrupted"),
                 "Check what was done before you continue.",
             ),
+            // Rewording isn't known to help: the same request has gone
+            // through later. A service that gives its reason is quoted.
+            (FailureKind::Blocked, _) => (format!("{name}'s service refused to answer"), ""),
             (FailureKind::OutOfMemory, _) => (
                 format!("{program} stopped because the computer ran out of memory"),
                 "Free up some memory, then send a message to go on.",
@@ -1148,11 +1165,23 @@ impl<'a> Failure<'a> {
         };
         let reason = if codex.is_some() {
             // Words that didn't tell the kind say something it doesn't.
-            Some(text.trim())
+            Some(Cow::Borrowed(text.trim()))
         } else {
-            (kind == FailureKind::NoAllowance)
-                .then(|| super::no_allowance_reason(provider, text.trim_start()))
-                .flatten()
+            match kind {
+                FailureKind::NoAllowance => {
+                    super::no_allowance_reason(provider, text.trim_start()).map(Cow::Borrowed)
+                }
+                FailureKind::Blocked => {
+                    // One that also ended the program is in what it said last.
+                    let said = if runtime_report.starts_with(PROVIDER_EXITED) {
+                        last_words.last().map_or("", String::as_str)
+                    } else {
+                        &signal
+                    };
+                    refusal_reason(said).map(|reason| Cow::Owned(reason.to_owned()))
+                }
+                _ => None,
+            }
         };
         Some(Self {
             kind,
@@ -1578,6 +1607,26 @@ fn classification_signal(prefix: &str) -> Option<(Option<FailureKind>, Cow<'_, s
         return None;
     }
     Some((kind, Cow::Owned(message.unwrap_or_default().to_owned())))
+}
+
+/// What a service's refusal of a request says beyond that it refused it,
+/// without what the provider's program put before its words.
+fn refusal_reason(signal: &str) -> Option<&str> {
+    let words = signal.trim();
+    let words = words
+        .strip_prefix("stream disconnected before completion:")
+        .or_else(|| {
+            let tail = words.strip_prefix("API Error:")?.trim_start();
+            Some(tail.trim_start_matches(|c: char| c.is_ascii_digit()))
+        })
+        .unwrap_or(words)
+        .trim();
+    let bare = words.trim_end_matches('.').to_ascii_lowercase();
+    (!matches!(
+        bare.strip_prefix("your ").unwrap_or(&bare),
+        "" | "request blocked" | "request was blocked"
+    ))
+    .then_some(words)
 }
 
 fn structured_kind(kind: &str) -> Option<FailureKind> {
@@ -2148,7 +2197,7 @@ mod tests {
         let failure = Failure::parse(Provider::Muse, &message).unwrap();
         assert_eq!(failure.kind, FailureKind::NoAllowance);
         assert_eq!(failure.summary, "Muse has no usage available on this login");
-        assert_eq!(failure.reason, Some(reason));
+        assert_eq!(failure.reason.as_deref(), Some(reason));
         assert_eq!(failure.reset, None);
         // Only an ACP adapter's own words are one; a quotation is not.
         assert_ne!(
@@ -3005,6 +3054,51 @@ mod tests {
     }
 
     #[test]
+    fn a_request_the_service_turned_down_is_no_lost_connection() {
+        let codex = "Codex's service refused to answer";
+        let claude = "Claude's service refused to answer";
+        let flagged = "This request has been flagged for possible cybersecurity risk.";
+        let biology = "This request has been flagged for possible biological risk.";
+        let safety = "Your request was blocked by our safety systems.";
+        for (provider, said, summary, reason) in [
+            (
+                Provider::Codex,
+                "stream disconnected before completion: Request blocked.",
+                codex,
+                None,
+            ),
+            (Provider::Codex, flagged, codex, Some(flagged)),
+            (Provider::Codex, biology, codex, Some(biology)),
+            (
+                Provider::Claude,
+                "API Error: 400 Your request was blocked.",
+                claude,
+                None,
+            ),
+            (
+                Provider::Claude,
+                "API Error: 400 Your request was blocked by our safety systems.",
+                claude,
+                Some(safety),
+            ),
+            (
+                Provider::Claude,
+                r#"API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your request was blocked by our safety systems."}}"#,
+                claude,
+                Some(safety),
+            ),
+        ] {
+            let failure = Failure::parse(provider, said).unwrap();
+            assert_eq!(failure.kind, FailureKind::Blocked);
+            assert_eq!(failure.summary, summary);
+            assert_eq!(failure.reason.as_deref(), reason, "{said}");
+        }
+        let lost = "stream disconnected before completion: stream closed before response.completed";
+        let failure = Failure::parse(Provider::Codex, lost).unwrap();
+        assert_eq!(failure.kind, FailureKind::Connection);
+    }
+
+    #[test]
     fn structured_provider_error_envelopes_keep_genuine_actions_and_original_details() {
         for (error, kind, reset) in [
             (
@@ -3604,7 +3698,7 @@ mod tests {
             let report = codex_error_report(code, words.into());
             let failure = Failure::parse(Provider::Codex, &report).unwrap();
             assert_eq!(failure.kind, kind);
-            assert_eq!(failure.reason, Some(words));
+            assert_eq!(failure.reason.as_deref(), Some(words));
             assert_eq!(failure.key, words);
             assert_eq!(reported_text(&report), words);
             assert_eq!(headline(&report), headline(words));

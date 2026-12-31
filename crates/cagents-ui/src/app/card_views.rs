@@ -580,6 +580,12 @@ impl Cagents {
         });
 
         let retry_label = super::card_chrome::retry_label(browser_session.is_some());
+        // A chat the workspace blocks has its own details to copy.
+        let terminal_diagnostics = self.blocked_details_source(id).is_none()
+            && (matches!(
+                self.cards.get(&id),
+                Some(CardRuntime::Failed(terminal_failure::Failure::Terminal(_)))
+            ) || self.terminal_creation_failed(id));
         let waiting_for_chat_start = self.failed_card_retry_waits_for_workspace(id);
         let fresh_waits_for_registry = matches!(self.cards.get(&id), Some(CardRuntime::Failed(_)))
             && self.fresh_conversation_waits_for_registry(id)
@@ -700,7 +706,7 @@ impl Cagents {
                 if self.shared_views.quarantined.contains(&id) =>
             {
                 widget::container(
-                    widget::container(
+                    super::notices::pane_card(
                         widget::column::with_children(vec![
                             widget::row::with_children(vec![
                                 Icon::Warning
@@ -726,10 +732,8 @@ impl Cagents {
                                 .into(),
                         ])
                         .spacing(space::L),
-                    )
-                    .class(cosmic::theme::Container::Secondary)
-                    .max_width(520)
-                    .padding(space::XL),
+                        super::notices::FAILED_SURFACE_MAX_WIDTH,
+                    ),
                 )
                 .center(Length::Fill)
                 .into()
@@ -747,9 +751,9 @@ impl Cagents {
                 .disconnected_console_view(id)
                 .expect("a disconnected console's pane has its own state"),
             Some(CardRuntime::Failed(message)) => widget::container(
-                widget::container(
-                    widget::column::with_children(vec![
-                        widget::row::with_children(vec![
+                super::notices::pane_card(
+                    widget::column::with_children([
+                        Some(widget::row::with_children(vec![
                             if self.update_restore_wait(id).is_some() {
                                 // Under way, not failed: it reopens by itself.
                                 crate::ui_controls::activity_spinner(
@@ -778,8 +782,8 @@ impl Cagents {
                         ])
                         .align_y(Alignment::Center)
                         .spacing(space::S)
-                        .into(),
-                        widget::selectable_text(if browser_session.is_some() {
+                        .into()),
+                        Some(widget::selectable_text(if browser_session.is_some() {
                             if let Some(reason) = self.browser_failure_reason(message) {
                                 reason
                             } else if cfg!(target_os = "linux") {
@@ -806,23 +810,19 @@ impl Cagents {
                             )
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .width(Length::Fill)
-                            .into(),
+                            .into()),
                         if self.blocked_details_source(id).is_some() {
-                            self.chat_start_diagnostics(id)
+                            Some(self.chat_start_diagnostics(id))
                         } else if matches!(message, terminal_failure::Failure::Terminal(_)) {
-                            widget::column::with_children(vec![
-                                self.terminal_diagnostic_summary(id),
-                                self.terminal_diagnostic_controls(id),
-                            ])
-                            .spacing(space::M)
-                            .into()
-                        } else if self.terminal_creation_failed(id) {
-                            self.terminal_diagnostic_controls(id)
+                            self.terminal_diagnostic_summary(id)
                         } else {
-                            iced::widget::Space::new().into()
+                            None
                         },
-                        self.account_recovery_controls(id)
-                            .unwrap_or_else(|| iced::widget::Space::new().into()),
+                        terminal_diagnostics
+                            .then(|| self.transcript_device_notice(id))
+                            .flatten()
+                            .map(|reason| design::caption(reason).into()),
+                        self.account_recovery_controls(id),
                         (waiting_for_chat_start || fresh_waits_for_registry)
                             .then(|| chat_ui::WAITING_FOR_WORKSPACE.to_owned())
                             .or_else(|| self.blocked_failure_guidance(id))
@@ -831,9 +831,8 @@ impl Cagents {
                             .or_else(|| message.creation_guidance().map(str::to_owned))
                             .map(|guidance| design::caption(guidance)
                                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                                .into())
-                            .unwrap_or_else(|| iced::widget::Space::new().into()),
-                        widget::row::with_children({
+                                .into()),
+                        Some(widget::row::with_children({
                             let lead = self.failed_pane_lead(id);
                             let mut controls = if lead == FailedPaneLead::Nothing {
                                 // The recovery guidance above says why the
@@ -939,9 +938,11 @@ impl Cagents {
                                     crate::ui_controls::button::secondary(label)
                                 }
                             };
+                            let elsewhere =
+                                self.card_elsewhere(id) || crate::device::selected().is_some();
                             if !waiting_for_chat_start && let Some(blocked) = self
                                 .blocked_failure(id)
-                                .filter(|blocked| blocked.reopen.reopens())
+                                .filter(|blocked| blocked.reopen.reopens_from(elsewhere))
                             {
                                 let label = blocked.reopen.reopen_label();
                                 controls.push(
@@ -979,16 +980,19 @@ impl Cagents {
                                         .into()
                                 },
                             );
+                            if terminal_diagnostics {
+                                controls.push(self.terminal_diagnostic_controls(id));
+                            }
                             controls
                         })
                         .spacing(space::S)
-                        .into(),
-                    ])
+                        .align_y(Alignment::Center)
+                        .wrap()
+                        .into()),
+                    ].into_iter().flatten())
                     .spacing(space::L),
-                )
-                .class(cosmic::theme::Container::Secondary)
-                .max_width(520)
-                .padding(space::XL),
+                    super::notices::FAILED_SURFACE_MAX_WIDTH,
+                ),
             )
             .center(Length::Fill)
             .into(),
@@ -1000,7 +1004,7 @@ impl Cagents {
                     || self.restored_terminal_waiting_for_registry(id) =>
             {
                 widget::container(
-                    widget::container(
+                    super::notices::pane_card(
                         widget::column::with_children(vec![
                             design::title(self.startup_gave_up_title(id)).into(),
                             design::caption(self.startup_gave_up_caption(id))
@@ -1008,17 +1012,15 @@ impl Cagents {
                             .into(),
                         ])
                         .spacing(space::M),
-                    )
-                    .class(cosmic::theme::Container::Card)
-                    .max_width(STATUS_SURFACE_MAX_WIDTH)
-                    .padding(space::XL),
+                        super::notices::STATUS_SURFACE_MAX_WIDTH,
+                    ),
                 )
                 .center(Length::Fill)
                 .padding(space::XL)
                 .into()
             }
             Some(CardRuntime::Loading) | None => widget::container(
-                widget::container(
+                super::notices::pane_card(
                     widget::column::with_children(vec![
                         crate::ui_controls::activity_spinner(24.0, design::accent_color),
                         design::title(labels.starting).into(),
@@ -1032,10 +1034,8 @@ impl Cagents {
                     }))
                     .align_x(Alignment::Center)
                     .spacing(space::M),
-                )
-                .class(cosmic::theme::Container::Card)
-                .max_width(STATUS_SURFACE_MAX_WIDTH)
-                .padding(space::XL),
+                    super::notices::STATUS_SURFACE_MAX_WIDTH,
+                ),
             )
             .center(Length::Fill)
             .padding(space::XL)

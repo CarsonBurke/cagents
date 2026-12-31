@@ -8314,6 +8314,20 @@ fn staying_on_a_device_returns_the_keyboard_to_the_pane() {
     assert_eq!(keyboard.focused(), Some(pane));
 }
 
+/// The file's editor stands in the dialog, not on the pane behind it.
+#[test]
+fn the_device_file_editor_fades_into_the_dialog() {
+    use crate::ui_controls::accessibility_probe::assert_editors_fade_into_their_surface;
+
+    let mut app = loaded_file();
+    app.device_ui.replace_content_text(&"a line\n".repeat(200));
+    let faded = assert_editors_fade_into_their_surface(
+        || app.device_dialog_layout(iced::Size::new(1000.0, 700.0)),
+        iced::Size::new(1000, 700),
+    );
+    assert_eq!(faded.len(), 1, "{faded:?}");
+}
+
 #[test]
 fn device_file_toolbar_keeps_one_tooltip_wrapper_and_explains_disabled_actions() {
     fn tree_nodes(tree: &iced::advanced::widget::Tree) -> usize {
