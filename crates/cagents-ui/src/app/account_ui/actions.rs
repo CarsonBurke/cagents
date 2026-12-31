@@ -5773,7 +5773,7 @@ impl Cagents {
     }
 
     /// The open conversations and terminals that run on account `id`.
-    pub(super) fn cards_on_account(&self, id: &AccountId) -> Vec<CardId> {
+    pub(in crate::app) fn cards_on_account(&self, id: &AccountId) -> Vec<CardId> {
         let Some(state) = self.account_ui.account(id) else {
             return Vec::new();
         };
@@ -5801,7 +5801,7 @@ impl Cagents {
 
     /// The panes that keep account `id` from being removed: a terminal, a
     /// chat that is working, or one that can't go on with another account.
-    pub(super) fn cards_in_the_way(&self, id: &AccountId) -> Vec<CardId> {
+    pub(in crate::app) fn cards_in_the_way(&self, id: &AccountId) -> Vec<CardId> {
         self.cards_on_account(id)
             .into_iter()
             .filter(|card| !self.chat_goes_on_elsewhere(*card))
