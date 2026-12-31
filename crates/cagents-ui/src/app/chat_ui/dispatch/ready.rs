@@ -1295,10 +1295,21 @@ impl Cagents {
                 // The window goes on asking for a chat that it was to attach
                 // by itself. One that isn't running has nothing to attach.
                 let coming_up = failure.is_ownership_changing();
-                let asks_again = matches!(
-                    failure.recovery,
-                    chat::Recovery::Retry | chat::Recovery::Busy | chat::Recovery::Unresponsive
-                ) && !account_removed
+                // No daemon has answered for it yet, so restoring it is still
+                // owed and is done once one is there.
+                let owed = matches!(
+                    attempt.intent,
+                    chat::Intent::Restore | chat::Intent::RestoreExisting
+                ) && failure.recovery == chat::Recovery::Unreached
+                    && self
+                        .card_endpoint(target.card)
+                        .is_ok_and(|endpoint| !endpoint.is_remote());
+                let asks_again = (owed
+                    || matches!(
+                        failure.recovery,
+                        chat::Recovery::Retry | chat::Recovery::Busy | chat::Recovery::Unresponsive
+                    ))
+                    && !account_removed
                     && attempt.shared_attachment.is_none()
                     && !attempt.upgrade_unsaved
                     && matches!(
@@ -1312,15 +1323,17 @@ impl Cagents {
                 // that failed.
                 // One another window handed over, or whose place couldn't be
                 // saved, was reached: that failure stays the pane's own.
-                if matches!(
-                    failure.recovery,
-                    chat::Recovery::Retry
-                        | chat::Recovery::Busy
-                        | chat::Recovery::Unresponsive
-                        | chat::Recovery::DaemonLost
-                        | chat::Recovery::UpdateStopped
-                        | chat::Recovery::AfterRestart
-                ) && !account_removed
+                if (owed
+                    || matches!(
+                        failure.recovery,
+                        chat::Recovery::Retry
+                            | chat::Recovery::Busy
+                            | chat::Recovery::Unresponsive
+                            | chat::Recovery::DaemonLost
+                            | chat::Recovery::UpdateStopped
+                            | chat::Recovery::AfterRestart
+                    ))
+                    && !account_removed
                     && attempt.shared_attachment.is_none()
                     && !attempt.upgrade_unsaved
                     && matches!(
@@ -1394,7 +1407,8 @@ impl Cagents {
                         self.give_up_put_off(target)
                     };
                     let again = if asks_again || coming_up {
-                        self.chat_still_coming_up(target.card, Instant::now())
+                        let answered = !owed && failure.recovery != chat::Recovery::Unresponsive;
+                        self.chat_not_let_in(target.card, answered, Instant::now())
                     } else {
                         Task::none()
                     };

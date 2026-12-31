@@ -125,9 +125,9 @@ struct Lost {
     /// Its attempts only attach to what the daemon still hosts, so asking
     /// again costs a connection and can start nothing.
     attach_only: bool,
-    /// The daemon refused the window's first attempt, as it does while it
-    /// still brings the chat up, so these wait for that and start nothing
-    /// themselves.
+    /// The daemon refused to let the window in to a chat it never had, as it
+    /// does while it still brings the chat up, so these wait for that and
+    /// start nothing themselves.
     coming_up: bool,
     /// Its next attempt is put off because it isn't on screen.
     put_off_hidden: bool,
@@ -378,10 +378,17 @@ impl Cagents {
         self.follow_disconnected(card, false, now)
     }
 
-    /// The window's own first attempt to attach `card` was refused for a reason
-    /// that may pass, which nothing reports the end of.
-    pub(super) fn chat_still_coming_up(&mut self, card: CardId, now: Instant) -> Task<Message> {
-        self.follow_disconnected(card, true, now)
+    /// The window's own first attempt to attach `card` failed for a reason that
+    /// may pass, which nothing reports the end of. Once a daemon has `answered`
+    /// for the chat, asking again only joins it. Until one has, restoring it is
+    /// still to be done.
+    pub(super) fn chat_not_let_in(
+        &mut self,
+        card: CardId,
+        answered: bool,
+        now: Instant,
+    ) -> Task<Message> {
+        self.follow_disconnected(card, answered, now)
     }
 
     fn follow_disconnected(
@@ -888,6 +895,8 @@ impl Cagents {
         // The daemon answered for a chat that no connection has brought here,
         // so from now on this only asks to join it.
         let joins = refused.is_some() && !unreached && self.card_never_attached(card);
+        let joined_before = matches!(self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime)) if self.agent_outlives_daemon(card, &runtime.session));
         let hidden = self.workspace.visibility(card) != Some(VisibilityClass::Visible);
         let reattach = &mut self.chat_ui.reattach;
         let Some(lost) = reattach.chats.get_mut(&card) else {
@@ -948,9 +957,9 @@ impl Cagents {
                 // The window asks the daemon when its update restore ends,
                 // and reopens this pane then (see `update_recovery`).
                 reattach.chats.remove(&card);
-            } else if ended && lost.coming_up {
-                // There is nothing to attach to. It was never connected here,
-                // so it stays the saved chat that a message goes on with.
+            } else if ended && (lost.coming_up || joined_before) {
+                // There is nothing to attach to, so it stays the saved chat
+                // that a message goes on with.
                 reattach.chats.remove(&card);
             } else if lost.stopped {
                 // Only starting the daemon brings the chat back, which is the
@@ -1104,7 +1113,9 @@ impl Cagents {
                 // A pane whose device isn't connected starts nothing.
                 self.card_endpoint(card)
                     .map_or(true, |endpoint| endpoint.is_remote()),
-                coming_up || self.chat_runs_as_open_agent(card, &session),
+                coming_up
+                    || self.agent_outlives_daemon(card, &session)
+                    || self.chat_runs_as_open_agent(card, &session),
                 crate::instance::window_restore_policy(),
             );
             let task = self.start_chat(card, *session, intent, None, false);
@@ -1143,6 +1154,13 @@ impl Cagents {
         self.report_reattach();
         tasks.push(self.arm_reattach(now));
         Task::batch(tasks)
+    }
+
+    /// Whether `card` was connected here to an agent that runs apart from the
+    /// daemon. A daemon that doesn't have it any more then says that it ended,
+    /// and starting it again is the reader's to ask for.
+    fn agent_outlives_daemon(&self, card: CardId, session: &chat::Session) -> bool {
+        session.native_continuity.is_retained_actor() && !self.card_never_attached(card)
     }
 
     /// Whether `card`'s conversation may be put back without being asked.
@@ -1392,7 +1410,8 @@ fn automatic_intent(
         // over the bridge that never does. An agent the daemon manages runs
         // where its registry says: a provider the window started beside it
         // would not be the agent's, and its pane would stop following it.
-        // Nor may one be started beside a chat the daemon is bringing up.
+        // Nor may one be started beside a chat the daemon is bringing up, or
+        // where the one that ran before has ended.
         chat::Intent::RestoreExisting
     } else {
         // A window that may only attach to what exists keeps to that.
@@ -1444,6 +1463,8 @@ pub(super) mod tests {
     };
     use super::*;
     use crate::daemon_health::State as Health;
+
+    mod daemon;
 
     pub(in crate::app::chat_ui) fn test_app() -> Cagents {
         crate::app::tests::context_inspector_test_app(false)
@@ -2581,7 +2602,15 @@ pub(super) mod tests {
                     return true;
                 };
                 out += 1;
-                assert_eq!(started.intent, chat::Intent::RestoreExisting);
+                // The first restore of one that no daemon answered is still
+                // to be made.
+                let unanswered = cards.iter().position(|each| each == card).unwrap() % 4 == 3;
+                let intent = if unanswered && *refused == 0 {
+                    chat::Intent::Restore
+                } else {
+                    chat::Intent::RestoreExisting
+                };
+                assert_eq!(started.intent, intent);
                 if *refused < 7 {
                     *refused += 1;
                     refuse_as(&mut app, *card, TAKING_OVER);
@@ -2931,8 +2960,9 @@ pub(super) mod tests {
         assert!(blocked.unwrap().offers_fresh());
     }
 
-    /// A window that couldn't reach the daemon at first asks for its chats as
-    /// it does when it opens. Once the daemon has refused one, it only joins.
+    /// A chat the window doesn't follow, as after its reader's own Retry was
+    /// refused, is asked for as at first when the daemon answers again. Once
+    /// the daemon has refused that too, the window only joins.
     #[test]
     fn a_chat_refused_once_the_daemon_is_back_is_only_joined_from_then_on() {
         for ends in [false, true] {
