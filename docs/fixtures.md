@@ -1725,7 +1725,7 @@ does not sandbox the real executable's network access.
 | A pane Close the registry refuses and keeps the pane through | [`.cagents-fixture-refuse-close`](#a-refused-pane-close) |
 | A terminal that keeps its selection and Find results after a refused Clear scrollback | [`refuse-clear-scrollback`](#a-refused-scrollback-clear) |
 | Saved Claude terminals after a reboot, one of them cleared with `/clear` | [`tests/fixtures/cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot) |
-| A chat whose agent is gone, what a message sent there does, one whose start fails, chats whose daemon aborts under an open window, and a long chat read on after its idle agent was stopped | [`tests/fixtures/ended-chat-scene.sh`](../tests/fixtures/ended-chat-scene.sh), run as [`reboot-scene.sh`](#a-computer-that-lost-power) is; its header lists its shots |
+| A chat whose agent is gone, what a message sent there does, one whose start fails, chats whose daemon aborts under an open window, a long chat read on after its idle agent was stopped, and an Antigravity chat read without its agent | [`tests/fixtures/ended-chat-scene.sh`](../tests/fixtures/ended-chat-scene.sh), run as [`reboot-scene.sh`](#a-computer-that-lost-power) is; its header lists its shots |
 | Five agents and a terminal cut off by a power cut or a crash of the background service: at work, with a message queued, with a background command, finished, and waiting for an answer | [`tests/fixtures/reboot-scene.sh`](#a-computer-that-lost-power) |
 | A saved terminal whose conversation another terminal holds, after the daemon restarted | [A saved terminal another pane resumed](#a-saved-terminal-another-pane-resumed) |
 
@@ -2381,7 +2381,10 @@ once it closes, and Muse's `.session.lock` in the conversation's dated
 directory under `~/.local/share/muse/sessions`. The Resume chat
 picker reads these locks to say a conversation is open elsewhere. Set it
 only for a `$HOME` that is the fixture's own; `fixture-acp.sh` sets it when
-that is so.
+that is so. In the Antigravity shape it then also saves the steps of a
+conversation where and as `agy` does,
+`~/.gemini/antigravity-cli/conversations/ID.db`, which cagents reads once no
+agent runs.
 
 The first of these words a prompt contains chooses what it does:
 

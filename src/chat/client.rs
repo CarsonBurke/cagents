@@ -2335,7 +2335,9 @@ impl ClientHandle {
                 || session.native_continuity.retains_provider()
                 || !session.launch.opens_saved_history())
         {
-            return Err("Read-only history must name a saved Claude or Codex conversation".into());
+            return Err(
+                "Read-only history must name a conversation that its provider saved".into(),
+            );
         }
         let parked_codex_retry =
             intent == Intent::RetryStart && is_parked_codex_retry_source(&session);

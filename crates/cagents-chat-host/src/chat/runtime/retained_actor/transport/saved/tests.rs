@@ -1,6 +1,9 @@
 //! Chats whose agent ended, read on from generated conversations.
 use super::*;
-use crate::{agent::Provider, model::TerminalId, terminal_ipc::ServerResponse};
+use crate::{
+    agent::Provider, chat::protocol::saved_antigravity, model::TerminalId,
+    terminal_ipc::ServerResponse,
+};
 use std::fmt::Write as _;
 
 const SESSION: &str = "12345678-1234-4234-8234-123456789abc";
@@ -34,6 +37,10 @@ impl Saved {
             root.path()
                 .join("codex/sessions/2026/11/06")
                 .join(format!("rollout-2026-11-06T12-00-00-{THREAD}.jsonl"))
+        } else if provider == Provider::Antigravity {
+            source.launch.session_id = Some(SESSION.into());
+            let home = provider.session_root(recipe).unwrap();
+            home.join(format!("conversations/{SESSION}.db"))
         } else {
             source.launch.session_id = Some(SESSION.into());
             let project = recipe
@@ -47,8 +54,19 @@ impl Saved {
                 .join(format!("{SESSION}.jsonl"))
         };
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, records).unwrap();
+        if provider != Provider::Antigravity {
+            std::fs::write(&file, records).unwrap();
+        }
         Self { root, source, file }
+    }
+    fn antigravity(turns: usize) -> Self {
+        let saved = Self::new(Provider::Antigravity, "");
+        let mut steps = saved_antigravity::exchanges(turns);
+        // One answer is longer than a window.
+        let long = &mut steps[turns / 2 * 4 + 1];
+        (long.1, long.2) = saved_antigravity::answers(&"words and more. ".repeat(200_000));
+        saved_antigravity::write(&saved_antigravity::agent(&saved.file), steps);
+        saved
     }
     /// The conversation as an agent that has read `pages` of it back shows it.
     fn agent(&self, pages: usize) -> Store {
@@ -336,6 +354,37 @@ fn a_paused_claude_chat_is_read_to_its_start_and_back() {
 #[test]
 fn a_paused_codex_chat_is_read_to_its_start_and_back() {
     reads_back_and_forth(&Saved::new(Provider::Codex, &codex(600)));
+}
+
+#[test]
+fn a_paused_antigravity_chat_is_read_to_its_start_and_back() {
+    reads_back_and_forth(&Saved::antigravity(200));
+}
+
+/// What the person wrote is only counted, together with things that the agent
+/// showed while it ran and didn't save.
+#[test]
+fn messages_that_were_counted_otherwise_while_the_agent_ran_keep_their_place() {
+    let saved = Saved::antigravity(200);
+    let (mut last, mut end, all) = left(&saved, 290);
+    let before = last.history.before;
+    for item in last.items.iter_mut().chain(&mut end.items) {
+        if let Some(counted) = item.id.strip_prefix("acp:") {
+            let shifted = counted.parse::<u64>().unwrap() + 3;
+            Arc::make_mut(item).id = format!("acp:{shifted}");
+        }
+    }
+    let chat = saved.ended(last, Some(end));
+    let mut from = before as usize;
+    while chat.shown().has_earlier {
+        let shown = chat.go(Command::LoadEarlier);
+        let page = ids(&shown);
+        let start = shown.history.before as usize;
+        assert_eq!(page, all[start..start + page.len()]);
+        assert!(start < from && start + page.len() >= from);
+        from = start;
+    }
+    assert_eq!(from, 0);
 }
 
 /// The window counts places from the oldest message its agent had loaded.
@@ -702,7 +751,7 @@ fn a_file_that_grows_is_not_read_anew_for_every_page() {
             answered: false,
         };
         assert!(reader.page(&Command::LoadLater, &page).unwrap().has_later);
-        reader.reading().unwrap().file.length
+        reader.reading().unwrap().file.length()
     };
     let length = page();
     goes_on_in_a_terminal(&saved, 300, 0..3);
@@ -832,16 +881,16 @@ fn only_a_file_of_the_chats_own_is_opened() {
     let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
     // SAFETY: `name` is a NUL-terminated path that outlives the call.
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-    let reading = Reading::of(&file).unwrap();
-    assert_eq!(reading.change(Some(&file)), Change::None);
+    let reading = Text::of(&file).unwrap();
+    assert_eq!(reading.change(&file), Change::None);
     // Nobody writes to the pipe, and opening it doesn't wait for that.
     for other in [&link, &pipe] {
-        assert!(Reading::of(other).is_err());
+        assert!(Text::of(other).is_err());
         std::fs::rename(other, &file).unwrap();
-        assert_eq!(reading.change(Some(&file)), Change::Replaced);
+        assert_eq!(reading.change(&file), Change::Replaced);
     }
     std::fs::remove_file(&file).unwrap();
-    assert_eq!(reading.change(Some(&file)), Change::None);
+    assert_eq!(reading.change(&file), Change::None);
 }
 
 /// A chat whose agent runs: what the provider sends goes through the adapter
@@ -1184,12 +1233,22 @@ fn what_is_gone_is_said_and_the_rest_stays() {
     assert_eq!(chat.go(Command::Refresh).items, end.items);
 }
 
+#[test]
+fn an_antigravity_chat_whose_database_is_gone_says_so() {
+    let saved = Saved::antigravity(200);
+    let (last, end, _) = left(&saved, 290);
+    let chat = saved.ended(last.clone(), Some(end));
+    std::fs::remove_file(&saved.file).unwrap();
+    assert_eq!(chat.refused(Command::Seek { index: 0 }), HISTORY_NOT_SAVED);
+    assert_eq!(chat.shown().items, last.items);
+}
+
 /// Neither starts its agent, and says what it said before.
 #[test]
 fn a_provider_whose_file_is_not_read_refuses_at_once() {
     let mut saved = Saved::new(Provider::Claude, &claude(300));
     let (last, end, _) = left(&saved, 290);
-    saved.source.launch.provider = Provider::Antigravity;
+    saved.source.launch.provider = Provider::Muse;
     let chat = saved.ended(last, Some(end));
     assert_eq!(
         chat.refused(Command::Seek { index: 0 }),

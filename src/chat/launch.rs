@@ -104,7 +104,7 @@ impl Launch {
     /// Whether the daemon can open this conversation's saved history to read,
     /// without starting its agent.
     pub fn opens_saved_history(&self) -> bool {
-        self.provider.keeps_history_by_session_id() && self.names_saved_conversation()
+        self.provider.saves_readable_history() && self.names_saved_conversation()
     }
 
     fn names_saved_conversation(&self) -> bool {

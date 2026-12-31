@@ -23,6 +23,9 @@ pub mod omp;
 mod protobuf;
 mod recorded_mode;
 mod saved;
+pub(super) mod saved_database;
+#[cfg(test)]
+pub(super) use acp::saved_history::fixture as saved_antigravity;
 mod saved_plan;
 pub(crate) mod session_core;
 mod spill;
@@ -1987,17 +1990,12 @@ pub fn create_claude_history_page(
     claude::create_history_page(launch, bytes)
 }
 
-/// Whether what `provider` saves of a conversation can be read without
-/// starting it.
-pub fn saves_readable_history(provider: crate::agent::Provider) -> bool {
-    use crate::agent::Provider;
-    matches!(provider, Provider::Claude | Provider::Codex)
-}
-
 /// Where a provider saved a conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SavedTranscript {
     At(PathBuf),
+    /// In a SQLite database of its own.
+    Database(PathBuf),
     /// There is nothing of it.
     Missing,
 }
@@ -2008,6 +2006,7 @@ pub fn saved_transcript(launch: &Launch) -> Result<SavedTranscript, SetupError> 
     match launch.provider {
         crate::agent::Provider::Claude => claude::saved_transcript(launch),
         crate::agent::Provider::Codex => codex::saved_transcript(launch),
+        crate::agent::Provider::Antigravity => acp::saved_history::saved_transcript(launch),
         _ => Err("This provider saves no history that can be read without it".into()),
     }
 }
@@ -2042,8 +2041,8 @@ pub fn create_history_for_start(
         crate::agent::Provider::Codex => {
             codex::create_history_for_start(launch, crate::chat::ReadOnlyReason::NOT_STARTED)
         }
-        // An ACP agent replays a conversation only to the process serving it,
-        // and keeps no history cagents could read without starting one.
+        crate::agent::Provider::Antigravity => acp::saved_history::create_history_pages(launch),
+        // Muse replays a conversation only to the process serving it.
         _ => {
             Err("This provider does not support restoring a local read-only history reader".into())
         }

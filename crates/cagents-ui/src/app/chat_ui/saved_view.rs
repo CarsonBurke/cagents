@@ -46,14 +46,17 @@ pub(super) enum SavedView {
     /// Showing what it read, under the target its changes arrive as.
     Open(Target, Arc<ClientHandle>),
     /// It could not be read since the chat last tried to connect.
-    Unavailable,
+    Unavailable {
+        /// There is nothing of it any more.
+        gone: bool,
+    },
 }
 
 impl SavedView {
     fn handle(&self) -> Option<&Arc<ClientHandle>> {
         match self {
             Self::Open(_, handle) => Some(handle),
-            Self::Opening(_) | Self::Unavailable => None,
+            Self::Opening(_) | Self::Unavailable { .. } => None,
         }
     }
 }
@@ -98,8 +101,13 @@ pub(super) enum EmptyPage {
     Starting,
     /// Its saved conversation is opening.
     OpeningSaved,
-    /// It has a saved conversation that only its agent can show.
-    NeedsConnection,
+    /// What was said can't be shown.
+    Unread {
+        /// Whether reading it can be tried again from here.
+        retries: bool,
+    },
+    /// What was said is no longer saved.
+    Gone,
     /// It is opening, and most do before there is a need to say so.
     Quiet,
 }
@@ -110,7 +118,8 @@ impl EmptyPage {
             Self::Unbegun => "Your chat appears here. Send a message to begin.",
             Self::Starting => "This chat is starting.",
             Self::OpeningSaved => "Opening the saved chat.",
-            Self::NeedsConnection => "Earlier messages appear here once you send a new one.",
+            Self::Unread { .. } => "These messages can’t be shown right now.",
+            Self::Gone => chat::failure::HISTORY_NOT_SAVED,
             Self::Quiet => "",
         }
     }
@@ -243,7 +252,7 @@ impl Runtime {
             None => true,
             // The daemon it read from has gone.
             Some(SavedView::Open(_, handle)) => !handle.is_connected(),
-            Some(SavedView::Opening(_) | SavedView::Unavailable) => false,
+            Some(SavedView::Opening(_) | SavedView::Unavailable { .. }) => false,
         };
         unread
             && self.disconnected
@@ -268,7 +277,7 @@ impl Runtime {
                 EmptyPage::Quiet
             }
             // It hasn't been asked for yet, or is back by itself.
-            EmptyPage::NeedsConnection
+            EmptyPage::Unread { .. }
                 if self.reconnects_quietly()
                     || matches!(self.page_wait, Some((_, PageWait::Answer))) =>
             {
@@ -283,7 +292,7 @@ impl Runtime {
         (!self.disconnected && matches!(self.connection, Connection::Connecting))
             || match self.empty_page() {
                 EmptyPage::Starting | EmptyPage::OpeningSaved | EmptyPage::Quiet => true,
-                EmptyPage::Unbegun | EmptyPage::NeedsConnection => false,
+                EmptyPage::Unbegun | EmptyPage::Unread { .. } | EmptyPage::Gone => false,
             }
     }
 
@@ -315,7 +324,9 @@ impl Runtime {
             // What it read is on its way, or holds nothing.
             Some(SavedView::Open(..)) if self.snapshot.history_loading => EmptyPage::OpeningSaved,
             Some(SavedView::Open(..)) => EmptyPage::Unbegun,
-            Some(SavedView::Unavailable) | None => EmptyPage::NeedsConnection,
+            Some(SavedView::Unavailable { gone: true }) => EmptyPage::Gone,
+            Some(SavedView::Unavailable { gone: false }) => EmptyPage::Unread { retries: true },
+            None => EmptyPage::Unread { retries: false },
         }
     }
 
@@ -323,7 +334,18 @@ impl Runtime {
     /// not be read then is worth reading now.
     pub(super) fn retry_saved_view(&mut self) {
         self.saved_view
-            .take_if(|view| matches!(view, SavedView::Unavailable));
+            .take_if(|view| matches!(view, SavedView::Unavailable { .. }));
+    }
+
+    /// The person asks again for a conversation that could not be read.
+    /// `open_saved_views` then reads it. `false` where it isn't that.
+    pub(super) fn reads_saved_view_again(&mut self) -> bool {
+        let unread = self.snapshot.items.is_empty()
+            && matches!(self.saved_view, Some(SavedView::Unavailable { .. }));
+        if unread {
+            self.retry_saved_view();
+        }
+        unread
     }
 
     /// Whether this shows a chat that no connection has brought here.
@@ -826,7 +848,9 @@ impl Cagents {
                     runtime.saved_view = None;
                     return Task::none();
                 }
-                runtime.saved_view = Some(SavedView::Unavailable);
+                runtime.saved_view = Some(SavedView::Unavailable {
+                    gone: failure.message == chat::failure::HISTORY_NOT_SAVED,
+                });
                 if comes_up && self.chat_opens_to_page(view.card) {
                     return self.open_saved_view(view.card, QUIET);
                 }
@@ -1101,7 +1125,7 @@ mod tests {
     /// next message brings back.
     #[test]
     fn a_chat_that_was_never_reached_shows_its_saved_conversation() {
-        for provider in [Provider::Claude, Provider::Codex] {
+        for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
             let (mut app, card, target) = unconnected(provider);
             let view = opening(&app, card);
             assert_ne!(view, target);
@@ -1220,7 +1244,7 @@ mod tests {
     /// its service, and nothing about its agent.
     #[test]
     fn a_chat_that_stopped_shows_its_saved_conversation() {
-        for provider in [Provider::Claude, Provider::Codex] {
+        for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
             let (mut app, card, _) = refused(
                 provider,
                 chat::StartFailure {
@@ -1300,33 +1324,66 @@ mod tests {
         assert_eq!(opening, 1, "{said}");
     }
 
-    /// A provider that keeps its own conversations can't show one until it
-    /// connects, and an empty page says that rather than inviting a start.
+    /// A page whose conversation could not be read says so, and reads it once
+    /// it is asked to.
     #[test]
-    fn an_unreadable_conversation_says_when_it_will_show() {
-        let (mut app, card, _) = unconnected(Provider::Claude);
+    fn an_unreadable_conversation_says_so_and_is_read_again() {
+        let (mut app, card, target) = unconnected(Provider::Antigravity);
         let view = opening(&app, card);
+        assert_eq!(
+            chat_runtime(&app, card).empty_page(),
+            EmptyPage::OpeningSaved
+        );
         answer(
             &mut app,
             view,
-            Err(chat::StartFailure::retry("fixture: gone")),
+            Err(chat::StartFailure::retry("fixture: busy")),
         );
-        let runtime = chat_runtime(&app, card);
-        assert!(matches!(runtime.saved_view, Some(SavedView::Unavailable)));
-        assert_eq!(runtime.empty_page(), EmptyPage::NeedsConnection);
+        assert_eq!(
+            chat_runtime(&app, card).empty_page(),
+            EmptyPage::Unread { retries: true }
+        );
         let said = shown(&app, card);
-        let line = "Earlier messages appear here once you send a new one.";
+        let line = "Earlier messages couldn’t be read.";
         assert_eq!(said.matches(line).count(), 1, "{said}");
-        assert!(!said.contains("connect"), "{said}");
-        // It isn't asked for again until the chat has tried to connect again.
+        assert!(said.contains("Retry"), "{said}");
+        assert!(!said.contains("once you send"), "{said}");
+        // It isn't asked for again by itself until the chat has tried to
+        // connect again.
         drop(app.open_saved_views());
         assert!(matches!(
             chat_runtime(&app, card).saved_view,
-            Some(SavedView::Unavailable)
+            Some(SavedView::Unavailable { gone: false })
         ));
-        chat_runtime_mut(&mut app, card).retry_saved_view();
-        drop(app.open_saved_views());
-        opening(&app, card);
+        drop(app.update(Message::ChatUi(Action::RetryHistory(target))));
+        let view = opening(&app, card);
+        assert_eq!(
+            chat_runtime(&app, card).empty_page(),
+            EmptyPage::OpeningSaved
+        );
+
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle));
+        preparation::drain_fixture(chat_runtime_mut(&mut app, card));
+        assert_eq!(chat_runtime(&app, card).snapshot.items.len(), 2);
+        let said = shown(&app, card);
+        // It leads a page that is drawn; the messages' words aren't reported.
+        assert!(said.contains("Load earlier history"), "{said}");
+        assert!(!said.contains(line), "{said}");
+        assert!(!said.contains("Retry"), "{said}");
+    }
+
+    #[test]
+    fn a_conversation_that_is_gone_says_so_once() {
+        let (mut app, card, _) = unconnected(Provider::Antigravity);
+        let view = opening(&app, card);
+        let gone = chat::StartFailure::retry(chat::failure::HISTORY_NOT_SAVED);
+        answer(&mut app, view, Err(gone));
+        assert_eq!(chat_runtime(&app, card).empty_page(), EmptyPage::Gone);
+        let said = shown(&app, card);
+        let line = chat::failure::HISTORY_NOT_SAVED;
+        assert_eq!(said.matches(line).count(), 1, "{said}");
+        assert!(!said.contains("Retry"), "{said}");
     }
 
     /// Reading on goes to the saved conversation, and nothing else does.
@@ -1886,7 +1943,7 @@ mod tests {
     /// one line says what is under way, and nothing asks to be pressed.
     #[test]
     fn a_resumed_chat_shows_its_page_while_its_agent_connects() {
-        for provider in [Provider::Claude, Provider::Codex] {
+        for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
             let (mut app, card, attempt, _) = resumed(provider);
             let line = format!("Connecting to {}…", provider.label());
             let long = "Reading a long conversation…";
@@ -2167,7 +2224,7 @@ mod tests {
     /// way is said only after that. The one start goes on throughout.
     #[test]
     fn a_reopened_chat_is_there_to_read_before_its_agent() {
-        for provider in [Provider::Claude, Provider::Codex] {
+        for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
             let (mut app, card, attempt) = reopened(provider);
             let line = format!("Connecting to {}…", provider.label());
             let nothing_is_said = |app: &Cagents| {
@@ -2439,7 +2496,7 @@ mod tests {
         answer(&mut app, again, Err(unreached()));
         assert!(matches!(
             chat_runtime(&app, card).saved_view,
-            Some(SavedView::Unavailable)
+            Some(SavedView::Unavailable { gone: false })
         ));
     }
 

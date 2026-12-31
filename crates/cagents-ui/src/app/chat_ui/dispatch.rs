@@ -2435,6 +2435,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.reads_saved_view_again() {
+                    return Task::none();
+                }
                 if runtime.failed_history_seek().is_none() || !runtime.can_retry_history_seek() {
                     return Task::none();
                 }

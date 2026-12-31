@@ -17,7 +17,10 @@ use crate::chat::{
     failure::HISTORY_NOT_SAVED,
     find::{Earlier, Found, Request as FindRequest, Side, Start},
     own_window::{Ask, Scope},
-    protocol::{Adapter, SavedTranscript, SetupError},
+    protocol::{
+        Adapter, SavedTranscript, SetupError,
+        saved_database::{Change, Stamp},
+    },
     runtime::{ReadFailure, Store, preflight_for_start, recognize_event, store::saved::Turn},
 };
 use std::{
@@ -365,7 +368,7 @@ impl RemoteActor {
             return None;
         }
         let mut launch = self.0.source.launch.clone();
-        if !chat::protocol::saves_readable_history(launch.provider) {
+        if !launch.provider.saves_readable_history() {
             return None;
         }
         let state = self.state();
@@ -524,9 +527,50 @@ impl RemoteActor {
     }
 }
 
-/// What the file was when it was opened.
+/// What was saved when it was opened.
+enum Reading {
+    File(Text),
+    Database(PathBuf, Stamp),
+}
+impl Reading {
+    /// `None` where there is nothing.
+    fn of(saved: &SavedTranscript) -> std::io::Result<Option<Self>> {
+        let reading = match saved {
+            SavedTranscript::At(path) => Text::of(path).map(Self::File),
+            SavedTranscript::Database(path) => {
+                Stamp::of(path).map(|stamp| Self::Database(path.clone(), stamp))
+            }
+            SavedTranscript::Missing => return Ok(None),
+        };
+        match reading {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            reading => reading.map(Some),
+        }
+    }
+    /// What became of it since. What is gone is still read from where it was
+    /// opened.
+    fn change(&self, now: &SavedTranscript) -> Change {
+        match (self, now) {
+            (_, SavedTranscript::Missing) => Change::None,
+            (Self::File(text), SavedTranscript::At(path)) => text.change(path),
+            (Self::Database(opened, stamp), SavedTranscript::Database(path)) if opened == path => {
+                stamp.change(path)
+            }
+            _ => Change::Replaced,
+        }
+    }
+    /// How much there is to read from its end, where that can be done.
+    fn length(&self) -> u64 {
+        match self {
+            Self::File(text) => text.length,
+            Self::Database(..) => 0,
+        }
+    }
+}
+
+/// A file that is only written to at its end.
 #[derive(Debug, PartialEq, Eq)]
-struct Reading {
+struct Text {
     path: PathBuf,
     device: u64,
     inode: u64,
@@ -535,13 +579,7 @@ struct Reading {
     /// Its last bytes, which one that only grew still has there.
     sample: Vec<u8>,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Change {
-    None,
-    Grown,
-    Replaced,
-}
-impl Reading {
+impl Text {
     /// Opens the file as the parsers do.
     fn open(path: &Path) -> std::io::Result<(File, std::fs::Metadata)> {
         let file = std::fs::OpenOptions::new()
@@ -574,12 +612,7 @@ impl Reading {
         file.read_exact_at(&mut sample, from)?;
         Ok(sample)
     }
-    /// What became of the file since. One that is gone is still read from
-    /// where it was opened.
-    fn change(&self, now: Option<&Path>) -> Change {
-        let Some(path) = now else {
-            return Change::None;
-        };
+    fn change(&self, path: &Path) -> Change {
         if path != self.path {
             return Change::Replaced;
         }
@@ -629,28 +662,19 @@ impl Open {
         beyond: Option<u64>,
     ) -> Result<Self, Failure> {
         for _ in 0..3 {
-            let path = Self::locate(launch)?.ok_or(Failure::Missing)?;
-            let file = Reading::of(&path).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    Failure::Missing
-                } else {
-                    Failure::Other(error.to_string())
-                }
-            })?;
+            let file = Reading::of(&Self::locate(launch)?)
+                .map_err(|error| Failure::Other(error.to_string()))?
+                .ok_or(Failure::Missing)?;
             let opened = Self::with(launch, &messages, beyond, file)?;
             // What was opened may already be another than what was looked at.
-            if opened.file.change(Self::locate(launch)?.as_deref()) != Change::Replaced {
+            if opened.file.change(&Self::locate(launch)?) != Change::Replaced {
                 return Ok(opened);
             }
         }
         Err("The saved conversation keeps changing".to_owned().into())
     }
-    fn locate(launch: &chat::Launch) -> Result<Option<PathBuf>, Failure> {
-        match chat::protocol::saved_transcript(launch) {
-            Ok(SavedTranscript::At(path)) => Ok(Some(path)),
-            Ok(SavedTranscript::Missing) => Ok(None),
-            Err(error) => Err(Failure::Other(error.to_string())),
-        }
+    fn locate(launch: &chat::Launch) -> Result<SavedTranscript, Failure> {
+        chat::protocol::saved_transcript(launch).map_err(|error| Failure::Other(error.to_string()))
     }
     fn with(
         launch: &chat::Launch,
@@ -668,7 +692,7 @@ impl Open {
             refuse(&initial)?;
             Ok((preflight_for_start(&spec, &mut initial)?, adapter))
         };
-        let endings = chat::protocol::saved_endings(launch.provider, file.length)
+        let endings = chat::protocol::saved_endings(launch.provider, file.length())
             .filter(|ending| beyond.is_none_or(|beyond| *ending > beyond));
         for ending in endings {
             match read(Some(ending)) {
@@ -761,6 +785,9 @@ impl Ending {
     /// `None` where the file has none of them, as far as it was read.
     fn of(left: &Snapshot, store: &Store) -> Result<Option<Self>, Failure> {
         for ((row, index), apart) in item_indexes(left).into_iter().rev().zip(0..) {
+            if !names_one(row) {
+                continue;
+            }
             if let Some(saved) = store.index_of(row)? {
                 return Ok(Some(Self {
                     saved,
@@ -877,7 +904,7 @@ impl Reader {
             None => true,
             Some(open) => {
                 let launch = self.remote()?.saved_launch().ok_or(Failure::Missing)?;
-                match open.file.change(Open::locate(&launch)?.as_deref()) {
+                match open.file.change(&Open::locate(&launch)?) {
                     Change::None => false,
                     Change::Grown => newest,
                     Change::Replaced => true,
@@ -914,7 +941,7 @@ impl Reader {
         let left = self.left(shown)?;
         loop {
             let store = &self.reading()?.store;
-            for (row, index) in &rows {
+            for (row, index) in rows.iter().filter(|(row, _)| names_one(row)) {
                 if let Some(at) = store.index_of(row)? {
                     return Ok(Shift(at as i64 - (shown.history.before + index) as i64));
                 }
@@ -966,7 +993,10 @@ impl Reader {
             };
         }
         let mut shift = self.shift(&shown, Some(page))?;
-        let rows = || shown.items.iter().map(|item| item.id.as_str());
+        let rows = || {
+            let rows = shown.items.iter().map(|item| item.id.as_str());
+            rows.filter(|row| names_one(row))
+        };
         match command {
             Command::Seek { index } => {
                 loop {
@@ -1286,6 +1316,13 @@ fn item_indexes(window: &Snapshot) -> Vec<(&str, u64)> {
         .zip(0..)
         .map(|(rows, index)| (rows[0].id.as_str(), index))
         .collect()
+}
+
+/// Whether `row` is the same one wherever its conversation is read. An ACP
+/// agent gives no ID to what the person wrote, which is only counted, and an
+/// agent that ran counted more than its saved conversation has.
+fn names_one(row: &str) -> bool {
+    !row.starts_with("acp:")
 }
 
 #[cfg(test)]
