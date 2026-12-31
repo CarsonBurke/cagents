@@ -40,6 +40,15 @@ impl Edge {
     }
 }
 
+/// The end of the window when a page was asked for, and the raw item at that
+/// end so rehydration after eviction or a slide at the live end cannot clear
+/// the wait prematurely.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Requested {
+    edge: Edge,
+    boundary: Option<String>,
+}
+
 /// What was asked for because its space is on screen.
 #[derive(Default)]
 pub(super) struct Asked {
@@ -53,7 +62,7 @@ pub(super) struct Asked {
     taken: Option<Taken>,
     /// The edge as it was when asked for. Only new rows there answer a
     /// request. Reading ahead can change the counts but leave the same rows.
-    requested: Option<Edge>,
+    requested: Option<Requested>,
     /// The moves this app asked for whose windows are still to arrive, and
     /// when that was last asked for or granted.
     coming: Option<(usize, Instant)>,
@@ -127,7 +136,7 @@ pub(super) enum Cause {
 impl Asked {
     #[cfg(test)]
     pub(super) fn requested(&self) -> Option<view::Page> {
-        self.requested.map(|edge| edge.page)
+        self.requested.as_ref().map(|requested| requested.edge.page)
     }
 
     pub(super) fn reader_moved(&mut self) {
@@ -233,9 +242,17 @@ impl Runtime {
             || sought.is_some_and(|index| index < shown.history.before);
         self.history_space.taken = None;
         if moves {
-            let requested = self
-                .requested_page(page, sought)
-                .map(|page| self.edge(page));
+            let items = self
+                .logical_prose
+                .raw_items()
+                .unwrap_or(&self.snapshot.items);
+            let requested = self.requested_page(page, sought).map(|page| {
+                let edge = self.edge(page);
+                Requested {
+                    edge,
+                    boundary: edge.item(items).map(str::to_owned),
+                }
+            });
             let asked = &mut self.history_space;
             // Even a new destination on the same side gets its whole wait
             // from when the daemon accepts this request.
@@ -285,21 +302,31 @@ impl Runtime {
     }
 
     /// Compare store rows before projection joins parts of one long message.
-    /// A change in the number of cached items alone is not the requested page.
+    /// A change in the number of cached items alone is not the requested page,
+    /// nor is a same-generation rehydration or a live-end slide onto an item
+    /// that was already in the window.
     pub(super) fn observe_requested_page(&mut self, next: &chat::Snapshot) {
-        if let Some(edge) = self.history_space.requested {
-            let items = self
-                .logical_prose
-                .raw_items()
-                .unwrap_or(&self.snapshot.items);
-            // An earlier seek can arrive after this one was accepted.
-            if edge.item(items) != edge.item(&next.items)
-                && self
-                    .sought
-                    .is_none_or(|index| Self::window_row(next, index).is_some())
-            {
-                self.history_space.requested = None;
-            }
+        let Some(requested) = &self.history_space.requested else {
+            return;
+        };
+        if next.generation == self.snapshot.generation {
+            return;
+        }
+        let items = self
+            .logical_prose
+            .raw_items()
+            .unwrap_or(&self.snapshot.items);
+        let next_boundary = requested.edge.item(&next.items);
+        let moved_to_new = next_boundary != requested.boundary.as_deref()
+            && (self.presentation_evicted
+                || next_boundary.is_none_or(|id| !items.iter().any(|item| item.id == id)));
+        // An earlier seek can arrive after this one was accepted.
+        if moved_to_new
+            && self
+                .sought
+                .is_none_or(|index| Self::window_row(next, index).is_some())
+        {
+            self.history_space.requested = None;
         }
     }
 
@@ -492,13 +519,17 @@ impl Runtime {
             && !self.window_taken()
     }
 
+    pub(in crate::app) fn needs_history_space_watch(&self) -> bool {
+        self.history_space.requested.is_some() && self.history_space.watched.is_none()
+    }
+
     /// Even where the rows are too few to load another page automatically,
     /// the page a reader asked for must arrive or offer a retry.
     fn space_to_watch(&self) -> Option<Edge> {
-        if let Some(edge) = self.history_space.requested {
+        if let Some(requested) = &self.history_space.requested {
             // The answer can arrive before the next layout. A short window
             // need never report a space to fill, so start the wait now.
-            return self.shows_parent_history().then_some(edge);
+            return self.shows_parent_history().then_some(requested.edge);
         }
         self.space_to_fill().map(|(_, edge)| edge)
     }
@@ -680,7 +711,11 @@ impl Cagents {
             && !runtime.snapshot.history_loading;
         if lost {
             // A gesture can have asked for it as well.
-            let waits = runtime.history_space.requested == Some(watched)
+            let waits = runtime
+                .history_space
+                .requested
+                .as_ref()
+                .is_some_and(|requested| requested.edge == watched)
                 || runtime.window_may_leave()
                 || runtime.page_request.is_some()
                 || (runtime.history_space.last.as_ref())

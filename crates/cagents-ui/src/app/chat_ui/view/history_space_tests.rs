@@ -698,6 +698,108 @@ fn a_short_window_watches_the_page_the_reader_asked_for() {
     }
 }
 
+/// Streaming at the live end slides the oldest item out of the window. That
+/// does not answer a short chat's request for earlier history.
+#[test]
+fn a_live_window_slide_does_not_clear_a_short_chats_earlier_page_watch() {
+    let mut chat = Conversation::folded(64);
+    let height = chat.reader.frame().read().viewport.height;
+    chat.look_at(Page::Earlier, height * 0.5);
+    let scroll = chat.reader.runtime().parent_scroll();
+    assert!(scroll.loaded() < height && scroll.shows_space(Page::Earlier));
+    // Leaving the live end first sends a hold-window seek (not a page load);
+    // settle it so the wheel gesture actually requests Page::Earlier.
+    if chat.asking() {
+        chat.settle(Ok(()));
+    }
+    chat.wheel(48.0);
+    assert!(chat.asking(), "{}", chat.state());
+    assert_eq!(
+        chat.reader.runtime().history_space.requested(),
+        Some(Page::Earlier),
+        "{}",
+        chat.state()
+    );
+    // A new message slides the live window forward while the earlier request is in flight.
+    chat.items.push(ran_command(chat.items.len()));
+    chat.start += 1;
+    chat.show();
+    chat.settle(Ok(()));
+    assert!(!chat.asking(), "{}", chat.state());
+    chat.step();
+    assert!(
+        chat.reader.runtime().history_space.watch().is_some(),
+        "live slide must not clear requested page watch: {}",
+        chat.state()
+    );
+    chat.time_passes();
+    chat.step();
+    assert!(chat.offers_retry() && !chat.asking(), "{}", chat.state());
+    assert_eq!(
+        chat.reader.runtime().page_failure().unwrap().page,
+        Page::Earlier
+    );
+}
+
+/// A short chat that was hidden while its page request settled (including after
+/// presentation eviction and same-generation rehydration) restarts its watch
+/// when shown again.
+#[test]
+fn a_hidden_short_chat_restarts_its_page_watch_when_shown_again() {
+    for evicted in [false, true] {
+        let mut chat = Conversation::folded(64);
+        chat.start -= WINDOW;
+        chat.show();
+        chat.reader.runtime_mut().history_space = Default::default();
+        let height = chat.reader.frame().read().viewport.height;
+        chat.look_at(Page::Earlier, height * 0.5);
+        assert!(!chat.asking(), "{evicted}: {}", chat.state());
+        chat.wheel(48.0);
+        assert!(chat.asking(), "{evicted}: {}", chat.state());
+        chat.reader.runtime_mut().set_visible(false).unwrap();
+        if evicted {
+            chat.reader.runtime_mut().release_transcript_presentation();
+        }
+        chat.settle(Ok(()));
+        assert!(!chat.asking(), "{evicted}: {}", chat.state());
+        assert!(
+            chat.reader.runtime().history_space.watch().is_none(),
+            "hidden chat must not start watch"
+        );
+        if evicted {
+            // Rehydrating the same unchanged window must not clear the request.
+            let mut rehydrated = (*chat.reader.runtime().snapshot).clone();
+            rehydrated.items = chat.items[chat.start..chat.start + WINDOW]
+                .iter()
+                .cloned()
+                .map(Arc::new)
+                .collect();
+            chat.reader
+                .runtime_mut()
+                .observe_requested_page(&rehydrated);
+        }
+        chat.reader.runtime_mut().set_visible(true).unwrap();
+        if evicted {
+            chat.show();
+        }
+        let messages = chat.reader.frame().redraw();
+        chat.take(messages);
+        chat.step();
+        assert!(
+            chat.reader.runtime().history_space.watch().is_some(),
+            "shown short chat must restart page watch ({evicted}): {}",
+            chat.state()
+        );
+        chat.time_passes();
+        chat.step();
+        assert!(
+            chat.offers_retry() && !chat.asking(),
+            "{evicted}: {}",
+            chat.state()
+        );
+    }
+}
+
 #[test]
 fn a_joined_answer_still_ends_at_its_last_part() {
     let answer = "a".repeat(chat::TRANSCRIPT_PART_BYTES + 10);

@@ -4157,6 +4157,9 @@ impl Runtime {
                 .is_some_and(|page| page.needs_viewport(self.scroll_memory.edge(None)))
             // A newly settled layout can put a held reader back at the end.
             || (self.window_held && self.sought.is_none())
+            // A hidden short pane whose requested page hasn't arrived still
+            // needs its deadline watch started once it becomes visible again.
+            || self.needs_history_space_watch()
     }
 
     pub(in crate::app) fn defer_history_hold(&mut self) {
