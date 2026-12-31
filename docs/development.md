@@ -1651,22 +1651,25 @@ within 15 minutes takes its place in line again, whatever the command. So a
 caller with a time limit of its own can run the command again without going to
 the back. The build host also takes a waiting build out of the line when
 nothing has come from its caller for three minutes, as after a power cut.
-The gate of a native evidence build runs on the build host itself, and so
-leaves the line only once the connection to it closes. A build that already has
-its slot ends with its caller. If that is because the connection was lost, its
-place in line is kept in the same way, for 15 minutes from when the build host
-last heard from the caller or noticed the loss. The slot itself is free for
-another build only once the lost command has ended there.
+The gate of a native evidence build runs on the build host itself, and so leaves
+the line only once the connection to it closes. A build that already has its
+slot ends with its caller. If that is because the connection was lost, its place
+in line is kept in the same way, for 15 minutes from when the build host last
+heard from the caller or noticed the loss. The next build inside the same
+`exec --hold` takes it at once. The slot itself is free for another build only
+once the lost command has ended there.
 
-A build that fails before any test ran, because something doesn't compile or a
-lane found a warning, leaves its place for 15 minutes too, and says so. The
-checkout's next build takes it, whether or not it is the same command, so repair
-it and build again rather than start over at the end of the line. A place is kept
-after two such failures and given up at the third, so a checkout that never
-compiles can't hold the front. A build next in line keeps its turn: the one that
-comes back goes right after it. A single `cargo-lane` command whose only fault is
-a warning is over for the build host before the lane counts the warnings, and
-keeps no place; `check:*` without arguments does.
+A build that fails before any test ran, because something doesn't compile,
+leaves its place for 15 minutes too, and says so. The checkout's next build
+takes it, whether or not it is the same command, so repair it and build again
+rather than start over at the end of the line. A place is kept after two such
+failures and given up at the third, so a checkout that never compiles can't hold
+the front. A build next in line keeps its turn: the one that comes back goes
+right after it. A warning alone counts only for the checks that run two commands
+in one turn, such as `check:cli`, `check:host` and `check:ui` without arguments.
+After a single command the build host is done before the lane counts the
+warnings. A failing documentation test, a build that ran out of memory or a
+script that fails after its builds passed keeps no place.
 
 A build that finishes, fails later or is cancelled keeps no place. One whose client is killed with SIGKILL
 does: the build host can't tell that from a lost connection. The host may not
@@ -1674,18 +1677,31 @@ notice a loss while nothing passes through the connection. The checkout's next
 build then takes the place once the host has heard nothing for three minutes.
 
 A build with `CAGENTS_BUILD_IDLE=queued` can wait: each build without it that
-comes up to two hours later still gets a slot first, and so does a merge
-train's (below) up to three hours later. One that comes later than that does
-not, so a build that can wait always gets its turn. Set it for what nobody is
-waiting for. The mark counts only while waiting for a slot. A build that has
-one takes the host's memory shares in turn like any other, and only its
-separate test phase runs at a lower priority. `CAGENTS_BUILD_IDLE=1`, for a
-build in the background of every other, gives way in line in the same way. To move a waiting build up,
-stop it and run it again without the setting: it goes by when it first got in
-line.
+comes up to two hours later still gets a slot first, and so does a merge train's
+(below) up to three hours later, and a quick one up to four. One that comes
+later than that does not, so a build that can wait always gets its turn. Set it
+for what nobody is waiting for. The mark counts only while waiting for a slot. A
+build that has one takes the host's memory shares in turn like any other, and
+only its separate test phase runs at a lower priority. `CAGENTS_BUILD_IDLE=1`,
+for a build in the background of every other, gives way in line in the same way.
+To move a waiting build up, stop it and run it again without the setting: it
+goes by when it first got in line.
+
+A quick build goes ahead of longer ones that came up to two hours before it, and
+of those that can wait that came up to four hours before it. It passes none that
+has waited longer, so those always get their turn. `check:cli`, `check:host` and
+`check:ui` without arguments are quick: on December 30 they held a slot for six
+minutes at the median. So is any other kind of command whose latest runs held
+theirs for less than five minutes, by the median of those among the last 400
+leases, once there are five: mostly a single `clippy` or `build`, and the CLI
+lane's tests.
 
 While it waits, a build says how many are ahead of it, and again every five
-minutes if that has changed.
+minutes if that has changed, with why any that came after it went first:
+
+```text
+cargo-gate: still waiting for a build slot on fw16 after 20 minutes, behind 12 other builds; went ahead of this one: 2 quick, which usually take a few minutes, 1 back in the place it had
+```
 
 A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
 gets in line an hour before it came, because one run tests several finished
@@ -1781,8 +1797,9 @@ field still records only own-slot wait in seconds. A missing `queue_ms`
 value in older records means the duration is unknown. Requests cancelled
 before a grant are outside this population. `returned` in `leases.log` marks a
 build that took over the place in line of its checkout's earlier one; its
-`queue_ms` counts only its own wait. `train` marks a merge train's,
-and `yields` one that let later builds go first.
+`queue_ms` counts only its own wait. `train` marks a merge train's, `quick` a
+quick one, and `yields` one that let later builds go first. The `kind` of the
+checks of a whole lane is `hold:checks`.
 
 For an offloaded `build`, `check`, `clippy` or `test` lease, and for a
 `cargo-gate exec --hold` or `test-lib` hold, `holds.log` can also carry
