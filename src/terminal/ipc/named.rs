@@ -188,6 +188,22 @@ impl Operation for AccountCheck {
     type Reply = AccountCheckReply;
 }
 
+/// Says whether the Codex account `key` that cagents made has settings of its
+/// own rather than the shared ones, after making that so where `own` asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountOwnSettings {
+    pub key: uuid::Uuid,
+    pub own: Option<bool>,
+    /// Goes back to the shared settings though the account's own differ.
+    /// Without it such an account keeps them, and the reply says so.
+    pub discard: bool,
+}
+
+impl Operation for AccountOwnSettings {
+    const CAPABILITY: Capability = Capability::AccountOwnSettings;
+    type Reply = crate::account::home::OwnSettings;
+}
+
 /// Chooses the account a native chat about to start runs on, by the capacity
 /// of each of the provider's accounts given everything the daemon hosts, and
 /// reserves it for `chat` until that conversation is hosted. Launches made
@@ -5155,6 +5171,22 @@ mod tests {
             crate::account::observations::Outcome::Busy,
         ));
         exchange_matches_its_recording(326, &request, &reply);
+    }
+
+    #[test]
+    fn account_own_settings_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            332,
+            &AccountOwnSettings {
+                key: uuid::Uuid::from_u128(1),
+                own: Some(false),
+                discard: true,
+            },
+            &crate::account::home::OwnSettings {
+                own: true,
+                differs: true,
+            },
+        );
     }
 
     #[test]
