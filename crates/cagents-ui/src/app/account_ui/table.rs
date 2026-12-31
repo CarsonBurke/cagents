@@ -45,6 +45,19 @@ pub(in crate::app) struct Link {
     pub(in crate::app) found: Vec<(Provider, PathBuf)>,
 }
 
+/// An agent's folder, on its way to becoming an account.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::app) struct Link {
+    pub(in crate::app) path: String,
+    /// The agent whose folder it is: told by its files, or by the reader.
+    pub(in crate::app) provider: Option<Provider>,
+    /// Its files name no one agent, so the reader is asked which it is.
+    pub(in crate::app) ask: bool,
+    /// Folders an agent has run in that no account uses yet, signed in or
+    /// not.
+    pub(in crate::app) found: Vec<(Provider, PathBuf)>,
+}
+
 /// The pane's own interface state.
 #[derive(Debug, Default)]
 pub(in crate::app) struct Table {

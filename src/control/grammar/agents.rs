@@ -140,8 +140,13 @@ pub enum AgentCommand {
         show: ShowArgs,
     },
     /// List this caller's open agents without their results.
-    #[command(after_help = "`cagents sessions --all` lists every session's agents and chats.")]
+    #[command(
+        alias = "ls",
+        after_help = "`cagents sessions --all` lists every session's agents and chats."
+    )]
     List {
+        #[arg(long, value_name = "N", help = super::LIMIT_HELP)]
+        limit: Option<usize>,
         #[arg(long, value_name = "FIELDS", value_delimiter = ',', help = FIELDS_HELP,
             value_parser = clap::builder::PossibleValuesParser::new(LIST_FIELDS))]
         fields: Vec<String>,

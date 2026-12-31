@@ -2827,6 +2827,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         ready_ms = start.as_ref().map(|start| start.ready.as_millis() as u64),
         helpers = start.as_ref().map(|start| start.helpers.count),
         slowest_helper_ms = start.as_ref().map(|start| start.helpers.slowest.as_millis() as u64),
+        settled_chats = start.as_ref().map(|start| start.settling.chats),
+        settled_runs = start.as_ref().map(|start| start.settling.runs),
+        asking_ms = start.as_ref().map(|start| start.settling.asking.as_millis() as u64),
+        saving_ms = start.as_ref().map(|start| start.settling.saving.as_millis() as u64),
         parts_ms = start.as_ref().map(|start| start.parts.as_str()),
         "cagents daemon is ready"
     );

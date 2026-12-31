@@ -441,8 +441,12 @@ pub(super) fn format_member_line(member: &Member) -> String {
 }
 
 pub(super) fn format_member_line_at(member: &Member, now: u64) -> String {
+    format_member_line_with_len(member, now, super::format::MIN_ABBREVIATION)
+}
+
+fn format_member_line_with_len(member: &Member, now: u64, id_len: usize) -> String {
     let id = member.session.id.to_string();
-    let short = &id[..id.len().min(8)];
+    let short = super::format::prefix(&id, id_len);
     let provider = member
         .session
         .provider
@@ -505,14 +509,15 @@ fn push_topology_node(
     prefix: &str,
     connector: Option<&str>,
     now: u64,
+    id_len: usize,
     lines: &mut Vec<String>,
 ) {
     match connector {
         Some(connector) => lines.push(format!(
             "{prefix}{connector}{}",
-            format_member_line_at(&node.member, now)
+            format_member_line_with_len(&node.member, now, id_len)
         )),
-        None => lines.push(format_member_line_at(&node.member, now)),
+        None => lines.push(format_member_line_with_len(&node.member, now, id_len)),
     }
     let count = node.children.len();
     for (index, child) in node.children.iter().enumerate() {
@@ -523,7 +528,24 @@ fn push_topology_node(
             Some("├─ ") => format!("{prefix}│  "),
             Some(_) => format!("{prefix}   "),
         };
-        push_topology_node(child, &next_prefix, Some(child_connector), now, lines);
+        push_topology_node(
+            child,
+            &next_prefix,
+            Some(child_connector),
+            now,
+            id_len,
+            lines,
+        );
+    }
+}
+
+fn collect_topology_ids(
+    node: &cagents::agent_execution::topology::TopologyNode,
+    ids: &mut Vec<String>,
+) {
+    ids.push(node.member.session.id.to_string());
+    for child in &node.children {
+        collect_topology_ids(child, ids);
     }
 }
 
@@ -535,6 +557,14 @@ fn topology_human_at(topology: &cagents::agent_execution::topology::Topology, no
     if topology.roots.is_empty() {
         return "No chats or terminals".to_owned();
     }
+    let mut ids = Vec::new();
+    for root in &topology.roots {
+        collect_topology_ids(root, &mut ids);
+    }
+    for approval in &topology.approvals {
+        ids.push(approval.session_id.to_string());
+    }
+    let id_len = super::format::abbreviation(ids.iter().map(String::as_str));
     let mut flags = vec![format!("{} delegated", topology.delegated_agents)];
     if topology.pending_requests > 0 {
         flags.push(format!("{} pending", topology.pending_requests));
@@ -560,7 +590,7 @@ fn topology_human_at(topology: &cagents::agent_execution::topology::Topology, no
         flags.join(", "),
     )];
     for root in &topology.roots {
-        push_topology_node(root, "", None, now, &mut lines);
+        push_topology_node(root, "", None, now, id_len, &mut lines);
     }
     if !topology.approvals.is_empty() {
         lines.push(format!("Pending approvals ({}):", topology.approvals.len()));
@@ -576,9 +606,11 @@ fn topology_human_at(topology: &cagents::agent_execution::topology::Topology, no
                 }
                 None => label,
             };
+            let id = approval.session_id.to_string();
             lines.push(format!(
                 "  {} ({meta}): {}",
-                approval.session_id, approval.summary
+                super::format::prefix(&id, id_len),
+                approval.summary
             ));
         }
     }

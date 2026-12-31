@@ -672,7 +672,7 @@ def start_steps(said):
     return {
         **({"change_ms": change} if change else {}),
         **({"let_go": {name: int(it) for name, it in re.findall(r"\b([a-z_]+)=(\d+)", parting[-1])}} if parting else {}),
-        **{name: int(took) for name, took in re.findall(r"\b(answering_ms|ready_ms|helpers|slowest_helper_ms)=(\d+)", starts[-1])},
+        **{name: int(took) for name, took in re.findall(r"\b(answering_ms|ready_ms|helpers|slowest_helper_ms|settled_chats|settled_runs|asking_ms|saving_ms)=(\d+)", starts[-1])},
         "parts_ms": {name: float(took) for name, took in (part.rsplit(" ", 1) for part in parts[1].split(", "))},
     }
 
@@ -2372,7 +2372,8 @@ class InstalledProof(Proof):
         self.active_feed = Path(root) / "active-feed" if len(self.feeds) > 1 else self.feeds[0]
         options = argparse.Namespace(**{**vars(options), "root": root})
         try:
-            self.rehearse_in(root, "init")
+            # A real user's is in memory, where the syncs of a start don't wait for the disk.
+            self.rehearse_in(root, "init", *([] if torture.is_darwin() else ["--runtime-in-memory"]))
             if len(self.feeds) > 1:
                 point_feed(self.active_feed, self.feeds[0])
             if not torture.is_darwin():  # its certificates are the login keychain's, which is somebody's own
@@ -2384,6 +2385,7 @@ class InstalledProof(Proof):
             if self.github:
                 self.github.close()
             if not options.keep:
+                shutil.rmtree(torture.runtime_directory(root), ignore_errors=True)
                 shutil.rmtree(root, ignore_errors=True)
             raise
         options.version = [f"{old}={self.tree / old / 'bin'}"]
