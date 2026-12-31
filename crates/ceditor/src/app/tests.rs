@@ -9113,7 +9113,7 @@ fn save_as_turns_a_note_into_its_file_where_the_note_was() {
     let other = app.active.unwrap();
     drop(app.select_tab(id));
     load_selected(&mut app, id);
-    paste(&mut app, id, "# Plan\n\nkeep this\n");
+    paste(&mut app, id, "## Plan\n\nkeep this\n");
     let caret = app
         .tab(id)
         .unwrap()
@@ -9130,7 +9130,7 @@ fn save_as_turns_a_note_into_its_file_where_the_note_was() {
     let task = app.finish_save_as(id, Ok(Some(destination.clone())));
     assert_eq!(
         std::fs::read_to_string(&destination).unwrap(),
-        "# Plan\n\nkeep this\n"
+        "## Plan\n\nkeep this\n"
     );
     run_tasks(&mut app, task);
 
