@@ -3708,6 +3708,32 @@ fn an_answer_about_own_settings_after_the_menu_closed_asks_nothing() {
     assert_eq!(app.account_ui.table.confirm_shared, None, "answered");
 }
 
+/// A row that says its account uses another provider is put right at once,
+/// also where its menu was closed before the answer came.
+#[test]
+fn an_account_back_on_the_shared_settings_is_checked_again() {
+    for menu_open in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+        app.account_ui.table.menu = menu_open.then(|| account.clone());
+        let mut checks_after = |own, now_own| {
+            drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+                id: account.clone(),
+                own,
+                result: Ok(Some(crate::account::home::OwnSettings {
+                    own: now_own,
+                    differs: now_own,
+                })),
+            })));
+            let state = app.account_ui.account(&account).unwrap();
+            state.schedule().in_flight(now_ms())
+        };
+        assert!(!checks_after(true, true));
+        assert!(!checks_after(false, true), "it kept its own");
+        assert!(checks_after(false, false));
+    }
+}
+
 #[test]
 fn a_device_that_cannot_say_whether_settings_are_its_own_is_not_offered_them() {
     let mut app = crate::app::tests::context_inspector_test_app(false);

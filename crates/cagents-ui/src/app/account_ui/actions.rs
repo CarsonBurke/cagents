@@ -3000,6 +3000,12 @@ impl Cagents {
                 None => Task::none(),
             },
             Action::OwnSettingsChanged { id, own, result } => {
+                // Its own settings may have sent its work elsewhere, which the
+                // row says until the account is checked again.
+                let check = matches!(&result, Ok(Some(settings)) if !own && !settings.own)
+                    .then(|| self.probe_account(&id, Trigger::Manual, now_ms()))
+                    .flatten()
+                    .unwrap_or_else(Task::none);
                 let table = &mut self.account_ui.table;
                 match result {
                     // The menu was closed meanwhile.
@@ -3016,10 +3022,10 @@ impl Cagents {
                             return focus;
                         }
                         if table.confirm_shared.take().is_some() {
-                            return iced::widget::operation::focus(table::own_settings_item_id(
-                                &id,
-                            ))
-                            .map(cosmic::Action::App);
+                            let focus =
+                                iced::widget::operation::focus(table::own_settings_item_id(&id))
+                                    .map(cosmic::Action::App);
+                            return Task::batch([check, focus]);
                         }
                     }
                     Ok(None) => {}
@@ -3031,7 +3037,7 @@ impl Cagents {
                         ));
                     }
                 }
-                Task::none()
+                check
             }
             Action::AddMenu(open) => {
                 self.account_ui.table.add_menu = open;
