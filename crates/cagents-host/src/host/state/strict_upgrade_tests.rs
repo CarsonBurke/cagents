@@ -44,6 +44,11 @@ fn confirmed_carry_failures_preserve_real_owners_through_shutdown() {
             thread::sleep(Duration::from_millis(10));
         }
     };
+    // This process is the test's own, so it can say what its daemons log.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
     let root = std::path::PathBuf::from(root);
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let mut proof = HostSessionProof {
@@ -252,22 +257,12 @@ fn confirmed_carry_failures_preserve_real_owners_through_shutdown() {
             continue;
         }
         if !strict {
-            // Its program ended with the daemon that failed to hand it over.
-            // The next one runs its recipe again rather than losing the pane.
+            // Its command ended with the daemon that failed to hand it over.
+            // Unlike a shell, it can't safely be run again.
+            crate::test_timing::eventually("the terminal's holder to end", || owner.holder_gone());
             restore_upgrade(&successor).unwrap();
-            let restarted = successor.lock().unwrap().terminals[&source.id]
-                .handle
-                .clone();
-            let replacement = restarted.holder_identity().unwrap().clone();
-            assert_ne!(replacement, owner);
-            cleanup.0.push(replacement);
-            crate::test_timing::eventually("the terminal's program to start again", || {
-                fs::read_to_string(&launches).is_ok_and(|text| text == "launch\nlaunch\n")
-            });
-            assert_eq!(
-                restarted.close_checked(true),
-                crate::terminal_ipc::TerminalCloseResult::Closed
-            );
+            assert!(successor.lock().unwrap().terminals.is_empty());
+            assert_eq!(fs::read_to_string(&launches).unwrap(), "launch\n");
             assert!(store.load().unwrap().is_none());
             continue;
         }

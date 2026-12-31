@@ -1637,6 +1637,8 @@ mod tests {
             Some(codex_thread())
         );
         assert_eq!(resumed(), format!("{}\n", codex_thread()));
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -1850,6 +1852,8 @@ mod tests {
         };
         assert!(!snapshot.exited);
         assert_eq!(snapshot.permission_mode.as_deref(), Some("workspaceWrite"));
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -2056,6 +2060,8 @@ mod tests {
         assert!(!home.join("fixture-queue-ran.json").exists());
         // The window may end before it has saved its draft.
         assert_eq!(kept_messages(&host, source.id), ["Then update the docs"]);
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -2184,6 +2190,7 @@ mod tests {
         }
 
         // No window has shown it when it crashes again with others queued.
+        drop(handle);
         let handle = host.lock().unwrap().chats[&source.id].handle();
         let later = ["Then update the changelog"];
         queue_messages(&handle, root, &later);
@@ -2203,6 +2210,8 @@ mod tests {
                 .count(),
             1
         );
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -3736,6 +3745,9 @@ mod tests {
             || reopened_after_stop.permission_mode().as_deref() == Some("readOnly"),
             "resumed stopped Codex chat did not keep settings changed while running",
         );
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
+        drop(reopened);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
