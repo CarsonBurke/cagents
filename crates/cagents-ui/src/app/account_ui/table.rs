@@ -1003,7 +1003,7 @@ fn heading<'a>(
         .align_y(Alignment::Center);
     let mut controls: Vec<Element<'a, Message>> = Vec::new();
     // Folded, there is no history in view for the control to show or hide.
-    if !missing && !collapsed {
+    if !missing && !collapsed && state.forecasts.providers.contains_key(&provider) {
         let shown = app.shows_usage_history(provider);
         let empty = !app.has_usage_history(provider);
         controls.push(

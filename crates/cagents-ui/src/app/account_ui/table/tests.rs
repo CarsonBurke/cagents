@@ -3250,6 +3250,15 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     app.settings
         .set_usage_history_shown(Provider::Claude, Some(true));
     assert!(!app.shows_usage_history(Provider::Claude));
+    let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+    let enabled = accessible(
+        group(&app, Provider::Claude, &layout, None),
+        iced::Size::new(room(1_400.0), 2_000.0),
+    )
+    .into_iter()
+    .find(|(name, _, _)| *name == toggle)
+    .map(|(_, _, enabled)| enabled);
+    assert_eq!(enabled, Some(false));
     let forecasts = Arc::get_mut(&mut app.account_ui.forecasts).unwrap();
     for forecast in forecasts.providers.values_mut() {
         forecast.charts_further_back = true;
