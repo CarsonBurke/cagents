@@ -2437,6 +2437,13 @@ impl Operation for crate::device_service::project_trust::v1::Request {
     type Reply = crate::device_service::project_trust::v1::Reply;
 }
 
+/// Reads and changes automatic finished-worktree deletion on the daemon's
+/// computer: see [`crate::device_service::worktree_cleanup`].
+impl Operation for crate::device_service::worktree_cleanup::Request {
+    const CAPABILITY: Capability = Capability::WorktreeCleanup;
+    type Reply = crate::device_service::worktree_cleanup::Reply;
+}
+
 /// How long a [`PhoneWatching`] report that the phone is watching holds
 /// without being renewed. The bridge renews it while the phone keeps talking,
 /// which the app does at least every 10 seconds while it shows the computer,
@@ -7916,6 +7923,66 @@ mod tests {
                     ),
                 ]
                 .into(),
+            }),
+            Reply::Unusable,
+        ];
+        let recording = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests.iter().map(|request| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, request).unwrap())
+            }).collect::<Vec<_>>(),
+            "responses": replies.iter().map(|reply| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, reply).unwrap())
+            }).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&recording).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recording, recorded);
+    }
+
+    #[test]
+    fn worktree_cleanup_frames_match_the_recording() {
+        use crate::device_service::worktree_cleanup::{Policy, Reply, Request};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/worktree.cleanup.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 332;
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests = [
+            Request::Read,
+            Request::SetEnabled(true),
+            Request::SetAfterHours(12),
+            Request::Apply {
+                enabled: false,
+                after_hours: 72,
+            },
+        ];
+        let replies = [
+            Reply::Policy(Policy {
+                supported: true,
+                enabled: true,
+                after_hours: 24,
+            }),
+            Reply::Policy(Policy {
+                supported: false,
+                enabled: false,
+                after_hours: 24,
             }),
             Reply::Unusable,
         ];
