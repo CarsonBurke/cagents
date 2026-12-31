@@ -318,8 +318,16 @@ impl Cagents {
         // ended the hold as far as the reader knows.
         if self.chrome_ui.workspace_preview_since != Some(since)
             || self.workspace_cycle_modifiers.is_empty()
-            || !self.show_workspace_switcher()
         {
+            return Task::none();
+        }
+        self.show_workspace_switcher_at_selection()
+    }
+
+    /// Brings the panel up, its list scrolled to the selection, when nothing
+    /// else is about to scroll it there.
+    fn show_workspace_switcher_at_selection(&mut self) -> Task<Message> {
+        if !self.show_workspace_switcher() {
             return Task::none();
         }
         self.reveal_workspace_selection()
@@ -406,10 +414,7 @@ impl Cagents {
         }
         match key {
             // Held to step backwards, so the reader is choosing.
-            keyboard::Key::Named(Named::Shift) => {
-                self.show_workspace_switcher();
-                self.reveal_workspace_selection()
-            }
+            keyboard::Key::Named(Named::Shift) => self.show_workspace_switcher_at_selection(),
             keyboard::Key::Named(Named::Escape) => {
                 self.cancel_workspace_preview();
                 Task::none()
@@ -801,8 +806,7 @@ impl Cagents {
     /// is opened if the row cannot be selected, and the list shows instead.
     pub(super) fn open_workspace_row(&mut self, index: usize) -> Task<Message> {
         if !self.select_workspace_row(index) {
-            self.show_workspace_switcher();
-            return self.reveal_workspace_selection();
+            return self.show_workspace_switcher_at_selection();
         }
         self.commit_workspace_preview()
     }
