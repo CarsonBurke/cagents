@@ -821,12 +821,10 @@ fn an_antigravity_chat_paused_after_a_refused_message_keeps_its_end() {
         saved_antigravity::write(&agent, [(800, kind, payload)]);
         drop(agent);
         let mut end = newest(&mut saved.agent(1));
-        let last = Arc::make_mut(end.items.last_mut().unwrap());
+        let last = end.items.last().unwrap();
         assert!(last.id.starts_with("acp:"));
-        assert_eq!(chat::recognize_internal_prompt(last), notice);
-        if notice {
-            *end.text_copy_sources.conversation.last_mut().unwrap() = None;
-        }
+        let noticed = matches!(last.content, chat::ItemContent::Delivery { .. });
+        assert_eq!(noticed, notice);
         counted_otherwise(&mut end);
         let end = with_a_notice(end);
         let chat = saved.ended(end.clone(), None);
