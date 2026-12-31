@@ -148,6 +148,8 @@ pub enum Capability {
     /// Keeps triggers of any kinds together on one bot, over `AutomationJson`.
     /// No request of its own.
     BotTriggers,
+    /// Reads `When::NewCandidates` over `AutomationJson`. No request of its own.
+    NewCandidates,
     AutomationDiscardFound,
     DevicePrompts,
     PromptDevices,
@@ -266,6 +268,7 @@ impl Capability {
         Self::ChatResumesAfterStop,
         Self::BotAutomations,
         Self::BotTriggers,
+        Self::NewCandidates,
         Self::AutomationDiscardFound,
         Self::DevicePrompts,
         Self::PromptDevices,
@@ -388,6 +391,7 @@ impl Capability {
             Self::ChatResumesAfterStop => "chat.resumes_after_stop.v1",
             Self::BotAutomations => "automation.bots.v1",
             Self::BotTriggers => "automation.triggers.v1",
+            Self::NewCandidates => "automation.new_candidates.v1",
             Self::AutomationDiscardFound => "automation.discard_found.v1",
             Self::DevicePrompts => "device.prompts.v3",
             Self::PromptDevices => "automation.prompt_devices.v1",

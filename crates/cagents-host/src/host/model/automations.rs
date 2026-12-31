@@ -8,7 +8,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use super::{
-    Registry, automation_audit, automation_merges, automation_notifications,
+    Registry, automation_audit, automation_candidates, automation_merges, automation_notifications,
     records::{agent_over_stored, over_stored, read_list, readable, run_over_stored},
     steward_queue,
 };
@@ -229,6 +229,7 @@ fn stop_with_project(
     write_revision(tx, automation, &target_identity)?;
     write_automation(tx, automation)?;
     automation_merges::disarm(tx, automation.id)?;
+    automation_candidates::disarm(tx, automation.id)?;
     automation_audit::record(tx, automation, LifecycleCause::ProjectClosed, None)?;
     if was_enabled {
         automation_notifications::queue(tx, automation, LifecycleCause::ProjectClosed, None)?;
@@ -290,6 +291,7 @@ pub(super) fn end_after_damage(
         write_automation(tx, &automation)?;
         if paused {
             automation_merges::disarm(tx, automation.id)?;
+            automation_candidates::disarm(tx, automation.id)?;
             automation_audit::record(tx, &automation, LifecycleCause::Disabled, None)?;
         }
     }
@@ -343,15 +345,25 @@ pub(super) fn firing_answers_prompts(db: &Connection, firing: Uuid) -> Result<bo
 pub(crate) struct Started {
     pub(crate) trigger: Trigger,
     pub(crate) by: Option<TriggerId>,
+    /// The new candidates it is told of, where those start it.
+    pub(crate) candidates: Option<automation_candidates::Given>,
 }
 
 impl From<Trigger> for Started {
     fn from(trigger: Trigger) -> Self {
-        Self { trigger, by: None }
+        Self::by(trigger, None)
     }
 }
 
 impl Started {
+    pub(crate) fn by(trigger: Trigger, by: Option<TriggerId>) -> Self {
+        Self {
+            trigger,
+            by,
+            candidates: None,
+        }
+    }
+
     /// The trigger of `definition` that it is: the one its claimant names, or
     /// the schedule that has its time, or the first of its kind.
     fn starter(&self, definition: &Definition) -> Option<TriggerId> {
@@ -2869,6 +2881,17 @@ impl Registry {
         Ok(rows)
     }
 
+    /// When the last of its runs that did start began, of those its history has.
+    pub(crate) fn last_automation_start(&self, id: Uuid) -> Result<Option<u64>, String> {
+        self.db
+            .prepare_cached(
+                "SELECT MAX(json_extract(record, '$.started_ms')) FROM automation_firings
+                 WHERE automation = ?1",
+            )
+            .and_then(|mut query| query.query_row([id.to_string()], |row| row.get(0)))
+            .map_err(|error| error.to_string())
+    }
+
     /// Moves an automation answering prompts in every project, whose own
     /// project closed, to run in `definition`'s open project instead. It
     /// keeps being on or off: the person agreed to it answering everywhere,
@@ -3102,6 +3125,7 @@ impl Registry {
         write_revision(&tx, &automation, saved_target)?;
         write_automation(&tx, &automation)?;
         automation_merges::edited(&tx, &automation, &previous)?;
+        automation_candidates::edited(&tx, &automation, &previous)?;
         automation_audit::record(&tx, &automation, LifecycleCause::Edited, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
@@ -3275,6 +3299,7 @@ impl Registry {
         automation.updated_ms = now_ms;
         write_revision(&tx, &automation, &target_identity)?;
         write_automation(&tx, &automation)?;
+        automation_candidates::disarm(&tx, automation.id)?;
         automation_audit::record(&tx, &automation, LifecycleCause::Removed, None)?;
         tx.execute(
             "UPDATE automations SET deleted_ms=?2 WHERE id=?1",
@@ -3574,8 +3599,10 @@ pub(super) fn set_enabled_in(
     write_automation(tx, &automation)?;
     if automation.enabled {
         automation_merges::arm_new(tx, automation.id, now_ms)?;
+        automation_candidates::arm(tx, &automation, now_ms)?;
     } else {
         automation_merges::disarm(tx, automation.id)?;
+        automation_candidates::disarm(tx, automation.id)?;
     }
     automation_audit::record(
         tx,
@@ -3990,6 +4017,7 @@ fn decode<T: DeserializeOwned>(value: &str) -> Result<T, String> {
         .map_err(|error| format!("Stored automation record is invalid: {error}"))
 }
 
+#[derive(Debug)]
 pub(crate) struct Claimed {
     pub firing: Firing,
     pub definition: Definition,
@@ -4083,7 +4111,11 @@ impl Registry {
         let mut automation = read_automation(&tx, id)?;
         let started = started.into();
         let trigger_id = started.starter(&automation.definition);
-        let trigger = started.trigger;
+        let Started {
+            trigger,
+            candidates,
+            ..
+        } = started;
         let occurrence = occurrence_key(expected_execution_revision, &trigger);
         let merge = match &trigger {
             Trigger::PullRequestMerged { request, .. } => Some(*request),
@@ -4171,6 +4203,13 @@ impl Registry {
                 }
             }
         }
+        if candidates.is_some()
+            && !trigger_id
+                .and_then(|id| automation.definition.trigger(id))
+                .is_some_and(When::is_new_candidates)
+        {
+            return Err("The bot no longer runs for new candidates".into());
+        }
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before starting more work".into());
         }
@@ -4215,7 +4254,9 @@ impl Registry {
         };
         // As with prompts and merges, the caller waits for an earlier run to
         // finish rather than skipping a merge or an item of the steward queue.
-        if merge.is_some() && automation.active_firing.is_some() || attempt.is_some() && !has_room {
+        if (merge.is_some() || candidates.is_some()) && automation.active_firing.is_some()
+            || attempt.is_some() && !has_room
+        {
             return Err("An earlier run is still active".into());
         }
         if attempt.is_some() && !project_open {
@@ -4291,6 +4332,9 @@ impl Registry {
         }
         if let Some(attempt) = attempt {
             steward_queue::claim(&tx, attempt, &firing)?;
+        }
+        if let (Some(candidates), Some(trigger)) = (&candidates, trigger_id) {
+            automation_candidates::give(&tx, id, trigger, candidates, firing.id)?;
         }
         if !project_open && definition.precheck.is_some() {
             // Project refusal is terminal before any Worker could launch.

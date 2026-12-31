@@ -10,26 +10,47 @@ use crate::{
     terminal_ipc::{STEWARD_QUEUE, capabilities::Capability, encoding_for},
 };
 
-/// What a client of `protocol` and `supports_bots` can read of `response`: a
+/// Which of the triggers a client knows, by its protocol and what it says it
+/// can do.
+#[derive(Clone, Copy)]
+struct Knows {
+    protocol: u16,
+    bots: bool,
+    new_candidates: bool,
+}
+
+impl Knows {
+    fn of(protocol: u16, negotiated: Capabilities) -> Self {
+        Self {
+            protocol,
+            bots: negotiated.contains(Capability::BotAutomations),
+            new_candidates: negotiated.contains(Capability::NewCandidates),
+        }
+    }
+
+    fn trigger(self, when: &When) -> bool {
+        match when {
+            When::External { .. } | When::ShellCommand { .. } => self.bots,
+            When::StewardQueue { .. } => self.protocol >= STEWARD_QUEUE,
+            When::NewCandidates { .. } => self.new_candidates,
+            _ => true,
+        }
+    }
+}
+
+/// What a client that `knows` some triggers can read of `response`: a
 /// list without what it doesn't know starts an automation, and nothing about
 /// such an automation alone.
-fn as_known_to(
-    protocol: u16,
-    supports_bots: bool,
-    mut response: Response,
-) -> Result<Response, ProtocolError> {
+fn as_known_to(knows: Knows, mut response: Response) -> Result<Response, ProtocolError> {
     let unknown_definition = |definition: &crate::automations::Definition| {
-        definition
-            .all_triggers()
-            .any(|when| !known_to(protocol, supports_bots, when))
-            || (!supports_bots && !definition.bot.extra_triggers.is_empty())
+        definition.all_triggers().any(|when| !knows.trigger(when))
+            || (!knows.bots && !definition.bot.extra_triggers.is_empty())
     };
     let alone = match &mut response {
         Response::Listed(automations) => {
             for automation in automations {
-                automation
-                    .event
-                    .take_if(|when| !known_to(protocol, supports_bots, when));
+                automation.event.take_if(|when| !knows.trigger(when));
+                automation.other_triggers.retain(|when| knows.trigger(when));
             }
             false
         }
@@ -44,14 +65,6 @@ fn as_known_to(
         return Err(needs_newer_peer());
     }
     Ok(response)
-}
-
-fn known_to(protocol: u16, supports_bots: bool, when: &When) -> bool {
-    match when {
-        When::External { .. } | When::ShellCommand { .. } => supports_bots,
-        When::StewardQueue { .. } => protocol >= STEWARD_QUEUE,
-        _ => true,
-    }
 }
 
 /// Replies as the client's protocol names what started a run.
@@ -223,15 +236,14 @@ pub(super) fn json(
             false,
         )
     })?;
-    let supports_bots = negotiated.contains(Capability::BotAutomations);
+    let knows = Knows::of(frame.version, negotiated);
+    let supports_bots = knows.bots;
     let is_mutation = matches!(
         operation,
         crate::automations::Request::Edit { .. } | crate::automations::Request::SetEnabled { .. }
     );
     refuse_unknown_automation(host, &operation, |definition| {
-        definition
-            .all_triggers()
-            .all(|when| known_to(frame.version, supports_bots, when))
+        definition.all_triggers().all(|when| knows.trigger(when))
             && (supports_bots
                 || (definition.bot.extra_triggers.is_empty()
                     && (!is_mutation || !definition.is_project_agnostic())))
@@ -241,7 +253,7 @@ pub(super) fn json(
         crate::host::automations::service::keep_bot_options_for_older_peers(host, &mut operation);
     }
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
-    let response = as_known_to(frame.version, supports_bots, response)?;
+    let response = as_known_to(knows, response)?;
     automation_reply::<AutomationJson>(
         frame,
         proof,
@@ -264,8 +276,8 @@ pub(super) fn run_detail(
         AutomationRunLookup::Run(run) => crate::automations::Request::ShowRun { run },
     };
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
-    let supports_bots = negotiated.contains(Capability::BotAutomations);
-    let Response::Detail(detail) = as_known_to(frame.version, supports_bots, response)? else {
+    let knows = Knows::of(frame.version, negotiated);
+    let Response::Detail(detail) = as_known_to(knows, response)? else {
         return Err(ProtocolError::new(
             ProtocolErrorCode::Internal,
             "automation run detail request returned an unexpected reply",
@@ -329,6 +341,28 @@ mod tests {
     use super::*;
     use crate::automations::{PromptScope, Summary, Visibility};
 
+    fn knows(protocol: u16, bots: bool) -> Knows {
+        Knows {
+            protocol,
+            bots,
+            new_candidates: false,
+        }
+    }
+
+    #[test]
+    fn only_a_client_that_says_so_is_told_of_a_trigger_for_new_candidates() {
+        let when = When::NewCandidates {
+            scope: PromptScope::Everywhere,
+            schedule: None,
+        };
+        assert!(!knows(u16::MAX, true).trigger(&when));
+        let newer = Knows {
+            new_candidates: true,
+            ..knows(STEWARD_QUEUE, true)
+        };
+        assert!(newer.trigger(&when));
+    }
+
     #[test]
     fn a_list_leaves_out_an_event_its_reader_does_not_know() {
         let summary = |event| Summary {
@@ -381,8 +415,21 @@ mod tests {
             summary(external.clone()),
             summary(shell.clone()),
         ]);
-        let events = |protocol, supports_bots| {
-            let Ok(Response::Listed(listed)) = as_known_to(protocol, supports_bots, listed.clone())
+        let mut several = summary(external.clone());
+        several.other_triggers = vec![
+            merged.clone(),
+            When::NewCandidates {
+                scope: PromptScope::Everywhere,
+                schedule: None,
+            },
+        ];
+        let known = as_known_to(knows(STEWARD_QUEUE, true), Response::Listed(vec![several]));
+        let Ok(Response::Listed(known)) = known else {
+            panic!("a list is always answered");
+        };
+        assert_eq!(known[0].other_triggers, [merged.clone()]);
+        let events = |protocol, bots| {
+            let Ok(Response::Listed(listed)) = as_known_to(knows(protocol, bots), listed.clone())
             else {
                 panic!("a list is always answered");
             };
@@ -511,15 +558,18 @@ mod tests {
                 .unwrap();
             assert!(
                 as_known_to(
-                    STEWARD_QUEUE,
-                    false,
+                    knows(STEWARD_QUEUE, false),
                     Response::Automation(Box::new(saved.clone()))
                 )
                 .is_err(),
                 "pre-BotAutomations peer must be refused extra_triggers in Automation reply"
             );
             assert!(
-                as_known_to(STEWARD_QUEUE, true, Response::Automation(Box::new(saved))).is_ok()
+                as_known_to(
+                    knows(STEWARD_QUEUE, true),
+                    Response::Automation(Box::new(saved))
+                )
+                .is_ok()
             );
         }
 
@@ -571,7 +621,7 @@ mod tests {
             assert!(
                 refuse_unknown_automation(&host, &op, |def| {
                     def.all_triggers()
-                        .all(|when| known_to(STEWARD_QUEUE, false, when))
+                        .all(|when| knows(STEWARD_QUEUE, false).trigger(when))
                         && def.bot.extra_triggers.is_empty()
                 })
                 .is_err()

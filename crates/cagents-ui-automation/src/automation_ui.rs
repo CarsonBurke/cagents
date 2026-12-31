@@ -68,7 +68,7 @@ pub use formatting::{
 use rows::{Derived, Tracked};
 pub use run_work::{NamedIssue, RunWork, WorkItem};
 pub use shown::{Returning, Shown};
-pub use trigger_drafts::TriggerEdit;
+pub use trigger_drafts::{DaemonStarts, TriggerEdit};
 use trigger_drafts::{TriggerDraft, Typed, add_trigger_id, add_trigger_menu_id};
 pub use triggers::Glance;
 use triggers::{KINDS, TriggerRow, removed_row, trigger_rows, triggers_card};
@@ -98,13 +98,17 @@ const PAUSE_CAUSE_EVENTS: usize = 20;
 const COMPACT_HEADER_WIDTH: f32 = 440.0;
 /// The most of a pane's height that why a form wasn't saved takes from it.
 const REFUSAL_SHARE: f32 = 0.4;
-const SCHEDULES: [&str; 5] = [
+/// How often a trigger comes. Only one for new candidates comes without a
+/// schedule, which is the last.
+const SCHEDULES: [&str; 6] = [
     "Every hour",
     "Every day",
     "Every weekday",
     "Every week",
     "Custom (cron)",
+    "As they appear",
 ];
+const AS_THEY_APPEAR: usize = 5;
 /// The editor's index of a run started by a schedule.
 const SCHEDULE: usize = 0;
 /// The editor's index of a run started by a permission prompt.
@@ -115,9 +119,10 @@ const PULL_REQUEST_MERGED: usize = 2;
 const EXTERNAL_TRIGGER: usize = 3;
 /// The editor's index of an arbitrary shell command trigger.
 const SHELL_COMMAND_TRIGGER: usize = 4;
-/// The editor's index of a run started by an item of the steward queue: the
-/// last one, which only a daemon that has the queue is offered.
+/// The editor's index of a run started by an item of the steward queue.
 const STEWARD_QUEUE: usize = 5;
+/// The editor's index of a run started by new candidates.
+const NEW_CANDIDATES: usize = 6;
 /// Why a trigger that starts a bot already can't be given to it again.
 const REPEATS_TRIGGER: &str = "It already has this trigger. Change or remove one of them";
 /// The reuse times the editor offers, in minutes. A saved time not among them
@@ -1401,9 +1406,11 @@ impl Draft {
     }
 
     /// Whether its runs may follow a saved command, as the daemon has it: one
-    /// that a schedule or a merge starts, whatever else does.
+    /// that a schedule, a merge or new candidates start, whatever else does.
     fn takes_command(&self) -> bool {
-        (self.starts_on(SCHEDULE) || self.starts_on(PULL_REQUEST_MERGED))
+        [SCHEDULE, PULL_REQUEST_MERGED, NEW_CANDIDATES]
+            .into_iter()
+            .any(|kind| self.starts_on(kind))
             && !self.answers_prompts()
             && !self.stewards()
     }
@@ -1859,8 +1866,8 @@ pub struct State {
     /// Pending automation proposals waiting for user approval, which the
     /// sidebar lists and the shared approval modal reviews.
     proposals: Vec<crate::automations::ProposalSummary>,
-    /// Whether the daemon has a steward queue to start automations.
-    steward_queue: bool,
+    /// What the daemon can start automations by, besides what every one can.
+    daemon_starts: DaemonStarts,
     list_status: ListStatus,
     /// Whether the list was read before, however its last read went.
     list_known: bool,
@@ -2308,9 +2315,9 @@ impl State {
         self.read_failures = 0;
     }
 
-    /// Offers the steward queue among what starts an automation, or not.
-    pub fn offer_steward_queue(&mut self, offered: bool) {
-        self.steward_queue = offered;
+    /// Offers only what the daemon can start automations by.
+    pub fn offer_starts(&mut self, starts: DaemonStarts) {
+        self.daemon_starts = starts;
     }
 
     /// The pane is opened again on what it last showed, which is read again
@@ -5973,7 +5980,7 @@ impl State {
                     &self.models,
                     &self.commands,
                     &self.turned_off,
-                    self.steward_queue,
+                    self.daemon_starts,
                     self.trigger_menu,
                     calendar,
                 )),
@@ -6140,6 +6147,8 @@ fn removal_question(confirmation: &Confirmation, busy: bool) -> Element<'_, Acti
         "It stops answering permission prompts."
     } else if matches!(when, When::PullRequestMerged { .. }) {
         "It stops running when pull requests merge."
+    } else if when.is_new_candidates() {
+        "It stops running for new candidates."
     } else if when.stewards() {
         "It stops working through the steward queue, whose items stay."
     } else if when.schedule().is_some() {

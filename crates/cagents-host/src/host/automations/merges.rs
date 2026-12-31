@@ -13,7 +13,8 @@
 //! other: they show in its history and stop when it is turned off.
 //!
 //! The same thread works through the steward queue, whose items the board
-//! describes as well; see [`super::steward`].
+//! describes as well; see [`super::steward`]. So are the candidates that a
+//! bot can start for once they are new; see [`super::new_candidates`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -53,6 +54,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Watching, String> {
         wake: Wake::default(),
         failures: Mutex::default(),
         steward_failures: Mutex::default(),
+        candidate_looks: Mutex::default(),
     }));
     let owner = handle.clone();
     let thread = std::thread::Builder::new()
@@ -121,6 +123,7 @@ struct Inner {
     /// failure repeated at every look is reported once.
     failures: Mutex<BTreeMap<(Uuid, String), String>>,
     steward_failures: Mutex<super::steward::Failures>,
+    candidate_looks: Mutex<super::new_candidates::Looks>,
 }
 
 #[derive(Clone)]
@@ -169,12 +172,24 @@ impl Handle {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()),
         );
+        let candidates = super::new_candidates::tick(
+            host,
+            &mut self
+                .0
+                .candidate_looks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
         drop(control_guard);
         // Watching when in doubt costs one look.
         let watching = merges.as_ref().map_or(true, |(watching, _)| *watching)
-            || stewarding.as_ref().map_or(true, |(watching, _)| *watching);
+            || stewarding.as_ref().map_or(true, |(watching, _)| *watching)
+            || candidates.as_ref().map_or(true, |(watching, _)| *watching);
         self.0.watching.store(watching, Ordering::Release);
-        let next = [merges?.1, stewarding?.1].into_iter().flatten().min();
+        let next = [merges?.1, stewarding?.1, candidates?.1]
+            .into_iter()
+            .flatten()
+            .min();
         Ok(next)
     }
 

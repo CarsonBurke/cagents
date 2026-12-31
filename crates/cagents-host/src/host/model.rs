@@ -29,6 +29,7 @@ mod agent_run_retention;
 mod archived_history;
 mod automation_attention;
 mod automation_audit;
+pub(super) mod automation_candidates;
 mod automation_changes;
 pub(super) mod automation_merges;
 pub(super) use archived_history::ArchivedHistory;

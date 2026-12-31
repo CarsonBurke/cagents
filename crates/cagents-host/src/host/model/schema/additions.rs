@@ -64,6 +64,14 @@ const ADDITIONS: &[&str] = &[
          conversation BLOB PRIMARY KEY CHECK(length(conversation) = 32),
          settings TEXT NOT NULL
      ) STRICT, WITHOUT ROWID",
+    // What a bot's trigger for new candidates knows of them, and which run was
+    // given each. Without a row, it begins from when its bot last changed.
+    "CREATE TABLE IF NOT EXISTS automation_candidate_watches(
+         automation TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+         starter INTEGER NOT NULL,
+         record TEXT NOT NULL,
+         PRIMARY KEY(automation, starter)
+     ) STRICT, WITHOUT ROWID",
 ];
 
 fn statements() -> impl Iterator<Item = &'static str> {

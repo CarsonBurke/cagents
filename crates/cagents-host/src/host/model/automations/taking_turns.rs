@@ -16,12 +16,13 @@ use crate::{
 
 /// The triggers that no release from before schema 73 knows. One saved
 /// automation such a release can't read stops it listing or starting any.
-const TRIGGERS: [&str; 2] = ["external", "shell_command"];
+const TRIGGERS: [&str; 3] = ["external", "shell_command", "new_candidates"];
 
 /// Which of `automations`, as `a`, one of [`TRIGGERS`] starts.
 pub(in crate::host::model) const TRIGGERED: &str =
     "(json_type(a.record, '$.definition.external') = 'object'
-      OR json_type(a.record, '$.definition.shell_command') = 'object')";
+      OR json_type(a.record, '$.definition.shell_command') = 'object'
+      OR json_type(a.record, '$.definition.new_candidates') = 'object')";
 
 /// Hides what one of [`TRIGGERS`] starts from an older daemon: an automation
 /// becomes a removed one, its history kept, on a schedule it never runs on, and

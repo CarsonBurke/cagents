@@ -4,6 +4,7 @@
 mod builtins;
 mod changes;
 pub(super) mod merges;
+pub(super) mod new_candidates;
 mod notification_event;
 mod notifications;
 pub(super) mod precheck;

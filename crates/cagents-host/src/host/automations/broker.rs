@@ -27,13 +27,17 @@ use crate::{
     automations::{
         AWAITING_RETRY, Automation, Firing, FiringState, SessionMode, SkipReason, StartProblem,
         Trigger, TriggerId, When,
+        new_candidates::{self, NewCandidate},
     },
     host::{
         agent_execution::{self, continuation::Routed},
         chat::Availability,
         model::{
             AccountRoute, AutomationsChanged, Claimed, Registry, SlotRetry, Started,
-            UnlaunchedPrecheck, automation_merges::Listener, steward_queue::Steward,
+            UnlaunchedPrecheck,
+            automation_candidates::{Given, Watcher},
+            automation_merges::Listener,
+            steward_queue::Steward,
         },
         state::{HostLock, SharedHost},
         torture_fault,
@@ -1055,6 +1059,7 @@ impl Handle {
                     [When::StewardQueue { .. }] => {
                         "This automation runs when something is in the steward queue, not by hand"
                     }
+                    [When::NewCandidates { .. }] => "This bot runs for new candidates, not by hand",
                     _ => "This automation runs when one of its triggers starts it, not by hand",
                 }
                 .into(),
@@ -1065,10 +1070,7 @@ impl Handle {
         self.retire_expired_reuse(&host, Some(id));
         let by =
             own_trigger.or_else(|| external_trigger(&automation.definition, external.as_ref()));
-        let started = Started {
-            trigger: Trigger::Manual { request },
-            by,
-        };
+        let started = Started::by(Trigger::Manual { request }, by);
         let routed = self.route(&host, id, &started.trigger, None, None, false);
         let (trigger_input, trigger_source) = format_external_trigger(external.as_ref());
         // One that names no source still wasn't started by hand.
@@ -1119,7 +1121,7 @@ impl Handle {
             request: Uuid::new_v4(),
             prompts,
         };
-        let started = Started { trigger, by };
+        let started = Started::by(trigger, by);
         let firing = self.fire_on_event(id, execution_revision, started, input, None, device)?;
         self.0
             .registry
@@ -1136,10 +1138,7 @@ impl Handle {
         listener: &Listener,
         merge: &crate::automations::merges::Merge,
     ) -> Result<(), String> {
-        let started = Started {
-            trigger: merge.trigger(Uuid::new_v4()),
-            by: Some(listener.trigger),
-        };
+        let started = Started::by(merge.trigger(Uuid::new_v4()), Some(listener.trigger));
         let revision = listener.execution_revision;
         self.fire_on_event(listener.id, revision, started, &merge.input(), None, None)
             .map(drop)
@@ -1161,14 +1160,54 @@ impl Handle {
             mode: work.mode,
         };
         let input = serde_json::to_string(work).map_err(|error| error.to_string())?;
-        let started = Started {
-            trigger,
-            by: Some(steward.trigger),
-        };
+        let started = Started::by(trigger, Some(steward.trigger));
         let revision = steward.execution_revision;
         let project = Some(work.project.as_path());
         self.fire_on_event(steward.id, revision, started, &input, project, None)
             .map(drop)
+    }
+
+    /// Starts a run of the bot of `watcher`, told of `candidates`, which `given`
+    /// names for what the trigger remembers. The caller, the thread above, holds
+    /// shared control admission.
+    pub(super) fn fire_on_candidates(
+        &self,
+        watcher: &Watcher,
+        candidates: &[NewCandidate],
+        given: Given,
+    ) -> Result<(), String> {
+        let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
+        if agent_execution::mailbox::defers_for_update(&host) {
+            return Err(agent_execution::NEW_WORK_HELD.into());
+        }
+        self.retire_expired_reuse(&host, Some(watcher.id));
+        let trigger = Trigger::Manual {
+            request: Uuid::new_v4(),
+        };
+        let routed = self.route(&host, watcher.id, &trigger, None, None, false);
+        let started = Started {
+            candidates: Some(given),
+            ..Started::by(trigger, Some(watcher.trigger))
+        };
+        let (claim, launching) = self.claim_manual_with(
+            watcher.id,
+            watcher.execution_revision,
+            started,
+            None,
+            true,
+            None,
+            None,
+            Some(&new_candidates::input(candidates)),
+            Some(&new_candidates::source(candidates.len())),
+            true,
+            &routed.route,
+            service::now()?,
+        )?;
+        routed.accepted(claim.accepted.as_ref());
+        let result = self.launch(&host, claim);
+        drop(launching);
+        self.wake();
+        result
     }
 
     /// Starts a run and returns its firing. `project` is where it works, if
@@ -1458,6 +1497,23 @@ impl Handle {
         })
     }
 
+    /// When the last run of `bot` started, as its commands are told.
+    fn last_run(&self, bot: Uuid) -> Option<String> {
+        let started_ms = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_automation_start(bot)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%bot, %error, "cannot tell when a bot last ran");
+                None
+            })?;
+        jiff::Timestamp::from_second(i64::try_from(started_ms / 1000).ok()?)
+            .ok()
+            .map(|time| time.to_string())
+    }
+
     /// Polls enabled bots with `When::ShellCommand` triggers on their configured
     /// intervals. Each due command runs in a bounded background thread with a
     /// strict timeout; exit 0 wakes the bot with stdout as its trigger payload.
@@ -1633,6 +1689,7 @@ impl Handle {
                 key,
                 cancel: Arc::clone(&cancel),
             };
+            let last_run = self.last_run(bot_id);
             let handle = self.clone();
             let host = Arc::clone(host);
             let spawned = std::thread::Builder::new()
@@ -1644,6 +1701,7 @@ impl Handle {
                             &directory,
                             &target_identity,
                             &command,
+                            last_run.as_deref(),
                             timeout,
                             is_stopped,
                         );
@@ -2378,6 +2436,7 @@ impl Handle {
                 directory: claim.definition.agent.target.directory,
                 target_identity: identity.raw().clone(),
                 precheck,
+                last_run: self.last_run(claim.firing.automation),
             };
             match Worker::launch(&self.0.root, &request) {
                 Ok(worker) => {
@@ -4063,6 +4122,7 @@ fn run_shell_trigger(
     directory: &Path,
     expected_identity: &super::target::Identity,
     command: &str,
+    last_run: Option<&str>,
     timeout: Duration,
     stopped: impl Fn() -> bool,
 ) -> Result<TriggerOutput, TriggerFailure> {
@@ -4106,7 +4166,9 @@ fn run_shell_trigger(
     cmd.arg("-c")
         .arg(command)
         .env_remove(crate::agent_execution::AUTHORITY_ENV)
+        .env_remove(crate::automations::LAST_RUN_ENV)
         .env_remove("PWD")
+        .envs(last_run.map(|time| (crate::automations::LAST_RUN_ENV, time)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

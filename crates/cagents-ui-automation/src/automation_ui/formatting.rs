@@ -56,6 +56,7 @@ pub(super) enum Meanwhile {
     /// An item of the steward queue goes to a run of its own.
     GoesOn,
     MergeWaits,
+    CandidatesWait,
     RequestWaits,
     Skipped,
 }
@@ -66,6 +67,7 @@ impl Meanwhile {
         match kind {
             STEWARD_QUEUE => Self::GoesOn,
             PULL_REQUEST_MERGED => Self::MergeWaits,
+            NEW_CANDIDATES => Self::CandidatesWait,
             PERMISSION_PROMPT => Self::RequestWaits,
             _ => Self::Skipped,
         }
@@ -81,6 +83,7 @@ impl Meanwhile {
         match first {
             Self::GoesOn => "while other items go on",
             Self::MergeWaits => "and later merges wait until then",
+            Self::CandidatesWait => "and new candidates wait until then",
             Self::RequestWaits => "and later requests wait until then",
             Self::Skipped => "and later runs are skipped until then",
         }
@@ -520,18 +523,35 @@ pub fn schedule_description(
     }
 }
 
+fn described(schedule: &Schedule, calendar: &Calendar) -> String {
+    let zone = jiff::tz::db().get(&schedule.timezone).ok();
+    schedule_description(schedule, zone.as_ref(), calendar)
+}
+
+/// `schedule` as a person reads it, on one line with nothing hidden in it.
+pub(super) fn shown_schedule(schedule: &Schedule, calendar: &Calendar) -> String {
+    crate::hidden_text::shown_line(&described(schedule, calendar)).into_owned()
+}
+
 /// What starts an automation's runs, as a person reads it: its schedule, or the
 /// event.
 pub fn when_description(when: &When, calendar: &Calendar) -> String {
     match when {
-        When::Schedule(schedule) => schedule_description(
-            schedule,
-            jiff::tz::db().get(&schedule.timezone).ok().as_ref(),
-            calendar,
-        ),
+        When::Schedule(schedule) => described(schedule, calendar),
         When::PermissionPrompt { .. }
         | When::PullRequestMerged { .. }
-        | When::StewardQueue { .. } => when.event_summary().unwrap_or_default().to_owned(),
+        | When::StewardQueue { .. }
+        | When::NewCandidates { schedule: None, .. } => {
+            when.event_summary().unwrap_or_default().to_owned()
+        }
+        When::NewCandidates {
+            schedule: Some(schedule),
+            ..
+        } => format!(
+            "{} · {}",
+            when.event_summary().unwrap_or_default(),
+            described(schedule, calendar)
+        ),
         When::External { .. } | When::ShellCommand { .. } => when.trigger_summary(),
     }
 }

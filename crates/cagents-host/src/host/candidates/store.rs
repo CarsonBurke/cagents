@@ -409,9 +409,17 @@ impl Store {
     }
 
     pub(super) fn active(&self) -> Result<Vec<Candidate>> {
+        self.those(ACTIVE)
+    }
+
+    pub(super) fn all(&self) -> Result<Vec<Candidate>> {
+        self.those("TRUE")
+    }
+
+    fn those(&self, which: &str) -> Result<Vec<Candidate>> {
         let mut statement = self
             .0
-            .prepare_cached(&format!("SELECT id, record FROM candidates WHERE {ACTIVE}"))
+            .prepare_cached(&format!("SELECT id, record FROM candidates WHERE {which}"))
             .map_err(database)?;
         let raw = statement
             .query_map([], |row| {

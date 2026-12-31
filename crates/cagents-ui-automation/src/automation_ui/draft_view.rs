@@ -123,7 +123,7 @@ impl Draft {
         models: &'a Models,
         commands: &'a [commands::Summary],
         turned_off: &BTreeSet<Provider>,
-        steward_queue: bool,
+        starts: DaemonStarts,
         adds_trigger: bool,
         calendar: &Calendar,
     ) -> Element<'a, Action> {
@@ -141,7 +141,7 @@ impl Draft {
                 self.allows()
                     .map(|allows| crate::design::body(allows).into()),
                 group("", "", rows).view("", ""),
-                Some(self.triggers_section(steward_queue, adds_trigger, calendar)),
+                Some(self.triggers_section(starts, adds_trigger, calendar)),
                 Some(self.instructions(commands)),
                 group("Agent", "", self.agent_rows(models, turned_off)).view("", ""),
             ]

@@ -1862,6 +1862,10 @@ the command has ended, the automation is paused until the computer restarts. On
 macOS such a command can't run yet, so the run fails. At most four such
 commands run at once; a scheduled run that is due meanwhile waits up to 15 minutes.
 
+Both commands are told when the bot's last run started, in `CAGENTS_BOT_LAST_RUN`,
+such as `2026-01-31T09:00:00Z`, so they can check for what is new since. It isn't set
+before the first run.
+
 A run that finds too many agents at work isn't failed. It reads
 **Waiting for an agent slot** and starts when another run ends. Runs that come due
 meanwhile are skipped, and only the automation's name can be edited. Cancel the run
@@ -2086,7 +2090,8 @@ Each run is told only what the trigger that started it found, and `cagents bot r
 says which one that was. The rest belongs to the bot as a whole: pausing it stops
 every trigger, and two that come at the same moment don't give two runs side by side.
 A schedule that comes due during another run is skipped, while a merge, a command's
-output, a permission request or an item in the steward queue waits for that run to end.
+output, a permission request, an item in the steward queue or a new candidate waits for
+that run to end.
 
 #### Share automations as a file
 
@@ -2276,6 +2281,27 @@ you pause the automation yourself, or move one that counts only its own project'
 merges to another project, merges meanwhile don't count. A merge whose run couldn't
 start isn't tried again; its history says why. Like one that answers prompts, it
 can't be run by hand, and only you can set one up.
+
+### Bots that run for new candidates
+
+**There are new candidates** starts a bot when a branch or pull request enters the
+Candidates list. Choose **Every project** or one, and under **Runs** whether it runs as
+they appear or on a schedule. On a schedule, a time with nothing new passes without a
+run, and the history doesn't list it.
+
+What was in the list when you added the trigger, or turned the bot on, isn't new, and
+neither is one that only changed since. What the bot's own runs make or file never
+starts it. After its instructions, each run is told only the new ones, up to 50: the
+title, project, branch, worktree and pull request, and which agent filed it. Say in the
+bot's instructions what to do with them.
+
+Those that appear during a run go to the next one together. If a run never started, its
+candidates go to the next run too, which starts once there is another new one. This holds
+over a restart. If you pause the bot, what appears meanwhile doesn't count.
+
+The Work board has to have read a project, GitHub included, before anything in it counts
+as new. While GitHub can't be read, for example because `gh` isn't signed in, the
+candidates of its projects wait.
 
 ### Automations that work through the steward queue
 

@@ -17,10 +17,28 @@ const OFFERED: [usize; KINDS.len()] = [
     SCHEDULE,
     PERMISSION_PROMPT,
     PULL_REQUEST_MERGED,
+    NEW_CANDIDATES,
     SHELL_COMMAND_TRIGGER,
     EXTERNAL_TRIGGER,
     STEWARD_QUEUE,
 ];
+
+/// What only some daemons can start a bot by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DaemonStarts {
+    pub steward_queue: bool,
+    pub new_candidates: bool,
+}
+
+impl DaemonStarts {
+    fn by(self, kind: usize) -> bool {
+        match kind {
+            STEWARD_QUEUE => self.steward_queue,
+            NEW_CANDIDATES => self.new_candidates,
+            _ => true,
+        }
+    }
+}
 
 /// Room for a time of day, such as "9:30 a.m.".
 const TIME_INPUT_WIDTH: f32 = 96.0;
@@ -58,7 +76,11 @@ impl Typed {
             command: String::new(),
             interval: "60".into(),
             timeout: "30".into(),
-            schedule: 1,
+            schedule: if kind == NEW_CANDIDATES {
+                AS_THEY_APPEAR
+            } else {
+                1
+            },
             weekday: 0,
             time: clock_time(9, 0),
             minute: "0".into(),
@@ -89,6 +111,12 @@ impl Typed {
                 typed.timeout = timeout_seconds.to_string();
             }
             When::Schedule(schedule) => typed.fill_schedule(schedule),
+            When::NewCandidates { scope, schedule } => {
+                typed.scope = *scope;
+                if let Some(schedule) = schedule {
+                    typed.fill_schedule(schedule);
+                }
+            }
         }
         typed
     }
@@ -124,6 +152,15 @@ impl Typed {
         }
     }
 
+    /// Which of [`SCHEDULES`] it can come by, as they are offered.
+    fn comes(&self) -> &'static [usize] {
+        match self.kind {
+            SCHEDULE => &[0, 1, 2, 3, 4],
+            NEW_CANDIDATES => &[AS_THEY_APPEAR, 0, 1, 2, 3, 4],
+            _ => &[],
+        }
+    }
+
     /// Whether events of projects start it, so that whose do is to be chosen.
     pub(super) fn watches(&self) -> bool {
         watches(self.kind)
@@ -142,10 +179,13 @@ impl Typed {
                 scope: self.scope,
                 at_once: self.at_once,
             },
-            _ => {
-                let zone = saved.and_then(When::schedule);
-                When::Schedule(self.schedule(zone.map(|schedule| schedule.timezone.as_str()))?)
-            }
+            NEW_CANDIDATES => When::NewCandidates {
+                scope: self.scope,
+                schedule: (self.schedule != AS_THEY_APPEAR)
+                    .then(|| self.schedule(saved))
+                    .transpose()?,
+            },
+            _ => When::Schedule(self.schedule(saved)?),
         })
     }
 
@@ -185,9 +225,8 @@ impl Typed {
     }
 
     /// The schedule as entered, with a timezone the database knows. The daemon
-    /// checks the same again when saving. `saved` is the timezone it was read
-    /// with, exactly as stored.
-    fn schedule(&self, saved: Option<&str>) -> Result<Schedule, String> {
+    /// checks the same again when saving. `saved` is what it was read from.
+    fn schedule(&self, saved: Option<&When>) -> Result<Schedule, String> {
         let time =
             || parse_time(&self.time).ok_or("Enter a time, such as 9:30 or 21:30".to_owned());
         let pattern = match self.schedule {
@@ -229,8 +268,13 @@ impl Typed {
         let zone = jiff::tz::db()
             .get(typed)
             .map_err(|_| format!("Choose a timezone from the list; {typed:?} is not one"))?;
-        let timezone = match saved {
-            Some(saved) if saved.trim().eq_ignore_ascii_case(typed) => saved.to_owned(),
+        let saved = saved.and_then(|saved| match saved {
+            When::Schedule(schedule) => Some(schedule),
+            When::NewCandidates { schedule, .. } => schedule.as_ref(),
+            _ => None,
+        });
+        let timezone = match saved.map(|schedule| &schedule.timezone) {
+            Some(saved) if saved.trim().eq_ignore_ascii_case(typed) => saved.clone(),
             _ => zone.iana_name().unwrap_or(typed).into(),
         };
         Ok(Schedule { pattern, timezone })
@@ -256,9 +300,10 @@ impl Typed {
             SHELL_COMMAND_TRIGGER => self
                 .interval_seconds()
                 .map_or_else(|| "Every few seconds".into(), every),
-            _ => self.when(None).map_or_else(
+            _ if self.schedule == AS_THEY_APPEAR => SCHEDULES[AS_THEY_APPEAR].to_owned(),
+            _ => self.schedule(None).map_or_else(
                 |_| SCHEDULES[self.schedule].to_owned(),
-                |when| crate::hidden_text::shown_line(&when_description(&when, calendar)).into(),
+                |schedule| shown_schedule(&schedule, calendar),
             ),
         }
     }
@@ -268,7 +313,7 @@ impl Typed {
 fn watches(kind: usize) -> bool {
     matches!(
         kind,
-        PERMISSION_PROMPT | PULL_REQUEST_MERGED | STEWARD_QUEUE
+        PERMISSION_PROMPT | PULL_REQUEST_MERGED | STEWARD_QUEUE | NEW_CANDIDATES
     )
 }
 
@@ -331,7 +376,10 @@ impl TriggerDraft {
 
     /// Whether it has fields to show beneath its row.
     fn opens(&self) -> bool {
-        matches!(self.typed.kind, SCHEDULE | SHELL_COMMAND_TRIGGER)
+        matches!(
+            self.typed.kind,
+            SCHEDULE | SHELL_COMMAND_TRIGGER | NEW_CANDIDATES
+        )
     }
 
     fn part_id(&self, part: &str) -> widget::Id {
@@ -342,13 +390,20 @@ impl TriggerDraft {
     /// what it still lacks is.
     fn first_id(&self) -> widget::Id {
         self.part_id(match self.typed.kind {
-            SCHEDULE if self.typed.schedule == 0 => "minute",
-            SCHEDULE if self.typed.schedule == 4 => "cron",
-            SCHEDULE => "time",
+            SCHEDULE => self.schedule_part(),
             SHELL_COMMAND_TRIGGER => "command",
             EXTERNAL_TRIGGER => "label",
             _ => "scope",
         })
+    }
+
+    /// Where its schedule is written.
+    fn schedule_part(&self) -> &'static str {
+        match self.typed.schedule {
+            0 => "minute",
+            4 => "cron",
+            _ => "time",
+        }
     }
 
     fn remove_id(&self) -> widget::Id {
@@ -368,10 +423,10 @@ pub(super) fn add_trigger_menu_id() -> widget::Id {
 
 /// Which of [`KINDS`] a bot that `kinds` start may be given too. An event of
 /// the app starts it once.
-pub(super) fn offered(kinds: &[usize], steward_queue: bool) -> impl Iterator<Item = usize> {
+pub(super) fn offered(kinds: &[usize], starts: DaemonStarts) -> impl Iterator<Item = usize> {
     OFFERED
         .into_iter()
-        .filter(move |kind| steward_queue || *kind != STEWARD_QUEUE)
+        .filter(move |kind| starts.by(*kind))
         .filter(move |kind| !(watches(*kind) && kinds.contains(kind)))
 }
 
@@ -379,7 +434,7 @@ pub(super) fn offered(kinds: &[usize], steward_queue: bool) -> impl Iterator<Ite
 /// has as many as it can.
 pub(super) fn add_trigger<'a>(
     kinds: &[usize],
-    steward_queue: bool,
+    starts: DaemonStarts,
     open: bool,
     busy: bool,
 ) -> Option<Element<'a, Action>> {
@@ -393,7 +448,7 @@ pub(super) fn add_trigger<'a>(
         .id(id.clone())
         .on_press_maybe((!busy).then_some(Action::TriggerMenu(!open)));
     let menu = (open && !busy).then(|| {
-        let choices = offered(kinds, steward_queue).map(|kind| {
+        let choices = offered(kinds, starts).map(|kind| {
             let (icon, name) = KINDS[kind];
             keyboard_list_row(popover_item(
                 icon.handle(),
@@ -497,6 +552,9 @@ impl Draft {
                     "timeout"
                 })
             }
+            NEW_CANDIDATES if one.typed.when(None).is_err_and(|lack| lack == error) => {
+                one.part_id(one.schedule_part())
+            }
             _ => one.first_id(),
         })
     }
@@ -549,7 +607,9 @@ impl Draft {
             TriggerEdit::AtOnce(index) if index < MAX_AT_ONCE as usize => {
                 typed.at_once = index as u32 + 1;
             }
-            TriggerEdit::Schedule(index) if index < SCHEDULES.len() => typed.schedule = index,
+            TriggerEdit::Schedule(index) if typed.comes().contains(&index) => {
+                typed.schedule = index;
+            }
             TriggerEdit::Weekday(index) if index < WEEKDAYS.len() => typed.weekday = index,
             TriggerEdit::AtOnce(_) | TriggerEdit::Schedule(_) | TriggerEdit::Weekday(_) => {}
             TriggerEdit::Time(value) => typed.time = value,
@@ -601,7 +661,7 @@ impl Draft {
     /// Its triggers, each edited in its row, and what adds another.
     pub(super) fn triggers_section<'a>(
         &'a self,
-        steward_queue: bool,
+        starts: DaemonStarts,
         menu_open: bool,
         calendar: &Calendar,
     ) -> Element<'a, Action> {
@@ -611,7 +671,7 @@ impl Draft {
             .map(|one| self.trigger_row(one, calendar))
             .collect();
         rows.extend(
-            add_trigger(&self.trigger_kinds(), steward_queue, menu_open, false)
+            add_trigger(&self.trigger_kinds(), starts, menu_open, false)
                 .map(|add| field("Add trigger", "", add).label_in_control().stacked()),
         );
         // Its own row says so while a permission prompt still starts it.
@@ -680,6 +740,9 @@ impl Draft {
                 controls.extend(self.base.map(|(bot, _)| copy_trigger_command(bot)));
             }
             _ => {
+                if typed.kind == NEW_CANDIDATES {
+                    note = "Each run is told only the new ones.".into();
+                }
                 let summary = typed.summary(calendar);
                 controls.push(
                     crate::ui_controls::button::disclosure(summary.clone(), summary, one.open)
@@ -836,26 +899,28 @@ impl TriggerDraft {
     fn schedule_fields(&self, calendar: &Calendar) -> Vec<Setting<'_, Action>> {
         let id = self.id;
         let typed = &self.typed;
-        let choice = |label: &'static str,
-                      options: Vec<&'static str>,
-                      chosen,
-                      edit: fn(usize) -> TriggerEdit| {
-            select_row(label, "", options, Some(chosen), move |index| {
-                Action::EditTrigger(id, edit(index))
-            })
-        };
-        let mut rows = vec![choice(
-            "Repeats",
-            SCHEDULES.to_vec(),
-            typed.schedule,
-            TriggerEdit::Schedule,
+        let comes = typed.comes();
+        let mut rows = vec![select_row(
+            if typed.kind == NEW_CANDIDATES {
+                "Runs"
+            } else {
+                "Repeats"
+            },
+            "",
+            comes.iter().map(|index| SCHEDULES[*index]).collect(),
+            comes.iter().position(|index| *index == typed.schedule),
+            move |choice| Action::EditTrigger(id, TriggerEdit::Schedule(comes[choice])),
         )];
+        if typed.schedule == AS_THEY_APPEAR {
+            return rows;
+        }
         if typed.schedule == 3 {
-            rows.push(choice(
+            rows.push(select_row(
                 "Day",
+                "",
                 WEEKDAYS.to_vec(),
-                typed.weekday,
-                TriggerEdit::Weekday,
+                Some(typed.weekday),
+                move |index| Action::EditTrigger(id, TriggerEdit::Weekday(index)),
             ));
         }
         let next = typed.next_run(calendar);

@@ -16,6 +16,7 @@ use crate::{
     },
     candidates_ui, design,
     steward_ui::Command,
+    terminal_ipc::capabilities::Capability,
     work_ui::CardRef,
 };
 
@@ -29,6 +30,8 @@ pub(super) struct State {
     /// A read is under way, and another is to follow it.
     reading: bool,
     owed: bool,
+    /// Whether the daemon can start bots for new candidates.
+    new_candidates: bool,
 }
 
 impl State {
@@ -70,9 +73,18 @@ pub enum Place {
     PullRequest(CardId),
 }
 
+/// What the daemon said when the queue was read.
+#[derive(Debug, Clone, Default)]
+pub struct Answer {
+    /// `None` from a daemon without one.
+    queue: Option<Queue>,
+    /// Whether it can start bots for new candidates.
+    new_candidates: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
-    Read(u64, Result<Option<Queue>, String>),
+    Read(u64, Result<Answer, String>),
     Changed {
         ticket: u64,
         place: Place,
@@ -128,7 +140,7 @@ impl Cagents {
                     ticket,
                     place,
                     asked,
-                    result,
+                    result: result.map(|answer| answer.queue),
                 })
             }
             Command::OpenAgent(agent) => self.open_steward_agent(agent, place),
@@ -197,9 +209,9 @@ impl Cagents {
                 self.steward.reading = false;
                 // One that failed leaves what was read before; the next
                 // change or connection reads it again.
-                if let Ok(queue) = result
-                    && self.steward.show(ticket, queue)
-                {
+                if let Ok(answer) = result {
+                    self.steward.new_candidates = answer.new_candidates;
+                    self.steward.show(ticket, answer.queue);
                     self.show_steward_queue();
                 }
                 if self.steward.owed {
@@ -496,7 +508,11 @@ impl Cagents {
     fn show_steward_queue(&mut self) {
         let queue = &self.steward.queue;
         self.candidates_ui.set_steward(queue.clone());
-        self.automation_ui.offer_steward_queue(queue.is_some());
+        self.automation_ui
+            .offer_starts(crate::automation_ui::DaemonStarts {
+                steward_queue: queue.is_some(),
+                new_candidates: self.steward.new_candidates,
+            });
         self.sidebar_model.steward_queue = queue.is_some();
         for runtime in self.cards.values_mut() {
             if let CardRuntime::PullRequests(pane) = runtime {
@@ -708,7 +724,7 @@ fn unavailable_steward_run(detail: &crate::automations::RunDetail) -> &'static s
 /// starts a daemon: with none, nothing is queued to read.
 fn request(
     request: Request,
-    answer: impl FnOnce(Result<Option<Queue>, String>) -> Action + Send + 'static,
+    answer: impl FnOnce(Result<Answer, String>) -> Action + Send + 'static,
 ) -> Task<Message> {
     use request_failure::Activity;
     let (may_start, purpose, activity) = if request == Request::Read {
@@ -725,9 +741,13 @@ fn request(
     cosmic::task::future(async move {
         let result = tokio::task::spawn_blocking(move || {
             let mut client = context.connect_for(may_start, purpose, activity)?;
-            client
+            let queue = client
                 .steward_queue(context.authority(), request)
-                .map_err(|error| request_failure::message(error, activity, scoped))
+                .map_err(|error| request_failure::message(error, activity, scoped))?;
+            Ok(Answer {
+                queue,
+                new_candidates: client.supports(Capability::NewCandidates),
+            })
         })
         .await
         .unwrap_or_else(|error| Err(request_failure::Failure::of(activity, error).into_text()));
@@ -767,7 +787,13 @@ mod tests {
     #[test]
     fn the_queue_reaches_the_views_and_a_failed_read_keeps_it() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        drop(app.update_steward_ui(Action::Read(1, Ok(Some(Queue::default())))));
+        drop(app.update_steward_ui(Action::Read(
+            1,
+            Ok(Answer {
+                queue: Some(Queue::default()),
+                new_candidates: true,
+            }),
+        )));
         assert!(app.steward.queue.is_some());
         drop(app.update_steward_ui(Action::Read(2, Err("The daemon is restarting.".into()))));
         assert!(app.steward.queue.is_some());

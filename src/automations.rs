@@ -14,6 +14,7 @@ pub mod builtin;
 mod cadence;
 mod duplicate;
 pub mod merges;
+pub mod new_candidates;
 pub mod prompts;
 pub mod schedule;
 pub mod share;
@@ -32,6 +33,9 @@ pub const DEFAULT_COMMAND_TRIGGER_INTERVAL_SECONDS: u32 = 60;
 pub const MAX_COMMAND_TRIGGER_INTERVAL_SECONDS: u32 = 24 * 60 * 60;
 pub const MAX_TRIGGER_INPUT_BYTES: usize = 64 * 1024;
 pub const MAX_TRIGGER_SOURCE_BYTES: usize = 128;
+/// The variable that tells a trigger's command and a precheck when the bot's
+/// last run started, as RFC 3339. Unset before its first.
+pub const LAST_RUN_ENV: &str = "CAGENTS_BOT_LAST_RUN";
 pub const MAX_EXTRA_TRIGGERS: usize = 16;
 
 /// Payload carried when an external caller (such as `cagents bot trigger`)
@@ -961,6 +965,15 @@ pub enum When {
         #[serde(default = "default_precheck_seconds")]
         timeout_seconds: u32,
     },
+    /// Branches and pull requests that are new among the candidates. A run is
+    /// told of those no run of this trigger was told of before; see
+    /// [`new_candidates`].
+    NewCandidates {
+        scope: PromptScope,
+        /// When it looks for them; `None` as they appear.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<Schedule>,
+    },
 }
 
 fn one() -> u32 {
@@ -983,7 +996,8 @@ impl When {
             | Self::PullRequestMerged { .. }
             | Self::StewardQueue { .. }
             | Self::External { .. }
-            | Self::ShellCommand { .. } => None,
+            | Self::ShellCommand { .. }
+            | Self::NewCandidates { .. } => None,
         }
     }
 
@@ -994,7 +1008,8 @@ impl When {
             | Self::PullRequestMerged { .. }
             | Self::StewardQueue { .. }
             | Self::External { .. }
-            | Self::ShellCommand { .. } => None,
+            | Self::ShellCommand { .. }
+            | Self::NewCandidates { .. } => None,
         }
     }
 
@@ -1004,7 +1019,8 @@ impl When {
             Self::Schedule(_) | Self::External { .. } | Self::ShellCommand { .. } => None,
             Self::PermissionPrompt { scope }
             | Self::PullRequestMerged { scope }
-            | Self::StewardQueue { scope, .. } => Some(*scope),
+            | Self::StewardQueue { scope, .. }
+            | Self::NewCandidates { scope, .. } => Some(*scope),
         }
     }
 
@@ -1041,6 +1057,11 @@ impl When {
     /// Whether a shell command trigger wakes this bot.
     pub fn is_shell_command(&self) -> bool {
         matches!(self, Self::ShellCommand { .. })
+    }
+
+    /// Whether new candidates start it.
+    pub fn is_new_candidates(&self) -> bool {
+        matches!(self, Self::NewCandidates { .. })
     }
 
     /// How many of its runs may be under way at once.
@@ -1099,6 +1120,16 @@ impl When {
                 scope: PromptScope::Project,
                 ..
             } => "Steward queue in project".into(),
+            Self::NewCandidates { scope, schedule } => {
+                let what = match scope {
+                    PromptScope::Everywhere => "New candidates",
+                    PromptScope::Project => "New candidates in project",
+                };
+                schedule.as_ref().map_or_else(
+                    || what.into(),
+                    |schedule| format!("{what} · {}", schedule.pattern.phrase()),
+                )
+            }
             Self::External { label: Some(label) } if !label.trim().is_empty() => {
                 crate::hidden_text::shown_line(label.trim()).into_owned()
             }
@@ -1174,6 +1205,14 @@ impl When {
             } => Some("When the steward queue has items of this project"),
             Self::External { .. } => Some("When triggered externally or via CLI"),
             Self::ShellCommand { .. } => Some("When a command trigger succeeds"),
+            Self::NewCandidates {
+                scope: PromptScope::Everywhere,
+                ..
+            } => Some("When there are new candidates"),
+            Self::NewCandidates {
+                scope: PromptScope::Project,
+                ..
+            } => Some("When there are new candidates in this project"),
         }
     }
 }
@@ -1183,7 +1222,8 @@ impl When {
 /// one for every project, then the oldest. A merge starts every
 /// [`When::PullRequestMerged`] automation that covers its project. An item of
 /// the steward queue goes to one [`When::StewardQueue`] automation, chosen as
-/// for a prompt.
+/// for a prompt. New candidates start every [`When::NewCandidates`] automation
+/// that covers their project.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptScope {
@@ -1208,6 +1248,22 @@ pub struct Schedule {
     pub pattern: SchedulePattern,
     /// An explicit IANA name; never inherited from the daemon's environment.
     pub timezone: String,
+}
+
+impl Schedule {
+    fn validate(&self) -> Result<(), String> {
+        self.pattern.expression()?;
+        if self.timezone.is_empty()
+            || self.timezone.len() > 128
+            || self
+                .timezone
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err("Choose an explicit IANA timezone, such as America/Vancouver".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1674,6 +1730,10 @@ impl Definition {
         self.all_triggers().any(When::stewards)
     }
 
+    pub fn has_new_candidates(&self) -> bool {
+        self.all_triggers().any(When::is_new_candidates)
+    }
+
     pub fn has_external(&self) -> bool {
         self.all_triggers().any(When::is_external)
     }
@@ -1944,12 +2004,12 @@ impl Definition {
         }
         .validate()?;
         if let Some(command) = &self.command {
-            if !(self.has_schedule() || self.has_pull_request_merged())
+            if !(self.has_schedule() || self.has_pull_request_merged() || self.has_new_candidates())
                 || self.has_permission_prompt()
                 || self.has_steward()
             {
                 return Err(
-                    "Only an automation that runs on a schedule or when a pull request merges, and doesn't answer permission prompts or work through the steward queue, can run a saved command"
+                    "Only an automation that runs on a schedule, when a pull request merges or for new candidates, and doesn't answer permission prompts or work through the steward queue, can run a saved command"
                         .into(),
                 );
             }
@@ -1980,6 +2040,9 @@ impl Definition {
                     } | When::StewardQueue {
                         scope: PromptScope::Project,
                         ..
+                    } | When::NewCandidates {
+                        scope: PromptScope::Project,
+                        ..
                     }
                 )
             {
@@ -1989,18 +2052,12 @@ impl Definition {
                 );
             }
             match trigger {
-                When::Schedule(schedule) => {
-                    schedule.pattern.expression()?;
-                    if schedule.timezone.is_empty()
-                        || schedule.timezone.len() > 128
-                        || schedule.timezone.chars().any(char::is_whitespace)
-                        || schedule.timezone.chars().any(char::is_control)
-                    {
-                        return Err(
-                            "Choose an explicit IANA timezone, such as America/Vancouver".into(),
-                        );
-                    }
-                }
+                When::Schedule(schedule)
+                | When::NewCandidates {
+                    schedule: Some(schedule),
+                    ..
+                } => schedule.validate()?,
+                When::NewCandidates { schedule: None, .. } => {}
                 When::PermissionPrompt { .. } => {
                     if self.precheck.is_some() {
                         return Err(

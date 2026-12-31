@@ -455,7 +455,7 @@ impl State {
             controls
         };
         let kinds: Vec<_> = its.iter().map(|(_, when)| triggers::kind(when)).collect();
-        let last = add_trigger(&kinds, self.steward_queue, self.trigger_menu, busy);
+        let last = add_trigger(&kinds, self.daemon_starts, self.trigger_menu, busy);
         let removed = self.removed_from(selected).map(|removed| {
             let undo = crate::ui_controls::button::quiet("Undo")
                 .id(undo_removal_id())

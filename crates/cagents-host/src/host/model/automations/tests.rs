@@ -5880,6 +5880,8 @@ fn a_saved_definition_that_can_no_longer_start_pauses_its_automation() {
 
 #[path = "history_tests.rs"]
 mod history_tests;
+#[path = "new_candidates_tests.rs"]
+mod new_candidates;
 #[path = "placement_tests.rs"]
 mod placement_tests;
 #[path = "slot_wait_tests.rs"]

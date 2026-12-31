@@ -15,6 +15,7 @@ const TRIGGERS_KEPT: [&str; KINDS.len()] = [
     "When triggered externally (CLI)",
     "When a command trigger succeeds",
     "When the steward queue has items",
+    "When there are new candidates",
 ];
 
 /// Whether JSON, which keeps what is unsent, can name `target`'s paths.
@@ -604,6 +605,24 @@ mod tests {
         assert_eq!(triggers(&state), expected);
         let draft = state.draft.as_ref().unwrap();
         assert_eq!(draft.triggers[0].typed.time, "10:15");
+    }
+
+    #[test]
+    fn how_new_candidates_start_it_comes_back() {
+        for schedule in [AS_THEY_APPEAR, 1] {
+            let mut state = editing_placed(&bot());
+            state.update(Action::AddTrigger(NEW_CANDIDATES));
+            let draft = state.draft.as_ref().unwrap();
+            let added = draft.triggers.last().unwrap().id;
+            let edit = TriggerEdit::Schedule(schedule);
+            state.update(Action::EditTrigger(added, edit));
+            let left = serde_json::to_value(&state.unsent()[0]).unwrap();
+            let state = back(left);
+            let last = state.draft.as_ref().unwrap().triggers.last().unwrap();
+            assert_eq!(last.id, added);
+            assert_eq!(last.typed.kind, NEW_CANDIDATES);
+            assert_eq!(last.typed.schedule, schedule);
+        }
     }
 
     /// A later version's list may have what this one can't read.

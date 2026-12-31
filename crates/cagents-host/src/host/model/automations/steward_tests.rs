@@ -1105,10 +1105,7 @@ fn a_bot_works_on_the_queue_beside_its_other_triggers() {
         let trigger = Trigger::Manual {
             request: Uuid::new_v4(),
         };
-        let started = super::Started {
-            trigger,
-            by: Some(2),
-        };
+        let started = super::Started::by(trigger, Some(2));
         queue
             .registry
             .claim_automation(

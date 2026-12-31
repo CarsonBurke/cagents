@@ -16,7 +16,8 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    BotOptions, CommandChoice, Definition, KeepsChat, PromptScope, SessionMode, When, schedule,
+    BotOptions, CommandChoice, Definition, KeepsChat, PromptScope, SchedulePattern, SessionMode,
+    When, schedule,
 };
 use crate::{
     agent::Provider,
@@ -145,6 +146,19 @@ enum Trigger {
         interval_seconds: u32,
         timeout_seconds: u32,
     },
+    NewCandidates {
+        scope: Scope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<Times>,
+    },
+}
+
+/// The times of a schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Times {
+    pattern: Pattern,
+    timezone: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,28 +575,11 @@ impl From<Scope> for PromptScope {
 
 impl From<&When> for Trigger {
     fn from(when: &When) -> Self {
-        use super::SchedulePattern;
         match when.clone() {
-            When::Schedule(schedule) => Self::Schedule {
-                pattern: match schedule.pattern {
-                    SchedulePattern::Hourly { minute } => Pattern::Hourly { minute },
-                    SchedulePattern::Daily { hour, minute } => Pattern::Daily { hour, minute },
-                    SchedulePattern::Weekdays { hour, minute } => {
-                        Pattern::Weekdays { hour, minute }
-                    }
-                    SchedulePattern::Weekly {
-                        weekday,
-                        hour,
-                        minute,
-                    } => Pattern::Weekly {
-                        weekday,
-                        hour,
-                        minute,
-                    },
-                    SchedulePattern::Cron { expression } => Pattern::Cron { expression },
-                },
-                timezone: schedule.timezone,
-            },
+            When::Schedule(schedule) => {
+                let Times { pattern, timezone } = schedule.into();
+                Self::Schedule { pattern, timezone }
+            }
             When::PermissionPrompt { scope } => Self::PermissionPrompt {
                 scope: scope.into(),
             },
@@ -603,34 +600,66 @@ impl From<&When> for Trigger {
                 interval_seconds,
                 timeout_seconds,
             },
+            When::NewCandidates { scope, schedule } => Self::NewCandidates {
+                scope: scope.into(),
+                schedule: schedule.map(Into::into),
+            },
+        }
+    }
+}
+
+impl From<super::Schedule> for Times {
+    fn from(schedule: super::Schedule) -> Self {
+        Self {
+            pattern: match schedule.pattern {
+                SchedulePattern::Hourly { minute } => Pattern::Hourly { minute },
+                SchedulePattern::Daily { hour, minute } => Pattern::Daily { hour, minute },
+                SchedulePattern::Weekdays { hour, minute } => Pattern::Weekdays { hour, minute },
+                SchedulePattern::Weekly {
+                    weekday,
+                    hour,
+                    minute,
+                } => Pattern::Weekly {
+                    weekday,
+                    hour,
+                    minute,
+                },
+                SchedulePattern::Cron { expression } => Pattern::Cron { expression },
+            },
+            timezone: schedule.timezone,
+        }
+    }
+}
+
+impl From<Times> for super::Schedule {
+    fn from(times: Times) -> Self {
+        Self {
+            pattern: match times.pattern {
+                Pattern::Hourly { minute } => SchedulePattern::Hourly { minute },
+                Pattern::Daily { hour, minute } => SchedulePattern::Daily { hour, minute },
+                Pattern::Weekdays { hour, minute } => SchedulePattern::Weekdays { hour, minute },
+                Pattern::Weekly {
+                    weekday,
+                    hour,
+                    minute,
+                } => SchedulePattern::Weekly {
+                    weekday,
+                    hour,
+                    minute,
+                },
+                Pattern::Cron { expression } => SchedulePattern::Cron { expression },
+            },
+            timezone: times.timezone,
         }
     }
 }
 
 impl From<&Trigger> for When {
     fn from(trigger: &Trigger) -> Self {
-        use super::{Schedule, SchedulePattern};
         match trigger.clone() {
-            Trigger::Schedule { pattern, timezone } => Self::Schedule(Schedule {
-                pattern: match pattern {
-                    Pattern::Hourly { minute } => SchedulePattern::Hourly { minute },
-                    Pattern::Daily { hour, minute } => SchedulePattern::Daily { hour, minute },
-                    Pattern::Weekdays { hour, minute } => {
-                        SchedulePattern::Weekdays { hour, minute }
-                    }
-                    Pattern::Weekly {
-                        weekday,
-                        hour,
-                        minute,
-                    } => SchedulePattern::Weekly {
-                        weekday,
-                        hour,
-                        minute,
-                    },
-                    Pattern::Cron { expression } => SchedulePattern::Cron { expression },
-                },
-                timezone,
-            }),
+            Trigger::Schedule { pattern, timezone } => {
+                Self::Schedule(Times { pattern, timezone }.into())
+            }
             Trigger::PermissionPrompt { scope } => Self::PermissionPrompt {
                 scope: scope.into(),
             },
@@ -650,6 +679,10 @@ impl From<&Trigger> for When {
                 command,
                 interval_seconds,
                 timeout_seconds,
+            },
+            Trigger::NewCandidates { scope, schedule } => Self::NewCandidates {
+                scope: scope.into(),
+                schedule: schedule.map(Into::into),
             },
         }
     }

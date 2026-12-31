@@ -26,9 +26,9 @@ use uuid::Uuid;
 use crate::{
     agent_execution::{Authority, Lineage, Origin, mailbox::MAX_MESSAGE_BYTES},
     candidates::{
-        Candidate, CandidateId, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
-        FeedbackReceipt, InlineComment, ListFilter, ListRow, ListRowsPage, MAX_LIMIT,
-        MAX_TEXT_BYTES, Request, Response, Revision, SessionStatus, State,
+        AuthorIdentity, Candidate, CandidateId, Event, EventKind, Feedback, FeedbackDelivery,
+        FeedbackDestination, FeedbackReceipt, InlineComment, ListFilter, ListRow, ListRowsPage,
+        MAX_LIMIT, MAX_TEXT_BYTES, Request, Response, Revision, SessionStatus, State,
     },
     model::{ChannelId, ChannelTitleSource, MessageId, ProjectKind, TerminalId},
     prompt_data::Prompt,
@@ -205,6 +205,39 @@ impl Handle {
             .store
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Every candidate ever filed, under the project's key as it is open now,
+    /// with who filed it.
+    pub(super) fn all_filed(
+        &self,
+        host: &SharedHost,
+    ) -> Result<Vec<(Candidate, Option<AuthorIdentity>)>, String> {
+        let store = self.store();
+        let candidates = store.all()?;
+        let mut metadata = store.row_metadata(candidates.iter().map(|candidate| candidate.id))?;
+        drop(store);
+        let registry = agent_execution::registry(host)?;
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut open = HashMap::new();
+        Ok(candidates
+            .into_iter()
+            .map(|mut candidate| {
+                let project = open.entry(candidate.project.clone()).or_insert_with(|| {
+                    registry
+                        .project_of_repository(&candidate.project)
+                        .ok()
+                        .flatten()
+                });
+                if let Some(project) = project {
+                    candidate.project.clone_from(project);
+                }
+                let author = metadata
+                    .remove(&candidate.id)
+                    .and_then(|metadata| metadata.author_identity);
+                (candidate, author)
+            })
+            .collect())
     }
 
     pub(super) fn author_lineages(&self) -> Result<std::collections::BTreeSet<String>, String> {

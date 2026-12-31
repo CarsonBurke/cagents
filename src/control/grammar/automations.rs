@@ -15,6 +15,8 @@ macro_rules! trigger_help {
 {"pull_request_merged": {"scope": "project"}}
 {"permission_prompt": {"scope": "everywhere"}}
 {"steward_queue": {"scope": "project", "at_once": 2}}
+{"new_candidates": {"scope": "project"}}
+{"new_candidates": {"scope": "everywhere", "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "America/Vancouver"}}}
 
 The other triggers stay as they are: when each is next due, and what each waits for. A run under way goes on, though one that hasn't begun is called off. The bot is then paused until you turn it on, since it would start on its own in another way than you agreed to."#
     };

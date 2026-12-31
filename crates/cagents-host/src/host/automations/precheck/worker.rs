@@ -177,6 +177,9 @@ pub(in crate::host::automations) struct Request {
     pub directory: PathBuf,
     pub target_identity: crate::automations::DirectoryIdentity,
     pub precheck: Precheck,
+    /// When the bot's last run started, as RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -897,6 +900,7 @@ pub(crate) fn entry() -> Option<Result<(), String>> {
                 Ok(super::run(
                     &SystemProcessExecutor,
                     &request.precheck,
+                    request.last_run.as_deref(),
                     Path::new("."),
                     &CancellationToken::default(),
                 ))
@@ -1558,6 +1562,7 @@ mod tests {
                     command: "exit 7".into(),
                     timeout_seconds: 5,
                 },
+                last_run: None,
             };
             assert_eq!(
                 Worker::launch(root.path(), &request)
@@ -1631,6 +1636,7 @@ mod tests {
                 command: "exit 7".into(),
                 timeout_seconds: 5,
             },
+            last_run: None,
         };
         // The private root cannot exist: nothing was made.
         let blocked = root.path().join("file");
@@ -1839,6 +1845,7 @@ mod tests {
                 command: "exit 0".into(),
                 timeout_seconds: 5,
             },
+            last_run: None,
         };
         let refused = Worker::launch(root.path(), &request).err().unwrap();
         assert_eq!(refused.error.kind(), io::ErrorKind::AlreadyExists);

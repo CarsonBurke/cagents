@@ -2082,6 +2082,12 @@ impl Handle {
         Ok(self.assemble(host, &selected))
     }
 
+    /// The board of every open project, as it stands.
+    pub(super) fn all_as_it_stands(&self, host: &SharedHost) -> Result<Board, String> {
+        let selected = self.resolve(host, &Scope::All)?;
+        Ok(self.assemble(host, &selected))
+    }
+
     /// Waits, within a bound, for what a board of `selected` needs: each
     /// project's first scan, and with `fresh` a scan and a forge poll that
     /// start after this call. It also has GitHub polled for projects that
@@ -3487,6 +3493,8 @@ impl Scanner {
     }
 }
 
+#[cfg(test)]
+mod new_candidates_tests;
 #[cfg(test)]
 mod restart_tests;
 #[cfg(test)]

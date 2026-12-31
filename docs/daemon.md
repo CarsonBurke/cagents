@@ -951,6 +951,9 @@ those, its other triggers for permission requests, merges and the steward queue 
 nothing until you update again; they aren't lost, unless you change the bot's
 settings on 0.2.19.
 
+Releases before this one can't read a bot that new candidates start. They leave it out
+of the list and start none of its triggers until you update again.
+
 A retained native conversation that its provider refuses to reattach, for
 example because Codex no longer finds the thread's rollout in its account
 storage, does not fail the restore. The replacement daemon still starts and

@@ -186,8 +186,10 @@ fn read(path: &Path) -> Result<When, AppError> {
         let bytes = definition_bytes(path, "automation_trigger", "trigger")?;
         let when: When = serde_json::from_slice(&bytes).map_err(invalid)?;
         let mut known = serde_json::to_value(&when).map_err(invalid)?;
-        if let Some(external) = known.get_mut("external").and_then(Value::as_object_mut) {
-            external.entry("label").or_insert(Value::Null);
+        for (trigger, optional) in [("external", "label"), ("new_candidates", "schedule")] {
+            if let Some(trigger) = known.get_mut(trigger).and_then(Value::as_object_mut) {
+                trigger.entry(optional).or_insert(Value::Null);
+            }
         }
         refuse_unknown_fields(&bytes, &known, "automation_trigger")?;
         Ok(when)
@@ -220,10 +222,10 @@ mod tests {
                 .filter(|line| line.starts_with('{'))
                 .map(|line| read_text(line).unwrap_or_else(|error| panic!("{}", error.message)))
                 .collect();
-            assert_eq!(shown.len(), 6, "{help}");
+            assert_eq!(shown.len(), 8, "{help}");
             let mut kinds: Vec<_> = shown.iter().map(std::mem::discriminant).collect();
             kinds.dedup();
-            assert_eq!(kinds.len(), 6, "{help}");
+            assert_eq!(kinds.len(), 7, "{help}");
             let mut bot = crate::control::automations::tests::test_definition();
             for when in shown {
                 bot.add_trigger(when).unwrap();

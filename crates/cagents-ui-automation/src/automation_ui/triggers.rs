@@ -8,13 +8,14 @@ use crate::ui_controls::{Icon, labeled_controls, leading, on_label_column, passi
 use cosmic::iced::widget::text::Wrapping;
 
 /// What can start a bot's runs, as the editor offers it.
-pub(super) const KINDS: [(Icon, &str); 6] = [
+pub(super) const KINDS: [(Icon, &str); 7] = [
     (Icon::Alarm, "On a schedule"),
     (Icon::Permission, "An agent asks for permission"),
     (Icon::MergedPullRequest, "A pull request merges"),
     (Icon::Open, "A script or the CLI starts it"),
     (Icon::Terminal, "A command succeeds"),
     (Icon::List, "The steward queue has items"),
+    (Icon::Inbox, "There are new candidates"),
 ];
 
 /// Which of [`KINDS`] `when` is.
@@ -26,6 +27,7 @@ pub(super) fn kind(when: &When) -> usize {
         When::External { .. } => EXTERNAL_TRIGGER,
         When::ShellCommand { .. } => SHELL_COMMAND_TRIGGER,
         When::StewardQueue { .. } => STEWARD_QUEUE,
+        When::NewCandidates { .. } => NEW_CANDIDATES,
     }
 }
 
@@ -48,9 +50,11 @@ impl TriggerRow {
         apart.extend(everywhere.then(|| "Every project".into()));
         let mut command = None;
         match when {
-            When::Schedule(_) => apart.push(
-                crate::hidden_text::shown_line(&when_description(when, calendar)).into_owned(),
-            ),
+            When::Schedule(schedule)
+            | When::NewCandidates {
+                schedule: Some(schedule),
+                ..
+            } => apart.push(shown_schedule(schedule, calendar)),
             When::External { label } => apart.extend(
                 label
                     .as_deref()
@@ -69,7 +73,8 @@ impl TriggerRow {
             }
             When::PermissionPrompt { .. }
             | When::PullRequestMerged { .. }
-            | When::StewardQueue { .. } => {}
+            | When::StewardQueue { .. }
+            | When::NewCandidates { schedule: None, .. } => {}
         }
         Self {
             kind: kind(when),
@@ -389,8 +394,8 @@ pub struct Glance {
 
 /// What `when` starts a bot by, as a line of its own.
 fn starts(when: &When, calendar: &Calendar) -> String {
-    if when.schedule().is_some() {
-        return crate::hidden_text::shown_line(&when_description(when, calendar)).into_owned();
+    if let Some(schedule) = when.schedule() {
+        return shown_schedule(schedule, calendar);
     }
     let (_, name) = KINDS[kind(when)];
     let (first, rest) = name.split_at(1);
@@ -399,6 +404,10 @@ fn starts(when: &When, calendar: &Calendar) -> String {
         When::External { label: Some(label) } => {
             format!("{started} · {}", crate::hidden_text::shown_line(label))
         }
+        When::NewCandidates {
+            schedule: Some(schedule),
+            ..
+        } => format!("{started} · {}", shown_schedule(schedule, calendar)),
         _ => started,
     }
 }
@@ -522,6 +531,13 @@ mod tests {
                 When::StewardQueue { scope, at_once: 1 },
                 "The steward queue has items",
             ),
+            (
+                When::NewCandidates {
+                    scope,
+                    schedule: None,
+                },
+                "There are new candidates",
+            ),
         ] {
             assert_eq!(KINDS[kind(&when)].1, name);
         }
@@ -542,6 +558,14 @@ mod tests {
             assert_eq!(apart(&When::PermissionPrompt { scope }), said);
             assert_eq!(apart(&When::PullRequestMerged { scope }), said);
             assert_eq!(apart(&When::StewardQueue { scope, at_once: 1 }), said);
+            let candidates = |schedule| apart(&When::NewCandidates { scope, schedule });
+            assert_eq!(candidates(None), said);
+            let hourly = Schedule {
+                pattern: SchedulePattern::Hourly { minute: 0 },
+                timezone: "UTC".into(),
+            };
+            let when = shown_schedule(&hourly, &Calendar::now());
+            assert!(candidates(Some(hourly)).ends_with(&when));
         }
         let queue = |scope, at_once| apart(&When::StewardQueue { scope, at_once });
         assert_eq!(queue(Everywhere, 3), "Every project · 3 at once");

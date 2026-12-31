@@ -11827,7 +11827,8 @@ fn the_form_offers_and_saves_no_trigger_twice() {
     state.update(Action::AddTrigger(PERMISSION_PROMPT));
     assert_eq!(state.draft.as_ref().unwrap().triggers.len(), has);
     let kinds = state.draft.as_ref().unwrap().trigger_kinds();
-    assert!(!trigger_drafts::offered(&kinds, true).any(|kind| kind == PERMISSION_PROMPT));
+    let starts = DaemonStarts::default();
+    assert!(!trigger_drafts::offered(&kinds, starts).any(|kind| kind == PERMISSION_PROMPT));
     // Any number of schedules may start it, but not at the same time.
     state.update(Action::AddTrigger(SCHEDULE));
     state.update(Action::AddTrigger(SCHEDULE));
@@ -11843,6 +11844,67 @@ fn the_form_offers_and_saves_no_trigger_twice() {
     }];
     let state = editing_placed(&twice);
     assert_eq!(saves(&state), Ok(()));
+}
+
+/// They start it as they appear or at the times of a schedule, which its form
+/// goes on having either way.
+#[test]
+fn new_candidates_start_a_bot_as_they_appear_or_on_a_schedule() {
+    let scope = PromptScope::Everywhere;
+    let daily = Schedule {
+        pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+        // An unchanged zone keeps the spelling it was saved with.
+        timezone: "utc".into(),
+    };
+    let when = |schedule| Ok(When::NewCandidates { scope, schedule });
+    let bot = placed(when(Some(daily.clone())).unwrap(), None);
+    let mut state = editing_placed(&bot);
+    assert!(!state.draft_dirty());
+    assert_eq!(first_when(&state), when(Some(daily.clone())));
+    edit_first(&mut state, TriggerEdit::Schedule(AS_THEY_APPEAR));
+    assert_eq!(first_when(&state), when(None));
+    edit_first(&mut state, TriggerEdit::Schedule(1));
+    assert_eq!(first_when(&state), when(Some(daily)));
+    // What the schedule lacks has the keyboard.
+    edit_first(&mut state, TriggerEdit::Time("noonish".into()));
+    let lack = first_when(&state).unwrap_err();
+    let draft = state.draft.as_mut().unwrap();
+    let time = format!("automation.form.trigger.{}.time", draft.triggers[0].id);
+    assert_eq!(draft.show_lack(&lack), Some(widget::Id::new(time)));
+
+    // They start a bot once, and only one that comes by itself does without
+    // a schedule.
+    state.update(Action::AddTrigger(NEW_CANDIDATES));
+    assert_eq!(state.draft.as_ref().unwrap().triggers.len(), 1);
+    start_only_on(&mut state, SCHEDULE);
+    edit_first(&mut state, TriggerEdit::Schedule(AS_THEY_APPEAR));
+    assert!(matches!(first_when(&state), Ok(When::Schedule(_))));
+    start_only_on(&mut state, NEW_CANDIDATES);
+    assert_eq!(first_when(&state), when(None));
+}
+
+/// A daemon that can't start bots by something isn't asked to.
+#[test]
+fn only_what_the_daemon_can_start_a_bot_by_is_offered() {
+    let mut state = State::default();
+    state.start_new_bot_draft();
+    let offers = |state: &State| {
+        let kinds = state.draft.as_ref().unwrap().trigger_kinds();
+        [STEWARD_QUEUE, NEW_CANDIDATES].map(|kind| {
+            trigger_drafts::offered(&kinds, state.daemon_starts).any(|offered| offered == kind)
+        })
+    };
+    assert_eq!(offers(&state), [false, false]);
+    state.offer_starts(DaemonStarts {
+        steward_queue: true,
+        new_candidates: false,
+    });
+    assert_eq!(offers(&state), [true, false]);
+    state.offer_starts(DaemonStarts {
+        steward_queue: false,
+        new_candidates: true,
+    });
+    assert_eq!(offers(&state), [false, true]);
 }
 
 /// Without a trigger it can't be saved, and what adds one has the keyboard.
@@ -11891,6 +11953,7 @@ fn what_waits_behind_a_run_is_said_of_every_trigger() {
         (&[STEWARD_QUEUE][..], "while other items go on"),
         (&[PULL_REQUEST_MERGED], "and later merges wait until then"),
         (&[PERMISSION_PROMPT], "and later requests wait until then"),
+        (&[NEW_CANDIDATES], "and new candidates wait until then"),
         (
             &[0, SHELL_COMMAND_TRIGGER, EXTERNAL_TRIGGER],
             "and later runs are skipped until then",

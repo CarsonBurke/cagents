@@ -140,9 +140,11 @@ impl Offers {
         let runs = match &row.event {
             _ if row.answers_when_run() => Runs::No,
             // One that an event starts may have another trigger beside that.
-            Some(When::PullRequestMerged { .. } | When::StewardQueue { .. }) if !by_hand => {
-                Runs::No
-            }
+            Some(
+                When::PullRequestMerged { .. }
+                | When::StewardQueue { .. }
+                | When::NewCandidates { .. },
+            ) if !by_hand => Runs::No,
             _ => Runs::ByHand,
         };
         Self {

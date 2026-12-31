@@ -851,6 +851,11 @@ impl PullRequest {
     pub fn updated_at_unix_ms(&self) -> Option<u64> {
         github_time_unix_ms(&self.updated_at)
     }
+
+    /// When it was opened, when GitHub said.
+    pub fn created_at_unix_ms(&self) -> Option<u64> {
+        github_time_unix_ms(self.created_at.as_deref()?)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

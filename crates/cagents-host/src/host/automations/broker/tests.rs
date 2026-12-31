@@ -4364,9 +4364,14 @@ fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles
 
     // 1. Continuous stdout (`yes`) must time out promptly without livelocking.
     let start = Instant::now();
-    let timed_out = run_shell_trigger(&root, &identity, "yes", Duration::from_millis(150), || {
-        false
-    });
+    let timed_out = run_shell_trigger(
+        &root,
+        &identity,
+        "yes",
+        None,
+        Duration::from_millis(150),
+        || false,
+    );
     assert_eq!(timed_out.unwrap_err(), TriggerFailure::TimedOut(0));
     assert!(
         start.elapsed() < Duration::from_secs(3),
@@ -4385,6 +4390,7 @@ fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles
             &root,
             &identity,
             &script,
+            None,
             Duration::from_millis(200),
             || { false }
         )
@@ -4414,11 +4420,27 @@ fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles
         "if [ -n \"${{{}:-}}\" ]; then echo LEAKED; exit 1; fi; pwd",
         crate::agent_execution::AUTHORITY_ENV
     );
-    let out = run_shell_trigger(&root, &identity, &env_check, Duration::from_secs(2), || {
-        false
-    })
+    let out = run_shell_trigger(
+        &root,
+        &identity,
+        &env_check,
+        None,
+        Duration::from_secs(2),
+        || false,
+    )
     .expect("env check should succeed");
     assert_eq!(PathBuf::from(out.text), root);
+
+    // It is told when the bot last ran.
+    let out = run_shell_trigger(
+        &root,
+        &identity,
+        &format!("printenv {}", crate::automations::LAST_RUN_ENV),
+        Some("2026-12-30T09:00:00Z"),
+        Duration::from_secs(2),
+        || false,
+    );
+    assert_eq!(out.unwrap().text, "2026-12-30T09:00:00Z");
 
     // A command that ended before it was stopped is still heard out.
     let asked = std::cell::Cell::new(false);
@@ -4433,6 +4455,7 @@ fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles
         &root,
         &identity,
         "echo work",
+        None,
         Duration::from_secs(5),
         stopped,
     );
@@ -4440,14 +4463,28 @@ fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles
 
     // 4. A non-zero exit fails with its code; exit 0 with no stdout doesn't fail.
     assert_eq!(
-        run_shell_trigger(&root, &identity, "exit 1", Duration::from_secs(2), || false)
-            .unwrap_err(),
+        run_shell_trigger(
+            &root,
+            &identity,
+            "exit 1",
+            None,
+            Duration::from_secs(2),
+            || false
+        )
+        .unwrap_err(),
         TriggerFailure::Exited(1)
     );
     assert_eq!(
-        run_shell_trigger(&root, &identity, "true", Duration::from_secs(2), || false)
-            .unwrap()
-            .text,
+        run_shell_trigger(
+            &root,
+            &identity,
+            "true",
+            None,
+            Duration::from_secs(2),
+            || false
+        )
+        .unwrap()
+        .text,
         ""
     );
 
@@ -4457,6 +4494,7 @@ fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles
         &root,
         &identity,
         "printf 'hi\\000there'",
+        None,
         Duration::from_secs(2),
         || false,
     )
@@ -4464,8 +4502,15 @@ fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles
     assert_eq!(nul_out.text, "hithere");
 
     let utf8_cmd = "head -c 65534 /dev/zero | tr '\\000' 'a'; printf '€€€'";
-    let truncated = run_shell_trigger(&root, &identity, utf8_cmd, Duration::from_secs(5), || false)
-        .expect("UTF-8 command should succeed");
+    let truncated = run_shell_trigger(
+        &root,
+        &identity,
+        utf8_cmd,
+        None,
+        Duration::from_secs(5),
+        || false,
+    )
+    .expect("UTF-8 command should succeed");
     assert!(!truncated.text.contains('\0'));
     assert!(truncated.text.starts_with("aaaa"));
     assert!(truncated.text.len() <= crate::automations::MAX_TRIGGER_INPUT_BYTES);
@@ -4671,10 +4716,7 @@ fn poll_command_triggers_cancels_in_flight_on_pause_and_claim_allows_saved_comma
         .claim_manual_with(
             enabled.id,
             enabled.execution_revision,
-            Started {
-                trigger: Trigger::Manual { request },
-                by: Some(key.2),
-            },
+            Started::by(Trigger::Manual { request }, Some(key.2)),
             None,
             true,
             None,

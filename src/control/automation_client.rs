@@ -109,6 +109,14 @@ impl ControlClient {
             {
                 return Err(service_too_old("combine these triggers on one bot"));
             }
+            if !self.supports(Capability::NewCandidates)
+                && let Request::Create { definition, .. }
+                | Request::Edit { definition, .. }
+                | Request::Propose { definition, .. } = &operation
+                && definition.has_new_candidates()
+            {
+                return Err(service_too_old("start a bot when there are new candidates"));
+            }
             let request = self.for_device_with(
                 ClientRequest::Automation {
                     authority,
@@ -354,6 +362,8 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
                 Some("automations that work through the steward queue")
             } else if definition.when.is_external() || definition.when.is_shell_command() {
                 Some("bot triggers")
+            } else if definition.when.is_new_candidates() {
+                Some("bots that new candidates start")
             } else if definition.when.schedule().is_none() {
                 Some("automations that run when a pull request merges")
             } else if definition.builtin.is_some() {

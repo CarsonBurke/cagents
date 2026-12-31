@@ -7,7 +7,7 @@ pub(super) mod worker;
 
 use crate::{
     agent_execution::{AUTHORITY_ENV, MAX_DIAGNOSTIC_BYTES, truncate},
-    automations::{FiringState, Precheck, SkipReason},
+    automations::{FiringState, LAST_RUN_ENV, Precheck, SkipReason},
     process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind},
 };
 
@@ -24,18 +24,23 @@ pub(crate) enum Outcome {
 pub(super) fn run(
     executor: &dyn ProcessExecutor,
     precheck: &Precheck,
+    last_run: Option<&str>,
     directory: &Path,
     cancellation: &CancellationToken,
 ) -> Outcome {
-    let command = CommandSpec::new("/bin/sh")
+    let mut command = CommandSpec::new("/bin/sh")
         .args(["-c", precheck.command.as_str()])
         .cwd(directory)
         // A daemon-supplied child capability is never inherited by a shell
         // predicate. The eventual accepted agent gets its own real authority.
         .env_remove(AUTHORITY_ENV)
+        .env_remove(LAST_RUN_ENV)
         .timeout(Duration::from_secs(u64::from(precheck.timeout_seconds)))
         // How it exits decides, however much it prints.
         .keep_output_ends();
+    if let Some(last_run) = last_run {
+        command = command.env(LAST_RUN_ENV, last_run);
+    }
     match executor.execute(&command, cancellation) {
         Ok(output) if output.success => Outcome::Passed,
         Ok(output) => Outcome::Stopped {
@@ -113,6 +118,7 @@ mod tests {
                 command: "test -f marker || exit 3; printf 'not ready' >&2; exit 7".into(),
                 timeout_seconds: 5,
             },
+            None,
             directory.path(),
             &CancellationToken::default(),
         );
@@ -130,6 +136,7 @@ mod tests {
                     command: format!("yes noise | head -c 1048576 | tee /dev/stderr; {command}"),
                     timeout_seconds: 30,
                 },
+                None,
                 Path::new("/"),
                 &CancellationToken::default(),
             )
@@ -143,6 +150,27 @@ mod tests {
     }
 
     #[test]
+    fn a_precheck_is_told_when_the_last_run_started() {
+        let run = |command: &str, last_run| {
+            run(
+                &SystemProcessExecutor,
+                &Precheck {
+                    command: command.into(),
+                    timeout_seconds: 5,
+                },
+                last_run,
+                Path::new("/"),
+                &CancellationToken::default(),
+            )
+        };
+        let time = "2026-12-30T09:00:00Z";
+        let told = format!("test \"${LAST_RUN_ENV}\" = {time}");
+        assert_eq!(run(&told, Some(time)), Outcome::Passed);
+        let unset = format!("test -z \"${{{LAST_RUN_ENV}+set}}\"");
+        assert_eq!(run(&unset, None), Outcome::Passed);
+    }
+
+    #[test]
     fn cancellation_is_distinct_from_nonzero_precheck() {
         let cancellation = CancellationToken::default();
         cancellation.cancel();
@@ -153,6 +181,7 @@ mod tests {
                     command: "exit 0".into(),
                     timeout_seconds: 5,
                 },
+                None,
                 Path::new("/"),
                 &cancellation
             ),

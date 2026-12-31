@@ -321,9 +321,19 @@ fn when_human(when: &cagents::automations::When) -> String {
         ),
         cagents::automations::When::PermissionPrompt { .. }
         | cagents::automations::When::PullRequestMerged { .. }
-        | cagents::automations::When::StewardQueue { .. } => {
+        | cagents::automations::When::StewardQueue { .. }
+        | cagents::automations::When::NewCandidates { schedule: None, .. } => {
             when.event_summary().unwrap_or_default().to_owned()
         }
+        cagents::automations::When::NewCandidates {
+            schedule: Some(schedule),
+            ..
+        } => format!(
+            "{}, looking {} ({})",
+            when.event_summary().unwrap_or_default(),
+            schedule.pattern.phrase(),
+            super::format::plain(&schedule.timezone)
+        ),
         cagents::automations::When::External { .. }
         | cagents::automations::When::ShellCommand { .. } => {
             let said = when

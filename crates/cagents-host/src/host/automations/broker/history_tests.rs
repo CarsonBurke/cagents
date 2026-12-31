@@ -122,6 +122,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
             directory: directory.path().into(),
             target_identity: identity,
             precheck: definition.precheck.unwrap(),
+            last_run: None,
         };
         // launch requires CAGENTS_TEST_RETAINED_ACTOR_HELPER; no skip/fallback.
         let worker = Worker::launch(&root, &request)
