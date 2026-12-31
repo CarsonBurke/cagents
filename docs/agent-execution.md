@@ -352,8 +352,9 @@ These runs don't go on by themselves:
   and says which. One you started while the automation was paused goes on, also
   when you resume it
 
-After a restart they go on one after another, a few seconds apart, so that a
-computer that has just started doesn't open every conversation at once.
+After a restart they go on one after another, a couple of seconds apart at first
+and then faster, so that a computer that has just started doesn't open every
+conversation at once while a long list still catches up within a minute.
 
 Until the computer restarts, some agents can't go on because cagents can't tell
 whether their provider still runs.
