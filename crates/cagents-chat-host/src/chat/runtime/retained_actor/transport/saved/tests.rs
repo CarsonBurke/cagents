@@ -791,46 +791,93 @@ fn a_refused_message_is_not_copied_as_the_next_one() {
     };
     sources.insert(last, Some(source.clone()));
     end.items.insert(last, Arc::new(refused));
+    let mut noticed = end.clone();
     let chat = saved.ended(end, None);
     assert_eq!(chat.actor.text_copy(&next, 0).unwrap().text, "Go up");
     assert_eq!(
         chat.actor.text_copy(&source, 0).unwrap_err(),
         chat::TEXT_COPY_UNAVAILABLE
     );
+    // Neither is one that is shown as a notice.
+    let refused = Arc::make_mut(&mut noticed.items[last]);
+    let chat::ItemContent::Text { text, .. } = &mut refused.content else {
+        panic!("{refused:?}");
+    };
+    *text = chat::CONTINUE_AFTER_CUT.into();
+    assert!(chat::recognize_internal_prompt(refused));
+    noticed.text_copy_sources.conversation[last] = None;
+    let chat = saved.ended(noticed, None);
+    assert_eq!(chat.actor.text_copy(&next, 0).unwrap().text, "Go up");
 }
 
-/// Its last message was refused, and counted otherwise than in the file.
+/// Its last message was refused, and counted otherwise than in the file. What
+/// cagents asks is shown as a notice.
 #[test]
 fn an_antigravity_chat_paused_after_a_refused_message_keeps_its_end() {
-    let saved = Saved::antigravity(200);
-    let (kind, payload) = saved_antigravity::asks("Go on");
+    for (refused, notice) in [("Go on", false), (chat::CONTINUE_AFTER_CUT, true)] {
+        let saved = Saved::antigravity(200);
+        let (kind, payload) = saved_antigravity::asks(refused);
+        let agent = saved_antigravity::agent(&saved.file);
+        saved_antigravity::write(&agent, [(800, kind, payload)]);
+        drop(agent);
+        let mut end = newest(&mut saved.agent(1));
+        let last = Arc::make_mut(end.items.last_mut().unwrap());
+        assert!(last.id.starts_with("acp:"));
+        assert_eq!(chat::recognize_internal_prompt(last), notice);
+        if notice {
+            *end.text_copy_sources.conversation.last_mut().unwrap() = None;
+        }
+        counted_otherwise(&mut end);
+        let end = with_a_notice(end);
+        let chat = saved.ended(end.clone(), None);
+        let shown = chat.go(Command::LoadEarlier);
+        let all = saved.all();
+        let start = all.iter().position(|id| *id == ids(&shown)[0]).unwrap();
+        assert_eq!(
+            shown.items.len() as u64 + shown.history.after,
+            (all.len() - start) as u64 + 1,
+            "each is counted once"
+        );
+        let mut pages = 0;
+        while chat.shown().has_later {
+            chat.go(Command::LoadLater);
+            pages += 1;
+            assert!(pages < 20, "the end is never reached");
+        }
+        assert_eq!(ids(&chat.shown()), ids(&end));
+        chat.go(Command::LoadEarlier);
+        assert_eq!(chat.go(Command::Refresh).items, end.items);
+        assert_eq!(opened(&saved, &chat).items, end.items);
+    }
+}
+
+/// A window can start at a later part of it.
+#[test]
+fn each_part_of_a_long_message_is_told_by_its_own_text() {
+    let saved = Saved::antigravity(1);
     let agent = saved_antigravity::agent(&saved.file);
+    let long: String = (0..40_000).map(|count| format!("{count} ")).collect();
+    let (kind, payload) = saved_antigravity::asks(&long);
     saved_antigravity::write(&agent, [(800, kind, payload)]);
     drop(agent);
-    let mut end = newest(&mut saved.agent(1));
-    assert!(end.items.last().unwrap().id.starts_with("acp:"));
-    counted_otherwise(&mut end);
-    let end = with_a_notice(end);
-    let chat = saved.ended(end.clone(), None);
-    let shown = chat.go(Command::LoadEarlier);
-    let all = saved.all();
-    let start = all.iter().position(|id| *id == ids(&shown)[0]).unwrap();
-    let after = shown.items.len() as u64 + shown.history.after;
-    assert_eq!(
-        after,
-        (all.len() - start) as u64 + 1,
-        "each is counted once"
-    );
-    let mut pages = 0;
-    while chat.shown().has_later {
-        chat.go(Command::LoadLater);
-        pages += 1;
-        assert!(pages < 20, "the end is never reached");
+    let mut store = saved.agent(1);
+    let end = newest(&mut store);
+    let id = whole(&end.items.last().unwrap().id);
+    let own = store.copy_source_of(id).unwrap().unwrap();
+    let parts: Vec<_> = end
+        .items
+        .iter()
+        .filter(|item| whole(&item.id) == id)
+        .map(|item| match &item.content {
+            chat::ItemContent::Text { text, .. } => (item.id.as_str(), text.as_str()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(parts.len() > 1);
+    for (row, text) in &parts {
+        assert!(same_text(row, text, &store, &own), "{row}");
     }
-    assert_eq!(ids(&chat.shown()), ids(&end));
-    chat.go(Command::LoadEarlier);
-    assert_eq!(chat.go(Command::Refresh).items, end.items);
-    assert_eq!(opened(&saved, &chat).items, end.items);
+    assert!(!same_text(parts[1].0, parts[0].1, &store, &own));
 }
 
 #[test]

@@ -1433,7 +1433,7 @@ fn saved_as(window: &Snapshot, store: &Store) -> Result<Vec<(String, String)>, F
             .iter()
             .map(|&at| rows[at])
             .filter(|(item, _)| {
-                !names_one(&item.id) && matches!(item.content, chat::ItemContent::Text { .. })
+                !names_one(&item.id) && !matches!(item.content, chat::ItemContent::Image { .. })
             })
             .collect();
         if written.is_empty() {
@@ -1451,10 +1451,17 @@ fn saved_as(window: &Snapshot, store: &Store) -> Result<Vec<(String, String)>, F
             let Some(id) = saved.peek() else {
                 break;
             };
-            // One that was refused may not be saved.
-            if let (Some(source), Some(own)) = (source, store.copy_source_of(id)?)
-                && (source.bytes != own.bytes || !begin_alike(item, store, &own)?)
-            {
+            // One that was refused may not be saved. What another agent or
+            // cagents wrote is shown as a notice, which has no text to copy.
+            let alike = match (&item.content, store.copy_source_of(id)?) {
+                (chat::ItemContent::Text { text, .. }, Some(own)) => {
+                    source.is_none_or(|source| source.bytes == own.bytes)
+                        && same_text(&item.id, text, store, &own)
+                }
+                (chat::ItemContent::Text { .. }, None) | (_, Some(_)) => false,
+                (_, None) => true,
+            };
+            if !alike {
                 continue;
             }
             pairs.push((whole(&item.id).to_owned(), id.clone()));
@@ -1478,15 +1485,15 @@ fn saved_rows(window: &Snapshot, store: &Store) -> Result<Vec<String>, Failure> 
         })
         .collect())
 }
-/// Whether the text that `row` shows and the one of `saved` begin alike, as far
-/// as a page of each goes.
-fn begin_alike(row: &Item, store: &Store, saved: &TextCopySource) -> Result<bool, Failure> {
-    let chat::ItemContent::Text { text, .. } = &row.content else {
-        return Ok(false);
+/// Whether `text`, which `row` shows, is what `saved` has in its place, as far
+/// as a page of each goes. The row can be a later part of a long message.
+fn same_text(row: &str, text: &str, store: &Store, saved: &TextCopySource) -> bool {
+    let start = chat::TranscriptPart::parse(row).map_or(0, |part| part.fields[0].0);
+    let Ok(page) = store.copy_page(saved, start as u64, false) else {
+        return false;
     };
-    let page = store.copy_page(saved, 0, false)?.text;
-    let most = text.len().min(page.len());
-    Ok(text.as_bytes()[..most] == page.as_bytes()[..most])
+    let most = text.len().min(page.text.len());
+    text.as_bytes()[..most] == page.text.as_bytes()[..most]
 }
 /// The ID `row` has in the saved conversation.
 fn saved_row(rows: &[(String, String)], row: &str) -> Option<String> {
