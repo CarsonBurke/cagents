@@ -38,7 +38,7 @@ refresh() { # Record each login and its allowance in the daemon's cache.
 
 for home in .codex "$alternate"; do
     "$ne" env sh -c 'set -e; mkdir -p "$HOME/$1"; chmod 700 "$HOME/$1"
-        touch "$HOME/$1/fixture-rollouts"
+        touch "$HOME/$1/fixture-rollouts" "$HOME/$1/fixture-user-items"
         echo 2 >"$HOME/$1/fixture-turn-pause"' sh "$home"
 done
 limits .codex 60 5
