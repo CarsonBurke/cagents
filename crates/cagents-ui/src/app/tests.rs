@@ -5873,6 +5873,7 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
         Message::FocusCard(CardId::new()),
         Message::FocusAdjacent(crate::workspace::FocusDirection::Right),
         Message::ToggleContextInspector,
+        Message::InspectorToolbar(inspector_toolbar::Action::ShowFiles(focused)),
         Message::Repository(RepositoryAction::NewTerminal { card: focused }),
         // Opening in a new slot, from a sidebar row or the palette.
         Message::Sidebar(SidebarAction::OpenInNewSlot(sidebar::SelectionRow::Card(

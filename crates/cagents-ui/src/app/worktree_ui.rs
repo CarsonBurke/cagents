@@ -997,6 +997,16 @@ impl WorktreePathIndex {
         None
     }
 
+    /// Whether no checkout holds `directory`: none listed now or before, and
+    /// none `retired` knows.
+    fn none_holds(&self, directory: &Path, retired: impl Fn(&Path) -> bool) -> bool {
+        !directory.ancestors().any(|ancestor| {
+            self.first_row.contains_key(ancestor)
+                || self.former.contains(ancestor)
+                || retired(ancestor)
+        })
+    }
+
     /// Every worktree row at `path`.
     pub(super) fn rows(&self, path: &Path) -> &[(ProjectId, WorktreeId)] {
         self.rows.get(path).map_or(&[], Vec::as_slice)
@@ -2918,6 +2928,19 @@ impl Cagents {
             "{checkout:?}"
         );
         found
+    }
+
+    /// Whether `directory` is in no project: a folder of its own, rather than
+    /// one in a checkout that is or was listed. Until Projects has loaded (or
+    /// already lists a checkout), nothing can be said to lie outside them.
+    pub(super) fn lies_outside_projects(&self, directory: &Path) -> bool {
+        let projects_known = !self.worktree_paths.first_row.is_empty()
+            || (self.sidebar_model.data_state == crate::sidebar::SidebarDataState::Ready
+                && !self.sidebar_model.awaiting_device);
+        projects_known
+            && self.worktree_paths.none_holds(directory, |path| {
+                self.channel_ui.retired_worktree_projects.contains_key(path)
+            })
     }
 
     /// The listed worktree, or folder project, that holds `directory`: the

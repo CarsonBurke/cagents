@@ -533,6 +533,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::InspectorToolbar(
                 inspector_toolbar::Action::NewTerminal(_)
                     | inspector_toolbar::Action::ViewChanges(_)
+                    | inspector_toolbar::Action::ShowFiles(_)
             )
             | Message::NewBrowser
             | Message::OpenBrowserFromPage(_)

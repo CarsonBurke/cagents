@@ -3365,6 +3365,33 @@ pub struct ActiveWorktreeKey {
     pub canonical_path: PathBuf,
 }
 
+impl ActiveWorktreeKey {
+    /// The project no folder outside Projects has.
+    const NO_PROJECT: ProjectId = ProjectId::from_uuid(uuid::Uuid::nil());
+
+    /// What names `folder`, which Projects doesn't list, so that its files
+    /// are read and shown as a folder project's are. It is this run's alone:
+    /// never save it.
+    pub fn outside_projects(folder: PathBuf) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        // Rows are told apart by their worktree's id, so two such folders
+        // open at once need one each.
+        let mut hasher = DefaultHasher::new();
+        folder.hash(&mut hasher);
+        Self {
+            project_id: Self::NO_PROJECT,
+            worktree_id: WorktreeId::from_uuid(uuid::Uuid::from_u64_pair(0, hasher.finish())),
+            canonical_path: folder,
+        }
+    }
+
+    /// Whether this names a folder Projects doesn't list; see
+    /// [`Self::outside_projects`].
+    pub fn is_outside_projects(&self) -> bool {
+        self.project_id == Self::NO_PROJECT
+    }
+}
+
 /// The application's focused card, reduced to what selecting a worktree needs.
 ///
 /// `app.rs` maps its `CardKind` onto this; the sidebar deliberately cannot see

@@ -492,11 +492,14 @@ floats over the side. The sidebar's edge works the same way.
   shows a different worktree, or when you moved another section above that one;
   press either for the folder's details.
 - The icons beneath act on the pane's folder: a new terminal there, your editor,
-  and the file manager. In a chat, **View changes** opens what changed in an editor
-  beside it. In a terminal or an editor, the magnifier searches the files' text,
-  and an arrow appears while there are commits to pull or push. The **⋯** menu at
-  the end of the line has your other editors, **Copy branch**, and the folder's
-  details: the project, its path and the branch with its upstream. While a tab of
+  and its files. **Show files** lists the folder in an editor beside a chat, and in
+  the inspector itself for a terminal or an editor. It works the same in a window
+  of another computer, and for a folder that isn't in Projects. In a chat, **View
+  changes** opens what changed in an editor beside it. In a terminal or an editor,
+  the magnifier searches the files' text, and an arrow appears while there are
+  commits to pull or push. The **⋯** menu at the end of the line has your other
+  editors, **Show in file manager** on this computer, **Copy branch**, and the
+  folder's details: the project, its path and the branch with its upstream. While a tab of
   changes is shown it also has **Fetch**, and on **Changes** it has **Stash
   changes**, **Amend last commit** and how the changes are listed.
 - One row of tabs switches between the worktree's **Changes**, **Branch**,
