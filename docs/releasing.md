@@ -396,7 +396,8 @@ mise run mobile:release -- --ref "$sha" \
   --output "/var/tmp/cagents-android-$sha"
 ```
 
-Gradle creates the unsigned release APK from the exported commit. The
+The exported commit must include the [reviewed Android dependency checksums](development.md#android-dependency-checksums).
+Gradle checks them in strict mode as it builds the unsigned release APK. The
 packager checks the keystore against the pinned certificate, signs with
 `apksigner`, then verifies the signature and the APK's production package
 ID and version. The APK gets `versionName` from the Cargo release version and
