@@ -1545,7 +1545,7 @@ const ROW_CHEVRON_ROOM: f32 = 2.0 * step::GAP_S + design::COMPACT_ICON_SIZE as f
 fn row_actions<'a>(
     row: Element<'a, Message>,
     actions: Element<'a, Message>,
-    room: Rc<Room>,
+    room: std::rc::Rc<Room>,
     pinned: bool,
 ) -> Element<'a, Message> {
     let actions = widget::container(action_pill(actions))
