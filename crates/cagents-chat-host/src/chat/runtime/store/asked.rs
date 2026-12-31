@@ -169,8 +169,9 @@ mod tests {
             },
             ..text(&format!("tool-{index}"), Role::Assistant, "")
         }));
-        let store = store(items);
-        let asked = store.reader().asked(0).unwrap();
+        let mut store = store(items);
+        let reader = store.reader().unwrap();
+        let asked = reader.asked(0).unwrap();
         assert_eq!(
             asked
                 .messages
@@ -184,7 +185,7 @@ mod tests {
         );
         assert!(asked.opening && !asked.gap);
         // Typed before the person took the conversation over.
-        let later = store.reader().asked(10).unwrap();
+        let later = reader.asked(10).unwrap();
         assert!(later.messages.is_empty() && !later.opening);
     }
 
@@ -195,7 +196,7 @@ mod tests {
         items.extend(
             (1..9).map(|index| text(&index.to_string(), Role::User, &format!("message {index}"))),
         );
-        let asked = store(items).reader().asked(0).unwrap();
+        let asked = store(items).reader().unwrap().asked(0).unwrap();
         assert!(asked.gap && asked.opening);
         let first = &asked.messages[0];
         assert_eq!(
@@ -221,7 +222,7 @@ mod tests {
             text(id, Role::User, &shown)
         };
         let kept = |items| {
-            let asked = store(items).reader().asked(0).unwrap();
+            let asked = store(items).reader().unwrap().asked(0).unwrap();
             let messages: Vec<_> = asked
                 .messages
                 .into_iter()

@@ -30,6 +30,11 @@ impl Serialize for ProtocolError {
                 ProtocolErrorCode::InvalidRequest
             }
             code if peer_encoding::encoding_before(failure::TYPED_REFUSALS) => code.legacy_code(),
+            ProtocolErrorCode::UntraceableChatOwner
+                if peer_encoding::encoding_before(failure::UNTRACEABLE_CHAT_OWNER) =>
+            {
+                ProtocolErrorCode::UnprovenChatOwner
+            }
             code @ ProtocolErrorCode::AccountSwitchSourceClosed
                 if peer_encoding::encoding_before(failure::ACCOUNT_SWITCH_SOURCE_CLOSED) =>
             {
@@ -129,6 +134,8 @@ pub enum ProtocolErrorCode {
     TerminalHandoffSourceClosed,
     /// An unlisted managed account and whether its home can be restored.
     ManagedAccountRemoved(RemovedAccount),
+    /// No process check in this boot can rule out another writer of this chat.
+    UntraceableChatOwner,
 }
 
 pub fn validate_proof(

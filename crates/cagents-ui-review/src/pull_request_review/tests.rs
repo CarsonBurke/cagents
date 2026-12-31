@@ -966,6 +966,20 @@ fn returning_to_a_stale_review_reads_it_through_the_shared_pacing() {
     assert!(!state.refreshing);
 }
 
+/// A failure outranks a review the row waits for, wherever each stands.
+#[test]
+fn a_browser_row_colors_only_its_most_pressing_fact() {
+    let fact = |label: &'static str, tone| (Cow::Borrowed(label), tone);
+    let facts = [
+        fact("#48", None),
+        fact("Changes requested", Some(FactTone::Waits)),
+        fact("Checks failing", Some(FactTone::Failed)),
+    ];
+    assert_eq!(colored_fact(&facts), Some(2));
+    assert_eq!(colored_fact(&facts[..2]), Some(1));
+    assert_eq!(colored_fact(&facts[..1]), None);
+}
+
 /// The review and the browser keep themselves current, so neither has a
 /// control for reading them again; a list that fails offers Try again.
 #[test]

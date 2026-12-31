@@ -73,7 +73,7 @@ impl Actor {
             .store
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .reader();
+            .reader()?;
         let mut checked = Vec::new();
         let mut items = match reader.receipt_candidates(&self.receipt_retries.pending, &mut checked)
         {

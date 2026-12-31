@@ -733,11 +733,14 @@ pub fn activity_color(theme: &Theme) -> Color {
 }
 
 /// Something needs the user before it can go on: an agent waiting for
-/// permission, an answer or input, or stopped by a usage limit; or a caution
-/// the user should weigh. A failure is [`destructive_color`]. Never a count,
-/// routine progress or a durable fact such as uncommitted changes. The stock
-/// themes paint it yellow, an amber on a light theme
+/// permission, an answer or input, or stopped by a usage limit; or a loss
+/// the user should weigh before they confirm. A failure is
+/// [`destructive_color`]. Never a count, routine progress, a budget running
+/// low, a setting that is off or a durable fact such as uncommitted changes.
+/// The stock themes paint it yellow, an amber on a light theme
 /// (`settings::shell_palette`).
+///
+/// It appears once for one thing: on its mark or on its words, not both.
 ///
 /// This is the tone at the strength of a mark: a glyph, a frame or a gauge.
 /// Text in it takes [`warning_text`], which keeps it legible.
@@ -749,6 +752,10 @@ pub fn success_color(theme: &Theme) -> Color {
     theme.cosmic().success.base.into()
 }
 
+/// A failure the user needs to know about, or what a press destroys. Never an
+/// ordinary end, such as a closed pull request, a deleted file or a budget
+/// that is used up; a removed line of a diff has its own [`removed_text`]. Like
+/// [`warning_color`], it is on the mark or on the words, not both.
 pub fn destructive_color(theme: &Theme) -> Color {
     theme.cosmic().destructive.base.into()
 }
@@ -878,7 +885,8 @@ pub fn timeline_text(theme: &Theme) -> text::Style {
     ink(timeline_color(theme))
 }
 
-/// Text that reports a failure the reader is expected to act on.
+/// Text that says what waits for the reader, or what they would lose, where no
+/// mark beside it has [`warning_color`].
 pub fn warning_text(theme: &Theme) -> text::Style {
     ink(tone_text_color(theme, warning_color(theme)))
 }
@@ -978,7 +986,8 @@ fn luminance(color: Color) -> f32 {
     0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
 }
 
-/// Text that reports an error the reader has to correct.
+/// Text that reports a failure, where no mark beside it has
+/// [`destructive_color`].
 pub fn destructive_text(theme: &Theme) -> text::Style {
     ink(destructive_color(theme))
 }
@@ -1053,29 +1062,10 @@ pub fn added_line_wash(theme: &Theme) -> Color {
     }
 }
 
-/// Where a budget stops being a detail and becomes a decision.
-///
-/// Below the first threshold the figure is background. Above the second the
-/// reader has to compact or lose the thread, so detailed budget bars use the
-/// tone the shell uses for everything else that is about to go wrong.
+/// How full a budget is once it is low, and once it is nearly gone. Being low is
+/// ordinary, so it is said in quiet text.
 pub const BUDGET_WARNING: f32 = 0.75;
 pub const BUDGET_CRITICAL: f32 = 0.9;
-
-/// The tone a budget that is `used` full is drawn in.
-///
-/// Detailed usage bars carry this urgency at every level. Compact radial
-/// gauges stay neutral while healthy, so a row of accounts does not become a
-/// row of competing colors, and take the warning or destructive tone only
-/// once their budget is in trouble.
-pub fn budget_tone(used: f32) -> fn(&Theme) -> Color {
-    if used > BUDGET_CRITICAL {
-        destructive_color
-    } else if used > BUDGET_WARNING {
-        warning_color
-    } else {
-        accent_color
-    }
-}
 
 /// Every theme the shell can be given, by name: the desktop's own, those it
 /// makes from its high-contrast ones, and each the settings offer.
@@ -1471,23 +1461,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Detailed budget bars share these thresholds, so a budget that has
-    /// crossed one must not still be drawn as background.
-    #[test]
-    fn a_budget_changes_tone_where_it_becomes_a_decision() {
-        // Resolvers are compared by address, because the tone is a function of
-        // the fraction and a theme is not available in a unit test.
-        let tone = |used: f32| budget_tone(used) as *const () as usize;
-        let accent = accent_color as fn(&Theme) -> Color as *const () as usize;
-        let warning = warning_color as fn(&Theme) -> Color as *const () as usize;
-        let destructive = destructive_color as fn(&Theme) -> Color as *const () as usize;
-        assert_eq!(tone(0.0), accent);
-        assert_eq!(tone(BUDGET_WARNING), accent);
-        assert_eq!(tone(BUDGET_WARNING + 0.01), warning);
-        assert_eq!(tone(BUDGET_CRITICAL), warning);
-        assert_eq!(tone(BUDGET_CRITICAL + 0.01), destructive);
-        assert_eq!(tone(1.0), destructive);
     }
 }

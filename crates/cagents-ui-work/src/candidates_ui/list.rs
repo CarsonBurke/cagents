@@ -1069,6 +1069,12 @@ impl<'a> View<'a> {
         Some((said.into_owned(), class(theme).color?))
     }
 
+    /// The color of the status mark of `row`.
+    #[cfg(test)]
+    pub(super) fn status_color(&self, row: &'a Row, theme: &Theme) -> Option<iced::Color> {
+        self.entry(row).look().map(|(_, tone)| tone(theme))
+    }
+
     /// Everything a row says, looked up.
     fn entry(&self, row: &'a Row) -> Entry<'a> {
         let state = self.state;
@@ -1180,7 +1186,8 @@ impl<'a> View<'a> {
             .or_else(|| self.sent_back(entry, halt))
             .or_else(|| {
                 let trouble = entry.trouble().into_iter().next()?;
-                Some((trouble.into(), design::destructive_text as _))
+                // Its status mark has the color.
+                Some((trouble.into(), design::muted_text as _))
             })
             .or_else(|| {
                 let (needs, stopped) = needs?;
@@ -1193,12 +1200,9 @@ impl<'a> View<'a> {
             })
             // Its status mark says so beside any of the others.
             .or_else(|| {
-                let class: TextClass = if entry.left_behind() {
-                    design::warning_text
-                } else {
-                    design::muted_text
-                };
-                entry.unpushed().then(|| (UNPUSHED.into(), class))
+                entry
+                    .unpushed()
+                    .then(|| (UNPUSHED.into(), design::muted_text as _))
             });
         let comment = entry
             .item
@@ -1802,7 +1806,20 @@ impl<'a> Entry<'a> {
     /// pushed, changes nobody committed, that GitHub is still checking for
     /// conflicts, or that its checks passed.
     fn status(&self) -> Element<'a, Action> {
-        let look = if !self.blocked().is_empty() {
+        let slot = widget::container(match self.look() {
+            Some((icon, tone)) => tooltip(
+                sized_glyph(icon, tone, design::COMPACT_ICON_SIZE),
+                self.said().join("\n"),
+            ),
+            None => widget::Space::new().into(),
+        });
+        slot.center_x(f32::from(design::LEADING_ICON_SIZE)).into()
+    }
+
+    /// The glyph and tone of that mark. It alone has the color of what it
+    /// stands for: the words beside it are quiet.
+    fn look(&self) -> Option<(Icon, Toned)> {
+        if !self.blocked().is_empty() {
             Some((Icon::Warning, design::destructive_color as Toned))
         } else {
             match self.checks_summary().map(|checks| checks.worst) {
@@ -1823,15 +1840,7 @@ impl<'a> Entry<'a> {
                 }
                 worst => worst.map(ui_controls::check_state_look),
             }
-        };
-        let slot = widget::container(match look {
-            Some((icon, tone)) => tooltip(
-                sized_glyph(icon, tone, design::COMPACT_ICON_SIZE),
-                self.said().join("\n"),
-            ),
-            None => widget::Space::new().into(),
-        });
-        slot.center_x(f32::from(design::LEADING_ICON_SIZE)).into()
+        }
     }
 
     /// When it last changed, and what that was.

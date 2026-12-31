@@ -513,7 +513,6 @@ impl<'a> RequestCard<'a> {
                 } else {
                     "This change can’t be shown here."
                 })
-                .class(cosmic::theme::Text::Custom(design::warning_text))
                 .into(),
             );
         }

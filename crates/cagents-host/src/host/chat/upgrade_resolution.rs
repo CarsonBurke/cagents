@@ -175,6 +175,7 @@ pub(in crate::host) fn resolve(
     source: &Session,
 ) -> Result<Session, ProtocolError> {
     resolve_with_policy(host, client, source, MissingProvider::Reconnect)
+        .inspect_err(|refusal| log_refusal(source, refusal))
 }
 
 pub(in crate::host) fn resolve_existing(
@@ -183,6 +184,19 @@ pub(in crate::host) fn resolve_existing(
     source: &Session,
 ) -> Result<Session, ProtocolError> {
     resolve_with_policy(host, client, source, MissingProvider::LeaveStopped)
+        .inspect_err(|refusal| log_refusal(source, refusal))
+}
+
+/// Logs the kind of refusal: its words can name a folder or an account.
+fn log_refusal(source: &Session, refusal: &ProtocolError) {
+    tracing::warn!(
+        name: "chat_resolve_refused",
+        chat = %source.id,
+        provider = ?source.launch.provider,
+        code = ?refusal.code,
+        retryable = refusal.retryable,
+        "a chat from before the daemon started was not found again"
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -429,6 +443,14 @@ fn resolve_with_policy(
             } else {
                 state.chat_resolutions.remove(&client);
             }
+            return Ok(resolved);
+        }
+        if super::keeps_ended(&record.handle()) {
+            // Its helper vouches only for a live attachment, so asking it would
+            // refuse this chat for as long as the helper stays. The source was
+            // matched above and there is no agent to reach: the chat opens like
+            // any other ended one, and a message continues it.
+            state.chat_resolutions.remove(&client);
             return Ok(resolved);
         }
         let session = record.session();
