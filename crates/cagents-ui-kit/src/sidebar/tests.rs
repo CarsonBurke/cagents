@@ -23897,6 +23897,35 @@ fn a_channel_describes_the_members_its_badge_counts() {
         row("main", 0, shells).tooltip_for_test(),
         "main\n2 Terminals"
     );
+
+    // Chats that go on without a tab, beside nothing, a chat and an agent.
+    let nobody = ChannelMembers::default();
+    for (chats, members, tooltip, name) in [
+        (
+            0,
+            nobody,
+            "main · 1 chat without a tab",
+            "Open channel main, 1 chat without a tab",
+        ),
+        (
+            1,
+            nobody,
+            "main · 1 chat · 1 chat without a tab",
+            "Open channel main, 1 chat, 1 chat without a tab",
+        ),
+        (
+            1,
+            agent,
+            "main\nClaude Code, idle; 1 chat without a tab",
+            "Open channel main, Claude Code, idle; 1 chat without a tab",
+        ),
+    ] {
+        let channel = row("main", chats, members).with_chats_without_a_tab(1);
+        assert_eq!(channel.tooltip_for_test(), tooltip);
+        assert_eq!(channel.accessible_name_for_test(), name);
+    }
+    // A file or browser tab alone is no chat to count.
+    assert_eq!(row("main", 0, nobody).tooltip_for_test(), "main");
     assert_eq!(
         row("main", 1, agent).tooltip_for_test(),
         "main\nClaude Code, idle"

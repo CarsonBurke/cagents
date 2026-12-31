@@ -1354,6 +1354,8 @@ pub struct SidebarChannel {
     /// as cheap as comparing their other fields.
     pub members: ChannelMembers,
     pub chats: usize,
+    /// The chats that go on in the channel without a tab, beyond `chats`.
+    pub without_a_tab: usize,
     pub has_panes: bool,
     /// The creation rank the shared registry assigned. Carried on the row
     /// because the row is what gets ordered, and the registry's rank is the
@@ -1444,13 +1446,22 @@ impl SidebarChannel {
         self
     }
 
+    /// How many chats go on here without a tab; see [`Self::without_a_tab`].
+    pub fn with_chats_without_a_tab(mut self, count: usize) -> Self {
+        self.without_a_tab = count;
+        self.describe();
+        self
+    }
+
     /// What the row's tooltip and accessible name say, rebuilt from the row's
     /// own fields whenever one of them is set, so no builder's text depends
     /// on which ran first.
     ///
     /// A channel with someone in it is described by who is there, the
     /// members its mark's badge counts, followed by any other chats (#3593).
-    /// A channel with nobody in it says how many chats it holds.
+    /// A channel with nobody in it says how many chats it holds, if any.
+    /// Either says how many chats go on without a tab, which neither the mark
+    /// nor the badge shows.
     fn describe(&mut self) {
         let chats = |count: usize| match count {
             1 => "1 chat".to_owned(),
@@ -1458,12 +1469,16 @@ impl SidebarChannel {
         };
         let mut tooltip = self.title.clone();
         let mut name = format!("Open channel {}", self.title);
+        let without_a_tab = (self.without_a_tab != 0)
+            .then(|| format!("{} without a tab", chats(self.without_a_tab)));
         let members = if self.members.is_empty() {
-            let contents = chats(self.chats);
-            tooltip.push_str(" · ");
-            tooltip.push_str(&contents);
-            name.push_str(", ");
-            name.push_str(&contents);
+            let shown = (self.chats != 0).then(|| chats(self.chats));
+            for contents in shown.iter().chain(&without_a_tab) {
+                tooltip.push_str(" · ");
+                tooltip.push_str(contents);
+                name.push_str(", ");
+                name.push_str(contents);
+            }
             String::new()
         } else {
             let mut members = self.members.description();
@@ -1472,6 +1487,10 @@ impl SidebarChannel {
                 0 => {}
                 1 => members.push_str("; 1 other chat"),
                 count => members.push_str(&format!("; {count} other chats")),
+            }
+            if let Some(without_a_tab) = &without_a_tab {
+                members.push_str("; ");
+                members.push_str(without_a_tab);
             }
             members
         };
@@ -1547,6 +1566,7 @@ impl SidebarChannel {
             branch: None,
             members: ChannelMembers::default(),
             chats,
+            without_a_tab: 0,
             has_panes,
             ordinal,
             deletion: None,
