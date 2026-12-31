@@ -2233,6 +2233,8 @@ fn worktree(id: u128, branch: &str, dirty: bool) -> SidebarWorktree {
         Some(&StatusSnapshot {
             untracked_omitted: false,
             untracked_overflow: false,
+            untracked_overflow_count: 0,
+            untracked_overflow_at_least: false,
             head: crate::repository::HeadState::Unknown,
             tracking: TrackingState::NoUpstream,
             dirty: DirtyState {
@@ -23181,6 +23183,52 @@ fn too_many_untracked_files_are_said_and_never_called_clean() {
             "{texts:?}"
         );
     }
+}
+
+#[test]
+fn capped_untracked_files_show_first_entries_and_omitted_count() {
+    let mut snapshot = snapshot();
+    snapshot
+        .status
+        .entries
+        .retain(|entry| entry.area == ChangeArea::Untracked);
+    snapshot.status.untracked_omitted = false;
+    snapshot.status.untracked_overflow = true;
+    snapshot.status.untracked_overflow_count = 30_000;
+    snapshot.status.untracked_overflow_at_least = false;
+    let (model, state) = operation_panel(&snapshot);
+    let source = model.source_control.as_ref().expect("source control model");
+    assert!(
+        !source.commits_all(),
+        "Commit all must not silently leave overflowed untracked files behind"
+    );
+    assert!(source.commit_all_selection().is_empty());
+    assert!(
+        source.omits_untracked(),
+        "capped untracked overflow omits unlisted untracked files"
+    );
+    let texts = panel_texts(&model, &state);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.starts_with("Showing first 1 untracked files (30000 more).")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "30001"), "{texts:?}");
+
+    snapshot.status.untracked_overflow_at_least = true;
+    let (model, state) = operation_panel(&snapshot);
+    let source = model.source_control.as_ref().expect("source control model");
+    assert!(!source.commits_all());
+    assert!(source.omits_untracked());
+    let texts = panel_texts(&model, &state);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.starts_with("Showing first 1 untracked files (30000+ more).")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "30001+"), "{texts:?}");
 }
 
 /// Someone who wrote a message to amend one commit must see that another came

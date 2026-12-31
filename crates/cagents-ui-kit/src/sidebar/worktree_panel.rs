@@ -2764,6 +2764,19 @@ fn changes_section<'a>(
             .align_y(Alignment::Center)
             .into()
         });
+        let section_count = if overflow && expanded && !group.is_empty() {
+            let shown = group.rows().len();
+            let omitted = usize::try_from(source.untracked_overflow_count).unwrap_or(usize::MAX);
+            let total = shown.saturating_add(omitted);
+            Some(if source.untracked_overflow_at_least {
+                RowCount::at_least(total)
+            } else {
+                RowCount::exact(total)
+            })
+        } else {
+            (group.area != ChangeArea::Untracked || expanded && !overflow)
+                .then(|| RowCount::exact(group.rows().len()))
+        };
         column = column.push(panel_section(
             &source.key,
             section,
@@ -2775,16 +2788,33 @@ fn changes_section<'a>(
             // A count matters most while the rows are not drawn: a bare
             // "Unstaged" does not say it is folding forty files away. A
             // folded Untracked group was not walked, so it has no count.
-            (group.area != ChangeArea::Untracked || expanded && !overflow)
-                .then(|| RowCount::exact(group.rows().len())),
+            section_count,
             expanded,
             modal_open,
             actions,
             || {
-                if overflow {
+                if overflow && group.is_empty() {
                     design::caption(
                         "Too many files to list. If they don't belong in the repository, add their folder to .gitignore.",
                     )
+                    .into()
+                } else if overflow {
+                    let plus = if source.untracked_overflow_at_least {
+                        "+"
+                    } else {
+                        ""
+                    };
+                    let notice = format!(
+                        "Showing first {} untracked files ({}{} more). If they don't belong in the repository, add their folder to .gitignore.",
+                        group.rows().len(),
+                        source.untracked_overflow_count,
+                        plus,
+                    );
+                    widget::column::with_children(vec![
+                        change_group_view(state, source, group, picked, menus, modal_open, scope),
+                        design::caption(notice).into(),
+                    ])
+                    .spacing(4)
                     .into()
                 } else if group.is_empty() {
                     let noun = match group.area {

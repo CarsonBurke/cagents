@@ -3300,12 +3300,24 @@ impl PullRequestTone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RowCount {
     value: usize,
+    at_least: bool,
 }
 
 impl RowCount {
     /// A count of rows this application holds all of.
     const fn exact(value: usize) -> Self {
-        Self { value }
+        Self {
+            value,
+            at_least: false,
+        }
+    }
+
+    /// A lower-bound count when streaming stopped at an output cap (`N+`).
+    const fn at_least(value: usize) -> Self {
+        Self {
+            value,
+            at_least: true,
+        }
     }
 }
 
@@ -3317,7 +3329,11 @@ impl From<usize> for RowCount {
 
 impl std::fmt::Display for RowCount {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.value)
+        if self.at_least {
+            write!(formatter, "{}+", self.value)
+        } else {
+            write!(formatter, "{}", self.value)
+        }
     }
 }
 
