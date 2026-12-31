@@ -2,7 +2,7 @@
   {
     "tag": "v0.2.26",
     "date": "2026-12-31",
-    "headline": "A message reaches Claude while a command runs, and a Claude or Antigravity chat whose agent had stopped goes on again.",
+    "headline": "A message reaches Claude while a command runs, and a Claude or Antigravity chat whose agent had stopped goes on when you write.",
     "new": [
       "Write to Claude during a long command and it reads your message within seconds; the command goes on in the background. Needs Claude Code 2.1.354 or later.",
       "Read a pull request or an issue on a full-width page, and act on it there.",
@@ -14,7 +14,7 @@
       "A Claude or Antigravity chat whose agent had stopped goes on when you write, even if 0.2.25 left it stuck.",
       "A failed reply says once what went wrong, and long replies from Claude, Codex and Oh My Pi now offer Try again too.",
       "Switching channels shows its panes in place at once: they no longer stop halfway or slide in each time.",
-      "In long chats, history that stayed grey now loads by itself, or offers Retry."
+      "In long chats whose agent is running, history that stayed grey now loads by itself, or offers Retry."
     ],
     "install": [
       "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
