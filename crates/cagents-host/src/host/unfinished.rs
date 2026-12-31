@@ -1613,6 +1613,9 @@ pub(super) fn stops(host: &HostLock) -> Stops {
 /// they wrote, and a Stop pressed meanwhile is for that too. The caller holds
 /// neither the host nor the registry.
 pub(super) fn wrote(host: &HostLock, chat: TerminalId, who: Who, before: Stops) {
+    if who == Who::Person {
+        super::chat::transcript_flush::person_wrote(host, chat);
+    }
     if let Some(record) = lift_stop(host, chat, who, before) {
         record.keep();
     }
