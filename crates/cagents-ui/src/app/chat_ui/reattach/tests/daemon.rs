@@ -488,12 +488,14 @@ fn a_message_sent_during_the_quiet_reconnect_brings_an_ended_agent_back() {
             }
             write(&mut app, card, "Go on.");
             submit(&mut app, card);
-            // The attempt that is out, or that sending makes, only joins.
-            let server = daemon(proof("next"), Answers::Refuses(code, message));
-            let (intent, failure) = connect(&mut app, card);
-            assert!(failure.is_some());
-            assert_eq!(intent, chat::Intent::RestoreExisting);
-            assert!(!server.join().unwrap().contains(&Asked::Restore));
+            // An attempt that is already out only joins.
+            if attempts > 0 {
+                let server = daemon(proof("next"), Answers::Refuses(code, message));
+                let (intent, failure) = connect(&mut app, card);
+                assert!(failure.is_some());
+                assert_eq!(intent, chat::Intent::RestoreExisting);
+                assert!(!server.join().unwrap().contains(&Asked::Restore));
+            }
 
             let attempt = app.chat_ui.attempt(card).expect("one for the message");
             assert_eq!(attempt.intent, chat::Intent::Restore, "after {attempts}");

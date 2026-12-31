@@ -2779,14 +2779,8 @@ pub(super) mod tests {
                     make_attempt(&mut app, card);
                 }
                 let out = app.chat_ui.attempt(card).expect("an attempt is out");
-                // Sending asks to join it at once. The message waits by the
-                // next, which may start the agent.
-                let asked = if number == 0 {
-                    chat::Intent::RestoreExisting
-                } else {
-                    chat::Intent::Restore
-                };
-                assert_eq!(out.intent, asked, "attempt {number}");
+                // The message waits for the agent, so each may start it.
+                assert_eq!(out.intent, chat::Intent::Restore, "attempt {number}");
                 if arrives && number == 1 {
                     break;
                 }
@@ -2941,18 +2935,17 @@ pub(super) mod tests {
                 answer_start(app, target, Err(failure));
             };
             refuse(&mut app);
-            for _ in 0..2 {
+            for asked in 0..2 {
                 let runtime = chat_runtime(&app, card);
                 assert_eq!(runtime.start_blocked, Some(Reopen::NotAttached), "{case}");
                 assert_eq!(runtime.send_refusal(false), None, "{case}");
                 let said = visible_text(&app, card);
                 let place = |text: &str| said.iter().position(|said| said == text);
-                // What was sent meanwhile is said to be kept behind it.
-                assert!(
-                    said.iter()
-                        .any(|said| said.starts_with(stopped::JOIN_REFUSED)),
-                    "{case}: {said:?}"
-                );
+                let mut refused = stopped::JOIN_REFUSED.to_owned();
+                if sends && asked > 0 {
+                    refused.push_str(" Your message is kept.");
+                }
+                assert!(place(&refused).is_some(), "{case}: {said:?}");
                 assert!(place("Retry").is_some(), "{case}: {said:?}");
                 assert!(place("Details").is_some(), "{case}: {said:?}");
                 let headline = format!("{} didn't connect", provider.label());
