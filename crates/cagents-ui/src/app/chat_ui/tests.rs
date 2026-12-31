@@ -23694,7 +23694,7 @@ fn a_successful_retry_clears_the_failed_reopen_notice() {
     // than adding one beside it.
     let _ = app.update(Message::RetryCard(card));
     let attempt = chat_runtime_attempt(&app, card);
-    let later = "fixture: executable unavailable";
+    let later = "fixture: No authenticated native holder was available.";
     answer_start(&mut app, attempt, Err(chat::StartFailure::retry(later)));
     assert_eq!(app.notices.len(), 1);
     assert_eq!(attach_failure_details(&app, card).as_deref(), Some(later));

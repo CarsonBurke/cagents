@@ -141,6 +141,9 @@ const DAEMON_LOST_HEADLINE: &str = "This chat stopped when cagents disconnected.
 pub(in crate::app) enum Reopen {
     /// No later step is known to reopen it; the reason is under Details.
     Unproven,
+    /// The daemon wouldn't let this window join the chat, which may well run
+    /// there. Asking again only joins it, so no second agent starts.
+    NotAttached,
     /// A new boot proves the conversation's earlier process gone, and this
     /// card's own restore then prepares it again.
     AfterRestart,
@@ -192,7 +195,7 @@ impl Reopen {
 
     pub(in crate::app) fn headline(self, provider: Provider) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Unproven => HEADLINE,
+            Self::Unproven | Self::NotAttached => HEADLINE,
             Self::AfterRestart => return unproven_headline(provider, false).into(),
             Self::UnnamedAgent => UNNAMED_AGENT_HEADLINE,
             Self::UpdateRecovery => UPDATE_HEADLINE,
@@ -207,6 +210,7 @@ impl Reopen {
     pub(super) fn draft_headline(self) -> &'static str {
         match self {
             Self::Unproven
+            | Self::NotAttached
             | Self::AfterRestart
             | Self::UpdateStopped
             | Self::DaemonLost
@@ -232,8 +236,10 @@ impl Reopen {
             (Self::UpdateRecovery, _) => wait.guidance(draft),
             (Self::UnnamedAgent, _) => UNNAMED_AGENT_BODY.to_owned(),
             _ if draft => DRAFT_GUIDANCE.to_owned(),
-            // The headline says it all, and Retry is beside it.
-            (Self::UpdateStopped | Self::DaemonLost, _) => String::new(),
+            // The headline says it all, and Retry is beside it. A chat that
+            // couldn't be joined gives the daemon's reason instead (see
+            // `Runtime::stopped_with_offer`).
+            (Self::UpdateStopped | Self::DaemonLost | Self::NotAttached, _) => String::new(),
             (Self::ProjectClosed(_), _) => PROJECT_CLOSED_GUIDANCE.to_owned(),
             (Self::Unproven, true) => FRESH_EXPLANATION.to_owned(),
             (Self::Unproven, false) => CLOSE_GUIDANCE.to_owned(),
@@ -248,7 +254,9 @@ impl Reopen {
         match (self, fresh) {
             // It comes back by itself once the update's restore finishes.
             (Self::UpdateRecovery, _) | (Self::AfterRestart, false) => UNSENDABLE_UNTIL_RESTART,
-            (Self::UpdateStopped | Self::DaemonLost, _) => UNSENDABLE_UNTIL_REOPENED,
+            (Self::UpdateStopped | Self::DaemonLost | Self::NotAttached, _) => {
+                UNSENDABLE_UNTIL_REOPENED
+            }
             (Self::ProjectClosed(_), _) => UNSENDABLE_UNTIL_PROJECT_REOPENED,
             (Self::Unproven | Self::AfterRestart, true) => UNSENDABLE_UNTIL_FRESH,
             // Its pane shows no message box, only why it can't reopen and
@@ -269,7 +277,11 @@ impl Reopen {
     pub(super) fn offers_fresh(self) -> bool {
         !matches!(
             self,
-            Self::UpdateRecovery | Self::UpdateStopped | Self::DaemonLost | Self::ProjectClosed(_)
+            Self::UpdateRecovery
+                | Self::UpdateStopped
+                | Self::DaemonLost
+                | Self::NotAttached
+                | Self::ProjectClosed(_)
         )
     }
 
@@ -284,7 +296,7 @@ impl Reopen {
     pub(super) fn reopens_on_send(self) -> bool {
         matches!(
             self,
-            Self::UpdateStopped | Self::DaemonLost | Self::AfterRestart
+            Self::UpdateStopped | Self::DaemonLost | Self::NotAttached | Self::AfterRestart
         )
     }
 
@@ -299,6 +311,7 @@ impl Reopen {
     fn reopen_intent(self) -> Option<chat::Intent> {
         match self {
             Self::UpdateStopped => Some(chat::Intent::Start),
+            Self::NotAttached => Some(chat::Intent::RestoreExisting),
             Self::DaemonLost | Self::AfterRestart => Some(chat::Intent::RetryStart),
             Self::ProjectClosed(refused) => Some(refused),
             _ => None,

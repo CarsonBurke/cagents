@@ -40,7 +40,7 @@ mod publication;
 mod retirement;
 
 use handshake::*;
-pub use handshake::{Cancelled, SwitchCancel, is_parked_codex_retry_source};
+pub use handshake::{Cancelled, SwitchCancel, is_parked_codex_retry_source, says_not_reopened};
 pub use places::Place;
 use places::Places;
 use publication::*;

@@ -98,6 +98,8 @@ pub(super) enum EmptyPage {
     Starting,
     /// Its saved conversation is opening.
     OpeningSaved,
+    /// Its agent runs as far as is known, and the window is connecting to it.
+    Connecting,
     /// It has a saved conversation that only its agent can show.
     NeedsConnection,
     /// It is opening, and most do before there is a need to say so.
@@ -110,6 +112,7 @@ impl EmptyPage {
             Self::Unbegun => "Your chat appears here. Send a message to begin.",
             Self::Starting => "This chat is starting.",
             Self::OpeningSaved => "Opening the saved chat.",
+            Self::Connecting => "Connecting to this chat.",
             Self::NeedsConnection => "Earlier messages appear here once you send a new one.",
             Self::Quiet => "",
         }
@@ -252,7 +255,9 @@ impl Runtime {
             && !self.closed_elsewhere
             && !self.is_draft()
             && match self.rejoin {
-                reattach::Rejoin::Left | reattach::Rejoin::Lingering => true,
+                reattach::Rejoin::Left
+                | reattach::Rejoin::Lingering
+                | reattach::Rejoin::Settled => true,
                 // One that was connected is back with its own page in a
                 // moment.
                 reattach::Rejoin::Quiet => self.handle().is_none(),
@@ -266,6 +271,13 @@ impl Runtime {
         match self.empty_page_now() {
             EmptyPage::OpeningSaved | EmptyPage::Starting if self.page_is_quiet() => {
                 EmptyPage::Quiet
+            }
+            // Its first attempt was refused, and it is asked for again. No
+            // message is needed for that.
+            EmptyPage::NeedsConnection
+                if self.never_attached() && self.rejoin == reattach::Rejoin::Quiet =>
+            {
+                EmptyPage::Connecting
             }
             // It hasn't been asked for yet, or is back by itself.
             EmptyPage::NeedsConnection
@@ -282,7 +294,10 @@ impl Runtime {
     pub(super) fn page_is_on_its_way(&self) -> bool {
         (!self.disconnected && matches!(self.connection, Connection::Connecting))
             || match self.empty_page() {
-                EmptyPage::Starting | EmptyPage::OpeningSaved | EmptyPage::Quiet => true,
+                EmptyPage::Starting
+                | EmptyPage::OpeningSaved
+                | EmptyPage::Connecting
+                | EmptyPage::Quiet => true,
                 EmptyPage::Unbegun | EmptyPage::NeedsConnection => false,
             }
     }
@@ -556,12 +571,20 @@ impl Cagents {
     }
 
     /// Whether `card`'s page can be read now: its chat has no start under
-    /// way, or one that opens to its page and has had its time to answer.
+    /// way, or one that opens to its page and has had its time to answer, or
+    /// one that only repeats what was refused before.
     fn page_may_be_read(&self, card: CardId) -> bool {
         !self.chat_start_pending(card)
             || (self.chat_opens_to_page(card)
                 && matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
                     if !matches!(runtime.page_wait, Some((_, PageWait::Answer)))))
+            // One of the window's further attempts may take long to be refused.
+            || (self
+                .chat_ui
+                .attempt(card)
+                .is_some_and(|attempt| self.chat_ui.reattach.attaching(attempt.target))
+                && matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                    if runtime.never_attached()))
     }
 
     /// Whether the start `target` has to wait to take over `card`'s page: a
@@ -684,8 +707,14 @@ impl Cagents {
     /// Whether `card`, whose chat could not be reached, can still show that
     /// chat's saved conversation in place of a pane that failed.
     pub(super) fn opens_unconnected(&self, card: CardId, session: &chat::Session) -> bool {
+        session.launch.opens_saved_history() && self.opens_to_connect(card, session)
+    }
+
+    /// Whether `card` can wait as a chat that isn't connected, with its saved
+    /// conversation to read meanwhile or, where only its agent can show that,
+    /// none.
+    pub(super) fn opens_to_connect(&self, card: CardId, session: &chat::Session) -> bool {
         session.launch.session_id.is_some()
-            && session.launch.opens_saved_history()
             && session.terminal.is_none()
             && !self.is_saved_history_reader(card, session)
             && !self.shared_views.quarantined.contains(&card)
@@ -697,6 +726,40 @@ impl Cagents {
                 self.card_state(card).map(|state| &state.kind),
                 Some(CardKind::Chat(_))
             )
+    }
+
+    /// Whether `card` shows a chat that no connection has brought here.
+    pub(super) fn card_never_attached(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.never_attached())
+    }
+
+    /// Whether `failure` is the daemon's lasting refusal to let this window
+    /// join a chat that it only asked to join, or that was never connected
+    /// here. Nothing is known against the chat itself, which may be running.
+    pub(super) fn join_refused(
+        &self,
+        target: Target,
+        attempt: &Attempt,
+        failure: &chat::StartFailure,
+    ) -> bool {
+        // The pane of a chat being asked for again still goes by the start
+        // before, so it is looked up by its card.
+        let in_pane = matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(_)));
+        failure.recovery == chat::Recovery::Blocked
+            && attempt.shared_attachment.is_none()
+            && !attempt.upgrade_unsaved
+            && attempt.session.launch.session_id.is_some()
+            && !self.is_saved_history_reader(target.card, &attempt.session)
+            && match attempt.intent {
+                chat::Intent::RestoreExisting => true,
+                // That it can't be started again is another matter.
+                chat::Intent::Restore => {
+                    self.card_never_attached(target.card)
+                        && !chat::client::says_not_reopened(&failure.message)
+                }
+                _ => false,
+            }
+            && (in_pane || self.opens_to_connect(target.card, &attempt.session))
     }
 
     /// Opens `target`'s card as a chat that isn't connected, with whatever
@@ -877,7 +940,8 @@ mod tests {
     use crate::workspace_widget::WorkspaceViewportEvent;
 
     const THREAD: &str = "019c7714-3b77-74d1-9866-e1f484aae2ab";
-    const REASON: &str = "fixture: no authenticated history attachment was available";
+    /// How the daemon says that it doesn't run a chat.
+    const REASON: &str = "fixture: No authenticated history attachment was available";
 
     /// A chat a new window could not reach, on screen.
     fn unconnected(provider: Provider) -> (Cagents, CardId, Target) {

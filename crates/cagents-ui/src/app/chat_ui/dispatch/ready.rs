@@ -1225,6 +1225,17 @@ impl Cagents {
                     failure.recovery = chat::Recovery::Blocked;
                     failure.message = unnamed_agent_conversation(&attempt.session);
                 }
+                // The daemon refuses to join a chat it doesn't have as firmly
+                // as one it won't let in. Nothing is running that this window
+                // has to be let in to, so it is a saved chat like any other,
+                // which a message goes on with.
+                if failure.recovery == chat::Recovery::Blocked
+                    && attempt.intent == chat::Intent::RestoreExisting
+                    && self.card_never_attached(target.card)
+                    && reattach::says_not_running(&failure.message)
+                {
+                    failure.recovery = chat::Recovery::Retry;
+                }
                 let blocked = if unnamed_agent {
                     Some(blocked_recovery::Reopen::UnnamedAgent)
                 } else if account_source.is_none()
@@ -1240,6 +1251,8 @@ impl Cagents {
                         .is_some()
                 {
                     Some(blocked_recovery::Reopen::ProjectClosed(attempt.intent))
+                } else if self.join_refused(target, &attempt, &failure) {
+                    Some(blocked_recovery::Reopen::NotAttached)
                 } else {
                     blocked_recovery::Reopen::of(failure.recovery)
                 };
@@ -1279,6 +1292,20 @@ impl Cagents {
                 } else {
                     self.chat_ui.fresh_offers.remove(&target.card);
                 }
+                // The window goes on asking for a chat that it was to attach
+                // by itself. One that isn't running has nothing to attach.
+                let coming_up = failure.is_ownership_changing();
+                let asks_again = matches!(
+                    failure.recovery,
+                    chat::Recovery::Retry | chat::Recovery::Busy | chat::Recovery::Unresponsive
+                ) && !account_removed
+                    && attempt.shared_attachment.is_none()
+                    && !attempt.upgrade_unsaved
+                    && matches!(
+                        attempt.intent,
+                        chat::Intent::Restore | chat::Intent::RestoreExisting
+                    )
+                    && !reattach::says_not_running(&failure.message);
                 // A chat that only couldn't be reached, or that stopped with
                 // its service, still has its saved conversation to read, so
                 // it opens as one that isn't connected rather than as a pane
@@ -1288,6 +1315,8 @@ impl Cagents {
                 if matches!(
                     failure.recovery,
                     chat::Recovery::Retry
+                        | chat::Recovery::Busy
+                        | chat::Recovery::Unresponsive
                         | chat::Recovery::DaemonLost
                         | chat::Recovery::UpdateStopped
                         | chat::Recovery::AfterRestart
@@ -1300,11 +1329,13 @@ impl Cagents {
                             | chat::Intent::RestoreExisting
                             | chat::Intent::RetryStart
                     )
-                    && self.opens_unconnected(target.card, &attempt.session)
+                    && (self.opens_unconnected(target.card, &attempt.session)
+                        || (asks_again && self.opens_to_connect(target.card, &attempt.session)))
+                    || (blocked == Some(blocked_recovery::Reopen::NotAttached)
+                        && self.opens_to_connect(target.card, &attempt.session))
                 {
                     self.open_unconnected_chat(target, attempt.session.clone());
                 }
-                let coming_up = failure.is_ownership_changing();
                 let switch_notice = if let Some(CardRuntime::Chat(runtime)) =
                     self.cards.get_mut(&target.card)
                 {
@@ -1321,6 +1352,13 @@ impl Cagents {
                     runtime.resume_failed =
                         attempt.intent == chat::Intent::Resume && runtime.resumes_in_place();
                     runtime.set_disconnected(!runtime.resume_failed);
+                    // One its reader asked for, or sent a message with, says
+                    // that it failed and offers Retry.
+                    let asks_again = asks_again
+                        && matches!(
+                            runtime.connect,
+                            saved_view::Connect::Unasked | saved_view::Connect::Restoring
+                        );
                     if failure.recovery == chat::Recovery::Fresh {
                         // Connecting again wouldn't help, so the pane's line
                         // offers a new chat instead.
@@ -1355,12 +1393,12 @@ impl Cagents {
                         self.observe_agent_activity_for_card(target.card, None);
                         self.give_up_put_off(target)
                     };
-                    let coming_up = if coming_up {
+                    let again = if asks_again || coming_up {
                         self.chat_still_coming_up(target.card, Instant::now())
                     } else {
                         Task::none()
                     };
-                    Task::batch([given_up, coming_up])
+                    Task::batch([given_up, again])
                 } else if matches!(
                     self.card_state(target.card).map(|state| &state.kind),
                     Some(CardKind::Chat(_))

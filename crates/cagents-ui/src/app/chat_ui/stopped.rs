@@ -301,13 +301,19 @@ impl Runtime {
         if self.reconnects_quietly() {
             return true;
         }
-        if fresh_available || self.agent_may_still_run() {
+        // Why it couldn't be joined has to be read, also by who sends.
+        if fresh_available
+            || self.agent_may_still_run()
+            || self.start_blocked == Some(blocked_recovery::Reopen::NotAttached)
+        {
             return false;
         }
         if self.disconnected {
             self.reconnects_on_send()
                 && self.connect != saved_view::Connect::Failed
                 && !self.lost_at_work()
+                // It is asked for again because it may be running.
+                && !(self.never_attached() && self.rejoin.is_refused())
         } else {
             (self.resumes_on_send() && !self.resume_failed) || self.resumes_saved_on_send()
         }
@@ -365,6 +371,8 @@ impl Runtime {
         if let Some(reopen) = self.start_blocked {
             let guidance = if self.agent_may_still_run() {
                 blocked_recovery::unproven_guidance("Send again", unresumable, &self.computer())
+            } else if reopen == blocked_recovery::Reopen::NotAttached {
+                self.error.clone().unwrap_or_default()
             } else {
                 reopen.guidance(
                     unresumable,
@@ -578,7 +586,10 @@ impl Runtime {
                 ),
                 Some(("Start cagents", Press::Reconnect, enabled)),
             ),
-            reattach::Rejoin::Quiet | reattach::Rejoin::Lingering | reattach::Rejoin::Left => (
+            reattach::Rejoin::Quiet
+            | reattach::Rejoin::Lingering
+            | reattach::Rejoin::Settled
+            | reattach::Rejoin::Left => (
                 // One this window never reached lost nothing here.
                 if self.handle().is_some() {
                     format!("Lost the connection to this chat. {provider} may still be working.")
@@ -734,10 +745,7 @@ impl Runtime {
     /// [`Self::sends_by_reconnecting`], whatever is under way at the moment.
     fn reconnects_on_send(&self) -> bool {
         self.only_misses_its_connection()
-            && matches!(
-                self.rejoin,
-                reattach::Rejoin::Left | reattach::Rejoin::Lingering | reattach::Rejoin::Quiet
-            )
+            && (self.rejoin.is_for_the_reader() || self.rejoin == reattach::Rejoin::Quiet)
             && !self.terminal_handoff_stopped
             && missing_folder(&self.snapshot).is_none()
             && self.session.launch.session_id.is_some()
@@ -800,11 +808,7 @@ impl Runtime {
     /// Its pane speaks for the reason, or a message answers it, so the
     /// transcript doesn't repeat it.
     pub(super) fn connection_offer_stands(&self) -> bool {
-        self.only_misses_its_connection()
-            && matches!(
-                self.rejoin,
-                reattach::Rejoin::Left | reattach::Rejoin::Lingering
-            )
+        self.only_misses_its_connection() && self.rejoin.is_for_the_reader()
     }
 
     /// Whether this chat has lost its connection, and nothing else stands

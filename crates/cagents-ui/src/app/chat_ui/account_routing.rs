@@ -3888,6 +3888,7 @@ impl Cagents {
         self.chat_ui.phases.remove(&card);
         self.carry_unsent_chat(card, false);
         self.chat_ui.peer_started.remove(&card);
+        self.reattach_forget(card);
         self.cards.remove(&card);
         self.lifecycle.remove(card);
         self.resolve_notice(NoticeKey::ChatAttach(card));

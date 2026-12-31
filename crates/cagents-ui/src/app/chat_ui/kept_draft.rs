@@ -2722,11 +2722,8 @@ pub(in crate::app) mod tests {
             start,
             Err(chat::StartFailure::retry("The connection was lost.")),
         );
-        assert!(matches!(
-            app.cards.get(&reopened),
-            Some(CardRuntime::Failed(_))
-        ));
-        drop(app.update(Message::RetryCard(reopened)));
+        let target = chat_runtime(&app, reopened).target;
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
         assert!(app.chat_ui.attempt(reopened).is_some());
 
         drop(app.update(Message::EndCard(reopened)));
