@@ -976,11 +976,17 @@ fn changed_for_instance(
         }
         if matches!(
             &update,
-            Update::Activity { .. } | Update::Latest(_) | Update::ConversationNameChanged
+            Update::Activity { .. }
+                | Update::PromptAvailable
+                | Update::Latest(_)
+                | Update::ConversationNameChanged
         ) && let Some(flush) = host.services().transcript_flush()
-            && flush.is_pending(id)
         {
-            flush.launch_known(id, stream.current_session().launch);
+            if transcript_flush::stops(&update, stream.handle.is_idle()) {
+                flush.keep(id, Some(stream.current_session().launch));
+            } else if flush.is_pending(id) {
+                flush.launch_known(id, stream.current_session().launch);
+            }
         }
         match &update {
             Update::Activity { state, .. } if !stream.handle.is_ending() => {
