@@ -74,6 +74,10 @@ ask() { # opens Accounts and asks to remove the account
 for home in "$fixture/home/.codex" "$managed"; do
     "$ne" env sh -c 'set -e; mkdir -p "$1"; chmod 700 "$1"
         touch "$1/fixture-rollouts"
+        # Codex stops an idle chat only once it has said that it has no goal.
+        echo null >"$1/fixture-idle-goal.json"
+        # Prompts are reported, so the messages show in the chat.
+        touch "$1/fixture-user-items"
         now=$(date +%s)
         printf "{\"ordinaryUsageAllowed\":true,\"rateLimits\":{\"limitId\":\"codex\",\"planType\":\"plus\",\"primary\":{\"usedPercent\":5,\"windowDurationMins\":300,\"resetsAt\":%s},\"secondary\":{\"usedPercent\":40,\"windowDurationMins\":10080,\"resetsAt\":%s}}}\n" \
             "$((now + 4 * 3600))" "$((now + 3 * 86400))" >"$1/fixture-rate-limits.json"

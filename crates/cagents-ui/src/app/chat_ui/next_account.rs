@@ -212,6 +212,12 @@ impl Cagents {
             && (session.launch.session_id.is_some() || session.is_unstarted())
             && !self.chat_start_pending(card)
             && self.chat_working_session(card).is_none()
+            // The daemon can stop an idle Codex and open its chat again only
+            // on Linux.
+            && (cfg!(target_os = "linux")
+                || session.launch.provider != Provider::Codex
+                || !matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                    if runtime.handle().is_some_and(|handle| !handle.snapshot().exited)))
     }
 
     /// The account each draft shown here would start on.

@@ -356,44 +356,61 @@ impl Sweep {
     }
 }
 
+/// How long an account's removal waits for the providers that rest there, and
+/// how often it asks one again.
+const REST_PATIENCE: Duration = Duration::from_secs(3);
+const REST_RETRY: Duration = Duration::from_millis(100);
+
 /// Stops the idle providers of the chats that `uses` picks, however short they
 /// have been idle, as an account's removal asks. Each chat stays where it is,
 /// and its next message opens it again. What works, or can't be opened again,
 /// keeps running.
+///
+/// An idle Codex refuses at first: it stops only once it has said that no goal
+/// would set it going again, and it is asked for that then. So those that
+/// refuse are asked again for a while.
 pub(in crate::host) fn rest_chats(host: &SharedHost, uses: impl Fn(&Session) -> bool) {
     /// Later than any chat's prompt cache is kept.
     const ALWAYS_DUE: u64 = u64::MAX;
-    let (candidates, registry) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(registry) = state
-            .services
-            .execution_registry()
-            .filter(|_| serving(&state))
-        else {
-            return;
-        };
-        let candidates: Vec<_> = state
-            .chats
-            .iter()
-            .filter_map(|(&id, record)| {
-                // Only the current one names a conversation that was new here.
-                Some((
-                    idle_candidate(&state, id, record)?,
-                    record.current_session(),
-                ))
-            })
-            .collect();
-        (candidates, registry)
-    };
     let gate = crate::host::client::control_gate(host);
-    // Whether a chat uses the account reads its folder, so not under the lock.
-    for (candidate, _) in candidates.into_iter().filter(|(_, session)| uses(session)) {
-        let Some(_control) = gate.try_shared() else {
-            return;
+    let until = Instant::now() + REST_PATIENCE;
+    loop {
+        let (candidates, registry) = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(registry) = state
+                .services
+                .execution_registry()
+                .filter(|_| serving(&state))
+            else {
+                return;
+            };
+            let candidates: Vec<_> = state
+                .chats
+                .iter()
+                .filter_map(|(&id, record)| {
+                    // Only the current one names a conversation that was new here.
+                    Some((
+                        idle_candidate(&state, id, record)?,
+                        record.current_session(),
+                    ))
+                })
+                .collect();
+            (candidates, registry)
         };
-        if let Some(retirement) = Retirement::reserve(host, &registry, candidate, ALWAYS_DUE, 0) {
-            retirement.close(host);
+        let mut refused = false;
+        // Whether a chat uses the account reads its folder, so not under the lock.
+        for (candidate, _) in candidates.into_iter().filter(|(_, session)| uses(session)) {
+            let Some(_control) = gate.try_shared() else {
+                refused = true;
+                break;
+            };
+            refused |= !Retirement::reserve(host, &registry, candidate, ALWAYS_DUE, 0)
+                .is_some_and(|retirement| retirement.close(host));
         }
+        if !refused || Instant::now() >= until {
+            return;
+        }
+        std::thread::sleep(REST_RETRY);
     }
 }
 
@@ -1488,6 +1505,32 @@ mod tests {
             );
         }
         drop(courier);
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    /// Codex is asked for its goal only when it is told to stop, so its first
+    /// answer is no. A removal asks once, and mustn't be refused for that.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_idle_codex_rests_for_the_removal_of_its_account() {
+        if agent_execution::tests::isolated(
+            "host::chat::capacity::provider_retirement::tests::an_idle_codex_rests_for_the_removal_of_its_account",
+        )
+        .is_some()
+        {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let (_, source, handle) = codex_agent(&host, request, path.parent().unwrap());
+        at_rest(&host, source.id);
+
+        rest_chats(&host, |_| false);
+        assert!(!handle.provider_parked(), "it runs on another account");
+        rest_chats(&host, |session| session.id == source.id);
+        assert!(handle.provider_parked());
+        assert!(!handle.owns_work(), "nothing there keeps the account");
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
