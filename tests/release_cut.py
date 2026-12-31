@@ -3907,10 +3907,10 @@ exit "$status"
             self.assertEqual((len(asked), asked.count(ask)), (len(verdicts) + 1, 1))
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
         result, asked = ship("2 HTTP 502", "3 nobody has rehearsed it", "3 its rehearsal is going on",
-                             "3 its rehearsal is going on", "0 updates to it passed: 0.2.4 from 0.2.3 abc; untimed; failed once: app_tabs", "0")
+                             "3 its rehearsal is going on", "0 updates to it passed: 0.2.4 from 0.2.3 abc; untimed 436 ms; failed once: app_tabs", "0")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(re.findall(r"The update to it was rehearsed(.*) \(", result.stdout), [
-            "; how long people wait was not measured, as the build host was too busy; failed once: app_tabs", ""])
+            "; one wait took 436 ms, which is too long, but others' work on the build host can explain it; failed once: app_tabs", ""])
         # The last is for the draft's own archive, just before that is published.
         drafted = f"require {sha} --bundle {hashlib.sha256(b'the draft').hexdigest()}"
         self.assertEqual(asked, [require, require, ask, require, require, require, drafted])

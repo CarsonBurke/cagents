@@ -229,7 +229,7 @@ class Commands(unittest.TestCase):
             self.assertEqual([kind for kind, *_ in failures], expected)
         self.assertEqual(failures[0][1], "one look took 20100 ms, and 150 ms before the switch; "
                                          "it began -100 ms from the press")
-        self.assertEqual(failures[0][2], {"too_busy": False})
+        self.assertEqual(failures[0][2], {"waited_ms": 20100, "too_busy": False})
         # The limit is 600 ms, and others can have cost 400 of the measured second.
         for since, excused in (([(9.9, 10.65)], True), ([(9.9, 11.0)], False),
                                ([(10.95, 11.65)], False), ([(9.3, 10.1)], False),  # after it, and mostly before
@@ -238,7 +238,7 @@ class Commands(unittest.TestCase):
                                           (*before, *(("look", *times) for times in since))]
             with patch.object(proof.Traffic, "KINDS", ("look",)):
                 traffic.check_waits(10.0, 300, leg, measured)
-            self.assertEqual(failures[0][2], {"too_busy": excused})
+            self.assertEqual(failures[0][2]["too_busy"], excused)
         failures = []
         traffic.done = [("look", 9.9, 30.0, 0, "")]
         with patch.object(proof.Traffic, "KINDS", ("look",)):
@@ -1578,6 +1578,7 @@ class Busy(unittest.TestCase):
                 (329.2, 0.45, 0.8, True), (310.8, 0.42, 0.8, True), (386.0, 0.45, 0.8, True), (478.0, 0.46, 0.85, True),
                 (30000.0, 0.21, 1.0, False), (30000.0, 0.95, 0.9, False),
                 (900.0, 0.95, 0.1, False),  # the new version itself keeps the CPUs busy
+                (500.0, 0.9, 0.9, True), (501.0, 0.9, 0.9, False), (2500.0, 0.95, 0.95, False),  # it may, beside others
                 (465.0, 0.06, 1.0, False), (None, 0.9, 1.0, False)):
             with self.subTest(waited=waited, stalled=stalled, others=others):
                 self.assertEqual(proof.only_too_busy(leg(stalled, others), waited, 300), excused)

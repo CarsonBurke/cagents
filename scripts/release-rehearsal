@@ -557,7 +557,7 @@ def update_from(source, feed, kept, walk):
                 if any(unexplained):
                     raise Busy(f"too slow from {source} in one of two updates, which others' work doesn't explain")
                 once = [failure for failure in first if failure["kind"] not in TOO_SLOW]
-                failures, untimed = [], failures
+                failures, untimed = [], [failure for failure in (*first, *failures) if failure["kind"] in TOO_SLOW]
                 print(*(f"release-rehearsal: from {source}, not measured on a busy host: {told(failure)}" for failure in untimed),
                       sep="\n", flush=True)
     return failures, once, untimed
@@ -575,10 +575,16 @@ def in_full(failed):
     return {source: [told(failure) for failure in failures] for source, failures in failed.items()}
 
 
+def how_long(untimed):
+    """The longest wait nobody could tell the cause of, for a status."""
+    waits = [failure["waited_ms"] for failures in untimed.values() for failure in failures]
+    return f"{UNTIMED} {round(max(waits))} ms" if waits else ""
+
+
 def in_short(once):
     """What failed only the first time, for the end of a status, where GitHub leaves room for one name."""
     kinds = list(dict.fromkeys(failure["kind"] for failures in once.values() for failure in failures))
-    more = f" and {len(kinds) - 1} more" if len(kinds) > 1 else ""
+    more = f", +{len(kinds) - 1}" if len(kinds) > 1 else ""
     return f"; failed once: {kinds[0]}{more}" if kinds else ""
 
 
@@ -656,7 +662,7 @@ def rehearse(sha, artifact):
         "artifact": artifact, "covers": covers, "failed": in_full(failed), "failed_once": in_full(once),
         "not_measured": in_full(untimed),
         "seconds": {name: round(seconds) for name, seconds in took.items()}}, indent=2) + "\n")
-    note = "" if failed else f"{UNTIMED if untimed else ''}{in_short(once)}"  # what failed once isn't what refuses it
+    note = "" if failed else f"{how_long(untimed)}{in_short(once)}"  # what failed once isn't what refuses it
     # Written last, so that nothing before it can be taken for a pass.
     record(sha, "failure" if failed else "success", covers + note)
     (STATE / "tries" / sha).unlink(missing_ok=True)

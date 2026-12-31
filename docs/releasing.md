@@ -1024,8 +1024,9 @@ pictures are kept as `from-VERSION-first.*`. An app or a service that ended mean
 (`window_gone`, `service_gone`) is refused without a second try. If both were too slow,
 it failed, unless other people's work on the host explains it
 ([`too_busy`](development.md#proving-updates)). Explained in both, that limit was not
-measured, and the update passes if all else was looked at and held: the status ends in
-`; untimed`, `verdict.json` has the times under `not_measured`, and `ship` says so.
+measured, and the update passes if all else was looked at and held: the status then has the
+longest wait (`; untimed 436 ms`), `verdict.json` has all under `not_measured`, and `ship`
+says how long it was. More than 200 ms over the limit is never explained that way.
 Explained in one of the two, the status says "Can't tell", which is no pass, and counts as
 one of the three tries. A
 commit that qualified again has another bundle. `ask` with the digest of its archive has
