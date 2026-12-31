@@ -1655,7 +1655,8 @@ The gate of a native evidence build runs on the build host itself, and so
 leaves the line only once the connection to it closes. A build that already has
 its slot ends with its caller. If that is because the connection was lost, its
 place in line is kept in the same way, for 15 minutes from when the build host
-last heard from the caller or noticed the loss. The slot itself is free for
+last heard from the caller or noticed the loss. The next build inside the same
+`exec --hold` takes it at once. The slot itself is free for
 another build only once the lost command has ended there.
 
 A build that fails before any test ran, because something doesn't compile, leaves its

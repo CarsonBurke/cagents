@@ -1928,8 +1928,9 @@ fn bounded_allocation() {
             later.step_out()
         self.assertEqual(build.wait(timeout=120), 0)
 
-    def test_a_lost_connection_repeats_only_what_compiles_and_gave_no_output(self):
-        # An ssh whose connections of the moment are lost once `drop` is there.
+    def losing_ssh(self, unnoticed=0):
+        """Has every connection of the moment be lost once the file it returns is there, which the build host
+        notices `unnoticed` seconds later."""
         ssh = self.gate.parent / "ssh"
         ssh.rename(self.gate.parent / "ssh-there")
         drop = self.root / "drop"
@@ -1943,6 +1944,8 @@ fn bounded_allocation() {
             incoming = [0]
             while there.poll() is None:
                 if not later and os.path.exists(drop):
+                    subprocess.Popen(["sleep", "{unnoticed}"], pass_fds=[there.stdin.fileno()], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     there.stdin.close()
                     sys.exit(255)
                 if select.select(incoming, [], [], 0.05)[0]:
@@ -1959,6 +1962,10 @@ fn bounded_allocation() {
             sys.exit(there.returncode if there.returncode >= 0 else 1)
         """))
         ssh.chmod(0o755)
+        return drop
+
+    def test_a_lost_connection_repeats_only_what_compiles_and_gave_no_output(self):
+        drop = self.losing_ssh()
         log = self.host_home / ".cache/cagents-offload/crate/leases.log"
         # Clippy isn't installed for this toolchain everywhere, so a plain build stands for what repeats.
         for command, tries in ((["build"], 2), (["test"], 1),
@@ -1990,6 +1997,15 @@ fn bounded_allocation() {
                 grants = [json.loads(line)["returned"] for line in log.read_text().splitlines()[granted:]]
                 self.assertEqual(len(grants), tries)
                 self.assertEqual(grants[1:], [True] * (tries - 1))
+
+    def test_the_build_after_a_hold_lost_its_connection_has_its_place(self):
+        drop = self.losing_ssh(unnoticed=15)
+        log = self.host_home / ".cache/cagents-offload/crate/leases.log"
+        result = self.gate_run("exec", "--hold", "sh", "-c", f"cargo check && touch {drop} && sleep 1 && cargo check",
+                               env=self.remote_env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line)["returned"] for line in log.read_text().splitlines()], [False, True],
+                         result.stderr)
 
     def build_under_hold(self, held, *changed):
         """A gated build inside a hold whose lock is `held` and whose record

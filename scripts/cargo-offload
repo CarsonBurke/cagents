@@ -3953,6 +3953,10 @@ class Offload:
             if os.fstat(descriptor).st_uid != os.getuid():
                 return None
             fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if (held.get("host"), held.get("base")) == (self.host, base):
+                # It lost its connection, which the build host may not have
+                # noticed yet. Its place in line is this build's.
+                self.since = held.get("since")
             return None
         except BlockingIOError:
             pass
@@ -5019,6 +5023,7 @@ class Hold(Offload):
                 environment[HELD] = json.dumps({"host": self.host, "base": base, "top": top,
                                                 "slot": slot, "marker": self.marker,
                                                 "generation": self.slot_generation,
+                                                "since": self.since,
                                                 "lock": lock, "control": self.control})
                 status = self.execute(environment)
                 # A script may pass Cargo's failure on as its own.
