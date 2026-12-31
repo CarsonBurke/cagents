@@ -2605,6 +2605,7 @@ impl Application for Cagents {
                 #[cfg(not(target_os = "linux"))]
                 self.workspace_switcher()
             })
+            .or_else(|| self.unshown_workspace_switcher())
             .unwrap_or_else(|| iced::widget::Space::new().into());
         // The keyboard stays with the palette, a rename or the box, wherever it
         // is drawn: a press beneath it gives no control there the focus. Once

@@ -297,7 +297,7 @@ impl Cagents {
     /// but a dialog, is open over the whole window. The palette and renames
     /// are in front of the switcher.
     pub(super) fn window_layer_open(&self) -> bool {
-        self.modal_is_open() || (self.workspace_switcher_open() && !self.window_overlay_open())
+        self.modal_is_open() || (self.workspace_switcher_shown() && !self.window_overlay_open())
     }
 
     /// What is open over the whole window: the dialog, or else the
@@ -310,7 +310,7 @@ impl Cagents {
         })
     }
 
-    /// How the window keeps the workspace switcher while it is held.
+    /// How the window keeps the workspace switcher while it shows.
     ///
     /// Unlike a dialog, it is drawn in the window while its surface opens,
     /// so a hold shorter than that round trip still shows it. Once the
@@ -318,7 +318,7 @@ impl Cagents {
     /// presses the panes beneath would have had, so the switcher isn't laid
     /// out twice each frame it is held.
     pub(super) fn switcher_in_window(&self) -> Option<SwitcherInWindow> {
-        if !self.workspace_switcher_open() {
+        if !self.workspace_switcher_shown() {
             return None;
         }
         if !surfaces() {
@@ -821,7 +821,7 @@ impl Cagents {
             .shown
             .as_ref()
             .filter(|shown| shown.shows == Shows::Modal);
-        if !self.workspace_switcher_open() {
+        if !self.workspace_switcher_shown() {
             self.chrome_popup.switcher_in_window = false;
             self.chrome_popup.switcher_frame = SwitcherFrame::Unseen;
         }
@@ -965,7 +965,7 @@ impl Cagents {
             // none yet. The switcher has no control to focus; its list is
             // scrolled where the window's was.
             Shows::Modal => {
-                if let Some(since) = self.chrome_ui.workspace_preview_since
+                if let Some(since) = self.chrome_ui.workspace_switcher_shown
                     && !self.modal_is_open()
                 {
                     crate::ui_trace::latency_to_next_frame(
@@ -1538,6 +1538,31 @@ pub(super) mod tests {
         assert!(app.chrome_popup.shown.is_none());
     }
 
+    /// Until the held switcher shows, the window is as it was: no surface,
+    /// no frame watched for one, and the page in view and taking input.
+    #[test]
+    fn an_unshown_switcher_changes_nothing_over_a_page() {
+        let _surfaces = WithSurfaces::over_a_page();
+        let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app.window_geometry.width = 1600.0;
+        app.window_geometry.height = 1000.0;
+        let card = app.workspace.focused().expect("a pane");
+        app.cycle_right();
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert!(!app.window_layer_open());
+        assert_eq!(app.switcher_in_window(), None);
+        assert!(!app.pane_page_covered(card));
+        assert!(!app.pane_content_inputs_blocked(card));
+        assert_eq!(app.chrome_popup.switcher_frame, SwitcherFrame::Unseen);
+        assert!(shown_surface(&app).is_none());
+
+        app.wait_for_switcher();
+        drop(app.reconcile_chrome_popup(Task::none()));
+        switcher_drawn(&mut app);
+        assert!(shown_surface(&app).is_some());
+    }
+
     /// Over a page, the workspace switcher is a surface over the window, as
     /// a dialog is, which leaves the pages in view, and goes once the hold
     /// ends. Until that surface is up, the window draws it in full and
@@ -1550,7 +1575,7 @@ pub(super) mod tests {
         app.window_geometry.width = 1600.0;
         app.window_geometry.height = 1000.0;
         let card = app.workspace.focused().expect("a pane");
-        app.cycle_right();
+        app.show_switcher_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         switcher_drawn(&mut app);
         let (shows, surface) = shown_surface(&app).expect("the switcher's surface");
@@ -1596,7 +1621,7 @@ pub(super) mod tests {
         };
         for _ in 0..2 {
             assert_eq!(frames(&app), 0, "no frames are watched between holds");
-            app.cycle_right();
+            app.show_switcher_right();
             drop(app.reconcile_chrome_popup(Task::none()));
             assert_eq!(app.switcher_in_window(), Some(SwitcherInWindow::Kept));
             assert!(
@@ -1634,7 +1659,7 @@ pub(super) mod tests {
             shown_surface(&app).map(|(shows, _)| shows),
             Some(Shows::Popup(Popup::Phone))
         );
-        app.cycle_right();
+        app.show_switcher_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         switcher_drawn(&mut app);
         assert_eq!(
@@ -1655,7 +1680,7 @@ pub(super) mod tests {
         app.window_geometry.width = 1600.0;
         app.window_geometry.height = 1000.0;
         assert!(!app.workspace_switcher_takes_surface());
-        app.cycle_right();
+        app.show_switcher_right();
         assert!(app.window_layer_open());
         drop(app.reconcile_chrome_popup(Task::none()));
         assert!(shown_surface(&app).is_none(), "no surface");
@@ -1672,7 +1697,7 @@ pub(super) mod tests {
         assert!(app.modal_is_surface());
         PAGE_IN_VIEW.set(true);
         assert!(app.workspace_switcher_takes_surface());
-        app.cycle_right();
+        app.show_switcher_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         switcher_drawn(&mut app);
         assert_eq!(
@@ -1690,7 +1715,7 @@ pub(super) mod tests {
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.window_geometry.width = 1600.0;
         app.window_geometry.height = 1000.0;
-        app.cycle_right();
+        app.show_switcher_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         assert!(shown_surface(&app).is_none());
         open_dialog(&mut app, true);
@@ -1713,7 +1738,7 @@ pub(super) mod tests {
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.window_geometry.width = 1600.0;
         app.window_geometry.height = 1000.0;
-        app.cycle_right();
+        app.show_switcher_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         switcher_drawn(&mut app);
         let (_, surface) = shown_surface(&app).expect("the switcher's surface");
@@ -1741,7 +1766,7 @@ pub(super) mod tests {
             drop(app.update(Message::Sidebar(destination.clone())));
         }
         let previous = app.active_workspace_destination();
-        app.cycle_right();
+        app.show_switcher_right();
         let selected = app.workspace_switcher_selection();
         assert_ne!(selected, previous);
         drop(app.reconcile_chrome_popup(Task::none()));
@@ -1775,7 +1800,7 @@ pub(super) mod tests {
         app.window_geometry.width = 1600.0;
         app.window_geometry.height = 1000.0;
         let card = app.workspace.focused().expect("a pane");
-        app.cycle_right();
+        app.show_switcher_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         switcher_drawn(&mut app);
         let (_, surface) = shown_surface(&app).expect("the switcher's surface");
@@ -1792,7 +1817,7 @@ pub(super) mod tests {
         app.cancel_workspace_preview();
         drop(app.reconcile_chrome_popup(Task::none()));
         assert!(app.modal_is_surface());
-        app.cycle_right();
+        app.show_switcher_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         switcher_drawn(&mut app);
         assert_eq!(
@@ -1809,7 +1834,7 @@ pub(super) mod tests {
         app.core.set_main_window_id(Some(window::Id::unique()));
         let card = app.workspace.focused().expect("a pane");
         assert!(!app.pane_page_covered(card));
-        app.cycle_right();
+        app.show_switcher_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         assert!(app.chrome_popup.shown.is_none(), "no surface");
         assert!(app.window_switcher().is_some());
@@ -1827,7 +1852,7 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app(5);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.cycle_right();
+        app.show_switcher_right();
         let since = app.chrome_ui.workspace_preview_since.unwrap();
         let selected = app.workspace_history.cycle_index();
         let pointed = |x| Message::WorkspaceSwitcherPointed {
@@ -1857,7 +1882,7 @@ pub(super) mod tests {
         // into another row moves.
         app.cancel_workspace_preview();
         assert_eq!(app.chrome_ui.workspace_switcher_pointer, Pointer::Unseen);
-        app.cycle_right();
+        app.show_switcher_right();
         let since = app.chrome_ui.workspace_preview_since.unwrap();
         let selected = app.workspace_history.cycle_index();
         let at = |x| Message::WorkspaceSwitcherPointed {
@@ -1885,7 +1910,7 @@ pub(super) mod tests {
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app(20);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        app.cycle_right();
+        app.show_switcher_right();
         drop(app.select_workspace_preview(19));
         assert!(app.chrome_ui.workspace_switcher_scroll.current() > 0.0);
         drop(app.reconcile_chrome_popup(Task::none()));
