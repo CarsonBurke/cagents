@@ -3402,6 +3402,7 @@ impl Runtime {
         if let Some(refusal) = self.close_refusal_view() {
             content.push(refusal);
         }
+        let mut shows_reopen_wait = false;
         if self.closed_elsewhere {
             content.push(self.closed_draft_controls(transitioning));
         } else if waiting_for_workspace
@@ -3462,6 +3463,7 @@ impl Runtime {
                 || ((self.disconnected || self.provider_stopped())
                     && self.auth_error().is_none()))
         {
+            shows_reopen_wait = !waiting_for_workspace;
             content.push(self.stopped_controls(
                 transitioning,
                 matches!(transition, ViewTransition::Resuming),
@@ -4377,12 +4379,21 @@ impl Runtime {
                                 submission_waits
                                     .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
                             )
-                            .chain(self.reopen_wait_note().map(|why| {
-                                design::caption(why)
-                                    .live(Live::Polite)
-                                    .width(Length::Fill)
-                                    .into()
-                            }))
+                            .chain(
+                                shows_reopen_wait
+                                    .then(|| self.reopen_wait_note(fresh_available))
+                                    .flatten()
+                                    .map(|why| {
+                                        widget::container(
+                                            design::caption(why)
+                                                .live(Live::Polite)
+                                                .wrapping(iced::widget::text::Wrapping::Word)
+                                                .width(Length::Fill),
+                                        )
+                                        .padding([step::GAP_XS, step::GAP_S])
+                                        .into()
+                                    }),
+                            )
                             .chain(self.composer_note_view(
                                 provider_note.map(|text| ProviderNote {
                                     text,

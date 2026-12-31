@@ -871,6 +871,23 @@ impl Cagents {
         if self.workspace_holds_chat_start(card) || self.chat_start_pending(card) {
             return Task::none();
         }
+        let fresh_available = self.chat_offers_fresh_conversation(card);
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            if runtime
+                .start_blocked
+                .and_then(Reopen::reopen_intent)
+                .is_none()
+            {
+                return Task::none();
+            }
+            if let Some(refusal) = runtime.reconnect_attachment_refusal() {
+                runtime.note_attempt(refusal);
+                return Task::none();
+            }
+            if runtime.command_holds_reopen(fresh_available, false) {
+                return Task::none();
+            }
+        }
         if let Some(repository) = self.blocked_by_closed_project(card) {
             self.reopen_agent_project(card, repository);
             return Task::none();
@@ -879,13 +896,6 @@ impl Cagents {
             let Some(intent) = runtime.start_blocked.and_then(Reopen::reopen_intent) else {
                 return Task::none();
             };
-            if let Some(refusal) = runtime.reconnect_attachment_refusal() {
-                runtime.note_attempt(refusal);
-                return Task::none();
-            }
-            if runtime.command_holds_reopen() {
-                return Task::none();
-            }
             runtime.release_start_block();
             runtime.connect.ask();
             let session = runtime.return_session();

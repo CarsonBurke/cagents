@@ -292,8 +292,12 @@ impl Runtime {
             && self.attachment_inserts.count() == 0
     }
 
-    fn reopen_wait(&self) -> Option<(u64, &'static str)> {
-        let pending = self.commands.pending_change()?;
+    fn reopen_wait(&self, live_only: bool) -> Option<(u64, &'static str)> {
+        let pending = if live_only {
+            self.commands.live_pending_change()?
+        } else {
+            self.commands.pending_change()?
+        };
         let why = if pending.sent.is_some() || !pending.sent_attachments.is_empty() {
             "Wait for confirmation that your message went through, then try again."
         } else if pending.choice.is_some() {
@@ -305,24 +309,35 @@ impl Runtime {
     }
 
     /// Even when the button is already disabled, show what will unlock it.
-    pub(super) fn reopen_wait_note(&self) -> Option<&'static str> {
-        self.start_blocked.filter(|reopen| reopen.reopens())?;
-        if self.is_draft() || self.agent_may_still_run() {
+    pub(super) fn reopen_wait_note(&self, fresh_available: bool) -> Option<&'static str> {
+        let elsewhere = self.files_elsewhere.is_some() || crate::device::selected().is_some();
+        self.start_blocked
+            .filter(|reopen| reopen.reopens_from(elsewhere))?;
+        if self.closed_elsewhere
+            || self.is_draft()
+            || self.agent_may_still_run()
+            || self.comes_back_on_send(fresh_available)
+            || self.after_stop == AfterStop::Asked
+            || self.view_refused.is_some()
+            || self.capacity_refused()
+            || self.identity_refused()
+            || self.missing_cli_provider().is_some()
+        {
             return None;
         }
-        self.reopen_wait().map(|(_, why)| why)
+        self.reopen_wait(false).map(|(_, why)| why)
     }
 
     /// A press can race the redraw that disables the button, or the pane
     /// can acquire work while its new identity is being published.
-    pub(super) fn command_holds_reopen(&mut self) -> bool {
-        let Some((id, why)) = self.reopen_wait() else {
+    pub(super) fn command_holds_reopen(&mut self, fresh_available: bool, live_only: bool) -> bool {
+        let Some((id, why)) = self.reopen_wait(live_only) else {
             return false;
         };
         // A blocked pane already explains the wait, independently of any
-        // dismissible note. A deferred resume can lose that state before
-        // its answer arrives, so give it its own transient explanation.
-        if self.reopen_wait_note().is_none() {
+        // dismissible note. A deferred resume or hidden control can lack that
+        // caption, so give it its own transient explanation.
+        if self.reopen_wait_note(fresh_available).is_none() {
             self.note_while(composer_note::Cause::Reopening(id), why);
         }
         true

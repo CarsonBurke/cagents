@@ -3682,6 +3682,10 @@ pub(super) mod tests {
                 },
                 "Wait for confirmation of your settings change, then try again.",
             ),
+            (
+                Command::Interrupt,
+                "Wait for the previous action to finish, then try again.",
+            ),
         ] {
             let mut app = test_app();
             let card = working_chat_quietly_lost(&mut app, Instant::now());
@@ -3697,7 +3701,13 @@ pub(super) mod tests {
                     .push(pending, command, &runtime.snapshot)
                     .is_some()
             );
-            assert_eq!(runtime.reopen_wait_note(), Some(note));
+            // While sending alone would reopen the chat, no Retry bar is shown.
+            assert!(runtime.comes_back_on_send(false));
+            assert_eq!(runtime.reopen_wait_note(false), None);
+            // Once an explicit attempt failed, Retry is visible and explains the wait.
+            runtime.connect = saved_view::Connect::Failed;
+            assert!(!runtime.comes_back_on_send(false));
+            assert_eq!(runtime.reopen_wait_note(false), Some(note));
             assert_eq!(
                 runtime.stopped(false, false).primary,
                 Some((
@@ -3712,10 +3722,13 @@ pub(super) mod tests {
             assert!(!app.chat_start_pending(card));
             let runtime = chat_runtime_mut(&mut app, card);
             assert_eq!(runtime.composer_note(), Some("An unrelated warning"));
-            assert_eq!(runtime.reopen_wait_note(), Some(note));
+            assert_eq!(runtime.reopen_wait_note(false), Some(note));
+            runtime.closed_elsewhere = true;
+            assert_eq!(runtime.reopen_wait_note(false), None);
+            runtime.closed_elsewhere = false;
             assert!(runtime.commands.finish(42).is_some());
             assert_eq!(runtime.composer_note(), Some("An unrelated warning"));
-            assert_eq!(runtime.reopen_wait_note(), None);
+            assert_eq!(runtime.reopen_wait_note(false), None);
             assert_eq!(runtime.composer.text().trim_end(), "This draft stays here");
             drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
             assert!(app.chat_start_pending(card));
@@ -3743,7 +3756,7 @@ pub(super) mod tests {
                     .push(pending, command, &runtime.snapshot)
                     .is_some()
             );
-            assert_eq!(runtime.reopen_wait_note(), None);
+            assert_eq!(runtime.reopen_wait_note(false), None);
             assert_eq!(
                 runtime.stopped(false, false).primary,
                 Some((blocked_recovery::REOPEN_LABEL, stopped::Press::Reopen, true,))

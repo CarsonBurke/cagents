@@ -1100,6 +1100,15 @@ impl Commands {
             .find(|pending| pending.page.is_none() && !pending.seeks())
     }
 
+    /// The first live request already sent to the actor that must settle
+    /// before resuming it, ignoring history reads and put-off commands.
+    pub(super) fn live_pending_change(&self) -> Option<&PendingCommand> {
+        self.in_flight
+            .iter()
+            .chain(&self.ahead)
+            .find(|pending| !pending.is_put_off() && pending.page.is_none() && !pending.seeks())
+    }
+
     /// Whether a draft's first message is with the daemon, which has yet to
     /// answer for it.
     pub(super) fn first_prompt_awaits_receipt(&self) -> bool {
