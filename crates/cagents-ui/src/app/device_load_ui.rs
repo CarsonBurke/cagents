@@ -1300,8 +1300,8 @@ pub(super) mod tests {
             text.sync_values(&SharedDeviceLoad::new(reading(cpu, memory, disk)));
             text.disk_full
         };
-        assert!(!full(100, 100, CRITICAL_PERCENT - 1));
-        assert!(full(10, 10, CRITICAL_PERCENT));
+        assert!(!full(100, 100, u64::from(CRITICAL_PERCENT) - 1));
+        assert!(full(10, 10, u64::from(CRITICAL_PERCENT)));
     }
 
     #[test]
