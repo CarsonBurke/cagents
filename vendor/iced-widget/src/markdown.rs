@@ -134,7 +134,7 @@ impl Content {
 
         // Re-parse last item and new text
         for (item, source, broken_links) in
-            parse_with(&mut self.state, input, true, true)
+            parse_with(&mut self.state, input, true, true, None)
         {
             if !broken_links.is_empty() {
                 let _ = self.incomplete.insert(
@@ -174,7 +174,8 @@ impl Content {
                     };
 
                     if let Some((item, _source, _broken_links)) =
-                        parse_with(&mut state, &section.content, true, true).next()
+                        parse_with(&mut state, &section.content, true, true, None)
+                            .next()
                     {
                         self.items[*index] = item;
                     }
@@ -287,7 +288,44 @@ pub struct Run {
     pub strikethrough: bool,
     /// Whether the text is inline code.
     pub code: bool,
+    /// What is drawn in place of the text, if anything.
+    pub drawn: Option<Drawn>,
 }
+
+/// What an application draws in place of a [`Run`]'s text, such as math. The
+/// text is laid out as one clear box, for the application to draw over.
+#[derive(Debug, Clone)]
+pub struct Drawn {
+    /// The width of the box, in EM of the text around it.
+    pub advance: f32,
+    /// The height the box's line needs.
+    pub line_height: text::LineHeight,
+    /// What to draw, which only the application reads.
+    pub drawing: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl PartialEq for Drawn {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.drawing, &other.drawing)
+    }
+}
+
+impl Eq for Drawn {}
+
+/// Math that a parser was asked to read.
+#[derive(Debug, Clone, Copy)]
+pub struct Math<'a> {
+    /// The text between its dollar signs.
+    pub tex: &'a str,
+    /// Whether it is display math, between two dollar signs on each side.
+    pub display: bool,
+    /// The character straight after it.
+    pub next: Option<char>,
+}
+
+/// Makes the [`Run`] that shows some [`Math`]. The parser adds its link and
+/// the styles of the text around it.
+pub type ReadMath = fn(Math<'_>) -> Run;
 
 impl Text {
     fn new(spans: Vec<Span>) -> Self {
@@ -301,18 +339,21 @@ impl Text {
     /// Creates [`Text`] from its `runs`, to change one that
     /// [`parse`] made.
     pub fn from_runs(runs: impl IntoIterator<Item = Run>) -> Self {
-        Self::new(
-            runs.into_iter()
-                .map(|run| Span::Standard {
-                    text: run.text,
-                    strikethrough: run.strikethrough,
-                    link: run.link,
-                    strong: run.strong,
-                    emphasis: run.emphasis,
-                    code: run.code,
-                })
-                .collect(),
-        )
+        Self::new(runs.into_iter().map(Span::from).collect())
+    }
+
+    /// Returns what is [drawn] in place of text, each with the index of its
+    /// span among [`Text::spans`].
+    ///
+    /// [drawn]: Run::drawn
+    pub fn drawn(&self) -> impl Iterator<Item = (usize, &Drawn)> + '_ {
+        self.spans.iter().enumerate().filter_map(|(index, span)| {
+            if let Span::Drawn { drawn, .. } = span {
+                Some((index, drawn))
+            } else {
+                None
+            }
+        })
     }
 
     /// Returns the text as the [`Run`]s that [`Text::from_runs`] takes.
@@ -332,6 +373,13 @@ impl Text {
                 emphasis: *emphasis,
                 strikethrough: *strikethrough,
                 code: *code,
+                drawn: None,
+            },
+            Span::Drawn { text, link, drawn } => Run {
+                text: text.clone(),
+                link: link.clone(),
+                drawn: Some(drawn.clone()),
+                ..Run::default()
             },
             #[cfg(feature = "highlighter")]
             Span::Highlight { text, .. } => Run {
@@ -367,12 +415,37 @@ enum Span {
         emphasis: bool,
         code: bool,
     },
+    Drawn {
+        text: String,
+        link: Option<Uri>,
+        drawn: Drawn,
+    },
     #[cfg(feature = "highlighter")]
     Highlight {
         text: String,
         color: Option<Color>,
         font: Option<Font>,
     },
+}
+
+impl From<Run> for Span {
+    fn from(run: Run) -> Self {
+        match run.drawn {
+            Some(drawn) => Span::Drawn {
+                text: run.text,
+                link: run.link,
+                drawn,
+            },
+            None => Span::Standard {
+                text: run.text,
+                strikethrough: run.strikethrough,
+                link: run.link,
+                strong: run.strong,
+                emphasis: run.emphasis,
+                code: run.code,
+            },
+        }
+    }
 }
 
 impl Span {
@@ -412,6 +485,20 @@ impl Span {
                     span.color(style.link_color).link(link.clone())
                 } else {
                     span
+                }
+            }
+            Span::Drawn { text, link, drawn } => {
+                let span = span(text.clone())
+                    .font(style.font)
+                    .inline_box(drawn.advance)
+                    .line_height(drawn.line_height);
+
+                // Clear, but for the application to read the color from.
+                if let Some(link) = link.as_ref() {
+                    span.color(style.link_color.scale_alpha(0.0))
+                        .link(link.clone())
+                } else {
+                    span.color(Color::TRANSPARENT)
                 }
             }
             #[cfg(feature = "highlighter")]
@@ -494,14 +581,20 @@ impl Bullet {
 /// }
 /// ```
 pub fn parse(markdown: &str) -> impl Iterator<Item = Item> + '_ {
-    parse_with(State::default(), markdown, true, true)
+    parse_with(State::default(), markdown, true, true, None)
         .map(|(item, _source, _broken_links)| item)
 }
 
 /// Parses Markdown for a custom viewer that renders code blocks from their raw
 /// code. The styled `lines` in each [`Item::CodeBlock`] are left empty.
-pub fn parse_with_raw_code(markdown: &str) -> impl Iterator<Item = Item> + '_ {
-    parse_with(State::default(), markdown, false, false)
+///
+/// With `math`, what is between dollar signs is read as math and shown as it
+/// says.
+pub fn parse_with_raw_code(
+    markdown: &str,
+    math: Option<ReadMath>,
+) -> impl Iterator<Item = Item> + '_ {
+    parse_with(State::default(), markdown, false, false, math)
         .map(|(item, _source, _broken_links)| item)
 }
 
@@ -510,10 +603,11 @@ pub fn parse_with_raw_code(markdown: &str) -> impl Iterator<Item = Item> + '_ {
 /// source lines.
 pub fn parse_with_raw_code_and_ranges(
     markdown: &str,
+    math: Option<ReadMath>,
 ) -> impl Iterator<Item = (Item, Range<usize>)> + '_ {
     let base = markdown.as_ptr() as usize;
     let total = markdown.len();
-    parse_with(State::default(), markdown, false, true).map(
+    parse_with(State::default(), markdown, false, true, math).map(
         move |(item, source, _broken_links)| {
             let start = (source.as_ptr() as usize).saturating_sub(base);
             let end = start.saturating_add(source.len()).min(total);
@@ -618,6 +712,7 @@ fn parse_with<'a>(
     markdown: &'a str,
     prepare_code_lines: bool,
     front_matter: bool,
+    math: Option<ReadMath>,
 ) -> impl Iterator<Item = (Item, &'a str, HashSet<String>)> + 'a {
     enum Scope {
         List(List),
@@ -658,6 +753,11 @@ fn parse_with<'a>(
         OPTIONS
             | if front_matter {
                 FRONT_MATTER
+            } else {
+                pulldown_cmark::Options::empty()
+            }
+            | if math.is_some() {
+                pulldown_cmark::Options::ENABLE_MATH
             } else {
                 pulldown_cmark::Options::empty()
             },
@@ -724,6 +824,25 @@ fn parse_with<'a>(
     // We want to keep the `spans` capacity
     #[allow(clippy::drain_collect)]
     parser.filter_map(move |(event, source)| match event {
+        pulldown_cmark::Event::InlineMath(ref tex)
+        | pulldown_cmark::Event::DisplayMath(ref tex)
+            if !metadata =>
+        {
+            let run = math.expect("math is read only when asked for")(Math {
+                tex,
+                display: matches!(event, pulldown_cmark::Event::DisplayMath(_)),
+                next: markdown[source.end..].chars().next(),
+            });
+
+            spans.push(Span::from(Run {
+                link: link.clone(),
+                strong,
+                emphasis,
+                strikethrough,
+                ..run
+            }));
+            None
+        }
         pulldown_cmark::Event::Start(tag) => match tag {
             pulldown_cmark::Tag::Strong if !metadata => {
                 strong = true;

@@ -812,7 +812,7 @@ impl Cagents {
                 }
             }
             // Only a redraw, which every update brings.
-            Action::MathRendered | Action::EditPreviewsRead => {}
+            Action::EditPreviewsRead => {}
             Action::FlowAvailable => {
                 let targets: Vec<_> = self
                     .cards

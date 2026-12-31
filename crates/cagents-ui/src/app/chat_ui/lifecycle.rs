@@ -1802,7 +1802,6 @@ impl Cagents {
             subscriptions.push(find_navigation::availability());
         }
         if visible().next().is_some() {
-            subscriptions.push(Subscription::run(math_rendered));
             subscriptions.push(Subscription::run(edit_previews_read));
         }
         if visible().any(|runtime| runtime.inherits_antigravity_permissions()) {

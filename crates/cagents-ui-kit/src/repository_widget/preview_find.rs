@@ -71,6 +71,8 @@ struct Corpus {
     text: String,
     /// Each block's key and starting byte in `text`, in reading order.
     blocks: Vec<(usize, usize)>,
+    /// The bytes of each formula's TeX in `text`, in reading order.
+    formulas: Vec<Range<usize>>,
 }
 
 impl Corpus {
@@ -93,6 +95,12 @@ impl Corpus {
                     let spans = text.spans(style);
                     let plain: String = spans.iter().map(|span| span.text.as_ref()).collect();
                     self.push(text_key(text), &plain);
+                    let start = self.text.len() - plain.len();
+                    self.formulas.extend(
+                        crate::code_fence::math::formula_bytes(text)
+                            .into_iter()
+                            .map(|bytes| start + bytes.start..start + bytes.end),
+                    );
                 }
                 markdown::Item::CodeBlock { language, code, .. } => {
                     // A diagram draws as a picture; its source is not text
@@ -213,9 +221,18 @@ impl PreviewFind {
                         .filter(|(_, byte)| *byte == b'\n')
                         .map(|(index, _)| index + 1),
                 );
-                for (start, end) in &matches {
-                    let start = starts[start.line] + start.column;
-                    let end = starts[end.line] + end.column;
+                let matches: Vec<_> = matches
+                    .iter()
+                    .map(|(start, end)| {
+                        starts[start.line] + start.column..starts[end.line] + end.column
+                    })
+                    .collect();
+                // A formula is one box, so what is found in it is all of it,
+                // and once.
+                for Range { start, end } in crate::math::whole(&matches, &corpus.formulas)
+                    .iter()
+                    .cloned()
+                {
                     // A preview of nothing, or of pictures alone, has no block
                     // for a pattern that matches empty text to fall in.
                     let Some(block) = corpus
@@ -556,6 +573,18 @@ mod tests {
         let marks = find.marks(text_key(text), &target).unwrap();
         assert_eq!(marks.ranges, &[5..14]);
         assert_eq!(marks.current, Some(0));
+    }
+
+    #[test]
+    fn a_formula_is_found_once_and_marked_whole() {
+        let (items, find) = search("Take $x+x+x$ and x.\n", "x", FindOptions::default());
+        assert_eq!(find.total(), 2, "a formula is one box");
+        let markdown::Item::Paragraph(text) = &items[0] else {
+            panic!("expected the paragraph");
+        };
+        let target = Id::unique();
+        let marks = find.marks(text_key(text), &target).unwrap();
+        assert_eq!(marks.ranges, &[5..10, 15..16]);
     }
 
     #[test]

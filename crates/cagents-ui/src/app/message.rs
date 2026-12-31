@@ -5,6 +5,9 @@ use super::*;
 #[derive(Debug, Clone)]
 pub enum Message {
     MarkdownFencesReady,
+    /// Formulas in conversations or previews have been rasterized, which
+    /// drawing them again shows.
+    FormulasDrawn,
     /// Of this window and the programs before and after this one.
     Succession(succession::Event),
     Device(device_ui::Action),

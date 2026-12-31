@@ -2154,6 +2154,7 @@ impl Application for Cagents {
             part!("computer wake", self.computer_wake_subscription()),
             Subscription::run(crate::desktop_cursor_blink::stream).map(Message::CursorBlink),
             Subscription::run(crate::code_fence::updates).map(|()| Message::MarkdownFencesReady),
+            Subscription::run(cagents_ui_kit::math::updates).map(|()| Message::FormulasDrawn),
             part!("refresh", self.refresh_subscription()),
             part!("review request", self.review_request_subscription()),
             part!("git", self.git_subscription()),
@@ -2414,11 +2415,6 @@ impl Application for Cagents {
         if crate::ui_trace::is_opening() && !self.visible_panes_opening() {
             crate::ui_trace::opened();
         }
-        // Formulas are rasterized a texel to a device pixel of this window.
-        cagents_ui_transcript::chat_ui::math::set_pixel_scale(effective_surface_scale(
-            self.window_geometry.scale_factor,
-            self.settings.ui_scale,
-        ));
         let sidebar_mode = self.projects_sidebar_mode();
         let sidebar_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "sidebar");
         let sidebar = sidebar::view_in_window(

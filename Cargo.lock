@@ -1554,6 +1554,7 @@ dependencies = [
 name = "cagents-ui-kit"
 version = "0.0.0"
 dependencies = [
+ "ab_glyph",
  "accesskit_unix",
  "ashpd 0.13.13",
  "async-channel",
@@ -1582,10 +1583,14 @@ dependencies = [
  "notify",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
- "phf",
  "png 0.18.1",
  "pulldown-cmark",
  "qrcode",
+ "ratex-font",
+ "ratex-katex-fonts",
+ "ratex-layout",
+ "ratex-parser",
+ "ratex-types",
  "regex",
  "regex-syntax",
  "resvg",
@@ -1596,6 +1601,7 @@ dependencies = [
  "shlex 2.0.1",
  "tempfile",
  "thiserror 2.0.20",
+ "tiny-skia 0.11.4",
  "tokio",
  "tokio-util",
  "toml 1.1.4+spec-1.1.0",
@@ -1672,7 +1678,6 @@ dependencies = [
 name = "cagents-ui-transcript"
 version = "0.0.0"
 dependencies = [
- "ab_glyph",
  "async-channel",
  "blake3",
  "cagents",
@@ -1686,15 +1691,9 @@ dependencies = [
  "libcosmic",
  "memchr",
  "pulldown-cmark",
- "ratex-font",
- "ratex-katex-fonts",
- "ratex-layout",
- "ratex-parser",
- "ratex-types",
  "serde",
  "serde_json",
  "tempfile",
- "tiny-skia 0.11.4",
  "tokio",
  "tracing",
  "unicase",

@@ -3643,7 +3643,7 @@ impl Cagents {
                 cosmic::iced::core::animation::set_reduced_motion(prefs.reduced_motion);
                 Task::none()
             }
-            Message::MarkdownFencesReady => {
+            Message::MarkdownFencesReady | Message::FormulasDrawn => {
                 if !self.update_tail_may_close_or_commit() {
                     projection = Projection::Unchanged;
                 }
