@@ -239,7 +239,7 @@ impl Fixture {
 
     fn rotate_host_without_discovery(&mut self) {
         let mut proof = self.host.lock().unwrap().proof().clone();
-        proof.host_incarnation = "successor".into();
+        proof.host_incarnation = format!("{}-successor", proof.host_incarnation).into();
         let mut state = HostState::new(proof.clone());
         state.install_model(
             super::super::model::Registry::at(&self.root.join("registry.sqlite3")).unwrap(),
@@ -1524,8 +1524,9 @@ enum Ended {
 }
 
 /// A chat whose agent ended while its helper stayed, under the daemon that an
-/// update started. Returns it with the descriptor its window saved.
-fn ended_before_update(root: PathBuf, how: Ended) -> (Fixture, Session) {
+/// `updates` updates started. Returns it with the descriptor its window saved
+/// before the first.
+fn ended_before_updates(root: PathBuf, how: Ended, updates: usize) -> (Fixture, Session) {
     let mut fixture = Fixture::with_provider(
         root,
         Some((
@@ -1575,8 +1576,10 @@ fn ended_before_update(root: PathBuf, how: Ended) -> (Fixture, Session) {
     wait(|| handle.is_completed(), "the agent did not end");
     assert_eq!(handle.provider_parked(), how == Ended::PausedForIdleness);
     drop(handle);
-    fixture.rotate_host();
-    assert!(fixture.handle().is_completed());
+    for _ in 0..updates {
+        fixture.rotate_host();
+        assert!(fixture.handle().is_completed());
+    }
     (fixture, saved)
 }
 
@@ -1596,12 +1599,16 @@ fn prepare_resume(fixture: &Fixture, source: &Session) -> Session {
 
 /// Its window has the descriptor of the daemon before the update. The chat
 /// opens with its messages, and continues once its helper is proved gone.
-fn opens_and_continues_after_an_update(how: Ended) {
+fn opens_and_continues_after(how: Ended, updates: usize) {
     let Some(root) = isolated() else { return };
-    let (fixture, saved) = ended_before_update(root, how);
+    let (fixture, saved) = ended_before_updates(root, how, updates);
     // A window asks again whenever it is shown, and gets the same each time.
     let resolved = fixture.resolve(11, &saved).unwrap();
     assert_eq!(fixture.resolve(11, &saved).unwrap(), resolved);
+    assert!(
+        chat::is_upgrade_recovery(&saved, &resolved),
+        "{how:?}: a window takes only this for the chat it saved"
+    );
     let ServerResponse::ChatAttached { session, snapshot } = fixture.attach(11, &resolved).unwrap()
     else {
         panic!("expected the ended chat's attachment")
@@ -1616,18 +1623,19 @@ fn opens_and_continues_after_an_update(how: Ended) {
     let mut foreign = saved.clone();
     foreign.launch.recipe.arguments.push("--foreign".into());
     assert!(fixture.resolve(12, &foreign).is_err());
-    assert_eq!(
+    let launches = || {
         fs::read_to_string(fixture.root.join("launches"))
             .unwrap()
             .lines()
-            .count(),
-        1,
-        "{how:?}: opening it starts no agent"
-    );
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(launches().len(), 1, "{how:?}: opening it starts no agent");
 
     let next = prepare_resume(&fixture, &session);
     assert_ne!(next.id, saved.id, "{how:?}: a message starts a new agent");
     assert_eq!(next.launch.session_id, saved.launch.session_id);
+    assert!(chat::is_retained_resume_successor(&session, &next));
     assert!(!fixture.identity.record.root.is_current());
     assert!(
         super::super::agent_execution::registry(&fixture.host)
@@ -1639,6 +1647,34 @@ fn opens_and_continues_after_an_update(how: Ended) {
             .is_some(),
         "{how:?}: only once the ended helper is proved gone"
     );
+
+    let start = || {
+        process(
+            &fixture.host,
+            11,
+            ClientRequest::ChatStart {
+                session: next.clone(),
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        )
+    };
+    start().unwrap();
+    let successor = fixture.host.lock().unwrap().chats[&next.id].handle();
+    wait(
+        || successor.attachment_snapshot().ready,
+        "the successor did not start",
+    );
+    // Whatever a repeated request is answered, it starts nothing.
+    let _ = start();
+    assert_eq!(
+        launches()[1..],
+        [saved.launch.session_id.clone().unwrap()],
+        "{how:?}: one agent resumes the conversation"
+    );
+    successor.close().unwrap();
+    successor.finish_retained_close().unwrap();
 }
 
 #[test]
@@ -1647,7 +1683,7 @@ fn a_chat_whose_agent_was_killed_opens_and_continues_after_an_update() {
     if crate::retained_fixture::run_isolated() {
         return;
     }
-    opens_and_continues_after_an_update(Ended::Killed);
+    opens_and_continues_after(Ended::Killed, 1);
 }
 
 #[test]
@@ -1656,7 +1692,7 @@ fn a_chat_whose_agent_ended_by_itself_opens_and_continues_after_an_update() {
     if crate::retained_fixture::run_isolated() {
         return;
     }
-    opens_and_continues_after_an_update(Ended::ByItself);
+    opens_and_continues_after(Ended::ByItself, 1);
 }
 
 #[test]
@@ -1665,7 +1701,18 @@ fn a_chat_paused_for_being_idle_opens_and_continues_after_an_update() {
     if crate::retained_fixture::run_isolated() {
         return;
     }
-    opens_and_continues_after_an_update(Ended::PausedForIdleness);
+    opens_and_continues_after(Ended::PausedForIdleness, 1);
+}
+
+/// One that an earlier update already left stuck: its window still has the
+/// descriptor of the first daemon, and never saw the second.
+#[test]
+fn a_chat_stranded_by_an_earlier_update_opens_and_continues_after_the_next() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    opens_and_continues_after(Ended::Killed, 2);
 }
 
 /// An older window, or a phone, continues it with the descriptor it saved
@@ -1677,7 +1724,7 @@ fn a_saved_descriptor_from_before_the_update_continues_an_ended_chat() {
         return;
     }
     let Some(root) = isolated() else { return };
-    let (fixture, saved) = ended_before_update(root, Ended::Killed);
+    let (fixture, saved) = ended_before_updates(root, Ended::Killed, 1);
     let mut foreign = saved.clone();
     foreign.launch.recipe.arguments.push("--foreign".into());
     assert!(
