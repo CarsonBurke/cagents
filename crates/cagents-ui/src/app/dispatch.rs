@@ -3264,6 +3264,7 @@ impl Cagents {
             }
             Message::TrustProject { project, trusted } => self.trust_project(project, trusted),
             Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
+            Message::DeviceWorktreeCleanup(action) => self.update_device_worktree_cleanup(action),
             Message::SettingsDraftChanged { field, value } => {
                 if SettingsField::SHORTCUTS.contains(&field) {
                     self.palette.stop_listening();
@@ -4295,6 +4296,10 @@ impl Cagents {
         let start_page = projection_stage!("start_page", self.sync_start_page());
         let device_trust =
             projection_stage!("device_project_trust", self.sync_device_project_trust());
+        let device_worktree_cleanup = projection_stage!(
+            "device_worktree_cleanup",
+            self.sync_device_worktree_cleanup()
+        );
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
         projection_stage!(
@@ -4325,6 +4330,7 @@ impl Cagents {
             start_page,
             device_trust,
             takeover_reveal,
+            device_worktree_cleanup,
         ])
     }
 }

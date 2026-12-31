@@ -25,6 +25,12 @@ pub(super) struct State {
     /// it works with this computer, whose settings hold them.
     pub(super) device_trust: Option<device_project_trust::State>,
     pub(super) project_trust: chat_ui::TrustAnswers,
+    /// Automatic finished-worktree deletion policy of the device this window
+    /// works with. `None` when it works with this computer.
+    pub(super) device_worktree_cleanup: Option<device_worktree_cleanup::State>,
+    /// On-demand finished-worktree deletion status of other saved computers
+    /// when this window works with this computer.
+    pub(super) fleet_worktree_cleanup: device_worktree_cleanup::FleetState,
 }
 
 impl State {
@@ -45,6 +51,8 @@ impl State {
             reset_keyboard_nav: None,
             device_trust: None,
             project_trust: Default::default(),
+            device_worktree_cleanup: None,
+            fleet_worktree_cleanup: Default::default(),
         }
     }
 
@@ -753,6 +761,7 @@ impl Cagents {
                     .collect(),
                 project_trust: self.project_trust(),
                 trust_unreadable: self.trust_unreadable(),
+                worktree_cleanup: self.worktree_cleanup_settings(),
                 updates: self.update_summary(),
                 browser_frames,
                 testing_notification: self.notification_ui.testing,
@@ -774,6 +783,29 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::SettingsChanged { field, value } => Message::SettingsChanged { field, value },
         Action::TrustProject { project, trusted } => Message::TrustProject { project, trusted },
         Action::ReadDeviceTrust => Message::DeviceProjectTrust(device_project_trust::Action::Retry),
+        Action::ReadDeviceWorktreeCleanup => {
+            Message::DeviceWorktreeCleanup(device_worktree_cleanup::Action::Retry)
+        }
+        Action::CheckOtherComputersWorktreeCleanup => {
+            Message::DeviceWorktreeCleanup(device_worktree_cleanup::Action::CheckOtherComputers)
+        }
+        Action::SetOtherComputerWorktreeCleanupEnabled { device, enabled } => {
+            Message::DeviceWorktreeCleanup(
+                device_worktree_cleanup::Action::SetOtherComputerEnabled { device, enabled },
+            )
+        }
+        Action::SetOtherComputerWorktreeCleanupAfterHours {
+            device,
+            after_hours,
+        } => Message::DeviceWorktreeCleanup(
+            device_worktree_cleanup::Action::SetOtherComputerAfterHours {
+                device,
+                after_hours,
+            },
+        ),
+        Action::ApplyWorktreeCleanupToAllComputers => {
+            Message::DeviceWorktreeCleanup(device_worktree_cleanup::Action::ApplyToAllComputers)
+        }
         Action::SettingsDraftChanged { field, value } => {
             Message::SettingsDraftChanged { field, value }
         }
