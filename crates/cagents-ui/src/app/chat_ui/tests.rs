@@ -44173,6 +44173,9 @@ fn a_message_that_reopens_a_stopped_chat_goes_once_though_its_view_shows_it_firs
     let sent = runtime.commands.in_flight().expect("one Send is enough");
     assert_eq!(sent.sent.as_deref(), Some(f.draft.as_str()));
     assert_eq!(runtime.commands.waiting(), 0, "it goes once");
+    settle(&mut f.app, f.card, Ok(()));
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(runtime.commands.is_idle(), "it goes once");
     assert!(runtime.followups.is_empty());
     assert_eq!(runtime.composer.text().trim(), "");
     assert_eq!(runtime.composer_note(), None);
@@ -44210,6 +44213,9 @@ fn a_message_waits_for_a_reopened_chat_that_is_attached_before_it_is_ready() {
     let sent = runtime.commands.in_flight().expect("one Send is enough");
     assert_eq!(sent.sent.as_deref(), Some(f.draft.as_str()));
     assert_eq!(runtime.commands.waiting(), 0, "it goes once");
+    settle(&mut f.app, f.card, Ok(()));
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(runtime.commands.is_idle(), "it goes once");
     assert!(runtime.followups.is_empty());
 }
 

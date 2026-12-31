@@ -255,9 +255,11 @@ fn isolated_child(
         let tools = root.join("tools");
         std::fs::create_dir(&tools).unwrap();
         // What the fixture's launcher and the daemon need of the computer's.
-        for name in ["dirname", "git", "env", "sh"] {
+        for name in ["busctl", "dirname", "git", "env", "sh"] {
             let system = Path::new("/usr/bin").join(name);
-            std::os::unix::fs::symlink(system, tools.join(name)).unwrap();
+            if system.exists() {
+                std::os::unix::fs::symlink(system, tools.join(name)).unwrap();
+            }
         }
         set_shell_path(root, &["bin", "tools"]);
     }
