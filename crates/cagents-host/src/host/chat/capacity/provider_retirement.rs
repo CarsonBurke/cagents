@@ -366,7 +366,11 @@ pub(in crate::host) fn rest_chats(host: &SharedHost, uses: impl Fn(&Session) -> 
             .chats
             .iter()
             .filter_map(|(&id, record)| {
-                Some((idle_candidate(&state, id, record)?, record.session()))
+                // Only the current one names a conversation that was new here.
+                Some((
+                    idle_candidate(&state, id, record)?,
+                    record.current_session(),
+                ))
             })
             .collect();
         (candidates, registry)
