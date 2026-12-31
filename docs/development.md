@@ -1684,8 +1684,21 @@ build in the background of every other, gives way in line in the same way. To mo
 stop it and run it again without the setting: it goes by when it first got in
 line.
 
+A quick build goes ahead of longer ones that came up to two hours before it, and
+of none that has waited longer, so those always get their turn. Quick is a kind
+of command whose latest runs held their slots for less than five minutes, by the
+median of those among the last 400 leases, once there are five. On December 30
+these were mostly a single `clippy` or `build`, and the CLI lane's tests. `check:cli`,
+`check:host`, `check:ui` and `test:lib` without arguments were not: checking all
+targets and then the libraries held a slot for 25 minutes. To learn soon whether
+a change compiles, check one target, as in `mise run check:host -- --bin cagentsd`.
+
 While it waits, a build says how many are ahead of it, and again every five
-minutes if that has changed.
+minutes if that has changed, with why any that came after it went first:
+
+```text
+cargo-gate: still waiting for a build slot on fw16 after 20 minutes, behind 12 other builds; went ahead of this one: 2 quick, as builds like it take less than 5 minutes, 1 back in the place it had
+```
 
 A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
 gets in line an hour before it came, because one run tests several finished
@@ -1781,7 +1794,7 @@ field still records only own-slot wait in seconds. A missing `queue_ms`
 value in older records means the duration is unknown. Requests cancelled
 before a grant are outside this population. `returned` in `leases.log` marks a
 build that took over the place in line of its checkout's earlier one; its
-`queue_ms` counts only its own wait. `train` marks a merge train's,
+`queue_ms` counts only its own wait. `train` marks a merge train's, `quick` a quick one,
 and `yields` one that let later builds go first.
 
 For an offloaded `build`, `check`, `clippy` or `test` lease, and for a

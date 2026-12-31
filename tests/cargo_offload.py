@@ -3980,16 +3980,16 @@ class RemoteRun(unittest.TestCase):
         place = self.places()
         with self.slots() as base:
             for yields in (False, True):
-                first = place(base, "same", yields=yields)
+                first = place(base, "same", "yields" if yields else "")
                 first.enter()
                 first.hold()
                 self.assertTrue(first.fail())
                 # A stop between two failures doesn't start the count anew.
-                again = place(base, "same", yields=yields)
+                again = place(base, "same", "yields" if yields else "")
                 again.enter()
                 self.assertEqual((again.since, again.failures), (first.since, 1))
                 again.leave()
-                again = place(base, "same", yields=yields)
+                again = place(base, "same", "yields" if yields else "")
                 again.enter()
                 again.hold()
                 self.assertTrue(again.fail())
@@ -4093,7 +4093,7 @@ class RemoteRun(unittest.TestCase):
             long, short = place(base, "long"), place(base, "short")
             long.since = time.time_ns() - (offload.TRAIN_LEAD + 60) * 10**9
             short.since = time.time_ns() - (offload.TRAIN_LEAD - 60) * 10**9
-            train = place(base, "train", offload.TRAIN_LEAD)
+            train = place(base, "train", "train")
             for one in (long, short, train):
                 one.enter()
             line = [path for since, path, _ in sorted((since, path, waiting) for path, since, waiting
@@ -4101,7 +4101,7 @@ class RemoteRun(unittest.TestCase):
             self.assertEqual(line, [long.path, train.path, short.path])
             # Coming back to a place it left, it gains nothing more.
             train.leave()
-            again = place(base, "train", offload.TRAIN_LEAD)
+            again = place(base, "train", "train")
             again.enter()
             self.assertEqual((again.returned, again.since), (True, train.since))
             again.step_out()
@@ -4109,10 +4109,81 @@ class RemoteRun(unittest.TestCase):
             ordinary = place(base, "train")
             ordinary.enter()
             ordinary.leave()
-            train = place(base, "train", offload.TRAIN_LEAD)
+            train = place(base, "train", "train")
             train.enter()
             self.assertLess(train.since, short.since)
             for one in (long, short, train):
+                one.step_out()
+
+    def test_a_quick_build_passes_longer_ones_that_came_lately(self):
+        def log(base, **kinds):
+            with open(Path(base, "holds.log"), "w") as record:
+                record.writelines(json.dumps({"own": True, "held": held, "kind": kind}) + "\n"
+                                  for kind, times in kinds.items() for held in times)
+        few = offload.QUICK_NEEDED - 1
+        for times, standing, first in (
+                ([9999] * few + [offload.QUICK - 1] * (few + 1), {}, True),
+                ([offload.QUICK] * 9, {}, False),
+                ([1] * few, {}, False),  # too few to tell
+                ([1] * 9, {"yields": True}, False)):
+            with self.subTest(times=times, standing=standing), self.slots() as base:
+                log(base, clippy=times)
+                lock, [head, long] = self.in_line(base, "head", "long")
+                short, lines = self.lease(base, slots=1, place="short", kind="clippy", **standing)
+                self.assertIn(lines.next(HANG_GUARD), ("wait", "wait line 0") if first else ("wait line 2",))
+                lock.close()
+                self.assert_granted(head[1])
+                self.leave(head[0])
+                order = [(short, lines), long] if first else [long, (short, lines)]
+                self.assert_granted(order[0][1])
+                with self.assertRaises(TimeoutError):
+                    order[1][1].next(1)
+                self.leave(order[0][0])
+                self.assert_granted(order[1][1])
+                self.leave(order[1][0])
+                grants = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+                self.assertEqual([grant["quick"] for grant in grants], [False, first, False])
+
+    def test_a_quick_build_passes_none_that_waited_longer_than_its_lead(self):
+        place = self.places()
+        with self.slots() as base:
+            long, short, quick = place(base, "long"), place(base, "short"), place(base, "quick", "quick")
+            long.since = time.time_ns() - (offload.QUICK_LEAD + 60) * 10**9
+            short.since = time.time_ns() - (offload.QUICK_LEAD - 60) * 10**9
+            for one in (long, short, quick):
+                one.enter()
+            self.assertEqual([path for _, path in quick.ahead()], [long.path])
+            self.assertEqual([path for _, path in short.ahead()], [long.path, quick.path])
+            # Its place gives a longer command no lead.
+            quick.leave()
+            again = place(base, "quick")
+            again.enter()
+            self.assertEqual((again.returned, again.since), (True, quick.since + offload.QUICK_LEAD * 10**9))
+            for one in (long, short, again):
+                one.step_out()
+
+    def test_a_waiting_build_hears_why_others_went_ahead(self):
+        place = self.places()
+        with self.slots() as base:
+            back = place(base, "back")
+            back.enter()
+            back.leave()
+            before, mine = place(base, "before", "quick"), place(base, "mine")
+            before.enter()
+            mine.enter()
+            back, quick, train = place(base, "back"), place(base, "quick", "quick"), place(base, "train", "train")
+            for one in (back, quick, train):
+                time.sleep(0.01)
+                one.enter()
+            self.assertEqual(len(mine.ahead()), 4)
+            passed = mine.passed_by(mine.ahead())
+            # Not the one that was there before.
+            self.assertEqual(passed, ["back=1", "quick=1", "train=1"])
+            self.assertEqual(offload.went_ahead(passed),
+                             "; went ahead of this one: 1 quick, as builds like it take less than 5 minutes, "
+                             "1 back in the place it had, 1 testing several pull requests at once")
+            self.assertEqual(offload.went_ahead([]), "")
+            for one in (before, mine, back, quick, train):
                 one.step_out()
 
     def test_a_build_that_can_wait_lets_the_others_in_line_go_first(self):
@@ -4164,7 +4235,7 @@ class RemoteRun(unittest.TestCase):
     def test_a_build_that_can_wait_gives_way_only_so_long(self):
         place = self.places()
         with self.slots() as base:
-            patient = place(base, "patient", yields=True)
+            patient = place(base, "patient", "yields")
             patient.enter()
             within, after = place(base, "within"), place(base, "after")
             within.since = patient.since - 60 * 10**9
@@ -4198,7 +4269,7 @@ class RemoteRun(unittest.TestCase):
         def name(one):
             return os.path.basename(one.path)
         with self.slots() as base:
-            before, patient, after = older(base, "before"), place(base, "patient", yields=True), older(base, "after")
+            before, patient, after = older(base, "before"), place(base, "patient", "yields"), older(base, "after")
             train, new = older(base, "train", offload.TRAIN_LEAD), place(base, "new")
             for one in (before, patient, after, train, new):
                 one.enter()
@@ -4230,13 +4301,13 @@ class RemoteRun(unittest.TestCase):
             for before, now in ((True, True), (True, False), (False, True)):
                 for end in ("leave", "lost"):
                     with self.subTest(before=before, now=now, end=end):
-                        first = place(base, "same", yields=before)
+                        first = place(base, "same", "yields" if before else "")
                         first.enter()
                         if end == "lost":
                             first.hold()
                         else:
                             first.leave()
-                        again = place(base, "same", yields=now)
+                        again = place(base, "same", "yields" if now else "")
                         again.enter(first.since if end == "lost" else None)
                         self.assertTrue(again.returned)
                         self.assertEqual(again.since - now * gives_way, first.since - before * gives_way)
@@ -4276,7 +4347,8 @@ class RemoteRun(unittest.TestCase):
         exec("import contextlib, fcntl, hashlib, os, re, time\n"
              f"PLACE_KEPT, CALLER_SILENCE = {offload.PLACE_KEPT}, {offload.CALLER_SILENCE}\n"
              f"FAILURES_FORGIVEN = {offload.FAILURES_FORGIVEN}\n"
-             f"GIVES_WAY = {offload.GIVES_WAY}\n" + source, agent)
+             f"GIVES_WAY, TRAIN_LEAD = {offload.GIVES_WAY}, {offload.TRAIN_LEAD}\n"
+             f"QUICK_LEAD = {offload.QUICK_LEAD}\n" + source, agent)
         return agent["Place"]
 
     def test_a_place_outlasts_a_wait_outside_the_line(self):
