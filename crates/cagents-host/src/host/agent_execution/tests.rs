@@ -18034,6 +18034,33 @@ fn a_claude_agent_that_only_reads_is_launched_confined() {
     );
 }
 
+#[test]
+fn a_muse_agent_that_only_reads_is_launched_with_deny_unmatched_and_withheld_tools() {
+    use crate::agent::{
+        Provider,
+        muse::{READ_ONLY, READ_ONLY_OPTIONS},
+    };
+    use crate::agent_execution::{Spec, Surface, Target};
+    let spec = Spec {
+        provider: Provider::Muse,
+        account: None,
+        target: Target {
+            repository: "/work".into(),
+            directory: "/work".into(),
+            placement: None,
+        },
+        surface: Surface::Chat,
+        model: Some("muse-spark-1.2".into()),
+        permission_mode: Some(READ_ONLY.into()),
+        reasoning_effort: Some("high".into()),
+    };
+    let options = launch_options(&spec);
+    let mut expected = vec!["--model".to_owned(), "muse-spark-1.2".into()];
+    expected.extend(READ_ONLY_OPTIONS.map(str::to_owned));
+    expected.extend(["--reasoning-effort".into(), "high".into()]);
+    assert_eq!(options, expected);
+}
+
 /// A stop says who asked for it: the person, the agent by its tab's name,
 /// a linked computer's agent, or cagents for an automation's own ends.
 #[test]

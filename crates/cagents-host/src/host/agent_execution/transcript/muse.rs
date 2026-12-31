@@ -84,13 +84,25 @@ impl Decoder {
         match event["kind"].as_str() {
             Some("started" | "user_prompt_display") => {
                 if let Some(prompt) = event["prompt"].as_str().filter(|text| !text.is_empty()) {
-                    items.push(text_item(
-                        format!("muse:user:{run}"),
-                        Role::User,
-                        prompt,
-                        Phase::Final,
-                        at,
-                    ));
+                    if let Some(delivery) =
+                        crate::agent::muse::subagent_result_delivery(prompt, Some(event))
+                    {
+                        items.push(Item {
+                            started_at: at,
+                            id: format!("muse:user:{run}"),
+                            role: Role::User,
+                            content: delivery,
+                            at,
+                        });
+                    } else {
+                        items.push(text_item(
+                            format!("muse:user:{run}"),
+                            Role::User,
+                            prompt,
+                            Phase::Final,
+                            at,
+                        ));
+                    }
                 }
             }
             Some("assistant_message_committed") => {
