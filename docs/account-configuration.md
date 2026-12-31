@@ -15,7 +15,7 @@ Codex signs in through your browser. To sign in on another device, choose **Use 
 code instead** in the new account's row. cagents uses a code by itself where the
 browser sign-in is taken, and for accounts on another computer.
 
-To add a login that already has its own folder, choose **From a folder…**. Press
+To add an agent's folder that you already have, choose **From a folder…**. Press
 one that cagents found in your home folder, or give the path and choose **Add**.
 cagents tells the agent by the files it leaves there as it runs, never by the
 sign-in itself, and asks you only when that isn't clear. On another computer it
