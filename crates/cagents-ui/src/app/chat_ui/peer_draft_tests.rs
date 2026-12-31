@@ -3622,6 +3622,9 @@ fn a_reader_far_back_stays_there_as_their_chat_is_resumed_elsewhere() {
         }
 
         let target = runtime.target;
+        // They are in the middle of what is drawn.
+        chat_runtime_mut(&mut peer.app, peer.card).scroll =
+            super::view::Scroll::new(4_000.0, 10_000.0, 400.0);
         publish(&mut peer.app, target, &handle, |snapshot| {
             show(snapshot, 190..318, 500 + newer);
         });

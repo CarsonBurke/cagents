@@ -685,7 +685,10 @@ fn what_comes_before_the_end_is_found_however_much_was_added_since() {
 fn a_file_that_grows_is_not_read_anew_for_every_page() {
     let saved = Saved::new(Provider::Claude, &claude(300));
     let chat = saved.ended(newest(&mut saved.agent(1)), None);
-    chat.go(Command::Seek { index: 0 });
+    // What was added is read once a page reaches the end, so stay far from it.
+    while chat.shown().history.after < 600 {
+        chat.go(Command::LoadEarlier);
+    }
     let mut reader = Reader {
         remote: Arc::downgrade(&chat.actor.0),
         open: None,
@@ -698,7 +701,7 @@ fn a_file_that_grows_is_not_read_anew_for_every_page() {
             reply,
             answered: false,
         };
-        reader.page(&Command::LoadLater, &page).unwrap();
+        assert!(reader.page(&Command::LoadLater, &page).unwrap().has_later);
         reader.reading().unwrap().file.length
     };
     let length = page();
@@ -858,11 +861,6 @@ impl Live {
     fn receive(&mut self, frame: Value) -> Vec<Value> {
         let step = self.adapter.receive(frame).unwrap();
         self.take(step)
-    }
-    /// Answers the request for `method` among `writes`.
-    fn reply(&mut self, writes: &[Value], method: &str, result: Value) -> Vec<Value> {
-        let request = asked(writes, "method", method);
-        self.receive(json!({"id":request["id"],"result":result}))
     }
     fn prompt(&mut self, text: String) -> Vec<Value> {
         let step = self
@@ -1041,25 +1039,20 @@ fn a_claude_chat_that_ran_is_read_on_under_the_ids_it_ran_with() {
 fn a_codex_chat_that_ran_is_read_on_under_the_ids_it_ran_with() {
     for mode in ["paginated", "legacy"] {
         let saved = Saved::new(Provider::Codex, "");
-        let (mut live, writes) = Live::start(&saved);
-        let home = saved.root.path().join("codex");
-        let attach = live.reply(
-            &writes,
-            "initialize",
-            json!({"userAgent":"codex fixture","codexHome":home}),
-        );
-        let opened = live.reply(
-            &attach,
-            "thread/start",
-            json!({"thread":{"id":THREAD,"canAcceptDirectInput":true,"historyMode":mode,
-                "status":{"type":"idle"}}}),
-        );
-        let ready = live.reply(&opened, "skills/list", json!({"data":[]}));
-        live.reply(
-            &ready,
-            "thread/queue/list",
-            json!({"data":[],"nextCursor":null}),
-        );
+        let (mut live, mut asked) = Live::start(&saved);
+        while let Some(request) = asked.pop() {
+            let result = match request["method"].as_str() {
+                Some("initialize") => json!({"userAgent":"codex fixture",
+                    "codexHome":saved.root.path().join("codex")}),
+                Some("thread/start") => json!({"thread":{"id":THREAD,"canAcceptDirectInput":true,
+                    "historyMode":mode,"status":{"type":"idle"}}}),
+                Some("thread/list" | "thread/queue/list" | "skills/list") => {
+                    json!({"data":[],"nextCursor":null})
+                }
+                _ => continue,
+            };
+            asked.extend(live.receive(json!({"id":request["id"],"result":result})));
+        }
         let mut records = vec![
             json!({"type":"session_meta","payload":{"id":THREAD,"cwd":"/tmp","history_mode":mode}}),
         ];
