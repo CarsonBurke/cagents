@@ -2933,6 +2933,11 @@ impl Cagents {
                     return view::reveal_composer_row(target, row, after_divider);
                 }
             }
+            Action::ComposerActionsPoint(target, control) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.composer_marked = Some(control);
+                }
+            }
             Action::ComposerActionsSubmit(target) => {
                 let (transitioning, waiting) = self.composer_menu_waits(target.card);
                 let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {

@@ -154,7 +154,7 @@ impl Runtime {
                 .align_y(Alignment::Center),
         )
         .name(label)
-        .class(crate::sidebar::highlighted_row_style(false))
+        .class(crate::sidebar::sidebar_button_style(false))
         .padding(0)
         .width(Length::Fill)
         .on_press(action(Action::FindSteps(self.target)))
@@ -254,7 +254,7 @@ impl Runtime {
         .id(row_id(self.target.card, &hit.item))
         .name(name)
         .selected(selected)
-        .class(crate::sidebar::highlighted_row_style(selected))
+        .class(crate::sidebar::navigation_row_style(selected))
         .padding(0)
         .width(Length::Fill)
         .on_press(action(Action::FindChoose(self.target, hit.item.clone())))

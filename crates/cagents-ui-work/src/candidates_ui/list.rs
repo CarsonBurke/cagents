@@ -798,7 +798,9 @@ impl<'a> View<'a> {
             if unfolded { "Hide" } else { "Show" }
         ))
         .id(fold_id(fold))
-        .class(row_style(state.cursor == Some(Cursor::Fold(fold)), false))
+        .class(crate::sidebar::sidebar_button_style(
+            state.cursor == Some(Cursor::Fold(fold)),
+        ))
         .padding(0)
         .width(Length::Fill)
         .height(FOLD_HEIGHT)
@@ -929,7 +931,7 @@ impl<'a> View<'a> {
         )
         .name(name)
         .id(row_id(&row.card))
-        .class(row_style(current, selected))
+        .class(crate::sidebar::sidebar_button_style(current))
         .padding(Padding::ZERO.right(space::S))
         .width(Length::Fill)
         .height(if whole {
@@ -2074,58 +2076,6 @@ fn provider_mark<'a>(provider: Provider, size: f32, opacity: f32) -> Element<'a,
         }
     }))
     .into()
-}
-
-/// A line's look: nothing at rest, a little of the surface's ink under the
-/// pointer, more where the keyboard is, and the accent once it is selected.
-fn row_style(current: bool, selected: bool) -> cosmic::theme::Button {
-    fn appearance<const CURRENT: bool, const SELECTED: bool>(
-        theme: &Theme,
-        focused: bool,
-        hovered: bool,
-    ) -> widget::button::Style {
-        let fill = match (SELECTED, CURRENT) {
-            (true, current) => {
-                let mut accent = design::accent_color(theme);
-                accent.a *= if current { 0.24 } else { 0.10 };
-                Some(accent)
-            }
-            (false, true) => Some(design::ink_tint(theme, 0.08)),
-            (false, false) => (hovered
-                && !(focused && !crate::interaction::pointer_pressed_last()))
-            .then(|| design::ink_tint(theme, 0.05)),
-        };
-        ui_controls::focus_ring(
-            widget::button::Style {
-                background: fill.map(iced::Background::Color),
-                border_radius: design::RADIUS_S.into(),
-                text_color: Some(theme.current_container().on.into()),
-                ..design::button_style()
-            },
-            focused,
-            theme,
-        )
-    }
-    fn class<const CURRENT: bool, const SELECTED: bool>() -> cosmic::theme::Button {
-        cosmic::theme::Button::Custom {
-            active: Box::new(|focused, theme| {
-                appearance::<CURRENT, SELECTED>(theme, focused, false)
-            }),
-            disabled: Box::new(|theme| appearance::<CURRENT, SELECTED>(theme, false, false)),
-            hovered: Box::new(|focused, theme| {
-                appearance::<CURRENT, SELECTED>(theme, focused, true)
-            }),
-            pressed: Box::new(|focused, theme| {
-                appearance::<CURRENT, SELECTED>(theme, focused, true)
-            }),
-        }
-    }
-    match (current, selected) {
-        (false, false) => class::<false, false>(),
-        (false, true) => class::<false, true>(),
-        (true, false) => class::<true, false>(),
-        (true, true) => class::<true, true>(),
-    }
 }
 
 #[cfg(test)]
