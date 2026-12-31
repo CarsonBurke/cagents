@@ -159,6 +159,18 @@ impl Ended {
     }
 }
 
+/// The answer to `question`, put again while it is still being read, as whoever
+/// asks a chat does. Its reader may be waiting for those of other tests.
+fn answer<T>(mut question: impl FnMut() -> Result<T, ReadFailure>) -> T {
+    for _ in 0..5 {
+        match question() {
+            Ok(answer) => return answer,
+            Err(failure) => assert!(failure.transient, "{}", failure.message),
+        }
+    }
+    panic!("it is still being read");
+}
+
 /// The items `shown` has, by ID.
 fn ids(shown: &Snapshot) -> Vec<String> {
     let mut ids: Vec<_> = shown
@@ -448,11 +460,8 @@ fn find_reaches_the_first_message_and_says_where_it_is() {
     let chat = saved.ended(last, Some(end));
     let mut from = Start::Newest;
     let found = loop {
-        let found = chat
-            .actor
-            .find(&search("needle-3.", Some(&known), from))
-            .unwrap()
-            .unwrap();
+        let request = search("needle-3.", Some(&known), from);
+        let found = answer(|| chat.actor.find(&request)).unwrap();
         if !found.matches.is_empty() {
             break found;
         }
@@ -481,18 +490,16 @@ fn a_phone_goes_back_from_the_end_the_agent_left() {
     let (last, end, all) = left(&saved, 290);
     let chat = saved.ended(last, Some(end.clone()));
     let ask = |rows, from: Option<String>, before: Option<String>| {
-        let (scope, response) = chat
-            .actor
-            .own_window(&Ask {
-                chat: saved.source.id,
-                rows,
-                from,
-                before,
-                after: None,
-                more: rows > 128,
-                held: None,
-            })
-            .unwrap();
+        let ask = Ask {
+            chat: saved.source.id,
+            rows,
+            from,
+            before,
+            after: None,
+            more: rows > 128,
+            held: None,
+        };
+        let (scope, response) = answer(|| chat.actor.own_window(&ask));
         match response.decode().unwrap() {
             ServerResponse::ChatSnapshot {
                 snapshot: Some(snapshot),
@@ -619,18 +626,16 @@ fn with_a_notice(mut end: Snapshot) -> Snapshot {
 
 /// The window a phone opens on.
 fn opened(saved: &Saved, chat: &Ended) -> Snapshot {
-    let (_, response) = chat
-        .actor
-        .own_window(&Ask {
-            chat: saved.source.id,
-            rows: 128,
-            from: None,
-            before: None,
-            after: None,
-            more: false,
-            held: None,
-        })
-        .unwrap();
+    let ask = Ask {
+        chat: saved.source.id,
+        rows: 128,
+        from: None,
+        before: None,
+        after: None,
+        more: false,
+        held: None,
+    };
+    let (_, response) = answer(|| chat.actor.own_window(&ask));
     match response.decode().unwrap() {
         ServerResponse::ChatSnapshot {
             snapshot: Some(snapshot),
