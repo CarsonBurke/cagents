@@ -1528,6 +1528,7 @@ enum Ended {
 /// `updates` updates started. Returns it with the descriptor its window saved
 /// before the first.
 fn ended_before_updates(root: PathBuf, how: Ended, updates: usize) -> (Fixture, Session) {
+    fs::write(root.join("persist-history"), b"").unwrap();
     let mut fixture = Fixture::with_provider(
         root,
         Some((
