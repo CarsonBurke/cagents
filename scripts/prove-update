@@ -2372,7 +2372,8 @@ class InstalledProof(Proof):
         self.active_feed = Path(root) / "active-feed" if len(self.feeds) > 1 else self.feeds[0]
         options = argparse.Namespace(**{**vars(options), "root": root})
         try:
-            self.rehearse_in(root, "init")
+            # A real user's is in memory, where the syncs of a start don't wait for the disk.
+            self.rehearse_in(root, "init", *([] if torture.is_darwin() else ["--runtime-in-memory"]))
             if len(self.feeds) > 1:
                 point_feed(self.active_feed, self.feeds[0])
             if not torture.is_darwin():  # its certificates are the login keychain's, which is somebody's own
@@ -2384,6 +2385,7 @@ class InstalledProof(Proof):
             if self.github:
                 self.github.close()
             if not options.keep:
+                shutil.rmtree(torture.runtime_directory(root), ignore_errors=True)
                 shutil.rmtree(root, ignore_errors=True)
             raise
         options.version = [f"{old}={self.tree / old / 'bin'}"]

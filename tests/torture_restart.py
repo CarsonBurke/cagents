@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import os
 from pathlib import Path
 import selectors
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -489,6 +491,39 @@ class TortureProviderHookTests(unittest.TestCase):
                     )
                     self.assertEqual(missing.returncode, 2)
                     self.assertIn("_steer requires HISTORY TURN", missing.stderr)
+
+    @unittest.skipIf(sys.platform == "darwin", "only Linux has a runtime directory in memory")
+    def test_a_runtime_directory_in_memory_is_followed_and_removed(self):
+        with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as tmp:
+            root = Path(tmp)
+            self.assertEqual(torture.runtime_directory(root), root / "rt")
+            (root / "runtime-in-memory").touch()
+            runtime = torture.runtime_directory(root)
+            self.assertEqual(runtime, Path("/dev/shm", f"{root.name}-rt"))
+            self.addCleanup(shutil.rmtree, runtime, True)
+            runtime.mkdir(mode=0o700)
+            self.assertEqual(torture.filesystem_type(runtime), "tmpfs")
+
+            # Known by its runtime directory alone, as it has another HOME.
+            peer = subprocess.Popen(["sleep", "600"], env={"XDG_RUNTIME_DIR": str(runtime)})
+            self.addCleanup(peer.wait)
+            self.addCleanup(peer.kill)
+            deadline = time.monotonic() + 10
+            while not (found := torture.discover_root_processes(root)) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual([process["pid"] for process in found], [peer.pid])
+            torture.signal_owned_process(found[0], signal.SIGTERM, root)
+            self.assertEqual(peer.wait(10), -signal.SIGTERM)
+
+            run = object.__new__(torture.TortureRun)
+            run.root, run.runtime, run.runtime_subdir = root, runtime, None
+            run.recorded_scopes, run._created_root = set(), True
+            run._persist_slow_start_logs = lambda **_: None
+            for keep in (True, False):
+                run.options = argparse.Namespace(keep=keep)
+                run.teardown()
+                self.assertEqual((runtime.exists(), root.exists()), (keep, keep))
+            root.mkdir()  # for the test's own cleanup
 
     def test_steer_hook_records_batched_mail_and_retries_reply_back(self):
         with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as tmp:
