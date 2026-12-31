@@ -33,7 +33,10 @@ esac
 peers=$fixture/libexec/codex
 # Hold the real login terminal open for native busy-label recovery checks.
 # Status remains immediate; neither path contacts a provider.
-if [ "${1:-}" = login ]; then
+command=${1:-}
+# A terminal's launch puts cagents' hooks before the command.
+case $command in --config=*) command=${2:-}; [ "$command" != login ] || shift ;; esac
+if [ "$command" = login ]; then
     fixture_codex_home=$CODEX_HOME
     # An account being added has a home of its own, so the file in the
     # fixture's own home holds those sign-ins too.
