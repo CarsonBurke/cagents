@@ -178,7 +178,7 @@ fn a_rows_actions_take_their_room_from_its_words_alone() {
         Arc::make_mut(&mut runtime.snapshot).subagents = vec![agent.clone()];
         let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
         for width in [720.0, 360.0] {
-            let element = runtime.step_view(&item, &runtime.cache["delivery"], settings);
+            let element = runtime.delivery_view(&item, &runtime.cache["delivery"], settings);
             let mut row = Drawn::new(element, width, 0.0);
             let height = row.bounds().height;
             let before = row.texts();
@@ -296,11 +296,18 @@ fn an_open_rows_actions_stay_in_its_card() {
         "",
         "A restart keeps every terminal.",
     );
-    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    runtime.expanded.edit().insert("delivery".into());
+    let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    drop(app.handle_chat_ui(Action::Toggle(target, item.id.clone().into())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    // Its body is prepared once it is open.
+    preparation::drain_fixture(runtime);
     let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
     for width in [720.0, 360.0] {
-        let element = runtime.step_view(&item, &runtime.cache["delivery"], settings);
+        let element = runtime.delivery_view(&item, &runtime.cache["delivery"], settings);
         let mut card = Drawn::new(element, width, 60.0);
         let prose = card.prose();
         let (_, words) = prose.last().expect("what was reported").clone();
