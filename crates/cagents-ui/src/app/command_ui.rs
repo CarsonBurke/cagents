@@ -200,6 +200,11 @@ impl Cagents {
                 };
                 Task::none()
             }
+            // It comes with every notch of the wheel, and nothing goes by it.
+            Action::Pane(action @ crate::command_ui::Action::Scrolled(_)) => {
+                let _ = self.commands.pane.update(action);
+                Task::none()
+            }
             Action::Pane(action) => {
                 if matches!(action, crate::command_ui::Action::Run) && self.refuse_workspace_write()
                 {
@@ -298,6 +303,12 @@ impl Cagents {
                 })
             }
             Some(Effect::Focus(id)) => iced::widget::operation::focus(id).map(cosmic::Action::App),
+            Some(Effect::Return { focus, offset }) => iced::widget::operation::scroll_to(
+                crate::command_ui::list_id(),
+                iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: offset },
+            )
+            .chain(iced::widget::operation::focus(focus))
+            .map(cosmic::Action::App),
         }
     }
 

@@ -52,7 +52,10 @@ pub enum AccountCommand {
         selection: DefaultChoice,
     },
     /// Forget a linked account or a managed Antigravity account.
-    #[command(after_help = "Deleting managed account files is not available.")]
+    #[command(
+        alias = "rm",
+        after_help = "Deleting managed account files is not available."
+    )]
     Remove {
         /// The account, by email, label, the part of its email before @, or ID.
         account: crate::account::reference::AccountRef,
@@ -78,6 +81,7 @@ pub enum AccountCommand {
     },
     /// List accounts with their plan and what is left of each.
     #[command(
+        alias = "ls",
         after_help = "One row per active account, and the one you run on even if it is archived: its provider and name, whether new chats use it (default) and whether you run on it (current), plan, and the window that limits it most, with what is left and when it resets. Plans and usage limits are the selected background service's last reading; nothing is probed, so an account it has not read shows unknown. For every window, resets and extra usage, use account info.\n\nEvery command takes an account by its email or label as listed here, by the part of its email before @ (plan1 for plan1@example.com), after its provider where two providers share it (claude/plan1), or by its ID. A name that matches no account, or more than one, is refused with the accounts it could mean."
     )]
     List {

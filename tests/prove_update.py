@@ -765,15 +765,27 @@ class Steps(unittest.TestCase):
     def test_the_last_start_that_is_over_names_its_parts(self):
         said = "".join(
             f'2026-12-25T13:21:3{at}Z  INFO cagents_host::host: cagents daemon is ready instance="production" '
-            f'answering_ms=14 ready_ms={ready} parts_ms="process 0.2, Work board {took}"\n'
+            f'answering_ms=14 ready_ms={ready} helpers=9 slowest_helper_ms=41 parts_ms="process 0.2, Work board {took}"\n'
             for at, ready, took in ((1, 1985, 23.2), (2, 529, 1.3))
         )
         self.assertEqual(proof.start_steps(said + "2026 INFO cagents_host::host: starting cagentsd\n"),
-                         {"answering_ms": 14, "ready_ms": 529, "parts_ms": {"process": 0.2, "Work board": 1.3}})
+                         {"answering_ms": 14, "ready_ms": 529, "helpers": 9, "slowest_helper_ms": 41,
+                          "parts_ms": {"process": 0.2, "Work board": 1.3}})
         parting = ("2026-12-25T13:24:13Z  INFO cagents_host::host::parting: let go for the daemon that takes this one's "
                    "place closed_ms=3 took_ms=21 sessions=111 windows=1 without=[] remembered=true\n")
         self.assertEqual(proof.start_steps(parting + said)["let_go"],
                          {"closed_ms": 3, "took_ms": 21, "sessions": 111, "windows": 1})
+        self.assertNotIn("change_ms", proof.start_steps(parting + said))
+        change = (
+            '2026-12-25T13:24:14.700000Z  INFO cagentsd: starting cagentsd version="0.2.26"\n'
+            "2026-12-25T13:24:14.710000Z  INFO cagents_host::supervisor: how long ago each step of the change of daemons was "
+            "began_ms=2710 waiting_ms=2500 asked_ms=1800 ended_ms=60 placed_ms=50 disk_faults=7\n"
+            '2026-12-25T13:24:15.200000Z  INFO cagents_host::host: cagents daemon is ready ready_ms=480 parts_ms="lease 2.1"\n'
+        )
+        self.assertEqual(proof.start_steps(said + parting + change)["change_ms"],
+                         {"began": -1000, "waiting": -790, "asked": -90, "ended": 1650, "placed": 1660,
+                          "first_line": 1700, "ready": 2200, "disk_faults": 7})
+        self.assertNotIn("change_ms", proof.start_steps(said + parting + change.replace("2026-12-25T13:24:14.71", "?")))
         for half in ("", "starting cagentsd\n", "cagents daemon is ready ready_ms=5\n", said.rstrip()[:-3]):
             self.assertIsNone(proof.start_steps(half.splitlines(keepends=True)[-1] if half else half))
 

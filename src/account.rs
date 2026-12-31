@@ -33,6 +33,8 @@ pub mod claude;
 pub mod claude_settings;
 pub mod codex;
 pub mod codex_settings;
+#[cfg(any(feature = "ui", test))]
+pub mod folder;
 pub mod forecasts;
 pub mod history;
 pub mod home;

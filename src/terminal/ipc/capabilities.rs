@@ -85,6 +85,7 @@ pub enum Capability {
     ChatLatest,
     DeviceAccountModels,
     AccountCheck,
+    AccountOwnSettings,
     UsageReport,
     AccountReport,
     ChatRunningCommands,
@@ -209,6 +210,7 @@ impl Capability {
         Self::ChatLatest,
         Self::DeviceAccountModels,
         Self::AccountCheck,
+        Self::AccountOwnSettings,
         Self::UsageReport,
         Self::AccountReport,
         Self::ChatRunningCommands,
@@ -326,6 +328,7 @@ impl Capability {
             Self::ChatLatest => "chat.latest.v1",
             Self::DeviceAccountModels => "device.accounts.models.v1",
             Self::AccountCheck => "device.accounts.check.v1",
+            Self::AccountOwnSettings => "device.accounts.own_settings.v1",
             Self::UsageReport => "usage.report.v1",
             Self::AccountReport => "account.report.v1",
             Self::ChatRunningCommands => "chat.running_commands.v1",
@@ -434,6 +437,10 @@ impl Capabilities {
 
     pub fn intersect(self, other: Self) -> Self {
         Self(self.0 & other.0)
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 
     pub fn with(self, capability: Capability) -> Self {

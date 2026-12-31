@@ -1585,14 +1585,6 @@ impl Application for Cagents {
                 "Could not enable opt-in chat stage measurements");
         }
         std::thread::spawn(chat_ui::prune_pasted_images);
-        // Before anything is shaped: no text may select a face swash cannot shape.
-        let unusable_faces = cagents_ui_terminal::drop_faces_without_advances();
-        if unusable_faces > 0 {
-            tracing::info!(
-                unusable_faces,
-                "Left out installed fonts that declare no advances"
-            );
-        }
         crate::ui_trace::startup("application begins");
         crate::ui_trace::opening("first conversations shown");
         core.window.show_headerbar = false;
@@ -2729,6 +2721,7 @@ impl Application for Cagents {
         let places_page = (self.dispatching == 0 && !moves_only_camera)
             .then(|| self.places_page_if_owed())
             .flatten();
+        let strip = self.workspace_view_generation;
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
@@ -2750,6 +2743,11 @@ impl Application for Cagents {
                 Task::batch([task, slots])
             }
             None => task,
+        };
+        let task = if self.dispatching == 0 && self.workspace_view_generation != strip {
+            Task::batch([task, self.rest_new_strip()])
+        } else {
+            task
         };
         if let Some(before) = places_page
             && self

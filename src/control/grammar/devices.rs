@@ -2,6 +2,7 @@
 #[command(defer = true)]
 pub enum DeviceCommand {
     /// List saved devices, which are linked, and which agents here may use.
+    #[command(alias = "ls")]
     List,
     /// Link a saved device to this computer.
     #[command(

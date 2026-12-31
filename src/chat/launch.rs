@@ -338,6 +338,11 @@ pub fn apply_terminal_permission_mode(
         let Some(mode) = mode.or_else(|| named_acp_permission_modes(recipe, acp).last()) else {
             return Ok(());
         };
+        if mode == crate::agent::muse::READ_ONLY {
+            return Err(
+                "Muse's terminal has no equivalent for Read only, never ask. Change the permission mode in chat before switching to terminal.",
+            );
+        }
         let Some(meaning) = crate::agent::muse::approval_meaning(mode) else {
             return Err(
                 "Muse's approval mode is unknown. Choose a supported mode in chat before switching to terminal.",
@@ -462,6 +467,15 @@ pub fn apply_acp_permission_mode(
             recipe
                 .arguments
                 .insert(at, crate::agent::antigravity::BYPASS_SWITCH.into());
+        }
+        return true;
+    }
+    if provider == Provider::Muse && meaning == crate::agent::muse::READ_ONLY {
+        write_acp_permission_mode(recipe, provider, acp, Some("dontAsk"));
+        for switch in ["--disable-write", "--disable-shell"] {
+            if !recipe.arguments.iter().any(|arg| arg == switch) {
+                recipe.arguments.push(switch.into());
+            }
         }
         return true;
     }

@@ -30,7 +30,7 @@ fn a_usage_limit_notice_is_headed_by_the_limits_mark() {
 }
 
 #[test]
-fn a_child_usage_limit_mark_follows_its_own_report() {
+fn a_child_usage_limit_notice_follows_its_own_report() {
     use crate::sidebar::AttentionState;
     let provider = Provider::Claude;
     let limit = "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)";
@@ -69,6 +69,9 @@ fn a_child_usage_limit_mark_follows_its_own_report() {
         runtime.timeline_notice_mark(&runtime.failure_ui.incidents[0], false),
         HeadingMark::State(AttentionState::Limited)
     );
+    // Its words are drawn as its mark is, muted only once it is over.
+    let holds = |runtime: &Runtime| runtime.notice_holds(&runtime.failure_ui.incidents[0], false);
+    assert!(holds(&runtime));
     assert_eq!(
         runtime.timeline_notice_mark(&runtime.failure_ui.incidents[0], true),
         muted
@@ -82,6 +85,8 @@ fn a_child_usage_limit_mark_follows_its_own_report() {
         runtime.timeline_notice_mark(&runtime.failure_ui.incidents[0], false),
         muted
     );
+
+    assert!(!holds(&runtime));
 
     child.status = chat::ToolStatus::Running;
     child.detail.clear();

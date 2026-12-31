@@ -2490,11 +2490,15 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
     // spec names by what they mean.
     let acp = spec.provider.acp();
     // Antigravity's bypass is a switch the launch places, not a mode value,
-    // and Claude Code's read-only mode is the options that confine it.
+    // and Claude Code's and Muse's read-only modes are the options that confine them.
     if spec.provider == Provider::Claude
         && spec.permission_mode.as_deref() == Some(crate::agent::claude::READ_ONLY)
     {
         arguments.extend(crate::agent::claude::READ_ONLY_OPTIONS.map(str::to_owned));
+    } else if spec.provider == Provider::Muse
+        && spec.permission_mode.as_deref() == Some(crate::agent::muse::READ_ONLY)
+    {
+        arguments.extend(crate::agent::muse::READ_ONLY_OPTIONS.map(str::to_owned));
     } else if let Some(mode) = spec
         .permission_mode
         .as_ref()

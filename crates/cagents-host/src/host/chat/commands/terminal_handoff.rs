@@ -312,7 +312,8 @@ pub(super) fn return_terminal(
                 .permission_mode
                 .as_ref()
                 .filter(|mode| {
-                    ((session.launch.provider == Provider::Muse && mode.as_str() == "dontAsk")
+                    ((session.launch.provider == Provider::Muse
+                        && matches!(mode.as_str(), "dontAsk" | crate::agent::muse::READ_ONLY))
                         || (session.launch.provider == Provider::Antigravity
                             && Provider::Antigravity
                                 .permission_modes()

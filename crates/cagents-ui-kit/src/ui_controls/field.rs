@@ -189,6 +189,11 @@ enum Status {
 /// How strongly a field is tinted with its surface's ink.
 const WELL: f32 = 0.04;
 
+/// The fill of a field that can be typed in.
+pub(crate) fn well(theme: &cosmic::Theme) -> iced::Color {
+    design::ink_tint(theme, WELL)
+}
+
 /// A field's look in `status`: a well in the surface with a hairline edge.
 fn appearance(status: Status, theme: &cosmic::Theme) -> cosmic::widget::text_input::Appearance {
     let container = theme.current_container();
@@ -200,7 +205,7 @@ fn appearance(status: Status, theme: &cosmic::Theme) -> cosmic::widget::text_inp
         // shows on a card and in a dialog as on the pane.
         background: iced::Background::Color(match status {
             Status::Disabled => iced::Color::TRANSPARENT,
-            _ => design::ink_tint(theme, WELL),
+            _ => well(theme),
         }),
         border_radius: design::RADIUS_S.into(),
         border_offset: None,
@@ -210,7 +215,7 @@ fn appearance(status: Status, theme: &cosmic::Theme) -> cosmic::widget::text_inp
             Status::Error => design::destructive_color(theme),
             Status::Hovered => design::field_edge_hovered(theme),
             Status::Active => design::field_edge(theme),
-            Status::Disabled => design::hairline(theme),
+            Status::Disabled => design::field_edge_disabled(theme),
         },
         label_color: on,
         placeholder_color: design::field_placeholder_color(theme),

@@ -98,6 +98,7 @@ pub async fn list(
             command_with_path(account, &program, search_path)
         };
         if provider == Provider::Muse {
+            command.env("MUSE_NO_AUTO_UPDATE", "1");
             data = muse_data(&command);
         }
         if provider == Provider::OpenCode {

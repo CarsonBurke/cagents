@@ -1238,7 +1238,7 @@ impl Registry {
             )
             .optional()
             .map_err(|e| e.to_string())?
-            .ok_or(RUN_DETAILS_EXPIRED)?;
+            .ok_or(crate::automations::RUN_DETAILS_EXPIRED)?;
         let mut firing = read_firing(&self.db, id)?;
         let mut definition = firing_definition(&self.db, &firing)?;
         if firing.name.is_empty() {
@@ -1295,7 +1295,7 @@ impl Registry {
             )
             .optional()
             .map_err(|e| e.to_string())?
-            .ok_or(RUN_DETAILS_EXPIRED)?;
+            .ok_or(crate::automations::RUN_DETAILS_EXPIRED)?;
         self.automation_run_detail(
             id.parse()
                 .map_err(|_| "Stored automation firing identity is invalid")?,
@@ -5504,9 +5504,6 @@ fn read_definition(db: &Connection, id: Uuid, revision: u64) -> Result<Definitio
         .map_err(|error| error.to_string())?;
     decode(&record)
 }
-/// An alert or a row on screen can outlive the history entry it points to.
-const RUN_DETAILS_EXPIRED: &str =
-    "This run's details are no longer available. Older run history is removed over time.";
 
 fn read_firing(db: &Connection, id: Uuid) -> Result<Firing, String> {
     let record = db

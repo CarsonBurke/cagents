@@ -4833,10 +4833,13 @@ impl Cagents {
                             notification_preview = Some(preview);
                         }
                     }
-                    if matches!(&card.kind, CardKind::Chat(_))
-                        || matches!(&card.kind, CardKind::Terminal(session)
-                            if crate::agent::Provider::recognize_launch(&session.launch).is_some())
-                        || state.card_activity(*id).is_some()
+                    let counted = self.row_counts(channel, *id);
+                    if counted
+                        && (matches!(&card.kind, CardKind::Chat(_))
+                            || matches!(&card.kind, CardKind::Terminal(session)
+                                if crate::agent::Provider::recognize_launch(&session.launch)
+                                    .is_some())
+                            || state.card_activity(*id).is_some())
                     {
                         chats += 1;
                     }
@@ -4853,11 +4856,11 @@ impl Cagents {
                     {
                         schedules.push(schedule);
                     }
-                    let member = self.channel_member(card);
+                    let member = counted.then(|| self.channel_member(card)).flatten();
                     // The row's mark is the leftmost agent pane, the one the
                     // user reads the channel by in its pane strip; the cards
                     // are in pane order. Who needs the user is still told
-                    // at the row's end, and the badge still counts everyone.
+                    // at the row's end, and the badge still counts every tab.
                     match member {
                         Some(member @ sidebar::ChannelMember::Agent(..))
                             if members.agents() == 0 =>

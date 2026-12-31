@@ -5499,6 +5499,7 @@ impl Cagents {
                 .into()
             }
             None => crate::ui_controls::field::editor(name, &state.content)
+                .on_surface(crate::design::dialog_base)
                 .font(cagents_ui_terminal::monospace_font(
                     self.settings.editor_font_family(),
                 ))

@@ -3,9 +3,6 @@
 
 use super::*;
 
-/// The widest the column grows, so a control stays near its name.
-const WIDTH: f32 = 720.0;
-
 /// The bot's mark beside its name.
 const CHIP: f32 = 24.0;
 
@@ -21,23 +18,7 @@ pub(super) fn column<'a, Message: 'a>(
     top: f32,
     bottom: f32,
 ) -> widget::Container<'a, Message, cosmic::Theme> {
-    let gutter = if width < COMPACT_HEADER_WIDTH {
-        space::M
-    } else {
-        space::XL
-    };
-    widget::container(
-        widget::container(content)
-            .width(Length::Fill)
-            .max_width(WIDTH),
-    )
-    .center_x(Length::Fill)
-    .padding(cosmic::iced::Padding {
-        top,
-        right: gutter,
-        bottom,
-        left: gutter,
-    })
+    crate::ui_controls::page_column(content, width, crate::ui_controls::PAGE_WIDTH, top, bottom)
 }
 
 /// The bot's mark and name, with what can be done to it at the end of the

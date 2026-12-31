@@ -141,6 +141,7 @@ pub enum WorkCommentsCommand {
         message: super::messages::MessageArgs,
     },
     /// Remove a comment that waits.
+    #[command(alias = "rm")]
     Remove {
         /// The comment's ID, or at least four characters of it, from
         /// `cagents work comments`.
@@ -183,6 +184,7 @@ pub enum WorkStewardCommand {
         before: Option<String>,
     },
     /// Take cards off the queue. One an agent works on stays until its run ends.
+    #[command(alias = "rm")]
     Remove {
         /// Each card's branch, worktree's path, pull request or ID, from `cagents work steward`.
         #[arg(required = true, value_name = "ITEM")]

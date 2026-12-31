@@ -108,7 +108,8 @@ pub fn same_mode(provider: Provider, one: &str, other: &str) -> bool {
 /// `dontAsk`, launched with what confines it.
 pub fn process_mode(provider: Provider, mode: &str) -> &str {
     match (provider, mode) {
-        (Provider::Claude, crate::agent::claude::READ_ONLY) => "dontAsk",
+        (Provider::Claude, crate::agent::claude::READ_ONLY)
+        | (Provider::Muse, crate::agent::muse::READ_ONLY) => "dontAsk",
         _ => mode,
     }
 }
@@ -121,6 +122,7 @@ pub fn never_asks(provider: Provider, mode: &str) -> bool {
         || mode == "dontAsk"
         || (provider == Provider::Codex && (mode == "never" || mode.starts_with("never/")))
         || (provider == Provider::Claude && mode == crate::agent::claude::READ_ONLY)
+        || (provider == Provider::Muse && mode == crate::agent::muse::READ_ONLY)
 }
 
 /// Whether a new agent's launch spec can start `provider` in its draft mode
@@ -208,7 +210,8 @@ pub fn label(provider: Provider, mode: &str) -> &str {
         return label;
     }
     match (provider, mode) {
-        (Provider::Claude, crate::agent::claude::READ_ONLY) => "Read only, never ask",
+        (Provider::Claude, crate::agent::claude::READ_ONLY)
+        | (Provider::Muse, crate::agent::muse::READ_ONLY) => "Read only, never ask",
         (Provider::Muse, "manual") => "Ask before unmatched",
         (Provider::Muse, "auto") => "Ask on request",
         (Provider::Muse, "dontAsk") => "Deny unmatched",
@@ -306,6 +309,9 @@ pub fn description(provider: Provider, mode: &str) -> &str {
             "Run every action without asking, unless your organization requires it"
         }
         // Muse's.
+        (Provider::Muse, crate::agent::muse::READ_ONLY) => {
+            "Read files; refuse writes and shell commands without asking"
+        }
         (Provider::Muse, "manual") => "Ask for approval when no permission rule covers the action",
         (Provider::Muse, "auto") => "Ask for approval only when the action requires it",
         (Provider::Muse, "bypassPermissions") => "Run every action without asking for approval",
@@ -610,6 +616,15 @@ mod tests {
         assert!(!never_asks(Provider::Codex, claude));
         assert_eq!(process_mode(Provider::Claude, claude), "dontAsk");
         assert_eq!(process_mode(Provider::Codex, claude), claude);
+        assert_eq!(
+            label(Provider::Muse, crate::agent::muse::READ_ONLY),
+            "Read only, never ask"
+        );
+        assert!(never_asks(Provider::Muse, crate::agent::muse::READ_ONLY));
+        assert_eq!(
+            process_mode(Provider::Muse, crate::agent::muse::READ_ONLY),
+            "dontAsk"
+        );
         for mode in ["dontAsk", "plan", "never/read-only"] {
             assert_eq!(process_mode(Provider::Claude, mode), mode);
         }

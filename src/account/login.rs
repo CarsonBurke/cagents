@@ -6,12 +6,20 @@ use crate::{
     model::LaunchRecipe,
 };
 
-pub const BUSY: &str = "A Codex browser sign-in is already running. Finish or cancel it, or choose ChatGPT (Codex) with a code.";
+pub const BUSY: &str = "A Codex browser sign-in is already running. Finish or cancel it, or choose Use a code instead in Accounts.";
 /// Said of a new account whose browser sign-in can't start.
-pub const PORT_BUSY: &str = "Codex's browser sign-in is busy. Finish the other sign-in, or choose ChatGPT (Codex) with a code.";
+pub const PORT_BUSY: &str = "Codex's browser sign-in is busy. Finish the other sign-in, or choose Use a code instead in Accounts.";
 /// [`PORT_BUSY`] for an account that is already listed, which signs in with a
 /// code from its own menu. Add account would only find it listed already.
 pub const PORT_BUSY_AGAIN: &str = "Codex's browser sign-in is busy. Finish the other sign-in, or choose Sign in again with a code in the account's menu.";
+
+/// How [`BUSY`], [`PORT_BUSY`] and [`PORT_BUSY_AGAIN`] begin, and began in
+/// earlier versions, whose words a saved failure may still hold.
+const SAID_BUSY: [&str; 3] = [
+    "Codex's browser callback port (1455) is busy",
+    "A Codex browser sign-in is already running",
+    "Codex's browser sign-in is busy",
+];
 
 pub fn is_codex_browser(recipe: &LaunchRecipe) -> bool {
     std::path::Path::new(&recipe.program)
@@ -66,7 +74,7 @@ fn check_port(port: u16) -> Result<(), String> {
             if error.kind() == std::io::ErrorKind::AddrInUse {
                 PORT_BUSY.to_owned()
             } else {
-                format!("Codex's browser callback port could not be checked: {error}. Choose ChatGPT (Codex) with a code.")
+                format!("Codex's browser callback port could not be checked: {error}")
             }
         })
 }
@@ -78,11 +86,9 @@ pub fn callback_failed(text: &str) -> bool {
     text.contains("address already in use")
         || text.contains("port 127.0.0.1:1455 is already in use")
         || text.contains("port 127.0.0.1:1457 is already in use")
-        || text.contains(&PORT_BUSY.to_ascii_lowercase())
-        || text.contains(&PORT_BUSY_AGAIN.to_ascii_lowercase())
-        // What earlier versions said, which a saved failure may still hold.
-        || text.contains("browser callback port (1455) is busy")
-        || text.contains(&BUSY.to_ascii_lowercase())
+        || SAID_BUSY
+            .iter()
+            .any(|said| text.contains(&said.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -128,6 +134,8 @@ mod tests {
             PORT_BUSY,
             PORT_BUSY_AGAIN,
             "Codex's browser callback port (1455) is busy. Finish the other sign-in, or choose ChatGPT (Codex) with a code.",
+            "Codex's browser sign-in is busy. Finish the other sign-in, or choose ChatGPT (Codex) with a code.",
+            "A Codex browser sign-in is already running. Finish or cancel it, or choose ChatGPT (Codex) with a code.",
         ] {
             assert!(callback_failed(said), "{said}");
         }

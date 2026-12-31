@@ -70,7 +70,10 @@ pub(super) use readiness::Readiness;
 #[cfg(test)]
 pub(super) use table::tests as table_tests;
 #[cfg(test)]
-pub(super) use table::{forget_cancel_id, forget_confirm_id, forget_item_id};
+pub(super) use table::{
+    forget_cancel_id, forget_confirm_id, forget_item_id, own_settings_cancel_id,
+    own_settings_confirm_id, own_settings_item_id,
+};
 
 use crate::control::{Refusal, RequestError};
 
@@ -127,7 +130,7 @@ const OMP_REREAD: Millis = 20_000;
 pub(super) const STATUS_BAR_HEIGHT: f32 = 24.0;
 const CHIP_HEIGHT: f32 = 20.0;
 const CHIP_ICON_SIZE: u16 = 12;
-const POPOVER_WIDTH: f32 = 380.0;
+const POPOVER_WIDTH: f32 = 420.0;
 
 /// The width of an account popover's scrolling body.
 pub(super) fn account_popover_width() -> f32 {
@@ -1185,7 +1188,8 @@ impl State {
             .table
             .link
             .as_ref()
-            .is_some_and(|(provider, _)| !self.uses(*provider))
+            .and_then(|link| link.provider)
+            .is_some_and(|provider| !self.uses(provider))
         {
             self.table.link = None;
         }
@@ -1234,6 +1238,39 @@ impl State {
     fn another_account(&self, current: &Account) -> bool {
         self.alternate_accounts(current, None)
             .any(|candidate| table::listed(self, candidate))
+    }
+
+    /// Why `account` takes no work as of `now`, or None where it can, or
+    /// where nothing read says that it can't.
+    fn stopped(&self, account: &AccountState, now: Millis) -> Option<Stopped> {
+        let stopped = |words: &'static str| {
+            Some(Stopped {
+                words,
+                out: false,
+                back: None,
+            })
+        };
+        if let Some(conflict) = self.login_conflict(account) {
+            return stopped(conflict.label());
+        }
+        if !account.usage().present {
+            return stopped("Unavailable");
+        }
+        let snapshot = account.usage().snapshot.as_ref()?;
+        if snapshot.status == UsageStatus::NeedsLogin {
+            return stopped("Signed out");
+        }
+        if snapshot.summary_status(now) != UsageStatus::Limited {
+            return None;
+        }
+        if !account::reports_usage_limits(account.account.provider) {
+            return stopped("No usage available");
+        }
+        Some(Stopped {
+            words: "Out",
+            out: true,
+            back: snapshot.back_at(now),
+        })
     }
 
     /// Whether `account` can take no work for want of a sign-in, rather than
@@ -2194,8 +2231,8 @@ impl AccountState {
         })
     }
 
-    /// Urgency follows consumed allowance, independent of the display mode.
-    /// Old figures and failed checks must not look like current warnings.
+    /// How `window`'s figure reads, by consumed allowance, whatever the
+    /// display mode. Old figures and failed checks are no current warning.
     fn usage_tone(&self, window: &UsageWindow, now: Millis) -> ChipTone {
         match &self.usage().snapshot {
             Some(snapshot)
@@ -2344,6 +2381,16 @@ enum LoginPhase {
     CodeStarted,
     /// A cancelled preparation's pending entry still needs to be abandoned.
     DiscardFailed,
+}
+
+impl Login {
+    /// Whether a browser sign-in still has its page to finish, rather than an
+    /// answer being checked.
+    fn can_use_code(&self) -> bool {
+        self.provider == Provider::Codex
+            && (self.phase == LoginPhase::Unfinished
+                || (self.phase == LoginPhase::Waiting && self.attempts == 0))
+    }
 }
 
 impl LoginPhase {
@@ -2569,10 +2616,27 @@ pub enum Action {
         device: bool,
     },
     UseCodeForBlockedLogin(uuid::Uuid),
-    LinkStart(Provider),
+    /// Cancels a new Codex account's browser sign-in and starts one with a
+    /// code.
+    UseCodeInstead(uuid::Uuid),
+    LinkStart,
     /// Opens the Accounts link form with the home of a saved conversation.
     RelinkAntigravityHome(String),
     LinkInput(String),
+    /// Asks for the folder in the desktop's picker.
+    LinkBrowse,
+    LinkBrowsed(Result<Option<PathBuf>, String>),
+    /// The folders an agent has run in that no account uses.
+    LinkFolders(Vec<(Provider, PathBuf)>),
+    /// Adds one of those.
+    LinkFound(Provider, PathBuf),
+    /// Whose the folder at a path is, by its files.
+    LinkTold {
+        path: String,
+        result: Result<Option<Provider>, String>,
+    },
+    /// The reader's answer to whose it is.
+    LinkAgent(Provider),
     LinkCommit,
     LinkCancel,
     LinkReady {
@@ -2586,6 +2650,9 @@ pub enum Action {
         recovery: Option<BlockedCodeRecovery>,
         /// The settings its copy was made without, by name.
         left_out: Vec<String>,
+        /// It was to sign in through the browser, which turned out to be
+        /// taken.
+        code_instead: bool,
         result: Result<(uuid::Uuid, PathBuf, PathBuf, Option<std::ffi::OsString>), String>,
     },
     /// The settings, by name, that the account of a sign-in taken up from an
@@ -2669,7 +2736,21 @@ pub enum Action {
     /// Opens a row's menu, or closes it with `None`.
     Menu(Option<AccountId>),
     AddMenu(bool),
-    OwnCodexConfig(bool),
+    /// Whether the Codex account whose menu is open has settings of its own.
+    OwnSettingsRead {
+        id: AccountId,
+        result: Result<Option<account::home::OwnSettings>, String>,
+    },
+    /// Gives an account settings of its own, or the shared ones again.
+    OwnSettings(AccountId, bool),
+    /// Goes back to the shared ones though its own differ.
+    OwnSettingsDiscard(AccountId),
+    OwnSettingsCancel,
+    OwnSettingsChanged {
+        id: AccountId,
+        own: bool,
+        result: Result<Option<account::home::OwnSettings>, String>,
+    },
     Sort(Sort),
     /// Folds a provider's accounts away under its heading, or unfolds them.
     Collapse(Provider),
@@ -2728,7 +2809,11 @@ impl Action {
                 | Self::SignInWithCode(_)
                 | Self::Add { .. }
                 | Self::UseCodeForBlockedLogin(_)
-                | Self::LinkStart(_)
+                | Self::UseCodeInstead(_)
+                | Self::LinkStart
+                | Self::LinkBrowse
+                | Self::LinkFound(..)
+                | Self::LinkAgent(_)
                 | Self::RelinkAntigravityHome(_)
                 | Self::LinkCommit
                 | Self::CancelLogin(_)
@@ -2747,7 +2832,8 @@ impl Action {
                 | Self::Unarchive(_)
                 | Self::Menu(Some(_))
                 | Self::AddMenu(true)
-                | Self::OwnCodexConfig(_)
+                | Self::OwnSettings(..)
+                | Self::OwnSettingsDiscard(_)
                 | Self::Sort(_)
                 | Self::Collapse(_)
                 | Self::History(_)
@@ -2934,9 +3020,7 @@ pub(super) enum ChipTone {
 
 impl ChipTone {
     /// How current figures read, from the provider's own verdict and from
-    /// how full the window the chip leads with is. Healthy accounts keep the
-    /// accent every gauge shares, so only an account in trouble stands out
-    /// along the bar.
+    /// how full the window the chip leads with is.
     fn of_usage(status: UsageStatus, used: f32) -> Self {
         if status == UsageStatus::Limited || used > design::BUDGET_CRITICAL {
             Self::Exhausted
@@ -2947,48 +3031,22 @@ impl ChipTone {
         }
     }
 
-    /// The color the chip's gauge takes, or `None` for the gauges' accent.
-    pub(super) fn color(self) -> Option<fn(&cosmic::Theme) -> cosmic::iced::Color> {
-        match self {
-            Self::Low | Self::Attention => Some(design::warning_color),
-            Self::Exhausted => Some(design::destructive_color),
-            Self::Current | Self::Stale => None,
-        }
-    }
-
-    /// The tone of the chip's ring: muted when stale, so an out-of-date
-    /// figure never takes the accent of a live one, even where the ring is
-    /// shown without the chip's text.
+    /// The tone of the chip's ring: the accent every gauge shares however
+    /// little is left, which the fill says, and muted when stale, so an
+    /// out-of-date figure never reads as a live one.
     pub(super) fn ring_tone(self) -> Option<design::Tone> {
-        match self {
-            Self::Stale => Some(design::Tone::Themed(design::muted_color)),
-            tone => tone.color().map(design::Tone::Themed),
-        }
+        (self == Self::Stale).then_some(design::Tone::Themed(design::muted_color))
     }
 
-    /// The figure beside the chip's gauge. The gauge carries the tone; the
-    /// figure stays in ordinary ink, because a low allowance said twice, in a
-    /// coloured ring and coloured words, shouted where a glance is enough.
+    /// The figure beside the chip's gauge: ordinary ink, or a caption's own
+    /// muted ink when stale. What an account has left is no alarm, so its
+    /// words say it is low or out and its color doesn't.
     pub(super) fn text_class(self) -> cosmic::theme::Text {
         match self {
             Self::Current | Self::Low | Self::Attention | Self::Exhausted => {
                 cosmic::theme::Text::Default
             }
-            // A caption's own muted ink.
             Self::Stale => cosmic::theme::Text::Custom(design::muted_text),
-        }
-    }
-
-    /// A figure where only an account in trouble says so, such as the status
-    /// bar's: there a healthy account is one quiet figure, so the words take
-    /// the warning too and can be read from across the window. A state such as
-    /// "Signed out" says it in words already and stays quiet.
-    pub(super) fn alert_class(self) -> cosmic::theme::Text {
-        match self {
-            Self::Low => cosmic::theme::Text::Custom(design::warning_text),
-            Self::Exhausted => cosmic::theme::Text::Custom(design::destructive_text),
-            Self::Attention => cosmic::theme::Text::Custom(design::muted_text),
-            Self::Current | Self::Stale => self.text_class(),
         }
     }
 
@@ -2997,15 +3055,20 @@ impl ChipTone {
         matches!(self, Self::Low | Self::Exhausted | Self::Attention)
     }
 
-    /// Detailed bars retain their accent while current and healthy.
+    /// The tone of a detailed bar, as [`Self::ring_tone`] has it.
     fn bar_tone(self) -> design::Tone {
-        design::Tone::Themed(match self {
-            Self::Current => design::accent_color,
-            Self::Stale => design::muted_color,
-            Self::Low | Self::Attention => design::warning_color,
-            Self::Exhausted => design::destructive_color,
-        })
+        self.ring_tone()
+            .unwrap_or(design::Tone::Themed(design::accent_color))
     }
+}
+
+/// Why an account takes no work, in the words of its row.
+struct Stopped {
+    words: &'static str,
+    /// Whether for want of usage, which leaves its ring empty.
+    out: bool,
+    /// When it does again, where that is known.
+    back: Option<Millis>,
 }
 
 /// What an account's chip says.
@@ -3083,8 +3146,8 @@ pub(super) struct ShorterSummary {
     pub text: String,
     /// Where the figure ends, before a possible reset countdown.
     figure_end: usize,
-    /// Quiet muted ink (`Stale`) when calm or stale, warning (`Low`) past
-    /// `BUDGET_CRITICAL`, and destructive (`Exhausted`) when used up.
+    /// `Stale` when calm or stale, `Low` past `BUDGET_CRITICAL`, and
+    /// `Exhausted` when used up.
     pub tone: ChipTone,
     /// Current and next to its end (`> BUDGET_CRITICAL`) or used up.
     pub warns: bool,
@@ -3614,22 +3677,14 @@ fn chip_with_window(
             } else {
                 (figure.text.clone(), as_of.clone().or(remaining))
             };
-            let waiting = snapshot.waiting_window(now);
-            let mut tooltip = RichTip::new(name.to_owned());
-            for listed in snapshot.ordered_windows() {
-                let row = window_row_at(snapshot, listed, now, mode);
-                tooltip = tooltip.row(
-                    if status == UsageStatus::Limited
-                        && waiting.is_some_and(|waiting| std::ptr::eq(waiting, listed))
-                    {
-                        row.warning()
-                    } else {
-                        row
-                    },
-                );
-            }
+            let mut tooltip = RichTip::new(name.to_owned()).rows(
+                snapshot
+                    .ordered_windows()
+                    .into_iter()
+                    .map(|listed| window_row_at(snapshot, listed, now, mode)),
+            );
             if status == UsageStatus::Limited {
-                tooltip = tooltip.warning("Limited until it resets.");
+                tooltip = tooltip.note("Limited until it resets.");
             }
             if let Some(as_of) = as_of.as_ref() {
                 tooltip = tooltip.note(format!("Figures {as_of}"));
@@ -3662,14 +3717,13 @@ fn chip_with_window(
 
 /// A usage window as a tooltip row: its figure, and when it resets. A reset
 /// within the day reads as a countdown; a later one, as the day it falls on,
-/// since the status bar already counts it down. An allowance run out reads
-/// as a warning.
+/// since the status bar already counts it down.
 fn window_row(
     window: &UsageWindow,
     mode: AccountUsageDisplay,
     now_seconds: i64,
 ) -> TipRow<'static> {
-    let row = TipRow::new(
+    TipRow::new(
         account::display_window_label(window).into_owned(),
         usage_figure(window.used, mode).text,
     )
@@ -3679,12 +3733,7 @@ fn window_row(
         } else {
             format!("resets {}", account::format_local_moment(at, now_seconds))
         }
-    }));
-    if window.used >= 1.0 {
-        row.warning()
-    } else {
-        row
-    }
+    }))
 }
 
 fn window_row_at(
@@ -3932,7 +3981,7 @@ fn account_gauge_for_focus(
     if limited {
         notes.push((
             "This account can't be used until a limit resets.".to_owned(),
-            TipTone::Warning,
+            TipTone::Primary,
         ));
     }
     if old {
@@ -4727,12 +4776,6 @@ fn read_left_out(provider: Provider, key: uuid::Uuid, home: PathBuf) -> Task<Mes
         .unwrap_or_default();
         Message::AccountUi(Action::LoginLeftOut { key, left_out })
     })
-}
-
-fn browser_login_available() -> Result<(), String> {
-    let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-    check_browser_login_host(&path)?;
-    account::login::check_callback_port()
 }
 
 /// Whether another sign-in, or another program, holds what Codex's browser

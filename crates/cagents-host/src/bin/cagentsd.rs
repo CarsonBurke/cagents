@@ -124,6 +124,7 @@ fn command() -> clap::Command {
 cagents::stamp_version!();
 
 fn main() -> std::process::ExitCode {
+    let began = std::time::Instant::now();
     if let Some(code) = cagents::account::probe::run_probe_launcher() {
         return code;
     }
@@ -289,7 +290,7 @@ fn main() -> std::process::ExitCode {
         None
     };
     let supervision = if matches.get_flag("supervised") {
-        match supervisor::Supervision::from_supervisor(matches.get_flag("beside-another")) {
+        match supervisor::Supervision::from_supervisor(matches.get_flag("beside-another"), began) {
             Ok(supervision) => supervision,
             Err(error) => {
                 eprintln!("cagentsd: go on after the daemon that ended: {error}");

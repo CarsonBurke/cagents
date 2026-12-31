@@ -1,5 +1,6 @@
 //! One scan line for transcript activity and content disclosures.
 
+use super::hover::Room;
 use super::*;
 use std::{cell::Cell, rc::Rc};
 
@@ -836,6 +837,9 @@ pub(super) enum HeaderAction {
     /// action is not active (for example while the row is collapsed or has its
     /// own Command box).
     Reserved,
+    /// Leaves this room for the actions of the whole message the row heads,
+    /// which are laid over that.
+    Within(Rc<Room>),
     /// Shows `control` on hover, keyboard focus in the row or control, or
     /// while `pinned` (such as displaying `"Copied"` feedback via `said`).
     Active {
@@ -858,24 +862,35 @@ pub(super) fn header_copied_slot() -> f32 {
 }
 
 /// Horizontal offset from a disclosure button's left edge to its headline cell.
-const HEADER_LABEL_LEFT: f32 = step::TIMELINE_EDGE + design::LEADING_ICON_SIZE as f32 + step::GAP_S;
+pub(super) const HEADER_LABEL_LEFT: f32 =
+    step::TIMELINE_EDGE + design::LEADING_ICON_SIZE as f32 + step::GAP_S;
 
-struct MeasureWidthTag;
+struct HeadlineCellTag;
 struct PinnedAtTag;
 
-/// Transparent wrapper around a disclosure row's headline cell that records
-/// its laid-out width so an overlaid header control aligns cleanly to the left
-/// of the trailing outcome, status mark, duration, and chevron.
-struct MeasureWidth<'a, Message> {
+/// A disclosure row's headline cell, which ends its words before the controls
+/// overlaid in its [`Room`] and records how wide it is, so those stand to the
+/// left of the trailing outcome, status mark, duration, and chevron.
+struct HeadlineCell<'a, Message> {
     child: Element<'a, Message>,
-    width: Rc<Cell<f32>>,
+    room: Rc<Room>,
+}
+
+impl<Message> HeadlineCell<'_, Message> {
+    fn child_layout<'b>(layout: iced::advanced::Layout<'b>) -> iced::advanced::Layout<'b> {
+        layout
+            .children()
+            .next()
+            .expect("HeadlineCell lays out one child")
+            .with_virtual_offset(layout.virtual_offset())
+    }
 }
 
 impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
-    for MeasureWidth<'_, Message>
+    for HeadlineCell<'_, Message>
 {
     fn tag(&self) -> iced::advanced::widget::tree::Tag {
-        iced::advanced::widget::tree::Tag::of::<MeasureWidthTag>()
+        iced::advanced::widget::tree::Tag::of::<HeadlineCellTag>()
     }
 
     fn size(&self) -> iced::Size<Length> {
@@ -900,12 +915,15 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         renderer: &cosmic::Renderer,
         limits: &iced::advanced::layout::Limits,
     ) -> iced::advanced::layout::Node {
-        let node = self
-            .child
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits);
-        self.width.set(node.size().width);
-        node
+        let taken = self.room.taken();
+        let child = self.child.as_widget_mut().layout(
+            &mut tree.children[0],
+            renderer,
+            &limits.shrink(iced::Size::new(taken, 0.0)),
+        );
+        let size = iced::Size::new(child.size().width + taken, child.size().height);
+        self.room.set_width(size.width);
+        iced::advanced::layout::Node::with_children(size, vec![child])
     }
 
     fn operate(
@@ -915,9 +933,12 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         renderer: &cosmic::Renderer,
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
-        self.child
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+        self.child.as_widget_mut().operate(
+            &mut tree.children[0],
+            Self::child_layout(layout),
+            renderer,
+            operation,
+        );
     }
 
     fn update(
@@ -934,7 +955,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         self.child.as_widget_mut().update(
             &mut tree.children[0],
             event,
-            layout,
+            Self::child_layout(layout),
             cursor,
             renderer,
             clipboard,
@@ -958,7 +979,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
             renderer,
             theme,
             style,
-            layout,
+            Self::child_layout(layout),
             cursor,
             viewport,
         );
@@ -974,7 +995,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
     ) -> iced::mouse::Interaction {
         self.child.as_widget().mouse_interaction(
             &tree.children[0],
-            layout,
+            Self::child_layout(layout),
             cursor,
             viewport,
             renderer,
@@ -992,7 +1013,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
     {
         self.child.as_widget_mut().overlay(
             &mut tree.children[0],
-            layout,
+            Self::child_layout(layout),
             renderer,
             viewport,
             translation,
@@ -1007,7 +1028,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
     ) -> iced_accessibility::A11yTree {
         self.child
             .as_widget()
-            .a11y_nodes(layout, &tree.children[0], cursor)
+            .a11y_nodes(Self::child_layout(layout), &tree.children[0], cursor)
     }
 }
 
@@ -1015,8 +1036,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
 /// the row's headline cell and vertically centred in the row.
 struct PinnedAt<'a, Message> {
     child: Element<'a, Message>,
-    left_offset: f32,
-    span: Rc<Cell<f32>>,
+    room: Rc<Room>,
 }
 
 impl<Message> PinnedAt<'_, Message> {
@@ -1055,8 +1075,9 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         limits: &iced::advanced::layout::Limits,
     ) -> iced::advanced::layout::Node {
         let max = limits.max();
-        let end_x = (self.left_offset + self.span.get()).min(max.width);
-        let available = (end_x - self.left_offset).max(0.0);
+        let start = self.room.start();
+        let end_x = (start + self.room.width()).min(max.width);
+        let available = (end_x - start).max(0.0);
         let child = self.child.as_widget_mut().layout(
             &mut tree.children[0],
             renderer,
@@ -1065,7 +1086,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
                 iced::Size::new(available, max.height),
             ),
         );
-        let x = (end_x - child.size().width).max(self.left_offset);
+        let x = (end_x - child.size().width).max(start);
         let y = ((max.height - child.size().height) / 2.0).max(0.0);
         iced::advanced::layout::Node::with_children(
             max,
@@ -1300,7 +1321,7 @@ pub(super) fn row_named(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn row_full(
+pub(super) fn row_full(
     label: impl Into<Headline>,
     name: String,
     icon: Icon,
@@ -1329,11 +1350,11 @@ fn row_full(
     } else {
         crate::ui_controls::passive_icon(glyph, design::LEADING_ICON_SIZE)
     };
-    let (label_view, action_span, outer_tooltip) = match &mut header_action {
+    let (label_view, action_room, outer_tooltip) = match &mut header_action {
         HeaderAction::Active {
             said, slot_width, ..
         } if toggle.is_some() => {
-            let span = Rc::new(Cell::new(0.0));
+            let room = Room::new(HEADER_LABEL_LEFT, *slot_width);
             // Scope any full-path tooltip strictly to the headline left of
             // `slot_width` so hovering or clicking the overlaid Copy control
             // never triggers or resurrects the row's path tooltip.
@@ -1347,19 +1368,23 @@ fn row_full(
                 }
                 None => headline,
             };
-            let padded: Element<'static, Message> = widget::container(content)
-                .padding(iced::Padding::ZERO.right(*slot_width))
-                .width(Length::Fill)
-                .into();
             (
-                Element::new(MeasureWidth {
-                    child: padded,
-                    width: span.clone(),
+                Element::new(HeadlineCell {
+                    child: content,
+                    room: room.clone(),
                 }),
-                Some(span),
+                Some(room),
                 None,
             )
         }
+        HeaderAction::Within(room) => (
+            Element::new(HeadlineCell {
+                child: label.view(),
+                room: room.clone(),
+            }),
+            None,
+            tooltip,
+        ),
         HeaderAction::Active { .. } => {
             debug_assert!(
                 toggle.is_some(),
@@ -1469,7 +1494,7 @@ fn row_full(
             None => control,
         };
         match header_action {
-            HeaderAction::None => control,
+            HeaderAction::None | HeaderAction::Within(_) => control,
             HeaderAction::Reserved => {
                 super::hover::over_pinned(control, widget::Space::new(), false)
             }
@@ -1481,8 +1506,7 @@ fn row_full(
                 control,
                 Element::new(PinnedAt {
                     child: top_control,
-                    left_offset: HEADER_LABEL_LEFT,
-                    span: action_span.expect("active header action measures headline span"),
+                    room: action_room.expect("an active header action has room"),
                 }),
                 pinned,
             ),
