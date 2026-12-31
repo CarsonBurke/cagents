@@ -160,7 +160,10 @@ impl Healthy {
 
     fn remove(&mut self, key: u128) {
         self.app.choose_accounts_for_test(|registry| {
-            registry.archive_signed_out(uuid::Uuid::from_u128(key));
+            assert!(registry.archive_duplicate(
+                uuid::Uuid::from_u128(key),
+                &crate::account::Account::system(Provider::Codex),
+            ));
         });
         drop(self.app.leave_removed_choices());
     }
