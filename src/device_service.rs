@@ -2853,7 +2853,7 @@ fn connect_unless_at<'token, E: From<String>>(
         let (mut client, hang_up) =
             crate::control::ControlClient::connect_unless(&socket()?, cancel)
                 .map_err(&mut describe)?;
-        client.authenticate(authority).map_err(&mut describe)?;
+        authenticate_if_scoped(&mut client, authority).map_err(&mut describe)?;
         (client, hang_up)
     } else {
         let mut client =
@@ -3135,9 +3135,7 @@ fn request_for_reader_typed_with(
             ReadyError::Other(message) => ReaderError::Other(message),
         })?
     };
-    client
-        .authenticate(authority)
-        .map_err(ReaderError::from_control)?;
+    authenticate_if_scoped(&mut client, authority).map_err(ReaderError::from_control)?;
     client
         .device_operation(operation)
         .map_err(ReaderError::from_control)
@@ -3196,7 +3194,7 @@ fn request_read_on_socket_until(
     deadline: std::time::Instant,
 ) -> Result<Reply, crate::control::ControlError> {
     let mut client = connect_read_socket_until(socket, deadline)?;
-    client.authenticate_for_device_read(authority, deadline)?;
+    authenticate_if_scoped_for_device_read(&mut client, authority, deadline)?;
     client.device_read_until(operation, deadline)
 }
 
@@ -3264,7 +3262,7 @@ fn terminal_close_operation(operation: Operation) -> Result<Reply, String> {
     let socket = crate::terminal::existing_daemon_socket_path()
         .map_err(|error| proof_failure_text(device.as_deref(), &error.to_string()))?;
     let mut client = crate::control::ControlClient::connect(&socket).map_err(failed)?;
-    client.authenticate(authority).map_err(failed)?;
+    authenticate_if_scoped(&mut client, authority).map_err(failed)?;
     client.device_operation(operation).map_err(failed)
 }
 
@@ -3437,8 +3435,7 @@ impl ReadConnection {
     ) -> Result<Self, ReadFailure> {
         let client = connect_read_socket_until(socket, deadline).map_err(read_failure)?;
         let mut read = Self::after_handshake(client, since, outdated, Some(deadline))?;
-        read.client
-            .authenticate_for_device_read(authority, deadline)
+        authenticate_if_scoped_for_device_read(&mut read.client, authority, deadline)
             .map_err(read_failure)?;
         Ok(read)
     }
@@ -3716,8 +3713,38 @@ pub fn draft_commands(
     .map_err(reader_message)
 }
 
-/// An authenticated connection to the selected daemon, for a caller that
-/// sends it several device operations in turn.
+/// Binds a session's authority to `client` when the caller carries one.
+/// A fresh daemon connection already acts for the user, and the daemon enforces
+/// hosted-peer session authority on every non-open request, so an ordinary User
+/// request skips the `Authenticate` round trip. Any present capability —
+/// including an empty or invalid one — still authenticates before any
+/// operation.
+fn authenticate_if_scoped(
+    client: &mut crate::control::ControlClient,
+    authority: crate::agent_execution::Authority,
+) -> Result<(), crate::control::ControlError> {
+    if authority.token().is_some() {
+        client.authenticate(authority)?;
+    }
+    Ok(())
+}
+
+/// [`authenticate_if_scoped`] using `deadline` for a bounded device read.
+#[cfg(feature = "ui")]
+fn authenticate_if_scoped_for_device_read(
+    client: &mut crate::control::ControlClient,
+    authority: crate::agent_execution::Authority,
+    deadline: std::time::Instant,
+) -> Result<(), crate::control::ControlError> {
+    if authority.token().is_some() {
+        client.authenticate_for_device_read(authority, deadline)?;
+    }
+    Ok(())
+}
+
+/// A connection to the selected daemon, authenticated when the caller carries a
+/// session authority, for a caller that sends it several device operations in
+/// turn.
 fn connect_described<E: From<String>>(
     authority: crate::agent_execution::Authority,
     no_start: bool,
@@ -3738,7 +3765,7 @@ fn connect_described<E: From<String>>(
             ReadyError::Transport(message) | ReadyError::Other(message) => E::from(message),
         })?
     };
-    client.authenticate(authority).map_err(describe)?;
+    authenticate_if_scoped(&mut client, authority).map_err(describe)?;
     Ok(client)
 }
 
@@ -3783,7 +3810,7 @@ fn connect_described_with_socket<E: From<String>>(
         })?;
         (ready.socket, ready.client)
     };
-    client.authenticate(authority).map_err(describe)?;
+    authenticate_if_scoped(&mut client, authority).map_err(describe)?;
     Ok((socket, client))
 }
 
