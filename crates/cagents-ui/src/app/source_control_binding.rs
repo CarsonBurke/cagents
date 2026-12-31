@@ -233,7 +233,7 @@ impl Cagents {
                 let strip = self.active_workspace.as_deref()?;
                 self.worktree_paths.project_of(strip)
             })
-            .unwrap_or(worktree.project_id)
+            .unwrap_or_else(ProjectId::new)
     }
 
     /// The open repository panes of `channel` (or unchanneled panes when
