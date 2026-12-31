@@ -6967,9 +6967,10 @@ fn cached_scope_places_reuse_table_and_invalidate_on_resolve() {
     ];
     let mut cache = (0, HashMap::new());
     let first_id = scope.places_table().id;
-    let (visible, counts) = resume_matches_cached(
+    let (visible, _, counts) = resume_matches_cached(
         &rows,
         "",
+        None,
         &heard::Listening::default(),
         Some(&scope),
         &mut cache,
@@ -6989,9 +6990,10 @@ fn cached_scope_places_reuse_table_and_invalidate_on_resolve() {
         PathBuf::from("/real/shop"),
     )]));
     assert_ne!(scope.places_table().id, first_id);
-    let (visible, counts) = resume_matches_cached(
+    let (visible, _, counts) = resume_matches_cached(
         &rows,
         "",
+        None,
         &heard::Listening::default(),
         Some(&scope),
         &mut cache,
