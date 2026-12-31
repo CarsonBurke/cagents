@@ -177,7 +177,7 @@ fn a_rows_actions_take_their_room_from_its_words_alone() {
         Arc::make_mut(&mut runtime.snapshot).subagents = vec![agent.clone()];
         let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
         for width in [720.0, 360.0] {
-            let element = runtime.delivery_view(&item, &runtime.cache["delivery"], settings);
+            let element = runtime.delivery_view(&runtime.snapshot.items[0], &runtime.cache["delivery"], settings);
             let mut row = Drawn::new(element, width, 0.0);
             let height = row.bounds().height;
             let before = row.texts();
