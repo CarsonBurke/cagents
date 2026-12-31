@@ -804,8 +804,10 @@ fn start_publishing_inner(
     #[cfg(target_os = "linux")]
     let ambient_path = if source.is_none()
         && session.terminal.is_none()
-        && reconnect.is_none()
-        && execution.is_none()
+        && reconnect.map_or(
+            execution.is_none(),
+            codex_reconnect::Reconnect::refreshes_path,
+        )
         && resume_environment.is_none()
         && terminal_exact_environment.is_none()
         && !saved_history_only

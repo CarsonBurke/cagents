@@ -482,6 +482,14 @@ impl Reconnect {
         self.stopped.as_ref().and_then(Stopped::parked)
     }
 
+    /// Whether its next server looks up the shell's PATH again, as any other
+    /// start does: Codex can have moved since it ended. A parked one has to
+    /// find the settings it recorded.
+    #[cfg(target_os = "linux")]
+    pub(super) fn refreshes_path(&self) -> bool {
+        matches!(self.stopped, Some(Stopped::Ended))
+    }
+
     pub(super) fn parked_previous(&self) -> Option<&Session> {
         self.parked().map(|_| &self.previous)
     }
