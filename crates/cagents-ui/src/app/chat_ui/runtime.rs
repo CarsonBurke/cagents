@@ -3770,12 +3770,19 @@ impl Runtime {
     }
 
     pub(in crate::app) fn set_session(&mut self, session: chat::Session) {
+        self.replace_session(session);
+    }
+
+    /// Sets the session, returning the one it takes the place of. A move that
+    /// ends with it is no longer ahead.
+    pub(in crate::app) fn replace_session(&mut self, session: chat::Session) -> chat::Session {
         if self.session.id != session.id {
             Self::bump_global_label_revision();
         }
-        self.session = session;
+        let previous = std::mem::replace(&mut self.session, session);
         self.next_account
             .take_if(|next| !next.is_ahead_of(&self.session));
+        previous
     }
 
     /// Has the chat's pull request links labeled again after this update.
